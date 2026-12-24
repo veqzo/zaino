@@ -32,7 +32,7 @@ struct ActiveField {
     _blur: Subscription,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Selection {
     anchor: usize,
     head: usize,
@@ -155,6 +155,8 @@ impl Field {
     }
 
     fn selection_changed(&self, window: &mut Window) {
+        // A field that the user scrolled away comes back when the caret moves.
+        crate::ui::focus_scroll::request_scroll();
         window.notify_text_selection_changed(&self.focus);
         window.refresh();
     }
@@ -173,6 +175,7 @@ impl Field {
         };
         if let Some(text) = change {
             let caret = self.editor.borrow().selection.head;
+            crate::ui::focus_scroll::request_scroll();
             (self.behavior.change)(&text, caret, window, cx);
         }
         window.notify_text_input_changed(&self.focus);
@@ -243,19 +246,19 @@ impl Field {
                 head: editor.text.len(),
             };
         } else if is_primary_shortcut(key, "c") {
+            // Without a selection the key passes on, so selected Session text still copies.
             let selected = &editor.text[range.clone()];
             if !selected.is_empty() {
                 cx.write_clipboard(
                     gpui::ClipboardKind::Standard,
                     gpui::ClipboardItem::new_string(selected.to_owned()),
                 );
+                cx.stop_propagation();
             }
-            cx.stop_propagation();
             return;
         } else if is_primary_shortcut(key, "x") {
             let selected = &editor.text[range.clone()];
             if selected.is_empty() {
-                cx.stop_propagation();
                 return;
             }
             cx.write_clipboard(
@@ -330,9 +333,11 @@ impl Field {
                         (true, _) => range.start..editor.next(range.end),
                         (false, _) => range,
                     };
-                    editor.replace(range, "");
-                    drop(editor);
-                    self.commit(window, cx);
+                    if !range.is_empty() {
+                        editor.replace(range, "");
+                        drop(editor);
+                        self.commit(window, cx);
+                    }
                     cx.stop_propagation();
                     return;
                 }
@@ -344,8 +349,11 @@ impl Field {
                 Selection::caret(head)
             };
         }
+        let changed = editor.selection != selection;
         drop(editor);
-        self.selection_changed(window);
+        if changed {
+            self.selection_changed(window);
+        }
         cx.stop_propagation();
     }
 }
@@ -942,5 +950,64 @@ mod tests {
     #[test]
     fn key_without_a_character_is_a_shortcut() {
         assert!(!is_text_keystroke(&key("down", None, Modifiers::default())));
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use gpui::{
+        Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+        TestAppContext, Window, div,
+    };
+
+    /// A field below a key handler that counts the keys that the field lets pass.
+    struct Host {
+        focus: FocusHandle,
+        passed: Rc<Cell<usize>>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let passed = Rc::clone(&self.passed);
+            div()
+                .on_key_down(move |_, _, _| passed.set(passed.get() + 1))
+                .child(super::text_field(
+                    div().id("field").track_focus(&self.focus),
+                    "text",
+                    "",
+                    &self.focus,
+                    window,
+                    cx,
+                    |_, _, _| {},
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn copy_and_cut_without_a_selection_pass_on(app: &mut TestAppContext) {
+        let passed = Rc::new(Cell::new(0));
+        let count = Rc::clone(&passed);
+        let (host, mut view) = app.add_window_view(|_, cx| Host {
+            focus: cx.focus_handle(),
+            passed: count,
+        });
+        view.update(|window, cx| {
+            let focus = host.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        });
+        view.run_until_parked();
+        let (select_all, copy, cut) = if cfg!(target_os = "macos") {
+            ("cmd-a", "cmd-c", "cmd-x")
+        } else {
+            ("ctrl-a", "ctrl-c", "ctrl-x")
+        };
+        view.simulate_keystrokes(copy);
+        view.simulate_keystrokes(cut);
+        assert_eq!(passed.get(), 2);
+        view.simulate_keystrokes(select_all);
+        view.simulate_keystrokes(copy);
+        assert_eq!(passed.get(), 2, "a copied selection ends the key");
     }
 }

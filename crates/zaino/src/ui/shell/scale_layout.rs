@@ -319,9 +319,11 @@ impl Fixture {
                 first_focus = focused;
             }
             if let Some(bounds) = crate::ui::focus_scroll::any_bounds() {
+                let clip = crate::ui::focus_scroll::clip();
                 assert!(
-                    at_least_half_visible(bounds, window_bounds()),
-                    "{page:?} focused control outside window: {bounds:?}"
+                    clip.is_some_and(|clip| inside(bounds, clip))
+                        && inside(bounds, window_bounds()),
+                    "{page:?} focused control is cut off: {bounds:?} in {clip:?}"
                 );
                 focused_controls += 1;
             }
@@ -346,15 +348,6 @@ fn window_bounds() -> Bounds<gpui::Pixels> {
         point(px(0.0), px(0.0)),
         size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), // fixed-px: test window size
     )
-}
-
-fn at_least_half_visible(inner: Bounds<gpui::Pixels>, outer: Bounds<gpui::Pixels>) -> bool {
-    let visible_width =
-        f32::from(inner.right().min(outer.right()) - inner.left().max(outer.left())).max(0.0);
-    let visible_height =
-        f32::from(inner.bottom().min(outer.bottom()) - inner.top().max(outer.top())).max(0.0);
-    visible_width >= f32::from(inner.size.width) * 0.5
-        && visible_height >= f32::from(inner.size.height) * 0.5
 }
 
 #[gpui::test]
@@ -396,6 +389,19 @@ fn scaled_main_controls_fit_page_content(app: &mut TestAppContext) {
             }
         }
     }
+}
+
+#[gpui::test]
+fn lineup_rows_keep_the_harness_name_readable_at_150_percent(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).unwrap();
+    fixture.show(Page::Lineups);
+    let harness = fixture.wait("lineup-role-harness-planner");
+    let name = fixture.wait("lineup-role-name-planner");
+    assert!(
+        harness.size.width >= name.size.width * 0.5,
+        "Harness name is cut to {:?}",
+        harness.size.width
+    );
 }
 
 #[gpui::test]
@@ -695,4 +701,88 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
         .simulate_click(directory.center(), gpui::Modifiers::default());
     fixture.settle();
     assert!(inside(fixture.wait("effective-suggestions"), content));
+}
+
+impl Fixture {
+    /// Shell renders caused by `key`.
+    fn renders_after(&mut self, key: &str) -> usize {
+        let renders = |fixture: &Self| {
+            fixture
+                .shell
+                .read_with(&fixture.view, |shell, _| shell.renders)
+        };
+        let before = renders(self);
+        self.view.simulate_keystrokes(key);
+        self.view.run_until_parked();
+        renders(self) - before
+    }
+}
+
+#[gpui::test]
+fn a_key_that_changes_nothing_renders_nothing(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).unwrap();
+    // At 100 % the composer is inside the window, so the pointer can reach it.
+    fixture.set_scale(UiScale::default());
+    fixture.show(Page::Session);
+    fixture.focus_root();
+    // The first key after the pointer switches GPUI to keyboard input, which redraws.
+    fixture.view.simulate_keystrokes("f5");
+    fixture.settle();
+    assert_eq!(fixture.renders_after("f5"), 0, "on the shell");
+    assert_eq!(fixture.renders_after("escape"), 0, "escape on the shell");
+
+    fixture.view.simulate_keystrokes("tab");
+    fixture.settle();
+    assert_eq!(fixture.renders_after("f5"), 0, "on a button");
+
+    let composer = fixture.wait("session-composer");
+    fixture
+        .view
+        .simulate_click(composer.center(), gpui::Modifiers::default());
+    fixture.view.simulate_input("text");
+    fixture.view.simulate_keystrokes("end");
+    fixture.settle();
+    for key in ["f5", "right", "end", "delete"] {
+        assert_eq!(fixture.renders_after(key), 0, "{key} in the composer");
+    }
+    assert!(fixture.renders_after("left") > 0, "the caret moved");
+}
+
+#[gpui::test]
+fn only_typing_or_a_moved_focus_scrolls_back(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).unwrap();
+    fixture.show(Page::Settings);
+    let below = fixture.wait("settings-new-workspace");
+    let wheel = |fixture: &mut Fixture, delta: gpui::Pixels| {
+        fixture.view.simulate_event(gpui::ScrollEvent {
+            position: point(px(800.0), px(400.0)), // fixed-px: pointer position
+            delta: gpui::ScrollDelta::Pixels(point(gpui::Pixels::ZERO, delta)),
+            ..Default::default()
+        });
+        fixture.settle();
+    };
+    // fixed-px: move the field to the middle of the test window
+    wheel(&mut fixture, px(400.0) - below.top()); // fixed-px: pointer position
+    let field = fixture.wait("settings-new-workspace");
+    fixture
+        .view
+        .simulate_click(field.center(), gpui::Modifiers::default());
+    fixture.view.simulate_input("/work");
+    fixture.settle();
+    let shown = fixture.wait("settings-new-workspace");
+    wheel(&mut fixture, px(2000.0)); // fixed-px: back to the top of the page
+    let away = fixture.wait("settings-new-workspace");
+    assert_ne!(away, shown, "the wheel did not scroll the field away");
+
+    fixture.view.simulate_keystrokes("f5");
+    fixture.settle();
+    assert_eq!(fixture.wait("settings-new-workspace"), away);
+
+    fixture.view.simulate_input("x");
+    fixture.settle();
+    let back = fixture.wait("settings-new-workspace");
+    assert!(
+        inside(back, window_bounds()),
+        "typing did not show the field: {back:?}"
+    );
 }

@@ -22,7 +22,7 @@ use crate::drift::{
     DriftedStoreTarget, adopt_manifest_slot, drifted_store_targets, one_to_one_store_path,
     record_adopted_path,
 };
-use crate::generate::{GenerateOptions, load_manifest, run_generate_with_options};
+use crate::generate::{GenerateOptions, GenerateReport, load_manifest, run_generate_with_options};
 use crate::identity::resolve_machine_role;
 use crate::import::{
     ImportError, ImportReport, ImportSource, MAX_STORE_FILE_BYTES, NonInteractiveSecretPrompter,
@@ -31,7 +31,7 @@ use crate::import::{
     remove_store_file, resolve_adopt_machine, write_store_file,
 };
 use crate::package::{MAX_BLOB_BYTES, MAX_PACKAGE_BYTES};
-use crate::paths::{DaemonPaths, paths_lexically_equal};
+use crate::paths::{DaemonPaths, display_path, paths_lexically_equal};
 
 use super::{
     ServerState, emit_config_changed, parse_params, parse_required_params,
@@ -67,7 +67,7 @@ fn store_entry(
     drift_targets: &BTreeMap<String, DriftedStoreTarget>,
 ) -> StoreEntrySummary {
     let target = drift_targets.get(&path);
-    let native_path = target.map(|target| target.native_path.display().to_string());
+    let native_path = target.map(|target| display_path(&target.native_path));
     StoreEntrySummary {
         drifted: native_path.is_some(),
         native_path,
@@ -1438,6 +1438,26 @@ fn import_error_to_jsonrpc(error: crate::import::ImportError) -> JsonRpcError {
     }
 }
 
+fn display_paths(paths: &[PathBuf]) -> Vec<String> {
+    paths.iter().map(|path| display_path(path)).collect()
+}
+
+fn regenerate_result(report: GenerateReport) -> ConfigRegenerateResult {
+    ConfigRegenerateResult {
+        machine: report.machine.as_str().to_owned(),
+        written_files: display_paths(&report.written_files),
+        removed_files: display_paths(&report.removed_files),
+        skipped_drifted: display_paths(&report.skipped_drifted),
+        warnings: report.warnings.iter().map(ToString::to_string).collect(),
+        entry_errors: report
+            .entry_errors
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        pending_approvals: report.pending_approvals,
+    }
+}
+
 fn overwrite_paths(entries: &[String]) -> Result<Vec<PathBuf>, JsonRpcError> {
     entries
         .iter()
@@ -1498,14 +1518,8 @@ pub(super) async fn handle_config_regenerate(
                 ..
             } = err
             {
-                let written: Vec<_> = written_files
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect();
-                let removed: Vec<_> = removed_files
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect();
+                let written = display_paths(&written_files);
+                let removed = display_paths(&removed_files);
                 rpc_error.data = Some(serde_json::json!({
                     "written_files": written, "removed_files": removed
                 }));
@@ -1517,31 +1531,7 @@ pub(super) async fn handle_config_regenerate(
             }
             rpc_error
         })?;
-        Ok(ConfigRegenerateResult {
-            machine: report.machine.as_str().to_owned(),
-            written_files: report
-                .written_files
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect(),
-            removed_files: report
-                .removed_files
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect(),
-            skipped_drifted: report
-                .skipped_drifted
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect(),
-            warnings: report.warnings.iter().map(ToString::to_string).collect(),
-            entry_errors: report
-                .entry_errors
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
-            pending_approvals: report.pending_approvals,
-        })
+        Ok(regenerate_result(report))
     })
     .await?;
 

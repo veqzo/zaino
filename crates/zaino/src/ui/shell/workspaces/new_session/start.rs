@@ -18,16 +18,15 @@ fn model_from_error(error: &str) -> Option<&str> {
     (!rest[..end].is_empty()).then(|| &rest[..end])
 }
 
+/// True only when the Harness rejected the model. A timeout or a crash during the same
+/// call says nothing about the model.
 fn is_unavailable_model_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
+    // The quoted method and `failed` are the Daemon's form of an RPC rejection.
     lower.contains("did not advertise model")
         || lower.contains("did not select model")
-        || lower.contains("session/set_model")
-        || lower.contains("session/set_config_option")
-        || (lower.contains("model")
-            && (lower.contains("not available")
-                || lower.contains("unknown model")
-                || lower.contains("unsupported model")))
+        || lower.contains("`session/set_model` failed (")
+        || lower.contains("`session/set_config_option` failed (")
 }
 
 /// Explains an unavailable model with the model name and the developer's next step.
@@ -273,5 +272,35 @@ impl ZainoShell {
             }));
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::explain_start_error;
+
+    #[test]
+    fn only_a_rejected_model_is_explained() {
+        let explain = |error: &str| explain_start_error(error.to_owned(), Some("large"), false);
+        for rejected in [
+            "invalid ACP `session/new` response: Harness did not advertise model `large`",
+            "invalid ACP `session/set_model` response: Harness did not select model `large`",
+            "ACP `session/set_model` failed (-32602): invalid params",
+            "ACP `session/set_config_option` failed (-32603): no such value",
+        ] {
+            assert!(
+                explain(rejected).starts_with("Model `large` is not available."),
+                "{rejected}"
+            );
+        }
+        for other in [
+            "ACP `session/set_model` timed out after 30s",
+            "ACP agent closed before responding to `session/set_model`",
+            "ACP `session/set_config_option` timed out after 30s",
+            "ACP agent closed before responding to `session/set_config_option`",
+            "failed to spawn ACP agent `model-server`: program not available",
+        ] {
+            assert_eq!(explain(other), other);
+        }
     }
 }

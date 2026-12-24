@@ -3,7 +3,10 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use gpui::{Context, KeyDownEvent, Window};
+use gpui::{
+    Context, IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _, WeakEntity,
+    Window, div,
+};
 use tokio::sync::oneshot;
 
 use crate::model::AddDialogPhase;
@@ -12,7 +15,50 @@ use crate::ui::views::skill_packages::DialogField;
 
 use super::ZainoShell;
 
+pub(super) struct PackageDialogView {
+    owner: WeakEntity<ZainoShell>,
+}
+
+impl PackageDialogView {
+    pub(super) fn new(owner: WeakEntity<ZainoShell>) -> Self {
+        Self { owner }
+    }
+}
+
+impl Render for PackageDialogView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dialog = self
+            .owner
+            .update(cx, |shell, cx| shell.render_package_dialog(window, cx))
+            .ok()
+            .flatten();
+        div().relative().size_full().children(dialog)
+    }
+}
+
 impl ZainoShell {
+    pub(super) fn notify_package_dialog(&self, cx: &mut Context<Self>) {
+        gpui::App::notify(cx, self.package_dialog_view.entity_id());
+    }
+
+    pub(super) fn render_package_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let view_id = self.package_dialog_view.entity_id();
+        let dialog = crate::ui::views::skill_packages::render_add_dialog(
+            &self.skill_packages,
+            &self.fonts,
+            &self.packages_focus,
+            view_id,
+            window,
+            cx,
+        )?;
+        crate::ui::count_render!(crate::ui::redraw_budget::View::PackageDialog);
+        Some(dialog.into_any_element())
+    }
+
     pub(super) fn reload_skill_packages(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -62,6 +108,7 @@ impl ZainoShell {
                     shell.skill_packages.clear_toast();
                     shell.show_toast(toast.text, toast.is_error, cx);
                 }
+                shell.notify_package_dialog(cx);
                 cx.notify();
             }));
         })
@@ -75,12 +122,12 @@ impl ZainoShell {
     pub(crate) fn packages_open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.skill_packages.open_add_dialog();
         window.focus(&self.packages_focus.dialog_repo, cx);
-        cx.notify();
+        self.notify_package_dialog(cx);
     }
 
     pub(crate) fn packages_close_dialog(&mut self, cx: &mut Context<Self>) {
         self.skill_packages.close_add_dialog();
-        cx.notify();
+        self.notify_package_dialog(cx);
     }
 
     pub(super) fn packages_dialog_enter(&mut self, cx: &mut Context<Self>) {
@@ -96,6 +143,7 @@ impl ZainoShell {
             }
             _ => {}
         }
+        self.notify_package_dialog(cx);
     }
 
     pub(crate) fn packages_dialog_key(
@@ -111,7 +159,7 @@ impl ZainoShell {
                 DialogField::GitRef => &self.packages_focus.dialog_repo,
             };
             window.focus(target, cx);
-            cx.notify();
+            self.notify_package_dialog(cx);
         }
     }
 
@@ -128,7 +176,7 @@ impl ZainoShell {
             },
             text,
         );
-        cx.notify();
+        self.notify_package_dialog(cx);
     }
 
     pub(crate) fn packages_discover(&mut self, cx: &mut Context<Self>) {
@@ -136,8 +184,10 @@ impl ZainoShell {
             return;
         };
         let Some(request) = self.skill_packages.begin_discover() else {
+            self.notify_package_dialog(cx);
             return;
         };
+        self.notify_package_dialog(cx);
         let generation = request.generation;
         let future =
             async move { SkillPackagesViewModel::fetch_discover(&*client, &request).await };
@@ -153,7 +203,7 @@ impl ZainoShell {
 
     pub(crate) fn packages_toggle_skill(&mut self, name: &str, cx: &mut Context<Self>) {
         self.skill_packages.toggle_discovered_skill(name);
-        cx.notify();
+        self.notify_package_dialog(cx);
     }
 
     pub(crate) fn packages_install(&mut self, cx: &mut Context<Self>) {
@@ -161,8 +211,10 @@ impl ZainoShell {
             return;
         };
         let Some(params) = self.skill_packages.begin_install() else {
+            self.notify_package_dialog(cx);
             return;
         };
+        self.notify_package_dialog(cx);
         let future = async move { SkillPackagesViewModel::fetch_add(&*client, params).await };
         self.spawn_packages_op(
             cx,

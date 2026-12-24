@@ -7,15 +7,23 @@
 use std::sync::Arc;
 
 use gpui::{App, AppContext as _, Bounds, Size, WindowBounds, WindowOptions, point, px};
+use tracing_subscriber::filter::{LevelFilter, Targets};
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 use zaino::assets::{BundledFonts, ZainoAssets, register_bundled_fonts};
 use zaino::theme::layout;
 use zaino::ui::ZainoShell;
 use zaino::ui::shell::window_fit;
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
+    // `Targets` reads the `target=level` form of `RUST_LOG` without a regex engine.
+    let log_filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|value| value.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(LevelFilter::ERROR));
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(log_filter)
         .init();
 
     tracing::info!(
@@ -23,8 +31,11 @@ fn main() -> anyhow::Result<()> {
         "starting zaino client"
     );
 
+    // The Client only waits for the Daemon, SSH and files, so two workers do,
+    // as in the Daemon. The default is one for each processor.
     let tokio_rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .build()?,
     );

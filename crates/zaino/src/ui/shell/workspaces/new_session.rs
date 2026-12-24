@@ -507,7 +507,7 @@ impl ZainoShell {
                         "new-workspace-options",
                         options.max_h(unit(220.)).overflow_y_scroll(),
                     ));
-                gpui::deferred(crate::ui::components::Popover(
+                crate::ui::layers::Layer::Popover.raise(crate::ui::components::Popover(
                     "new-workspace-entry",
                     popover,
                 ))
@@ -619,7 +619,8 @@ impl ZainoShell {
                         "new-lineup-options",
                         list.max_h(unit(220.)).overflow_y_scroll(),
                     ));
-                gpui::deferred(crate::ui::components::Popover("new-lineup-entry", popover))
+                crate::ui::layers::Layer::Popover
+                    .raise(crate::ui::components::Popover("new-lineup-entry", popover))
             });
             let context = div()
                 .relative()
@@ -803,8 +804,6 @@ impl ZainoShell {
                     &draft.model,
                     "Model ID (empty for Lineup default)",
                     &focus,
-                    window,
-                    cx,
                     move |text, _, cx| {
                         drop(shell.update(cx, |shell, cx| {
                             let draft = &mut shell.workspace_shell.new_session;
@@ -829,7 +828,8 @@ impl ZainoShell {
                     .w(unit(240.))
                     .p(unit(5.))
                     .child(field);
-                gpui::deferred(crate::ui::components::Popover("new-model-entry", popover))
+                crate::ui::layers::Layer::Popover
+                    .raise(crate::ui::components::Popover("new-model-entry", popover))
             });
             let model_control = div()
                 .relative()

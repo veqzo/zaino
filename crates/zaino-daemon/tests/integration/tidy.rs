@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::Context;
 use syn::visit::{self, Visit};
@@ -32,7 +33,7 @@ const DEPENDENCY_DIRECTIONS: [(&str, &[&str]); 5] = [
 const GPUI_REPOSITORY: &str = "https://github.com/zed-industries/gpui";
 const GPUI_REVISION: &str = "c267f389bcaee615f712d2dfcd9c6154471852d7";
 // The Git dependencies of that commit which reach Cargo.lock. Each is pinned upstream.
-const GPUI_GIT_DEPENDENCIES: [(&str, &str); 2] = [
+const GPUI_GIT_DEPENDENCIES: [(&str, &str); 3] = [
     (
         "https://github.com/Veykril/async-task",
         "e91a66cfe9fbdbebe189d86a30d7957cececdc71",
@@ -40,6 +41,10 @@ const GPUI_GIT_DEPENDENCIES: [(&str, &str); 2] = [
     (
         "https://github.com/zed-industries/font-kit",
         "94b0f28166665e8fd2f53ff6d268a14955c82269",
+    ),
+    (
+        "https://github.com/zed-industries/xim-rs.git",
+        "16f35a2c881b815a2b6cdfd6687988e84f8447d8",
     ),
 ];
 
@@ -218,6 +223,46 @@ fn desktop_and_runtime_dependencies_stay_at_the_edges() {
             ));
         }
     }
+}
+
+// GPUI runs headless on Linux without these features and opens no window. The Client's
+// dev-dependencies differ, so resolve the features that a shipped build gets.
+#[test]
+fn linux_client_build_keeps_the_display_features() -> anyhow::Result<()> {
+    let output = Command::new(env!("CARGO"))
+        .current_dir(workspace_root())
+        .args([
+            "tree",
+            "--locked",
+            "--package",
+            "zaino",
+            "--edges",
+            "no-dev",
+        ])
+        .args(["--target", "x86_64-unknown-linux-gnu"])
+        .args(["--prefix", "none", "--format", "{p}|{f}"])
+        .output()
+        .context("run cargo tree")?;
+    assert!(
+        output.status.success(),
+        "cargo tree: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let tree = String::from_utf8(output.stdout)?;
+    let features = tree
+        .lines()
+        .find(|line| line.starts_with("gpui_platform_linux "))
+        .and_then(|line| line.split('|').nth(1))
+        .context("gpui_platform_linux in the Linux Client")?
+        .split(',')
+        .collect::<BTreeSet<_>>();
+    for feature in ["wayland", "x11"] {
+        assert!(
+            features.contains(feature),
+            "the Linux Client lost the {feature} feature of gpui_platform"
+        );
+    }
+    Ok(())
 }
 
 #[test]

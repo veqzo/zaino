@@ -23,16 +23,29 @@ pub(crate) enum View {
     UsageSidebar,
     UsageTable,
     Notice,
+    OfflineBar,
     RightPanel,
     Settings,
     AgentConfig,
     EffectiveConfig,
     Orb,
     Thinking,
+    PulseRing,
+    PixelWave,
+    PixelBar,
+    Palette,
+    ContextMenu,
+    Toast,
+    Island,
+    TicketDetails,
+    PinDialog,
+    SyncPopover,
+    PackageDialog,
+    HoldDelete,
 }
 
 impl View {
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 29] = [
         Self::Shell,
         Self::Sidebar,
         Self::TabBar,
@@ -43,12 +56,25 @@ impl View {
         Self::UsageSidebar,
         Self::UsageTable,
         Self::Notice,
+        Self::OfflineBar,
         Self::RightPanel,
         Self::Settings,
         Self::AgentConfig,
         Self::EffectiveConfig,
         Self::Orb,
         Self::Thinking,
+        Self::PulseRing,
+        Self::PixelWave,
+        Self::PixelBar,
+        Self::Palette,
+        Self::ContextMenu,
+        Self::Toast,
+        Self::Island,
+        Self::TicketDetails,
+        Self::PinDialog,
+        Self::SyncPopover,
+        Self::PackageDialog,
+        Self::HoldDelete,
     ];
 
     pub(crate) const fn label(self) -> &'static str {
@@ -63,17 +89,31 @@ impl View {
             Self::UsageSidebar => "usage sidebar",
             Self::UsageTable => "usage table",
             Self::Notice => "usage notice",
+            Self::OfflineBar => "offline bar",
             Self::RightPanel => "right panel",
             Self::Settings => "settings",
             Self::AgentConfig => "agent config",
             Self::EffectiveConfig => "effective config",
             Self::Orb => "orb",
             Self::Thinking => "thinking",
+            Self::PulseRing => "pulse ring",
+            Self::PixelWave => "pixel wave",
+            Self::PixelBar => "pixel bar",
+            Self::Palette => "palette",
+            Self::ContextMenu => "context menu",
+            Self::Toast => "toast",
+            Self::Island => "island",
+            Self::TicketDetails => "ticket details",
+            Self::PinDialog => "pin dialog",
+            Self::SyncPopover => "sync popover",
+            Self::PackageDialog => "package dialog",
+            Self::HoldDelete => "hold delete",
         }
     }
 }
 
 thread_local! {
+    pub(crate) static MESSAGE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RENDERS: RefCell<BTreeMap<View, usize>> = const { RefCell::new(BTreeMap::new()) };
 }
 
@@ -85,6 +125,7 @@ pub(crate) fn record_render(view: View) {
 
 /// Clears every render counter. Call this after setup has settled.
 pub(crate) fn reset() {
+    MESSAGE_BYTES.set(0);
     RENDERS.with(|counts| counts.borrow_mut().clear());
 }
 

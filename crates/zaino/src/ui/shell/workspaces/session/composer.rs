@@ -167,8 +167,6 @@ impl ZainoShell {
                 .text_size(unit(13.0)),
             &draft.text,
             focus,
-            window,
-            cx,
             move |text, caret, _, cx| {
                 drop(change_shell.update(cx, |shell, cx| {
                     shell.edit_prompt(&change_id, text, caret, cx);
@@ -365,14 +363,16 @@ impl ZainoShell {
         caret: usize,
         cx: &mut Context<Self>,
     ) {
-        let fragment = {
+        let (fragment, resize) = {
             let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
                 return;
             };
+            let resize = !draft.suggestions.is_empty()
+                || draft.text.split('\n').take(5).count() != text.split('\n').take(5).count();
             draft.edit(text, caret);
-            draft.fragment.clone()
+            (draft.fragment.clone(), resize)
         };
-        cx.notify();
+        self.notify_composer(resize, cx);
         if let Some(query) = text[fragment.clone()].strip_prefix('/') {
             let Some(session) = self.workspace_shell.model.session(id) else {
                 return;
@@ -393,7 +393,7 @@ impl ZainoShell {
                 .collect();
             if let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) {
                 draft.suggestions = suggestions;
-                cx.notify();
+                self.notify_composer(true, cx);
             }
             return;
         }
@@ -431,7 +431,7 @@ impl ZainoShell {
                         .is_some_and(|handle| handle.id() == task_id)
                 {
                     draft.suggestions = reply.paths.into_iter().map(CompletionItem::Path).collect();
-                    cx.notify();
+                    shell.notify_composer(true, cx);
                 }
             }));
         })
@@ -457,7 +457,7 @@ impl ZainoShell {
         draft: &Draft,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<crate::ui::scrollbar::Scrollbars> {
+    ) -> Option<gpui::Deferred> {
         if draft.suggestions.is_empty() {
             return None;
         }
@@ -583,11 +583,13 @@ impl ZainoShell {
             .use_keyed_state("path-menu-scroll", cx, |_, _| gpui::ScrollHandle::new())
             .read(cx)
             .clone();
-        Some(crate::ui::scrollbar::scrollbars_for(
-            "path-menu",
-            crate::ui::scrollbar::ScrollSource::Handle(scroll.clone()),
-            crate::ui::components::Popover("completion-entry", menu.track_scroll(&scroll)),
-        ))
+        Some(
+            crate::ui::layers::Layer::Popover.raise(crate::ui::scrollbar::scrollbars_for(
+                "path-menu",
+                crate::ui::scrollbar::ScrollSource::Handle(scroll.clone()),
+                crate::ui::components::Popover("completion-entry", menu.track_scroll(&scroll)),
+            )),
+        )
     }
 
     fn send_prompt(&mut self, id: &str, cx: &mut Context<Self>) {

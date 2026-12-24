@@ -49,6 +49,7 @@ impl PulseRing {
 
 impl Render for PulseRing {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::PulseRing);
         self.ensure_observers(window, cx);
         let dot = div().size(unit(DOT_DIAMETER)).rounded_full().bg(self.color);
 

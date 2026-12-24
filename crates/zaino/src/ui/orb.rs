@@ -94,9 +94,9 @@ impl Orb {
     }
 
     /// Tells the orb whether the Lineups page is visible.
-    pub(crate) fn set_page_visible(&mut self, visible: bool) {
+    pub(crate) fn set_page_visible(&mut self, visible: bool) -> bool {
         if self.page_visible == visible {
-            return;
+            return false;
         }
         self.page_visible = visible;
         if !visible {
@@ -104,6 +104,7 @@ impl Orb {
             self.previous_roles = None;
             self.sweep_start = None;
         }
+        true
     }
 
     fn ensure_observers(&mut self, window: &mut Window, cx: &mut Context<Self>) {

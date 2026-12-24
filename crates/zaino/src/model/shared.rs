@@ -43,6 +43,10 @@ impl<T: PartialEq> Shared<T> {
     pub(crate) fn replace(&mut self, value: T) {
         self.value = Arc::new(value);
     }
+
+    pub(crate) fn arc(&self) -> Arc<T> {
+        Arc::clone(&self.value)
+    }
 }
 
 impl<T> Deref for Shared<T> {

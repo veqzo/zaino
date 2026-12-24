@@ -1,7 +1,9 @@
 //! GPUI desktop UI for the Phase 1 Zaino Client (`DESIGN.md` §1–§8, §15.1).
 
+pub(crate) mod animation_slot;
 pub(crate) mod components;
 pub mod hold_delete;
+pub(crate) mod layers;
 pub(crate) mod orb;
 pub(crate) mod progress_pill;
 #[cfg(all(test, debug_assertions))]

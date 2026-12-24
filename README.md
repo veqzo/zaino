@@ -26,6 +26,24 @@ Restart the Client. Select a row in **Settings → Daemon** to use that
 Daemon's Workspaces, Sessions and Agent config. **Reconnect** retries
 one connection. Use an SSH host alias for options such as a custom port.
 
+## Build the Linux Client
+
+The Client (`cargo build --release --locked -p zaino`) needs a C compiler,
+`pkg-config` and the development files of fontconfig, FreeType, XCB and XKB.
+On Debian and Ubuntu:
+
+```sh
+sudo apt-get install build-essential pkg-config libfontconfig-dev \
+  libfreetype-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+```
+
+To run it, install `libxkbcommon0`, `libxkbcommon-x11-0` and a Vulkan driver
+(`mesa-vulkan-drivers` or the driver of your GPU). Wayland also needs
+`libwayland-client0`. The Client uses Wayland when
+`WAYLAND_DISPLAY` is set, and X11 when `DISPLAY` is set.
+
+The Daemon needs none of these libraries.
+
 ## License
 
 Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option.

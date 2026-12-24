@@ -2361,8 +2361,13 @@ impl Fixture {
             timestamp_ms: 0,
             event,
         };
-        // As in the Daemon, live events must also be available on a later subscription.
-        self.client.record_session_event(envelope.clone());
+        // Events received without a tab must be available on the next subscription.
+        // Open-tab tests control the recorded history separately from live updates.
+        if !self.root_shell.read_with(&self.view, |shell, _| {
+            shell.workspace_shell.model.has_session_tab(session_id)
+        }) {
+            self.client.record_session_event(envelope.clone());
+        }
         self.client
             .emit_notification(crate::daemon_client::DaemonNotification::SessionEvent(
                 envelope,

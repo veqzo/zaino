@@ -83,12 +83,20 @@ cached GPUI view, so it renders only when it changes:
 | Sidebar | `SidebarModel`, Workspaces and usage models |
 | Settings, Agent config, Effective config | Its own page view |
 | Skill packages page and its dialog | `SkillPackagesPage`, which owns the package model and the dialog focus |
-| Lineups, usage, usage notice, offline bar, right panel | A snapshot that the view copies from the shell |
-| Tab bar, messages, composer | The shell |
-| Search palette, menus, dialogs, popovers, toast, island | The shell |
+| Command palette | Its own view; it lists Sessions from the Workspaces model |
+| Context menu, Ticket pin dialog, toast | Its own view |
+| Lineups, usage, usage notice, right panel, sync popover, Ticket details | A model that the shell publishes for that view |
+| Offline bar | The Daemon list, which reads each connection model |
+| Tab bar, messages, composer, Session island | The shell |
 
-Views with state in the shell observe the shell or get an explicit notify.
-Moving that state out of the shell is open work (#309).
+A view that observes a model never observes or reads the shell. It keeps a weak
+handle to the shell only to send actions. A click listener that makes the shell
+change the same view updates the shell through that handle, not through
+`cx.listener`, which would hold the view.
+
+The Session timelines, their event subscriptions and the drafts are in the shell.
+The tab bar, messages, composer and island read them there. Moving them needs a
+decision on the owner of the Session streams (#309).
 
 The shared models (`model/shared.rs`) hold the connection, Workspaces and
 Sessions, usage, Lineups, the sync badge and the Client settings. The owner

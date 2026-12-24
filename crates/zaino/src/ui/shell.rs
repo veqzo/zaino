@@ -332,7 +332,7 @@ impl ZainoShell {
         };
         let shell_observer = cx.observe_self(|shell, cx| {
             shell.shell_view.update(cx, |_, cx| cx.notify());
-            shell.notify_open_overlays(cx);
+            shell.notify_island(cx);
         });
         let sidebar_focus = SidebarFocus::new(cx);
         let shell_weak = cx.weak_entity();
@@ -1569,12 +1569,6 @@ impl ZainoShell {
         self.publish_sync_popover(cx);
         window.focus(&self.sidebar_focus.sync_row, cx);
         cx.notify();
-    }
-
-    /// A shell change can change what an open overlay shows, such as a new list.
-    /// Each overlay is a cached view, so the change must reach it.
-    fn notify_open_overlays(&self, cx: &mut Context<Self>) {
-        self.notify_island(cx);
     }
 }
 

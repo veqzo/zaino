@@ -270,7 +270,7 @@ impl ZainoShell {
             session.progress.as_ref(),
             session.state,
             &title,
-            crate::model::progress::now_epoch_ms(),
+            self.clock.read(cx).millis(now),
             self.show_github_tickets(cx),
         );
         let animate = motion_enabled(window, cx);
@@ -281,6 +281,13 @@ impl ZainoShell {
         let pill = progress_pill::render_progress_pill(
             &view,
             &self.workspace_shell.sessions.progress_pill,
+            &crate::ui::relative_clock::TicketTime(
+                self.clock.clone(),
+                session
+                    .progress
+                    .as_ref()
+                    .and_then(|p| p.github.last_updated_ms),
+            ),
             &self.fonts,
             now,
             window,

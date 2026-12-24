@@ -81,6 +81,16 @@ impl SyncViewModel {
         }
     }
 
+    pub(crate) fn next_change(&self, now: Instant) -> Option<Instant> {
+        let last = self.last_synced?;
+        let age = now.saturating_duration_since(last);
+        if age >= CLEAN_LABEL_MAX_AGE || !matches!(self.badge_at(now), SyncBadge::Clean { .. }) {
+            return None;
+        }
+        let unit = if age.as_secs() < 3600 { 60 } else { 3600 };
+        Some(last + Duration::from_secs((age.as_secs() / unit + 1) * unit))
+    }
+
     /// Returns the badge at a fixed instant for deterministic tests and label ageing.
     pub fn badge_at(&self, now: Instant) -> SyncBadge {
         if self.running {
@@ -550,6 +560,7 @@ mod tests {
         let mut model = SyncViewModel::new();
         model.apply_status(status(true, Some("remote"), false));
         model.last_synced = Some(now.checked_sub(Duration::from_secs(10)).expect("sub"));
+        assert_eq!(model.next_change(now), Some(now + Duration::from_secs(50)));
         assert!(
             matches!(model.badge_at(now), SyncBadge::Clean { label } if label == "Synced just now")
         );
@@ -560,6 +571,8 @@ mod tests {
         );
 
         model.last_synced = Some(now.checked_sub(Duration::from_hours(3)).expect("sub"));
+        assert_eq!(model.next_change(now), Some(now + Duration::from_hours(1)));
+        assert_eq!(model.next_change(now + Duration::from_hours(21)), None);
         assert!(
             matches!(model.badge_at(now), SyncBadge::Clean { label } if label == "Synced 3 h ago")
         );

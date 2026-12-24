@@ -656,7 +656,7 @@ fn capture_client_views() -> anyhow::Result<()> {
     shot("252-offline-notice", &|s, _, cx| {
         s.edit_prompt(&session, "", 0, cx);
         s.ui_toast = None;
-        s.connection = crate::model::ConnectionState::Offline {
+        *s.connection = crate::model::ConnectionState::Offline {
             reason: "connection closed".into(),
         };
     })?;

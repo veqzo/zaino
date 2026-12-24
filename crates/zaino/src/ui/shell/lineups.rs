@@ -33,16 +33,11 @@ const CELL_HEIGHT: f32 = 30.0;
 const SWITCH_PADDING: f32 = 3.0;
 const HIGHLIGHT_DURATION: Duration = Duration::from_millis(240);
 
-struct DaemonLineups {
-    label: String,
-    client: Arc<dyn DaemonClient>,
-    status: Option<LineupListResult>,
-    load_error: Option<String>,
-    activation_error: Option<String>,
-}
+use crate::model::shared::DaemonLineups;
 
 pub(super) struct Lineups {
-    daemons: Vec<DaemonLineups>,
+    pub(super) daemons: crate::model::shared::Shared<Vec<DaemonLineups>>,
+    clients: Vec<Arc<dyn DaemonClient>>,
     task: Option<gpui::Task<()>>,
     refresh_pending: bool,
     choice: Option<String>,
@@ -54,7 +49,8 @@ pub(super) struct Lineups {
 impl Lineups {
     pub(super) fn new(cx: &mut Context<ZainoShell>) -> Self {
         Self {
-            daemons: Vec::new(),
+            daemons: crate::model::shared::Shared::default(),
+            clients: Vec::new(),
             task: None,
             refresh_pending: false,
             choice: None,
@@ -109,16 +105,18 @@ impl Lineups {
     }
 
     pub(super) fn set_daemons(&mut self, daemons: Vec<(String, Arc<dyn DaemonClient>)>) {
-        self.daemons = daemons
-            .into_iter()
-            .map(|(label, client)| DaemonLineups {
-                label,
-                client,
-                status: None,
-                load_error: None,
-                activation_error: None,
-            })
-            .collect();
+        self.clients = daemons.iter().map(|(_, client)| client.clone()).collect();
+        self.daemons.replace(
+            daemons
+                .into_iter()
+                .map(|(label, _)| DaemonLineups {
+                    label,
+                    status: None,
+                    load_error: None,
+                    activation_error: None,
+                })
+                .collect(),
+        );
         self.task = None;
         self.refresh_pending = false;
         self.choice = None;
@@ -141,15 +139,11 @@ impl ZainoShell {
         if switching {
             lineups.choice.clone_from(&target);
             lineups.role = None;
-            for daemon in &mut lineups.daemons {
+            for daemon in lineups.daemons.iter_mut() {
                 daemon.activation_error = None;
             }
         }
-        let clients: Vec<_> = lineups
-            .daemons
-            .iter()
-            .map(|daemon| daemon.client.clone())
-            .collect();
+        let clients = lineups.clients.clone();
         let request = self.tokio_rt.spawn(async move {
             join_all(clients.iter().map(|client| async {
                 if let Some(id) = &target {
@@ -189,7 +183,7 @@ impl ZainoShell {
                         }
                     }
                 } else {
-                    for daemon in &mut lineups.daemons {
+                    for daemon in lineups.daemons.iter_mut() {
                         daemon.load_error = Some("Lineup request stopped".into());
                     }
                 }

@@ -6,10 +6,11 @@
 
 use std::sync::Arc;
 
-use gpui::{App, AppContext as _, Bounds, Size, WindowBounds, WindowOptions, px};
+use gpui::{App, AppContext as _, Bounds, Size, WindowBounds, WindowOptions, point, px};
 use zaino::assets::{BundledFonts, ZainoAssets, register_bundled_fonts};
 use zaino::theme::layout;
 use zaino::ui::ZainoShell;
+use zaino::ui::shell::window_fit;
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -40,20 +41,27 @@ fn main() -> anyhow::Result<()> {
                 return;
             };
             let rt = Arc::clone(&tokio_rt);
-            let bounds = Bounds::centered(
-                None,
-                Size::new(
-                    px(layout::WINDOW_DEFAULT_WIDTH),
-                    px(layout::WINDOW_DEFAULT_HEIGHT),
-                ),
-                cx,
+            let default_size = Size::new(
+                px(layout::WINDOW_DEFAULT_WIDTH),
+                px(layout::WINDOW_DEFAULT_HEIGHT),
             );
+            let min_size = Size::new(px(layout::WINDOW_MIN_WIDTH), px(layout::WINDOW_MIN_HEIGHT));
+            let display = cx.primary_display();
+            let display_id = display.as_ref().map(|display| display.id());
+            let work_area = display.map_or_else(
+                || Bounds::new(point(px(0.0), px(0.0)), default_size),
+                |display| display.visible_bounds(),
+            );
+            let fit = window_fit(work_area, default_size, min_size);
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(Size::new(
-                    px(layout::WINDOW_MIN_WIDTH),
-                    px(layout::WINDOW_MIN_HEIGHT),
-                )),
+                window_bounds: Some(WindowBounds::Windowed(fit.bounds)),
+                // The minimum size follows the current display work area. GPUI
+                // scales a fixed minimum with the display factor, so a minimum
+                // fitted at 100 % would block shrinking the window after a scale
+                // increase. The shell enforces the fitted minimum on every
+                // bounds change instead.
+                window_min_size: None,
+                display_id,
                 ..zaino::ui::title_bar::window_options()
             };
 

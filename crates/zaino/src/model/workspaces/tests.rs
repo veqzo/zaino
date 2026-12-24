@@ -200,3 +200,22 @@ async fn sessions_in_orders_daemon_sessions_by_id_number() {
     let expected: Vec<_> = (1..=10).map(|n| format!("sess-{n}")).collect();
     assert_eq!(ids, expected);
 }
+
+#[gpui::test]
+fn workspace_notifications(app: &mut gpui::TestAppContext) {
+    let mut changed = Workspaces::default();
+    let mut snapshot = WorkspaceSnapshot::default();
+    snapshot.workspaces.push(OwnedByDaemon {
+        daemon: DaemonId::default(),
+        value: WorkspaceDto {
+            id: "a".into(),
+            path: "/a".into(),
+            name: "a".into(),
+            branch: None,
+            created_at_ms: 0,
+            managed_worktree: false,
+        },
+    });
+    assert!(changed.apply(snapshot));
+    crate::model::shared::assert_notifications(app, &changed);
+}

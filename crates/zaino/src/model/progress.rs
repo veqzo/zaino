@@ -544,6 +544,17 @@ pub(crate) fn relative_time(updated_ms: u64, now_ms: u64) -> String {
     }
 }
 
+pub(crate) fn next_relative_change(updated: u64, now: u64) -> Option<std::time::Duration> {
+    let age = now.saturating_sub(updated);
+    let unit = match age {
+        0..3_600_000 => 60_000,
+        3_600_000..86_400_000 => 3_600_000,
+        _ => 86_400_000,
+    };
+    let next = updated.checked_add(age - age % unit)?.checked_add(unit)?;
+    Some(std::time::Duration::from_millis(next - now))
+}
+
 /// Formats the current wall-clock time in Unix milliseconds.
 pub(crate) fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()

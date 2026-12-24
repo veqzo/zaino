@@ -443,7 +443,7 @@ pub(crate) struct SettingsSnapshot {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SettingsViewModel {
     pub(crate) show_github_tickets: Option<bool>,
-    client: ClientSettings,
+    pub(crate) client: super::shared::Shared<ClientSettings>,
     daemon: Option<DaemonStatusResult>,
     sync: Option<SyncStatusResult>,
     machine: String,
@@ -460,19 +460,18 @@ pub(crate) struct SettingsViewModel {
 impl SettingsViewModel {
     /// Creates a model from already loaded per-device settings.
     pub fn new(client: ClientSettings) -> Self {
-        Self {
-            client,
-            ..Self::default()
-        }
+        let mut model = Self::default();
+        model.set_client_settings(client);
+        model
     }
 
     /// Replaces the per-device Client settings.
     pub fn set_client_settings(&mut self, client: ClientSettings) {
-        self.client = client;
+        self.client.replace(client);
     }
 
     /// Returns the per-device Client settings.
-    pub const fn client_settings(&self) -> &ClientSettings {
+    pub fn client_settings(&self) -> &ClientSettings {
         &self.client
     }
 
@@ -849,7 +848,7 @@ impl SettingsViewModel {
     }
 
     /// Returns the editor preset.
-    pub const fn editor_preset(&self) -> EditorPreset {
+    pub fn editor_preset(&self) -> EditorPreset {
         self.client.editor_preset
     }
 
@@ -859,12 +858,12 @@ impl SettingsViewModel {
     }
 
     /// Returns the Reduce motion preference.
-    pub const fn reduce_motion(&self) -> bool {
+    pub fn reduce_motion(&self) -> bool {
         self.client.reduce_motion
     }
 
     /// Returns whether sidebar Session rows show the Session Progress line.
-    pub const fn show_session_progress_in_sidebar(&self) -> bool {
+    pub fn show_session_progress_in_sidebar(&self) -> bool {
         self.client.show_session_progress_in_sidebar
     }
 }

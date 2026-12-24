@@ -24,8 +24,9 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AppContext as _, Bounds, Context, FocusHandle, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Pixels, Render, Size, StatefulInteractiveElement as _,
+    Styled as _, Window, div, point, px,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
@@ -69,7 +70,88 @@ enum Launch {
     AfterRestart(Option<ManagedDaemonProcess>),
 }
 
+/// Initial window bounds and minimum size fitted to a display work area.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowFit {
+    /// Initial window bounds, centred in the work area.
+    pub bounds: Bounds<Pixels>,
+    /// Minimum window size, capped to the work area.
+    pub min_size: Size<Pixels>,
+}
+
+/// Fits the first window bounds and the minimum size into a screen work area.
+///
+/// On a large work area the initial bounds keep `default_size` and are centred
+/// in the work area. On a smaller work area both the initial size and the
+/// minimum size cap at the work area, so the window fits and can still be
+/// resized down to the fit. `work_area` is the display's visible bounds in
+/// logical pixels (the work area without the taskbar or dock).
+pub fn window_fit(
+    work_area: Bounds<Pixels>,
+    default_size: Size<Pixels>,
+    min_size: Size<Pixels>,
+) -> WindowFit {
+    let work_size = work_area_size(work_area);
+    let initial_size = Size::new(
+        default_size.width.clamp(px(0.0), work_size.width),
+        default_size.height.clamp(px(0.0), work_size.height),
+    );
+    WindowFit {
+        bounds: Bounds::centered_at(work_area.center(), initial_size),
+        min_size: min_size_within(work_size, min_size),
+    }
+}
+
+/// Fits window bounds into the current work area and between the minimum size
+/// and the work area.
+///
+/// The origin stays put unless the size changes or `clamp_origin` is true. A
+/// display scale change can move the suggested frame outside the new work area
+/// even when its size fits, so the caller clamps the origin there. On Windows
+/// the bounds are the visible frame, matching `PlatformDisplay::visible_bounds`.
+pub(crate) fn fit_window_bounds(
+    bounds: Bounds<Pixels>,
+    work_area: Bounds<Pixels>,
+    min_size: Size<Pixels>,
+    clamp_origin: bool,
+) -> Bounds<Pixels> {
+    let work_size = work_area_size(work_area);
+    let minimum = min_size_within(work_size, min_size);
+    let width = bounds.size.width.clamp(minimum.width, work_size.width);
+    let height = bounds.size.height.clamp(minimum.height, work_size.height);
+    let size_changed = width != bounds.size.width || height != bounds.size.height;
+    let origin = if size_changed || clamp_origin {
+        let max_x = work_area.origin.x + (work_size.width - width);
+        let max_y = work_area.origin.y + (work_size.height - height);
+        point(
+            bounds.origin.x.clamp(work_area.origin.x, max_x),
+            bounds.origin.y.clamp(work_area.origin.y, max_y),
+        )
+    } else {
+        bounds.origin
+    };
+    Bounds::new(origin, Size::new(width, height))
+}
+
+fn work_area_size(work_area: Bounds<Pixels>) -> Size<Pixels> {
+    Size::new(
+        work_area.size.width.max(px(0.0)),
+        work_area.size.height.max(px(0.0)),
+    )
+}
+
+fn min_size_within(work_size: Size<Pixels>, min_size: Size<Pixels>) -> Size<Pixels> {
+    Size::new(
+        min_size.width.max(px(0.0)).min(work_size.width),
+        min_size.height.max(px(0.0)).min(work_size.height),
+    )
+}
+
 /// Root GPUI view owning shell state, daemon connection, and keyboard focus.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent lifecycle flags of the root view, not one state machine"
+)]
 pub struct ZainoShell {
     tokio_rt: Arc<Runtime>,
     fonts: FontFamilies,
@@ -85,7 +167,7 @@ pub struct ZainoShell {
         std::collections::BTreeMap<String, gpui::Entity<crate::ui::sync_row::PulseRing>>,
     lineups: lineups::Lineups,
     usage: usage::UsageView,
-    connection: ConnectionState,
+    connection: crate::model::shared::Shared<ConnectionState>,
     client: Option<Arc<dyn DaemonClient>>,
     managed_daemon: Option<ManagedDaemonProcess>,
     ssh: Option<crate::daemon_client::ws::SshProcess>,
@@ -106,8 +188,12 @@ pub struct ZainoShell {
     retry_focus_pending: bool,
     mode_highlight: SlidingHighlight,
     sync: SyncViewModel,
+    clock: gpui::Entity<super::relative_clock::RelativeClock>,
     sync_pulse: gpui::Entity<PulseRing>,
     applied_scale: crate::model::settings::UiScale,
+    fit_window_to_work_area: bool,
+    window_fit_observer: Option<gpui::Subscription>,
+    window_scale_factor: Option<f32>,
     settings_page: gpui::Entity<SettingsPage>,
     settings_subscription: Option<gpui::Subscription>,
     effective_subscription: Option<gpui::Subscription>,
@@ -137,6 +223,7 @@ impl ZainoShell {
         let mut shell = Self::build(tokio_rt, fonts, settings_page, cx);
         shell.state.navigate(NavRoute::Workspace);
         shell.workspace_shell.path = tabs_path;
+        shell.fit_window_to_work_area = true;
         shell.set_remotes(Vec::new(), cx);
         shell.start_daemon_connection(Launch::Fresh, cx);
         shell
@@ -180,6 +267,12 @@ impl ZainoShell {
             EffectiveConfigView::new(Arc::clone(&tokio_rt), fonts.clone(), reduce_motion, cx)
         });
         let pixel_wave = cx.new(|_| PixelWave::new());
+        let clock = cx.new(super::relative_clock::RelativeClock::new);
+        cx.observe(&clock, |shell, _, cx| {
+            shell.refresh_sync_state(cx);
+            cx.notify();
+        })
+        .detach();
         let mut shell = Self {
             tokio_rt,
             fonts,
@@ -197,7 +290,7 @@ impl ZainoShell {
             sidebar_pulses: std::collections::BTreeMap::new(),
             lineups: lineups::Lineups::new(cx),
             usage: usage::UsageView::default(),
-            connection: ConnectionState::Connecting,
+            connection: crate::model::shared::Shared::default(),
             client: None,
             managed_daemon: None,
             ssh: None,
@@ -222,8 +315,12 @@ impl ZainoShell {
                 cx.background_executor().now(),
             ),
             sync: SyncViewModel::new(),
+            clock,
             sync_pulse,
             applied_scale: crate::model::settings::UiScale::default(),
+            fit_window_to_work_area: false,
+            window_fit_observer: None,
+            window_scale_factor: None,
             settings_page,
             settings_subscription: None,
             effective_subscription: None,
@@ -240,6 +337,8 @@ impl ZainoShell {
             pixel_wave,
             wave_visibility: None,
         };
+        shell.publish_models(cx);
+        cx.observe_self(Self::publish_models).detach();
         let subscription = cx.subscribe(
             &shell.settings_page,
             |shell, _page, event, cx| match event {
@@ -404,12 +503,13 @@ impl ZainoShell {
         if self.state.route == NavRoute::SkillPackages {
             self.reload_skill_packages(cx);
         }
-        if self.state.route == NavRoute::Lineups || self.usage.supported {
+        if self.state.route == NavRoute::Lineups || self.usage.observed.is_some() {
             self.update_lineups(None, cx);
         }
         // `connect` takes ownership, so this consumes the last reference.
         self.settings_page
             .update(cx, |page, cx| page.connect(client, cx));
+        self.publish_models(cx);
     }
 
     fn listen_for_daemon_notifications(&self, cx: &mut Context<Self>) {
@@ -449,7 +549,10 @@ impl ZainoShell {
                                 return;
                             }
                             let was_connected = shell.connection.is_connected();
-                            shell.connection.apply_notification(&notification);
+                            if matches!(&notification, DaemonNotification::ConnectionClosed { .. })
+                            {
+                                shell.connection.apply_notification(&notification);
+                            }
                             if was_connected
                                 && shell.skill_packages.apply_notification(&notification)
                             {
@@ -522,7 +625,7 @@ impl ZainoShell {
                             }
                             if shell.connection.is_connected()
                                 && (shell.state.route == NavRoute::Lineups
-                                    || shell.usage.supported
+                                    || shell.usage.observed.is_some()
                                     || shell.creating_session())
                             {
                                 match &notification {
@@ -564,9 +667,19 @@ impl ZainoShell {
         .detach();
     }
 
+    fn publish_models(&mut self, cx: &mut Context<Self>) {
+        self.state.sync.publish(cx);
+        self.connection.publish(cx);
+        self.workspace_shell.model.publish(cx);
+        self.lineups.daemons.publish(cx);
+        self.usage.observed.publish(cx);
+    }
+
     fn refresh_sync_state(&mut self, cx: &mut Context<Self>) {
-        self.state.sync = self.sync.badge_at(cx.background_executor().now());
-        let syncing = matches!(self.state.sync, SyncBadge::Syncing);
+        self.state
+            .sync
+            .replace(self.sync.badge_at(cx.background_executor().now()));
+        let syncing = matches!(*self.state.sync, SyncBadge::Syncing);
         self.sync_pulse.update(cx, |pulse, cx| {
             pulse.configure(syncing, colors::SUCCESS, cx);
         });
@@ -1009,7 +1122,7 @@ impl ZainoShell {
         now: Instant,
     ) -> gpui::Div {
         let usage_notice = self.render_usage_notice(window, cx);
-        let content = match &self.connection {
+        let content = match &*self.connection {
             ConnectionState::Connecting | ConnectionState::Retrying => div()
                 .size_full()
                 .flex()
@@ -1281,6 +1394,8 @@ impl ZainoShell {
         if !self.show_github_tickets(cx) || !has_binding {
             return;
         }
+        self.clock
+            .update(cx, |clock, cx| clock.resume(cx.background_executor().now()));
         self.ticket_details
             .open(session_id, anchor, position, window, cx);
         cx.notify();
@@ -1456,10 +1571,37 @@ impl Drop for ZainoShell {
     }
 }
 
+impl ZainoShell {
+    fn fit_window_to_work_area(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_fullscreen() || window.is_maximized() {
+            return;
+        }
+        let Some(display) = window.display(cx) else {
+            return;
+        };
+        let work_area = display.visible_bounds();
+        let scale_factor = window.scale_factor();
+        let scale_changed = self.window_scale_factor.replace(scale_factor) != Some(scale_factor);
+        let min_size = Size::new(px(layout::WINDOW_MIN_WIDTH), px(layout::WINDOW_MIN_HEIGHT)); // fixed-px: window bounds are not UI-scaled
+        let bounds = fit_window_bounds(window.bounds(), work_area, min_size, scale_changed);
+        if bounds != window.bounds() {
+            window.set_bounds(bounds, None);
+        }
+    }
+}
+
 impl Render for ZainoShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::ui::count_render!(crate::ui::redraw_budget::View::Shell);
+        if self.fit_window_to_work_area && self.window_fit_observer.is_none() {
+            self.window_scale_factor = Some(window.scale_factor());
+            self.window_fit_observer =
+                Some(cx.observe_window_bounds(window, |shell, window, cx| {
+                    shell.fit_window_to_work_area(window, cx);
+                }));
+        }
         if let Some(remote) = &self.selected_remote {
+            self.clock.update(cx, |clock, _| clock.hide());
             return div().size_full().child(remote.clone()).into_any_element();
         }
         // Keep shell shortcuts reachable at startup and after the focused control disappears.
@@ -1505,8 +1647,16 @@ impl Render for ZainoShell {
         }
         if self.wave_visibility.is_none() {
             let wave = self.pixel_wave.downgrade();
+            let owner = cx.weak_entity();
             self.wave_visibility = Some(window.observe_window_visibility(
                 move |visibility, _window, cx| {
+                    drop(owner.update(cx, |shell, cx| {
+                        if visibility.is_visible() {
+                            cx.notify();
+                        } else {
+                            shell.clock.update(cx, |clock, _| clock.hide());
+                        }
+                    }));
                     drop(wave.update(cx, |wave, cx| {
                         wave.set_visible(visibility.is_visible(), cx);
                     }));
@@ -1519,7 +1669,11 @@ impl Render for ZainoShell {
         });
 
         let now = cx.background_executor().now();
-
+        let now_ms = self.clock.read(cx).millis(now);
+        if matches!(*self.state.sync, SyncBadge::Clean { .. }) && !self.clock.read(cx).visible {
+            self.refresh_sync_state(cx);
+            self.state.sync.publish(cx);
+        }
         self.state.drift_count = self.files_view.read(cx).drift_count();
         let editor = self.settings_page.read(cx).editor();
         self.files_view.update(cx, |view, _| {
@@ -1592,8 +1746,19 @@ impl Render for ZainoShell {
         };
         let palette = self.render_palette(window, cx, now);
         let context_menu = self.render_context_menu(window, cx);
-        let ticket_details =
-            self.render_ticket_details_overlay(window, cx, crate::model::progress::now_epoch_ms());
+        let ticket_details = self.render_ticket_details_overlay(window, cx, now_ms);
+        let updated = ticket_details
+            .as_ref()
+            .and_then(|_| self.ticket_details.target())
+            .and_then(|(_, id, _, _)| self.workspace_shell.model.session(id))
+            .and_then(|session| session.progress.as_ref()?.github.last_updated_ms);
+        self.clock.update(cx, |clock, cx| {
+            if window_visible {
+                clock.show(now, self.sync.next_change(now), updated, cx);
+            } else {
+                clock.hide();
+            }
+        });
         let hold_delete_dialog = self
             .hold_delete_dialog
             .clone()
@@ -1714,3 +1879,7 @@ fn mode_switch_cell(
     }
     cell
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/window_fit.rs"]
+mod window_fit_tests;

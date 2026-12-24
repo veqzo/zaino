@@ -88,13 +88,8 @@ enum RefreshState {
 }
 
 #[derive(Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the view tracks independent loading, visibility and pin flags"
-)]
 pub(super) struct UsageView {
-    pub(super) supported: bool,
-    observed: UsageGetResult,
+    pub(super) observed: crate::model::shared::Shared<Option<UsageGetResult>>,
     period: Period,
     hidden: BTreeSet<HarnessKind>,
     pub(super) pins_open: bool,
@@ -208,16 +203,18 @@ impl UsageView {
     }
 
     pub(super) fn set_supported(&mut self, supported: bool) {
+        self.observed
+            .replace(supported.then(UsageGetResult::default));
         *self = Self {
-            supported,
             period: self.period,
+            observed: std::mem::take(&mut self.observed),
             hidden: std::mem::take(&mut self.hidden),
             ..Self::default()
         };
     }
 
     fn snapshot(&self, harness: HarnessKind) -> Option<&UsageSnapshot> {
-        self.observed.harnesses.get(harness.as_str())
+        self.observed.as_ref()?.harnesses.get(harness.as_str())
     }
 
     fn windows(&self, harness: HarnessKind) -> &[UsageWindowDto] {
@@ -239,7 +236,7 @@ impl UsageView {
 
 impl ZainoShell {
     pub(super) fn load_usage(&mut self, refresh: Option<HarnessKind>, cx: &mut Context<Self>) {
-        if !self.usage.supported {
+        if self.usage.observed.is_none() {
             return;
         }
         if self.usage.task.is_some() {
@@ -272,7 +269,7 @@ impl ZainoShell {
                     };
                 }
                 if let Some(observed) = response {
-                    usage.observed = observed;
+                    usage.observed.replace(Some(observed));
                 }
                 if std::mem::take(&mut usage.pending) {
                     shell.load_usage(None, cx);
@@ -297,7 +294,7 @@ impl ZainoShell {
         cx: &mut Context<Self>,
         _now: Instant,
     ) -> Option<Div> {
-        if !self.usage.supported {
+        if self.usage.observed.is_none() {
             return None;
         }
         crate::ui::count_render!(crate::ui::redraw_budget::View::UsageSidebar);
@@ -489,7 +486,7 @@ impl ZainoShell {
         cx: &mut Context<Self>,
         now: Instant,
     ) -> Option<Div> {
-        if !self.usage.supported {
+        if self.usage.observed.is_none() {
             return None;
         }
         crate::ui::count_render!(crate::ui::redraw_budget::View::UsageTable);

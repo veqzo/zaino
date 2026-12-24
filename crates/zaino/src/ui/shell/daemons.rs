@@ -17,7 +17,7 @@ impl ZainoShell {
         if self.connection.is_offline() {
             self.retry_daemon(cx);
         } else if self.connection.is_connected() && !self.quitting {
-            self.connection = ConnectionState::Retrying;
+            *self.connection = ConnectionState::Retrying;
             self.workspace_shell.watch = None;
             self.reset_session_streams();
             self.client = None;
@@ -86,11 +86,20 @@ impl ZainoShell {
             pages.push(peer.read(cx).settings_page.clone());
             self.remotes.push(peer);
         }
+        let sources = self
+            .connection
+            .entity
+            .iter()
+            .chain(
+                self.remotes
+                    .iter()
+                    .filter_map(|peer| peer.read(cx).connection.entity.as_ref()),
+            )
+            .cloned()
+            .collect::<Vec<_>>();
         let connections = cx.new(|cx| {
-            for (_, shell) in &rows {
-                if let Some(shell) = shell.upgrade() {
-                    cx.observe(&shell, |_, _, cx| cx.notify()).detach();
-                }
+            for source in sources {
+                cx.observe(&source, |_, _, cx| cx.notify()).detach();
             }
             Connections { rows, selected: 0 }
         });
@@ -122,7 +131,10 @@ impl Connections {
             return;
         };
         if let Some(old) = self.rows[self.selected].1.upgrade() {
-            old.update(cx, |shell, _| shell.focus_lost = None);
+            old.update(cx, |shell, cx| {
+                shell.focus_lost = None;
+                shell.clock.update(cx, |clock, _| clock.hide());
+            });
         }
         target.update(cx, |shell, cx| {
             shell.state.navigate(NavRoute::Settings);
@@ -144,7 +156,7 @@ impl Render for Connections {
         let mut list = div().flex().flex_col().gap(unit(4.0)).text_size(unit(13.0));
         for (index, (label, peer)) in self.rows.iter().enumerate() {
             let Some(peer) = peer.upgrade() else { continue };
-            let state = &peer.read(cx).connection;
+            let state = &*peer.read(cx).connection;
             let status = match state {
                 ConnectionState::Connected { .. } => "Connected".to_owned(),
                 ConnectionState::Offline { reason } => format!("Offline · {reason}"),
@@ -250,7 +262,7 @@ mod tests {
             let local = root.read(cx);
             assert!(local.connection.is_connected());
             assert_eq!(
-                local.remotes[0].read(cx).connection,
+                *local.remotes[0].read(cx).connection,
                 ConnectionState::Retrying
             );
         });
@@ -409,12 +421,12 @@ mod tests {
         let peer = view.update(|_, cx| root.read(cx).remotes[0].clone());
         let connected = peer.update(view, |shell, cx| {
             cx.notify();
-            std::mem::replace(&mut shell.connection, ConnectionState::Retrying)
+            std::mem::replace(&mut *shell.connection, ConnectionState::Retrying)
         });
         view.run_until_parked_with_frame();
         assert!(view.drawn_bounds("settings-github-tickets-1").is_none());
         peer.update(view, |shell, cx| {
-            shell.connection = connected;
+            *shell.connection = connected;
             cx.notify();
         });
         view.run_until_parked_with_frame();

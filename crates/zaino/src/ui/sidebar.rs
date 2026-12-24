@@ -85,6 +85,8 @@ impl SidebarFocus {
 pub(crate) struct SidebarSlots {
     pub(crate) workspace_rows: Div,
     pub(crate) usage: Option<Div>,
+    /// Whether the current Workspace tab set shows the New session tab.
+    pub(crate) new_session_active: bool,
     /// Height above the content that the traffic lights need.
     pub(crate) top_inset: f32,
     pub(crate) drag_area: Option<Stateful<Div>>,
@@ -103,6 +105,7 @@ pub(crate) fn render_sidebar<V: 'static>(
     let SidebarSlots {
         workspace_rows,
         usage,
+        new_session_active,
         top_inset,
         drag_area,
     } = slots;
@@ -122,7 +125,7 @@ pub(crate) fn render_sidebar<V: 'static>(
         "New session",
         Some(platform_shortcut("N")),
         IconName::NewSession,
-        false,
+        new_session_active,
         focus.handle(SidebarItem::NewSession),
         cx.listener(move |this, _, window, cx| {
             on_activate(this, SidebarItem::NewSession, window, cx);
@@ -271,6 +274,7 @@ fn render_nav_row(
         colors::TEXT_2.to_hsla()
     };
     let icon_selector = format!("nav-icon-{id}");
+    let label_selector = format!("nav-label-{id}-{active}");
     let mut row = div()
         .id(id)
         .debug_selector(|| id.to_owned())
@@ -309,7 +313,13 @@ fn render_nav_row(
                                 .text_color(fg),
                         ),
                 )
-                .child(div().text_size(unit(13.0)).text_color(fg).child(label)),
+                .child(
+                    div()
+                        .debug_selector(move || label_selector.clone())
+                        .text_size(unit(13.0))
+                        .text_color(fg)
+                        .child(label),
+                ),
         );
 
     if let Some(hint_text) = hint {

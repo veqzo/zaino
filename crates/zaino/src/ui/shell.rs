@@ -30,6 +30,7 @@ use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
 use crate::daemon_launcher::{DaemonLaunchConfig, ManagedDaemonProcess, connect_or_launch};
 use crate::model::packages::SkillPackagesViewModel;
+use crate::model::workspaces::Tab;
 use crate::model::{
     AgentConfigMode, ConnectionState, NavRoute, ShellState, SidebarItem, SyncAction, SyncBadge,
     SyncToast, SyncViewModel,
@@ -1357,6 +1358,8 @@ impl Render for ZainoShell {
         let sidebar_drag = title_bar.drag_area("title-drag-sidebar", window, cx);
         let workspace_rows = self.render_workspace_rows(window, cx, now);
         let usage_sidebar = self.render_usage_sidebar(window, cx, now);
+        let new_session_active = self.state.route == NavRoute::Workspace
+            && self.workspace_shell.model.active() == Some(&Tab::NewSession);
         let sidebar = render_sidebar(
             &self.state,
             &self.sidebar_focus,
@@ -1365,6 +1368,7 @@ impl Render for ZainoShell {
             SidebarSlots {
                 workspace_rows,
                 usage: usage_sidebar,
+                new_session_active,
                 top_inset: title_bar.sidebar_inset,
                 drag_area: sidebar_drag,
             },

@@ -39,6 +39,38 @@ async fn new_session_fixture(app: &mut TestAppContext) -> anyhow::Result<Fixture
 mod feedback;
 
 #[gpui::test]
+async fn new_session_role_pills_show_design_icons_and_neutral_fallback(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.set_lineups(
+        serde_json::from_value(serde_json::json!({
+            "active_id":"roles", "lineups":[
+                {"id":"roles","name":"Roles","description":"","roles":{
+                    "planner":{"harness":PRIMARY.as_str(),"model":"large"},
+                    "Default":{"harness":PRIMARY.as_str(),"model":"large"},
+                    "asker":{"harness":ALTERNATE.as_str(),"model":"fast"}
+                }}
+            ]
+        }))
+        .unwrap(),
+        None,
+    );
+    fixture.wait("session-sess-1");
+    fixture.click("new-session-tab");
+    fixture.wait(model_selector(PRIMARY, "large"));
+    fixture.wait_until("Lineup refresh", |fixture| {
+        fixture
+            .root_shell
+            .read_with(fixture.view, |shell, _| !shell.lineups.busy())
+    });
+    for role in ["planner", "Default", "asker"] {
+        let selector: &'static str = format!("role-icon-{role}").leak();
+        let icon = fixture.wait(selector);
+        assert_eq!(icon.size.width, px(14.0), "{role}");
+        assert_eq!(icon.size.height, px(14.0), "{role}");
+    }
+}
+
+#[gpui::test]
 async fn new_session_resets_model_on_role_and_lineup_changes(app: &mut TestAppContext) {
     let mut fixture = new_session_fixture(app).await.unwrap();
     fixture.click(model_selector(PRIMARY, "large"));

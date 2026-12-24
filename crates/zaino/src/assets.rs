@@ -26,6 +26,8 @@ pub enum IconName {
     Explorer,
     /// Reviewer role icon (`icons/reviewer.svg`).
     Reviewer,
+    /// Neutral Role pill icon for Roles without a design icon (`icons/role.svg`).
+    Role,
     /// Git branch icon (`icons/branch.svg`).
     Branch,
     /// Send arrow icon (`icons/send.svg`).
@@ -61,6 +63,7 @@ impl IconName {
             Self::Implementer => "icons/implementer.svg",
             Self::Explorer => "icons/explorer.svg",
             Self::Reviewer => "icons/reviewer.svg",
+            Self::Role => "icons/role.svg",
             Self::Branch => "icons/branch.svg",
             Self::Send => "icons/send.svg",
             Self::Trash => "icons/trash.svg",
@@ -75,8 +78,8 @@ impl IconName {
         }
     }
 
-    /// All icons defined in `DESIGN.md` §4, the sidebar additions, Send and the window buttons.
-    pub const ALL: [Self; 19] = [
+    /// All icons defined in `DESIGN.md` §4, the sidebar additions, Send, the window buttons and Role.
+    pub const ALL: [Self; 20] = [
         Self::Harness(HarnessKind::DEFAULT),
         Self::Codex,
         Self::Gemini,
@@ -85,6 +88,7 @@ impl IconName {
         Self::Implementer,
         Self::Explorer,
         Self::Reviewer,
+        Self::Role,
         Self::Branch,
         Self::Send,
         Self::Trash,
@@ -196,7 +200,7 @@ mod tests {
             };
             assert!(svg.contains(&format!("stroke-width=\"{stroke}\"")));
         }
-        assert_eq!(assets.list("icons").expect("list").len(), 19);
+        assert_eq!(assets.list("icons").expect("list").len(), 20);
     }
 
     #[test]

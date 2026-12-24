@@ -78,9 +78,10 @@ impl ZainoShell {
         let daemon_count = remotes.len() + 1;
         self.daemon_count = daemon_count;
         for (label, peer) in remotes {
-            peer.update(cx, |peer, _| {
+            peer.update(cx, |peer, cx| {
                 peer.daemon_count = daemon_count;
                 peer.daemon_label = Some(label.clone());
+                peer.publish_models(cx);
             });
             rows.push((label, peer.downgrade()));
             pages.push(peer.read(cx).settings_page.clone());

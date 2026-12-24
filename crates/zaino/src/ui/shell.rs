@@ -17,6 +17,7 @@ mod ticket_pin;
 mod toast;
 mod usage;
 mod workspaces;
+pub(crate) use workspaces::{session_status, session_title, workspace_color};
 
 use crate::ui::KeyboardControl as _;
 use std::cell::Cell;
@@ -48,7 +49,7 @@ use crate::ui::agent_config::AgentConfigFiles;
 use crate::ui::animation_slot::{AnimationSlot, fill as overlay_fill};
 use crate::ui::pixel_wave::PixelWave;
 use crate::ui::segmented::{SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, highlight_overlay};
-use crate::ui::sidebar::{SidebarFocus, SidebarSlots, render_sidebar};
+use crate::ui::sidebar::{Sidebar, SidebarFocus, SidebarModel};
 use crate::ui::sync_row::PulseRing;
 use crate::ui::title_bar::TitleBar;
 use crate::ui::views::EffectiveConfigView;
@@ -153,9 +154,8 @@ pub struct ZainoShell {
     selected_remote: Option<gpui::Entity<Self>>,
     state: ShellState,
     workspace_shell: workspaces::WorkspaceShell,
-    sidebar_rows: std::collections::BTreeMap<String, crate::model::progress::SidebarRowMotion>,
-    sidebar_pulses:
-        std::collections::BTreeMap<String, gpui::Entity<crate::ui::sync_row::PulseRing>>,
+    sidebar_model: crate::model::shared::Shared<SidebarModel>,
+    sidebar: gpui::Entity<Sidebar>,
     lineups: lineups::Lineups,
     usage: usage::UsageView,
     connection: crate::model::shared::Shared<ConnectionState>,
@@ -205,12 +205,9 @@ pub struct ZainoShell {
     thinking: Entity<workspaces::session::Thinking>,
     thinking_bounds: AnimationSlot,
     wave_bounds: AnimationSlot,
-    sync_pulse_bounds: AnimationSlot,
-    pulse_bounds: std::collections::BTreeMap<String, AnimationSlot>,
     animation_generation: Rc<Cell<u64>>,
     // A cached region that GPUI reuses does not measure its slots again. Each
     // region therefore ages its own slots, only when it renders.
-    sidebar_generation: Rc<Cell<u64>>,
     messages_generation: Rc<Cell<u64>>,
 }
 
@@ -266,9 +263,7 @@ impl ZainoShell {
         let wake_id = wake.entity_id();
         let animation_generation = Rc::new(Cell::new(1_u64));
         let slot = || AnimationSlot::new(wake_id).with_generation(Rc::clone(&animation_generation));
-        let sidebar_generation = Rc::new(Cell::new(1_u64));
         let messages_generation = Rc::new(Cell::new(1_u64));
-        let sync_pulse_bounds = slot().with_generation(Rc::clone(&sidebar_generation));
         let orb_bounds = slot();
         let thinking_bounds = slot().with_generation(Rc::clone(&messages_generation));
         let wave_bounds = slot();
@@ -301,6 +296,18 @@ impl ZainoShell {
         let shell_observer = cx.observe_self(|shell, cx| {
             shell.shell_view.update(cx, |_, cx| cx.notify());
         });
+        let sidebar_focus = SidebarFocus::new(cx);
+        let shell_weak = cx.weak_entity();
+        let sidebar = cx.new(|_| {
+            Sidebar::new(
+                shell_weak,
+                sidebar_focus.clone(),
+                fonts.clone(),
+                clock.clone(),
+                sync_pulse.clone(),
+                wake_id,
+            )
+        });
         let mut shell = Self {
             tokio_rt,
             fonts,
@@ -314,8 +321,8 @@ impl ZainoShell {
                 ..ShellState::default()
             },
             workspace_shell: workspaces::WorkspaceShell::default(),
-            sidebar_rows: std::collections::BTreeMap::new(),
-            sidebar_pulses: std::collections::BTreeMap::new(),
+            sidebar_model: crate::model::shared::Shared::default(),
+            sidebar,
             lineups: lineups::Lineups::new(cx, orb_bounds),
             usage: usage::UsageView::default(),
             connection: crate::model::shared::Shared::default(),
@@ -331,7 +338,7 @@ impl ZainoShell {
             scrolled_focus: None,
             #[cfg(test)]
             renders: 0,
-            sidebar_focus: SidebarFocus::new(cx),
+            sidebar_focus,
             packages_focus: SkillPackagesFocus::new(cx),
             skill_packages: SkillPackagesViewModel::new(),
             retry_focus: cx.focus_handle().tab_stop(true),
@@ -369,14 +376,34 @@ impl ZainoShell {
             thinking,
             thinking_bounds,
             wave_bounds,
-            sync_pulse_bounds,
-            pulse_bounds: std::collections::BTreeMap::new(),
             animation_generation,
-            sidebar_generation,
             messages_generation,
         };
         shell.publish_models(cx);
         cx.observe_self(Self::publish_models).detach();
+        if let (Some(sidebar_model), Some(workspaces), Some(usage_observed)) = (
+            shell.sidebar_model.entity.clone(),
+            shell.workspace_shell.model.entity.clone(),
+            shell.usage.observed.entity.clone(),
+        ) {
+            shell.sidebar.update(cx, |sidebar, cx| {
+                sidebar.attach_models(&sidebar_model, &workspaces, &usage_observed, cx);
+            });
+        }
+        let files_view = shell.files_view.clone();
+        cx.observe(&files_view, |shell, files, cx| {
+            let drift = files.read(cx).drift_count();
+            if shell.state.drift_count != drift {
+                shell.state.drift_count = drift;
+                shell.publish_models(cx);
+            }
+        })
+        .detach();
+        let settings_page = shell.settings_page.clone();
+        cx.observe(&settings_page, |shell, _, cx| {
+            shell.publish_models(cx);
+        })
+        .detach();
         let subscription = cx.subscribe(
             &shell.settings_page,
             |shell, _page, event, cx| match event {
@@ -665,6 +692,37 @@ impl ZainoShell {
         self.workspace_shell.model.publish(cx);
         self.lineups.daemons.publish(cx);
         self.usage.observed.publish(cx);
+        self.publish_sidebar_model(cx);
+        let focus = self.workspace_shell.session_focus.clone();
+        self.sidebar
+            .update(cx, |sidebar, _| sidebar.set_session_focus(focus));
+    }
+
+    fn publish_sidebar_model(&mut self, cx: &mut Context<Self>) {
+        let show_github_tickets = self.settings_page.read(cx).show_github_tickets();
+        let show_progress = self
+            .settings_page
+            .read(cx)
+            .show_session_progress_in_sidebar();
+        let new_session_active = self.state.route == NavRoute::Workspace
+            && self.workspace_shell.model.active() == Some(&Tab::NewSession);
+        let model = SidebarModel {
+            route: self.state.route,
+            drift_hint: self.state.drift_hint(),
+            update_hint: self.state.update_hint(),
+            connected: self.connection.is_connected(),
+            daemon_count: self.daemon_count,
+            daemon_label: self.daemon_label.clone(),
+            new_session_active,
+            collapsed: self.workspace_shell.collapsed.clone(),
+            show_progress,
+            show_github_tickets,
+            sync: (*self.state.sync).clone(),
+            context_menu_target: self.context_menu.target().map(str::to_owned),
+            usage_controls: self.usage.sidebar_controls(),
+        };
+        self.sidebar_model.replace(model);
+        self.sidebar_model.publish(cx);
     }
 
     fn refresh_sync_state(&mut self, cx: &mut Context<Self>) {
@@ -802,32 +860,12 @@ impl ZainoShell {
         cx.notify();
     }
 
-    fn sidebar_contents(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
-        let now = cx.background_executor().now();
-        let title_bar = TitleBar::new(window, cx);
-        let sidebar_drag = title_bar.drag_area("title-drag-sidebar", window, cx);
-        let workspace_rows = self.render_workspace_rows(window, cx, now);
-        let usage_sidebar = self.render_usage_sidebar(window, cx, now);
-        let new_session_active = self.state.route == NavRoute::Workspace
-            && self.workspace_shell.model.active() == Some(&Tab::NewSession);
-        render_sidebar(
-            &self.state,
-            &self.sidebar_focus,
-            self.connection.is_connected(),
-            SidebarSlots {
-                workspace_rows,
-                usage: usage_sidebar,
-                new_session_active,
-                top_inset: title_bar.sidebar_inset,
-                drag_area: sidebar_drag,
-                sync_pulse_bounds: self.sync_pulse_bounds.clone(),
-            },
-            cx,
-            Self::activate_sidebar,
-        )
-    }
-
-    fn activate_sidebar(&mut self, item: SidebarItem, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn activate_sidebar(
+        &mut self,
+        item: SidebarItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match item {
             SidebarItem::NewSession => self.open_new_session_tab(cx),
             SidebarItem::Search => self.toggle_palette(window, cx),
@@ -1648,7 +1686,12 @@ impl ZainoShell {
             self.settings_page
                 .update(cx, |page, _| page.leave_settings());
         }
-        let sidebar = self.session_sidebar(cx);
+        let sidebar_style = gpui::StyleRefinement::default()
+            .relative()
+            .w(unit(layout::SIDEBAR_WIDTH))
+            .h_full()
+            .flex_shrink_0();
+        let sidebar = self.sidebar.clone().cached(sidebar_style);
         let main_panel = self.render_main_panel(window, cx, now);
         let right_panel = self.render_right_panel(window, cx, now);
         if !self.state.reduce_motion
@@ -1777,9 +1820,8 @@ impl ZainoShell {
         self.thinking.update(cx, |_, cx| cx.notify());
         self.lineups.refresh_orb(cx);
         self.sync_pulse.update(cx, |_, cx| cx.notify());
-        for pulse in self.sidebar_pulses.values() {
-            pulse.update(cx, |_, cx| cx.notify());
-        }
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.notify_pulses(cx));
         self.pixel_wave.update(cx, |_, cx| cx.notify());
         let bar = self
             .files_view
@@ -1788,36 +1830,8 @@ impl ZainoShell {
     }
 
     fn render_overlays(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut overlays = Vec::new();
-        if matches!(*self.state.sync, SyncBadge::Syncing)
-            && let Some(overlay) = overlay_entity(&self.sync_pulse_bounds, self.sync_pulse.clone())
-        {
-            overlays.push(overlay);
-        }
-        let pulses: Vec<_> = self
-            .pulse_bounds
-            .iter()
-            .filter_map(|(id, slot)| {
-                let running = self
-                    .workspace_shell
-                    .model
-                    .session(id)
-                    .is_some_and(|session| {
-                        session.state == zaino_protocol::SessionStateKind::Running
-                    });
-                if !running {
-                    return None;
-                }
-                self.sidebar_pulses
-                    .get(id)
-                    .map(|pulse| (slot.clone(), pulse.clone()))
-            })
-            .collect();
-        for (slot, pulse) in pulses {
-            if let Some(overlay) = overlay_entity(&slot, pulse) {
-                overlays.push(overlay);
-            }
-        }
+        let syncing = matches!(*self.state.sync, SyncBadge::Syncing);
+        let mut overlays = self.sidebar.read(cx).overlays(syncing, cx);
         if let Some(overlay) = self.render_lineups_overlay(cx) {
             overlays.push(overlay.into_any_element());
         }

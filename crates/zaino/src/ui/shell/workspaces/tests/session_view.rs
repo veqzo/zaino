@@ -2405,6 +2405,170 @@ async fn failed_allowed_permission_title_says_it_failed(app: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn allowed_permission_result_ignores_a_trailing_code_fence(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.activate();
+    fixture.open_session();
+    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.click("session-allow-1");
+    fixture.wait("session-permission-answered-1");
+    fixture.emit(
+        2,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": "completed",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "```text\nrunning tests\n1 passed\n```"}},
+                ],
+            }),
+        },
+    );
+    fixture.wait("session-permission-title-1-Allowed · 1 passed");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-permission-title-1-Allowed · ```")
+            .is_none(),
+        "the closing code fence never shows in the permission title"
+    );
+    fixture.click("session-permission-answered-1");
+    fixture.wait("session-permission-result-1");
+    fixture.click("session-tool-2");
+    fixture.advance(250);
+    let output = fixture.wait("session-tool-output-2");
+    assert!(
+        output.size.height < px(65.0),
+        "the tool row expands to the cleaned two-line output"
+    );
+}
+
+#[gpui::test]
+async fn failed_permission_result_never_reads_like_a_success(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.click("session-allow-1");
+    fixture.wait("session-permission-answered-1");
+    fixture.emit(
+        2,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": "failed",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "```\n1 passed\n```"}},
+                ],
+            }),
+        },
+    );
+    fixture.wait("session-permission-title-1-Allowed · failed: 1 passed");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-permission-title-1-Allowed · 1 passed")
+            .is_none(),
+        "a failed command never has a success title"
+    );
+}
+
+#[gpui::test]
+async fn denied_permission_result_ignores_tool_output(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.click("session-deny-1");
+    fixture.wait("session-permission-answered-1");
+    fixture.wait("session-permission-title-1-Denied · skipped");
+    fixture.emit(
+        2,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": "failed",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "```\n1 passed\n```"}},
+                ],
+            }),
+        },
+    );
+    fixture.wait("session-permission-title-1-Denied · skipped");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-permission-title-1-Allowed · 1 passed")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+async fn cancelled_permission_result_never_reads_like_a_success(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.click("session-allow-1");
+    fixture.wait("session-permission-answered-1");
+    fixture.emit(
+        2,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": "cancelled",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "```\n1 passed\n```"}},
+                ],
+            }),
+        },
+    );
+    fixture.wait("session-permission-title-1-Allowed · cancelled");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-permission-title-1-Allowed · 1 passed")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+async fn cancelled_turn_expires_pending_permission_without_tool_output(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.emit(
+        2,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": "completed",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "```\n1 passed\n```"}},
+                ],
+            }),
+        },
+    );
+    fixture.wait("session-permission-title-1-Permission required");
+    fixture.emit(
+        3,
+        SessionEventKind::TurnCompleted {
+            stop_reason: "cancelled".into(),
+        },
+    );
+    fixture.wait("session-permission-expired-1");
+    fixture.wait("session-permission-title-1-Permission expired");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-permission-title-1-Allowed · 1 passed")
+            .is_none()
+    );
+}
+
+#[gpui::test]
 async fn history_joins_the_live_timeline_and_renders_acp_updates(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     for (seq, event) in [

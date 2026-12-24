@@ -24,7 +24,8 @@ use self::motion::{
     PLAN_COLOR_DURATION, TOOL_OUTPUT_DURATION,
 };
 use self::timeline::{
-    Content, Permission, PermissionStatus, PreparedEvent, StepStatus, Timeline, ToolStatus,
+    Content, Permission, PermissionStatus, PreparedEvent, ResultKind, StepStatus, Timeline,
+    ToolStatus,
 };
 use super::{Tab, ZainoShell};
 use crate::theme::{ColorToken, colors, layout, unit};
@@ -1025,9 +1026,12 @@ impl ZainoShell {
             .bg(colors::PERMISSION_BG.to_hsla());
         let (title, expandable) = match row.status {
             PermissionStatus::Pending => ("Permission required".to_owned(), false),
-            PermissionStatus::Answered(decision) => {
-                answered_permission_title(decision, row.progress.as_deref(), row.result.as_deref())
-            }
+            PermissionStatus::Answered(decision) => answered_permission_title_for(
+                decision,
+                row.progress.as_deref(),
+                row.result.as_deref(),
+                row.result_kind,
+            ),
             PermissionStatus::Expired => ("Permission expired".to_owned(), false),
         };
         let selector_title = title.clone();
@@ -1218,19 +1222,26 @@ fn permission_border(status: PermissionStatus, has_result: bool) -> ColorToken {
     }
 }
 
+#[cfg(test)]
 fn answered_permission_title(
     decision: PermissionDecision,
     progress: Option<&str>,
     result: Option<&str>,
 ) -> (String, bool) {
+    answered_permission_title_for(decision, progress, result, ResultKind::Success)
+}
+
+fn answered_permission_title_for(
+    decision: PermissionDecision,
+    progress: Option<&str>,
+    result: Option<&str>,
+    kind: ResultKind,
+) -> (String, bool) {
     match decision {
         PermissionDecision::Deny => ("Denied · skipped".to_owned(), false),
         PermissionDecision::Allow => {
             if let Some(result) = result {
-                let title = short_result(result).map_or_else(
-                    || "Allowed".to_owned(),
-                    |short| format!("Allowed · {short}"),
-                );
+                let title = permission_result_title(short_result(result), kind);
                 return (title, true);
             }
             match progress
@@ -1244,13 +1255,35 @@ fn answered_permission_title(
     }
 }
 
+fn permission_result_title(short: Option<String>, kind: ResultKind) -> String {
+    match kind {
+        ResultKind::Success => short.map_or_else(
+            || "Allowed".to_owned(),
+            |short| format!("Allowed · {short}"),
+        ),
+        ResultKind::Failed => match short {
+            Some(short)
+                if short == "failed" || short.to_ascii_lowercase().starts_with("failed:") =>
+            {
+                format!("Allowed · {short}")
+            }
+            Some(short) => format!("Allowed · failed: {short}"),
+            None => "Allowed · failed".to_owned(),
+        },
+        ResultKind::Cancelled => "Allowed · cancelled".to_owned(),
+    }
+}
+
 fn short_result(result: &str) -> Option<String> {
     let trimmed = result.trim();
+    if is_raw_json(trimmed) {
+        return None;
+    }
     let line = trimmed
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())?;
-    if line.starts_with('{') || line.starts_with('[') {
+        .rfind(|line| !line.is_empty())?;
+    if line.starts_with('{') || line.starts_with('[') || matches!(line, "}" | "]" | "{" | "[") {
         return None;
     }
     let count = line.chars().count();
@@ -1260,6 +1293,10 @@ fn short_result(result: &str) -> Option<String> {
     let mut short: String = line.chars().take(SHORT_RESULT_CHARS - 1).collect();
     short.push('…');
     Some(short)
+}
+
+fn is_raw_json(text: &str) -> bool {
+    (text.starts_with('{') && text.ends_with('}')) || (text.starts_with('[') && text.ends_with(']'))
 }
 
 fn marked(label: &'static str, seq: u64) -> gpui::Stateful<Div> {
@@ -1326,6 +1363,7 @@ impl ZainoShell {
                     permission.status = PermissionStatus::Answered(PermissionDecision::Allow);
                     permission.progress = None;
                     permission.result = Some("1 passed".into());
+                    permission.result_kind = ResultKind::Success;
                     permission.result_expanded = true;
                     timeline.list.remeasure_items(index..index + 1);
                 }
@@ -1424,7 +1462,8 @@ fn thinking_frames_leave_parent_idle(app: &mut gpui::TestAppContext) {
 #[cfg(test)]
 mod tests {
     use super::{
-        PermissionStatus, answered_permission_title, colors, permission_border, short_result,
+        PermissionStatus, ResultKind, answered_permission_title, answered_permission_title_for,
+        colors, permission_border, short_result,
     };
     use zaino_protocol::PermissionDecision;
 
@@ -1477,5 +1516,49 @@ mod tests {
         assert!(expandable);
         assert!(title.chars().count() <= 64);
         assert_eq!(short_result("[1,2,3]"), None);
+    }
+
+    #[test]
+    fn permission_result_titles_show_outcome_and_real_last_line() {
+        assert_eq!(
+            answered_permission_title_for(
+                PermissionDecision::Allow,
+                None,
+                Some("{\n  \"session\": \"sess-1\"\n}"),
+                ResultKind::Success,
+            ),
+            ("Allowed".to_owned(), true)
+        );
+        assert_eq!(
+            short_result("compiling\n1 passed"),
+            Some("1 passed".to_owned())
+        );
+        assert_eq!(
+            answered_permission_title_for(
+                PermissionDecision::Allow,
+                None,
+                Some("1 passed"),
+                ResultKind::Failed,
+            ),
+            ("Allowed · failed: 1 passed".to_owned(), true)
+        );
+        assert_eq!(
+            answered_permission_title_for(
+                PermissionDecision::Allow,
+                None,
+                Some("failed: exit 1"),
+                ResultKind::Failed,
+            ),
+            ("Allowed · failed: exit 1".to_owned(), true)
+        );
+        assert_eq!(
+            answered_permission_title_for(
+                PermissionDecision::Allow,
+                None,
+                Some("1 passed"),
+                ResultKind::Cancelled,
+            ),
+            ("Allowed · cancelled".to_owned(), true)
+        );
     }
 }

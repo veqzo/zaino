@@ -174,9 +174,17 @@ pub(super) struct Permission {
     pub(super) status: PermissionStatus,
     pub(super) progress: Option<SharedString>,
     pub(super) result: Option<SharedString>,
+    pub(super) result_kind: ResultKind,
     pub(super) result_expanded: bool,
     pub(super) buttons_anim: RefCell<CollapseState>,
     pub(super) border_anim: RefCell<Option<ColorTransition>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResultKind {
+    Success,
+    Failed,
+    Cancelled,
 }
 
 pub(super) struct Plan {
@@ -236,11 +244,16 @@ impl ToolStatus {
     }
 
     fn is_terminal(&self) -> bool {
-        matches!(self, Self::Completed | Self::Failed)
+        matches!(self, Self::Completed | Self::Failed) || self.is_cancelled()
     }
 
     fn is_failed(&self) -> bool {
         matches!(self, Self::Failed)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Other(label)
+            if label.eq_ignore_ascii_case("cancelled") || label.eq_ignore_ascii_case("canceled"))
     }
 }
 
@@ -378,6 +391,7 @@ impl Timeline {
                         status: PermissionStatus::Pending,
                         progress: None,
                         result: None,
+                        result_kind: ResultKind::Success,
                         result_expanded: false,
                         buttons_anim: RefCell::new(CollapseState::default()),
                         border_anim: RefCell::new(None),
@@ -568,10 +582,11 @@ impl Timeline {
                 permission.progress = Some(progress.clone());
                 row_changed = true;
             }
-            if let Some(result) = result.as_ref()
-                && permission.result.as_ref() != Some(result)
+            if let Some((result, kind)) = result.as_ref()
+                && (permission.result.as_ref() != Some(result) || permission.result_kind != *kind)
             {
                 permission.result = Some(result.clone());
+                permission.result_kind = *kind;
                 row_changed = true;
             }
             if row_changed {
@@ -626,23 +641,30 @@ impl Tool {
             .then(|| self.title.clone())
     }
 
-    fn result(&self) -> Option<SharedString> {
+    fn result(&self) -> Option<(SharedString, ResultKind)> {
         if !self.status.is_terminal() {
             return None;
         }
-        let line = self
+        let output = self
             .output
             .iter()
-            .rev()
-            .flat_map(|text| text.lines().rev())
-            .map(str::trim)
-            .find(|line| !line.is_empty());
-        let text: SharedString = match line {
-            Some(line) if self.status.is_failed() => format!("failed: {line}").into(),
-            Some(line) => SharedString::from(line),
-            None => self.status.to_string().into(),
+            .map(|text| text.trim_matches('\n'))
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text: SharedString = if output.trim().is_empty() {
+            self.status.to_string().into()
+        } else {
+            output.into()
         };
-        Some(text)
+        let kind = if self.status.is_failed() {
+            ResultKind::Failed
+        } else if self.status.is_cancelled() {
+            ResultKind::Cancelled
+        } else {
+            ResultKind::Success
+        };
+        Some((text, kind))
     }
 
     fn apply(&mut self, update: ToolUpdate, timestamp: u64) {
@@ -739,7 +761,11 @@ impl ToolUpdate {
             for entry in items(update, "content") {
                 match field(entry, "type") {
                     Some("content") => {
-                        text.extend(field(&entry["content"], "text").map(SharedString::from));
+                        text.extend(
+                            field(&entry["content"], "text")
+                                .map(clean_tool_output)
+                                .map(SharedString::from),
+                        );
                     }
                     Some("diff") => patches.extend(Diff::from_update(entry)),
                     _ => {}
@@ -748,7 +774,7 @@ impl ToolUpdate {
             output = Some(text);
             diffs = Some(patches);
         } else if let Some(raw) = field(update, "rawOutput") {
-            output = Some(vec![raw.into()]);
+            output = Some(vec![clean_tool_output(raw).into()]);
         }
         Some(Self {
             id,
@@ -928,6 +954,59 @@ fn is_env_assignment(token: &str) -> bool {
         })
 }
 
+/// Some ACP adapters wrap tool output in one Markdown code fence.
+/// Remove that wrapper so the tool row and result show the command output.
+fn clean_tool_output(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut start = 0;
+    while start < lines.len() && lines[start].trim().is_empty() {
+        start += 1;
+    }
+    let mut end = lines.len();
+    while end > start && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    if end.saturating_sub(start) < 2 {
+        return text.to_owned();
+    }
+    let Some((marker, opener_len)) = fence_open(lines[start]) else {
+        return text.to_owned();
+    };
+    let Some(closer_len) = fence_close(lines[end - 1], marker) else {
+        return text.to_owned();
+    };
+    if closer_len < opener_len {
+        return text.to_owned();
+    }
+    lines[start + 1..end - 1].join("\n")
+}
+
+fn fence_open(line: &str) -> Option<(char, usize)> {
+    let line = line.trim();
+    let marker = line.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let len = line.chars().take_while(|&ch| ch == marker).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &line[len..];
+    if info.contains(marker) {
+        return None;
+    }
+    Some((marker, len))
+}
+
+fn fence_close(line: &str, marker: char) -> Option<usize> {
+    let line = line.trim();
+    if line.is_empty() || !line.chars().all(|ch| ch == marker) {
+        return None;
+    }
+    let count = line.chars().count();
+    (count >= 3).then_some(count)
+}
+
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str()
 }
@@ -942,7 +1021,51 @@ fn items<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_test_command;
+    use super::{ResultKind, Tool, ToolStatus, clean_tool_output, is_test_command};
+
+    #[test]
+    fn tool_output_strips_one_adapter_code_fence() {
+        assert_eq!(
+            clean_tool_output("```text\ncompiling\n1 passed\n```"),
+            "compiling\n1 passed"
+        );
+        assert_eq!(clean_tool_output("~~~\nok\n~~~\n"), "ok");
+        assert_eq!(clean_tool_output("plain text\n"), "plain text\n");
+        assert_eq!(
+            clean_tool_output("```\nouter\n````\ninner\n````\n```"),
+            "outer\n````\ninner\n````"
+        );
+        assert_eq!(clean_tool_output("```\nnot closed"), "```\nnot closed");
+    }
+
+    #[test]
+    fn tool_result_keeps_outcome_when_output_ends_with_a_misleading_line() {
+        let failed = Tool {
+            status: ToolStatus::Failed,
+            output: vec!["1 passed".into()],
+            ..Tool::default()
+        };
+        let (text, kind) = failed.result().unwrap();
+        assert_eq!(text.as_ref(), "1 passed");
+        assert_eq!(kind, ResultKind::Failed);
+
+        let cancelled = Tool {
+            status: ToolStatus::Other("cancelled".into()),
+            output: vec!["1 passed".into()],
+            ..Tool::default()
+        };
+        let (_, kind) = cancelled.result().unwrap();
+        assert_eq!(kind, ResultKind::Cancelled);
+
+        let success = Tool {
+            status: ToolStatus::Completed,
+            output: vec!["1 passed".into()],
+            ..Tool::default()
+        };
+        let (text, kind) = success.result().unwrap();
+        assert_eq!(text.as_ref(), "1 passed");
+        assert_eq!(kind, ResultKind::Success);
+    }
 
     #[test]
     fn test_command_rule_catches_runners_and_ignores_prefix_collisions() {

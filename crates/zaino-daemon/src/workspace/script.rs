@@ -11,6 +11,7 @@ use zaino_config::{WorkspaceScripts, read_bounded};
 use zaino_protocol::{ScriptOutputEvent, WorkspaceScript};
 
 use crate::git::ChildGuard;
+use crate::wake::{ExitBackoff, on_cancel};
 
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
@@ -89,6 +90,11 @@ pub(crate) fn run_script(
         .stderr(Stdio::piped());
     let mut child = ChildGuard::spawn(&mut command).context("start Workspace script")?;
     let (sender, receiver) = mpsc::sync_channel(32);
+    let cancel_sender = sender.clone();
+    let _cancel = on_cancel(cancellation, move || {
+        // A full queue wakes the loop too.
+        drop(cancel_sender.try_send(Woke::Cancelled));
+    });
     let stdout = child
         .child_mut()
         .stdout
@@ -105,6 +111,8 @@ pub(crate) fn run_script(
     stream(stderr, sender, |text| ScriptOutputEvent::Stderr { text })?;
 
     let deadline = Instant::now() + SCRIPT_TIMEOUT;
+    let mut open_pipes = 2;
+    let mut backoff = ExitBackoff::default();
     loop {
         ensure!(!cancellation.is_cancelled(), "Workspace script cancelled");
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -112,19 +120,23 @@ pub(crate) fn run_script(
             !remaining.is_zero(),
             "Workspace script timed out after 600 seconds"
         );
-        let delay = remaining.min(Duration::from_millis(10));
-        match receiver.recv_timeout(delay) {
-            Ok(event) => emit(event.context("read Workspace script output")?),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {
-                if let Some(status) = child.child_mut().try_wait()? {
-                    if let Some(code) = status.code() {
-                        return Ok(Some(code));
-                    }
-                    bail!("Workspace script terminated without an exit code");
+        let delay = if open_pipes == 0 {
+            if let Some(status) = child.child_mut().try_wait()? {
+                if let Some(code) = status.code() {
+                    return Ok(Some(code));
                 }
-                std::thread::sleep(delay);
+                bail!("Workspace script terminated without an exit code");
             }
+            backoff.next_delay().min(remaining)
+        } else {
+            remaining
+        };
+        match receiver.recv_timeout(delay) {
+            Ok(Woke::Output(event)) => emit(event.context("read Workspace script output")?),
+            Ok(Woke::PipeClosed) => open_pipes -= 1,
+            Ok(Woke::Cancelled) | Err(RecvTimeoutError::Timeout) => {}
+            // The cancel registration holds a sender.
+            Err(RecvTimeoutError::Disconnected) => bail!("Workspace script output was lost"),
         }
     }
 }
@@ -153,9 +165,16 @@ fn load_scripts(cwd: &Path) -> Result<WorkspaceScripts> {
     })
 }
 
+/// Why the wait for a script woke.
+enum Woke {
+    Output(io::Result<ScriptOutputEvent>),
+    PipeClosed,
+    Cancelled,
+}
+
 fn stream(
     mut pipe: impl Read + Send + 'static,
-    sender: SyncSender<io::Result<ScriptOutputEvent>>,
+    sender: SyncSender<Woke>,
     event: impl Fn(String) -> ScriptOutputEvent + Send + 'static,
 ) -> io::Result<()> {
     std::thread::Builder::new()
@@ -166,9 +185,9 @@ fn stream(
                 match pipe.read(&mut bytes[carry..]) {
                     Ok(0) => {
                         if carry != 0 {
-                            drop(sender.send(Ok(event(
+                            drop(sender.send(Woke::Output(Ok(event(
                                 String::from_utf8_lossy(&bytes[..carry]).into_owned(),
-                            ))));
+                            )))));
                         }
                         break;
                     }
@@ -188,9 +207,9 @@ fn stream(
                         let complete = end - carry;
                         if complete != 0
                             && sender
-                                .send(Ok(event(
+                                .send(Woke::Output(Ok(event(
                                     String::from_utf8_lossy(&bytes[..complete]).into_owned(),
-                                )))
+                                ))))
                                 .is_err()
                         {
                             break;
@@ -199,11 +218,12 @@ fn stream(
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(error) => {
-                        drop(sender.send(Err(error)));
+                        drop(sender.send(Woke::Output(Err(error))));
                         break;
                     }
                 }
             }
+            drop(sender.send(Woke::PipeClosed));
         })
         .map(drop)
 }

@@ -5,13 +5,16 @@
     "idle.daemon.reply_ms": 37,
     "idle.daemon.cpu_ms": 0,
     "idle.daemon.rss_MiB": 12,
-    "idle.daemon.wakeups_proxy": 17,
+    "idle.daemon.wakeups_proxy": 0,
+    "idle.daemon.threads": 7,
     "turn.daemon.cpu_ms": 10,
     "turn.daemon.rss_MiB": 14,
-    "turn.daemon.wakeups_proxy": 33,
+    "turn.daemon.wakeups_proxy": 0,
+    "turn.daemon.threads": 8,
     "archives.daemon.reply_ms": 1676,
     "archives.daemon.cpu_ms": 0,
     "archives.daemon.rss_MiB": 211,
-    "archives.daemon.wakeups_proxy": 0
+    "archives.daemon.wakeups_proxy": 0,
+    "archives.daemon.threads": 7
   }
 }

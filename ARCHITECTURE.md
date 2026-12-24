@@ -76,7 +76,9 @@ already in flight keeps the newer turn error. A cancelled manual refresh
 reaps the usage process and keeps the previous observation.
 
 Claude Code polls every five minutes with `CLAUDE_CODE_OAUTH_TOKEN` from the
-Daemon environment or its local secret configuration. `[usage.claude]` in the
+Daemon environment or its local secret configuration. It polls only while a
+Client is connected or a turn runs. A new Client or turn starts a read at once
+when the last one is older than the interval. `[usage.claude]` in the
 Daemon's `daemon.toml` can set `base_url` and `poll_interval_seconds`. The
 Daemon adds `/api/oauth/usage` to the base URL. Custom URLs require HTTPS or a
 literal loopback HTTP address. The reader does not follow redirects or use a
@@ -94,7 +96,16 @@ table and does not schedule agy reads.
 
 ## Shared Harness logins
 
-A Session config dir shares the main Harness login and never owns a copy (ADR 0003). When an adapter plans a credential link, the Daemon installs a symlink to the main login file and runs a credential relay while the Session process runs (`session/credential_relay.rs`). If the Harness replaces the link with a private file on refresh, the relay publishes it to the main file only when the main file is unchanged since the link was aligned, then restores the link. A changed main file, an invalid copy or an unknown baseline after restart drops the copy. After a changed main file that Session never publishes again. The relay refuses symlinked directories inside the Session. The relay stops with one final pass on process exit, archive and shutdown. Daemon start aligns the links of idle Sessions. The adapter supplies only the link paths and a format check, so the Daemon names no Harness. Today only agy on Linux plans a link; Windows and macOS share the OS keyring.
+A Session config dir shares the main Harness login and never owns a copy (ADR 0003). When an adapter plans a credential link, the Daemon installs a symlink to the main login file and runs a credential relay while the Session process runs (`session/credential_relay.rs`). The relay
+watches the link's directories and polls only after a failed pass or without a
+watch. If the Harness replaces the link with a private file on refresh, the relay publishes it to the main file only when the main file is unchanged since the link was aligned, then restores the link. A changed main file, an invalid copy or an unknown baseline after restart drops the copy. After a changed main file that Session never publishes again. The relay refuses symlinked directories inside the Session. The relay stops with one final pass on process exit, archive and shutdown. Daemon start aligns the links of idle Sessions. The adapter supplies only the link paths and a format check, so the Daemon names no Harness. Today only agy on Linux plans a link; Windows and macOS share the OS keyring.
+
+## Waits and threads
+
+An idle Daemon has no periodic timer. A wait ends on an event: a filesystem
+change, a closed pipe, a cancel or a time limit (`wake.rs`). A poll that stays
+has a comment with its reason. The Tokio runtime has two worker threads, and
+blocking work runs on its blocking pool.
 
 ## Managed Workspaces
 

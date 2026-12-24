@@ -243,8 +243,10 @@ fn run_windows_acl_tool(
     program: &str,
     args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
 ) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
     use std::os::windows::process::CommandExt as _;
     use std::process::{Command, Stdio};
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -258,21 +260,35 @@ fn run_windows_acl_tool(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let error = loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(child.wait_with_output()?.stdout),
-            Ok(Some(status)) => {
-                return Err(std::io::Error::other(format!(
-                    "{program} failed ({status})"
-                )));
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    let deadline = Instant::now() + TIMEOUT;
+    let mut pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing ACL tool stdout"))?;
+    let (sender, output) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        drop(sender.send(pipe.read_to_end(&mut bytes).map(|_| bytes)));
+    });
+    let timed_out = || std::io::Error::new(ErrorKind::TimedOut, format!("{program} timed out"));
+    let mut backoff = crate::wake::ExitBackoff::default();
+    let error = match output.recv_timeout(TIMEOUT) {
+        Ok(Ok(bytes)) => loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(bytes),
+                Ok(Some(status)) => {
+                    return Err(std::io::Error::other(format!(
+                        "{program} failed ({status})"
+                    )));
+                }
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(backoff.next_delay()),
+                Ok(None) => break timed_out(),
+                Err(error) => break error,
             }
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-            Ok(None) => {
-                break std::io::Error::new(ErrorKind::TimedOut, format!("{program} timed out"));
-            }
-            Err(error) => break error,
-        }
+        },
+        Ok(Err(error)) => error,
+        Err(_) => timed_out(),
     };
     if let Err(kill_error) = child.kill() {
         tracing::debug!(%kill_error, program, "failed to stop Windows ACL tool");

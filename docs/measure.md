@@ -20,7 +20,8 @@ RSS is the final resident size rounded up to MiB. Wakeups use a proxy.
 Linux counts voluntary context switches of surviving threads in procfs.
 Windows uses raw CIM thread context switches. macOS uses process context
 switches from top. Short-lived threads can be missed. Sampling includes
-counter query overhead. Startup times include polling and probe overhead.
+counter query overhead. The thread count is the number of Daemon threads at the
+end of the sample. macOS has no thread count. Startup times include polling and probe overhead.
 First reply ends at authenticated initialize. First window ends at native
 window detection. Sizes are bytes on disk.
 
@@ -62,3 +63,18 @@ bytes and the Daemon measured 9,016,952 bytes. Only size limits changed.
 
 The open turn exceeded the baseline of 33 switches. The command exited
 with status 1. One sample does not establish a cause.
+
+## Daemon without idle timers
+
+Ticket #301, Linux x86_64, headless, 10 CPUs. One sample before and one after,
+load 1-minute averages about 12 and 4. Two runtime workers replaced one per
+processor. Event waits replaced the login relay poll.
+
+| Daemon | Threads before | Threads after | Switches before | Switches after |
+|---|---:|---:|---:|---:|
+| Idle | 15 | 7 | 0 | 0 |
+| Open turn | 15 | 8 | 37 | 0 |
+| 300 archives | 15 | 6 | 0 | 0 |
+
+The archive thread budget is 7, the value of the idle Daemon, because blocking
+pool threads leave after ten idle seconds. Windows and macOS were not measured.

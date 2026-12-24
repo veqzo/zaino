@@ -17,6 +17,7 @@ use zaino_harness::FilePermissions;
 use crate::generate::atomic_write::write_bytes_atomic;
 use crate::git::ChildGuard;
 use crate::paths::{DaemonPaths, create_private_dir_all};
+use crate::wake::on_cancel;
 
 const CACHE_VERSION: u32 = 2;
 const CACHE_FILE_NAME: &str = "mcp-schema-cache.json";
@@ -181,6 +182,14 @@ impl McpProber for RequestMcpProber<'_> {
     }
 }
 
+/// Why the wait for an MCP probe woke.
+enum Woke {
+    Line(String),
+    Failed(String),
+    Closed,
+    Cancelled,
+}
+
 #[expect(clippy::disallowed_methods, reason = "MCP probe timing")]
 fn probe_stdio_tools_list_with_limits(
     command: &str,
@@ -253,7 +262,11 @@ fn probe_stdio_tools_list_with_limits(
         .map_err(|err| format!("failed flushing MCP stdin: {err}"))?;
     drop(stdin);
 
-    let (line_tx, line_rx) = mpsc::channel::<Result<String, String>>();
+    let (line_tx, line_rx) = mpsc::channel::<Woke>();
+    let _cancel = cancellation.map(|token| {
+        let line_tx = line_tx.clone();
+        on_cancel(token, move || drop(line_tx.send(Woke::Cancelled)))
+    });
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut total = 0usize;
@@ -266,25 +279,26 @@ fn probe_stdio_tools_list_with_limits(
                 Ok(0) => break,
                 Ok(n) => {
                     if buf.len() > max_line_bytes {
-                        drop(line_tx.send(Err(output_limit_error(max_line_bytes))));
+                        drop(line_tx.send(Woke::Failed(output_limit_error(max_line_bytes))));
                         break;
                     }
                     total += n;
                     if total > max_output_bytes {
-                        drop(line_tx.send(Err(output_limit_error(max_output_bytes))));
+                        drop(line_tx.send(Woke::Failed(output_limit_error(max_output_bytes))));
                         break;
                     }
                     let line = String::from_utf8_lossy(&buf).into_owned();
-                    if line_tx.send(Ok(line)).is_err() {
+                    if line_tx.send(Woke::Line(line)).is_err() {
                         break;
                     }
                 }
                 Err(err) => {
-                    drop(line_tx.send(Err(format!("failed reading MCP stdout: {err}"))));
+                    drop(line_tx.send(Woke::Failed(format!("failed reading MCP stdout: {err}"))));
                     break;
                 }
             }
         }
+        drop(line_tx.send(Woke::Closed));
     });
 
     loop {
@@ -295,13 +309,8 @@ fn probe_stdio_tools_list_with_limits(
         if remaining.is_zero() {
             return Err(timeout_error(timeout));
         }
-        let wait = if cancellation.is_some() {
-            remaining.min(Duration::from_millis(25))
-        } else {
-            remaining
-        };
-        match line_rx.recv_timeout(wait) {
-            Ok(Ok(line)) => {
+        match line_rx.recv_timeout(remaining) {
+            Ok(Woke::Line(line)) => {
                 let Ok(parsed) = serde_json::from_str::<Value>(line.trim()) else {
                     continue;
                 };
@@ -315,9 +324,9 @@ fn probe_stdio_tools_list_with_limits(
                     return Ok(estimate_tokens(&encoded));
                 }
             }
-            Ok(Err(hint)) => return Err(hint),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {
+            Ok(Woke::Failed(hint)) => return Err(hint),
+            Ok(Woke::Cancelled) | Err(RecvTimeoutError::Timeout) => {}
+            Ok(Woke::Closed) | Err(RecvTimeoutError::Disconnected) => {
                 return Err("MCP server exited before answering `tools/list`".to_owned());
             }
         }

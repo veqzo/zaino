@@ -170,6 +170,8 @@ impl SessionManager {
         let mut requests = self.ticket_requests.lock().await;
         requests.clients.retain(|c| c.has_changed().is_ok());
         requests.clients.push(rx);
+        // Reads that waited for a Client can run now.
+        self.visibility_changed();
         tx
     }
 
@@ -478,7 +480,13 @@ impl SessionManager {
             }
             let mut next = u64::MAX;
             let mut discover = Vec::new();
+            // Without a Client, a read for a binding waits, so a Daemon start makes
+            // no web request. A read after a Session write still runs.
+            let connected = !self.ticket_requests.lock().await.clients.is_empty();
             for (key, entry) in &mut cache {
+                if !connected && entry.pending == Some(Trigger::BindingOrManual) {
+                    continue;
+                }
                 let limits = reader.as_ref().and_then(|r| r.limits.get(&key.host));
                 let Some(due) = entry.due(visible.contains(key), limits) else {
                     continue;

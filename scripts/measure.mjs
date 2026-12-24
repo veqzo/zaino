@@ -63,6 +63,8 @@ async function sample(scenario, processes) {
     record(scenario+"."+name+".cpu_ms", last?.cpu - first?.cpu);
     record(scenario+"."+name+".rss_MiB", last && Math.ceil(last.rss));
     record(scenario+"."+name+".wakeups_proxy", counts.length ? switches : undefined);
+    // macOS reports process switches only, so it has no thread count.
+    record(scenario+"."+name+".threads", process.platform === "darwin" || !counts.length ? undefined : counts.length);
   }
 }
 

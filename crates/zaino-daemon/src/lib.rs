@@ -17,6 +17,7 @@ mod session;
 mod status;
 mod sync;
 mod usage;
+mod wake;
 #[cfg(windows)]
 mod windows_job;
 mod workspace;

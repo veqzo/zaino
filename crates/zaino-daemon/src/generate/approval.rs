@@ -35,6 +35,8 @@ fn record_path(paths: &DaemonPaths) -> std::path::PathBuf {
 
 /// Longest wait for the approval record lock. Callers run on blocking threads.
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+// This poll stays: a file lock has no wait with a time limit. It runs only while
+// another process holds the lock, for at most `LOCK_WAIT`.
 const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
 #[expect(clippy::disallowed_methods, reason = "File lock timeout")]

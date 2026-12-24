@@ -34,7 +34,7 @@ use crate::workspace::{WorkspaceError, WorkspaceManager};
 use acp::{AcpClient, AcpError, AcpIncoming, SelectionKind, SelectionUpdate};
 use adapter::{HarnessRegistry, SessionHarnessAdapter};
 use config::PreparedLaunch;
-use credential_relay::{CredentialRelay, RELAY_INTERVAL};
+use credential_relay::{CredentialRelay, RELAY_RETRY};
 use store::{PersistedSessionMeta, SessionDiskStore};
 
 /// Errors produced by Session lifecycle operations.
@@ -126,6 +126,8 @@ struct PermissionRequest {
 #[derive(Default)]
 struct ActiveTurn {
     deferred_permissions: Vec<PermissionRequest>,
+    /// Keeps Usage limits fresh while the turn runs.
+    _usage_demand: Option<crate::usage::UsageDemand>,
 }
 
 struct PendingPermission {
@@ -536,7 +538,7 @@ impl SessionManager {
         }
         // Start before the process: a refresh can happen during the handshake.
         let relay =
-            CredentialRelay::start(std::mem::take(&mut launch.credential_links), RELAY_INTERVAL);
+            CredentialRelay::start(std::mem::take(&mut launch.credential_links), RELAY_RETRY);
         let discovery = self.discovery.register(launch.authorization.as_deref());
         let (acp, in_rx) = AcpClient::spawn(
             &launch.spec,
@@ -838,7 +840,10 @@ impl SessionManager {
                     SessionEventKind::ProgressChanged { progress },
                 );
             }
-            guard.active_turn = Some(ActiveTurn::default());
+            guard.active_turn = Some(ActiveTurn {
+                _usage_demand: Some(self.usage.demand()),
+                ..ActiveTurn::default()
+            });
             set_state(
                 &mut guard,
                 &self.notifications,
@@ -985,7 +990,7 @@ impl SessionManager {
             .prepare_launch(adapter, &cwd, session_id, role, Some(enabled))
             .await?;
         let relay =
-            CredentialRelay::start(std::mem::take(&mut launch.credential_links), RELAY_INTERVAL);
+            CredentialRelay::start(std::mem::take(&mut launch.credential_links), RELAY_RETRY);
         let discovery = self.discovery.register(launch.authorization.as_deref());
         let (acp, in_rx) = AcpClient::spawn(&launch.spec, &cwd, launch.secrets.take(), harness)?;
         let acp = Arc::new(acp);

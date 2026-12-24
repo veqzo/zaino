@@ -10,8 +10,9 @@ use reqwest::header::{AUTHORIZATION, HeaderValue};
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zaino_harness::{
     AccountReader, CommandUsageReader, Harness, HttpUsageReader, LimitSignal, UsageReader,
@@ -34,6 +35,17 @@ pub(crate) struct UsageManager {
     snapshots: RwLock<HashMap<Harness, Observation>>,
     manual_read: Mutex<()>,
     notifications: broadcast::Sender<JsonRpcNotification>,
+    /// Number of connected Clients and running turns.
+    demand: watch::Sender<usize>,
+}
+
+/// Keeps the Usage limits fresh until it is dropped.
+pub(crate) struct UsageDemand(watch::Sender<usize>);
+
+impl Drop for UsageDemand {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
 }
 
 #[derive(Default)]
@@ -60,6 +72,7 @@ impl UsageManager {
             http,
             manual_read: Mutex::new(()),
             notifications,
+            demand: watch::Sender::new(0),
             snapshots: RwLock::new(
                 Harness::ALL
                     .into_iter()
@@ -80,6 +93,12 @@ impl UsageManager {
                     .collect(),
             ),
         }
+    }
+
+    /// Registers a connected Client or a running turn.
+    pub(crate) fn demand(&self) -> UsageDemand {
+        self.demand.send_modify(|count| *count += 1);
+        UsageDemand(self.demand.clone())
     }
 
     pub(crate) async fn get(&self) -> UsageGetResult {
@@ -111,8 +130,23 @@ impl UsageManager {
                 let base_url = settings
                     .and_then(|entry| entry.base_url.as_deref())
                     .unwrap_or(reader.base_url);
+                let interval = Duration::from_secs(seconds);
                 let mut account_tasks = JoinSet::new();
+                let mut demand = usage.demand.subscribe();
+                let mut read_at: Option<Instant> = None;
                 loop {
+                    // Without a Client or a running turn there is no timer and no read.
+                    tokio::select! {
+                        () = shutdown.cancelled() => break,
+                        () = demanded(&mut demand, true) => {}
+                    }
+                    if let Some(at) = read_at {
+                        tokio::select! {
+                            () = shutdown.cancelled() => break,
+                            () = demanded(&mut demand, false) => continue,
+                            () = tokio::time::sleep_until(at + interval) => {}
+                        }
+                    }
                     let revision = usage.revision(harness).await;
                     let token = tokio::select! {
                         () = shutdown.cancelled() => break,
@@ -120,13 +154,13 @@ impl UsageManager {
                     };
                     let Some((auth, token_digest)) = token else {
                         account_tasks.abort_all();
-                        usage
-                            .publish_windows(harness, Vec::new(), None, revision)
-                            .await;
-                        tokio::select! {
-                            () = shutdown.cancelled() => break,
-                            () = tokio::time::sleep(Duration::from_secs(seconds)) => {}
+                        // With nothing to clear, a Client gets no change notification.
+                        if usage.has_reading(harness).await {
+                            usage
+                                .publish_windows(harness, Vec::new(), None, revision)
+                                .await;
                         }
+                        read_at = Some(Instant::now());
                         continue;
                     };
 
@@ -168,14 +202,21 @@ impl UsageManager {
                             revision,
                         )
                         .await;
-                    tokio::select! {
-                        () = shutdown.cancelled() => break,
-                        () = tokio::time::sleep(Duration::from_secs(seconds)) => {}
-                    }
+                    read_at = Some(Instant::now());
                 }
             });
         }
         tasks
+    }
+
+    async fn has_reading(&self, harness: Harness) -> bool {
+        self.snapshots
+            .read()
+            .await
+            .get(&harness)
+            .is_some_and(|record| {
+                record.snapshot.status != UsageStatus::Unknown || record.snapshot.account.is_some()
+            })
     }
 
     async fn revision(&self, harness: Harness) -> u64 {
@@ -456,6 +497,12 @@ impl UsageManager {
         let body = self.fetch_json(url, auth, reader.headers).await?;
         (reader.parse)(&body)
     }
+}
+
+/// Waits until there is demand (`wanted`), or until there is none.
+async fn demanded(demand: &mut watch::Receiver<usize>, wanted: bool) {
+    // The sender lives in the manager, which the poller keeps alive.
+    drop(demand.wait_for(|count| (*count > 0) == wanted).await);
 }
 
 fn observed_at_epoch_ms() -> Option<u64> {

@@ -2355,14 +2355,17 @@ impl Fixture {
     }
 
     fn emit_for(&self, session_id: &str, seq: u64, event: SessionEventKind) {
+        let envelope = SessionEventEnvelope {
+            session_id: session_id.to_owned(),
+            seq,
+            timestamp_ms: 0,
+            event,
+        };
+        // As in the Daemon, live events must also be available on a later subscription.
+        self.client.record_session_event(envelope.clone());
         self.client
             .emit_notification(crate::daemon_client::DaemonNotification::SessionEvent(
-                SessionEventEnvelope {
-                    session_id: session_id.to_owned(),
-                    seq,
-                    timestamp_ms: 0,
-                    event,
-                },
+                envelope,
             ));
     }
 
@@ -2764,12 +2767,6 @@ async fn closed_tab_releases_history_and_reloads_with_draft(app: &mut TestAppCon
     let result = SessionEventKind::AgentMessageChunk {
         text: "Done".into(),
     };
-    fixture.client.record_session_event(SessionEventEnvelope {
-        session_id: fixture.session_id.clone(),
-        seq: 2,
-        timestamp_ms: 0,
-        event: result.clone(),
-    });
     fixture.emit(2, result);
     fixture.emit(
         3,
@@ -2799,12 +2796,12 @@ async fn closed_tab_releases_history_and_reloads_with_draft(app: &mut TestAppCon
     fixture.wait("session-agent-2");
     fixture.click("session-composer");
     fixture.view.simulate_keystrokes("enter");
-    fixture.wait("session-user-3");
+    fixture.wait("session-user-4");
     let history = fixture
         .client
         .session_subscribe(zaino_protocol::SessionSubscribeParams {
             session_id: fixture.session_id.clone(),
-            after_seq: Some(2),
+            after_seq: Some(3),
         })
         .await
         .unwrap();
@@ -2815,7 +2812,7 @@ async fn closed_tab_releases_history_and_reloads_with_draft(app: &mut TestAppCon
         }
     );
     fixture.click("close-tab-0");
-    fixture.permission(4);
+    fixture.permission(5);
     fixture.wait("session-island");
     fixture.root_shell.read_with(&fixture.view, |shell, _| {
         assert!(

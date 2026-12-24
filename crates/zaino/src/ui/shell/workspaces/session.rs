@@ -321,7 +321,10 @@ impl ZainoShell {
             }
         }
         let background = !model.has_session_tab(&id);
-        if background && let Some(session) = model.session(&id) {
+        if background
+            && self.workspace_shell.sessions.drafts.contains_key(&id)
+            && let Some(session) = model.session(&id)
+        {
             let message = match envelope.wire() {
                 Some(SessionEventKind::PermissionRequested { .. }) => Some("needs you"),
                 Some(SessionEventKind::TurnCompleted { .. }) => Some("finished"),
@@ -494,6 +497,11 @@ impl ZainoShell {
         {
             return;
         }
+        let previous_progress = self
+            .workspace_shell
+            .model
+            .session(id)
+            .and_then(|session| session.progress.clone());
         let generation = Arc::new(());
         timeline.replay = Some(generation.clone());
         let initial = !timeline.subscribed && timeline.seq == 0;
@@ -605,7 +613,14 @@ impl ZainoShell {
                         }
                         newly_subscribed = !timeline.subscribed;
                         timeline.subscribed = true;
-                        shell.workspace_shell.model.refresh_session(session);
+                        let model = &mut shell.workspace_shell.model;
+                        // Ticket progress can change while the same event sequence replays.
+                        if model.session(&id).is_some_and(|current| {
+                            current.latest_seq < session.latest_seq
+                                || current.progress == previous_progress
+                        }) {
+                            model.refresh_session(session);
+                        }
                     }
                     Err(err) => shell.show_toast(err, true, cx),
                 }

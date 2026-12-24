@@ -157,6 +157,32 @@ async fn scrollbar_appears_only_for_long_content_and_follows_the_wheel(app: &mut
 }
 
 #[gpui::test]
+async fn settings_scrollbar_stays_clear_of_cards_at_each_supported_width(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait("main-panel");
+    fixture.freeze_motion();
+    fixture.click("nav-settings");
+    fixture.wait("settings-panel");
+    for (width, height) in [(1024.0, 700.0), (1280.0, 800.0), (1920.0, 1080.0)] {
+        fixture
+            .view
+            .simulate_resize(gpui::size(px(width), px(height)));
+        fixture.view.run_until_parked();
+        let thumb = fixture.wait("scrollbar-settings-scroll");
+        let card = fixture.wait("Daemon");
+        let main = fixture.wait("main-panel");
+        assert!(
+            thumb.left() >= card.right(),
+            "scrollbar covers the card at {width}x{height}: thumb {thumb:?}, card {card:?}"
+        );
+        assert!(
+            thumb.right() <= main.right(),
+            "scrollbar leaves the main panel at {width}x{height}: thumb {thumb:?}, main {main:?}"
+        );
+    }
+}
+
+#[gpui::test]
 async fn scrollbar_covers_the_virtualized_timeline(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     for seq in 1..=200 {

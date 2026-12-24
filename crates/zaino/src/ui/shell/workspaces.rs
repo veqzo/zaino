@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AppContext as _, Bounds, Context, Div, FocusHandle, InteractiveElement as _,
-    IntoElement as _, KeyDownEvent, MouseButton, ParentElement as _, ScrollHandle,
+    AnyElement, AppContext as _, Bounds, Context, Div, Element, ElementId, FocusHandle,
+    GlobalElementId, InspectorElementId, InteractiveElement as _, IntoElement as _, KeyDownEvent,
+    LayoutId, MouseButton, ParentElement as _, Pixels, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, Window, div, px, svg,
 };
 use zaino_protocol::{
@@ -46,6 +47,8 @@ pub(super) struct WorkspaceShell {
     group_motion: BTreeMap<String, Tween>,
     tab_scroll: ScrollHandle,
     scroll_target: Option<(String, usize)>,
+    tab_viewport_width: Rc<Cell<Option<Pixels>>>,
+    tab_active: Rc<Cell<Option<usize>>>,
     underline: Option<Tween>,
     underline_position: Option<Tween>,
     pub(super) path: Option<PathBuf>,
@@ -71,6 +74,72 @@ impl SelectionControl {
             Self::Model => "Model",
             Self::Mode => "Mode",
         }
+    }
+}
+
+/// Tells `scroll` to reveal `active` when the tab strip changes width.
+///
+/// It wraps the scrolling strip so prepaint reads the viewport width from the layout
+/// before the strip applies scroll offsets. The `active` cell changes only during render,
+/// so a strip that the developer scrolled by hand stays put while the width stays the same.
+struct TabViewport {
+    scroll: ScrollHandle,
+    active: Rc<Cell<Option<usize>>>,
+    width: Rc<Cell<Option<Pixels>>>,
+    child: AnyElement,
+}
+
+impl Element for TabViewport {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        (): &mut (),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        let width = bounds.size.width;
+        if self.width.replace(Some(width)) != Some(width)
+            && let Some(index) = self.active.get()
+        {
+            self.scroll.scroll_to_item(index);
+        }
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut (),
+        (): &mut (),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        self.child.paint(window, cx);
     }
 }
 
@@ -679,9 +748,13 @@ impl ZainoShell {
             }
             workspace.scroll_target = target;
         }
+        workspace
+            .tab_active
+            .set(workspace.scroll_target.as_ref().map(|(_, index)| *index));
 
         let mut strip = div()
             .id("workspace-tabs")
+            .debug_selector(|| "workspace-tabs".into())
             .h(unit(46.0))
             .flex_shrink_0()
             .flex()
@@ -761,6 +834,7 @@ impl ZainoShell {
             }
             strip = strip.child(
                 div()
+                    .debug_selector(move || format!("tab-{index}"))
                     .relative()
                     .flex()
                     .items_center()
@@ -815,7 +889,12 @@ impl ZainoShell {
             .child(crate::ui::scrollbar::scrollbars_for(
                 "workspace-tabs",
                 crate::ui::scrollbar::ScrollSource::Handle(workspace.tab_scroll.clone()),
-                strip.flex_1().min_w_0(),
+                TabViewport {
+                    scroll: workspace.tab_scroll.clone(),
+                    active: workspace.tab_active.clone(),
+                    width: workspace.tab_viewport_width.clone(),
+                    child: strip.flex_1().min_w_0().into_any_element(),
+                },
             ))
             .child(self.panel_button(window, cx))
     }

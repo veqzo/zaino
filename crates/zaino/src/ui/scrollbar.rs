@@ -58,6 +58,7 @@ impl ScrollSource {
 pub(crate) struct Scrollbars {
     name: SharedString,
     content: Content,
+    right_gutter: bool,
 }
 
 enum Content {
@@ -70,6 +71,7 @@ pub(crate) fn scrolled(name: impl Into<SharedString>, area: Stateful<gpui::Div>)
     Scrollbars {
         name: name.into(),
         content: Content::Own(area),
+        right_gutter: false,
     }
 }
 
@@ -82,6 +84,17 @@ pub(crate) fn scrollbars_for(
     Scrollbars {
         name: name.into(),
         content: Content::Tracked(source, area.into_any_element()),
+        right_gutter: false,
+    }
+}
+
+impl Scrollbars {
+    /// Draws the vertical thumb just outside the right edge, clear of the content.
+    ///
+    /// Use it on a centred column whose cards reach both edges of the scroll viewport.
+    pub(crate) fn in_right_gutter(mut self) -> Self {
+        self.right_gutter = true;
+        self
     }
 }
 
@@ -103,6 +116,7 @@ impl RenderOnce for Scrollbars {
             name: self.name,
             source,
             child,
+            right_gutter: self.right_gutter,
         }
     }
 }
@@ -111,6 +125,7 @@ struct Overlay {
     name: SharedString,
     source: ScrollSource,
     child: AnyElement,
+    right_gutter: bool,
 }
 
 impl Overlay {
@@ -142,6 +157,11 @@ impl Overlay {
                 (
                     point(view.left() + along, view.bottom() - across),
                     size(px(long), px(width)),
+                )
+            } else if self.right_gutter {
+                (
+                    point(view.right() + px(inset), view.top() + along),
+                    size(px(width), px(long)),
                 )
             } else {
                 (

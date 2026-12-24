@@ -7,12 +7,11 @@ use gpui::{
     Styled as _, WeakEntity, Window, div,
 };
 
-use super::{ZainoShell, layout, unit};
+use super::{ZainoShell, unit};
 
 #[derive(Default)]
 pub(super) struct Views {
     tabs: Option<Entity<Region>>,
-    sidebar: Option<Entity<Region>>,
     pub(super) messages: Option<Entity<Region>>,
     composer: Option<Entity<Region>>,
 }
@@ -20,7 +19,6 @@ pub(super) struct Views {
 #[derive(Clone, Copy)]
 enum Area {
     Tabs,
-    Sidebar,
     Messages,
     Composer,
 }
@@ -60,17 +58,12 @@ impl Render for Region {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.owner
             .update(cx, |shell, cx| {
-                let generation = match self.area {
-                    Area::Sidebar => Some(&shell.sidebar_generation),
-                    Area::Messages => Some(&shell.messages_generation),
-                    Area::Tabs | Area::Composer => None,
-                };
-                if let Some(generation) = generation {
+                if matches!(self.area, Area::Messages) {
+                    let generation = &shell.messages_generation;
                     generation.set(generation.get() + 1);
                 }
                 match self.area {
                     Area::Tabs => shell.render_tabs(window, cx).size_full(),
-                    Area::Sidebar => shell.sidebar_contents(window, cx),
                     Area::Messages | Area::Composer => {
                         let Some(session) = shell
                             .visible_session_id()
@@ -110,23 +103,6 @@ impl ZainoShell {
             StyleRefinement::default()
                 .w_full()
                 .h(unit(46.))
-                .flex_shrink_0(),
-        )
-    }
-
-    pub(in crate::ui::shell) fn session_sidebar(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        Region::get(
-            &mut self.workspace_shell.sessions.views.sidebar,
-            Area::Sidebar,
-            cx,
-        )
-        .cached(
-            StyleRefinement::default()
-                .w(unit(layout::SIDEBAR_WIDTH))
-                .h_full()
                 .flex_shrink_0(),
         )
     }

@@ -4,7 +4,7 @@ mod session_view;
 mod sidebar;
 mod status_and_errors;
 use crate::ui::test_frames::DrawnBounds as _;
-use gpui::{Modifiers, TestAppContext};
+use gpui::{AppContext as _, Modifiers, TestAppContext};
 use tokio::runtime::Builder;
 use zaino_protocol::{SessionCreateParams, WorkspaceAddParams};
 

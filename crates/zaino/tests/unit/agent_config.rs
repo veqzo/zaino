@@ -5,7 +5,8 @@ use zaino_protocol::{
     StoreEntrySummary,
 };
 
-use super::{FilesAction, FilesModel, LoadStatus};
+use super::cache::parse_file_for_path;
+use super::{FilesAction, FilesModel, LoadStatus, MarkdownBlock};
 
 fn entry(
     path: &str,
@@ -238,4 +239,31 @@ fn apply_content_sets_detail_and_action_state_transitions() {
     );
     model.fail_action("boom");
     assert_eq!(model.action().error.as_deref(), Some("boom"));
+}
+
+#[test]
+fn toml_preview_keeps_line_breaks_and_indentation_while_markdown_stays_rendered() {
+    let toml = "[command]\r\n  argv = [\"cargo\", \"test\"]\r\n\r\n[limits]\r\n  timeout = 30\r\n";
+    let parsed_toml = parse_file_for_path("policies/standard-dev.toml", toml);
+    assert!(!parsed_toml.frontmatter.present);
+    assert_eq!(
+        parsed_toml.markdown.blocks,
+        vec![MarkdownBlock::CodeBlock {
+            language: None,
+            code: "[command]\n  argv = [\"cargo\", \"test\"]\n\n[limits]\n  timeout = 30"
+                .to_owned(),
+        }]
+    );
+
+    let markdown = "# Heading\n\n- item\n";
+    let parsed_markdown = parse_file_for_path("rules/style.md", markdown);
+    assert_eq!(parsed_markdown.markdown.blocks.len(), 2);
+    assert!(matches!(
+        parsed_markdown.markdown.blocks[0],
+        MarkdownBlock::Heading { level: 1, .. }
+    ));
+    assert!(matches!(
+        parsed_markdown.markdown.blocks[1],
+        MarkdownBlock::ListItem { .. }
+    ));
 }

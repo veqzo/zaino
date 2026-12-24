@@ -272,7 +272,14 @@ async fn keyboard_context_menu_opens_at_focused_row_far_down_and_stays_in_window
             .session;
         sessions.push(session);
     }
-    sessions.sort_by(|left, right| left.id.cmp(&right.id));
+    // The sidebar orders Sessions by the number in their ID.
+    sessions.sort_by_key(|session| {
+        session
+            .id
+            .rsplit('-')
+            .next()
+            .and_then(|number| number.parse::<u64>().ok())
+    });
     let target = sessions[30].id.clone();
     let first_selector: &'static str = format!("session-{}", sessions[0].id).leak();
     let row_selector: &'static str = format!("session-{target}").leak();

@@ -122,12 +122,18 @@ async function run(archived) {
     if (desktop) {
       const launch = performance.now();
       app = spawn(client,[],options);
-      let shown = false;
-      try {
-        while (performance.now()-launch<10000 && !(shown=visible(app.pid))) await pause(30);
-      } catch { /* Window inspection unavailable. */ }
+      let shown = false, windowError;
+      const deadline = launch + 10000;
+      while (performance.now() < deadline && !shown) {
+        try { shown = visible(app.pid); }
+        catch (error) { windowError = error; }
+        if (!shown && performance.now() < deadline) await pause(30);
+      }
+      if (!shown && windowError)
+        console.error(label + ".client.window_ms error:", windowError.message);
       record(label+".client.window_ms",shown ? Math.ceil(performance.now()-launch) : undefined);
       input = createInterface({input:process.stdin,output:process.stderr});
+      input.on("SIGINT", () => abort.abort());
     } else record(label+".client.window_ms");
     async function measure(name, instruction) {
       if (app) {

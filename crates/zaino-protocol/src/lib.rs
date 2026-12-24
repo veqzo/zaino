@@ -31,11 +31,12 @@ pub use completion::*;
 pub use diff::*;
 pub use harness_kind::HarnessKind;
 pub use jsonrpc::{
-    DOMAIN_ERROR, INCOMPATIBLE_VERSION, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST,
-    ImportFileErrorData, JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, MAX_FRAME_SIZE_BYTES, METHOD_NOT_FOUND, MatchingWorkspaceRef, NOT_INITIALIZED,
-    PARSE_ERROR, RequestId, SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE, SyncConflictErrorData,
-    SyncRemoteUnreachableErrorData, WorkspaceAddErrorData,
+    CancelRequestParams, DOMAIN_ERROR, INCOMPATIBLE_VERSION, INTERNAL_ERROR, INVALID_PARAMS,
+    INVALID_REQUEST, ImportFileErrorData, JSONRPC_VERSION, JsonRpcError, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES, METHOD_NOT_FOUND, METHOD_REQUEST_CANCEL,
+    MatchingWorkspaceRef, NOT_INITIALIZED, PARSE_ERROR, RequestId, SESSION_START_TIMEOUT,
+    SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE, SyncConflictErrorData, SyncRemoteUnreachableErrorData,
+    WorkspaceAddErrorData,
 };
 pub use lineup::{
     LineupActivateParams, LineupAssignmentDto, LineupDto, LineupListResult, METHOD_LINEUP_ACTIVATE,

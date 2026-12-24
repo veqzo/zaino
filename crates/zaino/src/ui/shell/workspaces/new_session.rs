@@ -790,10 +790,19 @@ impl ZainoShell {
                         .debug_selector(|| "session-started".into())
                         .child("Session started"),
                     Err(message) => div()
+                        .debug_selector(|| "session-start-failed".into())
                         .text_color(colors::DANGER.to_hsla())
                         .child(message.clone()),
                 });
-        let column = column.child(self.render_pack(window, cx)).children(outcome);
+        let starting = self.workspace_shell.new_session.starting.then(|| {
+            div()
+                .debug_selector(|| "session-starting".into())
+                .child("Starting Session…")
+        });
+        let column = column
+            .child(self.render_pack(window, cx))
+            .children(starting)
+            .children(outcome);
         div().size_full().child(crate::ui::scrollbar::scrolled(
             "new-session-scroll",
             div()

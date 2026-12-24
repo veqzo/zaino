@@ -211,6 +211,18 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     {
         return fake_account_command(&args, output);
     }
+    // A slow or failing start: `initialize` and `session/new` wait this long.
+    let start_delay = args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--start-delay-ms").then(|| pair[1].to_str()?.parse().ok())?)
+        .map(Duration::from_millis);
+    let fail_start = args.iter().any(|arg| arg == "--fail-start");
+    if let Some(path) = args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--pid-file").then_some(&pair[1]))
+    {
+        std::fs::write(path, std::process::id().to_string())?;
+    }
     let turn_error = args
         .windows(2)
         .find_map(|pair| (pair[0] == "--turn-error").then_some(&pair[1]));
@@ -256,6 +268,24 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         };
         let id = msg.get("id").cloned();
         let params = msg.get("params");
+        if matches!(method, "initialize" | "session/new")
+            && let Some(delay) = start_delay
+        {
+            std::thread::sleep(delay);
+        }
+        if method == "session/new" && fail_start {
+            if let Some(req_id) = id {
+                send_json(
+                    &mut stdout,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32000, "message": "synthetic start failure"}
+                    }),
+                )?;
+            }
+            continue;
+        }
 
         match method {
             "initialize" => {

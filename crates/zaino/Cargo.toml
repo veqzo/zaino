@@ -53,6 +53,7 @@ gpui_renderer_wgpu = { version = "=0.3.0", default-features = false, features = 
 ttf-parser = "0.25.1"
 gpui = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 zaino = { path = ".", features = ["test-support"] }
 
 [lints]

@@ -215,7 +215,6 @@ pub struct ZainoShell {
     sync_popover_view: gpui::Entity<SyncPopoverView>,
     pin_view: gpui::Entity<ticket_pin::PinView>,
     package_dialog_view: gpui::Entity<packages::PackageDialogView>,
-    pin_dialog: Option<ticket_pin::Dialog>,
     hold_delete_dialog: Option<gpui::Entity<crate::ui::hold_delete::HoldDeleteDialog>>,
     hold_delete_subscription: Option<gpui::Subscription>,
     ticket_details: crate::ui::views::ticket_details::TicketDetailsState,
@@ -407,7 +406,7 @@ impl ZainoShell {
         let sync_popover_view = cx.new(|_| SyncPopoverView {
             owner: shell_weak.clone(),
         });
-        let pin_view = cx.new(|_| ticket_pin::PinView::new(shell_weak));
+        let pin_view = cx.new(|_| ticket_pin::PinView::default());
         let packages = cx.new(|cx| {
             SkillPackagesPage::new(
                 Arc::clone(&tokio_rt),
@@ -493,7 +492,6 @@ impl ZainoShell {
             sync_popover_view,
             pin_view,
             package_dialog_view,
-            pin_dialog: None,
             hold_delete_dialog: None,
             hold_delete_subscription: None,
             ticket_details: crate::ui::views::ticket_details::TicketDetailsState::default(),
@@ -560,9 +558,8 @@ impl ZainoShell {
                 }
                 SettingsEvent::ClientSettingsChanged => {
                     if !shell.show_github_tickets(cx) {
-                        shell.pin_dialog = None;
+                        shell.pin_view.update(cx, ticket_pin::PinView::close);
                         shell.ticket_details.close();
-                        shell.notify_pin(cx);
                         shell.notify_ticket_details(cx);
                     }
                     shell.palette.notify_if_open(cx);
@@ -846,9 +843,8 @@ impl ZainoShell {
                             if was_connected && shell.connection.is_offline() {
                                 shell.set_client(None, cx);
                                 shell.reported_shown = None;
-                                shell.pin_dialog = None;
+                                shell.pin_view.update(cx, ticket_pin::PinView::close);
                                 shell.ticket_details.close();
-                                shell.notify_pin(cx);
                                 shell.notify_ticket_details(cx);
                                 shell.lineups.set_daemons(Vec::new());
                                 shell.usage.set_supported(false);
@@ -1331,7 +1327,7 @@ impl ZainoShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pin_dialog.is_some() {
+        if self.pin_view.read(cx).is_open() {
             self.pin_key(&event.keystroke.key, cx);
             return;
         }
@@ -1610,9 +1606,6 @@ impl ZainoShell {
         self.notify_island(cx);
         if self.sync.is_popover_open() {
             self.notify_sync_popover(cx);
-        }
-        if self.pin_dialog.is_some() {
-            self.notify_pin(cx);
         }
     }
 
@@ -2123,7 +2116,7 @@ impl ZainoShell {
             .flex()
             .flex_row()
             .on_action(cx.listener(|shell, _: &FocusNext, window, cx| {
-                if shell.pin_dialog.is_some() || shell.hold_delete_dialog.is_some() {
+                if shell.pin_view.read(cx).is_open() || shell.hold_delete_dialog.is_some() {
                     return;
                 }
                 if shell.palette.is_open() {
@@ -2136,7 +2129,7 @@ impl ZainoShell {
                 }
             }))
             .on_action(cx.listener(|shell, _: &FocusPrev, window, cx| {
-                if shell.pin_dialog.is_some() || shell.hold_delete_dialog.is_some() {
+                if shell.pin_view.read(cx).is_open() || shell.hold_delete_dialog.is_some() {
                     return;
                 }
                 if shell.palette.is_open() {

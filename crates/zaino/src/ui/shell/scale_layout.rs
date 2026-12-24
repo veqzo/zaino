@@ -523,7 +523,7 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
     fixture.settle();
     assert!(inside(fixture.wait("ticket-pin-input"), window_bounds()));
     fixture.shell.update(&mut fixture.view, |shell, cx| {
-        shell.pin_dialog = None;
+        shell.pin_view.update(cx, super::ticket_pin::PinView::close);
         cx.notify();
     });
 

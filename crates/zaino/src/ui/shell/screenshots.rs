@@ -233,7 +233,7 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.open_pin(&session, w, cx);
     })?;
     shot("completion", &|s, _, cx| {
-        s.pin_dialog = None;
+        s.pin_view.update(cx, super::ticket_pin::PinView::close);
         s.edit_prompt(&session, "/", 1, cx);
     })?;
     shot("ticket-details", &|s, w, cx| {

@@ -214,6 +214,26 @@ conflicting files. If only one write succeeds, retry to add the other file.
 The usual Machine approval and Role selection rules apply. Wiring does not
 edit native files or run `rtk init`.
 
+### Redaction of approval text
+
+Approval previews, ACP error messages and Harness diagnostics hide secrets by
+name, by known form and by value. The search by value uses the process
+environment, the `.env` files and the Harness launch values. Approval previews
+and diagnostics count a process environment value only if its name or form
+looks secret. The length of a value, in characters, decides how it matches.
+Each line of a value with several lines follows the rule for its own length.
+
+| Length | Match by value |
+|---|---|
+| 1 to 3 | None |
+| 4 to 7 | Only as a whole word: no letter, digit or `_` beside it |
+| 8 or more | At any place |
+
+**Remaining risk:** a secret with fewer than 4 characters is visible, unless
+the check by name or form hides it. A secret with 4 to 7 characters is visible
+when it is part of a longer word. The redaction does not change the hash of an
+approval.
+
 ### Workspace script approvals
 
 MCP attempts add pending entries to the existing Machine-local

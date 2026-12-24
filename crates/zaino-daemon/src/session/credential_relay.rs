@@ -68,7 +68,6 @@ pub(super) enum Repair {
 }
 
 /// One credential link and the shared file identity it was last aligned with.
-#[cfg_attr(not(unix), expect(dead_code, reason = "links are Unix-only"))]
 pub(super) struct RelayedLink {
     root: PathBuf,
     link: CredentialLink,

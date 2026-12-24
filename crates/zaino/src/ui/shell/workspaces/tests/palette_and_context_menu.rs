@@ -425,3 +425,65 @@ async fn palette_blocks_shell_shortcuts_and_tab_escape(app: &mut TestAppContext)
     view.run_until_parked();
     assert!(view.debug_bounds("palette-overlay").is_none());
 }
+
+#[gpui::test]
+async fn palette_orders_sessions_by_id_number(app: &mut TestAppContext) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let client = Arc::new(MockDaemonClient::new());
+    let workspace = client
+        .workspace_add(WorkspaceAddParams {
+            path: "/work/numbered-palette".into(),
+            confirmed_common_dir: None,
+        })
+        .await
+        .unwrap()
+        .workspace;
+    for _ in 0..10 {
+        client
+            .session_create(SessionCreateParams {
+                workspace_id: workspace.id.clone(),
+                title: None,
+                harness: HarnessKind::DEFAULT.as_str().to_owned(),
+                role: None,
+                model: None,
+            })
+            .await
+            .unwrap();
+    }
+    let init = client.initialize().await.unwrap();
+    let (shell, view) = app.add_window_view(|_, cx| {
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        ZainoShell::new_with_client(runtime.clone(), fonts, client.clone(), init, cx)
+    });
+    wait_for(&runtime, view, "session-sess-10");
+
+    view.simulate_keystrokes(palette_shortcut());
+    wait_for(&runtime, view, "palette-input");
+    view.simulate_input("sess-");
+    view.run_until_parked();
+    wait_for(&runtime, view, "palette-item-6");
+    assert!(view.debug_bounds("palette-item-7").is_none());
+    view.simulate_keystrokes("down");
+    view.simulate_keystrokes("enter");
+    view.run_until_parked();
+
+    assert!(view.debug_bounds("palette-overlay").is_none());
+    shell.read_with(view, |shell, _| {
+        assert_eq!(
+            shell
+                .workspace_shell
+                .model
+                .active()
+                .and_then(Tab::session_id),
+            Some("sess-2")
+        );
+    });
+}

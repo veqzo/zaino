@@ -673,6 +673,7 @@ impl SessionManager {
             }
             out.push(guard.dto.clone());
         }
+        out.sort_by(|a, b| compare_session_ids(&a.id, &b.id));
         Ok(out)
     }
 
@@ -1930,6 +1931,23 @@ fn set_state(
     );
 }
 
+fn compare_session_ids(a: &str, b: &str) -> std::cmp::Ordering {
+    session_id_number(a)
+        .cmp(&session_id_number(b))
+        .then_with(|| a.cmp(b))
+}
+
+/// Returns the trailing decimal number of a Session ID, if it has one.
+fn session_id_number(id: &str) -> Option<u64> {
+    let start = id
+        .rfind(|ch: char| !ch.is_ascii_digit())
+        .map_or(0, |i| i + 1);
+    if start == id.len() {
+        return None;
+    }
+    id[start..].parse().ok()
+}
+
 fn record_and_emit(
     record: &mut SessionRecord,
     notifications: &broadcast::Sender<JsonRpcNotification>,
@@ -1976,4 +1994,16 @@ fn warn_missing_tools(
             update: serde_json::json!({"sessionUpdate":"warning","message":message}),
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_ids_compare_by_number_with_stable_non_numeric_order() {
+        let mut ids = ["sess-10", "zeta", "sess-2", "alpha", "sess-1"];
+        ids.sort_by(|a, b| compare_session_ids(a, b));
+        assert_eq!(ids, ["alpha", "zeta", "sess-1", "sess-2", "sess-10"]);
+    }
 }

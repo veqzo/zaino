@@ -180,6 +180,50 @@ fn init_git_repo(dir: &Path) -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn session_list_orders_sessions_by_id_number() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    register_fake_harness(&harness.handle, "slow_reply", None, Vec::new());
+    let repo_dir = harness.tmp.path().join("numbered-repo");
+    init_git_repo(&repo_dir)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({ "path": repo_dir })),
+    )
+    .await?;
+    let workspace_id = added["result"]["workspace"]["id"].clone();
+    for n in 0..10 {
+        let created = send_rpc(
+            &mut ws,
+            3 + n,
+            METHOD_SESSION_CREATE,
+            Some(json!({
+                "workspace_id": workspace_id,
+                "harness": "fake"
+            })),
+        )
+        .await?;
+        assert!(created["error"].is_null(), "create failed: {created}");
+    }
+
+    let listed = send_rpc(&mut ws, 20, METHOD_SESSION_LIST, Some(json!({}))).await?;
+    let ids: Vec<String> = listed["result"]["sessions"]
+        .as_array()
+        .context("sessions array")?
+        .iter()
+        .map(|session| session["id"].as_str().expect("session id").to_owned())
+        .collect();
+    let expected: Vec<String> = (1..=10).map(|n| format!("sess-{n}")).collect();
+    assert_eq!(ids, expected);
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn protocol_v2_client_fails_initialize_naming_both_versions() -> anyhow::Result<()> {
     let harness = SessionTestHarness::start().await?;
     let mut ws = harness.connect().await?;

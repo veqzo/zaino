@@ -121,7 +121,8 @@ async fn drain(mut pipe: impl AsyncRead + Unpin, known: &SecretMap, launch: &Sec
 }
 
 fn sanitize(text: &str, known: &SecretMap, launch: &SecretMap) -> String {
-    if known.contains_value_line_in(text)
+    // Launch values come from the configuration, so each of them stays private.
+    if known.contains_private_value_line_in(text)
         || launch.contains_value_line_in(text)
         || is_secret_key_name(text)
         || is_secret_value_pattern(text)
@@ -164,5 +165,22 @@ mod tests {
         // Built from parts so the secret scanner does not match a fixture header.
         let input = format!("safe\n-----BEGIN {} KEY-----\nfixture\n", "PRIVATE");
         assert_eq!(drain(input.as_bytes(), &known, &launch).await, "\nsafe");
+    }
+
+    #[tokio::test]
+    async fn keeps_lines_with_ordinary_machine_settings() {
+        let mut known = SecretMap::new();
+        known.insert_env("SHLVL".into(), "1".into());
+        known.insert_env("SystemDrive".into(), "C:".into());
+        known.insert_env("FIXTURE_API_KEY".into(), "synthetic-process".into());
+        let launch = SecretMap::from_map(BTreeMap::from([(
+            "PLAIN".to_owned(),
+            "synthetic-launch".to_owned(),
+        )]));
+        let input = "at C:\\app\\main.js:1:1\nsynthetic-process\nsynthetic-launch";
+        assert_eq!(
+            drain(input.as_bytes(), &known, &launch).await,
+            "\nat C:\\\\app\\\\main.js:1:1\n[redacted]\n[redacted]"
+        );
     }
 }

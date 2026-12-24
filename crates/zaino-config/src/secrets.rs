@@ -153,6 +153,19 @@ impl SecretMap {
             .any(|line| !line.is_empty() && text.contains(line))
     }
 
+    /// Like [`Self::contains_value_line_in`], but counts a process-environment value only
+    /// if its name or its form looks secret. This keeps lines that hold ordinary machine
+    /// settings such as `SystemDrive`. All dotenv values still count.
+    pub fn contains_private_value_line_in(&self, text: &str) -> bool {
+        self.env_vars
+            .iter()
+            .filter(|(key, value)| is_secret_key_name(key) || is_secret_value_pattern(value))
+            .map(|(_, value)| value)
+            .chain(self.dotenv_vars.values())
+            .flat_map(|value| value.lines())
+            .any(|line| !line.is_empty() && text.contains(line))
+    }
+
     /// Returns the number of distinct addressable variables across process env and `.env`.
     pub fn len(&self) -> usize {
         let dotenv_only = self

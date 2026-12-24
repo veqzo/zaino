@@ -149,6 +149,7 @@ impl WorkspaceManager {
                 name: branch.to_owned(),
                 branch: Some(branch.to_owned()),
                 created_at_ms: now_epoch_ms(),
+                managed_worktree: true,
             };
             updated.by_path.insert(path.clone(), id.clone());
             updated.managed_worktrees.insert(id.clone(), common.clone());

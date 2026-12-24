@@ -43,6 +43,7 @@ impl Render for SettingsPage {
                 .flex_col()
                 .gap(unit(12.0))
                 .child(self.render_daemon_card(window, cx))
+                .children(self.render_worktree_cards(window, cx))
                 .child(self.render_machine_card(window, cx))
                 .child(self.render_sync_card(window, cx))
                 .child(self.render_directories_card(window, cx))
@@ -50,6 +51,7 @@ impl Render for SettingsPage {
                 .child(self.render_appearance_card(window, cx))
                 .child(self.render_motion_card(window, cx))
                 .child(self.render_workspaces_card(window, cx))
+                .children(self.render_script_card(window, cx))
                 .child(self.render_rtk_card(window, cx))
                 .child(self.render_scripts(window, cx))
                 .child(self.render_session_progress_card(window, cx)),
@@ -161,6 +163,214 @@ impl SettingsPage {
                         .child("Restart"),
                 ),
         )
+    }
+
+    fn render_worktree_cards(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
+        self.model
+            .workspaces()
+            .iter()
+            .filter(|workspace| workspace.managed_worktree)
+            .map(|workspace| {
+                let id = workspace.id.clone();
+                let selector = format!("settings-worktree-{id}");
+                let button_selector = format!("settings-archive-{id}");
+                let progress_selector = format!("settings-archive-progress-{id}");
+                let feedback_selector = format!("settings-archive-feedback-{id}");
+                let click_id = id.clone();
+                let busy = self.archive_busy;
+                let feedback = self.archive_feedback(&id).map(str::to_owned);
+                let archiving = busy
+                    && self
+                        .archive
+                        .as_ref()
+                        .is_some_and(|flow| flow.workspace_id == id);
+                let mut card = div()
+                    .debug_selector(move || selector.clone())
+                    .w_full()
+                    .p(unit(14.0))
+                    .rounded(unit(16.0))
+                    .border_1()
+                    .border_color(colors::DANGER_BORDER.to_hsla())
+                    .bg(colors::DANGER_BG.to_hsla())
+                    .flex()
+                    .flex_col()
+                    .gap(unit(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(unit(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(unit(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(unit(2.0))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(unit(13.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(colors::TEXT.to_hsla())
+                                            .child(workspace.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(unit(12.0))
+                                            .text_color(colors::TEXT_3.to_hsla())
+                                            .child("Delete this worktree and its sessions"),
+                                    ),
+                            )
+                            .child(
+                                button(
+                                    gpui::SharedString::from(format!("settings-archive-{id}")),
+                                    Button::Bordered,
+                                    !busy,
+                                    window,
+                                    cx,
+                                )
+                                .debug_selector(move || button_selector.clone())
+                                .border_color(colors::DANGER_BORDER.to_hsla())
+                                .text_color(colors::DANGER.to_hsla())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.request_archive(&click_id, cx);
+                                }))
+                                .child("Delete…"),
+                            ),
+                    );
+                if archiving {
+                    card = card.child(
+                        div()
+                            .debug_selector(move || progress_selector.clone())
+                            .text_size(unit(11.0))
+                            .text_color(colors::TEXT_3.to_hsla())
+                            .child("Archiving…"),
+                    );
+                }
+                if let Some(feedback) = feedback {
+                    card = card.child(
+                        div()
+                            .debug_selector(move || feedback_selector.clone())
+                            .text_size(unit(11.0))
+                            .line_height(unit(16.0))
+                            .text_color(colors::DANGER.to_hsla())
+                            .child(feedback),
+                    );
+                }
+                card
+            })
+            .collect()
+    }
+
+    fn render_script_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
+        let Some(run) = &self.script_run else {
+            return Vec::new();
+        };
+        let workspace_name = self
+            .model
+            .workspaces()
+            .iter()
+            .find(|workspace| workspace.id == run.workspace_id)
+            .map_or_else(
+                || run.workspace_id.clone(),
+                |workspace| workspace.name.clone(),
+            );
+        let script_label = match run.script {
+            zaino_protocol::WorkspaceScript::Setup => "Setup",
+            zaino_protocol::WorkspaceScript::Check => "Check",
+        };
+        let status = match &run.finished {
+            Some(finished) => match (&finished.exit_code, &finished.error) {
+                (Some(code), None) => format!("Exit code {code}"),
+                (Some(code), Some(error)) => format!("Exit code {code} · {error}"),
+                (None, Some(error)) => format!("Stopped: {error}"),
+                (None, None) => "Finished".to_owned(),
+            },
+            None if run.cancel_requested => "Cancelling…".to_owned(),
+            None => "Running…".to_owned(),
+        };
+        let output_selector = "settings-script-output";
+        let status_selector = "settings-script-status";
+        let output = if run.output.is_empty() {
+            "(no output yet)".to_owned()
+        } else {
+            run.output.clone()
+        };
+        let finished = run.finished.is_some();
+        let cancel_enabled = !finished && !run.cancel_requested;
+        let mut card = card("Workspace script").child(
+            div()
+                .debug_selector(|| "settings-script-card".into())
+                .flex()
+                .flex_col()
+                .gap(unit(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(unit(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(unit(0.0))
+                                .text_size(unit(12.0))
+                                .text_color(colors::TEXT_2.to_hsla())
+                                .child(format!("{script_label} · {workspace_name}")),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(move || status_selector.into())
+                                .text_size(unit(11.0))
+                                .text_color(colors::TEXT_3.to_hsla())
+                                .child(status.clone()),
+                        )
+                        .child(
+                            button(
+                                "settings-script-cancel",
+                                Button::Bordered,
+                                cancel_enabled,
+                                window,
+                                cx,
+                            )
+                            .debug_selector(|| "settings-script-cancel".into())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_script(cx);
+                            }))
+                            .child(if run.cancel_requested {
+                                "Cancelling…"
+                            } else {
+                                "Cancel"
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || output_selector.into())
+                        .w_full()
+                        .max_h(unit(200.0))
+                        .overflow_hidden()
+                        .rounded(unit(8.0))
+                        .bg(colors::BG_WINDOW.to_hsla())
+                        .p(unit(10.0))
+                        .font_family(layout::FONT_MONO)
+                        .text_size(unit(11.0))
+                        .line_height(unit(16.0))
+                        .text_color(colors::TEXT_2.to_hsla())
+                        .child(output),
+                ),
+        );
+        if let Some(error) = &run.cancel_error {
+            card = card.child(
+                div()
+                    .text_size(unit(11.0))
+                    .text_color(colors::DANGER.to_hsla())
+                    .child(format!("Cancel failed: {error}")),
+            );
+        }
+        vec![card]
     }
 
     fn render_workspaces_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {

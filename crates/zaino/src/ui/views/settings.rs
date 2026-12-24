@@ -85,6 +85,48 @@ use crate::theme::{colors, layout};
 
 mod render;
 
+/// Text and item the shell shows in the hold-to-delete overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HoldDeleteRequest {
+    pub(crate) title: String,
+    pub(crate) explanation: String,
+    pub(crate) item_name: String,
+    pub(crate) branch: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArchiveFlow {
+    workspace_id: String,
+    path: String,
+    name: String,
+    branch: String,
+    force: bool,
+}
+
+/// What the Settings page shows after a refused, cancelled or failed archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArchiveFeedback {
+    workspace_id: String,
+    text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScriptFinished {
+    exit_code: Option<i32>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScriptRunView {
+    operation_id: String,
+    workspace_id: String,
+    script: zaino_protocol::WorkspaceScript,
+    output: String,
+    finished: Option<ScriptFinished>,
+    cancel_requested: bool,
+    cancel_error: Option<String>,
+}
+
 /// Events sent from the Settings page to the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SettingsEvent {
@@ -100,6 +142,17 @@ pub(crate) enum SettingsEvent {
     },
     /// Per-device Client settings changed; the shell re-reads them on render.
     ClientSettingsChanged,
+    /// Show or replace the shell's hold-to-delete dialog.
+    HoldDelete(HoldDeleteRequest),
+    /// Dismiss the shell's hold-to-delete dialog.
+    CloseHoldDelete,
+    /// The Daemon archived a worktree Workspace; update the sidebar and tabs.
+    WorkspaceArchived {
+        /// Archived Workspace identifier.
+        workspace_id: String,
+        /// Display name used in the toast.
+        name: String,
+    },
 }
 
 impl EventEmitter<SettingsEvent> for SettingsPage {}
@@ -152,6 +205,10 @@ impl SettingsFocus {
 }
 
 /// GPUI entity that owns the Settings view model and its local text-field focus.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Settings page holds independent device and request busy flags"
+)]
 pub(crate) struct SettingsPage {
     pub(crate) host_paths: Option<Arc<std::collections::BTreeMap<String, String>>>,
     // The Local page owns the device settings and serializes all writes.
@@ -169,6 +226,12 @@ pub(crate) struct SettingsPage {
     workspace_add_seq: u64,
     workspace_add_busy: bool,
     workspace_confirm: Option<PendingWorkspaceConfirm>,
+    archive: Option<ArchiveFlow>,
+    archive_busy: bool,
+    archive_seq: u64,
+    archive_feedback: Option<ArchiveFeedback>,
+    script_run: Option<ScriptRunView>,
+    script_cancel_seq: u64,
     approval_refresh: ApprovalRefresh,
     scripts: Option<Vec<zaino_protocol::PendingApproval>>,
     rtk: RtkView,
@@ -267,6 +330,12 @@ impl SettingsPage {
             workspace_add_seq: 0,
             workspace_add_busy: false,
             workspace_confirm: None,
+            archive: None,
+            archive_busy: false,
+            archive_seq: 0,
+            archive_feedback: None,
+            script_run: None,
+            script_cancel_seq: 0,
             rtk: RtkView::Pending("Disconnected"),
             approval_refresh: ApprovalRefresh::default(),
             scripts: None,
@@ -332,6 +401,12 @@ impl SettingsPage {
         self.workspace_confirm = None;
         self.workspace_add_busy = false;
         self.workspace_add_seq = self.workspace_add_seq.wrapping_add(1);
+        self.archive = None;
+        self.archive_busy = false;
+        self.archive_seq = self.archive_seq.wrapping_add(1);
+        self.archive_feedback = None;
+        self.script_run = None;
+        self.script_cancel_seq = self.script_cancel_seq.wrapping_add(1);
         self.client = Some(client);
         self.run_rtk(RtkAction::Status, cx);
         self.reload(cx);
@@ -962,6 +1037,310 @@ impl SettingsPage {
         cx.notify();
     }
 
+    /// Opens the hold-to-delete dialog for a managed worktree Workspace.
+    pub(crate) fn request_archive(&mut self, workspace_id: &str, cx: &mut Context<Self>) {
+        if self.archive_busy {
+            return;
+        }
+        let Some(workspace) = self
+            .model
+            .workspaces()
+            .iter()
+            .find(|workspace| workspace.id == workspace_id && workspace.managed_worktree)
+            .cloned()
+        else {
+            return;
+        };
+        let branch = workspace
+            .branch
+            .clone()
+            .unwrap_or_else(|| "detached HEAD".to_owned());
+        let flow = ArchiveFlow {
+            workspace_id: workspace.id.clone(),
+            path: workspace.path.clone(),
+            name: workspace.name.clone(),
+            branch: branch.clone(),
+            force: false,
+        };
+        let request = HoldDeleteRequest {
+            title: "Delete worktree".to_owned(),
+            explanation: delete_explanation(&flow.name, &flow.branch),
+            item_name: flow.name.clone(),
+            branch,
+        };
+        self.archive = Some(flow);
+        self.archive_feedback = None;
+        cx.emit(SettingsEvent::HoldDelete(request));
+        cx.notify();
+    }
+
+    /// Starts the Daemon archive after a completed hold-to-delete action.
+    pub(crate) fn archive_hold_completed(&mut self, cx: &mut Context<Self>) {
+        if self.archive_busy {
+            return;
+        }
+        let Some(flow) = self.archive.clone() else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            self.archive = None;
+            self.archive_feedback = Some(ArchiveFeedback {
+                workspace_id: flow.workspace_id.clone(),
+                text: format!(
+                    "Daemon is not connected. The worktree {} and its sessions stay on disk. The branch {} stays.",
+                    flow.path, flow.branch
+                ),
+            });
+            cx.emit(SettingsEvent::CloseHoldDelete);
+            cx.emit(SettingsEvent::Toast {
+                text: "Daemon is not connected".to_owned(),
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        };
+        self.archive_busy = true;
+        self.archive_seq = self.archive_seq.wrapping_add(1);
+        let seq = self.archive_seq;
+        let daemon = self.daemon.clone();
+        let params = zaino_protocol::WorkspaceArchiveParams {
+            workspace_id: flow.workspace_id.clone(),
+            force: flow.force,
+        };
+        let target = client.clone();
+        let task = self
+            .rt
+            .spawn(async move { target.workspace_archive(params).await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            drop(this.update(cx, |page, cx| {
+                if page.archive_seq != seq
+                    || page.daemon != daemon
+                    || !page
+                        .client
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &client))
+                {
+                    tracing::debug!(seq, "ignored stale workspace.archive response");
+                    return;
+                }
+                page.archive_busy = false;
+                match result {
+                    Ok(Ok(())) => {
+                        page.archive = None;
+                        page.archive_feedback = None;
+                        page.model.remove_workspace(&flow.workspace_id);
+                        cx.emit(SettingsEvent::WorkspaceArchived {
+                            workspace_id: flow.workspace_id,
+                            name: flow.name,
+                        });
+                    }
+                    Ok(Err(error)) => {
+                        let message = daemon_error_message(&error);
+                        if !flow.force && message.contains("confirmation required") {
+                            if let Some(active) = page.archive.as_mut() {
+                                active.force = true;
+                            }
+                            let request = HoldDeleteRequest {
+                                title: "Delete worktree".to_owned(),
+                                explanation: confirmation_explanation(&message, &flow.branch),
+                                item_name: flow.name,
+                                branch: flow.branch.clone(),
+                            };
+                            page.archive_feedback = Some(ArchiveFeedback {
+                                workspace_id: flow.workspace_id,
+                                text: archive_failure_text(&message, &flow.path, &flow.branch),
+                            });
+                            cx.emit(SettingsEvent::HoldDelete(request));
+                        } else {
+                            page.archive = None;
+                            page.archive_feedback = Some(ArchiveFeedback {
+                                workspace_id: flow.workspace_id,
+                                text: archive_failure_text(&message, &flow.path, &flow.branch),
+                            });
+                            cx.emit(SettingsEvent::CloseHoldDelete);
+                            cx.emit(SettingsEvent::Toast {
+                                text: "Worktree archive failed".to_owned(),
+                                is_error: true,
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        let message =
+                            format!("Workspace archive task stopped unexpectedly: {error}");
+                        page.archive = None;
+                        page.archive_feedback = Some(ArchiveFeedback {
+                            workspace_id: flow.workspace_id,
+                            text: archive_failure_text(&message, &flow.path, &flow.branch),
+                        });
+                        cx.emit(SettingsEvent::CloseHoldDelete);
+                        cx.emit(SettingsEvent::Toast {
+                            text: "Worktree archive failed".to_owned(),
+                            is_error: true,
+                        });
+                    }
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    /// Removes an archived Workspace after a `workspace.changed` notification.
+    pub(crate) fn apply_workspace_archived(&mut self, workspace_id: &str, cx: &mut Context<Self>) {
+        let removed = self.model.remove_workspace(workspace_id);
+        if !self.archive_busy
+            && self
+                .archive
+                .as_ref()
+                .is_some_and(|flow| flow.workspace_id == workspace_id)
+        {
+            self.archive = None;
+        }
+        if removed {
+            cx.notify();
+        }
+    }
+
+    /// Refreshes the Workspace list after a `workspace.changed` notification.
+    pub(crate) fn reload_workspaces(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let target = client.clone();
+        let task = self.rt.spawn(async move { target.workspace_list().await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            drop(this.update(cx, |page, cx| {
+                if !page
+                    .client
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &client))
+                {
+                    return;
+                }
+                if let Ok(Ok(list)) = result
+                    && page.model.workspaces() != list.workspaces.as_slice()
+                {
+                    page.model.set_workspaces(list.workspaces);
+                    cx.notify();
+                }
+            }));
+        })
+        .detach();
+    }
+
+    pub(crate) fn archive_feedback(&self, workspace_id: &str) -> Option<&str> {
+        self.archive_feedback
+            .as_ref()
+            .filter(|feedback| feedback.workspace_id == workspace_id)
+            .map(|feedback| feedback.text.as_str())
+    }
+
+    /// Returns whether the Settings page awaits the confirmation hold.
+    #[cfg(test)]
+    pub(crate) fn archive_confirmation_pending(&self) -> bool {
+        !self.archive_busy && self.archive.as_ref().is_some_and(|flow| flow.force)
+    }
+
+    /// Returns the exit code of the latest finished Workspace script.
+    #[cfg(test)]
+    pub(crate) fn script_finished_exit_code(&self) -> Option<i32> {
+        self.script_run.as_ref()?.finished.as_ref()?.exit_code
+    }
+
+    /// Applies one `script.output` notification to the running script card.
+    pub(crate) fn apply_script_output(
+        &mut self,
+        notification: zaino_protocol::ScriptOutputNotification,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .script_run
+            .as_ref()
+            .is_none_or(|view| view.operation_id != notification.operation_id)
+        {
+            self.script_run = Some(ScriptRunView {
+                operation_id: notification.operation_id.clone(),
+                workspace_id: notification.workspace_id.clone(),
+                script: notification.script,
+                output: String::new(),
+                finished: None,
+                cancel_requested: false,
+                cancel_error: None,
+            });
+        }
+        let Some(view) = self.script_run.as_mut() else {
+            return;
+        };
+        view.workspace_id.clone_from(&notification.workspace_id);
+        view.script = notification.script;
+        match notification.event {
+            zaino_protocol::ScriptOutputEvent::Stdout { text }
+            | zaino_protocol::ScriptOutputEvent::Stderr { text } => {
+                append_script_output(&mut view.output, &text);
+            }
+            zaino_protocol::ScriptOutputEvent::Finished { exit_code, error } => {
+                view.finished = Some(ScriptFinished { exit_code, error });
+                view.cancel_requested = false;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Requests cancellation of the displayed Workspace script.
+    pub(crate) fn cancel_script(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = self.script_run.as_mut() else {
+            return;
+        };
+        if run.finished.is_some() || run.cancel_requested {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        run.cancel_requested = true;
+        run.cancel_error = None;
+        let operation_id = run.operation_id.clone();
+        self.script_cancel_seq = self.script_cancel_seq.wrapping_add(1);
+        let seq = self.script_cancel_seq;
+        let target = client.clone();
+        let task = self.rt.spawn(async move {
+            target
+                .workspace_cancel_operation(zaino_protocol::WorkspaceOperation { operation_id })
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            drop(this.update(cx, |page, cx| {
+                if page.script_cancel_seq != seq
+                    || !page
+                        .client
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &client))
+                {
+                    return;
+                }
+                if let Some(run) = page.script_run.as_mut() {
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            run.cancel_requested = false;
+                            run.cancel_error = Some(daemon_error_message(&error));
+                        }
+                        Err(error) => {
+                            run.cancel_requested = false;
+                            run.cancel_error =
+                                Some(format!("Workspace cancel task stopped: {error}"));
+                        }
+                    }
+                    cx.notify();
+                }
+            }));
+        })
+        .detach();
+    }
+
     fn send_workspace_add(
         &mut self,
         path: String,
@@ -1024,13 +1403,10 @@ impl SettingsPage {
                     Ok(added) => {
                         page.workspace_confirm = None;
                         page.model.clear_workspace_path();
-                        page.model
-                            .set_notice(format!("Added workspace {}", added.workspace.name));
-                        Self::emit_toast(
-                            format!("Added workspace {}", added.workspace.name),
-                            false,
-                            cx,
-                        );
+                        let name = added.workspace.name.clone();
+                        page.model.upsert_workspace(added.workspace);
+                        page.model.set_notice(format!("Added workspace {name}"));
+                        Self::emit_toast(format!("Added workspace {name}"), false, cx);
                     }
                     Err(err) => {
                         if let Some(pending) = workspace_add_confirmation(&daemon, &err) {
@@ -1046,6 +1422,74 @@ impl SettingsPage {
             }));
         })
         .detach();
+    }
+}
+
+fn append_script_output(output: &mut String, text: &str) {
+    const LIMIT: usize = 64 * 1024;
+    if text.len() >= LIMIT {
+        let start = text.len() - LIMIT;
+        let start = text.floor_char_boundary(start);
+        output.clear();
+        output.push_str(&text[start..]);
+        return;
+    }
+    output.push_str(text);
+    if output.len() > LIMIT {
+        let mut start = output.len() - LIMIT;
+        while !output.is_char_boundary(start) {
+            start += 1;
+        }
+        output.drain(..start);
+    }
+}
+
+fn delete_explanation(name: &str, branch: &str) -> String {
+    format!(
+        "This removes {name} and archives its sessions. It can’t be undone. The branch {branch} stays."
+    )
+}
+
+fn confirmation_explanation(message: &str, branch: &str) -> String {
+    if message.contains("submodule") {
+        format!(
+            "This worktree contains submodules. Holding deletes it and its submodules. It can’t be undone. The branch {branch} stays."
+        )
+    } else if message.contains("uncommitted changes") {
+        format!(
+            "This worktree has uncommitted changes. Holding discards those changes. It can’t be undone. The branch {branch} stays."
+        )
+    } else {
+        format!(
+            "The Daemon asked for confirmation: {message}. It can’t be undone. The branch {branch} stays."
+        )
+    }
+}
+
+fn archive_failure_text(message: &str, path: &str, branch: &str) -> String {
+    if message.starts_with("Sessions archived, worktree archive incomplete") {
+        format!(
+            "Sessions are archived and keep their history. The worktree archive is incomplete for {path}: {message}. The branch {branch} stays. Use Delete… again to retry cleanup."
+        )
+    } else if message.contains("archive cancelled") {
+        format!(
+            "Archive cancelled. The worktree {path} and its sessions stay on disk. The branch {branch} stays."
+        )
+    } else if message.contains("confirmation required") {
+        format!(
+            "Archive refused: {message}. The worktree {path} and its sessions stay on disk. The branch {branch} stays."
+        )
+    } else {
+        format!(
+            "Archive failed: {message}. The Client removed no files. Check {path}; the branch {branch} stays."
+        )
+    }
+}
+
+fn daemon_error_message(error: &DaemonClientError) -> String {
+    match error {
+        DaemonClientError::Rpc { message, .. } => message.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -1365,6 +1809,12 @@ mod tests {
                 workspace_add_seq: 0,
                 workspace_add_busy: false,
                 workspace_confirm: None,
+                archive: None,
+                archive_busy: false,
+                archive_seq: 0,
+                archive_feedback: None,
+                script_run: None,
+                script_cancel_seq: 0,
                 rtk: RtkView::Pending("Disconnected"),
                 approval_refresh: ApprovalRefresh::default(),
                 scripts: None,
@@ -1438,6 +1888,12 @@ mod tests {
                 workspace_add_seq: 0,
                 workspace_add_busy: false,
                 workspace_confirm: None,
+                archive: None,
+                archive_busy: false,
+                archive_seq: 0,
+                archive_feedback: None,
+                script_run: None,
+                script_cancel_seq: 0,
                 rtk: RtkView::Pending("Disconnected"),
                 approval_refresh: ApprovalRefresh::default(),
                 scripts: None,
@@ -2307,5 +2763,329 @@ mod tests {
                 .is_some(),
             "ASCII pending command should render unchanged"
         );
+    }
+
+    fn wait_loaded(
+        rt: &Arc<Runtime>,
+        page: &gpui::Entity<SettingsPage>,
+        view: &mut gpui::VisualTestContext,
+        workspaces: usize,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            rt.block_on(tokio::task::yield_now());
+            view.run_until_parked();
+            if page.read_with(view, |page, _| {
+                page.model.workspaces().len() == workspaces && !page.busy
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Settings load timed out");
+        }
+    }
+
+    fn wait_archive_idle(
+        rt: &Arc<Runtime>,
+        page: &gpui::Entity<SettingsPage>,
+        view: &mut gpui::VisualTestContext,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            rt.block_on(tokio::task::yield_now());
+            view.run_until_parked();
+            if page.read_with(view, |page, _| !page.archive_busy) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Workspace archive timed out");
+        }
+    }
+
+    #[test]
+    fn delete_and_confirmation_explanations_name_the_reason_and_keep_branch() {
+        let delete = delete_explanation("wt-demo", "feat/demo");
+        assert!(delete.contains("wt-demo"));
+        assert!(delete.contains("The branch feat/demo stays."));
+
+        let dirty = confirmation_explanation(
+            "worktree has uncommitted changes; confirmation required",
+            "feat/demo",
+        );
+        assert!(dirty.contains("uncommitted changes"));
+        assert!(dirty.contains("The branch feat/demo stays."));
+
+        let submodules = confirmation_explanation(
+            "worktree contains submodules; confirmation required",
+            "feat/demo",
+        );
+        assert!(submodules.contains("submodules"));
+        assert!(submodules.contains("The branch feat/demo stays."));
+    }
+
+    #[gpui::test]
+    fn only_managed_worktrees_offer_archive_and_refusal_needs_a_second_hold(
+        app: &mut TestAppContext,
+    ) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let client = Arc::new(crate::daemon_client::MockDaemonClient::new());
+        let normal = rt
+            .block_on(client.workspace_add(zaino_protocol::WorkspaceAddParams {
+                path: "/work/normal".to_owned(),
+                confirmed_common_dir: None,
+            }))
+            .expect("normal workspace")
+            .workspace;
+        let managed = client.add_managed_worktree("/work/root/checkout", "wt-demo", "feat/demo");
+        client.require_workspace_archive_confirmation(
+            &managed.id,
+            "worktree has uncommitted changes; confirmation required",
+        );
+        let session = rt
+            .block_on(client.session_create(zaino_protocol::SessionCreateParams {
+                workspace_id: managed.id.clone(),
+                title: Some("Work".to_owned()),
+                harness: zaino_protocol::HarnessKind::DEFAULT.as_str().to_owned(),
+                role: None,
+                model: None,
+            }))
+            .expect("session")
+            .session;
+        let (page, view) = app.add_window_view(|_, cx| {
+            let mut page = SettingsPage::new(rt.clone(), None, cx);
+            page.connect(client.clone(), cx);
+            page
+        });
+        wait_loaded(&rt, &page, view, 2);
+
+        let normal_archive: &'static str = format!("settings-archive-{}", normal.id).leak();
+        let managed_card: &'static str = format!("settings-worktree-{}", managed.id).leak();
+        let managed_archive: &'static str = format!("settings-archive-{}", managed.id).leak();
+        let feedback_selector: &'static str =
+            format!("settings-archive-feedback-{}", managed.id).leak();
+        assert!(view.debug_bounds(normal_archive).is_none());
+        assert!(view.debug_bounds(managed_card).is_some());
+        let archive_bounds = view.debug_bounds(managed_archive).expect("archive button");
+        view.simulate_click(archive_bounds.center(), gpui::Modifiers::default());
+        view.run_until_parked();
+        page.read_with(view, |page, _| {
+            assert!(!page.archive.as_ref().expect("archive flow").force);
+            assert!(page.archive_feedback.is_none());
+        });
+
+        page.update(view, SettingsPage::archive_hold_completed);
+        wait_archive_idle(&rt, &page, view);
+        page.read_with(view, |page, _| {
+            assert_eq!(page.archive.as_ref().map(|flow| flow.force), Some(true));
+            let feedback = page.archive_feedback.as_ref().expect("refusal feedback");
+            assert_eq!(feedback.workspace_id, managed.id);
+            assert!(feedback.text.contains("worktree has uncommitted changes"));
+            assert!(
+                feedback
+                    .text
+                    .contains("The worktree /work/root/checkout and its sessions stay on disk.")
+            );
+            assert!(feedback.text.contains("The branch feat/demo stays."));
+            assert!(page.model.workspaces().iter().any(|ws| ws.id == managed.id));
+        });
+        assert!(view.debug_bounds(feedback_selector).is_some());
+        let calls = client.workspace_archive_calls();
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].force);
+
+        page.update(view, SettingsPage::archive_hold_completed);
+        wait_archive_idle(&rt, &page, view);
+        page.read_with(view, |page, _| {
+            assert!(page.archive.is_none());
+            assert!(page.archive_feedback.is_none());
+            assert!(!page.model.workspaces().iter().any(|ws| ws.id == managed.id));
+        });
+        assert!(view.debug_bounds(managed_card).is_none());
+        let calls = client.workspace_archive_calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].force);
+        assert!(
+            !rt.block_on(client.workspace_list())
+                .expect("list")
+                .workspaces
+                .iter()
+                .any(|ws| ws.id == managed.id)
+        );
+        let sessions = rt
+            .block_on(client.session_list(zaino_protocol::SessionListParams {
+                workspace_id: Some(managed.id.clone()),
+                include_archived: true,
+            }))
+            .expect("sessions")
+            .sessions;
+        assert!(
+            sessions
+                .iter()
+                .any(|entry| entry.id == session.id && entry.archived)
+        );
+    }
+
+    #[gpui::test]
+    fn refused_cancelled_and_partial_archive_show_what_stays_on_disk(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let client = Arc::new(crate::daemon_client::MockDaemonClient::new());
+        let managed = client.add_managed_worktree("/work/root/checkout", "wt-demo", "feat/demo");
+        let (page, view) = app.add_window_view(|_, cx| {
+            let mut page = SettingsPage::new(rt.clone(), None, cx);
+            page.connect(client.clone(), cx);
+            page
+        });
+        wait_loaded(&rt, &page, view, 1);
+        let feedback_selector: &'static str =
+            format!("settings-archive-feedback-{}", managed.id).leak();
+
+        for (index, (message, expected)) in [
+            (
+                "Sessions archived, worktree archive incomplete: worktree is locked",
+                "Sessions are archived and keep their history.",
+            ),
+            ("archive cancelled", "Archive cancelled."),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let expected_calls = index + 1;
+            let response = client.hold_workspace_archive();
+            page.update(view, |page, cx| {
+                page.request_archive(&managed.id, cx);
+                page.archive_hold_completed(cx);
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while client.workspace_archive_calls().len() < expected_calls {
+                rt.block_on(tokio::task::yield_now());
+                view.run_until_parked();
+                assert!(Instant::now() < deadline, "archive request did not start");
+            }
+            assert!(
+                response
+                    .send(Err(crate::daemon_client::DaemonClientError::Rpc {
+                        code: zaino_protocol::DOMAIN_ERROR,
+                        message: message.to_owned(),
+                        data: None,
+                    }))
+                    .is_ok()
+            );
+            wait_archive_idle(&rt, &page, view);
+            page.read_with(view, |page, _| {
+                let feedback = page
+                    .archive_feedback(&managed.id)
+                    .expect("failure feedback");
+                assert!(feedback.contains(expected), "{feedback}");
+                assert!(feedback.contains("/work/root/checkout"), "{feedback}");
+                assert!(
+                    feedback.contains("The branch feat/demo stays."),
+                    "{feedback}"
+                );
+                assert!(page.model.workspaces().iter().any(|ws| ws.id == managed.id));
+            });
+            assert!(view.debug_bounds(feedback_selector).is_some());
+            assert!(
+                rt.block_on(client.workspace_list())
+                    .expect("list")
+                    .workspaces
+                    .iter()
+                    .any(|ws| ws.id == managed.id)
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn running_workspace_script_shows_output_exit_code_and_cancel(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let client = Arc::new(crate::daemon_client::MockDaemonClient::new());
+        let workspace = rt
+            .block_on(client.workspace_add(zaino_protocol::WorkspaceAddParams {
+                path: "/work/repo".to_owned(),
+                confirmed_common_dir: None,
+            }))
+            .expect("workspace")
+            .workspace;
+        let (page, view) = app.add_window_view(|_, cx| {
+            let mut page = SettingsPage::new(rt.clone(), None, cx);
+            page.connect(client.clone(), cx);
+            page
+        });
+        wait_loaded(&rt, &page, view, 1);
+
+        page.update(view, |page, cx| {
+            page.apply_script_output(
+                zaino_protocol::ScriptOutputNotification {
+                    operation_id: "workspace-op-1".to_owned(),
+                    workspace_id: workspace.id.clone(),
+                    script: zaino_protocol::WorkspaceScript::Check,
+                    event: zaino_protocol::ScriptOutputEvent::Stdout {
+                        text: "check-started\n".to_owned(),
+                    },
+                },
+                cx,
+            );
+        });
+        view.run_until_parked();
+        assert!(view.debug_bounds("settings-script-card").is_some());
+        assert!(view.debug_bounds("settings-script-output").is_some());
+        assert!(view.debug_bounds("settings-script-status").is_some());
+        let cancel = view
+            .debug_bounds("settings-script-cancel")
+            .expect("cancel button");
+        view.simulate_click(cancel.center(), gpui::Modifiers::default());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.workspace_cancel_calls().is_empty() {
+            rt.block_on(tokio::task::yield_now());
+            view.run_until_parked();
+            assert!(Instant::now() < deadline, "cancel request did not run");
+        }
+        assert_eq!(
+            client.workspace_cancel_calls()[0].operation_id,
+            "workspace-op-1"
+        );
+        page.read_with(view, |page, _| {
+            let run = page.script_run.as_ref().expect("script run");
+            assert_eq!(run.output, "check-started\n");
+            assert!(
+                page.script_run
+                    .as_ref()
+                    .is_some_and(|run| run.cancel_requested)
+            );
+        });
+
+        page.update(view, |page, cx| {
+            page.apply_script_output(
+                zaino_protocol::ScriptOutputNotification {
+                    operation_id: "workspace-op-1".to_owned(),
+                    workspace_id: workspace.id.clone(),
+                    script: zaino_protocol::WorkspaceScript::Check,
+                    event: zaino_protocol::ScriptOutputEvent::Finished {
+                        exit_code: Some(7),
+                        error: None,
+                    },
+                },
+                cx,
+            );
+        });
+        view.run_until_parked();
+        page.read_with(view, |page, _| {
+            let run = page.script_run.as_ref().expect("script run");
+            let finished = run.finished.as_ref().expect("finished");
+            assert_eq!(finished.exit_code, Some(7));
+            assert!(!run.cancel_requested);
+        });
     }
 }

@@ -192,6 +192,11 @@ impl Workspaces {
         }
         self.loaded = true;
         self.snapshot = snapshot;
+        self.reconcile_layout();
+        true
+    }
+
+    fn reconcile_layout(&mut self) {
         let workspaces = &self.snapshot.workspaces;
         let sessions = &self.snapshot.sessions;
         self.layout.sets.retain(|id, set| {
@@ -216,6 +221,21 @@ impl Workspaces {
         {
             self.layout.current = workspaces.first().map(|ws| ws.id.clone());
         }
+    }
+
+    /// Removes an archived Workspace, its Sessions and their tabs from every set.
+    pub(crate) fn remove_workspace(&mut self, id: &str) -> bool {
+        let before = self.snapshot.workspaces.len();
+        self.snapshot
+            .workspaces
+            .retain(|workspace| workspace.id != id);
+        if self.snapshot.workspaces.len() == before {
+            return false;
+        }
+        self.snapshot
+            .sessions
+            .retain(|_, session| session.workspace_id != id);
+        self.reconcile_layout();
         true
     }
 

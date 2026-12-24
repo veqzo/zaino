@@ -140,6 +140,103 @@ fn commit(repo: &Path) -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn workspace_list_marks_managed_worktrees_and_archive_preserves_branch() -> anyhow::Result<()>
+{
+    let harness = SessionTestHarness::start().await?;
+    register_fake_harness(&harness.handle, "slow_reply", None, vec![]);
+    let root = harness.tmp.path();
+    let seed = root.join("seed");
+    init_git_repo(&seed)?;
+    git(
+        &seed,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+    )?;
+    git(root, &["clone", "--bare", "seed", "remote.git"])?;
+    git(root, &["clone", "remote.git", "source"])?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": root.join("source")})),
+    )
+    .await?;
+    let normal_id = added["result"]["workspace"]["id"]
+        .as_str()
+        .context("normal workspace id")?;
+    let created = send_rpc(
+        &mut ws,
+        3,
+        "workspace.create_worktree",
+        Some(json!({
+            "workspace_id": normal_id,
+            "branch": "feature/marked",
+            "new_branch": true,
+        })),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "{created}");
+    let changed = notification(&mut ws, "workspace.changed").await?;
+    assert_eq!(changed["workspace"]["managed_worktree"], true, "{changed}");
+    let id = changed["workspace"]["id"]
+        .as_str()
+        .context("worktree id")?
+        .to_owned();
+    let listed = send_rpc(&mut ws, 4, METHOD_WORKSPACE_LIST, None).await?;
+    let entries = listed["result"]["workspaces"]
+        .as_array()
+        .context("workspaces")?;
+    let normal = entries
+        .iter()
+        .find(|entry| entry["id"] == normal_id)
+        .context("normal workspace")?;
+    assert!(
+        !normal
+            .as_object()
+            .context("normal workspace object")?
+            .contains_key("managed_worktree"),
+        "{normal}"
+    );
+    let managed = entries
+        .iter()
+        .find(|entry| entry["id"] == id)
+        .context("managed workspace")?;
+    assert_eq!(managed["managed_worktree"], true, "{managed}");
+    let archived = send_rpc(
+        &mut ws,
+        5,
+        "workspace.archive",
+        Some(json!({"workspace_id": id, "force": true})),
+    )
+    .await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    git(
+        root.join("source").as_path(),
+        &["show-ref", "--verify", "refs/heads/feature/marked"],
+    )?;
+    let listed = send_rpc(&mut ws, 6, METHOD_WORKSPACE_LIST, None).await?;
+    assert_eq!(
+        listed["result"]["workspaces"]
+            .as_array()
+            .context("workspaces")?
+            .len(),
+        1
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn workspace_diff_uses_merge_base_and_includes_working_changes() -> anyhow::Result<()> {
     let harness = SessionTestHarness::start().await?;
     let repo = harness.tmp.path().join("repo");

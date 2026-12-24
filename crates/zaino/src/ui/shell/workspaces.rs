@@ -173,7 +173,49 @@ impl ZainoShell {
         }));
     }
 
-    fn save_workspace_tabs(&mut self) {
+    pub(super) fn workspace_archived(
+        &mut self,
+        workspace_id: &str,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let previous = self.workspace_shell.model.layout.clone();
+        if !self.workspace_shell.model.remove_workspace(workspace_id) {
+            return false;
+        }
+        self.workspace_shell.collapsed.remove(workspace_id);
+        self.workspace_shell.group_motion.remove(workspace_id);
+        let ids: BTreeSet<String> = self
+            .workspace_shell
+            .model
+            .workspaces()
+            .iter()
+            .flat_map(|workspace| {
+                self.workspace_shell
+                    .model
+                    .sessions_in(&workspace.id)
+                    .map(|session| session.id.clone())
+            })
+            .collect();
+        self.workspace_shell
+            .session_focus
+            .retain(|id, _| ids.contains(id));
+        self.sidebar_rows.retain(|id, _| ids.contains(id));
+        self.sidebar_pulses.retain(|id, _| ids.contains(id));
+        if previous != self.workspace_shell.model.layout {
+            self.save_workspace_tabs();
+        }
+        self.watch_selected_session(cx);
+        self.report_shown_sessions();
+        let name = name.to_owned();
+        if !name.is_empty() {
+            self.show_toast(format!("Worktree {name} archived"), false, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn save_workspace_tabs(&mut self) {
         let workspace = &mut self.workspace_shell;
         let Some(path) = workspace.path.clone() else {
             return;
@@ -1277,6 +1319,7 @@ mod tests {
     mod palette_and_context_menu;
     mod session_view;
     mod sidebar;
+    mod worktrees;
     use gpui::{Modifiers, TestAppContext};
     use tokio::runtime::Builder;
     use zaino_protocol::{SessionCreateParams, WorkspaceAddParams};

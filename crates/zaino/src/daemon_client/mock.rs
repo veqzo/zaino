@@ -21,7 +21,8 @@ use zaino_protocol::{
     SessionSetModelParams, SessionSetModelResult, SessionStateKind, SessionSubscribeParams,
     SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams, ShownSessionsParams,
     StoreEntrySummary, SyncRunResult, SyncStatusResult, WorkspaceAddParams, WorkspaceAddResult,
-    WorkspaceDto, WorkspaceListResult,
+    WorkspaceArchiveParams, WorkspaceChangedNotification, WorkspaceDto, WorkspaceListResult,
+    WorkspaceOperation,
 };
 
 use zaino_protocol::{LineupActivateParams, LineupListResult, UsageGetResult, UsageRefreshParams};
@@ -121,6 +122,10 @@ pub struct MockDaemonClient {
     workspace_add_calls: Mutex<Vec<WorkspaceAddParams>>,
     workspace_confirmations: Mutex<HashMap<String, MockWorkspaceConfirmation>>,
     workspace_add_responses: ControlledResponses<WorkspaceAddResult>,
+    workspace_archive_calls: Mutex<Vec<WorkspaceArchiveParams>>,
+    workspace_archive_confirmations: Mutex<HashMap<String, String>>,
+    workspace_archive_responses: ControlledResponses<()>,
+    workspace_cancel_calls: Mutex<Vec<WorkspaceOperation>>,
     diffs: Mutex<Vec<zaino_protocol::FileDiff>>,
     fail_file_diff: Mutex<Option<String>>,
     pub(crate) install_calls: AtomicUsize,
@@ -272,6 +277,10 @@ impl MockDaemonClient {
             workspace_add_calls: Mutex::new(Vec::new()),
             workspace_confirmations: Mutex::new(HashMap::new()),
             workspace_add_responses: ControlledResponses::new(),
+            workspace_archive_calls: Mutex::new(Vec::new()),
+            workspace_archive_confirmations: Mutex::new(HashMap::new()),
+            workspace_archive_responses: ControlledResponses::new(),
+            workspace_cancel_calls: Mutex::new(Vec::new()),
             diffs: Mutex::new(Vec::new()),
             fail_file_diff: Mutex::new(None),
             install_calls: AtomicUsize::new(0),
@@ -860,6 +869,64 @@ impl MockDaemonClient {
         self.workspace_add_calls.lock().expect("mock lock").clone()
     }
 
+    /// Adds a Daemon-managed worktree Workspace to the mock registry.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn add_managed_worktree(
+        &self,
+        path: impl Into<String>,
+        name: impl Into<String>,
+        branch: impl Into<String>,
+    ) -> WorkspaceDto {
+        let mut guard = self.workspaces.lock().expect("mock lock");
+        let id = format!("ws-{}", guard.len() + 1);
+        let workspace = WorkspaceDto {
+            id,
+            path: path.into(),
+            name: name.into(),
+            branch: Some(branch.into()),
+            created_at_ms: 0,
+            managed_worktree: true,
+        };
+        guard.push(workspace.clone());
+        workspace
+    }
+
+    /// Makes `workspace.archive` refuse `workspace_id` until the caller confirms with `force`.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn require_workspace_archive_confirmation(
+        &self,
+        workspace_id: impl Into<String>,
+        reason: impl Into<String>,
+    ) {
+        self.workspace_archive_confirmations
+            .lock()
+            .expect("mock lock")
+            .insert(workspace_id.into(), reason.into());
+    }
+
+    /// Holds the next `workspace.archive` response until the returned sender resolves.
+    pub fn hold_workspace_archive(&self) -> oneshot::Sender<MockResponse<()>> {
+        self.workspace_archive_responses.hold()
+    }
+
+    /// Returns all recorded `workspace.archive` parameter payloads.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn workspace_archive_calls(&self) -> Vec<WorkspaceArchiveParams> {
+        self.workspace_archive_calls
+            .lock()
+            .expect("mock lock")
+            .clone()
+    }
+
+    /// Returns all recorded `workspace.cancel_operation` parameter payloads.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn workspace_cancel_calls(&self) -> Vec<WorkspaceOperation> {
+        self.workspace_cancel_calls
+            .lock()
+            .expect("mock lock")
+            .clone()
+    }
+
     /// Sets `policy_rules_unenforced` on a mock Session DTO.
     #[cfg(test)]
     pub fn set_session_policy_rules_unenforced(&self, session_id: &str, unenforced: bool) {
@@ -1355,6 +1422,7 @@ impl DaemonClient for MockDaemonClient {
                 name,
                 branch: Some("main".to_owned()),
                 created_at_ms: 0,
+                managed_worktree: false,
             };
             guard.push(ws.clone());
             Ok(WorkspaceAddResult { workspace: ws })
@@ -1512,6 +1580,82 @@ impl DaemonClient for MockDaemonClient {
             Ok(WorkspaceListResult {
                 workspaces: guard.clone(),
             })
+        })
+    }
+
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    fn workspace_archive(&self, params: WorkspaceArchiveParams) -> ClientFuture<'_, ()> {
+        Box::pin(async move {
+            self.workspace_archive_calls
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .push(params.clone());
+            if let Some(controlled) = self.workspace_archive_responses.next().await {
+                return controlled;
+            }
+            let mut guard = self.workspaces.lock().expect("mock lock");
+            let Some(index) = guard
+                .iter()
+                .position(|workspace| workspace.id == params.workspace_id)
+            else {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: format!("workspace `{}` not found", params.workspace_id),
+                    data: None,
+                });
+            };
+            if !guard[index].managed_worktree {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: "workspace is not a Daemon-managed worktree".to_owned(),
+                    data: None,
+                });
+            }
+            if !params.force
+                && let Some(reason) = self
+                    .workspace_archive_confirmations
+                    .lock()
+                    .expect("mock lock")
+                    .get(&params.workspace_id)
+                    .cloned()
+            {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: reason,
+                    data: None,
+                });
+            }
+            let archived = guard.remove(index);
+            drop(guard);
+            for session in self.sessions.lock().expect("mock lock").iter_mut() {
+                if session.workspace_id == archived.id {
+                    session.archived = true;
+                }
+            }
+            self.emit_notification(DaemonNotification::WorkspaceChanged(
+                WorkspaceChangedNotification {
+                    operation_id: None,
+                    workspace_id: archived.id.clone(),
+                    workspace: Some(archived),
+                    archived: true,
+                    error: None,
+                },
+            ));
+            Ok(())
+        })
+    }
+
+    fn workspace_cancel_operation(&self, params: WorkspaceOperation) -> ClientFuture<'_, ()> {
+        Box::pin(async move {
+            self.workspace_cancel_calls
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .push(params);
+            Ok(())
         })
     }
 

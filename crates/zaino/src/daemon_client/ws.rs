@@ -36,19 +36,22 @@ use zaino_protocol::{
     METHOD_SESSION_PROGRESS_REFRESH, METHOD_SESSION_PROGRESS_SHOWN, METHOD_SESSION_PROMPT,
     METHOD_SESSION_SET_MODE, METHOD_SESSION_SET_MODEL, METHOD_SESSION_SUBSCRIBE,
     METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN, METHOD_SYNC_STATUS,
-    METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST, NOTIFY_COMPLETE_PATHS_DEGRADED,
-    NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SESSION_EVENT,
-    NOTIFY_SYNC_STATUS_CHANGED, PackagesAddParams, PackagesAddResult, PackagesChangedNotification,
-    PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
-    PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
-    ProtocolVersion, RefreshProgressResult, RequestId, SessionArchiveParams, SessionArchiveResult,
-    SessionCancelParams, SessionCancelResult, SessionCreateParams, SessionCreateResult,
-    SessionEventEnvelope, SessionGetParams, SessionGetResult, SessionListParams, SessionListResult,
+    METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_ARCHIVE, METHOD_WORKSPACE_CANCEL_OPERATION,
+    METHOD_WORKSPACE_LIST, NOTIFY_COMPLETE_PATHS_DEGRADED, NOTIFY_CONFIG_CHANGED,
+    NOTIFY_PACKAGES_CHANGED, NOTIFY_SCRIPT_OUTPUT, NOTIFY_SESSION_EVENT,
+    NOTIFY_SYNC_STATUS_CHANGED, NOTIFY_WORKSPACE_CHANGED, PackagesAddParams, PackagesAddResult,
+    PackagesChangedNotification, PackagesCheckUpdatesResult, PackagesDiscoverParams,
+    PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams, PackagesRemoveResult,
+    PackagesUpdateParams, PackagesUpdateResult, ProtocolVersion, RefreshProgressResult, RequestId,
+    ScriptOutputNotification, SessionArchiveParams, SessionArchiveResult, SessionCancelParams,
+    SessionCancelResult, SessionCreateParams, SessionCreateResult, SessionEventEnvelope,
+    SessionGetParams, SessionGetResult, SessionListParams, SessionListResult,
     SessionPermissionParams, SessionPermissionResult, SessionPromptParams, SessionPromptResult,
     SessionSetModeParams, SessionSetModeResult, SessionSetModelParams, SessionSetModelResult,
     SessionSubscribeParams, SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams,
     ShownSessionsParams, SyncRunResult, SyncStatusChangedNotification, SyncStatusResult,
-    WorkspaceAddParams, WorkspaceAddResult, WorkspaceListResult,
+    WorkspaceAddParams, WorkspaceAddResult, WorkspaceArchiveParams, WorkspaceChangedNotification,
+    WorkspaceListResult, WorkspaceOperation,
 };
 
 use zaino_protocol::{
@@ -350,7 +353,11 @@ impl WsDaemonClient {
             })?;
 
         let value = if let Ok(reply) = tokio::time::timeout(
-            if method == zaino_protocol::METHOD_RTK_INSTALL {
+            if matches!(
+                method,
+                zaino_protocol::METHOD_RTK_INSTALL | zaino_protocol::METHOD_WORKSPACE_ARCHIVE
+            ) {
+                // Archive can wait behind a running Workspace script (600 s limit).
                 Duration::from_secs(620)
             } else {
                 RPC_TIMEOUT
@@ -595,6 +602,17 @@ impl DaemonClient for WsDaemonClient {
     }
     fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult> {
         Box::pin(async move { self.call::<(), _>(METHOD_WORKSPACE_LIST, None).await })
+    }
+
+    fn workspace_archive(&self, params: WorkspaceArchiveParams) -> ClientFuture<'_, ()> {
+        Box::pin(async move { self.call(METHOD_WORKSPACE_ARCHIVE, Some(&params)).await })
+    }
+
+    fn workspace_cancel_operation(&self, params: WorkspaceOperation) -> ClientFuture<'_, ()> {
+        Box::pin(async move {
+            self.call(METHOD_WORKSPACE_CANCEL_OPERATION, Some(&params))
+                .await
+        })
     }
 
     fn session_create(&self, params: SessionCreateParams) -> ClientFuture<'_, SessionCreateResult> {
@@ -876,6 +894,22 @@ fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNotification> 
         }
         NOTIFY_LINEUP_CHANGED => Some(DaemonNotification::LineupChanged),
         NOTIFY_USAGE_CHANGED => Some(DaemonNotification::UsageChanged),
+        NOTIFY_WORKSPACE_CHANGED => {
+            match serde_json::from_value::<WorkspaceChangedNotification>(params) {
+                Ok(notification) => Some(DaemonNotification::WorkspaceChanged(notification)),
+                Err(err) => {
+                    tracing::warn!(method = %notif.method, error = %err, "failed to parse Daemon notification");
+                    None
+                }
+            }
+        }
+        NOTIFY_SCRIPT_OUTPUT => match serde_json::from_value::<ScriptOutputNotification>(params) {
+            Ok(notification) => Some(DaemonNotification::ScriptOutput(notification)),
+            Err(err) => {
+                tracing::warn!(method = %notif.method, error = %err, "failed to parse Daemon notification");
+                None
+            }
+        },
         NOTIFY_SESSION_EVENT => match serde_json::from_value::<SessionEventEnvelope>(params) {
             Ok(event) => Some(DaemonNotification::SessionEvent(event)),
             Err(err) => {

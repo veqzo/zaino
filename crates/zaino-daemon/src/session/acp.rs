@@ -287,7 +287,20 @@ impl AcpProcess {
     async fn wait_leader(&self) -> Option<ExitStatus> {
         let mut child = self.take_child()?;
         let state = Arc::clone(&self.state);
-        match tokio::task::spawn_blocking(move || reap(&mut child, &state)).await {
+        #[cfg(any(
+            windows,
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd"
+        ))]
+        let waiter = tokio::task::spawn_blocking(move || reap(&mut child, &state));
+        // A task, so a dropped caller does not lose the unreaped child.
+        #[cfg(all(
+            unix,
+            not(any(target_os = "linux", target_os = "android", target_os = "freebsd"))
+        ))]
+        let waiter = tokio::spawn(reap_on_sigchld(child, state));
+        match waiter.await {
             Ok(Ok(status)) => Some(status),
             Ok(Err(err)) => {
                 tracing::debug!(error = %err, "failed to wait on ACP child");
@@ -326,29 +339,66 @@ impl AcpProcess {
     }
 }
 
-/// Longest pause between two checks for the exit of the leader.
-#[cfg(unix)]
-const REAP_POLL: Duration = Duration::from_millis(50);
-
 /// Waits for the leader. It reaps and sets the reaped flag under one lock, so no
-/// group signal can reach a reused PID. A blocking `wait` would reap without the lock.
+/// group signal can reach a reused PID.
+///
+/// Without `waitid` (macOS) the lock is held while the leader still runs, so call
+/// this there only for a killed leader.
 #[cfg(unix)]
 fn reap(child: &mut Child, state: &StdMutex<AcpProcessState>) -> std::io::Result<ExitStatus> {
-    let mut pause = Duration::from_millis(1);
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    wait_without_reaping(child);
+    let mut state = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let result = child.wait();
+    // After an error the PID can be gone, so signals stop too.
+    state.reaped = true;
+    result
+}
+
+/// Blocks until the leader exits and keeps its PID taken.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+fn wait_without_reaping(child: &Child) {
+    use nix::sys::wait::{Id, WaitPidFlag, waitid};
+    let Ok(pid) = i32::try_from(child.id()) else {
+        return;
+    };
+    let pid = nix::unistd::Pid::from_raw(pid);
+    let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT;
+    // Other errors mean there is nothing to wait for. The reap reports them.
+    while waitid(Id::Pid(pid), flags) == Err(nix::errno::Errno::EINTR) {}
+}
+
+/// Reaps the leader after a `SIGCHLD`, for systems without `waitid`.
+#[cfg(all(
+    unix,
+    any(
+        test,
+        not(any(target_os = "linux", target_os = "android", target_os = "freebsd"))
+    )
+))]
+async fn reap_on_sigchld(
+    mut child: Child,
+    state: Arc<StdMutex<AcpProcessState>>,
+) -> std::io::Result<ExitStatus> {
+    use tokio::signal::unix::{SignalKind, signal};
+    // Listen before the first check, so no exit is missed.
+    let mut exits = signal(SignalKind::child())?;
     loop {
         {
             let mut state = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let result = child.try_wait();
-            // After an error the PID can be gone, so signals stop too.
             state.reaped = !matches!(result, Ok(None));
             if let Some(status) = result? {
                 return Ok(status);
             }
         }
-        std::thread::sleep(pause);
-        pause = (pause * 2).min(REAP_POLL);
+        if exits.recv().await.is_none() {
+            return Err(std::io::Error::other("SIGCHLD stream closed"));
+        }
     }
 }
 
@@ -1163,6 +1213,30 @@ mod tests {
         process.kill_process_group();
         let status = tokio::time::timeout(Duration::from_secs(5), waiter).await??;
         assert!(status.is_some_and(|status| !status.success()));
+        assert!(
+            process
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reaped
+        );
+        Ok(())
+    }
+
+    /// The path for macOS, which also runs here.
+    #[tokio::test]
+    async fn sigchld_wait_reaps_a_killed_leader() -> anyhow::Result<()> {
+        let process = AcpProcess::new(spawn_group_leader("sleep 60")?);
+        let child = process
+            .take_child()
+            .ok_or_else(|| anyhow::anyhow!("missing leader child"))?;
+        let waiter = tokio::spawn(reap_on_sigchld(child, Arc::clone(&process.state)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished());
+
+        process.kill_process_group();
+        let status = tokio::time::timeout(Duration::from_secs(5), waiter).await???;
+        assert!(!status.success());
         assert!(
             process
                 .state

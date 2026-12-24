@@ -268,6 +268,16 @@ impl SettingsPage {
         self.model.reduce_motion()
     }
 
+    /// Returns whether a notice is currently displayed.
+    pub(crate) fn has_notice(&self) -> bool {
+        self.model.notice().is_some()
+    }
+
+    /// Clears a stale notice after the developer leaves the Settings page.
+    pub(crate) fn leave_settings(&mut self) {
+        self.model.clear_notice();
+    }
+
     /// Whether the initial local Client settings load has completed.
     #[cfg(test)]
     pub(crate) fn client_settings_loaded(&self) -> bool {
@@ -329,12 +339,14 @@ impl SettingsPage {
     }
 
     fn request_rtk_install(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
         self.rtk = RtkView::Confirm;
         cx.notify();
     }
 
     fn confirm_rtk_install(&mut self, cx: &mut Context<Self>) {
         if matches!(self.rtk, RtkView::Confirm) {
+            self.model.clear_status();
             self.run_rtk(RtkAction::InstallConfirmed, cx);
         }
     }
@@ -343,6 +355,7 @@ impl SettingsPage {
         let Some(client) = self.client.clone() else {
             return;
         };
+        self.model.clear_status();
         let target = client.clone();
         let task = self.rt.spawn(async move { target.approve(ids).await });
         cx.spawn(async move |this, cx| {
@@ -379,6 +392,7 @@ impl SettingsPage {
         let Some(client) = self.client.clone() else {
             return;
         };
+        self.model.clear_status();
         self.rtk = RtkView::Pending(match action {
             RtkAction::Status => "Checking RTK…",
             RtkAction::InstallConfirmed => "Installing RTK…",
@@ -581,6 +595,7 @@ impl SettingsPage {
     }
 
     fn choose_preset(&mut self, preset: EditorPreset, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.clear_status();
         self.model.set_editor_preset(preset);
         self.persist_client_settings(cx);
         if preset == EditorPreset::Custom {
@@ -597,6 +612,7 @@ impl SettingsPage {
         if self.ui_scale() == scale {
             return;
         }
+        self.model.clear_status();
         let mut settings = self.model.client_settings().clone();
         settings.ui_scale = scale;
         self.model.set_client_settings(settings);
@@ -606,6 +622,7 @@ impl SettingsPage {
     }
 
     fn toggle_reduce_motion(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
         let reduce = !self.model.reduce_motion();
         self.model.set_reduce_motion(reduce);
         cx.set_reduce_motion(reduce);
@@ -614,21 +631,22 @@ impl SettingsPage {
     }
 
     fn toggle_show_session_progress_in_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
         let show = !self.model.show_session_progress_in_sidebar();
         self.set_show_session_progress_in_sidebar(show, cx);
         self.persist_client_settings(cx);
     }
 
     fn add_root(&mut self, cx: &mut Context<Self>) {
-        if self.model.add_new_root() {
-            cx.notify();
-        }
+        self.model.clear_status();
+        self.model.add_new_root();
+        cx.notify();
     }
 
     fn remove_root(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.model.remove_search_root(index) {
-            cx.notify();
-        }
+        self.model.clear_status();
+        self.model.remove_search_root(index);
+        cx.notify();
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -682,6 +700,7 @@ impl SettingsPage {
         if self.busy {
             return;
         }
+        self.model.clear_status();
         if !self.model.daemon_fields_dirty() {
             self.model.set_notice("No changes to save");
             cx.notify();
@@ -698,6 +717,7 @@ impl SettingsPage {
         if self.busy {
             return;
         }
+        self.model.clear_status();
         self.send_update(
             zaino_protocol::SettingsUpdateParams {
                 show_github_tickets: Some(!self.show_github_tickets()),
@@ -717,6 +737,7 @@ impl SettingsPage {
         let Some(client) = self.client.clone() else {
             return;
         };
+        self.model.clear_status();
         self.busy = true;
         let sent = self.model.draft();
         let (tx, rx) = oneshot::channel();
@@ -766,6 +787,7 @@ impl SettingsPage {
         if self.busy {
             return;
         }
+        self.model.clear_status();
         self.busy = true;
         let (tx, rx) = oneshot::channel();
         self.rt.spawn(async move {
@@ -813,6 +835,7 @@ impl SettingsPage {
     }
 
     pub fn open_store_in_editor(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
         let Some(store) = self.model.store_path().map(str::to_owned) else {
             self.model.set_error("Store path is unavailable");
             return;
@@ -890,6 +913,7 @@ impl SettingsPage {
     }
 
     fn set_text(&mut self, field: SettingsField, text: String, cx: &mut Context<Self>) {
+        self.model.clear_status();
         self.model.set_text(field, text);
         if field == SettingsField::WorkspacePath {
             self.workspace_confirm = None;
@@ -905,8 +929,10 @@ impl SettingsPage {
     }
 
     fn add_workspace(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
         let path = self.model.workspace_path().trim().to_owned();
         if path.is_empty() {
+            cx.notify();
             return;
         }
         self.send_workspace_add(path, None, cx);
@@ -925,6 +951,7 @@ impl SettingsPage {
     }
 
     fn cancel_workspace_confirm(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
         self.workspace_confirm = None;
         self.workspace_add_busy = false;
         self.workspace_add_seq = self.workspace_add_seq.wrapping_add(1);
@@ -952,7 +979,7 @@ impl SettingsPage {
         self.workspace_add_seq = self.workspace_add_seq.wrapping_add(1);
         let seq = self.workspace_add_seq;
         let daemon = self.daemon.clone();
-        self.model.clear_error();
+        self.model.clear_status();
         cx.notify();
 
         let target = client.clone();

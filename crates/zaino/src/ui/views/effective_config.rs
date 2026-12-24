@@ -649,22 +649,15 @@ impl EffectiveConfigView {
             return div().into_any_element();
         }
         let selected = self.model.suggestion_index();
-        let mut popover = div()
-            .id("effective-suggestions")
-            .on_mouse_down_out(cx.listener(|view, _, window, cx| view.dismiss_popover(window, cx)))
-            .debug_selector(|| "effective-suggestions".into())
-            .absolute()
-            .top(unit(36.0))
-            .left(unit(0.0))
-            .w(unit(430.0))
-            .p(unit(5.0))
+        let mut list = div()
+            .id("effective-suggestions-list")
             .flex()
             .flex_col()
             .gap(unit(1.0));
         for (index, entry) in visible.into_iter().enumerate() {
             let path = entry.path.clone();
             let active = selected == Some(index);
-            popover = popover.child(
+            list = list.child(
                 div()
                     .id(gpui::ElementId::named_usize("effective-suggestion", index))
                     .h(unit(30.0))
@@ -705,6 +698,21 @@ impl EffectiveConfigView {
                     ),
             );
         }
+        let popover = div()
+            .id("effective-suggestions")
+            .on_mouse_down_out(cx.listener(|view, _, window, cx| view.dismiss_popover(window, cx)))
+            .debug_selector(|| "effective-suggestions".into())
+            .absolute()
+            .top(unit(36.0))
+            .left(unit(0.0))
+            .w(unit(430.0))
+            .p(unit(5.0))
+            .flex()
+            .flex_col()
+            .child(crate::ui::scrollbar::scrolled(
+                "effective-suggestions-list",
+                list.max_h(unit(240.0)).overflow_y_scroll(),
+            ));
         gpui::deferred(Popover("directory-entry", popover)).into_any_element()
     }
 
@@ -817,7 +825,35 @@ impl EffectiveConfigView {
                 ),
         );
         if self.role_open {
-            let mut popover = div()
+            let mut list = div()
+                .id("effective-role-options")
+                .flex()
+                .flex_col()
+                .gap(unit(1.0));
+            let default_active = self.model.is_default_active();
+            list = list.child(role_item(
+                "effective-role-default",
+                "Default",
+                None,
+                default_active,
+                cx.listener(|view, _, _, cx| view.select_role(None, cx)),
+            ));
+            let roles = self.model.roles().to_vec();
+            for (index, role) in roles.into_iter().enumerate() {
+                let active = self.model.is_role_active(&role);
+                let label = role.name.clone();
+                let selected = role.clone();
+                list = list.child(role_item(
+                    gpui::ElementId::named_usize("effective-role-item", index),
+                    &label,
+                    Some("preview"),
+                    active,
+                    cx.listener(move |view, _, _, cx| {
+                        view.select_role(Some(selected.clone()), cx);
+                    }),
+                ));
+            }
+            let popover = div()
                 .id("effective-role-popover")
                 .on_mouse_down_out(
                     cx.listener(|view, _, window, cx| view.dismiss_popover(window, cx)),
@@ -830,30 +866,10 @@ impl EffectiveConfigView {
                 .p(unit(5.0))
                 .flex()
                 .flex_col()
-                .gap(unit(1.0));
-            let default_active = self.model.is_default_active();
-            popover = popover.child(role_item(
-                "effective-role-default",
-                "Default",
-                None,
-                default_active,
-                cx.listener(|view, _, _, cx| view.select_role(None, cx)),
-            ));
-            let roles = self.model.roles().to_vec();
-            for (index, role) in roles.into_iter().enumerate() {
-                let active = self.model.is_role_active(&role);
-                let label = role.name.clone();
-                let selected = role.clone();
-                popover = popover.child(role_item(
-                    gpui::ElementId::named_usize("effective-role-item", index),
-                    &label,
-                    Some("preview"),
-                    active,
-                    cx.listener(move |view, _, _, cx| {
-                        view.select_role(Some(selected.clone()), cx);
-                    }),
+                .child(crate::ui::scrollbar::scrolled(
+                    "effective-role-options",
+                    list.max_h(unit(220.0)).overflow_y_scroll(),
                 ));
-            }
             control = control.child(gpui::deferred(Popover("role-entry", popover)));
         }
         control.into_any_element()

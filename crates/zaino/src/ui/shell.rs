@@ -2,10 +2,15 @@
 
 mod context_menu;
 pub(crate) mod daemons;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", debug_assertions)))]
+#[path = "../../tests/fixtures/screenshot_demo.rs"]
+pub(super) mod demo;
 mod lineups;
 mod packages;
 mod palette;
 mod quit;
+#[cfg(all(test, debug_assertions))]
+mod scale_layout;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod screenshots;
 mod ticket_pin;
@@ -53,6 +58,10 @@ gpui::actions!(zaino, [FocusNext, FocusPrev]);
 const MODE_SWITCH_WIDTHS: [f32; 2] = [80.0, 80.0];
 
 /// Root GPUI view owning shell state, daemon connection, and keyboard focus.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the shell tracks independent quitting, retry, restart and focus-scroll flags"
+)]
 pub struct ZainoShell {
     tokio_rt: Arc<Runtime>,
     fonts: FontFamilies,
@@ -78,6 +87,7 @@ pub struct ZainoShell {
     effective_view: gpui::Entity<EffectiveConfigView>,
     root_focus: FocusHandle,
     focus_lost: Option<gpui::Subscription>,
+    focus_scroll_pending: bool,
     sidebar_focus: SidebarFocus,
     packages_focus: SkillPackagesFocus,
     skill_packages: SkillPackagesViewModel,
@@ -185,6 +195,7 @@ impl ZainoShell {
             effective_view,
             root_focus: cx.focus_handle(),
             focus_lost: None,
+            focus_scroll_pending: false,
             sidebar_focus: SidebarFocus::new(cx),
             packages_focus: SkillPackagesFocus::new(cx),
             skill_packages: SkillPackagesViewModel::new(),
@@ -750,6 +761,10 @@ impl ZainoShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.focus_scroll_pending {
+            self.focus_scroll_pending = true;
+            cx.notify();
+        }
         if self.pin_dialog.is_some() {
             self.pin_key(&event.keystroke.key, cx);
             return;
@@ -967,6 +982,7 @@ impl ZainoShell {
                                 .overflow_scroll()
                                 .child(
                                     div()
+                                        .debug_selector(|| "scaled-page-content".into())
                                         .size_full()
                                         .min_w(unit(650.))
                                         .min_h(unit(540.))
@@ -1016,8 +1032,13 @@ impl ZainoShell {
                     .text_color(colors::TEXT.to_hsla())
                     .child("Sync stopped"),
             );
+        let mut file_list = div()
+            .id("sync-conflict-files")
+            .flex()
+            .flex_col()
+            .gap(unit(6.0));
         for file in files {
-            card = card.child(
+            file_list = file_list.child(
                 div()
                     .font_family(self.fonts.mono.clone())
                     .text_size(unit(11.0))
@@ -1025,6 +1046,10 @@ impl ZainoShell {
                     .child(file),
             );
         }
+        card = card.child(crate::ui::scrollbar::scrolled(
+            "sync-conflict-files",
+            file_list.max_h(unit(200.0)).overflow_y_scroll(),
+        ));
         card.child(
             div()
                 .flex()
@@ -1318,6 +1343,9 @@ impl Render for ZainoShell {
             });
         }
 
+        let scroll_pending =
+            std::mem::take(&mut self.focus_scroll_pending) || super::focus_scroll::take_retry();
+        super::focus_scroll::begin_frame(scroll_pending);
         let scale = self.settings_page.read(cx).ui_scale();
         if self.applied_scale != scale {
             window.set_rem_size(scale.rem_size());
@@ -1371,6 +1399,11 @@ impl Render for ZainoShell {
         let usage_sidebar = self.render_usage_sidebar(window, cx, now);
         let new_session_active = self.state.route == NavRoute::Workspace
             && self.workspace_shell.model.active() == Some(&Tab::NewSession);
+        self.set_new_session_page_visible(new_session_active);
+        if self.state.route != NavRoute::Settings && self.settings_page.read(cx).has_notice() {
+            self.settings_page
+                .update(cx, |page, _| page.leave_settings());
+        }
         let sidebar = render_sidebar(
             &self.state,
             &self.sidebar_focus,
@@ -1433,6 +1466,8 @@ impl Render for ZainoShell {
             .flex()
             .flex_row()
             .on_action(cx.listener(|shell, _: &FocusNext, window, cx| {
+                shell.focus_scroll_pending = true;
+                cx.notify();
                 if shell.pin_dialog.is_some() || shell.hold_delete_dialog.is_some() {
                     return;
                 }
@@ -1445,6 +1480,8 @@ impl Render for ZainoShell {
                 }
             }))
             .on_action(cx.listener(|shell, _: &FocusPrev, window, cx| {
+                shell.focus_scroll_pending = true;
+                cx.notify();
                 if shell.pin_dialog.is_some() || shell.hold_delete_dialog.is_some() {
                     return;
                 }
@@ -1457,6 +1494,10 @@ impl Render for ZainoShell {
                 }
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !this.focus_scroll_pending {
+                    this.focus_scroll_pending = true;
+                    cx.notify();
+                }
                 let key = &event.keystroke;
                 let modifiers = key.modifiers;
                 if !(modifiers.control || modifiers.platform) || modifiers.alt || modifiers.function

@@ -751,8 +751,14 @@ impl SettingsViewModel {
         self.workspace_path.clear();
     }
 
-    /// Clears any displayed error message.
-    pub fn clear_error(&mut self) {
+    /// Clears any displayed notice message.
+    pub fn clear_notice(&mut self) {
+        self.notice = None;
+    }
+
+    /// Clears old notices and errors before the developer starts a new action.
+    pub fn clear_status(&mut self) {
+        self.notice = None;
         self.error = None;
     }
 

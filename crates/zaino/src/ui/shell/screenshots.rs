@@ -1,6 +1,4 @@
-#[path = "../../../tests/fixtures/screenshot_demo.rs"]
-mod demo;
-use super::{AgentConfigMode, NavRoute, SidebarItem, ZainoShell};
+use super::{AgentConfigMode, NavRoute, SidebarItem, ZainoShell, demo};
 use crate::model::settings::UiScale;
 use crate::ui::title_bar::TitleBarOs;
 use crate::{

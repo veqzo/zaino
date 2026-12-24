@@ -2,6 +2,7 @@ mod palette_and_context_menu;
 mod redraw_budget;
 mod session_view;
 mod sidebar;
+mod status_and_errors;
 use crate::ui::test_frames::DrawnBounds as _;
 use gpui::{Modifiers, TestAppContext};
 use tokio::runtime::Builder;

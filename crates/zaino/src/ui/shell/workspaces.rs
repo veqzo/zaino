@@ -281,6 +281,9 @@ impl ZainoShell {
     ) {
         let previous = self.workspace_shell.model.layout.clone();
         if change(&mut self.workspace_shell.model) {
+            if self.workspace_shell.model.active() == Some(&Tab::NewSession) {
+                self.workspace_shell.new_session.dismiss_started_notice();
+            }
             self.state.navigate(NavRoute::Workspace);
             self.watch_selected_session(cx);
             if previous != self.workspace_shell.model.layout {
@@ -1029,21 +1032,9 @@ impl ZainoShell {
             },
         ));
         if open {
-            let mut popover = div()
-                .id(gpui::SharedString::from(format!(
-                    "session-selection-{label}"
-                )))
-                .debug_selector(move || format!("session-selection-{label}"))
-                .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
-                    if shell.workspace_shell.selection_menu.take().is_some() {
-                        cx.notify();
-                    }
-                }))
-                .absolute()
-                .left(unit(0.0))
-                .bottom(unit(34.0))
-                .w(unit(220.0))
-                .p(unit(5.0))
+            let list_name = format!("session-selection-options-{label}");
+            let mut list = div()
+                .id(gpui::SharedString::from(list_name.clone()))
                 .flex()
                 .flex_col()
                 .gap(unit(1.0));
@@ -1053,7 +1044,7 @@ impl ZainoShell {
                 let current = option.id == selection.current_id;
                 let selector = format!("session-option-{label}-{id}");
                 let session_id = session_id.to_owned();
-                popover = popover.child(
+                list = list.child(
                     div()
                         .id(gpui::ElementId::named_usize(
                             match control {
@@ -1082,6 +1073,27 @@ impl ZainoShell {
                         })),
                 );
             }
+            let popover = div()
+                .id(gpui::SharedString::from(format!(
+                    "session-selection-{label}"
+                )))
+                .debug_selector(move || format!("session-selection-{label}"))
+                .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
+                    if shell.workspace_shell.selection_menu.take().is_some() {
+                        cx.notify();
+                    }
+                }))
+                .absolute()
+                .left(unit(0.0))
+                .bottom(unit(34.0))
+                .w(unit(220.0))
+                .p(unit(5.0))
+                .flex()
+                .flex_col()
+                .child(crate::ui::scrollbar::scrolled(
+                    list_name,
+                    list.max_h(unit(220.0)).overflow_y_scroll(),
+                ));
             anchor = anchor.child(gpui::deferred(crate::ui::components::Popover(
                 match control {
                     SelectionControl::Model => "model-entry",

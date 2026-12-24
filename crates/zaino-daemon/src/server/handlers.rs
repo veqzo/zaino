@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use zaino_config::MachineName;
 use zaino_protocol::{
@@ -69,7 +69,7 @@ pub(crate) struct ServerState {
     pub(crate) auth: DaemonAuth,
     pub(crate) paths: DaemonPaths,
     pub(crate) env_role: Option<String>,
-    pub(crate) notifications: broadcast::Sender<JsonRpcNotification>,
+    pub(crate) notifications: crate::notify::Notifier,
     pub(crate) shutdown: CancellationToken,
     pub(crate) rtk_probes: Arc<tokio::sync::RwLock<()>>,
     pub(crate) mutation_lock: Arc<Mutex<()>>,
@@ -290,11 +290,7 @@ fn to_json<T: serde::Serialize>(val: &T) -> Result<Value, JsonRpcError> {
     serde_json::to_value(val).map_err(|err| JsonRpcError::internal_error(err.to_string()))
 }
 
-fn emit_config_changed(
-    tx: &broadcast::Sender<JsonRpcNotification>,
-    paths: Vec<String>,
-    reason: &str,
-) {
+fn emit_config_changed(tx: &crate::notify::Notifier, paths: Vec<String>, reason: &str) {
     if let Ok(payload) = serde_json::to_value(ConfigChangedNotification {
         paths,
         reason: reason.to_owned(),
@@ -303,7 +299,7 @@ fn emit_config_changed(
     }
 }
 
-fn emit_packages_changed(tx: &broadcast::Sender<JsonRpcNotification>, reason: &str) {
+fn emit_packages_changed(tx: &crate::notify::Notifier, reason: &str) {
     if let Ok(payload) = serde_json::to_value(PackagesChangedNotification {
         reason: reason.to_owned(),
     }) {
@@ -312,7 +308,7 @@ fn emit_packages_changed(tx: &broadcast::Sender<JsonRpcNotification>, reason: &s
 }
 
 fn emit_sync_status_changed(
-    tx: &broadcast::Sender<JsonRpcNotification>,
+    tx: &crate::notify::Notifier,
     status: zaino_protocol::SyncStatusResult,
 ) {
     if let Ok(payload) = serde_json::to_value(SyncStatusChangedNotification { status }) {

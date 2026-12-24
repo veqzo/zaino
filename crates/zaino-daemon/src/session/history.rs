@@ -1,14 +1,53 @@
 //! The event log of a Session is read from disk each time it is needed.
 //! The Daemon does not keep events in memory.
+//!
+//! Events that arrive together are staged and then committed: one append to the
+//! log, the metadata if the log cannot restore it, and then the notifications.
+//! So a Client never receives an event that a killed Daemon can lose.
 
 use std::sync::Arc;
 
 use tokio::sync::MutexGuard;
 use zaino_harness::Harness;
-use zaino_protocol::{SessionDto, SessionEventEnvelope, SessionEventKind, SessionStateKind};
+use zaino_protocol::{
+    JsonRpcNotification, SessionDto, SessionEventEnvelope, SessionEventKind, SessionStateKind,
+};
 
-use super::store::SessionDiskStore;
+use super::store::{EventLog, SessionDiskStore};
 use super::{SessionEntry, SessionError, SessionManager, SessionRecord, progress};
+use crate::notify::Notifier;
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Due {
+    #[default]
+    Nothing,
+    /// A state changed, so the metadata is written.
+    Metadata,
+    /// A turn ended, so the log is synced too.
+    MetadataAndSync,
+}
+
+/// What still has to reach the disk and the Clients for one Session.
+#[derive(Default)]
+pub(super) struct Writes {
+    /// Set while several events are staged for one commit.
+    pub(super) holding: bool,
+    /// Sent after the append.
+    pub(super) outbox: Vec<JsonRpcNotification>,
+    /// What the next commit must do, apart from the append.
+    due: Due,
+    /// The log has events that the metadata file does not count yet.
+    meta_stale: bool,
+    /// The last written metadata, without the values that the log restores.
+    saved_meta: Option<Vec<u8>>,
+}
+
+impl Writes {
+    /// Forgets what is on disk, after a write that did not go through the record.
+    pub(super) fn forget_saved_meta(&mut self) {
+        self.saved_meta = None;
+    }
+}
 
 /// What the Daemon keeps about the log of one Session.
 #[derive(Default)]
@@ -19,8 +58,13 @@ pub(super) struct History {
     prompted: bool,
     /// Why the log cannot be read. Cleared by the next successful read.
     damage: Option<String>,
-    /// Events that could not be appended. A replay must not have a gap.
+    /// Events that are not in the log: staged, or their append failed.
+    /// A replay must not have a gap.
     unsaved: Vec<SessionEventEnvelope>,
+    /// `unsaved` as log lines, in the same order.
+    lines: String,
+    /// Open while the Session is live.
+    log: Option<EventLog>,
 }
 
 impl History {
@@ -40,19 +84,124 @@ impl History {
         self.damage.as_deref()
     }
 
-    /// Appends one event. A damaged log stays as it is.
-    pub(super) fn record(&mut self, store: &SessionDiskStore, envelope: &SessionEventEnvelope) {
+    fn stage(&mut self, envelope: SessionEventEnvelope) {
         self.prompted |= matches!(envelope.event, SessionEventKind::PromptSubmitted { .. });
-        if self.damage.is_some() {
-            self.unsaved.push(envelope.clone());
-        } else if let Err(err) = store.append_event(&envelope.session_id, envelope) {
-            tracing::warn!(session_id = %envelope.session_id, error = %err, "failed to append session event");
-            self.unsaved.push(envelope.clone());
+        match serde_json::to_string(&envelope) {
+            Ok(line) => {
+                self.lines.push_str(&line);
+                self.lines.push('\n');
+            }
+            Err(err) => {
+                tracing::warn!(session_id = %envelope.session_id, error = %err, "failed to encode session event");
+            }
         }
+        self.unsaved.push(envelope);
+    }
+
+    /// Appends all staged events. A damaged log stays as it is.
+    /// A failed append keeps them for the next one.
+    fn write(&mut self, store: &SessionDiskStore, session_id: &str) {
+        if self.damage.is_some() || self.lines.is_empty() {
+            return;
+        }
+        let opened = match self.log.take() {
+            Some(log) => Ok(log),
+            None => store.open_log(session_id),
+        };
+        let appended = opened.and_then(|mut log| {
+            log.append(self.lines.as_bytes())?;
+            Ok(log)
+        });
+        match appended {
+            Ok(log) => {
+                self.log = Some(log);
+                self.lines = String::new();
+                self.unsaved = Vec::new();
+            }
+            Err(err) => {
+                tracing::warn!(%session_id, error = %err, "failed to append session event");
+            }
+        }
+    }
+
+    fn sync(&mut self, session_id: &str) {
+        if let Some(log) = &mut self.log
+            && let Err(err) = log.sync()
+        {
+            tracing::warn!(%session_id, error = %err, "failed to sync session event log");
+        }
+    }
+
+    fn close(&mut self, session_id: &str) {
+        self.sync(session_id);
+        self.log = None;
     }
 }
 
 impl SessionRecord {
+    /// Adds one event to the next commit.
+    pub(super) fn stage(&mut self, envelope: SessionEventEnvelope) {
+        if let SessionEventKind::StateChanged { state, .. } = &envelope.event {
+            let due = match state {
+                SessionStateKind::Idle | SessionStateKind::Error => Due::MetadataAndSync,
+                _ => Due::Metadata,
+            };
+            self.writes.due = self.writes.due.max(due);
+        }
+        self.history.stage(envelope);
+    }
+
+    /// Appends the staged events, saves the metadata if needed, and then notifies.
+    pub(super) fn commit(&mut self, notifications: &Notifier) {
+        self.history.write(&self.store, &self.dto.id);
+        let due = std::mem::take(&mut self.writes.due);
+        if due == Due::MetadataAndSync {
+            self.history.sync(&self.dto.id);
+        }
+        if self.acp.is_none() && self.active_turn.is_none() {
+            self.history.close(&self.dto.id);
+        }
+        self.writes.meta_stale = true;
+        let fingerprint = self.meta_fingerprint();
+        if due != Due::Nothing || fingerprint.is_none() || fingerprint != self.writes.saved_meta {
+            self.save_meta("failed to save session metadata");
+        }
+        for notification in self.writes.outbox.drain(..) {
+            drop(notifications.send(notification));
+        }
+    }
+
+    /// The metadata without the values that the log restores.
+    fn meta_fingerprint(&self) -> Option<Vec<u8>> {
+        let mut meta = self.metadata();
+        meta.dto.latest_seq = 0;
+        meta.dto.updated_at_ms = 0;
+        serde_json::to_vec(&meta).ok()
+    }
+
+    /// Writes `meta.json`. A failed write is tried again by the next commit.
+    pub(super) fn save_meta(&mut self, failure: &str) {
+        match self.store.save_meta(&self.metadata()) {
+            Ok(()) => {
+                self.writes.saved_meta = self.meta_fingerprint();
+                self.writes.meta_stale = false;
+            }
+            Err(error) => {
+                self.writes.saved_meta = None;
+                tracing::warn!(session_id = %self.dto.id, %error, "{failure}");
+            }
+        }
+    }
+
+    /// Before the Daemon stops: all events and the metadata are on the disk.
+    pub(super) fn flush(&mut self) {
+        self.history.write(&self.store, &self.dto.id);
+        self.history.close(&self.dto.id);
+        if self.writes.meta_stale {
+            self.save_meta("failed to save session metadata");
+        }
+    }
+
     /// The metadata a Client sees. A damaged log shows as an error and is not saved.
     pub(super) fn presented(&self) -> SessionDto {
         let mut dto = self.dto.clone();
@@ -76,12 +225,16 @@ impl SessionRecord {
                 self.history.damage = Some(format!(
                     "The history of this Session is damaged: {err}. The file events.jsonl was not changed."
                 ));
+                // A repair can replace the file, so the next append opens it again.
+                self.history.close(&self.dto.id);
                 return None;
             }
         };
         self.history.damage = None;
         events.extend(self.history.unsaved.iter().cloned());
         events.sort_by_key(|event| event.seq);
+        // A failed append that could not be cut can leave an event in both.
+        events.dedup_by_key(|event| event.seq);
         if !self.history.applied {
             self.history.applied = true;
             self.recover(&events, harness);
@@ -128,6 +281,9 @@ impl SessionRecord {
         }
 
         self.dto.latest_seq = events.last().map_or(0, |event| event.seq);
+        if let Some(last) = events.last() {
+            self.dto.updated_at_ms = self.dto.updated_at_ms.max(last.timestamp_ms);
+        }
     }
 }
 
@@ -194,5 +350,119 @@ impl SessionManager {
             }),
             None => Ok(record),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::session::store::SYNCS;
+    use crate::session::{ActiveTurn, record_and_emit, set_state};
+
+    /// A Session in a turn, as far as its writes need one.
+    fn record(dir: &std::path::Path) -> anyhow::Result<SessionRecord> {
+        let meta: super::super::PersistedSessionMeta = serde_json::from_value(serde_json::json!({
+            "cwd": dir,
+            "agent_session_id": null,
+            "supports_load_session": false,
+            "dto": {"id":"sess-1", "workspace_id":"ws-1", "harness":"fake", "state":"running",
+                "latest_seq":0, "created_at_ms":1, "updated_at_ms":1},
+        }))?;
+        Ok(SessionRecord {
+            authorization: None,
+            orchestration: false,
+            parent_id: None,
+            pending_results: std::collections::VecDeque::new(),
+            dto: meta.dto,
+            cwd: meta.cwd,
+            agent_session_id: None,
+            supports_load_session: false,
+            effective_config: None,
+            applied_policies: Vec::new(),
+            history: History::new_session(),
+            writes: Writes::default(),
+            active_turn: Some(ActiveTurn::default()),
+            pending_permissions: std::collections::HashMap::new(),
+            acp: None,
+            relay: None,
+            config_options: std::collections::HashMap::new(),
+            observed: None,
+            gh_writes: crate::session::gh_write::Tracker::default(),
+            archiving: false,
+            store: SessionDiskStore::new(dir),
+        })
+    }
+
+    fn chunk(record: &mut SessionRecord, notifications: &Notifier) {
+        record_and_emit(
+            record,
+            notifications,
+            SessionEventKind::AgentMessageChunk {
+                text: "word".to_owned(),
+            },
+        );
+    }
+
+    #[test]
+    fn the_log_is_synced_at_the_end_of_a_turn_and_not_per_chunk() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let notifications = Notifier::default();
+        let mut record = record(dir.path())?;
+        let before = SYNCS.get();
+        for _ in 0..100 {
+            chunk(&mut record, &notifications);
+        }
+        assert_eq!(SYNCS.get(), before);
+        set_state(
+            &mut record,
+            &notifications,
+            SessionStateKind::Idle,
+            None,
+            None,
+        );
+        assert_eq!(SYNCS.get(), before + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_append_loses_no_event_and_the_next_one_writes_all() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let notifications = Notifier::default();
+        let mut client = notifications.subscribe();
+        let mut record = record(dir.path())?;
+        let log = dir.path().join("sessions/sess-1/events.jsonl");
+        chunk(&mut record, &notifications);
+        let first = fs::read(&log)?;
+
+        // The log cannot be written for a while.
+        record.history.close("sess-1");
+        let aside = log.with_extension("aside");
+        fs::rename(&log, &aside)?;
+        fs::create_dir(&log)?;
+        chunk(&mut record, &notifications);
+        // The Client still gets the event, and a replay has it.
+        assert_eq!(
+            client.try_recv()?.params.as_ref().map(|p| &p["seq"]),
+            Some(&1.into())
+        );
+        assert_eq!(
+            client.try_recv()?.params.as_ref().map(|p| &p["seq"]),
+            Some(&2.into())
+        );
+        fs::remove_dir(&log)?;
+        fs::rename(&aside, &log)?;
+        assert_eq!(fs::read(&log)?, first);
+        let replay = record
+            .apply_log(record.store.read_events("sess-1"), None)
+            .unwrap_or_default();
+        assert_eq!(replay.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2]);
+
+        chunk(&mut record, &notifications);
+        let stored = record.store.read_events("sess-1")?;
+        assert_eq!(stored.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(fs::read(&log)?.starts_with(&first));
+        Ok(())
     }
 }

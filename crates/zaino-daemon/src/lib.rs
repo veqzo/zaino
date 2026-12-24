@@ -10,6 +10,7 @@ mod identity;
 mod import;
 mod lineup;
 mod lock_file;
+mod notify;
 mod package;
 mod paths;
 mod programs;

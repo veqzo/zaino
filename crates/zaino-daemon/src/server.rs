@@ -25,11 +25,12 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, 
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::sync::CancellationToken;
 use zaino_protocol::{
-    BindAddrError, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    MAX_FRAME_SIZE_BYTES, RequestId, resolve_bind_addr as resolve_shared_bind_addr,
+    BindAddrError, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES, RequestId,
+    resolve_bind_addr as resolve_shared_bind_addr,
 };
 
 use crate::identity::{MachineIdentityError, read_env_role};
+use crate::notify::{Notifier, Outgoing};
 use crate::paths::DaemonPaths;
 use crate::session::SessionManager;
 use crate::session::adapter::HarnessRegistry;
@@ -41,7 +42,8 @@ use handshake::validate_upgrade_request;
 use order::Order;
 use watcher::spawn_watcher;
 
-const NOTIFICATION_CHANNEL_CAPACITY: usize = 128;
+/// Notifications held back for a response before they go out anyway.
+const MAX_HELD_NOTIFICATIONS: usize = 128;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_mins(2);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -275,7 +277,7 @@ async fn start_with_github(
     let token_path = config.paths.auth_token_path();
     let cleanup_path = token_path.clone();
 
-    let (notif_tx, _) = broadcast::channel::<JsonRpcNotification>(NOTIFICATION_CHANNEL_CAPACITY);
+    let notif_tx = Notifier::default();
     let harnesses = Arc::new(HarnessRegistry::with_builtins());
     let workspaces = Arc::new(
         WorkspaceManager::load_or_new(config.paths.data_dir())
@@ -663,7 +665,7 @@ async fn handle_connection(
                 match notif_res {
                     Ok(notif) if requests.client.is_some() => {
                         held.push_back(notif);
-                        if (held.len() >= NOTIFICATION_CHANNEL_CAPACITY
+                        if (held.len() >= MAX_HELD_NOTIFICATIONS
                             || !requests.holds_notifications())
                             && !send_notifications(&mut ws_tx, &mut held, requests.client.as_ref()).await
                         {
@@ -688,18 +690,15 @@ async fn handle_connection(
 /// Returns `false` when the socket is gone.
 async fn send_notifications<S: Sink<Message> + Unpin>(
     socket: &mut S,
-    held: &mut VecDeque<JsonRpcNotification>,
+    held: &mut VecDeque<Outgoing>,
     client: Option<&zaino_protocol::ClientCapabilities>,
 ) -> bool {
-    while let Some(mut notif) = held.pop_front() {
-        if client.is_some_and(|c| !c.session_progress)
-            && notif.method == zaino_protocol::NOTIFY_SESSION_EVENT
-            && let Some(envelope) = notif.params.as_mut()
-        {
-            handlers::session::adapt_legacy_event(envelope);
-        }
-        if let Ok(encoded) = serde_json::to_string(&notif)
-            && !send_frame(socket, Message::Text(encoded.into())).await
+    let adapt = client
+        .is_some_and(|c| !c.session_progress)
+        .then_some(handlers::session::adapt_legacy_event as fn(&mut serde_json::Value));
+    while let Some(notif) = held.pop_front() {
+        if let Some(encoded) = notif.frame(adapt)
+            && !send_frame(socket, Message::Text(encoded)).await
         {
             return false;
         }

@@ -44,7 +44,7 @@ fn manager(home: &Path) -> anyhow::Result<UsageManager> {
             std::fs::Permissions::from_mode(0o600),
         )?;
     }
-    Ok(UsageManager::new(paths, broadcast::channel(1).0))
+    Ok(UsageManager::new(paths, crate::notify::Notifier::default()))
 }
 
 async fn authorization(socket: &TcpListener) -> anyhow::Result<(tokio::net::TcpStream, bool)> {

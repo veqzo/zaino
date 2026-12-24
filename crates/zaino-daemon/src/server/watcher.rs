@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zaino_protocol::{
     ConfigChangedNotification, JsonRpcNotification, NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED,
@@ -30,7 +30,7 @@ type RegisteredRoots = BTreeMap<PathBuf, RecursiveMode>;
 /// Tokio worker never performs blocking I/O.
 pub(crate) async fn spawn_watcher(
     paths: DaemonPaths,
-    tx: broadcast::Sender<JsonRpcNotification>,
+    tx: crate::notify::Notifier,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     let (ev_tx, mut ev_rx) = mpsc::channel::<PathBuf>(WATCHER_CHANNEL_CAPACITY);
@@ -290,7 +290,7 @@ async fn emit_notifications_for_batch(
     store_root: &Path,
     batch: BTreeSet<PathBuf>,
     full_refresh: bool,
-    tx: &broadcast::Sender<JsonRpcNotification>,
+    tx: &crate::notify::Notifier,
 ) {
     let mut config_paths = Vec::new();
     let mut native_paths = Vec::new();

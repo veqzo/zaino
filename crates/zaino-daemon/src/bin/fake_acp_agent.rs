@@ -597,6 +597,22 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                             "end_turn"
                         }
                     }
+                    "flood" => {
+                        for idx in 1..=1000 {
+                            send_update(&mut stdout, &session_id, &format!("chunk-{idx}"))?;
+                        }
+                        // `hold` keeps the turn open for a test that stops the Daemon.
+                        if prompt_text.ends_with("hold") {
+                            while let Ok(Some(next_msg)) = rx.recv() {
+                                if next_msg.get("method").and_then(Value::as_str)
+                                    == Some("session/cancel")
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        "end_turn"
+                    }
                     "multi_chunk" => {
                         for idx in 1..=5 {
                             send_update(&mut stdout, &session_id, &format!("chunk-{idx}"))?;

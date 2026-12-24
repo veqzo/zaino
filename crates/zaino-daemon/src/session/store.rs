@@ -67,17 +67,11 @@ impl SessionDiskStore {
         write_bytes_atomic_nofollow(&final_path, &bytes, FilePermissions::UserOnly)
     }
 
-    /// Appends a single sequenced event line to `events.jsonl` and flushes it.
-    pub(crate) fn append_event(
-        &self,
-        session_id: &str,
-        envelope: &SessionEventEnvelope,
-    ) -> std::io::Result<()> {
+    /// Opens `events.jsonl` for appends and repairs a torn last line.
+    pub(crate) fn open_log(&self, session_id: &str) -> std::io::Result<EventLog> {
         let dir = self.session_dir(session_id);
         fs::create_dir_all(&dir)?;
-        let log_path = dir.join("events.jsonl");
-        let mut line = serde_json::to_string(envelope).map_err(std::io::Error::other)?;
-        line.push('\n');
+        let path = dir.join("events.jsonl");
         let mut options = OpenOptions::new();
         options.create(true).read(true).append(true);
         // The log holds Harness stderr, so only the user can read it.
@@ -86,7 +80,7 @@ impl SessionDiskStore {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.mode(0o600);
         }
-        let mut file = options.open(log_path)?;
+        let mut file = options.open(&path)?;
         // An older Daemon created logs with the default mode.
         #[cfg(unix)]
         {
@@ -95,10 +89,14 @@ impl SessionDiskStore {
                 file.set_permissions(fs::Permissions::from_mode(0o600))?;
             }
         }
-        end_last_line(&mut file)?;
-        file.write_all(line.as_bytes())?;
-        file.flush()?;
-        Ok(())
+        end_last_line(&mut file, &path)?;
+        let len = file.seek(SeekFrom::End(0))?;
+        Ok(EventLog {
+            file,
+            path,
+            len,
+            unsynced: false,
+        })
     }
 
     /// Loads the metadata of all persisted Sessions. It does not read event logs.
@@ -154,9 +152,55 @@ impl SessionDiskStore {
     }
 }
 
+/// The open event log of one Session.
+#[derive(Debug)]
+pub(crate) struct EventLog {
+    file: fs::File,
+    path: PathBuf,
+    /// Length after the last complete append.
+    len: u64,
+    unsynced: bool,
+}
+
+impl EventLog {
+    /// Appends complete lines with one write. A failed write leaves no part of them.
+    pub(crate) fn append(&mut self, lines: &[u8]) -> std::io::Result<()> {
+        if let Err(err) = self.file.write_all(lines) {
+            // The next open repairs the log if the cut fails too.
+            drop(truncate(&self.path, self.len));
+            return Err(err);
+        }
+        self.len += lines.len() as u64;
+        self.unsynced = true;
+        Ok(())
+    }
+
+    /// Puts all appended lines on the disk.
+    pub(crate) fn sync(&mut self) -> std::io::Result<()> {
+        if self.unsynced {
+            #[cfg(test)]
+            SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
+            self.file.sync_data()?;
+            self.unsynced = false;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Log syncs of this test thread.
+    pub(super) static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Windows does not allow a cut through a handle that only appends.
+fn truncate(path: &Path, len: u64) -> std::io::Result<()> {
+    OpenOptions::new().write(true).open(path)?.set_len(len)
+}
+
 /// A crash can leave a part of a line at the end. An append must not continue it.
 /// The reader ignores that part, so it is cut off. A complete event gets its newline.
-fn end_last_line(file: &mut fs::File) -> std::io::Result<()> {
+fn end_last_line(file: &mut fs::File, path: &Path) -> std::io::Result<()> {
     if file.seek(SeekFrom::End(0))? == 0 {
         return Ok(());
     }
@@ -177,7 +221,7 @@ fn end_last_line(file: &mut fs::File) -> std::io::Result<()> {
     if serde_json::from_slice::<SessionEventEnvelope>(tail).is_ok() {
         file.write_all(b"\n")
     } else {
-        file.set_len(start as u64)
+        truncate(path, start as u64)
     }
 }
 
@@ -240,12 +284,13 @@ mod tests {
             },
         };
         let path = dir.path().join("sessions/sess-1/events.jsonl");
-        store.append_event("sess-1", &envelope)?;
+        let line = format!("{}\n", serde_json::to_string(&envelope)?);
+        store.open_log("sess-1")?.append(line.as_bytes())?;
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
         let before = fs::read_to_string(&path)?;
-        store.append_event("sess-1", &envelope)?;
+        store.open_log("sess-1")?.append(line.as_bytes())?;
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
         assert!(fs::read_to_string(&path)?.starts_with(&before));
         Ok(())

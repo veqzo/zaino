@@ -22,13 +22,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use subtle::ConstantTimeEq as _;
 use thiserror::Error;
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc};
 use zaino_protocol::{
     JsonRpcNotification, NOTIFY_SESSION_EVENT, PermissionDecision, PermissionOptionDto,
     SessionCreateParams, SessionDto, SessionEventEnvelope, SessionEventKind, SessionListParams,
     SessionPermissionParams, SessionSelection, SessionStateKind, SessionSubscribeResult,
 };
 
+use crate::notify::Notifier;
 use crate::paths::DaemonPaths;
 use crate::workspace::{WorkspaceError, WorkspaceManager};
 
@@ -156,6 +157,7 @@ struct SessionRecord {
     effective_config: Option<zaino_protocol::SessionEffectiveConfig>,
     applied_policies: Vec<String>,
     history: history::History,
+    writes: history::Writes,
     active_turn: Option<ActiveTurn>,
     pending_permissions: HashMap<String, PendingPermission>,
     acp: Option<Arc<AcpClient>>,
@@ -209,6 +211,8 @@ enum PromptSource {
     },
 }
 
+/// Updates in one append. A batch stays far below the notification channel.
+const MAX_BATCH: usize = 64;
 const MAX_CHILDREN: usize = 4;
 const MAX_MCP_SESSIONS: usize = 16;
 const MAX_DEPTH: usize = 3;
@@ -287,7 +291,7 @@ pub(crate) struct SessionManager {
     result_ready: Arc<tokio::sync::Notify>,
     next_session_seq: AtomicU64,
     next_perm_seq: AtomicU64,
-    notifications: broadcast::Sender<JsonRpcNotification>,
+    notifications: Notifier,
     harnesses: Arc<HarnessRegistry>,
     workspaces: Arc<WorkspaceManager>,
     usage: Arc<crate::usage::UsageManager>,
@@ -302,7 +306,7 @@ impl SessionManager {
         endpoint: std::net::SocketAddr,
         paths: DaemonPaths,
         env_role: Option<String>,
-        notifications: broadcast::Sender<JsonRpcNotification>,
+        notifications: Notifier,
         harnesses: Arc<HarnessRegistry>,
         workspaces: Arc<WorkspaceManager>,
         usage: Arc<crate::usage::UsageManager>,
@@ -353,6 +357,7 @@ impl SessionManager {
                 effective_config: meta.effective_config,
                 applied_policies: meta.applied_policies,
                 history: history::History::default(),
+                writes: history::Writes::default(),
                 active_turn: None,
                 pending_permissions: HashMap::new(),
                 acp: None,
@@ -629,6 +634,7 @@ impl SessionManager {
             effective_config: launch.effective_config.take(),
             applied_policies: launch.applied_policies.take().unwrap_or_default(),
             history: history::History::new_session(),
+            writes: history::Writes::default(),
             active_turn: None,
             pending_permissions: HashMap::new(),
             acp: Some(Arc::clone(&acp)),
@@ -1030,10 +1036,7 @@ impl SessionManager {
             guard.dto.read_only = true;
             guard.dto.read_only_reason = Some(reason.clone());
             guard.supports_load_session = false;
-            let meta = guard.metadata();
-            if let Err(err) = guard.store.save_meta(&meta) {
-                tracing::warn!(session_id = %guard.dto.id, error = %err, "failed to save read-only session metadata");
-            }
+            guard.save_meta("failed to save read-only session metadata");
             return Err(SessionError::ReadOnly {
                 id: session_id.to_owned(),
                 reason,
@@ -1094,10 +1097,7 @@ impl SessionManager {
             for warning in &restore_warnings {
                 warn_session(&mut guard, &self.notifications, warning);
             }
-            let meta = guard.metadata();
-            if let Err(err) = guard.store.save_meta(&meta) {
-                tracing::warn!(session_id = %guard.dto.id, error = %err, "failed to save resumed session metadata");
-            }
+            guard.save_meta("failed to save resumed session metadata");
         }
 
         self.spawn_incoming_pump(
@@ -1404,6 +1404,10 @@ impl SessionManager {
             if let Some(relay) = relay {
                 relay.stop().await;
             }
+            let mut guard = entry.record.lock().await;
+            // A stop ends the turn without an event.
+            guard.active_turn = None;
+            guard.flush();
         }
     }
 
@@ -1489,9 +1493,7 @@ impl SessionManager {
                 }
                 let mut child = entry.record.lock().await;
                 child.pending_results.pop_front();
-                if let Err(err) = child.store.save_meta(&child.metadata()) {
-                    tracing::warn!(%err,"cannot save Session delivery receipt");
-                }
+                child.save_meta("cannot save Session delivery receipt");
                 if !child.pending_results.is_empty() {
                     self.result_ready.notify_one();
                 }
@@ -1558,6 +1560,93 @@ impl SessionManager {
             })
     }
 
+    /// Handles one `session/update` of the Harness.
+    async fn apply_update(
+        &self,
+        record: &mut SessionRecord,
+        notice: &mut Option<zaino_harness::TurnFailure>,
+        params: &Value,
+    ) {
+        if record.dto.archived {
+            return;
+        }
+        let update = &params["update"];
+        if update["sessionUpdate"] == "config_option_update" {
+            if params["sessionId"].as_str() == record.agent_session_id.as_deref()
+                && update["configOptions"].is_array()
+                && apply_advertisement(record, update)
+            {
+                emit_selections(record, &self.notifications);
+            }
+            return;
+        }
+        if let Some((kind, id)) = SelectionKind::from_update(params) {
+            if params.get("sessionId").and_then(Value::as_str) == record.agent_session_id.as_deref()
+                && !record.config_options.contains_key(&kind)
+            {
+                update_selection(record, &self.notifications, kind, id);
+            }
+            return;
+        }
+        if record.dto.state == SessionStateKind::WaitingForReply {
+            set_state(
+                record,
+                &self.notifications,
+                SessionStateKind::Running,
+                Some("agent_streaming".to_owned()),
+                None,
+            );
+        }
+        let event = parse_acp_update(params);
+        if record.dto.state == SessionStateKind::Running
+            && params["sessionId"].as_str() == record.agent_session_id.as_deref()
+            && update["content"]["type"] == "text"
+            && let SessionEventKind::AgentMessageChunk { text } = &event
+            && let Some(harness) = zaino_harness::Harness::from_id(&record.dto.harness)
+            && let Some(failure) = harness.turn_failure(text)
+        {
+            *notice = Some(failure);
+        }
+        let mut changed = progress::reduce(&mut record.dto.progress, &event);
+        if matches!(
+            update["sessionUpdate"].as_str(),
+            Some("tool_call" | "tool_call_update")
+        ) {
+            let remote = self
+                .workspaces
+                .github_remote(&record.dto.workspace_id)
+                .ok()
+                .flatten();
+            let writes = record
+                .gh_writes
+                .observe(update, remote.as_ref().map(|r| r.repository.as_str()));
+            if !writes.is_empty()
+                && let Some(remote) = remote
+            {
+                self.ticket_writes(&remote.host, &writes).await;
+            }
+            for write in &writes {
+                if record.dto.progress.as_ref().is_some_and(|p| p.pinned) {
+                    let mut signal = None;
+                    if progress::apply_gh_write(&mut signal, write) {
+                        record.observed = signal.and_then(|p| p.binding);
+                    }
+                } else {
+                    changed |= progress::apply_gh_write(&mut record.dto.progress, write);
+                }
+            }
+        }
+        record_and_emit(record, &self.notifications, event);
+        if changed {
+            let progress = record.dto.progress.clone().unwrap_or_default();
+            record_and_emit(
+                record,
+                &self.notifications,
+                SessionEventKind::ProgressChanged { progress },
+            );
+        }
+    }
+
     fn spawn_incoming_pump(
         self: &Arc<Self>,
         session_id: String,
@@ -1568,92 +1657,37 @@ impl SessionManager {
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             let mut notice = None;
-            while let Some(msg) = in_rx.recv().await {
+            let mut next = None;
+            loop {
+                let msg = match next.take() {
+                    Some(msg) => msg,
+                    None => match in_rx.recv().await {
+                        Some(msg) => msg,
+                        None => break,
+                    },
+                };
                 match msg {
                     AcpIncoming::Flush(done) => drop(done.send(notice.take())),
-                    AcpIncoming::Update(params) => {
+                    AcpIncoming::Update(mut params) => {
                         let mut guard = entry.record.lock().await;
-                        if guard.dto.archived {
-                            continue;
-                        }
-                        let update = &params["update"];
-                        if update["sessionUpdate"] == "config_option_update" {
-                            if params["sessionId"].as_str() == guard.agent_session_id.as_deref()
-                                && update["configOptions"].is_array()
-                                && apply_advertisement(&mut guard, update)
-                            {
-                                emit_selections(&mut guard, &manager.notifications);
+                        // Updates that are already here go into one append.
+                        guard.writes.holding = true;
+                        for count in 1.. {
+                            manager.apply_update(&mut guard, &mut notice, &params).await;
+                            if count == MAX_BATCH {
+                                break;
                             }
-                            continue;
-                        }
-                        if let Some((kind, id)) = SelectionKind::from_update(&params) {
-                            if params.get("sessionId").and_then(Value::as_str)
-                                == guard.agent_session_id.as_deref()
-                                && !guard.config_options.contains_key(&kind)
-                            {
-                                update_selection(&mut guard, &manager.notifications, kind, id);
-                            }
-                            continue;
-                        }
-                        if guard.dto.state == SessionStateKind::WaitingForReply {
-                            set_state(
-                                &mut guard,
-                                &manager.notifications,
-                                SessionStateKind::Running,
-                                Some("agent_streaming".to_owned()),
-                                None,
-                            );
-                        }
-                        let event = parse_acp_update(&params);
-                        if guard.dto.state == SessionStateKind::Running
-                            && params["sessionId"].as_str() == guard.agent_session_id.as_deref()
-                            && update["content"]["type"] == "text"
-                            && let SessionEventKind::AgentMessageChunk { text } = &event
-                            && let Some(harness) =
-                                zaino_harness::Harness::from_id(&guard.dto.harness)
-                            && let Some(failure) = harness.turn_failure(text)
-                        {
-                            notice = Some(failure);
-                        }
-                        let mut changed = progress::reduce(&mut guard.dto.progress, &event);
-                        if matches!(
-                            update["sessionUpdate"].as_str(),
-                            Some("tool_call" | "tool_call_update")
-                        ) {
-                            let remote = manager
-                                .workspaces
-                                .github_remote(&guard.dto.workspace_id)
-                                .ok()
-                                .flatten();
-                            let writes = guard
-                                .gh_writes
-                                .observe(update, remote.as_ref().map(|r| r.repository.as_str()));
-                            if !writes.is_empty()
-                                && let Some(remote) = remote
-                            {
-                                manager.ticket_writes(&remote.host, &writes).await;
-                            }
-                            for write in &writes {
-                                if guard.dto.progress.as_ref().is_some_and(|p| p.pinned) {
-                                    let mut signal = None;
-                                    if progress::apply_gh_write(&mut signal, write) {
-                                        guard.observed = signal.and_then(|p| p.binding);
-                                    }
-                                } else {
-                                    changed |=
-                                        progress::apply_gh_write(&mut guard.dto.progress, write);
+                            match in_rx.try_recv() {
+                                Ok(AcpIncoming::Update(more)) => params = more,
+                                Ok(other) => {
+                                    next = Some(other);
+                                    break;
                                 }
+                                Err(_) => break,
                             }
                         }
-                        record_and_emit(&mut guard, &manager.notifications, event);
-                        if changed {
-                            let progress = guard.dto.progress.clone().unwrap_or_default();
-                            record_and_emit(
-                                &mut guard,
-                                &manager.notifications,
-                                SessionEventKind::ProgressChanged { progress },
-                            );
-                        }
+                        guard.writes.holding = false;
+                        guard.commit(&manager.notifications);
                     }
                     AcpIncoming::SelectionChanged(change) => {
                         let mut guard = entry.record.lock().await;
@@ -1776,7 +1810,7 @@ fn selection_mut(dto: &mut SessionDto, kind: SelectionKind) -> &mut Option<Sessi
 
 fn update_selection(
     record: &mut SessionRecord,
-    notifications: &broadcast::Sender<JsonRpcNotification>,
+    notifications: &Notifier,
     kind: SelectionKind,
     id: &str,
 ) {
@@ -1798,10 +1832,7 @@ fn update_selection(
     emit_selections(record, notifications);
 }
 
-fn clear_live_selections(
-    record: &mut SessionRecord,
-    notifications: &broadcast::Sender<JsonRpcNotification>,
-) {
+fn clear_live_selections(record: &mut SessionRecord, notifications: &Notifier) {
     let mut changed = false;
     for selection in [&mut record.dto.model, &mut record.dto.mode]
         .into_iter()
@@ -1815,10 +1846,7 @@ fn clear_live_selections(
     }
 }
 
-fn emit_selections(
-    record: &mut SessionRecord,
-    notifications: &broadcast::Sender<JsonRpcNotification>,
-) {
+fn emit_selections(record: &mut SessionRecord, notifications: &Notifier) {
     let event = SessionEventKind::ModelModeChanged {
         model: record.dto.model.clone(),
         mode: record.dto.mode.clone(),
@@ -1950,7 +1978,7 @@ fn parse_acp_update(params: &Value) -> SessionEventKind {
 
 fn request_permission(
     guard: &mut SessionRecord,
-    notifications: &broadcast::Sender<JsonRpcNotification>,
+    notifications: &Notifier,
     request: PermissionRequest,
 ) {
     let PermissionRequest {
@@ -2044,7 +2072,7 @@ fn pick_permission_option(
 
 fn set_state(
     record: &mut SessionRecord,
-    notifications: &broadcast::Sender<JsonRpcNotification>,
+    notifications: &Notifier,
     state: SessionStateKind,
     reason: Option<String>,
     error: Option<String>,
@@ -2066,11 +2094,7 @@ fn set_state(
     );
 }
 
-fn record_and_emit(
-    record: &mut SessionRecord,
-    notifications: &broadcast::Sender<JsonRpcNotification>,
-    event: SessionEventKind,
-) {
+fn record_and_emit(record: &mut SessionRecord, notifications: &Notifier, event: SessionEventKind) {
     record.dto.latest_seq += 1;
     let now = now_epoch_ms();
     record.dto.updated_at_ms = now;
@@ -2080,13 +2104,15 @@ fn record_and_emit(
         timestamp_ms: now,
         event,
     };
-    record.history.record(&record.store, &envelope);
-    let meta = record.metadata();
-    if let Err(err) = record.store.save_meta(&meta) {
-        tracing::warn!(session_id = %record.dto.id, error = %err, "failed to save session metadata");
-    }
     if let Ok(payload) = serde_json::to_value(&envelope) {
-        drop(notifications.send(JsonRpcNotification::new(NOTIFY_SESSION_EVENT, payload)));
+        record
+            .writes
+            .outbox
+            .push(JsonRpcNotification::new(NOTIFY_SESSION_EVENT, payload));
+    }
+    record.stage(envelope);
+    if !record.writes.holding {
+        record.commit(notifications);
     }
 }
 
@@ -2096,10 +2122,7 @@ fn now_epoch_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn warn_missing_tools(
-    record: &mut SessionRecord,
-    notifications: &broadcast::Sender<JsonRpcNotification>,
-) {
+fn warn_missing_tools(record: &mut SessionRecord, notifications: &Notifier) {
     warn_session(
         record,
         notifications,
@@ -2107,11 +2130,7 @@ fn warn_missing_tools(
     );
 }
 
-fn warn_session(
-    record: &mut SessionRecord,
-    notifications: &broadcast::Sender<JsonRpcNotification>,
-    message: &str,
-) {
+fn warn_session(record: &mut SessionRecord, notifications: &Notifier, message: &str) {
     tracing::warn!(session_id = %record.dto.id, "{message}");
     record_and_emit(
         record,

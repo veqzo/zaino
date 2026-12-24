@@ -7,11 +7,14 @@ use anyhow::Context as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_tungstenite::tungstenite::Message;
 use zaino::daemon_client::{
     DaemonClient, DaemonClientError, DaemonNotification, MockDaemonClient, WsDaemonClient,
 };
-use zaino::daemon_launcher::{DaemonLaunchConfig, DaemonLaunchError, connect_or_launch};
+use zaino::daemon_launcher::{
+    DaemonLaunchConfig, DaemonLaunchError, connect_after_restart, connect_or_launch,
+};
 use zaino::model::ConnectionState;
 use zaino::model::agent_config::FilesModel;
 use zaino_protocol::{
@@ -369,6 +372,214 @@ async fn ws_daemon_client_auto_starts_live_daemon_and_receives_watch_notificatio
         Ok::<_, std::io::Error>(())
     })
     .await??;
+    Ok(())
+}
+
+/// How a fake Daemon treats one accepted connection.
+#[derive(Clone, Copy)]
+enum FakePeer {
+    /// Closes the connection, as a Daemon that is stopping does.
+    Reset,
+    /// Refuses the token.
+    Unauthorized,
+    /// Answers `initialize` with a valid proof for this token.
+    Ready,
+}
+
+/// Serves one connection per entry of `peers`, then releases the port.
+async fn fake_daemon(
+    peers: Vec<FakePeer>,
+) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<anyhow::Result<()>>)> {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        for peer in peers {
+            let (mut stream, _) = listener.accept().await?;
+            match peer {
+                // Zero linger makes the close an abortive reset.
+                FakePeer::Reset => stream.set_zero_linger()?,
+                FakePeer::Unauthorized => {
+                    let mut request = [0; 4096];
+                    anyhow::ensure!(stream.read(&mut request).await? > 0, "no upgrade request");
+                    stream
+                        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                        .await?;
+                }
+                FakePeer::Ready => {
+                    let mut socket = tokio_tungstenite::accept_async(stream).await?;
+                    let frame = socket.next().await.context("initialize request")??;
+                    let request: Value = serde_json::from_str(frame.to_text()?)?;
+                    let nonce: [u8; 32] =
+                        serde_json::from_value(request["params"]["nonce"].clone())?;
+                    let result = json!({
+                        "protocol_version": PROTOCOL_VERSION,
+                        "daemon_version": "test",
+                        "capabilities": {
+                            "live_notifications": true, "agent_config": true,
+                            "skill_packages": true, "store_sync": true,
+                            "supported_harnesses": []
+                        },
+                        "daemon_proof": DaemonAuth::new("client-it-token").daemon_proof(&nonce),
+                    });
+                    socket
+                        .send(Message::Text(
+                            json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    });
+    Ok((addr, server))
+}
+
+fn restart_config(dir: &Path, bind_addr: SocketAddr) -> DaemonLaunchConfig {
+    DaemonLaunchConfig {
+        bind_addr,
+        data_dir: dir.join("data"),
+        // A start attempt fails with `Spawn`, which shows when the Client tries one.
+        daemon_bin: Some(dir.join("missing-zaino-daemon")),
+        startup_timeout: Duration::from_millis(50),
+        env_overrides: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn restart_tries_again_while_the_old_daemon_resets_connections() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    write_token(&tmp.path().join("data"))?;
+    let (addr, server) =
+        fake_daemon(vec![FakePeer::Reset, FakePeer::Reset, FakePeer::Ready]).await?;
+
+    let launched = connect_after_restart(
+        &restart_config(tmp.path(), addr),
+        None,
+        Duration::from_secs(20),
+    )
+    .await?;
+
+    assert!(launched.process.is_none());
+    tokio::time::timeout(Duration::from_secs(5), server).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_starts_a_daemon_only_after_the_old_one_released_the_port() -> anyhow::Result<()> {
+    for with_token in [true, false] {
+        let tmp = TempDir::new()?;
+        if with_token {
+            write_token(&tmp.path().join("data"))?;
+        }
+        let (addr, server) = fake_daemon(vec![FakePeer::Reset; 3]).await?;
+
+        let result = connect_after_restart(
+            &restart_config(tmp.path(), addr),
+            None,
+            Duration::from_secs(20),
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(DaemonLaunchError::Spawn { .. })),
+            "{result:?}"
+        );
+        assert!(
+            server.is_finished(),
+            "started before the old Daemon stopped"
+        );
+        server.await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_reports_an_old_daemon_that_does_not_stop() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    // No token file, and a listener that never goes away.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+
+    let result = connect_after_restart(
+        &restart_config(tmp.path(), listener.local_addr()?),
+        None,
+        Duration::from_millis(200),
+    )
+    .await;
+
+    assert!(
+        matches!(result, Err(DaemonLaunchError::RestartTimeout { .. })),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_refuses_a_wrong_token_at_once() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    write_token(&tmp.path().join("data"))?;
+    // A second attempt would find the port closed and end in `Spawn`.
+    let (addr, server) = fake_daemon(vec![FakePeer::Unauthorized]).await?;
+
+    let result = connect_after_restart(
+        &restart_config(tmp.path(), addr),
+        None,
+        Duration::from_secs(20),
+    )
+    .await;
+
+    assert!(
+        matches!(
+            result,
+            Err(DaemonLaunchError::Client(DaemonClientError::Connect { .. }))
+        ),
+        "{result:?}"
+    );
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn twenty_restarts_in_a_row_bring_the_client_back() -> anyhow::Result<()> {
+    let daemon = resolve_or_build_daemon_bin()?;
+    let tmp = TempDir::new()?;
+    let data_dir = tmp.path().join("data");
+    let env = vec![
+        ("ZAINO_HOME".to_owned(), tmp.path().display().to_string()),
+        ("ZAINO_DATA_DIR".to_owned(), data_dir.display().to_string()),
+        (
+            "ZAINO_STORE_DIR".to_owned(),
+            tmp.path().join("store").display().to_string(),
+        ),
+        (
+            "ZAINO_CONFIG_DIR".to_owned(),
+            tmp.path().join("config").display().to_string(),
+        ),
+        ("ZAINO_ROLE".to_owned(), "Default".to_owned()),
+    ];
+    let init = Command::new(&daemon)
+        .args(["init", "--machine", "restart-it"])
+        .envs(env.clone())
+        .output()?;
+    anyhow::ensure!(init.status.success(), "init failed");
+    let config = DaemonLaunchConfig {
+        bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, allocate_free_loopback_port()?)),
+        data_dir,
+        daemon_bin: Some(daemon),
+        startup_timeout: Duration::from_secs(10),
+        env_overrides: env,
+    };
+    let mut launched = connect_or_launch(&config).await?;
+
+    for attempt in 0..20 {
+        assert!(launched.client.daemon_restart().await?.accepted);
+        launched = connect_after_restart(&config, launched.process, Duration::from_secs(30))
+            .await
+            .with_context(|| format!("restart {attempt}"))?;
+        assert!(launched.process.is_some(), "restart {attempt} reused");
+        assert_eq!(launched.init.machine.as_deref(), Some("restart-it"));
+    }
     Ok(())
 }
 

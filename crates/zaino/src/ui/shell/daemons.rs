@@ -21,7 +21,7 @@ impl ZainoShell {
             self.workspace_shell.watch = None;
             self.reset_session_streams();
             self.client = None;
-            self.start_daemon_connection(cx);
+            self.start_daemon_connection(super::Launch::Fresh, cx);
             cx.notify();
         }
     }
@@ -60,7 +60,7 @@ impl ZainoShell {
                 peer.daemon = daemon;
                 peer.workspace_shell.path = tabs;
                 peer.state.navigate(NavRoute::Workspace);
-                peer.start_daemon_connection(cx);
+                peer.start_daemon_connection(super::Launch::Fresh, cx);
                 peer
             });
             remotes.push((entry.label.clone(), peer));

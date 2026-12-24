@@ -16,6 +16,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, SEC_WEBSOCKET_KEY};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use zaino_protocol::{
@@ -242,6 +243,14 @@ impl WsDaemonClient {
             tokio_tungstenite::tungstenite::Error::Io(source) => DaemonClientError::ConnectIo {
                 url: url.clone(),
                 source,
+            },
+            // The peer closed the connection during the upgrade. This is a transport
+            // failure, not an answer from the Daemon.
+            tokio_tungstenite::tungstenite::Error::Protocol(
+                err @ ProtocolError::HandshakeIncomplete,
+            ) => DaemonClientError::ConnectIo {
+                url: url.clone(),
+                source: std::io::Error::new(std::io::ErrorKind::UnexpectedEof, err),
             },
             other => DaemonClientError::Connect {
                 url: url.clone(),

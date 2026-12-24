@@ -28,7 +28,10 @@ use zaino_protocol::{InitializeResult, SessionDto, SessionGetParams, ShownSessio
 
 use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
-use crate::daemon_launcher::{DaemonLaunchConfig, ManagedDaemonProcess, connect_or_launch};
+use crate::daemon_launcher::{
+    DaemonLaunchConfig, ManagedDaemonProcess, RESTART_STOP_TIMEOUT, connect_after_restart,
+    connect_or_launch,
+};
 use crate::model::packages::SkillPackagesViewModel;
 use crate::model::{
     AgentConfigMode, ConnectionState, NavRoute, ShellState, SidebarItem, SyncAction, SyncBadge,
@@ -50,6 +53,13 @@ use crate::ui::views::skill_packages::{self, SkillPackagesFocus};
 gpui::actions!(zaino, [FocusNext, FocusPrev]);
 
 const MODE_SWITCH_WIDTHS: [f32; 2] = [80.0, 80.0];
+
+/// Why a connection starts.
+enum Launch {
+    Fresh,
+    /// The Daemon accepted `daemon.restart`. Holds the old child, if this Client started it.
+    AfterRestart(Option<ManagedDaemonProcess>),
+}
 
 /// Root GPUI view owning shell state, daemon connection, and keyboard focus.
 pub struct ZainoShell {
@@ -115,7 +125,7 @@ impl ZainoShell {
         shell.state.navigate(NavRoute::Workspace);
         shell.workspace_shell.path = tabs_path;
         shell.set_remotes(Vec::new(), cx);
-        shell.start_daemon_connection(cx);
+        shell.start_daemon_connection(Launch::Fresh, cx);
         shell
     }
 
@@ -218,7 +228,7 @@ impl ZainoShell {
                 }
                 SettingsEvent::RestartAccepted => {
                     if shell.connection.is_offline() {
-                        shell.retry_daemon(cx);
+                        shell.reconnect_after_restart(cx);
                     } else {
                         shell.restart_pending = true;
                     }
@@ -255,7 +265,7 @@ impl ZainoShell {
         shell
     }
 
-    fn start_daemon_connection(&mut self, cx: &mut Context<Self>) {
+    fn start_daemon_connection(&mut self, launch: Launch, cx: &mut Context<Self>) {
         let rt = Arc::clone(&self.tokio_rt);
         let previous = self.ssh.take();
         let destination = self.daemon.0.clone();
@@ -278,9 +288,13 @@ impl ZainoShell {
                 .map_err(|err| err.to_string())
             } else {
                 match DaemonLaunchConfig::from_env() {
-                    Ok(config) => connect_or_launch(&config)
-                        .await
-                        .map_err(|err| err.to_string()),
+                    Ok(config) => match launch {
+                        Launch::Fresh => connect_or_launch(&config).await,
+                        Launch::AfterRestart(previous) => {
+                            connect_after_restart(&config, previous, RESTART_STOP_TIMEOUT).await
+                        }
+                    }
+                    .map_err(|err| err.to_string()),
                     Err(err) => Err(err.to_string()),
                 }
             };
@@ -433,7 +447,7 @@ impl ZainoShell {
                                 shell.reset_session_streams();
                                 if shell.restart_pending {
                                     shell.restart_pending = false;
-                                    shell.retry_daemon(cx);
+                                    shell.reconnect_after_restart(cx);
                                 } else {
                                     shell.retry_focus_pending = true;
                                 }
@@ -608,10 +622,23 @@ impl ZainoShell {
         if self.quitting || !self.connection.begin_retry() {
             return;
         }
+        self.managed_daemon = None;
+        self.restart_connection(Launch::Fresh, cx);
+    }
+
+    fn reconnect_after_restart(&mut self, cx: &mut Context<Self>) {
+        if self.quitting || !self.connection.begin_retry() {
+            return;
+        }
+        // Keep the old child alive: it must finish its shutdown before a new one starts.
+        let previous = self.managed_daemon.take();
+        self.restart_connection(Launch::AfterRestart(previous), cx);
+    }
+
+    fn restart_connection(&mut self, launch: Launch, cx: &mut Context<Self>) {
         self.retry_focus_pending = false;
         self.client = None;
-        self.managed_daemon = None;
-        self.start_daemon_connection(cx);
+        self.start_daemon_connection(launch, cx);
         cx.notify();
     }
 

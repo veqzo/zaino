@@ -12,6 +12,30 @@ a loopback WebSocket and checks the Daemon proof before forwarding results.
 The Client never needs the remote token. Reconnect and quit stop and wait
 for the SSH child. Neither operation shuts down the remote Daemon.
 
+## Request order
+
+The requests of one connection run at the same time. A change keeps its
+arrival order with the other changes of the same thing: the Store, the
+Workspaces, the RTK install or one Session. A read of that thing waits for
+the earlier changes. `session.create` waits for earlier Store and Workspace
+changes, and nothing waits for it. `daemon.shutdown` and `daemon.restart`
+wait for all earlier changes except a Session start.
+`workspace.cancel_operation` waits for nothing. The table is in
+[order.rs](crates/zaino-daemon/src/server/order.rs). A new method that
+changes something needs a row there. The Store mutation lock still orders
+changes between connections.
+
+Notifications wait while a running request can emit its own, so a response
+goes out before the notifications that the request causes. A Session start
+counts from the moment it publishes the Session. A connection holds at most
+65 open requests.
+
+The Daemon ends `session.create` after `SESSION_START_TIMEOUT`, and the
+Client waits longer. On its own timeout the Client sends `request.cancel`.
+A cancel, a disconnect or a failed start stops the Harness and removes the
+`sess-N` directory. A cancel that arrives after the Session was published
+keeps the Session.
+
 ## Crate Map and Dependency Direction
 
 | Crate | Workspace dependencies | Responsibility |

@@ -6,6 +6,7 @@ mod lineups;
 mod orchestration;
 mod progress;
 mod rtk;
+mod slow_start;
 mod subagents;
 mod usage;
 

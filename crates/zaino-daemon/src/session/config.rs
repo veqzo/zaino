@@ -47,10 +47,22 @@ struct NewConfigDir(Option<PathBuf>);
 
 impl Drop for NewConfigDir {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take()
-            && let Err(error) = remove_config(&path)
-        {
+        let Some(path) = self.0.take() else {
+            return;
+        };
+        if let Err(error) = remove_config(&path) {
             tracing::warn!(%error, path = %path.display(), "failed to remove Session config after start failure");
+            return;
+        }
+        // `sess-N` goes too, but only when nothing else is in it.
+        if let Some(session) = path.parent()
+            && let Err(error) = std::fs::remove_dir(session)
+            && !matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+            )
+        {
+            tracing::warn!(%error, path = %session.display(), "failed to remove Session directory after start failure");
         }
     }
 }

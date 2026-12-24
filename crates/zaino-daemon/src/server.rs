@@ -4,9 +4,10 @@ mod auth;
 mod handlers;
 mod handshake;
 mod orchestration;
+mod order;
 mod watcher;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use futures_util::{Sink, SinkExt, StreamExt};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, broadcast};
+use tokio::task::{Id, JoinSet};
 use tokio::time::Instant;
 use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
@@ -36,6 +38,7 @@ use crate::workspace::WorkspaceManager;
 use auth::publish_token;
 use handlers::{ServerState, dispatch_request};
 use handshake::validate_upgrade_request;
+use order::Order;
 use watcher::spawn_watcher;
 
 const NOTIFICATION_CHANNEL_CAPACITY: usize = 128;
@@ -43,6 +46,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_mins(2);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
+/// One request that runs and 64 more.
+const MAX_OPEN_REQUESTS: usize = 65;
 
 /// Errors produced when starting or running the Daemon WebSocket server.
 #[derive(Debug, Error)]
@@ -571,8 +576,8 @@ async fn handle_connection(
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let mut notif_rx = state.notifications.subscribe();
     let visibility = state.sessions.client_visibility().await;
-    let mut client = None;
-    let mut pending = VecDeque::new();
+    let mut requests = Requests::new(&state, visibility, shutdown.child_token());
+    let mut held = VecDeque::new();
     let read_deadline = tokio::time::sleep(read_timeout);
     tokio::pin!(read_deadline);
     // A healthy Client can stay connected without sending RPC requests.
@@ -581,7 +586,6 @@ async fn handle_connection(
         tokio::time::interval_at(Instant::now() + heartbeat_period, heartbeat_period);
 
     loop {
-        let reading_socket = pending.is_empty();
         tokio::select! {
             () = shutdown.cancelled() => break,
             () = &mut read_deadline => break,
@@ -590,12 +594,7 @@ async fn handle_connection(
                     break;
                 }
             }
-            maybe_msg = async {
-                match pending.pop_front() {
-                    Some(msg) => Some(Ok(msg)),
-                    None => ws_rx.next().await,
-                }
-            } => {
+            maybe_msg = ws_rx.next() => {
                 let Some(msg_res) = maybe_msg else { break };
                 let msg = match msg_res {
                     Ok(m) => m,
@@ -604,95 +603,27 @@ async fn handle_connection(
                         break;
                     }
                 };
-                if reading_socket {
-                    read_deadline.as_mut().reset(Instant::now() + read_timeout);
-                }
+                read_deadline.as_mut().reset(Instant::now() + read_timeout);
 
                 match msg {
-                    Message::Text(text) => {
-                        let cancellation = shutdown.child_token();
-                        let completing = is_completion(&text);
-                        if completing && pending.iter().any(|frame| {
-                            matches!(frame, Message::Text(next) if is_completion(next))
-                        }) {
-                            cancellation.cancel();
-                        }
-                        let request = process_text_frame(&state, &visibility, &mut client, text.as_ref(), cancellation.clone());
-                        tokio::pin!(request);
-                        let outcome = loop {
-                            tokio::select! {
-                                () = shutdown.cancelled() => break None,
-                                () = &mut read_deadline => break None,
-                                _ = heartbeat.tick() => {
-                                    if !send_frame(&mut ws_tx, Message::Ping(Vec::new().into())).await {
-                                        break None;
-                                    }
-                                }
-                                resp = &mut request => break Some(resp),
-                                next = ws_rx.next() => {
-                                    if matches!(next, Some(Ok(_))) {
-                                        read_deadline.as_mut().reset(Instant::now() + read_timeout);
-                                    }
-                                    match next {
-                                        Some(Ok(Message::Close(_))) | None => break None,
-                                        Some(Ok(Message::Ping(payload))) => {
-                                            if !send_frame(&mut ws_tx, Message::Pong(payload)).await {
-                                                break None;
-                                            }
-                                        }
-                                        Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
-                                        Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
-                                            // Startup RPCs can arrive together over SSH. Keep reading
-                                            // for EOF, but close on overload instead of losing requests.
-                                            if pending.len() >= 64
-                                                || pending.iter().map(Message::len).sum::<usize>()
-                                                    + msg.len() > MAX_FRAME_SIZE_BYTES
-                                            {
-                                                tracing::debug!("WebSocket request queue full");
-                                                break None;
-                                            }
-                                            if completing && matches!(&msg, Message::Text(next) if is_completion(next)) {
-                                                cancellation.cancel();
-                                            }
-                                            pending.push_back(msg);
-                                        }
-                                        Some(Err(err)) => {
-                                            tracing::debug!(?err, "WebSocket read error");
-                                            break None;
-                                        }
-                                    }
-                                }
-                            }
-                        };
-                        let Some(resp_opt) = outcome else {
-                            cancellation.cancel();
-                            close_socket(&mut ws_tx).await;
-                            // Keep the mutation guard until the worker has finished cleanup.
-                            drop(request.await);
-                            return;
-                        };
-                        if let Some((resp, stop)) = resp_opt
-                            && let Ok(encoded) = serde_json::to_string(&resp)
-                        {
-                            let sent =
-                                send_frame(&mut ws_tx, Message::Text(encoded.into())).await;
-                            // Flush the acknowledgment before cancellation closes this socket.
-                            if stop {
-                                state.shutdown.cancel();
-                            }
-                            if !sent {
+                    Message::Text(text) => match requests.receive(text.as_ref()).await {
+                        Received::Started => {}
+                        Received::Answer(resp) => {
+                            if !send_response(&mut ws_tx, &resp).await {
                                 break;
                             }
                         }
-                    }
+                        Received::Overload => {
+                            tracing::debug!("WebSocket request queue full");
+                            break;
+                        }
+                    },
                     Message::Binary(_) => {
                         let resp = JsonRpcResponse::err(
                             None,
                             JsonRpcError::invalid_request("binary WebSocket frames are not supported"),
                         );
-                        if let Ok(encoded) = serde_json::to_string(&resp)
-                            && !send_frame(&mut ws_tx, Message::Text(encoded.into())).await
-                        {
+                        if !send_response(&mut ws_tx, &resp).await {
                             break;
                         }
                     }
@@ -705,17 +636,31 @@ async fn handle_connection(
                     Message::Close(_) => break,
                 }
             }
+            Some(finished) = requests.tasks.join_next_with_id(), if !requests.tasks.is_empty() => {
+                let Some((resp, stop)) = requests.finish(finished) else { break };
+                if let Some(resp) = resp {
+                    let sent = send_response(&mut ws_tx, &resp).await;
+                    // Flush the acknowledgment before cancellation closes this socket.
+                    if stop {
+                        state.shutdown.cancel();
+                    }
+                    if !sent {
+                        break;
+                    }
+                }
+                if !requests.holds_notifications()
+                    && !send_notifications(&mut ws_tx, &mut held, requests.client.as_ref()).await
+                {
+                    break;
+                }
+            }
             notif_res = notif_rx.recv() => {
                 match notif_res {
-                    Ok(mut notif) if client.is_some() => {
-                        if client.as_ref().is_some_and(|c| !c.session_progress)
-                            && notif.method == zaino_protocol::NOTIFY_SESSION_EVENT
-                            && let Some(envelope) = notif.params.as_mut()
-                        {
-                            handlers::session::adapt_legacy_event(envelope);
-                        }
-                        if let Ok(encoded) = serde_json::to_string(&notif)
-                            && !send_frame(&mut ws_tx, Message::Text(encoded.into())).await
+                    Ok(notif) if requests.client.is_some() => {
+                        held.push_back(notif);
+                        if (held.len() >= NOTIFICATION_CHANNEL_CAPACITY
+                            || !requests.holds_notifications())
+                            && !send_notifications(&mut ws_tx, &mut held, requests.client.as_ref()).await
                         {
                             break;
                         }
@@ -729,7 +674,214 @@ async fn handle_connection(
             }
         }
     }
+    requests.connection.cancel();
     close_socket(&mut ws_tx).await;
+    // Keep the mutation guard until each worker has finished cleanup.
+    while requests.tasks.join_next().await.is_some() {}
+}
+
+/// Returns `false` when the socket is gone.
+async fn send_notifications<S: Sink<Message> + Unpin>(
+    socket: &mut S,
+    held: &mut VecDeque<JsonRpcNotification>,
+    client: Option<&zaino_protocol::ClientCapabilities>,
+) -> bool {
+    while let Some(mut notif) = held.pop_front() {
+        if client.is_some_and(|c| !c.session_progress)
+            && notif.method == zaino_protocol::NOTIFY_SESSION_EVENT
+            && let Some(envelope) = notif.params.as_mut()
+        {
+            handlers::session::adapt_legacy_event(envelope);
+        }
+        if let Ok(encoded) = serde_json::to_string(&notif)
+            && !send_frame(socket, Message::Text(encoded.into())).await
+        {
+            return false;
+        }
+    }
+    true
+}
+
+type Outcome = Option<(JsonRpcResponse, bool)>;
+
+enum Received {
+    Started,
+    Answer(Box<JsonRpcResponse>),
+    Overload,
+}
+
+struct OpenRequest {
+    number: u64,
+    bytes: usize,
+    id: Option<RequestId>,
+    cancel: CancellationToken,
+    /// Cancelled when the request can emit notifications of its own.
+    emitting: CancellationToken,
+}
+
+/// The open requests of one connection. They run at the same time, in the [`Order`]
+/// of the things they change.
+struct Requests {
+    state: ServerState,
+    visibility: crate::session::ticket_cache::Visibility,
+    client: Option<zaino_protocol::ClientCapabilities>,
+    /// Cancelled when the connection ends.
+    connection: CancellationToken,
+    tasks: JoinSet<Outcome>,
+    open: HashMap<Id, OpenRequest>,
+    next_number: u64,
+    order: Order,
+    completion: Option<CancellationToken>,
+}
+
+impl Requests {
+    fn new(
+        state: &ServerState,
+        visibility: crate::session::ticket_cache::Visibility,
+        connection: CancellationToken,
+    ) -> Self {
+        Self {
+            state: state.clone(),
+            visibility,
+            client: None,
+            connection,
+            tasks: JoinSet::new(),
+            open: HashMap::new(),
+            next_number: 0,
+            order: Order::default(),
+            completion: None,
+        }
+    }
+
+    /// The response of a request goes out before the notifications it causes.
+    fn holds_notifications(&self) -> bool {
+        self.open.values().any(|open| open.emitting.is_cancelled())
+    }
+
+    async fn receive(&mut self, raw: &str) -> Received {
+        let request = match parse_request(raw) {
+            Ok(request) => request,
+            Err(resp) => return Received::Answer(resp),
+        };
+        if request.id.is_none() {
+            self.notification(request);
+            return Received::Started;
+        }
+        let cancel = self.connection.child_token();
+        // Later requests need the capabilities, so `initialize` runs in place.
+        if request.method == zaino_protocol::METHOD_INITIALIZE {
+            let outcome = dispatch_request(
+                &self.state,
+                &self.visibility,
+                &mut self.client,
+                request,
+                cancel,
+                &CancellationToken::new(),
+            )
+            .await;
+            return outcome.map_or(Received::Started, |(resp, _)| {
+                Received::Answer(Box::new(resp))
+            });
+        }
+        // The oldest open request does not count against the byte limit.
+        let queued = self.open.values().map(|open| open.bytes).sum::<usize>()
+            - self
+                .open
+                .values()
+                .min_by_key(|open| open.number)
+                .map_or(0, |oldest| oldest.bytes);
+        if self.open.len() >= MAX_OPEN_REQUESTS
+            || (!self.open.is_empty() && queued + raw.len() > MAX_FRAME_SIZE_BYTES)
+        {
+            return Received::Overload;
+        }
+        // A new completion replaces the one before it.
+        if request.method == zaino_protocol::METHOD_COMPLETE_PATHS
+            && let Some(previous) = self.completion.replace(cancel.clone())
+        {
+            previous.cancel();
+        }
+        let turn = self.order.enter(&request.method, request.params.as_ref());
+        let id = request.id.clone();
+        let (state, visibility) = (self.state.clone(), self.visibility.clone());
+        let mut client = self.client.clone();
+        let (connection, token) = (self.connection.clone(), cancel.clone());
+        let emitting = CancellationToken::new();
+        let started = emitting.clone();
+        let task = self.tasks.spawn(async move {
+            tokio::select! {
+                biased;
+                // A request that has not started does not start after a disconnect.
+                () = connection.cancelled() => return None,
+                () = turn.wait() => {}
+                () = token.cancelled() => {}
+            }
+            // A start emits only when it publishes the Session, which can be much later.
+            if request.method != zaino_protocol::METHOD_SESSION_CREATE {
+                started.cancel();
+            }
+            dispatch_request(&state, &visibility, &mut client, request, token, &started).await
+        });
+        self.open.insert(
+            task.id(),
+            OpenRequest {
+                number: self.next_number,
+                bytes: raw.len(),
+                id,
+                cancel,
+                emitting,
+            },
+        );
+        self.next_number += 1;
+        Received::Started
+    }
+
+    fn notification(&self, request: JsonRpcRequest) {
+        if self.client.is_none() || request.method != zaino_protocol::METHOD_REQUEST_CANCEL {
+            return;
+        }
+        let Some(Ok(params)) = request
+            .params
+            .map(serde_json::from_value::<zaino_protocol::CancelRequestParams>)
+        else {
+            return;
+        };
+        for open in self.open.values() {
+            if open.id.as_ref() == Some(&params.id) {
+                open.cancel.cancel();
+            }
+        }
+    }
+
+    /// Returns `None` when the request task failed.
+    fn finish(
+        &mut self,
+        finished: Result<(Id, Outcome), tokio::task::JoinError>,
+    ) -> Option<(Option<JsonRpcResponse>, bool)> {
+        match finished {
+            Ok((id, outcome)) => {
+                self.open.remove(&id);
+                Some(match outcome {
+                    Some((resp, stop)) => (Some(resp), stop),
+                    None => (None, false),
+                })
+            }
+            Err(err) => {
+                tracing::error!(%err, "WebSocket request task failed");
+                None
+            }
+        }
+    }
+}
+
+async fn send_response<S: Sink<Message> + Unpin>(socket: &mut S, resp: &JsonRpcResponse) -> bool {
+    match serde_json::to_string(resp) {
+        Ok(encoded) => send_frame(socket, Message::Text(encoded.into())).await,
+        Err(err) => {
+            tracing::error!(%err, "failed to encode JSON-RPC response");
+            true
+        }
+    }
 }
 
 async fn send_frame<S: Sink<Message> + Unpin>(socket: &mut S, message: Message) -> bool {
@@ -743,78 +895,47 @@ async fn close_socket<S: Sink<Message> + Unpin>(socket: &mut S) {
     drop(tokio::time::timeout(WRITE_TIMEOUT, socket.close()).await);
 }
 
-fn is_completion(text: &str) -> bool {
-    text.contains(zaino_protocol::METHOD_COMPLETE_PATHS)
-        && serde_json::from_str::<JsonRpcRequest>(text)
-            .is_ok_and(|r| r.method == zaino_protocol::METHOD_COMPLETE_PATHS && r.id.is_some())
-}
-
-async fn process_text_frame(
-    state: &ServerState,
-    visibility: &crate::session::ticket_cache::Visibility,
-    client: &mut Option<zaino_protocol::ClientCapabilities>,
-    raw: &str,
-    cancellation: CancellationToken,
-) -> Option<(JsonRpcResponse, bool)> {
+fn parse_request(raw: &str) -> Result<JsonRpcRequest, Box<JsonRpcResponse>> {
+    let refuse = |id, error| Err(Box::new(JsonRpcResponse::err(id, error)));
     if raw.len() > MAX_FRAME_SIZE_BYTES {
-        return Some((
-            JsonRpcResponse::err(
-                None,
-                JsonRpcError::invalid_request("request exceeds maximum frame size"),
-            ),
-            false,
-        ));
+        return refuse(
+            None,
+            JsonRpcError::invalid_request("request exceeds maximum frame size"),
+        );
     }
 
     let value: serde_json::Value = match serde_json::from_str(raw) {
         Ok(val) => val,
         Err(err) => {
-            return Some((
-                JsonRpcResponse::err(
-                    None,
-                    JsonRpcError::parse_error(format!("invalid JSON: {err}")),
-                ),
-                false,
-            ));
+            return refuse(
+                None,
+                JsonRpcError::parse_error(format!("invalid JSON: {err}")),
+            );
         }
     };
 
     let Some(obj) = value.as_object() else {
-        return Some((
-            JsonRpcResponse::err(
-                None,
-                JsonRpcError::invalid_request("JSON-RPC request must be a JSON object"),
-            ),
-            false,
-        ));
+        return refuse(
+            None,
+            JsonRpcError::invalid_request("JSON-RPC request must be a JSON object"),
+        );
     };
 
     if matches!(obj.get("id"), Some(serde_json::Value::Null)) {
-        return Some((
-            JsonRpcResponse::err(
-                None,
-                JsonRpcError::invalid_request("request `id` must not be null"),
-            ),
-            false,
-        ));
+        return refuse(
+            None,
+            JsonRpcError::invalid_request("request `id` must not be null"),
+        );
     }
 
     let fallback_id = obj
         .get("id")
         .and_then(|v| serde_json::from_value::<RequestId>(v.clone()).ok());
 
-    let req: JsonRpcRequest = match serde_json::from_value(value) {
-        Ok(req) => req,
-        Err(err) => {
-            return Some((
-                JsonRpcResponse::err(
-                    fallback_id,
-                    JsonRpcError::invalid_request(format!("invalid JSON-RPC 2.0 request: {err}")),
-                ),
-                false,
-            ));
-        }
-    };
-
-    dispatch_request(state, visibility, client, req, cancellation).await
+    serde_json::from_value(value).or_else(|err| {
+        refuse(
+            fallback_id,
+            JsonRpcError::invalid_request(format!("invalid JSON-RPC 2.0 request: {err}")),
+        )
+    })
 }

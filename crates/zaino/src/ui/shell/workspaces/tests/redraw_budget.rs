@@ -1292,3 +1292,33 @@ async fn offline_typing_redraws_the_draft_with_reduce_motion(app: &mut TestAppCo
         "the typed text must be drawn"
     );
 }
+
+#[gpui::test]
+async fn a_window_may_span_two_monitors_until_the_scale_changes(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.fit_window_to_work_area = true;
+        cx.notify();
+    });
+    fixture.view.run_until_parked_with_frame();
+    let wide = gpui::size(px(3000.0), px(900.0));
+    fixture.view.simulate_resize(wide);
+    fixture.view.run_until_parked_with_frame();
+    assert_eq!(
+        fixture.view.update(|window, _| window.bounds().size),
+        wide,
+        "a resize must not shrink the window"
+    );
+    // The test window cannot change its scale, so forget the known one.
+    fixture.shell.update(&mut fixture.view, |shell, _| {
+        shell.window_scale_factor = Some(1.0);
+    });
+    fixture
+        .view
+        .simulate_resize(gpui::size(px(3000.0), px(901.0)));
+    fixture.view.run_until_parked_with_frame();
+    assert!(
+        fixture.view.update(|window, _| window.bounds().size.width) < wide.width,
+        "a new scale must fit the window into the work area"
+    );
+}

@@ -1733,9 +1733,12 @@ impl ZainoShell {
         };
         let work_area = display.visible_bounds();
         let scale_factor = window.scale_factor();
-        let scale_changed = self.window_scale_factor.replace(scale_factor) != Some(scale_factor);
+        // Other bounds changes are the user's, also a window across two monitors.
+        if self.window_scale_factor.replace(scale_factor) == Some(scale_factor) {
+            return;
+        }
         let min_size = Size::new(px(layout::WINDOW_MIN_WIDTH), px(layout::WINDOW_MIN_HEIGHT)); // fixed-px: window bounds are not UI-scaled
-        let bounds = fit_window_bounds(window.bounds(), work_area, min_size, scale_changed);
+        let bounds = fit_window_bounds(window.bounds(), work_area, min_size, true);
         if bounds != window.bounds() {
             window.set_bounds(bounds, None);
         }

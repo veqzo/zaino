@@ -54,6 +54,10 @@ Same headless host, no concurrent cargo or rustc during sampling.
 Load averages were 2.80 / 2.99 / 3.38. The Client measured 13,430,360
 bytes and the Daemon measured 9,016,952 bytes. Only size limits changed.
 
+The profile also sets `opt-level = "s"`, which #292 did not ask for. The
+owner keeps it for the smaller size. Its effect on CPU time is not measured.
+Compare it on a desktop machine when the Client scenarios are measured.
+
 | Daemon | CPU ms | RSS MiB | Voluntary switches | First reply ms |
 |---|---:|---:|---:|---:|
 | Idle | 0 | 9 | 0 | 16 |

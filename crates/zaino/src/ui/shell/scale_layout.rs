@@ -1,6 +1,8 @@
 //! Shell bounds and keyboard focus checks for the Client UI scale.
 
 use super::demo;
+use crate::ui::test_frames::DrawnBounds as _;
+use gpui::TestBackgroundExecutorExt as _;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -96,16 +98,16 @@ impl Page {
     }
 }
 
-struct Fixture<'a> {
+struct Fixture {
     runtime: Arc<tokio::runtime::Runtime>,
     client: Arc<MockDaemonClient>,
     shell: Entity<ZainoShell>,
-    view: &'a mut VisualTestContext,
+    view: VisualTestContext,
     session: String,
 }
 
-impl<'a> Fixture<'a> {
-    fn new(app: &'a mut TestAppContext) -> anyhow::Result<Self> {
+impl Fixture {
+    fn new(app: &mut TestAppContext) -> anyhow::Result<Self> {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -143,7 +145,7 @@ impl<'a> Fixture<'a> {
             session,
         };
         fixture.wait_until("demo session", |fixture| {
-            fixture.shell.read_with(fixture.view, |shell, _| {
+            fixture.shell.read_with(&fixture.view, |shell, _| {
                 shell.connection.is_connected()
                     && shell
                         .workspace_shell
@@ -157,20 +159,21 @@ impl<'a> Fixture<'a> {
     }
 
     fn settle(&mut self) {
-        self.view.run_until_parked();
+        self.view.run_until_parked_with_frame();
         self.runtime
             .block_on(async { tokio::time::sleep(Duration::from_millis(12)).await });
-        self.view.run_until_parked();
+        self.view.run_until_parked_with_frame();
         self.view
-            .background_executor
+            .background_executor()
             .advance_clock(Duration::from_millis(320));
-        self.view.run_until_parked();
+        self.view.run_until_parked_with_frame();
     }
 
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn wait_until(&mut self, label: &str, mut ready: impl FnMut(&Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            self.view.run_until_parked();
+            self.view.run_until_parked_with_frame();
             if ready(self) {
                 return;
             }
@@ -180,11 +183,12 @@ impl<'a> Fixture<'a> {
         }
     }
 
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn wait(&mut self, selector: &'static str) -> Bounds<gpui::Pixels> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            self.view.run_until_parked();
-            if let Some(bounds) = self.view.debug_bounds(selector) {
+            self.view.run_until_parked_with_frame();
+            if let Some(bounds) = self.view.drawn_bounds(selector) {
                 return bounds;
             }
             assert!(Instant::now() < deadline, "Missing {selector}");
@@ -194,7 +198,7 @@ impl<'a> Fixture<'a> {
     }
 
     fn set_scale(&mut self, scale: UiScale) {
-        self.shell.update(self.view, |shell, cx| {
+        self.shell.update(&mut self.view, |shell, cx| {
             shell
                 .settings_page
                 .update(cx, |page, cx| page.set_ui_scale(scale, cx));
@@ -207,7 +211,7 @@ impl<'a> Fixture<'a> {
         match page {
             Page::Session => {
                 let session = self.session.clone();
-                self.shell.update(self.view, |shell, cx| {
+                self.shell.update(&mut self.view, |shell, cx| {
                     shell.state.navigate(NavRoute::Workspace);
                     shell.change_workspace_tabs(cx, |model| model.open_session(&session, false));
                     cx.notify();
@@ -215,7 +219,7 @@ impl<'a> Fixture<'a> {
                 self.wait("session-composer-box");
             }
             Page::NewSession => {
-                self.shell.update(self.view, |shell, cx| {
+                self.shell.update(&mut self.view, |shell, cx| {
                     shell.state.navigate(NavRoute::Workspace);
                     shell.change_workspace_tabs(cx, |model| model.open(Tab::NewSession));
                     shell.sync_new_session(cx);
@@ -224,7 +228,7 @@ impl<'a> Fixture<'a> {
                 self.wait("new-session-column");
             }
             Page::Lineups => {
-                self.shell.update(self.view, |shell, cx| {
+                self.shell.update(&mut self.view, |shell, cx| {
                     shell.state.navigate(NavRoute::Lineups);
                     shell.update_lineups(None, cx);
                     cx.notify();
@@ -232,7 +236,7 @@ impl<'a> Fixture<'a> {
                 self.wait("lineup-card");
             }
             Page::AgentConfig => {
-                self.shell.update(self.view, |shell, cx| {
+                self.shell.update(&mut self.view, |shell, cx| {
                     shell
                         .state
                         .navigate(NavRoute::AgentConfig(AgentConfigMode::Files));
@@ -243,7 +247,7 @@ impl<'a> Fixture<'a> {
                 self.wait("open-in-editor");
             }
             Page::Effective => {
-                self.shell.update(self.view, |shell, cx| {
+                self.shell.update(&mut self.view, |shell, cx| {
                     shell
                         .state
                         .navigate(NavRoute::AgentConfig(AgentConfigMode::Effective));
@@ -255,14 +259,14 @@ impl<'a> Fixture<'a> {
                 self.wait("effective-summary");
             }
             Page::Settings => {
-                self.shell.update(self.view, |shell, cx| {
+                self.shell.update(&mut self.view, |shell, cx| {
                     shell.state.navigate(NavRoute::Settings);
                     cx.notify();
                 });
                 self.wait("settings-panel");
             }
             Page::Packages => {
-                self.shell.update(self.view, |shell, cx| {
+                self.shell.update(&mut self.view, |shell, cx| {
                     shell.state.navigate(NavRoute::SkillPackages);
                     shell.reload_skill_packages(cx);
                     cx.notify();
@@ -272,7 +276,7 @@ impl<'a> Fixture<'a> {
             Page::Diff => {
                 let session = self.session.clone();
                 let path = demo::FILE.to_owned();
-                self.shell.update(self.view, |shell, cx| {
+                self.shell.update(&mut self.view, |shell, cx| {
                     shell.state.navigate(NavRoute::Workspace);
                     shell.change_workspace_tabs(cx, |model| {
                         model.open_session(&session, false);
@@ -292,7 +296,7 @@ impl<'a> Fixture<'a> {
                 window.focus(&shell.root_focus, cx);
             });
         });
-        self.view.run_until_parked();
+        self.view.run_until_parked_with_frame();
     }
 
     fn check_focus_cycle(&mut self, page: Page) {
@@ -302,7 +306,7 @@ impl<'a> Fixture<'a> {
         let mut focused_controls = 0;
         for _ in 0..300 {
             self.view.simulate_keystrokes("tab");
-            self.view.run_until_parked();
+            self.view.run_until_parked_with_frame();
             let focused = self.view.update(|window, cx| window.focused(cx));
             if focused.as_ref().is_some_and(|focused| {
                 first_focus
@@ -410,7 +414,7 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
     let mut fixture = Fixture::new(app).unwrap();
     fixture.set_scale(UiScale::Largest);
 
-    fixture.shell.update(fixture.view, |shell, cx| {
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
         shell.usage.pins_open = true;
         cx.notify();
     });
@@ -419,13 +423,13 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
         let selector = harness.as_str();
         assert!(inside(fixture.wait(selector), window_bounds()));
     }
-    fixture.shell.update(fixture.view, |shell, cx| {
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
         shell.usage.pins_open = false;
         cx.notify();
     });
 
     let session = fixture.session.clone();
-    fixture.shell.update(fixture.view, |shell, cx| {
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
         shell.state.navigate(NavRoute::Workspace);
         shell.change_workspace_tabs(cx, |model| model.open_session(&session, false));
         if let Some(current) = shell.workspace_shell.model.session(&session) {
@@ -481,7 +485,7 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
             "{selector}"
         );
     }
-    fixture.shell.update(fixture.view, |shell, cx| {
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
         shell.ticket_details.close();
         cx.notify();
     });
@@ -512,14 +516,14 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
     });
     fixture.settle();
     assert!(inside(fixture.wait("ticket-pin-input"), window_bounds()));
-    fixture.shell.update(fixture.view, |shell, cx| {
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
         shell.pin_dialog = None;
         cx.notify();
     });
 
     let fonts = fixture
         .shell
-        .read_with(fixture.view, |shell, _| shell.fonts.clone());
+        .read_with(&fixture.view, |shell, _| shell.fonts.clone());
     let dialog = fixture.view.update(|_, cx| {
         cx.new(|cx| {
             crate::ui::hold_delete::HoldDeleteDialog::new(
@@ -537,7 +541,7 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
             )
         })
     });
-    fixture.shell.update(fixture.view, |shell, cx| {
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
         shell.hold_delete_dialog = Some(dialog);
         cx.notify();
     });
@@ -552,7 +556,7 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
             "{selector}"
         );
     }
-    fixture.shell.update(fixture.view, |shell, cx| {
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
         shell.hold_delete_dialog = None;
         cx.notify();
     });
@@ -588,7 +592,7 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
             "{selector}"
         );
     }
-    fixture.shell.update(fixture.view, |shell, cx| {
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
         shell.packages_set_text(
             crate::ui::views::skill_packages::DialogField::Repo,
             "https://github.com/acme/plugins.git".to_owned(),
@@ -598,7 +602,7 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
     });
     fixture.wait_until("add package discovery", |fixture| {
         matches!(
-            fixture.shell.read_with(fixture.view, |shell, _| shell
+            fixture.shell.read_with(&fixture.view, |shell, _| shell
                 .skill_packages
                 .add_dialog
                 .as_ref()
@@ -609,7 +613,7 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
     fixture.settle();
     assert!(inside(fixture.wait("add-package-repo"), window_bounds()));
     assert!(inside(fixture.wait("add-package-skill-0"), window_bounds()));
-    assert!(fixture.view.debug_bounds("add-package-skill-11").is_some());
+    assert!(fixture.view.drawn_bounds("add-package-skill-11").is_some());
     let inside_dialog = fixture.wait("add-package-skill-0");
     fixture.view.update(|window, cx| {
         window.dispatch_event(
@@ -628,7 +632,7 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
             "{selector}"
         );
     }
-    fixture.shell.update(fixture.view, |shell, cx| {
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
         shell.packages_close_dialog(cx);
         cx.notify();
     });
@@ -641,14 +645,14 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
         .simulate_click(workspace_trigger.center(), gpui::Modifiers::default());
     fixture.settle();
     assert!(inside(fixture.wait("new-workspace-popover"), content));
-    let id = fixture.shell.read_with(fixture.view, |shell, _| {
+    let id = fixture.shell.read_with(&fixture.view, |shell, _| {
         shell.workspace_shell.model.workspaces()[0].id.clone()
     });
     let option: &'static str = format!("choose-{id}").leak();
     assert!(inside(fixture.wait(option), content), "{option}");
     fixture.view.simulate_keystrokes("escape");
     fixture.settle();
-    assert!(fixture.view.debug_bounds("new-workspace-popover").is_none());
+    assert!(fixture.view.drawn_bounds("new-workspace-popover").is_none());
 
     let lineup_trigger = fixture.wait("new-lineup");
     fixture

@@ -51,8 +51,8 @@ were not measured.
 ## Small release profile
 
 Same headless host, no concurrent cargo or rustc during sampling.
-Load averages were 2.80 / 2.99 / 3.38. The Client measured 13,430,360
-bytes and the Daemon measured 9,016,952 bytes. Only size limits changed.
+Load averages were 2.80 / 2.99 / 3.38. These timing values were measured
+with `opt-level = "s"`, which the profile no longer sets.
 
 | Daemon | CPU ms | RSS MiB | Voluntary switches | First reply ms |
 |---|---:|---:|---:|---:|
@@ -62,3 +62,8 @@ bytes and the Daemon measured 9,016,952 bytes. Only size limits changed.
 
 The open turn exceeded the baseline of 33 switches. The command exited
 with status 1. One sample does not establish a cause.
+
+The owner chose the default optimization level: faster, but bigger programs.
+With it, the Client measured 18,053,328 bytes and the Daemon measured
+12,490,472 bytes (13,430,360 and 9,016,952 with `"s"`). Only the size limits
+follow these values. The CPU time of the two variants is not compared.

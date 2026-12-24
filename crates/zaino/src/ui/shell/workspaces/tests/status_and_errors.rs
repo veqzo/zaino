@@ -12,15 +12,15 @@ fn model_selector(harness: HarnessKind, model: &str) -> &'static str {
     format!("new-model-{}-{model}", harness.as_str()).leak()
 }
 
-struct Fixture<'a> {
+struct Fixture {
     runtime: Arc<tokio::runtime::Runtime>,
     client: Arc<MockDaemonClient>,
     root_shell: gpui::Entity<ZainoShell>,
-    view: &'a mut VisualTestContext,
+    view: VisualTestContext,
 }
 
-impl<'a> Fixture<'a> {
-    async fn new(app: &'a mut TestAppContext) -> anyhow::Result<Self> {
+impl Fixture {
+    async fn new(app: &mut TestAppContext) -> anyhow::Result<Self> {
         let runtime = Arc::new(Builder::new_current_thread().enable_all().build()?);
         let client = Arc::new(MockDaemonClient::new());
         let workspace = client
@@ -55,7 +55,7 @@ impl<'a> Fixture<'a> {
         })
     }
 
-    async fn new_session(app: &'a mut TestAppContext) -> anyhow::Result<Self> {
+    async fn new_session(app: &mut TestAppContext) -> anyhow::Result<Self> {
         let mut fixture = Self::new(app).await?;
         fixture.client.set_lineups(
             serde_json::from_value(serde_json::json!({
@@ -77,11 +77,12 @@ impl<'a> Fixture<'a> {
         Ok(fixture)
     }
 
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn wait(&mut self, selector: &'static str) -> Bounds<Pixels> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            self.view.run_until_parked();
-            if let Some(bounds) = self.view.debug_bounds(selector) {
+            self.view.run_until_parked_with_frame();
+            if let Some(bounds) = self.view.drawn_bounds(selector) {
                 return bounds;
             }
             assert!(Instant::now() < deadline, "Missing {selector}");
@@ -90,10 +91,11 @@ impl<'a> Fixture<'a> {
         }
     }
 
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn wait_until(&mut self, label: &str, mut condition: impl FnMut(&mut Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            self.view.run_until_parked();
+            self.view.run_until_parked_with_frame();
             if condition(self) {
                 return;
             }
@@ -124,13 +126,13 @@ async fn session_started_status_goes_on_reopen_and_edit(app: &mut TestAppContext
     fixture.wait("new-session-column");
     fixture.wait(model_selector(PRIMARY, "large"));
     assert!(
-        fixture.view.debug_bounds("session-started").is_none(),
+        fixture.view.drawn_bounds("session-started").is_none(),
         "Session started stayed after reopening the page"
     );
     fixture.wait_until("Lineup refresh", |fixture| {
         fixture
             .root_shell
-            .read_with(fixture.view, |shell, _| !shell.lineups.busy())
+            .read_with(&fixture.view, |shell, _| !shell.lineups.busy())
     });
 
     fixture.click("new-prompt");
@@ -140,7 +142,7 @@ async fn session_started_status_goes_on_reopen_and_edit(app: &mut TestAppContext
     fixture.click("role-reviewer");
     fixture.wait("new-session-column");
     assert!(
-        fixture.view.debug_bounds("session-started").is_none(),
+        fixture.view.drawn_bounds("session-started").is_none(),
         "Session started stayed after editing the form"
     );
 }
@@ -162,12 +164,12 @@ async fn added_workspace_notice_goes_on_leave_and_next_action_but_errors_stay(
 
     fixture.click("nav-lineups");
     fixture.wait_until("Settings closed", |fixture| {
-        fixture.view.debug_bounds("settings-panel").is_none()
+        fixture.view.drawn_bounds("settings-panel").is_none()
     });
     fixture.click("nav-settings");
     fixture.wait("settings-panel");
     fixture.wait_until("notice gone after leaving Settings", |fixture| {
-        fixture.view.debug_bounds(first_notice).is_none()
+        fixture.view.drawn_bounds(first_notice).is_none()
     });
 
     fixture.click("settings-new-workspace");
@@ -178,7 +180,7 @@ async fn added_workspace_notice_goes_on_leave_and_next_action_but_errors_stay(
     fixture.click("settings-new-workspace");
     fixture.view.simulate_input("/draft");
     fixture.wait_until("notice gone after next action", |fixture| {
-        fixture.view.debug_bounds(second_notice).is_none()
+        fixture.view.drawn_bounds(second_notice).is_none()
     });
 
     let select_all = if cfg!(target_os = "macos") {
@@ -215,7 +217,7 @@ async fn added_workspace_notice_goes_on_leave_and_next_action_but_errors_stay(
 
     fixture.click("nav-lineups");
     fixture.wait_until("Settings closed", |fixture| {
-        fixture.view.debug_bounds("settings-panel").is_none()
+        fixture.view.drawn_bounds("settings-panel").is_none()
     });
     fixture.click("nav-settings");
     fixture.wait("settings-panel");
@@ -223,7 +225,7 @@ async fn added_workspace_notice_goes_on_leave_and_next_action_but_errors_stay(
     fixture.click("settings-new-workspace");
     fixture.view.simulate_input("/work/next");
     fixture.wait_until("error gone after next action", |fixture| {
-        fixture.view.debug_bounds(error_selector).is_none()
+        fixture.view.drawn_bounds(error_selector).is_none()
     });
 }
 
@@ -251,7 +253,7 @@ async fn unavailable_model_names_model_and_next_step_and_logs_raw_error(app: &mu
     fixture.wait(expected_selector);
     let raw_selector = format!("new-session-error-{raw}").leak();
     assert!(
-        fixture.view.debug_bounds(raw_selector).is_none(),
+        fixture.view.drawn_bounds(raw_selector).is_none(),
         "raw RPC text was shown instead of the explanation"
     );
 
@@ -264,7 +266,7 @@ async fn unavailable_model_names_model_and_next_step_and_logs_raw_error(app: &mu
     fixture.click("new-prompt");
     fixture.view.simulate_input("!");
     fixture.wait_until("error gone after editing", |fixture| {
-        fixture.view.debug_bounds(expected_selector).is_none()
+        fixture.view.drawn_bounds(expected_selector).is_none()
     });
 
     let mut capture = capture;

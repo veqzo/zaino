@@ -25,7 +25,8 @@ impl Render for SettingsPage {
                 .child(self.render_rtk_card(window, cx))
                 .child(self.render_scripts(window, cx))
                 .child(self.render_session_progress_card(window, cx)),
-        );
+        )
+        .in_right_gutter();
 
         let mut page = div()
             .w_full()

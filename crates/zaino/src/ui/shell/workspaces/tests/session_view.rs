@@ -1432,6 +1432,149 @@ async fn seeded_session() -> anyhow::Result<(Arc<MockDaemonClient>, String)> {
     Ok((client, session.id))
 }
 
+async fn tabs_fixture(
+    app: &mut TestAppContext,
+    session_count: usize,
+) -> anyhow::Result<(Fixture<'_>, Vec<String>)> {
+    let runtime = Arc::new(Builder::new_current_thread().enable_all().build()?);
+    let client = Arc::new(MockDaemonClient::new());
+    let workspace = client
+        .workspace_add(WorkspaceAddParams {
+            path: "/work/tabs".into(),
+            confirmed_common_dir: None,
+        })
+        .await?
+        .workspace;
+    let mut sessions = Vec::new();
+    for index in 0..session_count {
+        let session = client
+            .session_create(SessionCreateParams {
+                workspace_id: workspace.id.clone(),
+                title: Some(format!("Tab session {index}")),
+                harness: HarnessKind::DEFAULT.as_str().into(),
+                role: None,
+                model: None,
+            })
+            .await?
+            .session;
+        sessions.push(session.id);
+    }
+    let init = client.initialize().await?;
+    let (root_shell, view) = app.add_window_view(|_, cx| {
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        ZainoShell::new_with_client(runtime.clone(), fonts, client.clone(), init, cx)
+    });
+    let fixture = Fixture {
+        runtime,
+        client,
+        root_shell,
+        view,
+        session_id: sessions[0].clone(),
+    };
+    Ok((fixture, sessions))
+}
+
+fn assert_active_tab_visible(fixture: &mut Fixture<'_>, index: usize, case: &str) {
+    let strip = fixture.wait("workspace-tabs");
+    let selector: &'static str = format!("tab-{index}").leak();
+    let active = fixture.wait(selector);
+    assert!(
+        active.left() >= strip.left() && active.right() <= strip.right(),
+        "active tab {index} is not fully visible after {case}: tab {active:?}, strip {strip:?}"
+    );
+}
+
+#[gpui::test]
+async fn active_tab_stays_visible_on_width_changes_and_manual_scroll_stays_put(
+    app: &mut TestAppContext,
+) {
+    let (mut fixture, sessions) = tabs_fixture(app, 8).await.unwrap();
+    fixture
+        .view
+        .simulate_resize(gpui::size(px(1280.0), px(800.0)));
+    fixture.view.run_until_parked();
+    fixture.wait("session-sess-1");
+    fixture.freeze_motion();
+    fixture.root_shell.update(fixture.view, |shell, cx| {
+        shell.change_workspace_tabs(cx, |model| {
+            let mut changed = false;
+            for id in &sessions {
+                changed |= model.open_session(id, false);
+            }
+            changed
+        });
+    });
+    fixture.wait("tab-7");
+    assert_active_tab_visible(&mut fixture, 7, "opening the tabs");
+
+    fixture
+        .view
+        .simulate_resize(gpui::size(px(1024.0), px(700.0)));
+    fixture.view.run_until_parked();
+    assert_active_tab_visible(&mut fixture, 7, "narrowing the window");
+
+    fixture.click("panel-toggle");
+    fixture.view.run_until_parked();
+    fixture.wait("right-panel");
+    assert_active_tab_visible(&mut fixture, 7, "opening the right panel");
+
+    fixture.click("panel-toggle");
+    fixture.view.run_until_parked();
+    assert_active_tab_visible(&mut fixture, 7, "closing the right panel");
+
+    fixture.view.update(|window, _| {
+        window.set_rem_size(px(20.0));
+        window.refresh();
+    });
+    fixture.view.run_until_parked();
+    assert_active_tab_visible(
+        &mut fixture,
+        7,
+        "changing the sidebar width with the UI scale",
+    );
+
+    fixture.view.update(|window, _| {
+        window.set_rem_size(px(16.0));
+        window.refresh();
+    });
+    fixture
+        .view
+        .simulate_resize(gpui::size(px(1024.0), px(700.0)));
+    fixture.view.run_until_parked();
+    assert_active_tab_visible(&mut fixture, 7, "returning to the base scale");
+
+    let strip = fixture.wait("workspace-tabs");
+    let before_scroll = fixture.wait("tab-7");
+    fixture.view.simulate_event(gpui::ScrollEvent {
+        position: strip.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(300.0), px(0.0))),
+        ..Default::default()
+    });
+    fixture.view.run_until_parked();
+    let scrolled = fixture.wait("tab-7");
+    assert!(
+        scrolled.left() > before_scroll.left(),
+        "the hand scroll moved the strip: {before_scroll:?} -> {scrolled:?}"
+    );
+    assert!(
+        scrolled.right() > strip.right(),
+        "the active tab should be partly out of view after the hand scroll"
+    );
+
+    fixture
+        .view
+        .simulate_resize(gpui::size(px(1024.0), px(600.0)));
+    fixture.view.run_until_parked();
+    assert_eq!(
+        fixture.wait("tab-7"),
+        scrolled,
+        "a height-only resize must not move a hand-scrolled strip"
+    );
+}
+
 #[gpui::test]
 async fn effective_drawer_uses_remote_session_with_same_local_id(app: &mut TestAppContext) {
     use crate::ui::shell::SettingsPage;

@@ -239,6 +239,123 @@ async fn context_menu_opens_by_right_click_shift_f10_and_menu_key(app: &mut Test
 }
 
 #[gpui::test]
+async fn keyboard_context_menu_opens_at_focused_row_far_down_and_stays_in_window(
+    app: &mut TestAppContext,
+) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let client = Arc::new(MockDaemonClient::new());
+    let workspace = client
+        .workspace_add(WorkspaceAddParams {
+            path: "/work/long-list".into(),
+            confirmed_common_dir: None,
+        })
+        .await
+        .unwrap()
+        .workspace;
+    let mut sessions = Vec::new();
+    for index in 0..40 {
+        let session = client
+            .session_create(SessionCreateParams {
+                workspace_id: workspace.id.clone(),
+                title: Some(format!("Long list session {index}")),
+                harness: HarnessKind::DEFAULT.as_str().to_owned(),
+                role: None,
+                model: None,
+            })
+            .await
+            .unwrap()
+            .session;
+        sessions.push(session);
+    }
+    sessions.sort_by(|left, right| left.id.cmp(&right.id));
+    let target = sessions[30].id.clone();
+    let first_selector: &'static str = format!("session-{}", sessions[0].id).leak();
+    let row_selector: &'static str = format!("session-{target}").leak();
+    let init = client.initialize().await.unwrap();
+    let (shell, view) = app.add_window_view(|_, cx| {
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        ZainoShell::new_with_client(runtime.clone(), fonts, client.clone(), init, cx)
+    });
+    view.simulate_resize(gpui::size(gpui::px(1280.0), gpui::px(800.0)));
+    view.update(|_, cx| cx.set_reduce_motion(true));
+    wait_for(&runtime, view, first_selector);
+    let tree = wait_for(&runtime, view, "scrollbar-workspace-tree");
+
+    // Scroll until the target row, far down in the list, is near the middle of
+    // the window. Its bounds must follow the scroll position.
+    let mut row_bounds = None;
+    for _ in 0..200 {
+        view.run_until_parked();
+        if let Some(bounds) = view.debug_bounds(row_selector)
+            && bounds.top() >= gpui::px(160.0)
+            && bounds.bottom() <= gpui::px(500.0)
+        {
+            row_bounds = Some(bounds);
+            break;
+        }
+        view.simulate_event(gpui::ScrollEvent {
+            position: tree.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-40.0))),
+            ..Default::default()
+        });
+        view.run_until_parked();
+    }
+    assert!(
+        row_bounds.is_some(),
+        "the target row did not scroll into view"
+    );
+
+    let focus = shell.read_with(view, |shell, _| {
+        shell
+            .workspace_shell
+            .session_focus
+            .get(&target)
+            .cloned()
+            .unwrap()
+    });
+    view.update(|window, cx| window.focus(&focus, cx));
+    view.run_until_parked();
+    let row_bounds = view.debug_bounds(row_selector).unwrap();
+
+    view.simulate_keystrokes("shift-f10");
+    let menu = wait_for(&runtime, view, "session-context-menu");
+    let viewport = view.update(|window, _| window.viewport_size());
+    assert!(menu.left() >= gpui::px(8.0), "{menu:?}");
+    assert!(menu.top() >= gpui::px(8.0), "{menu:?}");
+    assert!(menu.right() <= viewport.width - gpui::px(8.0), "{menu:?}");
+    assert!(menu.bottom() <= viewport.height - gpui::px(8.0), "{menu:?}");
+    assert_eq!(menu.left(), row_bounds.left(), "{menu:?} {row_bounds:?}");
+    assert_eq!(menu.top(), row_bounds.top(), "{menu:?} {row_bounds:?}");
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+    assert!(view.debug_bounds("session-context-menu").is_none());
+
+    view.simulate_keystrokes("menu");
+    let menu = wait_for(&runtime, view, "session-context-menu");
+    assert_eq!(menu.left(), row_bounds.left(), "{menu:?} {row_bounds:?}");
+    assert_eq!(menu.top(), row_bounds.top(), "{menu:?} {row_bounds:?}");
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+
+    // Right-click still opens at the pointer.
+    let pointer = row_bounds.center();
+    view.simulate_mouse_down(pointer, MouseButton::Right, Modifiers::default());
+    view.simulate_mouse_up(pointer, MouseButton::Right, Modifiers::default());
+    let menu = wait_for(&runtime, view, "session-context-menu");
+    assert_eq!(menu.origin, pointer, "{menu:?} {pointer:?}");
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+}
+
+#[gpui::test]
 async fn ctrl_or_cmd_click_opens_session_in_new_tab(app: &mut TestAppContext) {
     let (runtime, _client, shell, view, _s1, s2) = two_workspace_fixture(app).await.unwrap();
     let first_ws = shell.read_with(view, |shell, _| {

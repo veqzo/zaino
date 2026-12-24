@@ -1,10 +1,12 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Div, FocusHandle, InteractiveElement as _,
+    AnyElement, AppContext as _, Bounds, Context, Div, FocusHandle, InteractiveElement as _,
     IntoElement as _, KeyDownEvent, MouseButton, ParentElement as _, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, Window, div, px, svg,
 };
@@ -53,6 +55,7 @@ pub(super) struct WorkspaceShell {
     selection_menu: Option<(String, SelectionControl)>,
     selection_index: usize,
     pub(super) session_focus: BTreeMap<String, FocusHandle>,
+    session_bounds: Rc<RefCell<BTreeMap<String, Bounds<gpui::Pixels>>>>,
     pub(super) sessions: session::Sessions,
 }
 
@@ -72,6 +75,14 @@ impl SelectionControl {
 }
 
 impl ZainoShell {
+    pub(super) fn session_row_bounds(&self, session_id: &str) -> Option<Bounds<gpui::Pixels>> {
+        self.workspace_shell
+            .session_bounds
+            .borrow()
+            .get(session_id)
+            .copied()
+    }
+
     pub(super) fn watch_workspaces(
         &mut self,
         client: Arc<dyn DaemonClient>,
@@ -381,8 +392,10 @@ impl ZainoShell {
                     .pl(unit(7.0))
                     .border_l_1()
                     .border_color(colors::TREE_LINE.to_hsla());
+                let mut row_ids = Vec::new();
                 for session in model.sessions_in(&workspace.id) {
                     let id = session.id.clone();
+                    row_ids.push(id.clone());
                     let click_id = id.clone();
                     let details_id = id.clone();
                     let middle_id = id.clone();
@@ -552,13 +565,25 @@ impl ZainoShell {
                                         && !modifiers.platform
                                         && !modifiers.alt;
                                     if shift_f10 || menu_key {
-                                        shell.open_context_menu(&key_id, None, window, cx);
+                                        let position = shell
+                                            .session_row_bounds(&key_id)
+                                            .map(|bounds| bounds.origin);
+                                        shell.open_context_menu(
+                                            &key_id, position, window, cx,
+                                        );
                                         cx.stop_propagation();
                                     }
                                 },
                             )),
                     );
                 }
+                let session_bounds = self.workspace_shell.session_bounds.clone();
+                sessions = sessions.on_children_prepainted(move |bounds, _, _| {
+                    let mut map = session_bounds.borrow_mut();
+                    for (id, bounds) in row_ids.iter().zip(bounds) {
+                        map.insert(id.clone(), bounds);
+                    }
+                });
                 let full_height = if content_height > 0.0 {
                     content_height + 2.0
                 } else {

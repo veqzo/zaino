@@ -215,7 +215,10 @@ impl Render for Connections {
         let mut list = div().flex().flex_col().gap(unit(4.0)).text_size(unit(13.0));
         for (index, (label, peer)) in self.rows.iter().enumerate() {
             let Some(peer) = peer.upgrade() else { continue };
-            let state = &*peer.read(cx).connection;
+            let Some(source) = &self.sources[index] else {
+                continue;
+            };
+            let state = &**source.read(cx);
             let status = match state {
                 ConnectionState::Connected { .. } => "Connected".to_owned(),
                 ConnectionState::Offline { reason } => format!("Offline · {reason}"),

@@ -10,6 +10,48 @@ fn fallback_policy_id(role: &str) -> &'static str {
     }
 }
 
+fn model_from_error(error: &str) -> Option<&str> {
+    let marker = "model `";
+    let start = error.find(marker)? + marker.len();
+    let rest = &error[start..];
+    let end = rest.find('`')?;
+    (!rest[..end].is_empty()).then(|| &rest[..end])
+}
+
+fn is_unavailable_model_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("did not advertise model")
+        || lower.contains("did not select model")
+        || lower.contains("session/set_model")
+        || lower.contains("session/set_config_option")
+        || (lower.contains("model")
+            && (lower.contains("not available")
+                || lower.contains("unknown model")
+                || lower.contains("unsupported model")))
+}
+
+/// Explains an unavailable model with the model name and the developer's next step.
+fn explain_start_error(error: String, model: Option<&str>, overridden: bool) -> String {
+    if error.starts_with("Session created. First message failed.")
+        || !is_unavailable_model_error(&error)
+    {
+        return error;
+    }
+    let model = model_from_error(&error)
+        .or(model)
+        .unwrap_or("the selected model")
+        .to_owned();
+    if overridden {
+        format!(
+            "Model `{model}` is not available. Choose another model, or clear the model field to use the Lineup default."
+        )
+    } else {
+        format!(
+            "Model `{model}` is not available. Choose another model or update the active Lineup."
+        )
+    }
+}
+
 impl ZainoShell {
     pub(super) fn new_composer(
         &self,
@@ -40,7 +82,7 @@ impl ZainoShell {
                 drop(change.update(cx, |shell, cx| {
                     let draft = &mut shell.workspace_shell.new_session;
                     text.clone_into(&mut draft.prompt);
-                    draft.outcome = None;
+                    draft.clear_status();
                     cx.notify();
                 }));
             },
@@ -78,6 +120,7 @@ impl ZainoShell {
             .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
             .on_click(cx.listener(|shell, _, window, cx| {
                 let draft = &mut shell.workspace_shell.new_session;
+                draft.clear_status();
                 if !draft.prompt.is_empty() {
                     draft.prompt.push(' ');
                 }
@@ -176,11 +219,15 @@ impl ZainoShell {
         let Some(assignment) = self.active_lineup().and_then(|l| l.roles.get(&draft.role)) else {
             return;
         };
+        let overridden = !draft.model.trim().is_empty();
+        let model = overridden
+            .then(|| draft.model.trim().to_owned())
+            .or_else(|| assignment.model.clone());
         let params = SessionCreateParams {
             workspace_id: workspace.to_owned(),
             role: Some(draft.role.clone()),
             harness: assignment.harness.clone(),
-            model: (!draft.model.trim().is_empty()).then(|| draft.model.trim().to_owned()),
+            model: overridden.then(|| draft.model.trim().to_owned()),
             title: None,
         };
         let text = draft.prompt.clone();
@@ -209,12 +256,19 @@ impl ZainoShell {
             drop(this.update(cx, |shell, cx| {
                 let draft = &mut shell.workspace_shell.new_session;
                 draft.starting = false;
-                draft.outcome = Some(result.map(|sent| {
-                    if draft.prompt == sent {
-                        draft.prompt.clear();
-                        draft.model.clear();
-                    }
-                }));
+                draft.outcome = Some(
+                    result
+                        .map(|sent| {
+                            if draft.prompt == sent {
+                                draft.prompt.clear();
+                                draft.model.clear();
+                            }
+                        })
+                        .map_err(|error| {
+                            tracing::warn!(error = %error, "failed to start Session");
+                            explain_start_error(error, model.as_deref(), overridden)
+                        }),
+                );
                 cx.notify();
             }));
         })

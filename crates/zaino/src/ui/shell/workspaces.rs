@@ -281,6 +281,9 @@ impl ZainoShell {
     ) {
         let previous = self.workspace_shell.model.layout.clone();
         if change(&mut self.workspace_shell.model) {
+            if self.workspace_shell.model.active() == Some(&Tab::NewSession) {
+                self.workspace_shell.new_session.dismiss_started_notice();
+            }
             self.state.navigate(NavRoute::Workspace);
             self.watch_selected_session(cx);
             if previous != self.workspace_shell.model.layout {
@@ -1381,6 +1384,7 @@ mod tests {
     mod palette_and_context_menu;
     mod session_view;
     mod sidebar;
+    mod status_and_errors;
     use gpui::{Modifiers, TestAppContext};
     use tokio::runtime::Builder;
     use zaino_protocol::{SessionCreateParams, WorkspaceAddParams};

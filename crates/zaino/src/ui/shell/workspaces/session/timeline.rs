@@ -102,9 +102,9 @@ struct ToolUpdate {
 pub(in crate::ui::shell) struct Timeline {
     pub(super) seq: u64,
     pub(super) waiting: BTreeMap<u64, PreparedEvent>,
-    pub(super) generation: std::sync::Arc<()>,
     pub(super) background: bool,
-    pub(super) replaying: bool,
+    // Identifies the current replay even if a tab closes and reopens between batches.
+    pub(super) replay: Option<std::sync::Arc<()>>,
     pub(in crate::ui::shell::workspaces) subscribed: bool,
     pub(in crate::ui::shell::workspaces) usage: Option<ContextUsage>,
     pub(in crate::ui::shell::workspaces) config: Option<zaino_protocol::SessionEffectiveConfig>,
@@ -134,9 +134,8 @@ impl Default for Timeline {
         Self {
             seq: 0,
             waiting: BTreeMap::new(),
-            generation: std::sync::Arc::default(),
             background: false,
-            replaying: false,
+            replay: None,
             subscribed: false,
             usage: None,
             config: None,
@@ -324,7 +323,7 @@ impl Timeline {
     pub(super) fn reopen(&mut self) {
         if self.background {
             // A contiguous prefix of pending requests is already complete.
-            if self.seq == self.rows.len() as u64 && !self.replaying {
+            if self.seq == self.rows.len() as u64 && self.replay.is_none() {
                 self.background = false;
                 self.subscribed = false;
             } else {

@@ -403,7 +403,7 @@ impl ZainoShell {
         }
         for timeline in self.workspace_shell.sessions.timelines.values_mut() {
             timeline.subscribed = false;
-            timeline.replaying = false;
+            timeline.replay = None;
             timeline.commands.clear();
         }
     }
@@ -424,7 +424,7 @@ impl ZainoShell {
             if !timeline.background {
                 timeline.release_history();
             }
-            timeline.replaying || timeline.pending_permissions().next().is_some()
+            timeline.replay.is_some() || timeline.pending_permissions().next().is_some()
         });
         for (id, draft) in &mut sessions.drafts {
             if active.is_none_or(|s| s.id != *id) {
@@ -489,13 +489,13 @@ impl ZainoShell {
             .entry(id.to_owned())
             .or_default();
         timeline.background = !self.workspace_shell.model.has_session_tab(id);
-        if timeline.replaying
+        if timeline.replay.is_some()
             || (timeline.subscribed && timeline.waiting.is_empty() && timeline.seq >= latest_seq)
         {
             return;
         }
-        timeline.replaying = true;
-        let generation = timeline.generation.clone();
+        let generation = Arc::new(());
+        timeline.replay = Some(generation.clone());
         let initial = !timeline.subscribed && timeline.seq == 0;
         let params = SessionSubscribeParams {
             session_id: id.to_owned(),
@@ -535,7 +535,11 @@ impl ZainoShell {
                             else {
                                 return false;
                             };
-                            if !Arc::ptr_eq(&generation, &timeline.generation) {
+                            if timeline
+                                .replay
+                                .as_ref()
+                                .is_none_or(|current| !Arc::ptr_eq(&generation, current))
+                            {
                                 return false;
                             }
                             for event in batch {
@@ -577,10 +581,14 @@ impl ZainoShell {
                 let Some(timeline) = shell.workspace_shell.sessions.timelines.get_mut(&id) else {
                     return;
                 };
-                if !Arc::ptr_eq(&generation, &timeline.generation) {
+                if timeline
+                    .replay
+                    .as_ref()
+                    .is_none_or(|current| !Arc::ptr_eq(&generation, current))
+                {
                     return;
                 }
-                timeline.replaying = false;
+                timeline.replay = None;
                 let mut newly_subscribed = false;
                 match result {
                     Ok((session, config)) => {

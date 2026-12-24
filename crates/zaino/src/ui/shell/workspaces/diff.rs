@@ -245,6 +245,19 @@ enum Preview {
     Ready(Arc<FileDiff>, Arc<Patch>),
 }
 
+impl Preview {
+    /// Both previews without a patch show the same text.
+    fn same_text(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unchanged, Self::Unchanged) => true,
+            (Self::Failed(a), Self::Failed(b)) | (Self::Unavailable(a), Self::Unavailable(b)) => {
+                a == b
+            }
+            _ => false,
+        }
+    }
+}
+
 pub(super) struct Drawer {
     panel: Option<Panel>,
     open: bool,
@@ -471,6 +484,13 @@ impl ZainoShell {
                     (Preview::Ready(_, old), Preview::Ready(_, new)) => Arc::ptr_eq(old, new),
                     _ => false,
                 };
+                // The list request of an older Daemon reads the diff every two seconds.
+                // An equal result draws the same picture.
+                if drawer.files.as_ref() == Some(&files)
+                    && (same || drawer.patch.same_text(&preview))
+                {
+                    return;
+                }
                 if !same {
                     drawer.selection = None;
                 }
@@ -629,7 +649,7 @@ impl ZainoShell {
             .drawer
             .prepare_width(now, reduce_motion);
         if width_active {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         let open = self.workspace_shell.drawer.open;
         if width <= 0.0 && !open {
@@ -913,7 +933,7 @@ impl RightPanel {
         self.category_bar.retarget_at(targets, now);
         let values = self.category_bar.values_at(now);
         if self.category_bar.active_at(now) && window.is_visible() {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         let bar = EffectiveConfigView::render_category_bar(&totals, &values);
         let mut list = div()

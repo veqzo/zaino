@@ -715,7 +715,7 @@ impl Render for UsageSidebar {
                 }))
             });
             let close_shell = self.shell.clone();
-            crate::ui::components::Popover(
+            crate::ui::layers::Layer::Popover.raise(crate::ui::components::Popover(
                 "usage-entry",
                 div()
                     .id("usage-options")
@@ -734,7 +734,7 @@ impl Render for UsageSidebar {
                     .flex()
                     .flex_col()
                     .children(options),
-            )
+            ))
         });
         div()
             .debug_selector(|| "usage-sidebar".into())

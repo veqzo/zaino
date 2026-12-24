@@ -706,7 +706,9 @@ impl EffectiveConfigView {
                 "effective-suggestions-list",
                 list.max_h(unit(240.0)).overflow_y_scroll(),
             ));
-        gpui::deferred(Popover("directory-entry", popover)).into_any_element()
+        crate::ui::layers::Layer::Popover
+            .raise(Popover("directory-entry", popover))
+            .into_any_element()
     }
 
     fn render_harness_control(&mut self, cx: &mut Context<Self>, now: Instant) -> AnyElement {
@@ -863,7 +865,8 @@ impl EffectiveConfigView {
                     "effective-role-options",
                     list.max_h(unit(220.0)).overflow_y_scroll(),
                 ));
-            control = control.child(gpui::deferred(Popover("role-entry", popover)));
+            control = control
+                .child(crate::ui::layers::Layer::Popover.raise(Popover("role-entry", popover)));
         }
         control.into_any_element()
     }

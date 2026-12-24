@@ -18,6 +18,8 @@ use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonNotification, MockDaemonClient};
 use crate::ui::redraw_budget::{self, Measurement, View};
 
+mod layers;
+
 struct Fixture {
     runtime: Arc<tokio::runtime::Runtime>,
     client: Arc<MockDaemonClient>,

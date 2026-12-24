@@ -189,6 +189,7 @@ impl ZainoShell {
             width: 360.,
             on_scrim: None,
             body: div()
+                .debug_selector(|| "ticket-pin-dialog".into())
                 .flex()
                 .flex_col()
                 .gap(crate::theme::unit(8.))

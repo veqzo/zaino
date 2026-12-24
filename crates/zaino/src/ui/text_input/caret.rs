@@ -8,19 +8,17 @@
 use std::{collections::HashMap, time::Duration};
 
 use gpui::{
-    App, AppContext as _, Bounds, ContentMask, Context, Deferred, Entity, Global, IntoElement,
-    Pixels, Render, Styled as _, Subscription, Task, WeakFocusHandle, Window, WindowId, canvas,
-    deferred, fill,
+    App, AppContext as _, Bounds, ContentMask, Context, Entity, Global, IntoElement,
+    ParentElement as _, Pixels, Render, Styled as _, Subscription, Task, WeakFocusHandle, Window,
+    WindowId, canvas, deferred, div, fill,
 };
 
 use crate::theme::colors;
+use crate::ui::layers::Layer;
 
 /// The visible and hidden parts of one blink.
 const LIT: Duration = Duration::from_millis(600);
 const DARK: Duration = Duration::from_millis(400);
-
-/// Above the palette, so that the caret of its field stays visible.
-const PRIORITY: usize = 2;
 
 #[derive(Default)]
 struct Carets(HashMap<WindowId, Entity<Caret>>);
@@ -31,6 +29,8 @@ struct Place {
     focus: WeakFocusHandle,
     bounds: Bounds<Pixels>,
     clip: Bounds<Pixels>,
+    /// The layer of the field, so that higher layers cover the caret.
+    layer: Layer,
 }
 
 pub(super) struct Caret {
@@ -78,6 +78,7 @@ impl Caret {
             focus,
             bounds,
             clip: window.content_mask().bounds,
+            layer: Layer::current(cx),
         });
         self.sync(window, cx);
     }
@@ -140,9 +141,10 @@ impl Caret {
         }
     }
 
-    fn paint(&self, window: &mut Window) {
+    fn paint(&self, layer: Layer, window: &mut Window) {
         let Some(place) = &self.place else { return };
-        if self.lit
+        if place.layer == layer
+            && self.lit
             && window.is_window_active()
             && place
                 .focus
@@ -167,17 +169,21 @@ impl Render for Caret {
             crate::ui::count_render!(crate::ui::redraw_budget::View::Field);
         }
         let caret = cx.entity();
-        canvas(
-            |_, _, _| (),
-            move |_, (), window, cx| caret.read(cx).paint(window),
-        )
-        .absolute()
+        // The field paints after this render, so offer a place in every layer.
+        div().absolute().children(Layer::ALL.map(|layer| {
+            let caret = caret.clone();
+            let paint = canvas(
+                |_, _, _| (),
+                move |_, (), window, cx| caret.read(cx).paint(layer, window),
+            );
+            deferred(paint.absolute()).with_priority(layer.caret_priority())
+        }))
     }
 }
 
-/// The caret layer. The window root draws it after its content.
-pub(crate) fn caret_layer(window: &mut Window, cx: &mut App) -> Deferred {
-    deferred(Caret::of(window, cx)).with_priority(PRIORITY)
+/// The caret view. The window root draws it after its content.
+pub(crate) fn caret_layer(window: &mut Window, cx: &mut App) -> Entity<impl Render> {
+    Caret::of(window, cx)
 }
 
 #[cfg(test)]
@@ -185,16 +191,18 @@ mod tests {
     use std::time::Duration;
 
     use gpui::{
-        Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-        TestAppContext, TestBackgroundExecutorExt as _, VisualTestContext, Window,
-        WindowVisibility, div,
+        Background, Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
+        Render, Styled as _, TestAppContext, TestBackgroundExecutorExt as _, VisualTestContext,
+        Window, WindowVisibility, div, prelude::FluentBuilder as _, px,
     };
 
-    use super::{Caret, caret_layer};
+    use super::{Caret, Layer, caret_layer};
+    use crate::theme::colors;
 
     struct Host {
         field: FocusHandle,
         other: FocusHandle,
+        covered: bool,
     }
 
     impl Render for Host {
@@ -208,6 +216,15 @@ mod tests {
                     |_, _, _| {},
                 ))
                 .child(div().id("other").track_focus(&self.other))
+                .when(self.covered, |host| {
+                    let cover = div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(400.))
+                        .bg(gpui::black());
+                    host.child(Layer::Overlay.raise(cover))
+                })
                 .child(caret_layer(window, cx))
         }
     }
@@ -227,6 +244,7 @@ mod tests {
         let (host, mut view) = app.add_window_view(|_, cx| Host {
             field: cx.focus_handle(),
             other: cx.focus_handle(),
+            covered: false,
         });
         let (field, other) = view.update(|window, cx| {
             window.activate_window();
@@ -289,6 +307,31 @@ mod tests {
         view.update(|window, cx| window.focus(&other, cx));
         view.run_until_parked_with_frame();
         assert!(!caret(view).1, "a field without focus has no caret timer");
+    }
+
+    #[gpui::test]
+    fn a_layer_over_a_field_covers_its_caret(app: &mut TestAppContext) {
+        let (host, mut view) = app.add_window_view(|_, cx| Host {
+            field: cx.focus_handle(),
+            other: cx.focus_handle(),
+            covered: true,
+        });
+        view.update(|window, cx| {
+            window.activate_window();
+            let field = host.read(cx).field.clone();
+            window.focus(&field, cx);
+        });
+        view.run_until_parked_with_frame();
+        let quads = view.update(|window, _| window.painted_quads());
+        // The list is in paint order.
+        let painted = |color: gpui::Hsla| {
+            quads
+                .iter()
+                .position(|quad| quad.background == Background::from(color))
+        };
+        let caret = painted(colors::TEXT.to_hsla()).expect("the caret");
+        let cover = painted(gpui::black()).expect("the cover");
+        assert!(caret < cover, "caret {caret}, cover {cover}");
     }
 
     #[gpui::test]

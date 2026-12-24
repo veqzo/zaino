@@ -52,6 +52,7 @@ use crate::model::{
 use crate::theme::{colors, layout, unit};
 use crate::ui::agent_config::AgentConfigFiles;
 use crate::ui::animation_slot::{AnimationSlot, fill as overlay_fill};
+use crate::ui::layers::Layer;
 use crate::ui::pixel_wave::PixelWave;
 use crate::ui::segmented::{SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, highlight_overlay};
 use crate::ui::sidebar::{Sidebar, SidebarFocus, SidebarModel};
@@ -1487,9 +1488,9 @@ impl ZainoShell {
                             .child(content)
                             .into_any_element()
                     })
-                    .child(island)
+                    .child(Layer::Float.raise(island))
                     .child(self.wave_bounds.measure().absolute().inset_0().size_full())
-                    .child(toast),
+                    .child(Layer::Overlay.raise(toast)),
             )
     }
     fn dismiss_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2023,8 +2024,7 @@ impl ZainoShell {
                 clock.hide();
             }
         });
-        let palette =
-            gpui::deferred(self.palette_view.clone().cached(overlay_style())).with_priority(1);
+        let palette = Layer::Palette.raise(self.palette_view.clone().cached(overlay_style()));
         let content = title_bar.content(main_panel, right_panel, window, cx);
         crate::theme::typography(crate::theme::TextRole::Body)
             .id("zaino-shell-root")
@@ -2084,11 +2084,11 @@ impl ZainoShell {
             .child(sidebar)
             .child(content)
             .children(title_bar.resize_handles(window))
-            .child(self.sync_popover_view.clone().cached(overlay_style()))
-            .child(self.context_menu_view.clone().cached(overlay_style()))
-            .child(self.ticket_details_view.clone().cached(overlay_style()))
-            .child(self.package_dialog_view.clone().cached(overlay_style()))
-            .child(self.pin_view.clone().cached(overlay_style()))
+            .child(Layer::Overlay.raise(self.sync_popover_view.clone().cached(overlay_style())))
+            .child(Layer::Overlay.raise(self.context_menu_view.clone().cached(overlay_style())))
+            .child(Layer::Overlay.raise(self.ticket_details_view.clone().cached(overlay_style())))
+            .child(Layer::Overlay.raise(self.package_dialog_view.clone().cached(overlay_style())))
+            .child(Layer::Overlay.raise(self.pin_view.clone().cached(overlay_style())))
             // The palette stays above the deferred popovers of a page.
             .child(palette)
             .into_any_element()
@@ -2141,10 +2141,13 @@ impl ZainoShell {
         }
         if let Some(dialog) = &self.hold_delete_dialog {
             overlays.push(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(dialog.clone().cached(overlay_fill()))
+                Layer::Overlay
+                    .raise(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(dialog.clone().cached(overlay_fill())),
+                    )
                     .into_any_element(),
             );
         }

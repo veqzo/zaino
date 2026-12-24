@@ -195,7 +195,8 @@ impl TitleBar {
         ]
         .map(|(id, side, cursor)| {
             // Above the dialogs, as a system frame is.
-            deferred(strip(id, side).cursor(cursor)).with_priority(2)
+            deferred(strip(id, side).cursor(cursor))
+                .with_priority(crate::ui::layers::FRAME_PRIORITY)
         })
         .into()
     }
@@ -246,7 +247,7 @@ impl TitleBar {
                                     Window::remove_window,
                                 )),
                         )
-                        .with_priority(2),
+                        .with_priority(crate::ui::layers::FRAME_PRIORITY),
                     ),
             )
             // The panels carry their own top margin. It overlaps the empty strip.

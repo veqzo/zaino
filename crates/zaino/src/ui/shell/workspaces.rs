@@ -813,13 +813,15 @@ impl ZainoShell {
                         .overflow_y_scroll()
                         .track_scroll(&self.workspace_shell.selection_scroll),
                 ));
-            anchor = anchor.child(gpui::deferred(crate::ui::components::Popover(
-                match control {
-                    SelectionControl::Model => "model-entry",
-                    SelectionControl::Mode => "mode-entry",
-                },
-                popover,
-            )));
+            anchor = anchor.child(crate::ui::layers::Layer::Popover.raise(
+                crate::ui::components::Popover(
+                    match control {
+                        SelectionControl::Model => "model-entry",
+                        SelectionControl::Mode => "mode-entry",
+                    },
+                    popover,
+                ),
+            ));
         }
         anchor
     }

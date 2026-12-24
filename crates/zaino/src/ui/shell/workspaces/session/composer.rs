@@ -457,7 +457,7 @@ impl ZainoShell {
         draft: &Draft,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<crate::ui::scrollbar::Scrollbars> {
+    ) -> Option<gpui::Deferred> {
         if draft.suggestions.is_empty() {
             return None;
         }
@@ -583,11 +583,13 @@ impl ZainoShell {
             .use_keyed_state("path-menu-scroll", cx, |_, _| gpui::ScrollHandle::new())
             .read(cx)
             .clone();
-        Some(crate::ui::scrollbar::scrollbars_for(
-            "path-menu",
-            crate::ui::scrollbar::ScrollSource::Handle(scroll.clone()),
-            crate::ui::components::Popover("completion-entry", menu.track_scroll(&scroll)),
-        ))
+        Some(
+            crate::ui::layers::Layer::Popover.raise(crate::ui::scrollbar::scrollbars_for(
+                "path-menu",
+                crate::ui::scrollbar::ScrollSource::Handle(scroll.clone()),
+                crate::ui::components::Popover("completion-entry", menu.track_scroll(&scroll)),
+            )),
+        )
     }
 
     fn send_prompt(&mut self, id: &str, cx: &mut Context<Self>) {

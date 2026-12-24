@@ -247,7 +247,7 @@ impl ToolStatus {
         matches!(self, Self::Completed | Self::Failed) || self.is_cancelled()
     }
 
-    fn is_failed(&self) -> bool {
+    pub(super) fn is_failed(&self) -> bool {
         matches!(self, Self::Failed)
     }
 

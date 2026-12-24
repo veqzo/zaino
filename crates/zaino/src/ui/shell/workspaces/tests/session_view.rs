@@ -4019,6 +4019,129 @@ async fn composer_pill_shows_no_plan_session_state_from_mock_data(app: &mut Test
 }
 
 #[gpui::test]
+async fn failed_tool_and_stopped_session_rows_show_failed_and_idle(app: &mut TestAppContext) {
+    use zaino_protocol::StepStatus;
+
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-timeline");
+    fixture.view.simulate_accessibility_activation();
+
+    fixture.emit(
+        1,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "failed-tool",
+                "title": "cargo test -p zaino-ui",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": {"command": "cargo test -p zaino-ui"},
+            }),
+        },
+    );
+    fixture.emit(
+        2,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "failed-tool",
+                "status": "failed",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "test failed: exit 1"}},
+                ],
+            }),
+        },
+    );
+    fixture.wait("session-tool-1");
+    fixture.emit(
+        3,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "no-status",
+                "title": "echo ok",
+            }),
+        },
+    );
+    fixture.wait("session-tool-3");
+    fixture.view.update(|window, _| window.refresh());
+    fixture.view.run_until_parked();
+    let tree = fixture
+        .view
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("accessibility tree");
+    let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+    let labels: Vec<&str> = tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(|node| node["aria"]["label"].as_str())
+        .collect();
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.starts_with("cargo test -p zaino-ui · failed")),
+        "{tree}"
+    );
+    assert!(labels.contains(&"echo ok"), "{tree}");
+    assert!(
+        !labels
+            .iter()
+            .any(|label| label.starts_with("echo ok · failed")),
+        "{tree}"
+    );
+    fixture.click("session-tool-1");
+    fixture.wait("session-tool-output-1");
+
+    let id = fixture.session_id.clone();
+    let progress = progress_step(
+        3,
+        &[
+            ("Read spec", StepStatus::Done),
+            ("Write tests", StepStatus::Done),
+            ("Add a GPUI test", StepStatus::Current),
+            ("Commit", StepStatus::Rest),
+        ],
+    );
+    for (seq, event) in [
+        (
+            4,
+            SessionEventKind::ProgressChanged {
+                progress: progress.clone(),
+            },
+        ),
+        (
+            5,
+            SessionEventKind::StateChanged {
+                state: SessionStateKind::Running,
+                reason: None,
+                error: None,
+            },
+        ),
+    ] {
+        fixture.client.record_session_event(SessionEventEnvelope {
+            session_id: id.clone(),
+            seq,
+            timestamp_ms: 0,
+            event: event.clone(),
+        });
+        fixture.emit(seq, event);
+    }
+    fixture.wait(format!("session-row-step-{id}-Add a GPUI test").leak());
+    fixture.wait(format!("session-row-position-{id}-3/4").leak());
+
+    fixture.click("session-cancel");
+    fixture.wait(format!("session-row-step-{id}-Idle").leak());
+    assert!(
+        fixture
+            .view
+            .debug_bounds(format!("session-row-position-{id}-3/4").leak())
+            .is_none()
+    );
+}
+
+#[gpui::test]
 async fn sidebar_row_shows_progress_line_and_setting_off_shrinks_rows_and_keeps_pill(
     app: &mut TestAppContext,
 ) {

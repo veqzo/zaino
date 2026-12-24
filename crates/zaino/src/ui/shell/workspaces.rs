@@ -1163,7 +1163,12 @@ impl ZainoShell {
         )
     }
 
-    fn workspace_body(&mut self, window: &mut Window, cx: &mut Context<Self>, now: Instant) -> Div {
+    fn workspace_body(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        _now: Instant,
+    ) -> Div {
         let active = self.workspace_shell.model.active().cloned();
         if matches!(active, Some(Tab::Diff { .. })) {
             return self.render_diff(window, cx);
@@ -1190,10 +1195,7 @@ impl ZainoShell {
                             "This Harness may skip some policy rules. Use Store hooks for required checks.",
                         )
                 }))
-                .child(self.render_session_timeline(
-                    &session,
-                    window, cx,
-                ))
+                .child(self.message_view(cx))
                 .children(session.error.as_ref().map(|error| {
                     div()
                         .w_full()
@@ -1203,7 +1205,7 @@ impl ZainoShell {
                         .text_color(colors::DANGER.to_hsla())
                         .child(error.clone())
                 }))
-                .child(self.render_composer(&session, window, cx, now));
+                .child(self.composer_view(cx));
         }
         let text = match active {
             Some(Tab::Session(id)) => self

@@ -116,6 +116,7 @@ type Submit = dyn Fn(&mut Window, &mut App);
 
 #[derive(Clone)]
 struct FieldBehavior {
+    local_redraw: bool,
     change: Rc<Change>,
     submit: Option<Rc<Submit>>,
 }
@@ -173,13 +174,16 @@ impl Field {
                 text.clone()
             })
         };
+        let redraw_by_owner = change.is_some() && self.behavior.local_redraw;
         if let Some(text) = change {
             let caret = self.editor.borrow().selection.head;
             crate::ui::focus_scroll::request_scroll();
             (self.behavior.change)(&text, caret, window, cx);
         }
         window.notify_text_input_changed(&self.focus);
-        window.refresh();
+        if !redraw_by_owner {
+            window.refresh();
+        }
     }
 
     /// Replaces `range` (UTF-8), or the active selection/composition, with filtered text.
@@ -411,6 +415,7 @@ pub(crate) fn text_field(
         window,
         cx,
         FieldBehavior {
+            local_redraw: false,
             change: Rc::new(move |text, _, window, cx| change(text, window, cx)),
             submit: None,
         },
@@ -441,6 +446,7 @@ pub(crate) fn composer_field_with_placeholder(
         window,
         cx,
         FieldBehavior {
+            local_redraw: false,
             change: Rc::new(change),
             submit: Some(Rc::new(submit)),
         },
@@ -464,6 +470,7 @@ pub(crate) fn session_composer_field(
         window,
         cx,
         FieldBehavior {
+            local_redraw: true,
             change: Rc::new(change),
             submit: Some(Rc::new(submit)),
         },

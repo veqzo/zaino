@@ -499,8 +499,7 @@ impl ZainoShell {
                                 .as_ref()
                                 .is_some_and(|current| client.ptr_eq(&Arc::downgrade(current)))
                             {
-                                shell.session_event(event, cx);
-                                cx.notify();
+                                shell.queue_session_event(event, cx);
                             }
                         });
                         if updated.is_err() {
@@ -745,6 +744,31 @@ impl ZainoShell {
         self.managed_daemon = None;
         self.start_daemon_connection(cx);
         cx.notify();
+    }
+
+    fn sidebar_contents(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let now = cx.background_executor().now();
+        let title_bar = TitleBar::new(window, cx);
+        let sidebar_drag = title_bar.drag_area("title-drag-sidebar", window, cx);
+        let workspace_rows = self.render_workspace_rows(window, cx, now);
+        let usage_sidebar = self.render_usage_sidebar(window, cx, now);
+        let new_session_active = self.state.route == NavRoute::Workspace
+            && self.workspace_shell.model.active() == Some(&Tab::NewSession);
+        render_sidebar(
+            &self.state,
+            &self.sidebar_focus,
+            self.connection.is_connected(),
+            &self.sync_pulse,
+            SidebarSlots {
+                workspace_rows,
+                usage: usage_sidebar,
+                new_session_active,
+                top_inset: title_bar.sidebar_inset,
+                drag_area: sidebar_drag,
+            },
+            cx,
+            Self::activate_sidebar,
+        )
     }
 
     fn activate_sidebar(&mut self, item: SidebarItem, window: &mut Window, cx: &mut Context<Self>) {
@@ -1081,7 +1105,7 @@ impl ZainoShell {
                     .flex()
                     .flex_col()
                     .when(self.connection.is_connected(), |panel| {
-                        panel.child(self.render_tabs(window, cx))
+                        panel.child(self.session_tabs(cx))
                     })
                     .when(!self.connection.is_connected(), |panel| {
                         panel.children(self.offline_bar(cx))
@@ -1495,6 +1519,7 @@ impl Render for ZainoShell {
         {
             self.renders += 1;
         }
+        self.flush_session_events(cx);
         let scale = self.settings_page.read(cx).ui_scale();
         let scale_changed = self.applied_scale != scale;
         // Only a moved focus, a new scale or a request from a text field or scroll area may
@@ -1563,9 +1588,6 @@ impl Render for ZainoShell {
             cx.reduce_motion(),
         );
         let title_bar = TitleBar::new(window, cx);
-        let sidebar_drag = title_bar.drag_area("title-drag-sidebar", window, cx);
-        let workspace_rows = self.render_workspace_rows(window, cx, now);
-        let usage_sidebar = self.render_usage_sidebar(window, cx, now);
         let new_session_active = self.state.route == NavRoute::Workspace
             && self.workspace_shell.model.active() == Some(&Tab::NewSession);
         self.set_new_session_page_visible(new_session_active);
@@ -1573,21 +1595,7 @@ impl Render for ZainoShell {
             self.settings_page
                 .update(cx, |page, _| page.leave_settings());
         }
-        let sidebar = render_sidebar(
-            &self.state,
-            &self.sidebar_focus,
-            self.connection.is_connected(),
-            &self.sync_pulse,
-            SidebarSlots {
-                workspace_rows,
-                usage: usage_sidebar,
-                new_session_active,
-                top_inset: title_bar.sidebar_inset,
-                drag_area: sidebar_drag,
-            },
-            cx,
-            Self::activate_sidebar,
-        );
+        let sidebar = self.session_sidebar(cx);
         let main_panel = self.render_main_panel(window, cx, now);
         let right_panel = self.render_right_panel(window, cx, now);
         if !self.state.reduce_motion

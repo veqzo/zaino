@@ -311,6 +311,37 @@ impl Timeline {
         moment
     }
 
+    // The usual case is a contiguous burst. Preserve the first sequence
+    // number for the row and consume the rest with one list invalidation.
+    // Gaps and replay overlap use the normal ordered ingestion path.
+    pub(super) fn ingest_chunks(&mut self, events: &[PreparedEvent]) -> bool {
+        if !self.waiting.is_empty()
+            || !events.iter().zip(self.seq + 1..).all(|(event, seq)| {
+                event.seq == seq
+                    && matches!(
+                        event.wire(),
+                        Some(SessionEventKind::AgentMessageChunk { .. })
+                    )
+            })
+        {
+            return false;
+        }
+        let Some(first) = events.first() else {
+            return true;
+        };
+        let mut text = String::new();
+        for event in events {
+            if let Some(SessionEventKind::AgentMessageChunk { text: part }) = event.wire() {
+                text.push_str(part);
+            }
+        }
+        self.thinking = false;
+        self.seq = first.seq;
+        self.append_message(&text, first.live);
+        self.seq = events.last().map_or(first.seq, |event| event.seq);
+        true
+    }
+
     fn note_start(&mut self, live: bool) -> Option<WaveMoment> {
         if self.session_start == SessionStart::Started {
             return None;
@@ -354,17 +385,7 @@ impl Timeline {
             }
             SessionEventKind::AgentMessageChunk { text } => {
                 self.thinking = false;
-                let index = self.rows.len().saturating_sub(1);
-                if let Some(Row {
-                    content: Content::Agent(existing),
-                    ..
-                }) = self.rows.last_mut()
-                {
-                    existing.push_str(&text);
-                    self.list.remeasure_items(index..index + 1);
-                } else {
-                    self.push(Content::Agent(text), live);
-                }
+                self.append_message(&text, live);
             }
             SessionEventKind::PermissionRequested {
                 request_id,
@@ -415,6 +436,28 @@ impl Timeline {
             | SessionEventKind::ModelModeChanged { .. } => {}
         }
         None
+    }
+
+    // A hard line break is a shaping boundary. Retain the delimiter in the
+    // preceding row so concatenating the rows always returns the wire text.
+    fn append_message(&mut self, text: &str, live: bool) {
+        let mut index = if matches!(
+            self.rows.last().map(|row| &row.content),
+            Some(Content::Agent(_))
+        ) {
+            self.rows.len() - 1
+        } else {
+            self.push(Content::Agent(String::new()), live)
+        };
+        self.list.remeasure_items(index..index + 1);
+        for part in text.split_inclusive('\n') {
+            if let Content::Agent(line) = &mut self.rows[index].content {
+                line.push_str(part);
+            }
+            if part.ends_with('\n') {
+                index = self.push(Content::Agent(String::new()), false);
+            }
+        }
     }
 
     fn push(&mut self, content: Content, fresh: bool) -> usize {
@@ -1022,6 +1065,40 @@ fn items<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
 #[cfg(test)]
 mod tests {
     use super::{ResultKind, Tool, ToolStatus, clean_tool_output, is_test_command};
+
+    #[test]
+    fn chunk_boundaries_preserve_text_and_sequence() {
+        let mut timeline = super::Timeline::default();
+        let parts = ["α", "\r", "\n\n", "line\n", "🙂", "\n"];
+        let events: Vec<_> = (1..)
+            .zip(parts)
+            .map(|(seq, text)| {
+                super::PreparedEvent::from_wire(super::SessionEventEnvelope {
+                    session_id: "s".into(),
+                    seq,
+                    timestamp_ms: 0,
+                    event: super::SessionEventKind::AgentMessageChunk { text: text.into() },
+                })
+            })
+            .collect();
+        assert!(timeline.ingest_chunks(&events));
+        assert_eq!(timeline.seq, 6);
+        assert!(
+            timeline
+                .rows
+                .iter()
+                .all(|row| matches!(row.content, super::Content::Agent(_)))
+        );
+        let text: String = timeline
+            .rows
+            .iter()
+            .map(|row| match &row.content {
+                super::Content::Agent(text) => text.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(text, parts.concat());
+    }
 
     #[test]
     fn tool_output_strips_one_adapter_code_fence() {

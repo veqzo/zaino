@@ -25,6 +25,7 @@ use crate::model::progress::{
 use crate::model::workspaces::{Tab, Workspaces};
 use crate::model::{NavRoute, SidebarItem, SyncBadge};
 use crate::motion::Tween;
+use crate::motion::pulse::{DOT_DIAMETER, RING_MAX_DIAMETER};
 use crate::theme::{colors, layout, unit};
 use crate::ui::KeyboardControl as _;
 use crate::ui::animation_slot::{AnimationSlot, fill as overlay_fill, overlay};
@@ -51,6 +52,9 @@ fn platform_shortcut(key: &str) -> String {
 pub(crate) fn daemon_count_label(count: usize) -> String {
     format!("{count} DAEMON{}", if count == 1 { "" } else { "S" })
 }
+
+/// How far a pulse ring grows past each side of its status dot.
+const RING_OUTSET: f32 = (RING_MAX_DIAMETER - DOT_DIAMETER) / 2.0;
 
 /// Sidebar state published by the shell. It holds only what the Sidebar draws.
 #[expect(
@@ -240,6 +244,14 @@ impl Sidebar {
         for pulse in self.pulses.values() {
             pulse.update(cx, |_, cx| cx.notify());
         }
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn ring_bounds(&self) -> Vec<crate::ui::animation_slot::SlotBounds> {
+        std::iter::once(&self.sync_slot)
+            .chain(self.pulse_slots.values())
+            .filter_map(AnimationSlot::bounds)
+            .collect()
     }
 
     /// The pulse rings to draw over the cached Sidebar.
@@ -476,9 +488,12 @@ impl Sidebar {
                             .flex_shrink_0()
                             .rounded_full()
                             .bg(dot_color)
-                            .children(
-                                slot.map(|slot| slot.measure().absolute().inset_0().size_full()),
-                            )
+                            .children(slot.map(|slot| {
+                                slot.measure_overflowing(unit(RING_OUTSET))
+                                    .absolute()
+                                    .inset_0()
+                                    .size_full()
+                            }))
                             .into_any_element()
                     } else {
                         div()
@@ -939,7 +954,13 @@ fn render_sync_row(
         .size(unit(6.0))
         .rounded_full()
         .bg(dot_color)
-        .child(pulse_slot.measure().absolute().inset_0().size_full());
+        .child(
+            pulse_slot
+                .measure_overflowing(unit(RING_OUTSET))
+                .absolute()
+                .inset_0()
+                .size_full(),
+        );
 
     let mut row = div()
         .id("nav-sync-row")

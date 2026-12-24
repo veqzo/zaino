@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Bounds, Canvas, Div, EntityId, ParentElement as _, Pixels, StyleRefinement,
+    AnyElement, Bounds, Canvas, Div, EntityId, ParentElement as _, Pixels, Rems, StyleRefinement,
     Styled as _, canvas, div, px,
 };
 
@@ -71,11 +71,19 @@ impl AnimationSlot {
 
     /// Returns a transparent element that records its window bounds during layout.
     pub(crate) fn measure(&self) -> Canvas<()> {
+        self.measure_overflowing(Rems::default())
+    }
+
+    /// Like [`Self::measure`], for a view that paints up to `outset` outside the
+    /// placeholder.
+    pub(crate) fn measure_overflowing(&self, outset: Rems) -> Canvas<()> {
         let slot = self.clone();
         canvas(
             move |bounds, window, _cx| {
-                let clip = intersect(bounds, window.content_mask().bounds);
-                let next = (!clip.is_empty()).then_some(SlotBounds {
+                let mask = window.content_mask().bounds;
+                let clip = intersect(bounds.dilate(outset.to_pixels(window.rem_size())), mask);
+                // A placeholder that is scrolled out of view draws nothing.
+                let next = (!intersect(bounds, mask).is_empty()).then_some(SlotBounds {
                     element: bounds,
                     clip,
                 });

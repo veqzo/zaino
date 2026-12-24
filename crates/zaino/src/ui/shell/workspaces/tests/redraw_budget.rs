@@ -571,6 +571,27 @@ async fn streamed_text_replaces_the_thinking_overlay(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn pulse_rings_are_not_clipped_to_their_dots(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.activate();
+    fixture.settle(Duration::from_secs(1));
+    let slots = fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.sidebar.read(cx).ring_bounds()
+    });
+    assert!(
+        !slots.is_empty(),
+        "the Sidebar shows a status dot with a ring"
+    );
+    for slot in slots {
+        let ring = px(crate::motion::pulse::RING_MAX_DIAMETER);
+        assert!(
+            slot.clip.size.width >= ring && slot.clip.size.height >= ring,
+            "the full ring must fit the clip: {slot:?}"
+        );
+    }
+}
+
+#[gpui::test]
 async fn hold_delete_pixel_bar(app: &mut TestAppContext) {
     use crate::ui::hold_delete::{HoldDeleteDialog, HoldDeleteProps};
     let mut fixture = Fixture::base(app).await.unwrap();

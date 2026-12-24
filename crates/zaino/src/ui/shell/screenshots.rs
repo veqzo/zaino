@@ -224,7 +224,7 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.open_context_menu(&session, Some(gpui::point(px(160.), px(190.))), w, cx);
     })?;
     shot("bind-ticket", &|s, w, cx| {
-        s.context_menu.close(w, cx);
+        s.close_context_menu(w, cx);
         if let Some(current) = s.workspace_shell.model.session(&session) {
             let mut dto = (**current).clone();
             dto.progress = None;

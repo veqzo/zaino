@@ -206,7 +206,6 @@ pub struct ZainoShell {
     effective_subscription: Option<gpui::Subscription>,
     restart_pending: bool,
     palette: palette::CommandPalette,
-    context_menu: context_menu::SessionContextMenu,
     palette_view: gpui::Entity<palette::PaletteView>,
     context_menu_view: gpui::Entity<context_menu::ContextMenuView>,
     toast_view: gpui::Entity<toast::ToastView>,
@@ -422,8 +421,6 @@ impl ZainoShell {
         });
         let mut palette = palette::CommandPalette::new(reduce_motion, cx);
         palette.set_view(palette_view.entity_id());
-        let mut context_menu = context_menu::SessionContextMenu::default();
-        context_menu.set_view(context_menu_view.entity_id());
         let mut shell = Self {
             tokio_rt,
             fonts,
@@ -483,7 +480,6 @@ impl ZainoShell {
             effective_subscription: None,
             restart_pending: false,
             palette,
-            context_menu,
             palette_view,
             context_menu_view,
             toast_view,
@@ -559,11 +555,13 @@ impl ZainoShell {
                 SettingsEvent::ClientSettingsChanged => {
                     if !shell.show_github_tickets(cx) {
                         shell.pin_view.update(cx, ticket_pin::PinView::close);
+                        shell
+                            .context_menu_view
+                            .update(cx, context_menu::ContextMenuView::hide_ticket_actions);
                         shell.ticket_details.close();
                         shell.notify_ticket_details(cx);
                     }
                     shell.palette.notify_if_open(cx);
-                    shell.context_menu.notify_if_open(cx);
                     cx.notify();
                 }
                 SettingsEvent::HoldDelete(request) => {
@@ -1003,7 +1001,7 @@ impl ZainoShell {
             show_progress,
             show_github_tickets,
             sync: (*self.state.sync).clone(),
-            context_menu_target: self.context_menu.target().map(str::to_owned),
+            context_menu_target: self.context_menu_view.read(cx).target().map(str::to_owned),
             usage_controls: self.usage.sidebar_controls(),
         };
         self.sidebar_model.replace(model);
@@ -1601,7 +1599,6 @@ impl ZainoShell {
     /// Each overlay is a cached view, so the change must reach it.
     fn notify_open_overlays(&self, cx: &mut Context<Self>) {
         self.palette.notify_if_open(cx);
-        self.context_menu.notify_if_open(cx);
         self.notify_ticket_details(cx);
         self.notify_island(cx);
         if self.sync.is_popover_open() {

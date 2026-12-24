@@ -474,7 +474,7 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
     }
     fixture.view.update(|window, cx| {
         fixture.shell.update(cx, |shell, cx| {
-            shell.context_menu.close(window, cx);
+            shell.close_context_menu(window, cx);
             shell.open_ticket_details(
                 &session,
                 crate::ui::views::ticket_details::TicketDetailsAnchor::Pill,

@@ -82,6 +82,50 @@ async fn accept_usage_request(
 }
 
 #[tokio::test]
+async fn reads_only_while_a_client_is_connected() -> anyhow::Result<()> {
+    let http = TcpListener::bind("127.0.0.1:0").await?;
+    let tmp = usage_home(&format!(
+        "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n",
+        http.local_addr()?
+    ))?;
+    write_synthetic_token(tmp.path())?;
+    let daemon = SessionTestHarness::start_in(tmp, true).await?;
+    // Longer than the interval: an idle Daemon makes no request.
+    let quiet = Duration::from_millis(1500);
+    assert!(
+        tokio::time::timeout(quiet, http.accept()).await.is_err(),
+        "request without a Client"
+    );
+
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    accept_usage_request(&http, "200 OK", r#"{"five_hour":{"utilization":1}}"#).await?;
+    wait_for_usage(&mut ws, "claude", |entry| entry["status"] == "available").await?;
+    ws.close(None).await?;
+    drop(ws);
+
+    // Drain reads that started before the Daemon saw the disconnect.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while tokio::time::timeout(Duration::from_millis(10), http.accept())
+        .await
+        .is_ok()
+    {}
+    assert!(
+        tokio::time::timeout(quiet, http.accept()).await.is_err(),
+        "request after the last Client left"
+    );
+
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    // The limits are older than the interval, so the read starts at once.
+    tokio::time::timeout(Duration::from_millis(900), http.accept())
+        .await
+        .context("no read when a Client connected")??;
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn timer_reads_both_windows_and_clears_failed_reads() -> anyhow::Result<()> {
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let tmp = usage_home(&format!(

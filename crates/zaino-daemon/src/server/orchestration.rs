@@ -38,6 +38,7 @@ async fn accept_with_retry<T, F: Future<Output = std::io::Result<T>>>(
             Ok(connection) => return connection,
             Err(err) => {
                 tracing::warn!(%err, "MCP accept failed");
+                // A delay after a failed accept only, to prevent a busy loop.
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }

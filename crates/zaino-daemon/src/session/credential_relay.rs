@@ -13,17 +13,29 @@
 //! Only Unix plans links today (Linux file login). Windows and macOS share the OS
 //! keyring and get no links.
 
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
+use notify::event::{AccessKind, AccessMode};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zaino_harness::CredentialLink;
 
-/// Poll interval for replaced links while a Session process runs.
-pub(super) const RELAY_INTERVAL: Duration = Duration::from_secs(1);
+/// Delay before the next pass when no filesystem event announces it: after a failed
+/// pass, or without a filesystem watch. This poll stays so that the relay recovers
+/// from a full disk, an exhausted watch limit or a refused directory.
+pub(super) const RELAY_RETRY: Duration = Duration::from_secs(1);
+
+/// Quiet time after an event, so that a save in several steps is complete.
+const SETTLE: Duration = Duration::from_millis(100);
+/// Longest time that further events can delay a pass.
+const MAX_SETTLE: Duration = Duration::from_millis(500);
 
 /// Upper bound for a private login copy that may be published.
 #[cfg_attr(not(unix), expect(dead_code, reason = "links are Unix-only"))]
@@ -384,13 +396,13 @@ pub(super) struct CredentialRelay {
 
 impl CredentialRelay {
     /// Starts the relay, or returns `None` when the Session has no links.
-    pub(super) fn start(links: Vec<RelayedLink>, interval: Duration) -> Option<Self> {
+    pub(super) fn start(links: Vec<RelayedLink>, retry: Duration) -> Option<Self> {
         if links.is_empty() {
             return None;
         }
         let cancel = CancellationToken::new();
         let finish = Arc::new(AtomicBool::new(false));
-        let task = tokio::spawn(run(links, interval, cancel.clone(), Arc::clone(&finish)));
+        let task = tokio::spawn(run(links, retry, cancel.clone(), Arc::clone(&finish)));
         Some(Self {
             cancel,
             finish,
@@ -417,38 +429,135 @@ impl Drop for CredentialRelay {
 }
 
 async fn run(
-    mut links: Vec<RelayedLink>,
-    interval: Duration,
+    links: Vec<RelayedLink>,
+    retry: Duration,
     cancel: CancellationToken,
     finish: Arc<AtomicBool>,
 ) {
+    // One queued signal is enough: each pass reads the present state.
+    let (changed_tx, mut changed) = mpsc::channel(1);
+    let mut relayed = Relayed {
+        links,
+        watch: None,
+        watching: false,
+    };
+    // The first pass also covers changes made before the watch existed.
+    relayed = relayed.pass(Some(changed_tx)).await;
     loop {
+        let timed = !relayed.watching || relayed.links.iter().any(|link| link.failing);
         tokio::select! {
             () = cancel.cancelled() => break,
-            () = tokio::time::sleep(interval) => {}
+            () = tokio::time::sleep(retry), if timed => {}
+            Some(()) = changed.recv(), if !timed => settle(&mut changed).await,
         }
-        links = repair_all(links).await;
+        relayed = relayed.pass(None).await;
     }
     if finish.load(Ordering::Acquire) {
-        repair_all(links).await;
+        relayed.pass(None).await;
     }
 }
 
-async fn repair_all(mut links: Vec<RelayedLink>) -> Vec<RelayedLink> {
-    match tokio::task::spawn_blocking(move || {
-        for link in &mut links {
-            link.repair_logged();
-        }
-        links
-    })
-    .await
-    {
-        Ok(links) => links,
-        Err(error) => {
-            tracing::warn!(%error, "Session login relay pass failed");
-            Vec::new()
+async fn settle(changed: &mut mpsc::Receiver<()>) {
+    let limit = tokio::time::Instant::now() + MAX_SETTLE;
+    while tokio::time::Instant::now() < limit {
+        let quiet = limit.min(tokio::time::Instant::now() + SETTLE);
+        if tokio::time::timeout_at(quiet, changed.recv())
+            .await
+            .is_err()
+        {
+            break;
         }
     }
+}
+
+struct Relayed {
+    links: Vec<RelayedLink>,
+    watch: Option<RecommendedWatcher>,
+    /// Whether every directory that can change a link is watched.
+    watching: bool,
+}
+
+impl Relayed {
+    /// Watches the link directories, then repairs. In that order no change is lost.
+    async fn pass(mut self, create: Option<mpsc::Sender<()>>) -> Self {
+        match tokio::task::spawn_blocking(move || {
+            if let Some(changed) = create {
+                self.watch = create_watch(&self.links, changed);
+            }
+            // Watching again covers a directory that was replaced since the last pass.
+            self.watching = self
+                .watch
+                .as_mut()
+                .is_some_and(|watch| watch_directories(watch, &self.links));
+            for link in &mut self.links {
+                link.repair_logged();
+            }
+            self
+        })
+        .await
+        {
+            Ok(relayed) => relayed,
+            Err(error) => {
+                tracing::warn!(%error, "Session login relay pass failed");
+                Self {
+                    links: Vec::new(),
+                    watch: None,
+                    watching: false,
+                }
+            }
+        }
+    }
+}
+
+/// The directories from the Session root to the link's parent.
+fn link_directories(link: &RelayedLink) -> impl Iterator<Item = &Path> {
+    link.link
+        .destination
+        .ancestors()
+        .skip(1)
+        .take_while(|directory| directory.starts_with(&link.root))
+}
+
+fn create_watch(links: &[RelayedLink], changed: mpsc::Sender<()>) -> Option<RecommendedWatcher> {
+    let names: HashSet<OsString> = links
+        .iter()
+        .flat_map(|link| {
+            std::iter::once(link.link.destination.as_path()).chain(link_directories(link))
+        })
+        .filter_map(|path| path.file_name().map(OsStr::to_owned))
+        .collect();
+    notify::recommended_watcher(move |event: notify::Result<Event>| {
+        // The Harness writes other files beside its login; those need no pass.
+        let relevant = event.map_or(true, |event| {
+            let read_only = matches!(
+                event.kind,
+                EventKind::Access(kind) if kind != AccessKind::Close(AccessMode::Write)
+            );
+            event.need_rescan()
+                || !read_only
+                    && event
+                        .paths
+                        .iter()
+                        .any(|path| path.file_name().is_some_and(|name| names.contains(name)))
+        });
+        if relevant {
+            // A full channel already holds a signal.
+            changed.try_send(()).ok();
+        }
+    })
+    .inspect_err(|error| tracing::warn!(%error, "failed to watch Session login links"))
+    .ok()
+}
+
+fn watch_directories(watch: &mut RecommendedWatcher, links: &[RelayedLink]) -> bool {
+    let mut watching = true;
+    for directory in links.iter().flat_map(link_directories) {
+        // A symlinked or missing directory is covered by the watch on its parent.
+        if std::fs::symlink_metadata(directory).is_ok_and(|meta| meta.is_dir()) {
+            watching &= watch.watch(directory, RecursiveMode::NonRecursive).is_ok();
+        }
+    }
+    watching
 }
 
 /// Aligns the links of an idle Session directory, for example after a Daemon crash.
@@ -751,6 +860,44 @@ mod tests {
         assert!(link.repair().is_err());
         assert!(root.join(LOGIN).is_dir());
         assert_eq!(fixture.shared_bytes(), br#"{"token":"synthetic-initial"}"#);
+    }
+
+    async fn wait_for_shared(fixture: &Fixture, expected: &[u8]) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while fixture.shared_bytes() != expected {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "relay did not publish"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn running_relay_follows_events_without_a_timer() {
+        let fixture = Fixture::new();
+        let (root, link) = fixture.install("a");
+        let relay = CredentialRelay::start(vec![link], Duration::from_secs(3600)).expect("relay");
+        // The second save shows that the watch survives a pass.
+        for bytes in [
+            br#"{"token":"synthetic-first"}"#.as_slice(),
+            br#"{"token":"synthetic-second"}"#.as_slice(),
+        ] {
+            replace_path(&root.join(LOGIN), bytes);
+            wait_for_shared(&fixture, bytes).await;
+        }
+
+        // A replaced login directory is watched again.
+        std::fs::rename(root.join("app"), root.join("old")).expect("move app dir");
+        std::fs::create_dir(root.join("app")).expect("app dir");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !root.join(LOGIN).is_symlink() {
+            assert!(tokio::time::Instant::now() < deadline, "link not restored");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        replace_path(&root.join(LOGIN), br#"{"token":"synthetic-third"}"#);
+        wait_for_shared(&fixture, br#"{"token":"synthetic-third"}"#).await;
+        relay.stop().await;
     }
 
     #[tokio::test]

@@ -7,10 +7,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
+
+use crate::wake::{ExitBackoff, on_cancel};
 
 use crate::programs::{ExternalProgram, ProgramTable};
 
@@ -353,9 +356,25 @@ impl Default for CaptureLimits<'_> {
     }
 }
 
+/// Why the wait for a Git process woke.
+enum Woke {
+    PipeClosed,
+    Cancelled,
+}
+
+/// Reports the end of a pipe reader, also after a panic.
+struct PipeClosed(mpsc::Sender<Woke>);
+
+impl Drop for PipeClosed {
+    fn drop(&mut self) {
+        drop(self.0.send(Woke::PipeClosed));
+    }
+}
+
 fn capture_pipe(
     pipe: Option<impl Read + Send + 'static>,
     limit: u64,
+    closed: PipeClosed,
 ) -> (
     std::thread::JoinHandle<io::Result<Vec<u8>>>,
     Arc<AtomicBool>,
@@ -363,6 +382,7 @@ fn capture_pipe(
     let exceeded = Arc::new(AtomicBool::new(false));
     let reader_exceeded = Arc::clone(&exceeded);
     let handle = std::thread::spawn(move || {
+        let _closed = closed;
         let Some(pipe) = pipe else {
             return Ok(Vec::new());
         };
@@ -408,10 +428,21 @@ fn spawn_and_capture(
         })
     });
 
-    let (stdout_handle, stdout_exceeded) =
-        capture_pipe(guard.child_mut().stdout.take(), limits.stdout);
-    let (stderr_handle, stderr_exceeded) =
-        capture_pipe(guard.child_mut().stderr.take(), MAX_GIT_STDERR_BYTES);
+    let (wake, woken) = mpsc::channel();
+    let _cancel = cancellation.map(|token| {
+        let wake = wake.clone();
+        on_cancel(token, move || drop(wake.send(Woke::Cancelled)))
+    });
+    let (stdout_handle, stdout_exceeded) = capture_pipe(
+        guard.child_mut().stdout.take(),
+        limits.stdout,
+        PipeClosed(wake.clone()),
+    );
+    let (stderr_handle, stderr_exceeded) = capture_pipe(
+        guard.child_mut().stderr.take(),
+        MAX_GIT_STDERR_BYTES,
+        PipeClosed(wake.clone()),
+    );
 
     let check_output = || {
         for (stream, exceeded, limit) in [
@@ -428,10 +459,12 @@ fn spawn_and_capture(
         }
         Ok(())
     };
+    let mut open_pipes = 2;
+    let mut backoff = ExitBackoff::default();
     let status = loop {
         check_output()?;
         match guard.child_mut().try_wait() {
-            Ok(Some(status)) if stdout_handle.is_finished() && stderr_handle.is_finished() => {
+            Ok(Some(status)) if open_pipes == 0 => {
                 guard.disarm();
                 break status;
             }
@@ -453,7 +486,14 @@ fn spawn_and_capture(
                 timeout_secs: timeout.as_secs(),
             });
         }
-        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        let delay = if open_pipes == 0 {
+            backoff.next_delay().min(remaining)
+        } else {
+            remaining
+        };
+        if matches!(woken.recv_timeout(delay), Ok(Woke::PipeClosed)) {
+            open_pipes -= 1;
+        }
     };
 
     if let Some(handle) = stdin_handle

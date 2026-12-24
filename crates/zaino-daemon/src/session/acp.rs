@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -239,21 +239,117 @@ pub(crate) enum AcpError {
     },
 }
 
+struct AcpProcessState {
+    child: Option<Child>,
+    /// True after the leader `wait` returned, so its PID may be reused.
+    #[cfg(unix)]
+    reaped: bool,
+}
+
+/// Tracks the ACP leader child and its Unix process-group PID.
+///
+/// The process group may be signalled while the leader is alive or unreaped,
+/// including while `wait_exit` has taken the child and waits in a blocking task.
+/// Once the leader is reaped its PID may be reused, so signals are refused. The
+/// reaped flag and the signal share the state lock.
+struct AcpProcess {
+    state: Arc<StdMutex<AcpProcessState>>,
+    #[cfg(unix)]
+    pid: u32,
+}
+
+impl AcpProcess {
+    fn new(child: Child) -> Self {
+        #[cfg(unix)]
+        let pid = child.id();
+        Self {
+            state: Arc::new(StdMutex::new(AcpProcessState {
+                child: Some(child),
+                #[cfg(unix)]
+                reaped: false,
+            })),
+            #[cfg(unix)]
+            pid,
+        }
+    }
+
+    fn take_child(&self) -> Option<Child> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .child
+            .take()
+    }
+
+    /// Waits for the leader and records that it is reaped under the state lock.
+    async fn wait_leader(&self) -> Option<ExitStatus> {
+        let mut child = self.take_child()?;
+        #[cfg(unix)]
+        let state = Arc::clone(&self.state);
+        match tokio::task::spawn_blocking(move || {
+            let result = child.wait();
+            #[cfg(unix)]
+            mark_reaped(&state);
+            result
+        })
+        .await
+        {
+            Ok(Ok(status)) => Some(status),
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "failed to wait on ACP child");
+                None
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "ACP wait task failed");
+                None
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn kill_process_group(&self) {
+        let Ok(raw_pid) = i32::try_from(self.pid) else {
+            return;
+        };
+        if raw_pid <= 0 {
+            return;
+        }
+        // Hold the state lock across the check and signal so a concurrent reap
+        // cannot mark this leader reaped between them.
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.reaped {
+            return;
+        }
+        if let Err(err) = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(-raw_pid),
+            nix::sys::signal::Signal::SIGKILL,
+        ) {
+            tracing::debug!(?err, "failed to kill ACP process group");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn mark_reaped(state: &StdMutex<AcpProcessState>) {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .reaped = true;
+}
+
 /// Running ACP agent subprocess and JSON-RPC 2.0 stdio transport.
 pub(crate) struct AcpClient {
     next_id: AtomicI64,
     outbound: mpsc::UnboundedSender<String>,
     pending: PendingResponses,
     incoming: mpsc::UnboundedSender<AcpIncoming>,
-    child: StdMutex<Option<std::process::Child>>,
+    process: AcpProcess,
     /// Kill-on-close Job Object containing the ACP process and all its descendants.
     #[cfg(windows)]
     job: StdMutex<Option<win32job::Job>>,
-    #[cfg_attr(
-        not(unix),
-        expect(dead_code, reason = "pid is used for Unix process-group kill")
-    )]
-    pid: Option<u32>,
 }
 
 impl AcpClient {
@@ -308,7 +404,6 @@ impl AcpClient {
             program: spec.program.display().to_string(),
             source,
         })?;
-        let pid = Some(child.id());
 
         let stdin = child.stdin.take().ok_or(AcpError::MissingPipe)?;
         let stdout = child.stdout.take().ok_or(AcpError::MissingPipe)?;
@@ -322,6 +417,7 @@ impl AcpClient {
                 program: spec.program.display().to_string(),
                 source,
             })?;
+        let process = AcpProcess::new(child);
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {
@@ -469,10 +565,9 @@ impl AcpClient {
                 outbound: out_tx,
                 pending,
                 incoming,
-                child: StdMutex::new(Some(child)),
+                process,
                 #[cfg(windows)]
                 job: StdMutex::new(Some(job)),
-                pid,
             },
             in_rx,
         ))
@@ -914,45 +1009,15 @@ impl AcpClient {
         drop(job);
     }
 
-    #[cfg(unix)]
-    fn kill_process_group(&self) {
-        if let Some(pid) = self.pid
-            && let Ok(raw_pid) = i32::try_from(pid)
-            && raw_pid > 0
-            && let Err(err) = nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(-raw_pid),
-                nix::sys::signal::Signal::SIGKILL,
-            )
-        {
-            tracing::debug!(?err, "failed to kill ACP process group");
-        }
-    }
-
-    fn take_child(&self) -> Option<std::process::Child> {
-        self.child
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-    }
-
     /// Waits for the child process to exit (reaping it).
+    ///
+    /// On Unix a Harness that exits by itself leaves its background process
+    /// group alive, as before. Only [`Self::kill_and_reap`] (Archive, Daemon
+    /// shutdown or failed start) or dropping an unreaped client signals it. On
+    /// Windows closing the Job Object after the leader exits also stops leftover
+    /// descendants.
     pub(crate) async fn wait_exit(&self) -> Option<ExitStatus> {
-        let Some(mut child) = self.take_child() else {
-            #[cfg(windows)]
-            self.close_job();
-            return None;
-        };
-        let status = match tokio::task::spawn_blocking(move || child.wait()).await {
-            Ok(Ok(status)) => Some(status),
-            Ok(Err(err)) => {
-                tracing::debug!(error = %err, "failed to wait on ACP child");
-                None
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "ACP wait task failed");
-                None
-            }
-        };
+        let status = self.process.wait_leader().await;
         #[cfg(windows)]
         self.close_job();
         status
@@ -965,13 +1030,18 @@ impl AcpClient {
         #[cfg(windows)]
         self.close_job();
         #[cfg(unix)]
-        self.kill_process_group();
-        let mut child = self.take_child()?;
+        self.process.kill_process_group();
+        let mut child = self.process.take_child()?;
+        #[cfg(unix)]
+        let state = Arc::clone(&self.process.state);
         tokio::task::spawn_blocking(move || {
             if let Err(err) = child.kill() {
                 tracing::debug!(?err, "failed to kill ACP child");
             }
-            match child.wait() {
+            let result = child.wait();
+            #[cfg(unix)]
+            mark_reaped(&state);
+            match result {
                 Ok(status) => Some(status),
                 Err(err) => {
                     tracing::debug!(error = %err, "failed to wait on ACP child");
@@ -992,20 +1062,90 @@ impl Drop for AcpClient {
         #[cfg(windows)]
         self.close_job();
         #[cfg(unix)]
-        self.kill_process_group();
-        let Some(mut child) = self
-            .child
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        else {
+        self.process.kill_process_group();
+        let Some(mut child) = self.process.take_child() else {
             return;
         };
         if let Err(err) = child.kill() {
             tracing::debug!(?err, "failed to kill ACP child on drop");
         }
-        if let Err(err) = child.wait() {
+        let result = child.wait();
+        #[cfg(unix)]
+        mark_reaped(&self.process.state);
+        if let Err(err) = result {
             tracing::debug!(?err, "failed to reap ACP child on drop");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::{BufRead as _, BufReader};
+    use std::os::unix::process::CommandExt as _;
+    use std::time::Duration;
+
+    fn spawn_group_leader(script: &str) -> std::io::Result<Child> {
+        Command::new("sh")
+            .args(["-c", script])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+    }
+
+    fn alive(pid: i32) -> bool {
+        !matches!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH)
+        )
+    }
+
+    fn kill_process(pid: i32) {
+        let _kill_result = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+
+    /// A reaped leader's PID may already belong to another process group.
+    #[tokio::test]
+    async fn reaped_leader_is_not_signalled_with_its_process_group() -> anyhow::Result<()> {
+        let mut leader = spawn_group_leader("trap '' HUP; sleep 60 >/dev/null 2>&1 & echo $!")?;
+        let Some(stdout) = leader.stdout.take() else {
+            anyhow::bail!("missing leader stdout");
+        };
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line)?;
+        let background_pid: i32 = line.trim().parse()?;
+
+        let process = AcpProcess::new(leader);
+        assert!(process.wait_leader().await.is_some());
+        process.kill_process_group();
+        // Give a wrong killpg time to terminate the background sleep.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            alive(background_pid),
+            "signalled the process group of a reaped leader"
+        );
+        kill_process(background_pid);
+        Ok(())
+    }
+
+    /// A taken child that is still being waited on keeps its group signallable.
+    #[tokio::test]
+    async fn taken_unreaped_leader_group_is_signalled() -> anyhow::Result<()> {
+        let leader = spawn_group_leader("sleep 60")?;
+        let process = AcpProcess::new(leader);
+        let mut child = process
+            .take_child()
+            .ok_or_else(|| anyhow::anyhow!("missing leader child"))?;
+
+        process.kill_process_group();
+        let waiter = tokio::task::spawn_blocking(move || child.wait());
+        let status = tokio::time::timeout(Duration::from_secs(5), waiter).await???;
+        assert!(!status.success(), "leader survived its process-group kill");
+        Ok(())
     }
 }

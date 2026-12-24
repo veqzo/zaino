@@ -34,6 +34,12 @@ jobs:
         with:
           key: ${{ matrix.os }}-${{ matrix.suite }}
           cache-bin: false
+      # See README.md, "Build the Linux Client".
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libfontconfig-dev libfreetype-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev
       - if: matrix.suite == 'tests'
         uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
         with:

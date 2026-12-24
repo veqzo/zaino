@@ -34,6 +34,10 @@ zaino-protocol.workspace = true
 # GPUI needs font-kit to render text on macOS.
 gpui_platform = { workspace = true, features = ["font-kit"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Without these GPUI runs headless and opens no window. Tidy checks them.
+gpui_platform = { workspace = true, features = ["wayland", "x11"] }
+
 [target.'cfg(windows)'.dependencies]
 # Kill-on-close Job Object so an auto-started Daemon dies with a crashed Client.
 process-wrap = { version = "11.1", default-features = false, features = ["std", "creation-flags"] }

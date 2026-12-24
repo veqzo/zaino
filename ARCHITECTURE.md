@@ -61,7 +61,7 @@ then records the new branch in `workspaces.json`.
 | `zaino-config` | None | Synchronous Store domain and data formats |
 | `zaino-harness` | `zaino-config` | Synchronous native Harness adapters |
 | `zaino-daemon` | `zaino-protocol`, `zaino-config`, `zaino-harness` | Store and native I/O, CLI, and WebSocket server |
-| `zaino` | `zaino-protocol` | Native GPUI Client for Windows and macOS. Uses official `gpui` and `gpui_platform`, pinned to [one Git commit](#gpui-source) |
+| `zaino` | `zaino-protocol` | Native GPUI Client for Windows, macOS and Linux. Uses official `gpui` and `gpui_platform`, pinned to [one Git commit](#gpui-source) |
 
 The Client accesses the Store through the Daemon's wire API. The synchronous core computes plans without an async runtime or process globals. The Daemon owns filesystem writes and subprocesses. Async concurrency stays at the Daemon and Client edges. [Tidy](crates/zaino-daemon/tests/integration/tidy.rs) checks the manifest dependencies.
 
@@ -70,7 +70,7 @@ The Client accesses the Store through the Daemon's wire API. The synchronous cor
 The Client takes `gpui`, `gpui_platform` and the test renderer `gpui_renderer_wgpu` from [zed-industries/gpui](https://github.com/zed-industries/gpui) at commit `c267f389bcaee615f712d2dfcd9c6154471852d7`.
 
 - **Reason:** 0.3.0 wakes each window on Windows at every display refresh. The fix for that (upstream #757, frames on demand) and frame records for nested cached views (#648) have no common release.
-- **Allowed sources:** `deny.toml` accepts this repository and its own Git dependencies `Veykril/async-task` and `zed-industries/font-kit`. Tidy checks each commit in `Cargo.lock`.
+- **Allowed sources:** `deny.toml` accepts this repository and its own Git dependencies `Veykril/async-task`, `zed-industries/font-kit` and `zed-industries/xim-rs`. Tidy checks each commit in `Cargo.lock`.
 - **Way back:** when a crates.io release contains #757 and #648, pin that exact version, remove the Git entries from `deny.toml` and remove the Git constants and their test from Tidy.
 
 ## Key Seams
@@ -89,7 +89,7 @@ The two traits serve crate-level boundaries. Local traits can isolate a concrete
 2. **Explicit Machine identity:** `ZAINO_MACHINE` overrides persisted local settings. Commands requiring Machine identity (`generate`, `sync`) fail clearly when no Machine name is configured.
 3. **Secret and transport safety:** Never commit `.env` files or log secret values. Substituted native files and Daemon auth tokens use user-only permissions (`0600` on Unix). `zaino-daemon serve` binds to `127.0.0.1` by default and validates `Host`, `Origin`, and auth tokens on every upgrade.
 4. **Subprocess and UI-thread discipline:** External commands (`git`, probes, hooks) use explicit argument lists with timeouts and cleanup on drop. On Windows, `git` and Harness subprocesses join a kill-on-close Job Object before they run, so Archive and Daemon death stop their descendants. An auto-started Daemon dies with the Client: a kill-on-close Windows Job Object, or on Unix a standard-input pipe that the Daemon watches for EOF. GPUI UI threads never run blocking I/O, filesystem walks, subprocess calls, or Markdown/YAML parsing.
-5. **Headless Linux builds:** While the Linux GPUI Client is deferred, GPUI dependencies require desktop XCB/XKB system libraries on Linux; headless VPS builds target the Daemon crates via `cargo lint-daemon`.
+5. **Linux builds:** The Client enables the `wayland` and `x11` features of `gpui_platform`. Without them GPUI runs headless, so Tidy checks the resolved features. The Client needs [system libraries](README.md#build-the-linux-client). Headless VPS builds target the Daemon crates via `cargo lint-daemon`.
 
 ## Session history
 

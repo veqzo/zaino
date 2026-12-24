@@ -1,6 +1,6 @@
 {
   "linux-x64-headless": {
-    "daemon.bytes": 12490472,
+    "daemon.bytes": 11827176,
     "client.bytes": 18053328,
     "idle.daemon.reply_ms": 37,
     "idle.daemon.cpu_ms": 0,

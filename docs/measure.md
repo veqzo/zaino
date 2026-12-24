@@ -116,3 +116,25 @@ limits for CPU, memory and threads follow these values. The fixture sends one
 chunk and then waits, so this scenario does not measure a streamed answer. The
 Daemon test `long_turn_replaces_the_metadata_only_for_state_changes` covers
 the writes of a streamed turn.
+
+## Log filter and Client threads
+
+Ticket #310, Linux x86_64, headless, 10 CPUs. Both sides were built with
+`cargo build --release --workspace --bins`. The `env-filter` feature of
+`tracing-subscriber`, and with it the regex engine, was removed. The Client
+runtime got two workers instead of one per processor.
+
+| Value | Before | After |
+|---|---:|---:|
+| Daemon bytes | 12,342,768 | 11,827,176 |
+| Client bytes | 16,939,192 | 16,427,192 |
+| Client threads | 23 | 15 |
+
+The Linux release Client is built without a display backend (#312), so its
+size does not include one and the Client size limit is unchanged. Ten of the
+remaining 15 threads belong to GPUI. Time to the first window was not
+measured.
+
+With load 1-minute averages from 9 to 12, the Daemon read 8, 9 and 8 threads
+against a limit of 7. The unchanged and the new Daemon both had 7 threads
+2 s after the start and 5 threads 15 s after it, in three runs each.

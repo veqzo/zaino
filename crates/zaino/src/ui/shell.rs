@@ -24,8 +24,9 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AppContext as _, Bounds, Context, FocusHandle, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Pixels, Render, Size, StatefulInteractiveElement as _,
+    Styled as _, Window, div, point, px,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
@@ -56,6 +57,83 @@ use crate::ui::views::skill_packages::{self, SkillPackagesFocus};
 gpui::actions!(zaino, [FocusNext, FocusPrev]);
 
 const MODE_SWITCH_WIDTHS: [f32; 2] = [80.0, 80.0];
+
+/// Initial window bounds and minimum size fitted to a display work area.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowFit {
+    /// Initial window bounds, centred in the work area.
+    pub bounds: Bounds<Pixels>,
+    /// Minimum window size, capped to the work area.
+    pub min_size: Size<Pixels>,
+}
+
+/// Fits the first window bounds and the minimum size into a screen work area.
+///
+/// On a large work area the initial bounds keep `default_size` and are centred
+/// in the work area. On a smaller work area both the initial size and the
+/// minimum size cap at the work area, so the window fits and can still be
+/// resized down to the fit. `work_area` is the display's visible bounds in
+/// logical pixels (the work area without the taskbar or dock).
+pub fn window_fit(
+    work_area: Bounds<Pixels>,
+    default_size: Size<Pixels>,
+    min_size: Size<Pixels>,
+) -> WindowFit {
+    let work_size = work_area_size(work_area);
+    let initial_size = Size::new(
+        default_size.width.clamp(px(0.0), work_size.width),
+        default_size.height.clamp(px(0.0), work_size.height),
+    );
+    WindowFit {
+        bounds: Bounds::centered_at(work_area.center(), initial_size),
+        min_size: min_size_within(work_size, min_size),
+    }
+}
+
+/// Fits window bounds into the current work area and between the minimum size
+/// and the work area.
+///
+/// The origin stays put unless the size changes or `clamp_origin` is true. A
+/// display scale change can move the suggested frame outside the new work area
+/// even when its size fits, so the caller clamps the origin there. On Windows
+/// the bounds are the visible frame, matching `PlatformDisplay::visible_bounds`.
+pub(crate) fn fit_window_bounds(
+    bounds: Bounds<Pixels>,
+    work_area: Bounds<Pixels>,
+    min_size: Size<Pixels>,
+    clamp_origin: bool,
+) -> Bounds<Pixels> {
+    let work_size = work_area_size(work_area);
+    let minimum = min_size_within(work_size, min_size);
+    let width = bounds.size.width.clamp(minimum.width, work_size.width);
+    let height = bounds.size.height.clamp(minimum.height, work_size.height);
+    let size_changed = width != bounds.size.width || height != bounds.size.height;
+    let origin = if size_changed || clamp_origin {
+        let max_x = work_area.origin.x + (work_size.width - width);
+        let max_y = work_area.origin.y + (work_size.height - height);
+        point(
+            bounds.origin.x.clamp(work_area.origin.x, max_x),
+            bounds.origin.y.clamp(work_area.origin.y, max_y),
+        )
+    } else {
+        bounds.origin
+    };
+    Bounds::new(origin, Size::new(width, height))
+}
+
+fn work_area_size(work_area: Bounds<Pixels>) -> Size<Pixels> {
+    Size::new(
+        work_area.size.width.max(px(0.0)),
+        work_area.size.height.max(px(0.0)),
+    )
+}
+
+fn min_size_within(work_size: Size<Pixels>, min_size: Size<Pixels>) -> Size<Pixels> {
+    Size::new(
+        min_size.width.max(px(0.0)).min(work_size.width),
+        min_size.height.max(px(0.0)).min(work_size.height),
+    )
+}
 
 /// Root GPUI view owning shell state, daemon connection, and keyboard focus.
 #[expect(
@@ -97,6 +175,9 @@ pub struct ZainoShell {
     sync: SyncViewModel,
     sync_pulse: gpui::Entity<PulseRing>,
     applied_scale: crate::model::settings::UiScale,
+    fit_window_to_work_area: bool,
+    window_fit_observer: Option<gpui::Subscription>,
+    window_scale_factor: Option<f32>,
     settings_page: gpui::Entity<SettingsPage>,
     settings_subscription: Option<gpui::Subscription>,
     effective_subscription: Option<gpui::Subscription>,
@@ -125,6 +206,7 @@ impl ZainoShell {
         let mut shell = Self::build(tokio_rt, fonts, settings_page, cx);
         shell.state.navigate(NavRoute::Workspace);
         shell.workspace_shell.path = tabs_path;
+        shell.fit_window_to_work_area = true;
         shell.set_remotes(Vec::new(), cx);
         shell.start_daemon_connection(cx);
         shell
@@ -210,6 +292,9 @@ impl ZainoShell {
             sync: SyncViewModel::new(),
             sync_pulse,
             applied_scale: crate::model::settings::UiScale::default(),
+            fit_window_to_work_area: false,
+            window_fit_observer: None,
+            window_scale_factor: None,
             settings_page,
             settings_subscription: None,
             effective_subscription: None,
@@ -1320,9 +1405,35 @@ impl Drop for ZainoShell {
     }
 }
 
+impl ZainoShell {
+    fn fit_window_to_work_area(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_fullscreen() || window.is_maximized() {
+            return;
+        }
+        let Some(display) = window.display(cx) else {
+            return;
+        };
+        let work_area = display.visible_bounds();
+        let scale_factor = window.scale_factor();
+        let scale_changed = self.window_scale_factor.replace(scale_factor) != Some(scale_factor);
+        let min_size = Size::new(px(layout::WINDOW_MIN_WIDTH), px(layout::WINDOW_MIN_HEIGHT)); // fixed-px: window bounds are not UI-scaled
+        let bounds = fit_window_bounds(window.bounds(), work_area, min_size, scale_changed);
+        if bounds != window.bounds() {
+            window.set_bounds(bounds, None);
+        }
+    }
+}
+
 impl Render for ZainoShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::ui::count_render!(crate::ui::redraw_budget::View::Shell);
+        if self.fit_window_to_work_area && self.window_fit_observer.is_none() {
+            self.window_scale_factor = Some(window.scale_factor());
+            self.window_fit_observer =
+                Some(cx.observe_window_bounds(window, |shell, window, cx| {
+                    shell.fit_window_to_work_area(window, cx);
+                }));
+        }
         if let Some(remote) = &self.selected_remote {
             return div().size_full().child(remote.clone()).into_any_element();
         }
@@ -1577,3 +1688,7 @@ fn mode_switch_cell(
     }
     cell
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/window_fit.rs"]
+mod window_fit_tests;

@@ -259,23 +259,34 @@ async fn focused_text_field(app: &mut TestAppContext) {
             .update(|window, cx| window.focused(cx).is_some()),
         "the composer field has focus"
     );
-    // Today the repeating caret animation rebuilds the shell every frame.
-    // #279 makes the field its own view: two caret redraws per second, no
-    // other view renders and no frame request between caret changes.
-    let measured = fixture.measure(Duration::from_secs(1));
-    assert_render_budgets(
-        &measured,
-        &[
-            (View::Shell, 63, "#279"),
-            (View::Sidebar, 63, "#279"),
-            (View::TabBar, 63, "#279"),
-            (View::Session, 63, "#279"),
-            (View::Composer, 63, "#279"),
-            (View::Field, 63, "#279"),
-            (View::RightPanel, 63, "#279"),
-        ],
+    fixture.settle(Duration::from_secs(1));
+    // The caret changes twice per second. Only the caret of the field redraws.
+    // The five other renders are the two-second list request (#300), which also
+    // redraws the field with its page.
+    let list_request = |field| {
+        [
+            (View::Shell, 5, "#300"),
+            (View::Sidebar, 5, "#300"),
+            (View::TabBar, 5, "#300"),
+            (View::Session, 5, "#300"),
+            (View::Composer, 5, "#300"),
+            (View::Field, field, "#300"),
+            (View::RightPanel, 5, "#300"),
+        ]
+    };
+    let measured = fixture.measure(Duration::from_secs(10));
+    assert_render_budgets(&measured, &list_request(25));
+    assert!(
+        measured.renders(View::Field) >= 19,
+        "the caret blinks: {measured}"
     );
-    measured.assert_frame_budget(63, "#279");
+    measured.assert_frame_budget(0, "");
+
+    fixture.view.deactivate_window();
+    fixture.view.run_until_parked_with_frame();
+    fixture.settle(Duration::from_secs(1));
+    let measured = fixture.measure(Duration::from_secs(10));
+    assert_render_budgets(&measured, &list_request(5));
 }
 
 #[gpui::test]

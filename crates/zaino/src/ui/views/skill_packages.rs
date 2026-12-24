@@ -737,8 +737,6 @@ fn render_text_field(
         value,
         placeholder,
         focus_handle,
-        window,
-        cx,
         cx.listener(move |this, text: &str, _, cx| {
             this.packages_set_text(field, text.to_owned(), cx);
         }),

@@ -583,18 +583,13 @@ impl EffectiveConfigView {
         }
         cx.notify();
     }
-    fn render_control_row(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-        now: Instant,
-    ) -> AnyElement {
+    fn render_control_row(&mut self, cx: &mut Context<Self>, now: Instant) -> AnyElement {
         let mut row = div()
             .relative()
             .flex()
             .items_start()
             .gap(unit(8.0))
-            .child(self.render_directory_field(window, cx))
+            .child(self.render_directory_field(cx))
             .child(self.render_harness_control(cx, now))
             .child(self.render_role_control(cx));
         if self.model.suggestions_open() {
@@ -603,7 +598,7 @@ impl EffectiveConfigView {
         row.into_any_element()
     }
 
-    fn render_directory_field(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_directory_field(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let input = div()
             .id("effective-directory")
             .debug_selector(|| "effective-directory".into())
@@ -631,8 +626,6 @@ impl EffectiveConfigView {
             self.model.dir(),
             "Pick a directory…",
             &self.dir_focus,
-            window,
-            cx,
             cx.listener(|view, text: &str, _, cx| view.set_directory_text(text.to_owned(), cx)),
         )
         .into_any_element()
@@ -1405,7 +1398,7 @@ impl Render for EffectiveConfigView {
         if ready {
             self.count_up.step();
         }
-        let control_row = self.render_control_row(window, cx, now);
+        let control_row = self.render_control_row(cx, now);
         let body = self.render_body(cx, now);
         if !self.reduce_motion
             && window.is_visible()

@@ -120,7 +120,7 @@ impl ZainoShell {
     }
     pub(super) fn render_pin(
         &self,
-        window: &Window,
+        _: &Window,
         cx: &Context<Self>,
     ) -> Option<crate::ui::components::Dialog> {
         let d = self.pin_dialog.as_ref()?;
@@ -140,8 +140,6 @@ impl ZainoShell {
             &d.input,
             "#42, owner/repo#42 or issue URL",
             &d.focus,
-            window,
-            cx,
             cx.listener(|shell, text: &str, _, cx| {
                 if let Some(d) = shell.pin_dialog.as_mut() {
                     text.clone_into(&mut d.input);

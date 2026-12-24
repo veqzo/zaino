@@ -68,7 +68,7 @@ impl InputHandler for NativeInput {
         text: &str,
         selected: Option<Range<usize>>,
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) {
         if !self.field.focus.is_focused(window) {
             return;
@@ -79,7 +79,7 @@ impl InputHandler for NativeInput {
             editor.cancel_composition();
             drop(editor);
             window.notify_text_input_changed(&self.field.focus);
-            window.refresh();
+            self.field.redraw(window, cx);
             return;
         }
         let range = range.map_or_else(
@@ -108,7 +108,7 @@ impl InputHandler for NativeInput {
         }
         drop(editor);
         window.notify_text_input_changed(&self.field.focus);
-        window.refresh();
+        self.field.redraw(window, cx);
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {

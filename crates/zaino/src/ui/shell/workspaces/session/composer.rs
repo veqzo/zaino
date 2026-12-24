@@ -167,8 +167,6 @@ impl ZainoShell {
                 .text_size(unit(13.0)),
             &draft.text,
             focus,
-            window,
-            cx,
             move |text, caret, _, cx| {
                 drop(change_shell.update(cx, |shell, cx| {
                     shell.edit_prompt(&change_id, text, caret, cx);

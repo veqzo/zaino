@@ -1891,7 +1891,7 @@ impl Render for OverlayWake {
 }
 
 impl Render for ZainoShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(remote) = &self.selected_remote {
             self.clock.update(cx, |clock, _| clock.hide());
             return div().size_full().child(remote.clone()).into_any_element();
@@ -1906,6 +1906,7 @@ impl Render for ZainoShell {
             .child(self.shell_view.clone().cached(overlay_fill()))
             .child(self.wake.clone())
             .children(overlays)
+            .child(crate::ui::text_input::caret_layer(window, cx))
             .into_any_element()
     }
 }

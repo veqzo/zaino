@@ -324,8 +324,6 @@ impl ZainoShell {
             &self.palette.query,
             "Type a command or search sessions…",
             &self.palette.focus,
-            window,
-            cx,
             cx.listener(|shell, text: &str, _, cx| {
                 text.clone_into(&mut shell.palette.query);
                 shell.palette.selected = 0;

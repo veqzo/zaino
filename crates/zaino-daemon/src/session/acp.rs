@@ -243,7 +243,7 @@ pub(crate) enum AcpError {
 
 struct AcpProcessState {
     child: Option<Child>,
-    /// True after the leader `wait` returned, so its PID may be reused.
+    /// True after the leader is reaped, so its PID may be reused.
     #[cfg(unix)]
     reaped: bool,
 }
@@ -253,7 +253,7 @@ struct AcpProcessState {
 /// The process group may be signalled while the leader is alive or unreaped,
 /// including while `wait_exit` has taken the child and waits in a blocking task.
 /// Once the leader is reaped its PID may be reused, so signals are refused. The
-/// reaped flag and the signal share the state lock.
+/// reap, the reaped flag and the signal share the state lock.
 struct AcpProcess {
     state: Arc<StdMutex<AcpProcessState>>,
     #[cfg(unix)]
@@ -283,19 +283,11 @@ impl AcpProcess {
             .take()
     }
 
-    /// Waits for the leader and records that it is reaped under the state lock.
+    /// Waits for the leader and reaps it.
     async fn wait_leader(&self) -> Option<ExitStatus> {
         let mut child = self.take_child()?;
-        #[cfg(unix)]
         let state = Arc::clone(&self.state);
-        match tokio::task::spawn_blocking(move || {
-            let result = child.wait();
-            #[cfg(unix)]
-            mark_reaped(&state);
-            result
-        })
-        .await
-        {
+        match tokio::task::spawn_blocking(move || reap(&mut child, &state)).await {
             Ok(Ok(status)) => Some(status),
             Ok(Err(err)) => {
                 tracing::debug!(error = %err, "failed to wait on ACP child");
@@ -317,7 +309,7 @@ impl AcpProcess {
             return;
         }
         // Hold the state lock across the check and signal so a concurrent reap
-        // cannot mark this leader reaped between them.
+        // cannot free the PID between them.
         let state = self
             .state
             .lock()
@@ -334,12 +326,36 @@ impl AcpProcess {
     }
 }
 
+/// Longest pause between two checks for the exit of the leader.
 #[cfg(unix)]
-fn mark_reaped(state: &StdMutex<AcpProcessState>) {
-    state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .reaped = true;
+const REAP_POLL: Duration = Duration::from_millis(50);
+
+/// Waits for the leader. It reaps and sets the reaped flag under one lock, so no
+/// group signal can reach a reused PID. A blocking `wait` would reap without the lock.
+#[cfg(unix)]
+fn reap(child: &mut Child, state: &StdMutex<AcpProcessState>) -> std::io::Result<ExitStatus> {
+    let mut pause = Duration::from_millis(1);
+    loop {
+        {
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let result = child.try_wait();
+            // After an error the PID can be gone, so signals stop too.
+            state.reaped = !matches!(result, Ok(None));
+            if let Some(status) = result? {
+                return Ok(status);
+            }
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(REAP_POLL);
+    }
+}
+
+/// Windows stops the process tree with the Job Object, not with a PID.
+#[cfg(not(unix))]
+fn reap(child: &mut Child, _state: &StdMutex<AcpProcessState>) -> std::io::Result<ExitStatus> {
+    child.wait()
 }
 
 /// Running ACP agent subprocess and JSON-RPC 2.0 stdio transport.
@@ -1042,16 +1058,12 @@ impl AcpClient {
         #[cfg(unix)]
         self.process.kill_process_group();
         let mut child = self.process.take_child()?;
-        #[cfg(unix)]
         let state = Arc::clone(&self.process.state);
         tokio::task::spawn_blocking(move || {
             if let Err(err) = child.kill() {
                 tracing::debug!(?err, "failed to kill ACP child");
             }
-            let result = child.wait();
-            #[cfg(unix)]
-            mark_reaped(&state);
-            match result {
+            match reap(&mut child, &state) {
                 Ok(status) => Some(status),
                 Err(err) => {
                     tracing::debug!(error = %err, "failed to wait on ACP child");
@@ -1079,10 +1091,7 @@ impl Drop for AcpClient {
         if let Err(err) = child.kill() {
             tracing::debug!(?err, "failed to kill ACP child on drop");
         }
-        let result = child.wait();
-        #[cfg(unix)]
-        mark_reaped(&self.process.state);
-        if let Err(err) = result {
+        if let Err(err) = reap(&mut child, &self.process.state) {
             tracing::debug!(?err, "failed to reap ACP child on drop");
         }
     }
@@ -1140,6 +1149,27 @@ mod tests {
             "signalled the process group of a reaped leader"
         );
         kill_process(background_pid);
+        Ok(())
+    }
+
+    /// The wait must not keep the state lock, or the group could not be stopped.
+    #[tokio::test]
+    async fn waited_leader_group_is_signalled() -> anyhow::Result<()> {
+        let process = Arc::new(AcpProcess::new(spawn_group_leader("sleep 60")?));
+        let waiting = Arc::clone(&process);
+        let waiter = tokio::spawn(async move { waiting.wait_leader().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        process.kill_process_group();
+        let status = tokio::time::timeout(Duration::from_secs(5), waiter).await??;
+        assert!(status.is_some_and(|status| !status.success()));
+        assert!(
+            process
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reaped
+        );
         Ok(())
     }
 

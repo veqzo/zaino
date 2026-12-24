@@ -91,10 +91,30 @@ pub(crate) struct Dialog {
     pub(crate) body: Div,
 }
 
+const DIALOG_MARGIN: f32 = 12.0;
+
 impl gpui::RenderOnce for Dialog {
     fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
         let progress = entrance(self.id, 200, window, cx);
         let scrim = entrance("dialog-scrim", 140, window, cx);
+        let rem = window.rem_size();
+        let scale = f32::from(unit(1.0).to_pixels(rem));
+        let max_height =
+            (f32::from(window.viewport_size().height) / scale - DIALOG_MARGIN * 2.0).max(200.0);
+        let scroll_name = format!("{}-body", self.id);
+        let body = self
+            .body
+            .id(gpui::ElementId::Name(scroll_name.clone().into()))
+            .w(unit(self.width))
+            .relative()
+            .top(unit(8. * (1. - progress)))
+            .max_h(unit(max_height))
+            .overflow_y_scroll()
+            .rounded(unit(22.))
+            .p(unit(26.))
+            .bg(colors::BG_POPOVER.to_hsla())
+            .border_1()
+            .border_color(colors::BORDER_POPOVER.to_hsla());
         div()
             .id(self.id)
             .absolute()
@@ -104,17 +124,7 @@ impl gpui::RenderOnce for Dialog {
             .justify_center()
             .occlude()
             .bg(gpui::black().opacity(0.74 * scrim))
-            .child(
-                self.body
-                    .w(unit(self.width))
-                    .relative()
-                    .top(unit(8. * (1. - progress)))
-                    .rounded(unit(22.))
-                    .p(unit(26.))
-                    .bg(colors::BG_POPOVER.to_hsla())
-                    .border_1()
-                    .border_color(colors::BORDER_POPOVER.to_hsla()),
-            )
+            .child(crate::ui::scrollbar::scrolled(scroll_name, body))
     }
 }
 

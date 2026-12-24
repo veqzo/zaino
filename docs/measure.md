@@ -83,3 +83,27 @@ processor. Event waits replaced the login relay poll.
 
 The archive thread budget is 7, the value of the idle Daemon, because blocking
 pool threads leave after ten idle seconds. Windows and macOS were not measured.
+
+## Session history read on demand
+
+Ticket #299, Linux x86_64, headless, 12 cores. Load averages were 7.92 /
+10.51 / 11.28 during sampling. Only the two archive limits changed.
+
+| Daemon | CPU ms | RSS MiB | Voluntary switches | First reply ms |
+|---|---:|---:|---:|---:|
+| Idle | 0 | 10 | 0 | 18 |
+| Open turn | 0 | 11 | 40 | — |
+| 300 archives | 0 | 11 | 0 | 40 |
+
+Opening and closing one Session three times left these RSS values. The
+Daemon used 9 MiB before the first open.
+
+| Events | Text bytes each | RSS MiB after the third close |
+|---:|---:|---:|
+| 2,000 | 5 | 11 |
+| 20,000 | 200 | 14 |
+| 50,000 | 200 | 13 |
+
+Without the arena limit the last two rows were 103 and 238 MiB.
+The open turn exceeded its limit of 33 switches, and both binary sizes
+exceeded their limits. The command exited with status 1.

@@ -2,6 +2,7 @@ mod completion;
 #[cfg(unix)]
 mod github;
 mod guards;
+mod history;
 mod lineups;
 mod orchestration;
 mod progress;

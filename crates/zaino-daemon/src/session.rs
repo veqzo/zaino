@@ -7,6 +7,7 @@ mod credential_relay;
 mod discovery;
 pub(crate) mod gh_write;
 pub(crate) mod github;
+mod history;
 mod program;
 mod progress;
 pub(crate) mod store;
@@ -74,6 +75,14 @@ pub(crate) enum SessionError {
         id: String,
         /// Reason the Session is read-only.
         reason: String,
+    },
+    /// The event log cannot be read, so nothing can be added to it.
+    #[error("session `{id}`: {detail}")]
+    DamagedHistory {
+        /// Session ID.
+        id: String,
+        /// What is wrong with the log.
+        detail: String,
     },
     /// Session is busy with another turn.
     #[error("session `{id}` is busy ({state:?})")]
@@ -146,7 +155,7 @@ struct SessionRecord {
     supports_load_session: bool,
     effective_config: Option<zaino_protocol::SessionEffectiveConfig>,
     applied_policies: Vec<String>,
-    events: Vec<SessionEventEnvelope>,
+    history: history::History,
     active_turn: Option<ActiveTurn>,
     pending_permissions: HashMap<String, PendingPermission>,
     acp: Option<Arc<AcpClient>>,
@@ -299,15 +308,11 @@ impl SessionManager {
         usage: Arc<crate::usage::UsageManager>,
     ) -> Result<Self, std::io::Error> {
         let store = SessionDiskStore::new(paths.data_dir());
-        let loaded = store.load_all(|id| {
-            harnesses
-                .resolve(id)
-                .and_then(|adapter| adapter.config_harness())
-        })?;
+        let loaded = store.load_all()?;
         let mut sessions = BTreeMap::new();
         let mut max_seq_num = 0_u64;
 
-        for (meta, events) in loaded {
+        for meta in loaded {
             if let Some(num) = meta
                 .dto
                 .id
@@ -325,32 +330,49 @@ impl SessionManager {
             {
                 tracing::warn!(%error, session_id = %id, "failed to align Session login links");
             }
+            // A crash can leave the metadata of a running Session behind its log.
+            let running = matches!(
+                meta.dto.state,
+                SessionStateKind::Running
+                    | SessionStateKind::WaitingForReply
+                    | SessionStateKind::NeedsYou
+            );
+            let harness = harnesses
+                .resolve(&meta.dto.harness)
+                .and_then(|adapter| adapter.config_harness());
+            let mut record = SessionRecord {
+                authorization: None,
+                orchestration: meta.orchestration,
+                parent_id: meta.parent_id,
+                pending_results: meta.pending_results,
+                observed: meta.observed,
+                dto: meta.dto,
+                cwd: meta.cwd,
+                agent_session_id: meta.agent_session_id,
+                supports_load_session: meta.supports_load_session,
+                effective_config: meta.effective_config,
+                applied_policies: meta.applied_policies,
+                history: history::History::default(),
+                active_turn: None,
+                pending_permissions: HashMap::new(),
+                acp: None,
+                relay: None,
+                config_options: HashMap::new(),
+                gh_writes: gh_write::Tracker::default(),
+                archiving: false,
+                store: store.clone(),
+            };
+            if running {
+                // No ACP subprocess runs yet.
+                record.dto.state = SessionStateKind::Idle;
+                let read = store.read_events(&id);
+                record.apply_log(read, harness);
+            }
             let entry = Arc::new(SessionEntry {
                 calls: Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
                 cancel: tokio_util::sync::CancellationToken::new(),
                 lifecycle: Mutex::new(()),
-                record: Mutex::new(SessionRecord {
-                    authorization: None,
-                    orchestration: meta.orchestration,
-                    parent_id: meta.parent_id,
-                    pending_results: meta.pending_results,
-                    observed: meta.observed,
-                    dto: meta.dto,
-                    cwd: meta.cwd,
-                    agent_session_id: meta.agent_session_id,
-                    supports_load_session: meta.supports_load_session,
-                    effective_config: meta.effective_config,
-                    applied_policies: meta.applied_policies,
-                    events,
-                    active_turn: None,
-                    pending_permissions: HashMap::new(),
-                    acp: None,
-                    relay: None,
-                    config_options: HashMap::new(),
-                    gh_writes: gh_write::Tracker::default(),
-                    archiving: false,
-                    store: store.clone(),
-                }),
+                record: Mutex::new(record),
             });
             sessions.insert(id, entry);
         }
@@ -606,7 +628,7 @@ impl SessionManager {
             supports_load_session,
             effective_config: launch.effective_config.take(),
             applied_policies: launch.applied_policies.take().unwrap_or_default(),
-            events: Vec::new(),
+            history: history::History::new_session(),
             active_turn: None,
             pending_permissions: HashMap::new(),
             acp: Some(Arc::clone(&acp)),
@@ -700,7 +722,7 @@ impl SessionManager {
             self.sessions.read().await.values().cloned().collect();
         let mut out = Vec::new();
         for entry in entries {
-            let guard = entry.record.lock().await;
+            let guard = self.listed(&entry).await;
             if !params.include_archived && guard.dto.archived {
                 continue;
             }
@@ -709,7 +731,7 @@ impl SessionManager {
             {
                 continue;
             }
-            out.push(guard.dto.clone());
+            out.push(guard.presented());
         }
         Ok(out)
     }
@@ -717,8 +739,7 @@ impl SessionManager {
     /// Returns a single Session by ID.
     pub(crate) async fn get(&self, session_id: &str) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
-        let guard = entry.record.lock().await;
-        Ok(guard.dto.clone())
+        Ok(self.listed(&entry).await.presented())
     }
 
     /// Submits a prompt to the Session, resuming via ACP `session/load` if needed.
@@ -747,12 +768,14 @@ impl SessionManager {
         source: PromptSource,
     ) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
+        // A damaged log refuses the prompt before a Harness starts.
+        drop(self.loaded(&entry).await?);
         let (acp, agent_session_id) = self.ensure_live_agent(session_id, &entry).await?;
 
         let forward = matches!(source, PromptSource::Parent);
         let mut paths = Vec::new();
         let dto_snapshot = {
-            let mut guard = entry.record.lock().await;
+            let mut guard = self.loaded(&entry).await?;
             if guard.dto.archived {
                 return Err(SessionError::Archived {
                     id: session_id.to_owned(),
@@ -788,10 +811,7 @@ impl SessionManager {
                         p.binding.is_none()
                     }
                 })
-                && !guard
-                    .events
-                    .iter()
-                    .any(|e| matches!(e.event, SessionEventKind::PromptSubmitted { .. }));
+                && !guard.history.prompted();
             let binding = if first_prompt {
                 let remote = self.workspaces.github_remote(&guard.dto.workspace_id)?;
                 progress::ticket_binding(
@@ -1315,7 +1335,8 @@ impl SessionManager {
         let paths = self.paths.clone();
         let removed =
             tokio::task::spawn_blocking(move || config::archive(&paths, &config_dir)).await;
-        let mut guard = entry.record.lock().await;
+        // A damaged log must not stop an archive. Only the metadata changes then.
+        let mut guard = self.load(&entry).await;
         set_state(
             &mut guard,
             &self.notifications,
@@ -1327,7 +1348,7 @@ impl SessionManager {
         removed
             .map_err(|error| SessionError::Config(error.into()))?
             .map_err(SessionError::Config)?;
-        Ok(guard.dto.clone())
+        Ok(guard.presented())
     }
 
     /// Returns Session metadata and all events strictly after `after_seq`.
@@ -1337,17 +1358,16 @@ impl SessionManager {
         after_seq: Option<u64>,
     ) -> Result<SessionSubscribeResult, SessionError> {
         let entry = self.lookup(session_id).await?;
-        let guard = entry.record.lock().await;
+        let mut guard = self.load(&entry).await;
         let min_seq = after_seq.unwrap_or(0);
-        let harness = self
-            .harnesses
-            .resolve(&guard.dto.harness)
-            .and_then(|adapter| adapter.config_harness());
-        let events = guard
-            .events
-            .iter()
+        let harness = self.config_harness(&guard.dto.harness);
+        // A damaged log sends no events. `session.error` says why.
+        let events = self
+            .events(&mut guard)
+            .await
+            .unwrap_or_default()
+            .into_iter()
             .filter(|ev| ev.seq > min_seq)
-            .cloned()
             .map(|mut envelope| {
                 // Old persisted updates may predate adapter normalization. Normalize
                 // replay copies without rewriting the stored event log.
@@ -1361,7 +1381,7 @@ impl SessionManager {
             .collect();
         Ok(SessionSubscribeResult {
             effective_config: guard.effective_config.clone(),
-            session: guard.dto.clone(),
+            session: guard.presented(),
             events,
             latest_seq: guard.dto.latest_seq,
         })
@@ -1396,27 +1416,30 @@ impl SessionManager {
             let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
             for entry in entries {
                 let (parent, session_id, turn, message) = {
-                    let guard = entry.record.lock().await;
-                    let Some(seq) = guard.pending_results.front() else {
+                    let mut guard = entry.record.lock().await;
+                    let Some(seq) = guard.pending_results.front().copied() else {
                         continue;
                     };
                     let Some(parent) = guard.parent_id.clone() else {
                         continue;
                     };
-                    let end = guard.events.partition_point(|event| event.seq <= *seq);
-                    if !guard.events[..end].last().is_some_and(|ev| {
-                        ev.seq == *seq && matches!(ev.event, SessionEventKind::TurnCompleted { .. })
+                    let Ok(events) = self.events(&mut guard).await else {
+                        continue;
+                    };
+                    let end = events.partition_point(|event| event.seq <= seq);
+                    if !events[..end].last().is_some_and(|ev| {
+                        ev.seq == seq && matches!(ev.event, SessionEventKind::TurnCompleted { .. })
                     }) {
                         continue;
                     }
-                    let Some(text) = last_result(&guard.events[..end]) else {
+                    let Some(text) = last_result(&events[..end]) else {
                         continue;
                     };
                     (
                         parent,
                         guard.dto.id.clone(),
-                        *seq,
-                        child_result(&guard.dto.id, *seq, &text),
+                        seq,
+                        child_result(&guard.dto.id, seq, &text),
                     )
                 };
                 // A restart may fall between recording the parent's message
@@ -1424,8 +1447,31 @@ impl SessionManager {
                 let Ok(target) = self.lookup(&parent).await else {
                     continue;
                 };
-                let delivered=target.record.lock().await.events.iter().rev().any(|ev|
-                    matches!(&ev.event,SessionEventKind::ChildResultSubmitted{session_id:id,turn:seq,..} if id==&session_id && *seq==turn));
+                let delivered = {
+                    let mut target = target.record.lock().await;
+                    // A busy parent wakes this loop at its turn end. Do not read its log now.
+                    if matches!(
+                        target.dto.state,
+                        SessionStateKind::Running
+                            | SessionStateKind::WaitingForReply
+                            | SessionStateKind::NeedsYou
+                    ) && !target.dto.archived
+                    {
+                        continue;
+                    }
+                    // An archived parent takes no result, so the turn retires
+                    // without a read. A damaged parent log keeps it pending.
+                    if target.dto.archived {
+                        true
+                    } else {
+                        let Ok(events) = self.events(&mut target).await else {
+                            continue;
+                        };
+                        events.iter().rev().any(|ev| {
+                            matches!(&ev.event, SessionEventKind::ChildResultSubmitted { session_id: id, turn: seq, .. } if id == &session_id && *seq == turn)
+                        })
+                    }
+                };
                 if !delivered {
                     match self
                         .submit(&parent, message, PromptSource::Child { session_id, turn })
@@ -1462,9 +1508,14 @@ impl SessionManager {
 
     pub(crate) async fn snapshot(&self, id: &str) -> Result<Value, SessionError> {
         let entry = self.lookup(id).await?;
-        let guard = entry.record.lock().await;
-        let mut result = serde_json::json!(guard.dto);
-        result["last_result"] = serde_json::json!(last_result(&guard.events));
+        let mut guard = self.load(&entry).await;
+        let last = self
+            .events(&mut guard)
+            .await
+            .ok()
+            .and_then(|events| last_result(&events));
+        let mut result = serde_json::json!(guard.presented());
+        result["last_result"] = serde_json::json!(last);
         Ok(result)
     }
 
@@ -2029,10 +2080,7 @@ fn record_and_emit(
         timestamp_ms: now,
         event,
     };
-    record.events.push(envelope.clone());
-    if let Err(err) = record.store.append_event(&record.dto.id, &envelope) {
-        tracing::warn!(session_id = %record.dto.id, error = %err, "failed to append session event");
-    }
+    record.history.record(&record.store, &envelope);
     let meta = record.metadata();
     if let Err(err) = record.store.save_meta(&meta) {
         tracing::warn!(session_id = %record.dto.id, error = %err, "failed to save session metadata");

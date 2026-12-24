@@ -264,7 +264,10 @@ impl SessionManager {
             .lookup(id)
             .await
             .map_err(|e| JsonRpcError::domain_error(e.to_string()))?;
-        let mut record = entry.record.lock().await;
+        let mut record = self
+            .loaded(&entry)
+            .await
+            .map_err(|e| JsonRpcError::domain_error(e.to_string()))?;
         if record.dto.archived || record.archiving {
             return Err(JsonRpcError::domain_error("Session is archived"));
         }
@@ -533,13 +536,21 @@ impl SessionManager {
                     entry.published.clone_from(&snapshot);
                 }
                 for (_, session) in sessions {
-                    let mut record = session.record.lock().await;
-                    if self.ticket_key(&record.dto).as_ref() != Some(key) {
+                    // Read the log only for a Session that gets an event.
+                    let stale = |dto: &SessionDto| {
+                        self.ticket_key(dto).as_ref() == Some(key)
+                            && dto.progress.as_ref().is_some_and(|p| p.github != snapshot)
+                    };
+                    if !stale(&session.record.lock().await.dto) {
                         continue;
                     }
-                    if let Some(progress) = &mut record.dto.progress
-                        && progress.github != snapshot
-                    {
+                    let Ok(mut record) = self.loaded(session).await else {
+                        continue;
+                    };
+                    if !stale(&record.dto) {
+                        continue;
+                    }
+                    if let Some(progress) = &mut record.dto.progress {
                         progress.github.clone_from(&snapshot);
                         let progress = progress.clone();
                         record_and_emit(

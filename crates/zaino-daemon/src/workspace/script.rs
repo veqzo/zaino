@@ -63,6 +63,7 @@ pub(crate) fn run_script(
         }
     }
     let mut command = shell_command(&command);
+    crate::arena::restore(&mut command);
     if mcp.is_some() {
         command.env_clear();
         for key in [

@@ -390,6 +390,7 @@ impl AcpClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        crate::arena::restore(&mut cmd);
 
         #[cfg(unix)]
         {

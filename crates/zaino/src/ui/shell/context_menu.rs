@@ -125,7 +125,7 @@ impl SessionContextMenu {
 }
 
 impl ZainoShell {
-    pub(super) fn open_context_menu(
+    pub(crate) fn open_context_menu(
         &mut self,
         session_id: &str,
         position: Option<Point<Pixels>>,

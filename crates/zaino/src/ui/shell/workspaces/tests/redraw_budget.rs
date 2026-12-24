@@ -2,7 +2,10 @@ use crate::ui::test_frames::DrawnBounds as _;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext};
+use gpui::{
+    Bounds, Entity, Modifiers, Pixels, TestAppContext, TestBackgroundExecutorExt as _,
+    VisualTestContext,
+};
 use tokio::runtime::Builder;
 use zaino_protocol::{
     HarnessKind, LineupAssignmentDto, LineupDto, LineupListResult, SessionCreateParams,
@@ -26,19 +29,32 @@ struct Fixture {
 
 impl Fixture {
     async fn base(app: &mut TestAppContext) -> anyhow::Result<Self> {
-        Self::build(app, false).await
+        Self::build(app, false, false).await
     }
 
     async fn with_lineups(app: &mut TestAppContext) -> anyhow::Result<Self> {
-        Self::build(app, true).await
+        Self::build(app, true, false).await
     }
 
-    async fn build(app: &mut TestAppContext, lineups: bool) -> anyhow::Result<Self> {
+    async fn with_notice(app: &mut TestAppContext) -> anyhow::Result<Self> {
+        Self::build(app, true, true).await
+    }
+
+    async fn build(app: &mut TestAppContext, lineups: bool, notice: bool) -> anyhow::Result<Self> {
         let runtime = Arc::new(Builder::new_current_thread().enable_all().build()?);
         let client = Arc::new(MockDaemonClient::new());
         if lineups {
-            client.set_lineups(lineup_fixture(), None);
-            client.set_usage(usage_fixture());
+            let mut lineups = lineup_fixture();
+            if notice && let Some(lineup) = lineups.lineups.first_mut() {
+                lineup.fallback = Some("two".into());
+            }
+            client.set_lineups(lineups, None);
+            let mut usage = usage_fixture();
+            if notice && let Some(snapshot) = usage.harnesses.get_mut(HarnessKind::ALL[0].as_str())
+            {
+                snapshot.status = UsageStatus::Limited;
+            }
+            client.set_usage(usage);
         }
         let workspace = client
             .workspace_add(WorkspaceAddParams {
@@ -230,7 +246,7 @@ async fn nothing_changes_for_ten_seconds(app: &mut TestAppContext) {
         &measured,
         &[
             (View::Shell, 5, "#300"),
-            (View::Sidebar, 5, "#300"),
+            (View::Sidebar, 0, ""),
             (View::TabBar, 5, "#300"),
             (View::Session, 5, "#300"),
             (View::Composer, 5, "#300"),
@@ -267,7 +283,7 @@ async fn focused_text_field(app: &mut TestAppContext) {
         &measured,
         &[
             (View::Shell, 63, "#279"),
-            (View::Sidebar, 63, "#279"),
+            (View::Sidebar, 0, ""),
             (View::TabBar, 63, "#279"),
             (View::Session, 63, "#279"),
             (View::Composer, 63, "#279"),
@@ -295,19 +311,7 @@ async fn lineups_page_open(app: &mut TestAppContext) {
     // every page around it. #303 lowers animation frames to the orb itself;
     // #307 makes Lineups, usage and the right panel their own views.
     let measured = fixture.measure(Duration::from_secs(1));
-    assert_render_budgets(
-        &measured,
-        &[
-            (View::Shell, 63, "#303"),
-            (View::Sidebar, 63, "#303"),
-            (View::TabBar, 63, "#303"),
-            (View::Lineups, 63, "#303 and #307"),
-            (View::UsageSidebar, 63, "#303 and #307"),
-            (View::UsageTable, 63, "#303 and #307"),
-            (View::RightPanel, 63, "#303 and #307"),
-            (View::Orb, 63, ""),
-        ],
-    );
+    assert_render_budgets(&measured, &[(View::Orb, 63, "")]);
     measured.assert_frame_budget(63, "");
 }
 
@@ -328,20 +332,302 @@ async fn session_thinking(app: &mut TestAppContext) {
     // rebuilds the shell. #303 lowers the renders to the thinking view and
     // the frame requests to that one view.
     let measured = fixture.measure(Duration::from_secs(1));
-    assert_render_budgets(
-        &measured,
-        &[
-            (View::Shell, 63, "#303"),
-            (View::Sidebar, 63, "#303"),
-            (View::TabBar, 63, "#303"),
-            (View::Session, 63, "#303"),
-            (View::Composer, 63, "#303"),
-            (View::Field, 63, "#303"),
-            (View::RightPanel, 63, "#303"),
-            (View::Thinking, 63, ""),
-        ],
+    assert_render_budgets(&measured, &[(View::Thinking, 63, "")]);
+    measured.assert_frame_budget(63, "");
+}
+
+#[gpui::test]
+async fn running_session_pulse_ring(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    let row: &'static str = format!("session-{}", fixture.session_id).leak();
+    fixture.wait(row);
+    fixture.activate();
+    let lineups = fixture.wait("nav-lineups");
+    fixture
+        .view
+        .simulate_click(lineups.center(), Modifiers::default());
+    fixture.wait("lineup-page");
+    fixture.settle(Duration::from_secs(1));
+    fixture.client.set_session_state(
+        &fixture.session_id,
+        zaino_protocol::SessionStateKind::Running,
     );
-    measured.assert_frame_budget(567, "#303");
+    fixture.emit(
+        1,
+        SessionEventKind::StateChanged {
+            state: zaino_protocol::SessionStateKind::Running,
+            reason: None,
+            error: None,
+        },
+    );
+    let pulse: &'static str = format!("session-pulse-{}", fixture.session_id).leak();
+    fixture.wait(pulse);
+    fixture.settle(Duration::from_millis(1200));
+    for _ in 0..8 {
+        fixture
+            .runtime
+            .block_on(async { tokio::task::yield_now().await });
+        fixture.view.run_until_parked_with_frame();
+    }
+    let measured = fixture.measure(Duration::from_secs(1));
+    assert_render_budgets(&measured, &[(View::PulseRing, 63, "")]);
+    measured.assert_frame_budget(63, "");
+}
+
+#[gpui::test]
+async fn pixel_wave_animation(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-timeline");
+    fixture.activate();
+    fixture.settle(Duration::from_secs(1));
+    fixture.emit(
+        1,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "test-1",
+                "title": "Run cargo test -p zaino-ui",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": {"command": "cargo test -p zaino-ui tab_bar_test"},
+            }),
+        },
+    );
+    fixture.emit(
+        2,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "test-1",
+                "status": "completed",
+            }),
+        },
+    );
+    fixture.wait("pixel-wave");
+    let measured = fixture.measure(Duration::from_millis(16 * 32));
+    assert_render_budgets(&measured, &[(View::PixelWave, 32, "")]);
+    measured.assert_frame_budget(32, "");
+}
+
+fn seed_regenerate(client: &MockDaemonClient) {
+    use zaino_protocol::{
+        ConfigCategoryKind, ConfigListResult, ConfigRegenerateResult, StoreEntrySummary,
+    };
+    let path = "skills/pkce/SKILL.md";
+    let native = "/work/project/.config-agent/skills/pkce/SKILL.md";
+    client.set_config_entries(ConfigListResult {
+        entries: vec![StoreEntrySummary {
+            path: path.into(),
+            category: ConfigCategoryKind::Skills,
+            name: "pkce".into(),
+            approx_tokens: Some(340),
+            drifted: true,
+            native_path: Some(native.into()),
+            one_to_one: true,
+            adopt_into_source: false,
+        }],
+    });
+    client.set_file_content(
+        path,
+        "---\nname: pkce\ndescription: OAuth flow\n---\n# OAuth\n\n- One\n- Two\n",
+    );
+    client.set_regenerate_result(ConfigRegenerateResult {
+        machine: "mock-machine".into(),
+        written_files: vec![native.into()],
+        removed_files: Vec::new(),
+        skipped_drifted: Vec::new(),
+        warnings: Vec::new(),
+        entry_errors: Vec::new(),
+        pending_approvals: Vec::new(),
+    });
+}
+
+#[gpui::test]
+async fn regenerate_pixel_bar(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    seed_regenerate(&fixture.client);
+    fixture.activate();
+    let nav = fixture.wait("nav-agent-config");
+    fixture
+        .view
+        .simulate_click(nav.center(), Modifiers::default());
+    fixture.wait("drift-card");
+    fixture.wait("regenerate-bar");
+    fixture.settle(Duration::from_secs(1));
+    let regenerate = fixture.wait("drift-regenerate");
+    fixture
+        .view
+        .simulate_click(regenerate.center(), Modifiers::default());
+    fixture.view.run_until_parked_with_frame();
+    let measured = redraw_budget::measure(&mut fixture.view, None, Duration::from_millis(16 * 32));
+    assert_render_budgets(&measured, &[(View::PixelBar, 32, "")]);
+    measured.assert_frame_budget(32, "");
+}
+
+#[gpui::test]
+async fn thinking_stops_when_hidden_or_reduce_motion(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.record(
+        1,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({"sessionUpdate": "agent_thought_chunk"}),
+        },
+    );
+    fixture.open_session();
+    fixture.wait("session-thinking");
+    fixture.activate();
+    fixture.settle(Duration::from_secs(1));
+    let drain = |view: &mut VisualTestContext| {
+        let count = view.update(gpui::Window::run_next_frame_callbacks);
+        view.run_until_parked_with_frame();
+        count
+    };
+    assert!(
+        drain(&mut fixture.view) > 0,
+        "a visible thinking text requests frames"
+    );
+    fixture
+        .view
+        .simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    fixture.view.run_until_parked_with_frame();
+    let _ = drain(&mut fixture.view);
+    assert_eq!(
+        drain(&mut fixture.view),
+        0,
+        "a hidden window must not request thinking frames"
+    );
+    fixture
+        .view
+        .simulate_visibility_change(gpui::WindowVisibility::Visible);
+    fixture.view.run_until_parked_with_frame();
+    fixture.view.update(|_, cx| cx.set_reduce_motion(true));
+    fixture.shell.update(&mut fixture.view, |_, cx| cx.notify());
+    fixture.view.run_until_parked_with_frame();
+    let _ = drain(&mut fixture.view);
+    assert_eq!(
+        drain(&mut fixture.view),
+        0,
+        "Reduce motion must not request thinking frames"
+    );
+}
+
+#[gpui::test]
+async fn offline_page_removes_the_thinking_overlay(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.record(
+        1,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({"sessionUpdate": "agent_thought_chunk"}),
+        },
+    );
+    fixture.open_session();
+    fixture.wait("session-thinking");
+    fixture.activate();
+    fixture.settle(Duration::from_secs(1));
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        *shell.connection = crate::model::ConnectionState::Offline {
+            reason: "gone".into(),
+        };
+        cx.notify();
+    });
+    fixture.view.run_until_parked_with_frame();
+    fixture.view.update(gpui::Window::run_next_frame_callbacks);
+    fixture.view.run_until_parked_with_frame();
+    assert_eq!(
+        fixture.view.update(gpui::Window::run_next_frame_callbacks),
+        0,
+        "the offline page must not draw or animate the thinking text"
+    );
+}
+
+#[gpui::test]
+async fn streamed_text_replaces_the_thinking_overlay(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.record(
+        1,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({"sessionUpdate": "agent_thought_chunk"}),
+        },
+    );
+    fixture.open_session();
+    fixture.wait("session-thinking");
+    fixture.activate();
+    // Without an animation, nothing but the event itself draws a later frame.
+    fixture.view.update(|_, cx| cx.set_reduce_motion(true));
+    fixture.shell.update(&mut fixture.view, |_, cx| cx.notify());
+    fixture.settle(Duration::from_secs(1));
+    emit_and_measure(
+        &mut fixture,
+        2,
+        SessionEventKind::AgentMessageChunk {
+            text: "Answer".into(),
+        },
+    );
+    assert!(
+        fixture.view.drawn_bounds("session-thinking").is_none(),
+        "the thinking text must leave with the first streamed text"
+    );
+}
+
+#[gpui::test]
+async fn pulse_rings_are_not_clipped_to_their_dots(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.activate();
+    fixture.settle(Duration::from_secs(1));
+    let slots = fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.sidebar.read(cx).ring_bounds()
+    });
+    assert!(
+        !slots.is_empty(),
+        "the Sidebar shows a status dot with a ring"
+    );
+    for slot in slots {
+        let ring = px(crate::motion::pulse::RING_MAX_DIAMETER);
+        assert!(
+            slot.clip.size.width >= ring && slot.clip.size.height >= ring,
+            "the full ring must fit the clip: {slot:?}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn hold_delete_pixel_bar(app: &mut TestAppContext) {
+    use crate::ui::hold_delete::{HoldDeleteDialog, HoldDeleteProps};
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.activate();
+    let fonts = FontFamilies {
+        ui: ".SystemUIFont".into(),
+        mono: ".SystemUIFont".into(),
+    };
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.hold_delete_dialog = Some(cx.new(|cx| {
+            HoldDeleteDialog::new(
+                HoldDeleteProps {
+                    title: "Delete worktree".into(),
+                    explanation: "This removes the worktree.".into(),
+                    item_name: "zaino-wt".into(),
+                    branch: "feat/x".into(),
+                },
+                fonts,
+                |_, _| {},
+                cx,
+            )
+        }));
+        cx.notify();
+    });
+    fixture.wait("hold-delete-button");
+    fixture.settle(Duration::from_millis(300));
+    let button = fixture.wait("hold-delete-button");
+    fixture.view.simulate_mouse_down(
+        button.center(),
+        gpui::MouseButton::Left,
+        Modifiers::default(),
+    );
+    fixture.view.run_until_parked_with_frame();
+    let measured = redraw_budget::measure(&mut fixture.view, None, Duration::from_millis(16 * 32));
+    assert_render_budgets(&measured, &[(View::HoldDelete, 32, "")]);
+    measured.assert_frame_budget(32, "");
 }
 
 #[gpui::test]
@@ -387,19 +673,13 @@ async fn one_streamed_chunk(app: &mut TestAppContext) {
     let frames = fixture.view.update(gpui::Window::run_next_frame_callbacks);
     fixture.view.run_until_parked_with_frame();
     let measured = redraw_budget::measurement(frames);
-    // One chunk renders once today, but it rebuilds every area of the shell.
-    // #306 keeps the Session view and leaves the composer, Sidebar and tab bar
-    // untouched; #307 makes the closed right panel its own view.
+    assert_eq!(measured.renders(View::Session), 1);
     assert_render_budgets(
         &measured,
         &[
             (View::Shell, 1, "#306"),
-            (View::Sidebar, 1, "#306"),
-            (View::TabBar, 1, "#306"),
             (View::Session, 1, ""),
-            (View::Composer, 1, "#306"),
-            (View::Field, 1, "#306"),
-            (View::RightPanel, 1, "#307"),
+            (View::RightPanel, 0, ""),
         ],
     );
     measured.assert_frame_budget(0, "");
@@ -452,4 +732,504 @@ async fn pointer_moves_over_sidebar(app: &mut TestAppContext) {
         ],
     );
     measured.assert_frame_budget(0, "");
+}
+
+#[gpui::test]
+async fn typing_leaves_messages_idle(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.open_session();
+    let composer = fixture.wait("session-composer");
+    fixture.activate();
+    fixture
+        .view
+        .simulate_click(composer.center(), Modifiers::default());
+    // GPUI refreshes every view when input switches from mouse to keyboard
+    // to clear hover styles. Measure typing in keyboard mode.
+    fixture.view.simulate_keystrokes("left");
+    fixture.settle(Duration::from_secs(1));
+    redraw_budget::reset();
+    fixture.view.simulate_input("draft");
+    fixture.view.run_until_parked_with_frame();
+    let measured = redraw_budget::measurement(0);
+    assert!(measured.renders(View::Composer) > 0);
+    assert_eq!(measured.renders(View::Session), 0, "{measured:?}");
+}
+
+#[gpui::test]
+async fn burst_at_end_of_long_answer_has_bounded_layout(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.record(
+        1,
+        SessionEventKind::AgentMessageChunk {
+            text: "completed paragraph\n".repeat(4096),
+        },
+    );
+    fixture.open_session();
+    fixture.wait("session-agent-1");
+    fixture.settle(Duration::from_secs(1));
+    redraw_budget::reset();
+    for seq in 2..=33 {
+        fixture.emit(
+            seq,
+            SessionEventKind::AgentMessageChunk {
+                text: "word ".into(),
+            },
+        );
+    }
+    fixture.view.run_until_parked_with_frame();
+    let measured = redraw_budget::measurement(0);
+    assert_eq!(measured.renders(View::Session), 1);
+    measured.assert_render_budget(View::Composer, 0, "");
+    measured.assert_render_budget(View::Sidebar, 0, "");
+    measured.assert_render_budget(View::TabBar, 0, "");
+    let bytes = redraw_budget::MESSAGE_BYTES.get();
+    assert!(
+        (160..=4096).contains(&bytes),
+        "{bytes} bytes sent to layout"
+    );
+}
+
+fn frame_until(fixture: &mut Fixture, mut done: impl FnMut(&mut Fixture) -> bool) {
+    let mut satisfied = false;
+    for _ in 0..64 {
+        fixture
+            .runtime
+            .block_on(async { tokio::task::yield_now().await });
+        fixture.view.run_until_parked_with_frame();
+        if done(fixture) {
+            satisfied = true;
+            break;
+        }
+    }
+    assert!(satisfied, "condition did not become true");
+}
+
+#[gpui::test]
+async fn typing_and_open_dialog_do_not_render_sidebar(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.settle(Duration::from_secs(1));
+    let composer = fixture.wait("session-composer");
+    fixture
+        .view
+        .simulate_click(composer.center(), Modifiers::default());
+    fixture.view.run_until_parked_with_frame();
+    fixture.view.simulate_input("x");
+    fixture.view.run_until_parked_with_frame();
+    fixture.settle(Duration::from_millis(200));
+
+    redraw_budget::reset();
+    fixture.view.simulate_input("hello");
+    fixture.view.run_until_parked_with_frame();
+    let measured = redraw_budget::measurement(0);
+    assert_eq!(
+        measured.renders(View::Sidebar),
+        0,
+        "typing in the composer rendered the Sidebar: {measured}"
+    );
+
+    let packages = fixture.wait("nav-skill-packages");
+    fixture
+        .view
+        .simulate_click(packages.center(), Modifiers::default());
+    fixture.wait("packages-add");
+    fixture.wait("packages-page");
+    let add = fixture.wait("packages-add");
+    fixture
+        .view
+        .simulate_click(add.center(), Modifiers::default());
+    fixture.wait("add-package-title");
+    fixture.view.run_until_parked_with_frame();
+    fixture.view.simulate_input("x");
+    fixture.view.run_until_parked_with_frame();
+    fixture.settle(Duration::from_millis(200));
+
+    redraw_budget::reset();
+    fixture.view.simulate_input("owner/repo");
+    fixture.view.run_until_parked_with_frame();
+    let measured = redraw_budget::measurement(0);
+    assert_eq!(
+        measured.renders(View::Sidebar),
+        0,
+        "typing in an open dialog rendered the Sidebar: {measured}"
+    );
+}
+
+#[gpui::test]
+async fn session_state_change_renders_sidebar_once(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.wait(format!("session-row-step-{}-Idle", fixture.session_id).leak());
+    fixture.activate();
+    fixture.settle(Duration::from_secs(1));
+
+    redraw_budget::reset();
+    fixture.emit(
+        1,
+        SessionEventKind::StateChanged {
+            state: zaino_protocol::SessionStateKind::NeedsYou,
+            reason: None,
+            error: None,
+        },
+    );
+    frame_until(&mut fixture, |fixture| {
+        fixture
+            .view
+            .debug_bounds(format!("session-row-step-{}-Needs you", fixture.session_id).leak())
+            .is_some()
+    });
+    let measured = redraw_budget::measurement(0);
+    assert_eq!(
+        measured.renders(View::Sidebar),
+        1,
+        "a Session state change rendered the Sidebar {measured}"
+    );
+}
+
+#[gpui::test]
+async fn sidebar_sync_label_ages_while_nothing_else_changes(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.activate();
+    frame_until(&mut fixture, |fixture| {
+        fixture.client.sync_status_count() > 0
+    });
+    fixture.settle(Duration::from_millis(100));
+    fixture
+        .client
+        .emit_notification(DaemonNotification::SyncStatusChanged(
+            zaino_protocol::SyncStatusChangedNotification {
+                status: zaino_protocol::SyncStatusResult {
+                    initialized: true,
+                    remote: Some("origin".into()),
+                    branch: Some("main".into()),
+                    dirty: false,
+                    ahead: 0,
+                    behind: 0,
+                    state: "idle".into(),
+                },
+            },
+        ));
+    frame_until(&mut fixture, |fixture| {
+        fixture.shell.read_with(&fixture.view, |shell, _| {
+            matches!(
+                &*shell.state.sync,
+                crate::model::SyncBadge::Clean { label } if label == "Synced"
+            )
+        })
+    });
+    let sync_row = fixture.wait("nav-sync-row");
+    fixture
+        .view
+        .simulate_click(sync_row.center(), Modifiers::default());
+    frame_until(&mut fixture, |fixture| {
+        fixture.shell.read_with(&fixture.view, |shell, _| {
+            matches!(
+                &*shell.state.sync,
+                crate::model::SyncBadge::Clean { label } if label == "Synced just now"
+            )
+        })
+    });
+    fixture.settle(Duration::from_millis(200));
+
+    redraw_budget::reset();
+    fixture
+        .view
+        .background_executor()
+        .advance_clock(Duration::from_secs(60));
+    frame_until(&mut fixture, |fixture| {
+        fixture.shell.read_with(&fixture.view, |shell, _| {
+            matches!(
+                &*shell.state.sync,
+                crate::model::SyncBadge::Clean { label } if label == "Synced 1 min ago"
+            )
+        })
+    });
+    let measured = redraw_budget::measurement(0);
+    assert_eq!(
+        measured.renders(View::Sidebar),
+        1,
+        "a relative time tick rendered the Sidebar {measured}"
+    );
+}
+
+fn emit_and_measure(fixture: &mut Fixture, seq: u64, event: SessionEventKind) -> Measurement {
+    redraw_budget::reset();
+    fixture.emit(seq, event);
+    for _ in 0..8 {
+        fixture.view.run_until_parked_with_frame();
+        fixture
+            .runtime
+            .block_on(async { tokio::task::yield_now().await });
+        fixture.view.run_until_parked_with_frame();
+        if redraw_budget::measurement(0).total_renders() > 0 {
+            break;
+        }
+    }
+    assert!(
+        redraw_budget::measurement(0).total_renders() > 0,
+        "the event did not render"
+    );
+    let frames = fixture.view.update(gpui::Window::run_next_frame_callbacks);
+    fixture.view.run_until_parked_with_frame();
+    redraw_budget::measurement(frames)
+}
+
+#[gpui::test]
+async fn usage_update_renders_only_usage_views(app: &mut TestAppContext) {
+    let mut fixture = Fixture::with_lineups(app).await.unwrap();
+    fixture.activate();
+    let nav = fixture.wait("nav-lineups");
+    fixture
+        .view
+        .simulate_click(nav.center(), Modifiers::default());
+    fixture.wait("lineup-page");
+    fixture.wait_lineups_loaded();
+    fixture.wait("usage-table");
+    fixture.wait("usage-sidebar");
+    fixture.view.update(|_, cx| cx.set_reduce_motion(true));
+    fixture.shell.update(&mut fixture.view, |_, cx| cx.notify());
+    fixture.settle(Duration::from_secs(1));
+
+    let mut updated = usage_fixture();
+    if let Some(snapshot) = updated.harnesses.get_mut(HarnessKind::ALL[0].as_str()) {
+        for window in &mut snapshot.windows {
+            if window.id == "five_hour" {
+                window.used_percent = Some(50.0);
+            }
+        }
+    }
+    fixture.client.set_usage(updated);
+    let runtime = Arc::clone(&fixture.runtime);
+    let measured = redraw_budget::measure(
+        &mut fixture.view,
+        Some(runtime.as_ref()),
+        Duration::from_millis(160),
+    );
+    assert_render_budgets(
+        &measured,
+        &[
+            (View::Shell, 1, ""),
+            (View::Sidebar, 1, ""),
+            (View::Lineups, 1, ""),
+            (View::UsageSidebar, 1, ""),
+            (View::UsageTable, 1, ""),
+            (View::Notice, 0, ""),
+            (View::OfflineBar, 0, ""),
+            (View::RightPanel, 0, ""),
+            (View::Orb, 0, ""),
+            (View::Session, 0, ""),
+            (View::Composer, 0, ""),
+            (View::Field, 0, ""),
+            (View::TabBar, 1, ""),
+        ],
+    );
+    measured.assert_frame_budget(0, "");
+}
+
+#[gpui::test]
+async fn orb_does_not_render_usage_table_or_notice(app: &mut TestAppContext) {
+    let mut fixture = Fixture::with_notice(app).await.unwrap();
+    fixture.activate();
+    let nav = fixture.wait("nav-lineups");
+    fixture
+        .view
+        .simulate_click(nav.center(), Modifiers::default());
+    fixture.wait("lineup-page");
+    fixture.wait_lineups_loaded();
+    fixture.wait("lineup-choice-one");
+    fixture.wait("lineup-orb");
+    fixture.wait("usage-dismiss");
+    fixture.settle(Duration::from_secs(1));
+    let measured = fixture.measure(Duration::from_secs(1));
+    assert_render_budgets(
+        &measured,
+        &[
+            (View::Shell, 63, "#303"),
+            (View::Sidebar, 63, "#303"),
+            (View::TabBar, 63, "#303"),
+            (View::Lineups, 63, "#303"),
+            (View::UsageSidebar, 0, ""),
+            (View::UsageTable, 0, ""),
+            (View::Notice, 0, ""),
+            (View::OfflineBar, 0, ""),
+            (View::RightPanel, 0, ""),
+            (View::Orb, 63, ""),
+        ],
+    );
+    measured.assert_frame_budget(63, "");
+}
+
+#[gpui::test]
+async fn right_panel_width_still_tweens_smoothly(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.activate();
+    fixture.settle(Duration::from_secs(1));
+    let toggle = fixture.wait("panel-toggle");
+    fixture
+        .view
+        .simulate_click(toggle.center(), Modifiers::default());
+    fixture.view.update(|window, _| window.refresh());
+    fixture.view.run_until_parked_with_frame();
+    let start = fixture.wait("right-panel-host").size.width;
+    fixture
+        .view
+        .background_executor()
+        .advance_clock(Duration::from_millis(80));
+    fixture.view.update(|window, _| window.refresh());
+    fixture.view.run_until_parked_with_frame();
+    let middle = fixture.wait("right-panel-host").size.width;
+    fixture
+        .view
+        .background_executor()
+        .advance_clock(Duration::from_millis(200));
+    fixture.view.update(|window, _| window.refresh());
+    fixture.view.run_until_parked_with_frame();
+    let end = fixture.wait("right-panel-host").size.width;
+    assert!(
+        middle > start && middle < end,
+        "right panel width jumped from {start:?} to {middle:?} to {end:?}"
+    );
+    assert_eq!(end, px(272.0));
+    let frames = fixture.view.update(gpui::Window::run_next_frame_callbacks);
+    fixture.view.run_until_parked_with_frame();
+    assert_eq!(frames, 0, "a settled right panel must request no frames");
+}
+
+#[gpui::test]
+async fn offline_bar_stays_cached_while_the_page_redraws(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.activate();
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        let rt = shell.tokio_rt.clone();
+        let fonts = shell.fonts.clone();
+        let peer = cx.new(|cx| {
+            let page = cx.new(|cx| crate::ui::views::SettingsPage::new(rt.clone(), None, cx));
+            ZainoShell::build(rt, fonts, page, cx)
+        });
+        shell.set_remotes(vec![("vps".into(), peer)], cx);
+        *shell.connection = crate::model::ConnectionState::Offline {
+            reason: "gone".into(),
+        };
+        cx.notify();
+    });
+    fixture.wait("offline-bar");
+    fixture.wait("daemon-select-0");
+    fixture.settle(Duration::from_secs(1));
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.show_toast("Saved", false, cx);
+    });
+    let measured = fixture.measure(Duration::from_millis(300));
+    assert_render_budgets(
+        &measured,
+        &[
+            (View::Shell, 30, ""),
+            (View::Sidebar, 30, ""),
+            (View::OfflineBar, 0, ""),
+        ],
+    );
+    measured.assert_frame_budget(30, "");
+}
+
+#[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+async fn open_right_panel_skips_unrelated_stream_frames(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.record(
+        1,
+        SessionEventKind::PromptSubmitted {
+            text: "Hello".into(),
+        },
+    );
+    fixture.record(
+        2,
+        SessionEventKind::AgentMessageChunk {
+            text: "First ".into(),
+        },
+    );
+    fixture.open_session();
+    fixture.wait("session-agent-2");
+    fixture.wait("session-composer");
+    fixture.activate();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.view.run_until_parked_with_frame();
+        let subscribed = fixture.shell.read_with(&fixture.view, |shell, _| {
+            shell
+                .workspace_shell
+                .sessions
+                .timelines
+                .get(&fixture.session_id)
+                .is_some_and(|timeline| timeline.subscribed)
+        });
+        if subscribed {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the Session did not subscribe");
+        fixture
+            .runtime
+            .block_on(async { tokio::task::yield_now().await });
+    }
+    fixture.settle(Duration::from_secs(1));
+    let toggle = fixture.wait("panel-toggle");
+    fixture
+        .view
+        .simulate_click(toggle.center(), Modifiers::default());
+    fixture.wait("right-panel");
+    fixture.wait("panel-title");
+    fixture.settle(Duration::from_secs(1));
+
+    let measured = emit_and_measure(
+        &mut fixture,
+        3,
+        SessionEventKind::AgentMessageChunk {
+            text: "streamed".into(),
+        },
+    );
+    assert_render_budgets(
+        &measured,
+        &[
+            (View::Shell, 2, "#306"),
+            (View::Sidebar, 2, "#306"),
+            (View::TabBar, 2, "#306"),
+            (View::Session, 2, ""),
+            (View::Composer, 2, "#306"),
+            (View::Field, 2, "#306"),
+            (View::RightPanel, 0, ""),
+            (View::UsageSidebar, 0, ""),
+            (View::UsageTable, 0, ""),
+            (View::Notice, 0, ""),
+            (View::OfflineBar, 0, ""),
+        ],
+    );
+    measured.assert_frame_budget(0, "");
+
+    let measured = emit_and_measure(
+        &mut fixture,
+        4,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({"sessionUpdate":"usage_update","used":323,"size":200_000}),
+        },
+    );
+    assert_render_budgets(
+        &measured,
+        &[
+            (View::Shell, 1, ""),
+            (View::Sidebar, 1, ""),
+            (View::TabBar, 1, ""),
+            (View::Session, 1, ""),
+            (View::Composer, 1, ""),
+            (View::Field, 1, ""),
+            (View::RightPanel, 1, ""),
+            (View::UsageSidebar, 0, ""),
+            (View::UsageTable, 0, ""),
+            (View::Notice, 0, ""),
+            (View::OfflineBar, 0, ""),
+        ],
+    );
+    measured.assert_frame_budget(0, "");
+    fixture.wait("session-context-323-200000");
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, AppContext as _, BoxShadow, Context, Div, Hsla,
+    Animation, AnimationExt as _, AnyElement, BoxShadow, Context, Div, Hsla,
     InteractiveElement as _, IntoElement as _, ParentElement as _, Role,
     StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, list, px,
 };
@@ -14,10 +14,10 @@ use zaino_protocol::{
 };
 
 mod composer;
-mod effective;
 mod island;
 mod motion;
 mod timeline;
+mod views;
 
 use self::motion::{
     ColorTransition, DECK_FAN_DURATION, PERMISSION_BORDER_DURATION, PERMISSION_BUTTONS_DURATION,
@@ -86,7 +86,9 @@ pub(super) fn motion_enabled(window: &gpui::Window, cx: &gpui::App) -> bool {
 
 #[derive(Default)]
 pub(in crate::ui::shell) struct Sessions {
-    timelines: HashMap<String, Timeline>,
+    views: views::Views,
+    pending: Vec<PreparedEvent>,
+    pub(in crate::ui::shell) timelines: HashMap<String, Timeline>,
     answering: HashSet<(String, String)>,
     drafts: HashMap<String, composer::Draft>,
     pub(super) progress_pill: crate::ui::progress_pill::ProgressPillState,
@@ -197,8 +199,6 @@ impl ZainoShell {
                     Ok(Ok(_)) => {
                         sessions.timelines.remove(&id);
                         sessions.drafts.remove(&id);
-                        shell.sidebar_rows.remove(&id);
-                        shell.sidebar_pulses.remove(&id);
                         shell.workspace_shell.model.remove_archived_session(&id);
                         shell.save_workspace_tabs();
                         shell.watch_selected_session(cx);
@@ -227,11 +227,55 @@ impl ZainoShell {
         }
     }
 
-    pub(in crate::ui::shell) fn session_event(
+    pub(in crate::ui::shell) fn queue_session_event(
         &mut self,
-        envelope: PreparedEvent,
+        event: PreparedEvent,
         cx: &mut Context<Self>,
     ) {
+        let visible = self.visible_session_id() == Some(&event.session_id);
+        let sessions = &mut self.workspace_shell.sessions;
+        if visible
+            // The root draws the Thinking overlay before a batched chunk reaches the
+            // timeline, so the chunk that ends a thought takes the direct path.
+            && !sessions
+                .timelines
+                .get(&event.session_id)
+                .is_some_and(|timeline| timeline.thinking)
+            && matches!(
+                event.wire(),
+                Some(SessionEventKind::AgentMessageChunk { .. })
+            )
+            && let Some(view) = &sessions.views.messages
+        {
+            if sessions.pending.is_empty() {
+                gpui::App::notify(cx, view.entity_id());
+            }
+            sessions.pending.push(event);
+        } else {
+            self.flush_session_events(cx);
+            self.session_event(event, cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::ui::shell) fn flush_session_events(&mut self, cx: &mut Context<Self>) {
+        let sessions = &mut self.workspace_shell.sessions;
+        let pending = std::mem::take(&mut sessions.pending);
+        if let Some(first) = pending.first()
+            && pending
+                .iter()
+                .all(|event| event.session_id == first.session_id)
+            && let Some(timeline) = sessions.timelines.get_mut(&first.session_id)
+            && timeline.ingest_chunks(&pending)
+        {
+            return;
+        }
+        for event in pending {
+            self.session_event(event, cx);
+        }
+    }
+
+    fn session_event(&mut self, envelope: PreparedEvent, cx: &mut Context<Self>) {
         let id = envelope.session_id.clone();
         let model = &mut self.workspace_shell.model;
         if let Some(session) = model
@@ -495,7 +539,10 @@ impl ZainoShell {
                 let mut newly_subscribed = false;
                 match result {
                     Ok((session, config)) => {
-                        timeline.config = config;
+                        if timeline.config != config {
+                            timeline.config = config;
+                            timeline.config_revision = timeline.config_revision.wrapping_add(1);
+                        }
                         if initial {
                             // Give offscreen rows an estimate until the virtual list measures them.
                             timeline.list.reset_with_uniform_height(
@@ -562,7 +609,7 @@ impl ZainoShell {
     pub(super) fn render_session_timeline(
         &self,
         session: &SessionDto,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         crate::ui::count_render!(crate::ui::redraw_budget::View::Session);
@@ -614,7 +661,22 @@ impl ZainoShell {
                     )),
             );
             if timeline.thinking {
-                column = column.child(thinking(window, cx));
+                column = column.child(
+                    div()
+                        .relative()
+                        .pb(unit(14.0))
+                        .flex()
+                        .text_size(unit(12.0))
+                        .line_height(gpui::relative(1.5))
+                        .child(div().opacity(0.0).child("Thinking…"))
+                        .child(
+                            self.thinking_bounds
+                                .measure()
+                                .absolute()
+                                .inset_0()
+                                .size_full(),
+                        ),
+                );
             }
         }
         column
@@ -677,11 +739,18 @@ impl ZainoShell {
                     .text_color(colors::TEXT_2.to_hsla())
                     .child(text.clone()),
             ),
-            Content::Agent(text) => div().child(
-                marked("agent", seq)
-                    .line_height(gpui::relative(1.6))
-                    .child(text.clone()),
-            ),
+            Content::Agent(text) => {
+                #[cfg(all(test, debug_assertions))]
+                crate::ui::redraw_budget::MESSAGE_BYTES
+                    .with(|bytes| bytes.set(bytes.get() + text.len()));
+                let line = text.strip_suffix('\n').unwrap_or(text);
+                div().child(
+                    marked("agent", seq)
+                        .line_height(gpui::relative(1.6))
+                        .when(line.is_empty(), |row| row.h(unit(13.0 * 1.6)))
+                        .child(line.to_owned()),
+                )
+            }
             Content::Permission(permission) => {
                 self.render_permission(id, index, seq, permission, shell, &mut render)
             }
@@ -975,12 +1044,15 @@ impl ZainoShell {
             }
         };
         div()
-            .id(("timeline-row", seq))
+            .id(("timeline-row", index))
             .relative()
             .top(unit(8.0 * (1.0 - rise)))
             .opacity(rise)
             .w_full()
-            .pb(unit(14.0))
+            .when(
+                !matches!(&row.content, Content::Agent(text) if text.ends_with('\n')),
+                |row| row.pb(unit(14.0)),
+            )
             .text_size(unit(13.0))
             .line_height(gpui::relative(1.5))
             .text_color(colors::TEXT_BODY.to_hsla())
@@ -1435,64 +1507,100 @@ impl ZainoShell {
     }
 }
 
-struct Thinking {
-    _visibility: gpui::Subscription,
-    _activation: gpui::Subscription,
+#[derive(Default)]
+pub(crate) struct Thinking {
+    observers: Option<Vec<gpui::Subscription>>,
 }
-fn thinking(window: &mut Window, cx: &mut gpui::App) -> AnyElement {
-    // use_state observes its entity from the parent, forwarding every frame.
-    window.with_global_id("thinking-wave".into(), |id, window| {
-        window.with_element_state(id, |state: Option<gpui::Entity<Thinking>>, window| {
-            let wave = state.unwrap_or_else(|| {
-                cx.new(|cx| Thinking {
-                    _visibility: cx.observe_window_visibility(window, |_, _, _, cx| cx.notify()),
-                    _activation: cx.observe_window_activation(window, |_, _, cx| cx.notify()),
-                })
-            });
-            (wave.clone().into_any_element(), wave)
-        })
-    })
+
+impl Thinking {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn ensure_observers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.observers.is_some() {
+            return;
+        }
+        let visibility = cx.observe_window_visibility(window, |_, _, _, cx| cx.notify());
+        let activation = cx.observe_window_activation(window, |_, _, cx| cx.notify());
+        self.observers = Some(vec![visibility, activation]);
+    }
 }
+
 impl gpui::Render for Thinking {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         crate::ui::count_render!(crate::ui::redraw_budget::View::Thinking);
+        self.ensure_observers(window, cx);
         let animate = motion_enabled(window, cx);
         let text = div()
             .id("session-thinking")
             .debug_selector(|| "session-thinking".into())
             .pb(unit(14.0))
             .flex()
+            .line_height(gpui::relative(1.5))
             .text_size(unit(12.0))
             .text_color(colors::ACCENT_TEXT.to_hsla());
         if !animate {
             return text.child("Thinking…").into_any_element();
         }
-        text.children((0_u16..).zip("Thinking…".chars()).map(|(index, letter)| {
-            div().child(letter.to_string()).with_animation(
-                ("thinking-letter", u64::from(index)),
-                Animation::new(Duration::from_millis(1200)).repeat(),
-                move |el, phase| {
-                    let phase = (phase + 1.0 - f32::from(index) * 0.07 / 1.2).fract();
-                    el.opacity(0.3 + 0.7 * (1.0 - (phase * 2.0 - 1.0).abs()))
-                },
-            )
-        }))
+        text.child(div().flex().with_animation(
+            "thinking-wave",
+            Animation::new(Duration::from_millis(1200)).repeat(),
+            move |el, phase| {
+                el.children((0_u16..).zip("Thinking…".chars()).map(|(index, letter)| {
+                    let letter_phase = (phase + 1.0 - f32::from(index) * 0.07 / 1.2).fract();
+                    div()
+                        .child(letter.to_string())
+                        .opacity(0.3 + 0.7 * (1.0 - (letter_phase * 2.0 - 1.0).abs()))
+                }))
+            },
+        ))
         .into_any_element()
     }
 }
+
+impl ZainoShell {
+    pub(in crate::ui::shell) fn render_thinking_overlay(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        // An offline page replaces the cached Session view without rendering it.
+        if self.state.route != crate::model::NavRoute::Workspace || !self.connection.is_connected()
+        {
+            return None;
+        }
+        let id = self.visible_session_id()?;
+        if !self.workspace_shell.sessions.timelines.get(id)?.thinking {
+            return None;
+        }
+        let view = self
+            .thinking
+            .clone()
+            .cached(crate::ui::animation_slot::fill())
+            .into_any_element();
+        let _ = cx;
+        crate::ui::animation_slot::overlay(&self.thinking_bounds, || view)
+    }
+}
+
 #[gpui::test]
 fn thinking_frames_leave_parent_idle(app: &mut gpui::TestAppContext) {
-    struct Host;
+    use gpui::AppContext as _;
+    struct Host {
+        thinking: gpui::Entity<Thinking>,
+    }
     impl gpui::Render for Host {
         fn render(
             &mut self,
-            window: &mut Window,
-            cx: &mut Context<Self>,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
         ) -> impl gpui::IntoElement {
-            div().child(thinking(window, cx))
+            div().child(self.thinking.clone())
         }
     }
-    let (parent, mut view) = app.add_window_view(|_, _| Host);
+    let (parent, mut view) = app.add_window_view(|_, cx| Host {
+        thinking: cx.new(|_| Thinking::new()),
+    });
     let view = &mut view;
     view.update(|window, _| window.activate_window());
     view.run_until_parked_with_frame();

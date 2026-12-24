@@ -86,7 +86,7 @@ pub(crate) fn render_progress_pill(
     pill = pill.children(render_ticket_part(&progress.ticket, fonts, time));
     match &progress.step {
         ProgressView::Step(step) => {
-            if state.active_at(now) {
+            if state.active_at(now) && window.is_visible() {
                 window.request_animation_frame();
             }
             let position_selector =

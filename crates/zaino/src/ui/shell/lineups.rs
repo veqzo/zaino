@@ -3,7 +3,9 @@
 #[cfg(all(test, debug_assertions))]
 mod tests;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,7 +13,8 @@ use futures_util::future::join_all;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
+    WeakEntity, Window, div,
 };
 use zaino_protocol::{
     HarnessKind, LineupActivateParams, LineupAssignmentDto, LineupDto, LineupListResult,
@@ -20,7 +23,7 @@ use zaino_protocol::{
 use crate::assets::{FontFamilies, IconName};
 use crate::daemon_client::{DaemonClient, DaemonClientError};
 use crate::motion::Tween;
-use crate::motion::orb::BOX_WIDTH;
+use crate::motion::orb::{BOX_HEIGHT, BOX_WIDTH};
 use crate::theme::{ColorToken, colors, unit};
 use crate::ui::KeyboardControl as _;
 use crate::ui::components::{icon, surface};
@@ -41,10 +44,10 @@ pub(super) struct Lineups {
     task: Option<gpui::Task<()>>,
     refresh_pending: bool,
     choice: Option<String>,
-    role: Option<String>,
-    highlight: Option<Tween>,
-    orb: Entity<Orb>,
-    orb_bounds: crate::ui::animation_slot::AnimationSlot,
+    pub(super) role: Option<String>,
+    pub(super) highlight: Rc<RefCell<Option<Tween>>>,
+    pub(super) orb: Entity<Orb>,
+    pub(super) orb_bounds: crate::ui::animation_slot::AnimationSlot,
 }
 
 impl Lineups {
@@ -59,7 +62,7 @@ impl Lineups {
             refresh_pending: false,
             choice: None,
             role: None,
-            highlight: None,
+            highlight: Rc::new(RefCell::new(None)),
             orb: cx.new(|_| Orb::new()),
             orb_bounds,
         }
@@ -97,7 +100,7 @@ impl Lineups {
 
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn settle_highlight_for_screenshot(&mut self) {
-        self.highlight = None;
+        *self.highlight.borrow_mut() = None;
     }
 
     pub(super) fn first_error(&self) -> Option<&str> {
@@ -133,7 +136,7 @@ impl Lineups {
         self.refresh_pending = false;
         self.choice = None;
         self.role = None;
-        self.highlight = None;
+        *self.highlight.borrow_mut() = None;
     }
 }
 
@@ -213,15 +216,113 @@ impl ZainoShell {
         }));
         cx.notify();
     }
+}
 
+#[derive(Clone, PartialEq)]
+struct LineupsSnapshot {
+    daemons: Arc<Vec<DaemonLineups>>,
+    choice: Option<String>,
+    role: Option<String>,
+    busy: bool,
+    table_height: Option<f32>,
+    reduce_motion: bool,
+}
+
+pub(super) struct LineupsPage {
+    shell: WeakEntity<ZainoShell>,
+    snapshot: Option<LineupsSnapshot>,
+    highlight: Rc<RefCell<Option<Tween>>>,
+    orb: Entity<Orb>,
+    orb_bounds: crate::ui::animation_slot::AnimationSlot,
+    usage_table: Entity<super::usage::UsageTable>,
+    fonts: FontFamilies,
+    _shell_subscription: Subscription,
+}
+
+fn lineups_snapshot_from(shell: &ZainoShell, reduce_motion: bool) -> LineupsSnapshot {
+    LineupsSnapshot {
+        daemons: shell.lineups.daemons.arc(),
+        choice: shell.lineups.choice.clone(),
+        role: shell.lineups.role.clone(),
+        busy: shell.lineups.busy(),
+        table_height: super::usage::table_height_design(&shell.usage),
+        reduce_motion,
+    }
+}
+
+impl LineupsPage {
+    pub(super) fn new(
+        shell: &Entity<ZainoShell>,
+        fonts: FontFamilies,
+        orb: Entity<Orb>,
+        orb_bounds: crate::ui::animation_slot::AnimationSlot,
+        highlight: Rc<RefCell<Option<Tween>>>,
+        usage_table: Entity<super::usage::UsageTable>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let weak = shell.downgrade();
+        let subscription = cx.observe(shell, |view, shell, cx| {
+            let reduce_motion = cx.reduce_motion();
+            let snapshot = {
+                let shell = shell.read(cx);
+                lineups_snapshot_from(shell, reduce_motion)
+            };
+            view.set_snapshot(snapshot, cx);
+        });
+        Self {
+            shell: weak,
+            snapshot: None,
+            highlight,
+            orb,
+            orb_bounds,
+            usage_table,
+            fonts,
+            _shell_subscription: subscription,
+        }
+    }
+
+    fn set_snapshot(&mut self, snapshot: LineupsSnapshot, cx: &mut Context<Self>) {
+        if self.snapshot.as_ref() != Some(&snapshot) {
+            self.snapshot = Some(snapshot);
+            cx.notify();
+        }
+    }
+}
+
+impl ZainoShell {
     pub(super) fn render_lineups(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
-        now: Instant,
+        _now: Instant,
     ) -> gpui::Div {
+        let _ = cx;
+        div().size_full().child(
+            self.lineups_page
+                .clone()
+                .cached(gpui::StyleRefinement::default().size_full()),
+        )
+    }
+}
+
+impl Render for LineupsPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         crate::ui::count_render!(crate::ui::redraw_budget::View::Lineups);
-        let lineups = &mut self.lineups;
+        self.orb_bounds.age();
+        if self.snapshot.is_none()
+            && let Some(shell) = self.shell.upgrade()
+        {
+            let reduce_motion = cx.reduce_motion();
+            let snapshot = {
+                let shell = shell.read(cx);
+                lineups_snapshot_from(shell, reduce_motion)
+            };
+            self.snapshot = Some(snapshot);
+        }
+        let Some(snapshot) = self.snapshot.clone() else {
+            return div();
+        };
+        let lineups = &snapshot;
         let mut definitions: Vec<&LineupDto> = Vec::new();
         for status in lineups
             .daemons
@@ -252,8 +353,8 @@ impl ZainoShell {
             .or(lineups.choice.as_deref())
             .and_then(|id| definitions.iter().find(|lineup| lineup.id == id).copied())
             .or_else(|| definitions.first().copied());
-        let busy = lineups.task.is_some();
-        let reduce_motion = cx.reduce_motion();
+        let busy = lineups.busy;
+        let reduce_motion = lineups.reduce_motion;
         let motion_now = cx.background_executor().now();
 
         let mut switch = div()
@@ -275,7 +376,8 @@ impl ZainoShell {
                     .then(|| f32::from(u16::try_from(index).unwrap_or(u16::MAX)) * CELL_WIDTH)
             })
         }) {
-            let highlight = lineups.highlight.get_or_insert_with(|| {
+            let mut highlight_state = self.highlight.borrow_mut();
+            let highlight = highlight_state.get_or_insert_with(|| {
                 Tween::settled_at(
                     SWITCH_PADDING + target,
                     HIGHLIGHT_DURATION,
@@ -300,13 +402,14 @@ impl ZainoShell {
                     .bg(colors::BG_SEGMENT.to_hsla()),
             );
         } else {
-            lineups.highlight = None;
+            *self.highlight.borrow_mut() = None;
         }
         for lineup in &definitions {
             let id = lineup.id.as_str();
             let target = id.to_owned();
             let active_cell = active == Some(id);
             let cell_selector = format!("lineup-choice-{id}");
+            let shell = self.shell.clone();
             let button = div()
                 .id(cell_selector.clone())
                 .debug_selector(move || cell_selector.clone())
@@ -330,8 +433,12 @@ impl ZainoShell {
                         .keyboard_control()
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                        .on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.update_lineups(Some(target.clone()), cx);
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            if let Some(shell) = shell.upgrade() {
+                                shell.update(cx, |shell, cx| {
+                                    shell.update_lineups(Some(target.clone()), cx);
+                                });
+                            }
                         }))
                 })
                 .child(lineup.name.clone());
@@ -374,18 +481,16 @@ impl ZainoShell {
                 .role
                 .as_deref()
                 .filter(|role| lineup.roles.contains_key(*role));
-            lineups.orb.update(cx, |orb, cx| {
-                if orb.sync(orb_roles(lineup), selected_role.map(str::to_owned), now) {
+            self.orb.update(cx, |orb, cx| {
+                if orb.sync(
+                    orb_roles(lineup),
+                    selected_role.map(str::to_owned),
+                    motion_now,
+                ) {
                     cx.notify();
                 }
             });
-            body = body.child(Self::render_lineup_card(
-                lineup,
-                selected_role,
-                &lineups.orb_bounds,
-                &self.fonts,
-                cx,
-            ));
+            body = body.child(self.render_lineup_card(lineup, selected_role, cx));
         } else if busy {
             body = body.child("Loading Lineups…");
         } else if lineups.daemons.is_empty() {
@@ -471,8 +576,14 @@ impl ZainoShell {
             })
             .collect::<Vec<_>>();
 
-        if let Some(table) = self.render_usage_table(window, cx, motion_now) {
-            body = body.child(table);
+        if let Some(height) = lineups.table_height {
+            body = body.child(
+                div().w_full().h(unit(height)).child(
+                    self.usage_table
+                        .clone()
+                        .cached(gpui::StyleRefinement::default().size_full()),
+                ),
+            );
         }
         body = body.children(daemon_rows);
 
@@ -491,9 +602,12 @@ impl ZainoShell {
                 .child(body),
         ))
     }
+}
 
+impl ZainoShell {
     pub(super) fn render_lineups_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        if self.state.route != crate::model::NavRoute::Lineups {
+        // An offline page replaces the cached Lineups page without rendering it.
+        if self.state.route != crate::model::NavRoute::Lineups || !self.connection.is_connected() {
             return None;
         }
         let view = self
@@ -505,12 +619,13 @@ impl ZainoShell {
         let _ = cx;
         crate::ui::animation_slot::overlay(&self.lineups.orb_bounds, || view)
     }
+}
 
+impl LineupsPage {
     fn render_lineup_card(
+        &self,
         lineup: &LineupDto,
         selected_role: Option<&str>,
-        orb_bounds: &crate::ui::animation_slot::AnimationSlot,
-        fonts: &FontFamilies,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let roles = sorted_roles(lineup);
@@ -548,6 +663,7 @@ impl ZainoShell {
             let harness_selector = format!("lineup-role-harness-{role}");
             let model_selector = format!("lineup-role-model-{role}");
             let click_role = role.to_owned();
+            let shell = self.shell.clone();
             let tile = div()
                 .debug_selector(move || tile_selector.clone())
                 .size(unit(30.0))
@@ -580,9 +696,13 @@ impl ZainoShell {
                     .cursor_pointer()
                     .when(selected, |row| row.bg(colors::BG_HOVER.to_hsla()))
                     .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.lineups.toggle_role(&click_role);
-                        cx.notify();
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if let Some(shell) = shell.upgrade() {
+                            shell.update(cx, |shell, cx| {
+                                shell.lineups.toggle_role(&click_role);
+                                cx.notify();
+                            });
+                        }
                     }))
                     .child(tile)
                     .child(
@@ -618,7 +738,7 @@ impl ZainoShell {
                         div()
                             .debug_selector(move || model_selector.clone())
                             .flex_none()
-                            .font_family(fonts.mono.clone())
+                            .font_family(self.fonts.mono.clone())
                             .text_size(unit(12.0))
                             .text_color(colors::TEXT_3.to_hsla())
                             .child(model),
@@ -662,10 +782,10 @@ impl ZainoShell {
             .border_l_1()
             .border_color(colors::BORDER_FAINT.to_hsla())
             .child(
-                orb_bounds
+                self.orb_bounds
                     .measure()
                     .w(unit(BOX_WIDTH))
-                    .h(unit(crate::motion::orb::BOX_HEIGHT)),
+                    .h(unit(BOX_HEIGHT)),
             )
             .child(legend);
         surface()

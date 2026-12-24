@@ -8,8 +8,8 @@ use crate::theme::{layout, unit};
 use crate::ui::components::{Button, button, presence};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, Div, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div,
+    Context, Div, Entity, InteractiveElement as _, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -22,10 +22,158 @@ pub(super) struct NoticeKey {
     returning: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Notice {
     key: NoticeKey,
     target: Option<(String, String)>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct UsageNoticeSnapshot {
+    notice: Option<Notice>,
+    live: bool,
+    can_switch: bool,
+    connected: bool,
+}
+
+pub(in crate::ui::shell) struct UsageNotice {
+    shell: WeakEntity<ZainoShell>,
+    snapshot: Option<UsageNoticeSnapshot>,
+    _shell_subscription: Subscription,
+}
+
+fn notice_snapshot_from(shell: &ZainoShell) -> UsageNoticeSnapshot {
+    let current = shell.usage.notice(&shell.lineups);
+    let live = current.is_some();
+    let notice = current.or_else(|| shell.usage.shown_notice.clone());
+    UsageNoticeSnapshot {
+        notice,
+        live,
+        can_switch: live && !shell.lineups.busy(),
+        connected: shell.connection.is_connected(),
+    }
+}
+
+impl UsageNotice {
+    pub(in crate::ui::shell) fn new(shell: &Entity<ZainoShell>, cx: &mut Context<Self>) -> Self {
+        let weak = shell.downgrade();
+        let subscription = cx.observe(shell, |view, shell, cx| {
+            let snapshot = {
+                let shell = shell.read(cx);
+                notice_snapshot_from(shell)
+            };
+            view.set_snapshot(snapshot, cx);
+        });
+        Self {
+            shell: weak,
+            snapshot: None,
+            _shell_subscription: subscription,
+        }
+    }
+
+    fn set_snapshot(&mut self, snapshot: UsageNoticeSnapshot, cx: &mut Context<Self>) {
+        if self.snapshot.as_ref() != Some(&snapshot) {
+            self.snapshot = Some(snapshot);
+            cx.notify();
+        }
+    }
+}
+
+impl Render for UsageNotice {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Notice);
+        if self.snapshot.is_none()
+            && let Some(shell) = self.shell.upgrade()
+        {
+            let snapshot = {
+                let shell = shell.read(cx);
+                notice_snapshot_from(shell)
+            };
+            self.snapshot = Some(snapshot);
+        }
+        let Some(snapshot) = self.snapshot.clone() else {
+            return div();
+        };
+        let Some(notice) = snapshot.notice else {
+            return div();
+        };
+        let label = notice.key.label();
+        let mut row = div()
+            .size_full()
+            .px(unit(16.))
+            .flex()
+            .items_center()
+            .gap(unit(10.))
+            .border_b_1()
+            .border_color(colors::NOTICE_BORDER.to_hsla())
+            .bg(colors::NOTICE_BG.to_hsla())
+            .when(!snapshot.connected, |row| {
+                row.rounded_t(unit(layout::PANEL_RADIUS - 1.))
+            })
+            .text_size(unit(12.))
+            .child(
+                div()
+                    .debug_selector(|| "usage-badge".into())
+                    .flex_none()
+                    .px(unit(8.))
+                    .py(unit(1.))
+                    .rounded(unit(6.))
+                    .bg(colors::BADGE_BG.to_hsla())
+                    .text_color(colors::BADGE_FG.to_hsla())
+                    .text_size(unit(11.))
+                    .child("Usage limit"),
+            )
+            .child(div().flex_1().min_w(unit(0.)).truncate().child(label));
+        if let Some((id, target)) = notice.target.clone() {
+            let key = notice.key.clone();
+            let shell = self.shell.clone();
+            let text = if notice.key.returning {
+                "Switch back"
+            } else {
+                "Switch"
+            };
+            row = row
+                .child(div().text_color(colors::TEXT_2.to_hsla()).child(target))
+                .child(
+                    button("usage-switch", Button::Bordered, true, window, cx)
+                        .debug_selector(|| "usage-switch".into())
+                        .h(unit(26.))
+                        .px(unit(10.))
+                        .rounded(unit(8.))
+                        .child(text)
+                        .when(snapshot.can_switch, |button| {
+                            button.on_click(cx.listener(move |_, _, _, cx| {
+                                if let Some(shell) = shell.upgrade() {
+                                    shell.update(cx, |shell, cx| {
+                                        shell.confirm_suggestion(&key, &id, cx);
+                                        cx.notify();
+                                    });
+                                }
+                            }))
+                        }),
+                );
+        }
+        let dismiss_key = notice.key;
+        let dismiss_shell = self.shell.clone();
+        row.child(
+            button("usage-dismiss", Button::Quiet, true, window, cx)
+                .debug_selector(|| "usage-dismiss".into())
+                .size(unit(24.))
+                .px(unit(0.))
+                .rounded(unit(6.))
+                .child("×")
+                .when(snapshot.live, |button| {
+                    button.on_click(cx.listener(move |_, _, _, cx| {
+                        if let Some(shell) = dismiss_shell.upgrade() {
+                            shell.update(cx, |shell, cx| {
+                                shell.dismiss_suggestion(&dismiss_key);
+                                cx.notify();
+                            });
+                        }
+                    }))
+                }),
+        )
+    }
 }
 
 pub(super) struct LastSwitch {
@@ -176,73 +324,7 @@ impl ZainoShell {
         if !live && progress <= 0. {
             self.usage.shown_notice = None;
         }
-        let notice = self.usage.shown_notice.clone()?;
-        let label = notice.key.label();
-        let mut row = div()
-            .h(unit(40.))
-            .flex_none()
-            .px(unit(16.))
-            .flex()
-            .items_center()
-            .gap(unit(10.))
-            .border_b_1()
-            .border_color(colors::NOTICE_BORDER.to_hsla())
-            .bg(colors::NOTICE_BG.to_hsla())
-            .when(!self.connection.is_connected(), |row| {
-                row.rounded_t(unit(layout::PANEL_RADIUS - 1.))
-            })
-            .text_size(unit(12.))
-            .child(
-                div()
-                    .debug_selector(|| "usage-badge".into())
-                    .flex_none()
-                    .px(unit(8.))
-                    .py(unit(1.))
-                    .rounded(unit(6.))
-                    .bg(colors::BADGE_BG.to_hsla())
-                    .text_color(colors::BADGE_FG.to_hsla())
-                    .text_size(unit(11.))
-                    .child("Usage limit"),
-            )
-            .child(div().flex_1().min_w(unit(0.)).truncate().child(label));
-        if let Some((id, target)) = notice.target {
-            let key = notice.key.clone();
-            let text = if key.returning {
-                "Switch back"
-            } else {
-                "Switch"
-            };
-            row = row
-                .child(div().text_color(colors::TEXT_2.to_hsla()).child(target))
-                .child(
-                    button("usage-switch", Button::Bordered, true, window, cx)
-                        .debug_selector(|| "usage-switch".into())
-                        .h(unit(26.))
-                        .px(unit(10.))
-                        .rounded(unit(8.))
-                        .child(text)
-                        .when(live && !self.lineups.busy(), |button| {
-                            button.on_click(cx.listener(move |shell, _, _, cx| {
-                                shell.confirm_suggestion(&key, &id, cx);
-                            }))
-                        }),
-                );
-        }
-        let row = row.child(
-            button("usage-dismiss", Button::Quiet, true, window, cx)
-                .debug_selector(|| "usage-dismiss".into())
-                .size(unit(24.))
-                .px(unit(0.))
-                .rounded(unit(6.))
-                .child("×")
-                .when(live, |button| {
-                    button.on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.dismiss_suggestion(&notice.key);
-                        cx.notify();
-                    }))
-                }),
-        );
-        crate::ui::count_render!(crate::ui::redraw_budget::View::Notice);
+        let _ = self.usage.shown_notice.as_ref()?;
         Some(
             div()
                 .debug_selector(|| "usage-notice".into())
@@ -250,7 +332,13 @@ impl ZainoShell {
                 .flex_none()
                 .h(unit(40. * progress))
                 .overflow_hidden()
-                .child(row),
+                .child(
+                    div().w_full().h(unit(40.0)).child(
+                        self.usage_notice
+                            .clone()
+                            .cached(gpui::StyleRefinement::default().size_full()),
+                    ),
+                ),
         )
     }
 

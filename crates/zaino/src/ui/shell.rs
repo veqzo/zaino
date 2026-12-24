@@ -157,7 +157,13 @@ pub struct ZainoShell {
     sidebar_model: crate::model::shared::Shared<SidebarModel>,
     sidebar: gpui::Entity<Sidebar>,
     lineups: lineups::Lineups,
+    lineups_page: gpui::Entity<lineups::LineupsPage>,
     usage: usage::UsageView,
+    usage_sidebar: gpui::Entity<usage::UsageSidebar>,
+    usage_pin_trigger: gpui::FocusHandle,
+    usage_notice: gpui::Entity<usage::UsageNotice>,
+    offline_bar_view: gpui::Entity<daemons::OfflineBar>,
+    right_panel: gpui::Entity<workspaces::RightPanel>,
     connection: crate::model::shared::Shared<ConnectionState>,
     client: Option<Arc<dyn DaemonClient>>,
     managed_daemon: Option<ManagedDaemonProcess>,
@@ -264,7 +270,8 @@ impl ZainoShell {
         let animation_generation = Rc::new(Cell::new(1_u64));
         let slot = || AnimationSlot::new(wake_id).with_generation(Rc::clone(&animation_generation));
         let messages_generation = Rc::new(Cell::new(1_u64));
-        let orb_bounds = slot();
+        // The Lineups page is cached, so it ages this slot itself.
+        let orb_bounds = AnimationSlot::new(wake_id);
         let thinking_bounds = slot().with_generation(Rc::clone(&messages_generation));
         let wave_bounds = slot();
         let pixel_bar_bounds = slot();
@@ -308,6 +315,27 @@ impl ZainoShell {
                 wake_id,
             )
         });
+        let shell_entity = cx.entity();
+        let lineups = lineups::Lineups::new(cx, orb_bounds);
+        let usage_table = cx.new(|cx| usage::UsageTable::new(&shell_entity, fonts.clone(), cx));
+        let usage_pin_trigger = cx.focus_handle().tab_stop(true);
+        let usage_sidebar =
+            cx.new(|cx| usage::UsageSidebar::new(&shell_entity, usage_pin_trigger.clone(), cx));
+        let usage_notice = cx.new(|cx| usage::UsageNotice::new(&shell_entity, cx));
+        let lineups_page = cx.new(|cx| {
+            lineups::LineupsPage::new(
+                &shell_entity,
+                fonts.clone(),
+                lineups.orb.clone(),
+                lineups.orb_bounds.clone(),
+                lineups.highlight.clone(),
+                usage_table.clone(),
+                cx,
+            )
+        });
+        let offline_bar_view = cx.new(|cx| daemons::OfflineBar::new(&shell_entity, cx));
+        let right_panel =
+            cx.new(|cx| workspaces::RightPanel::new(&shell_entity, fonts.clone(), cx));
         let mut shell = Self {
             tokio_rt,
             fonts,
@@ -323,8 +351,14 @@ impl ZainoShell {
             workspace_shell: workspaces::WorkspaceShell::default(),
             sidebar_model: crate::model::shared::Shared::default(),
             sidebar,
-            lineups: lineups::Lineups::new(cx, orb_bounds),
+            lineups,
+            lineups_page,
             usage: usage::UsageView::default(),
+            usage_sidebar,
+            usage_pin_trigger,
+            usage_notice,
+            offline_bar_view,
+            right_panel,
             connection: crate::model::shared::Shared::default(),
             client: None,
             managed_daemon: None,
@@ -662,7 +696,9 @@ impl ZainoShell {
                                     _ => {}
                                 }
                             }
-                            cx.notify();
+                            if !matches!(notification, DaemonNotification::UsageChanged) {
+                                cx.notify();
+                            }
                         });
                         if updated.is_err() {
                             break;
@@ -1673,11 +1709,6 @@ impl ZainoShell {
 
         let lineups_visible = self.state.route == NavRoute::Lineups;
         self.lineups.set_page_visible(lineups_visible, cx);
-        self.usage.set_page_visible(
-            lineups_visible,
-            cx.background_executor().now(),
-            cx.reduce_motion(),
-        );
         let title_bar = TitleBar::new(window, cx);
         let new_session_active = self.state.route == NavRoute::Workspace
             && self.workspace_shell.model.active() == Some(&Tab::NewSession);

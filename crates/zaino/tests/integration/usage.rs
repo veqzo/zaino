@@ -541,3 +541,179 @@ async fn lineups_usage_table_shows_account_under_harness_name(app: &mut TestAppC
         |view| view.drawn_bounds("usage-table-agy-account").is_none(),
     );
 }
+
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+fn click_notice_button(
+    view: &mut VisualTestContext,
+    rt: &Runtime,
+    page: &str,
+    selector: &'static str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        click(view, selector);
+        settle_notice(view);
+        if view.drawn_bounds("usage-notice").is_none() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{page}: {selector} did not close the notice"
+        );
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        view.run_until_parked_with_frame();
+    }
+}
+
+async fn check_notice_buttons_on_page(app: &mut TestAppContext, page: &str) {
+    let rt = runtime();
+    let client = Arc::new(MockDaemonClient::new());
+    let mut day = lineup("day", HarnessKind::Claude);
+    day.fallback = Some("alternate".into());
+    day.thresholds = BTreeMap::from([(
+        "claude".into(),
+        BTreeMap::from([("five_hour".into(), 70), ("seven_day".into(), 90)]),
+    )]);
+    client.set_lineups(
+        LineupListResult {
+            active_id: Some(day.id.clone()),
+            machine: None,
+            lineups: vec![day, lineup("alternate", HarnessKind::Agy)],
+        },
+        None,
+    );
+    client.set_usage(fixture(HarnessKind::Claude, 75.0, 1.0, RESET - 100));
+    let workspace = rt
+        .block_on(client.workspace_add(zaino_protocol::WorkspaceAddParams {
+            path: "/work/project".into(),
+            confirmed_common_dir: None,
+        }))
+        .expect("workspace")
+        .workspace;
+    let workspace_id = workspace.id;
+    let session = rt
+        .block_on(client.session_create(zaino_protocol::SessionCreateParams {
+            workspace_id: workspace_id.clone(),
+            title: Some("Review changes".into()),
+            harness: HarnessKind::Claude.as_str().to_owned(),
+            role: None,
+            model: None,
+        }))
+        .expect("session")
+        .session;
+    let mut view = start(app, &rt, &client).await;
+    let view = &mut view;
+    match page {
+        "Session" => {
+            let selector: &'static str = format!("session-{}", session.id).leak();
+            wait_for(view, &rt, "session row did not render", |view| {
+                view.drawn_bounds(selector).is_some()
+            });
+            let row = view.drawn_bounds(selector).expect("session row");
+            view.simulate_click(row.center(), Modifiers::default());
+            wait_for(view, &rt, "session page did not open", |view| {
+                view.drawn_bounds("session-composer").is_some()
+            });
+        }
+        "New session" => {
+            let selector: &'static str = format!("workspace-{workspace_id}").leak();
+            wait_for(view, &rt, "workspace row did not render", |view| {
+                view.drawn_bounds(selector).is_some()
+            });
+            click(view, "new-session-tab");
+            wait_for(view, &rt, "New session page did not open", |view| {
+                view.drawn_bounds("new-session-column").is_some()
+            });
+        }
+        "Lineups" => {
+            click(view, "nav-lineups");
+            wait_for(view, &rt, "Lineups page did not open", |view| {
+                view.drawn_bounds("lineup-page").is_some()
+            });
+        }
+        "Agent config" => {
+            click(view, "nav-agent-config");
+            wait_for(view, &rt, "Agent config page did not open", |view| {
+                view.drawn_bounds("agent-config-files").is_some()
+            });
+        }
+        "Effective" => {
+            click(view, "nav-agent-config");
+            click(view, "agent-config-effective");
+            wait_for(view, &rt, "Effective page did not open", |view| {
+                view.drawn_bounds("effective-controls").is_some()
+            });
+        }
+        "Skill packages" => {
+            click(view, "nav-skill-packages");
+            wait_for(view, &rt, "Skill packages page did not open", |view| {
+                view.drawn_bounds("packages-empty").is_some()
+            });
+        }
+        "Settings" => {
+            click(view, "nav-settings");
+            wait_for(view, &rt, "Settings page did not open", |view| {
+                view.drawn_bounds("settings-panel").is_some()
+            });
+        }
+        _ => unreachable!("unknown page"),
+    }
+    wait_for(
+        view,
+        &rt,
+        &format!("{page}: notice did not appear"),
+        notice_open,
+    );
+    click_notice_button(view, &rt, page, "usage-switch");
+    assert_eq!(
+        client
+            .lineup_list()
+            .await
+            .expect("Lineups")
+            .active_id
+            .as_deref(),
+        Some("alternate"),
+        "{page}: Switch did not change the lineup"
+    );
+    client.set_usage(fixture(HarnessKind::Claude, 0.0, 1.0, RESET));
+    wait_for(
+        view,
+        &rt,
+        &format!("{page}: return offer did not appear"),
+        notice_open,
+    );
+    click_notice_button(view, &rt, page, "usage-switch");
+    assert_eq!(
+        client
+            .lineup_list()
+            .await
+            .expect("Lineups")
+            .active_id
+            .as_deref(),
+        Some("day"),
+        "{page}: Switch back did not change the lineup"
+    );
+    client.set_usage(fixture(HarnessKind::Claude, 75.0, 1.0, RESET - 100));
+    wait_for(
+        view,
+        &rt,
+        &format!("{page}: notice did not reappear for dismissal"),
+        notice_open,
+    );
+    click_notice_button(view, &rt, page, "usage-dismiss");
+}
+
+#[gpui::test]
+async fn notice_switch_and_dismiss_work_on_each_page(app: &mut TestAppContext) {
+    for page in [
+        "Session",
+        "New session",
+        "Lineups",
+        "Agent config",
+        "Effective",
+        "Skill packages",
+        "Settings",
+    ] {
+        check_notice_buttons_on_page(app, page).await;
+    }
+}

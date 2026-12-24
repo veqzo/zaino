@@ -5,11 +5,84 @@ use crate::{
     theme::{layout, unit},
     ui::components::{Button, button},
 };
-use gpui::{Entity, WeakEntity};
+use gpui::{Context, Entity, Render, Subscription, WeakEntity, Window};
+use std::sync::Arc;
 
 pub(crate) struct Connections {
     rows: Vec<(String, WeakEntity<ZainoShell>)>,
+    sources: Vec<Option<Entity<Arc<ConnectionState>>>>,
     selected: usize,
+}
+
+#[derive(Clone, PartialEq)]
+struct OfflineBarSnapshot {
+    connections: Entity<Connections>,
+    height: f32,
+}
+
+pub(crate) struct OfflineBar {
+    shell: WeakEntity<ZainoShell>,
+    snapshot: Option<OfflineBarSnapshot>,
+    _shell_subscription: Subscription,
+}
+
+fn offline_snapshot_from(shell: &ZainoShell, cx: &gpui::App) -> Option<OfflineBarSnapshot> {
+    let connections = shell.settings_page.read(cx).connections.clone()?;
+    let height = connections.read(cx).bar_height_design(cx);
+    Some(OfflineBarSnapshot {
+        connections,
+        height,
+    })
+}
+
+impl OfflineBar {
+    pub(super) fn new(shell: &Entity<ZainoShell>, cx: &mut Context<Self>) -> Self {
+        let weak = shell.downgrade();
+        let subscription = cx.observe(shell, |view, shell, cx| {
+            let snapshot = {
+                let shell = shell.read(cx);
+                offline_snapshot_from(shell, cx)
+            };
+            view.set_snapshot(snapshot, cx);
+        });
+        Self {
+            shell: weak,
+            snapshot: None,
+            _shell_subscription: subscription,
+        }
+    }
+
+    fn set_snapshot(&mut self, snapshot: Option<OfflineBarSnapshot>, cx: &mut Context<Self>) {
+        if self.snapshot != snapshot {
+            self.snapshot = snapshot;
+            cx.notify();
+        }
+    }
+}
+
+impl Render for OfflineBar {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::OfflineBar);
+        if self.snapshot.is_none()
+            && let Some(shell) = self.shell.upgrade()
+        {
+            let snapshot = {
+                let shell = shell.read(cx);
+                offline_snapshot_from(shell, cx)
+            };
+            self.snapshot = snapshot;
+        }
+        let Some(snapshot) = self.snapshot.clone() else {
+            return div();
+        };
+        div()
+            .debug_selector(|| "offline-bar".into())
+            .size_full()
+            .p(unit(6.0))
+            .border_b_1()
+            .border_color(colors::BORDER_FAINT.to_hsla())
+            .child(snapshot.connections)
+    }
 }
 
 impl ZainoShell {
@@ -27,15 +100,15 @@ impl ZainoShell {
     }
 
     /// The Daemon list above an offline page, inset so it follows the rounded main panel.
-    pub(super) fn offline_bar(&self, cx: &Context<Self>) -> Option<gpui::Div> {
-        let connections = self.settings_page.read(cx).connections.clone()?;
+    pub(super) fn offline_bar(&mut self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        self.settings_page.read(cx).connections.as_ref()?;
+        let height = self.offline_bar_view.read(cx).snapshot.as_ref()?.height;
         Some(
-            div()
-                .flex_none()
-                .p(unit(6.0))
-                .border_b_1()
-                .border_color(colors::BORDER_FAINT.to_hsla())
-                .child(connections),
+            div().w_full().flex_none().h(unit(height)).child(
+                self.offline_bar_view
+                    .clone()
+                    .cached(gpui::StyleRefinement::default().size_full()),
+            ),
         )
     }
 
@@ -75,6 +148,7 @@ impl ZainoShell {
     ) {
         let mut rows = vec![("Local".into(), cx.weak_entity())];
         let mut pages = vec![self.settings_page.clone()];
+        let mut sources = vec![self.connection.entity.clone()];
         let daemon_count = remotes.len() + 1;
         self.daemon_count = daemon_count;
         for (label, peer) in remotes {
@@ -85,24 +159,18 @@ impl ZainoShell {
             });
             rows.push((label, peer.downgrade()));
             pages.push(peer.read(cx).settings_page.clone());
+            sources.push(peer.read(cx).connection.entity.clone());
             self.remotes.push(peer);
         }
-        let sources = self
-            .connection
-            .entity
-            .iter()
-            .chain(
-                self.remotes
-                    .iter()
-                    .filter_map(|peer| peer.read(cx).connection.entity.as_ref()),
-            )
-            .cloned()
-            .collect::<Vec<_>>();
         let connections = cx.new(|cx| {
-            for source in sources {
-                cx.observe(&source, |_, _, cx| cx.notify()).detach();
+            for source in sources.iter().flatten() {
+                cx.observe(source, |_, _, cx| cx.notify()).detach();
             }
-            Connections { rows, selected: 0 }
+            Connections {
+                rows,
+                sources,
+                selected: 0,
+            }
         });
         for page in &pages {
             page.update(cx, |page, cx| {
@@ -114,6 +182,23 @@ impl ZainoShell {
 }
 
 impl Connections {
+    fn bar_height_design(&self, cx: &gpui::App) -> f32 {
+        let mut height = 13.0;
+        for source in &self.sources {
+            let has_button = source.as_ref().is_some_and(|source| {
+                let state = source.read(cx);
+                state.is_offline() || state.is_connected()
+            });
+            height += if has_button { 42.0 } else { 31.5 };
+        }
+        let count = self.rows.len();
+        if count > 1 {
+            let gaps = u16::try_from(count.saturating_sub(1)).unwrap_or(u16::MAX);
+            height += 4.0 * f32::from(gaps);
+        }
+        height
+    }
+
     pub(crate) fn connected_settings(&self, cx: &gpui::App) -> Vec<(String, Entity<SettingsPage>)> {
         self.rows
             .iter()

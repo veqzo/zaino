@@ -19,6 +19,10 @@ use crate::model::workspaces::DaemonId;
 #[derive(Default)]
 struct ApprovalRefresh {
     timer: Option<gpui::Task<()>>,
+    #[cfg(test)]
+    renders: usize,
+    #[cfg(test)]
+    requests: usize,
     busy: bool,
 }
 
@@ -349,20 +353,6 @@ impl SettingsPage {
         }
     }
 
-    // Only rendering an open review schedules another read. Hidden pages stop polling.
-    fn schedule_approval_refresh(&mut self, cx: &mut Context<Self>) {
-        if self.scripts.is_some()
-            && self.client.is_some()
-            && !self.approval_refresh.busy
-            && self.approval_refresh.timer.is_none()
-        {
-            self.approval_refresh.timer = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(5)).await;
-                drop(this.update(cx, |page, cx| page.review_scripts(None, cx)));
-            }));
-        }
-    }
-
     fn review_scripts(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         if self.approval_refresh.busy {
             return;
@@ -371,8 +361,11 @@ impl SettingsPage {
             return;
         };
         let target = client.clone();
-        self.approval_refresh.timer = None;
         self.approval_refresh.busy = true;
+        #[cfg(test)]
+        {
+            self.approval_refresh.requests += 1;
+        }
         let task = self.rt.spawn(async move {
             let response = target.approve(id.iter().cloned().collect()).await;
             if id.is_some() && response.is_err() {
@@ -393,20 +386,21 @@ impl SettingsPage {
                     return;
                 }
                 page.approval_refresh.busy = false;
-                let failed = if let Ok((Ok(response), rejected)) = result {
-                    page.scripts = Some(response.pending_approvals);
-                    rejected
+                let (pending, failed) = if let Ok((Ok(response), rejected)) = result {
+                    (Some(response.pending_approvals), rejected)
                 } else {
-                    page.scripts = None;
-                    true
+                    (None, true)
                 };
+                if page.scripts != pending {
+                    page.scripts = pending;
+                    cx.notify();
+                }
                 if failed {
                     cx.emit(SettingsEvent::Toast {
                         text: "Cannot confirm approvals. Review the pending entries again.".into(),
                         is_error: true,
                     });
                 }
-                cx.notify();
             }));
         })
         .detach();
@@ -1094,6 +1088,60 @@ mod tests {
 
     use super::*;
     use crate::model::settings::CLIENT_SETTINGS_FILE;
+
+    fn approval_poll_counts(app: &mut TestAppContext, hide: bool) -> (usize, usize) {
+        let executor = app.executor();
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        page.update(view, |page, cx| {
+            page.client = Some(Arc::new(crate::daemon_client::MockDaemonClient::new()));
+            cx.notify();
+        });
+        view.run_until_parked();
+        executor.advance_clock(Duration::from_secs(5));
+        view.run_until_parked();
+        page.update(view, |page, cx| {
+            assert_eq!(page.approval_refresh.requests, 0, "closed review");
+            page.scripts = Some(Vec::new());
+            cx.notify();
+        });
+        view.run_until_parked();
+        if hide {
+            view.update(|window, cx| {
+                window.replace_root(cx, |_, _| gpui::Empty);
+            });
+            view.run_until_parked();
+        }
+        let before = page.read_with(view, |page, _| page.approval_refresh.renders);
+        for _ in 0..3 {
+            executor.advance_clock(Duration::from_secs(5));
+            view.run_until_parked();
+            rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+            view.run_until_parked();
+        }
+        page.read_with(view, |page, _| {
+            assert!(!page.approval_refresh.busy);
+            (
+                page.approval_refresh.requests,
+                page.approval_refresh.renders - before,
+            )
+        })
+    }
+
+    #[gpui::test]
+    fn unchanged_approval_polls_do_not_render(app: &mut TestAppContext) {
+        assert_eq!(approval_poll_counts(app, false), (3, 0));
+    }
+
+    #[gpui::test]
+    fn hidden_settings_stop_approval_polls(app: &mut TestAppContext) {
+        assert_eq!(approval_poll_counts(app, true), (0, 0));
+    }
 
     #[gpui::test]
     fn local_motion_change_preserves_remote_editor(app: &mut TestAppContext) {

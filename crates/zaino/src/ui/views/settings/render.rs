@@ -4,7 +4,34 @@ use crate::{theme::unit, ui::components::card};
 
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.schedule_approval_refresh(cx);
+        #[cfg(test)]
+        {
+            self.approval_refresh.renders += 1;
+        }
+        if self.scripts.is_some() && self.client.is_some() && self.approval_refresh.timer.is_none()
+        {
+            // CLI approvals have no Daemon notification. Check the always-present
+            // Machine field because the shell keeps hidden Settings pages alive.
+            let page = cx.weak_entity();
+            self.approval_refresh.timer = Some(window.spawn(cx, async move |cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    let active = cx.update(|window, cx| {
+                        page.update(cx, |page, cx| {
+                            if page.scripts.is_none() || !page.focus.machine.is_rendered(window) {
+                                page.approval_refresh.timer = None;
+                                return false;
+                            }
+                            page.review_scripts(None, cx);
+                            true
+                        })
+                    });
+                    if !matches!(active, Ok(Ok(true))) {
+                        break;
+                    }
+                }
+            }));
+        }
         let content = crate::ui::scrollbar::scrolled(
             "settings-scroll",
             div()

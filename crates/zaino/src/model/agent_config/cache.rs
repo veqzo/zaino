@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
+use super::PreviewKind;
 use super::frontmatter::{FrontmatterView, parse_frontmatter};
-use super::markdown::{MarkdownDoc, parse_markdown};
+use super::markdown::{MarkdownDoc, parse_markdown, parse_plain_text};
 
 /// Fully parsed file content: ordered frontmatter and safe Markdown blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +31,30 @@ pub fn parse_file(content: &str) -> ParsedFile {
         frontmatter: parsed.view,
         body: parsed.body,
         markdown,
+    }
+}
+
+/// Parses file content according to the preview kind chosen from `path`.
+///
+/// TOML files keep their raw lines and indentation instead of going through the Markdown parser.
+#[must_use]
+pub fn parse_file_for_path(path: &str, content: &str) -> ParsedFile {
+    match PreviewKind::for_path(path) {
+        PreviewKind::Markdown => parse_file(content),
+        PreviewKind::PlainText => ParsedFile {
+            frontmatter: FrontmatterView::default(),
+            body: content.to_owned(),
+            markdown: parse_plain_text(content),
+        },
+    }
+}
+
+/// Returns the cache key for a Store file, namespaced by preview kind.
+#[must_use]
+pub fn preview_hash(path: &str, content: &str) -> String {
+    match PreviewKind::for_path(path) {
+        PreviewKind::Markdown => content_hash(content),
+        PreviewKind::PlainText => content_hash(&format!("plain\0{content}")),
     }
 }
 
@@ -60,6 +85,17 @@ impl ParseCache {
             return Arc::clone(parsed);
         }
         let parsed = Arc::new(parse_file(content));
+        drop(self.entries.insert(key, Arc::clone(&parsed)));
+        parsed
+    }
+
+    /// Returns the parsed file for `path` and `content`, parsing and caching it on the first request.
+    pub fn get_or_parse_for_path(&mut self, path: &str, content: &str) -> Arc<ParsedFile> {
+        let key = preview_hash(path, content);
+        if let Some(parsed) = self.entries.get(&key) {
+            return Arc::clone(parsed);
+        }
+        let parsed = Arc::new(parse_file_for_path(path, content));
         drop(self.entries.insert(key, Arc::clone(&parsed)));
         parsed
     }

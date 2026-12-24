@@ -78,10 +78,23 @@ impl SessionDiskStore {
         let log_path = dir.join("events.jsonl");
         let mut line = serde_json::to_string(envelope).map_err(std::io::Error::other)?;
         line.push('\n');
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        // The log holds Harness stderr, so only the user can read it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(log_path)?;
+        // An older Daemon created logs with the default mode.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if file.metadata()?.permissions().mode() & 0o777 != 0o600 {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+        }
         file.write_all(line.as_bytes())?;
         file.flush()?;
         Ok(())
@@ -212,6 +225,34 @@ fn load_events_jsonl(path: &Path) -> std::io::Result<Vec<SessionEventEnvelope>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn event_log_is_user_only() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir()?;
+        let store = SessionDiskStore::new(dir.path());
+        let envelope = SessionEventEnvelope {
+            session_id: "sess-1".to_owned(),
+            seq: 1,
+            timestamp_ms: 1,
+            event: SessionEventKind::StateChanged {
+                state: SessionStateKind::Idle,
+                reason: None,
+                error: None,
+            },
+        };
+        let path = dir.path().join("sessions/sess-1/events.jsonl");
+        store.append_event("sess-1", &envelope)?;
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        let before = fs::read_to_string(&path)?;
+        store.append_event("sess-1", &envelope)?;
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        assert!(fs::read_to_string(&path)?.starts_with(&before));
+        Ok(())
+    }
 
     #[test]
     fn session_dto_omits_false_policy_rules_unenforced_and_meta_parses_without_it()

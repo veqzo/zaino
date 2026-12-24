@@ -16,6 +16,12 @@ use crate::daemon_client::{DaemonClient, DaemonClientError, RtkAction};
 use crate::model::settings::UiScale;
 use crate::model::workspaces::DaemonId;
 
+#[derive(Default)]
+struct ApprovalRefresh {
+    timer: Option<gpui::Task<()>>,
+    busy: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingWorkspaceConfirm {
     daemon: DaemonId,
@@ -159,6 +165,7 @@ pub(crate) struct SettingsPage {
     workspace_add_seq: u64,
     workspace_add_busy: bool,
     workspace_confirm: Option<PendingWorkspaceConfirm>,
+    approval_refresh: ApprovalRefresh,
     scripts: Option<Vec<zaino_protocol::PendingApproval>>,
     rtk: RtkView,
     rtk_status: Option<tokio::task::AbortHandle>,
@@ -257,6 +264,7 @@ impl SettingsPage {
             workspace_add_busy: false,
             workspace_confirm: None,
             rtk: RtkView::Pending("Disconnected"),
+            approval_refresh: ApprovalRefresh::default(),
             scripts: None,
             rtk_status: None,
             save_queue: ClientSaveQueue::default(),
@@ -314,6 +322,8 @@ impl SettingsPage {
 
     /// Connects the page to the Daemon and loads its values.
     pub fn connect(&mut self, client: Arc<dyn DaemonClient>, cx: &mut Context<Self>) {
+        self.approval_refresh.timer = None;
+        self.approval_refresh.busy = false;
         self.scripts = None;
         self.workspace_confirm = None;
         self.workspace_add_busy = false;
@@ -339,12 +349,39 @@ impl SettingsPage {
         }
     }
 
-    fn review_scripts(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+    // Only rendering an open review schedules another read. Hidden pages stop polling.
+    fn schedule_approval_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.scripts.is_some()
+            && self.client.is_some()
+            && !self.approval_refresh.busy
+            && self.approval_refresh.timer.is_none()
+        {
+            self.approval_refresh.timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                drop(this.update(cx, |page, cx| page.review_scripts(None, cx)));
+            }));
+        }
+    }
+
+    fn review_scripts(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.approval_refresh.busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
         let target = client.clone();
-        let task = self.rt.spawn(async move { target.approve(ids).await });
+        self.approval_refresh.timer = None;
+        self.approval_refresh.busy = true;
+        let task = self.rt.spawn(async move {
+            let response = target.approve(id.iter().cloned().collect()).await;
+            if id.is_some() && response.is_err() {
+                // A stale ID must never be retried with its replacement.
+                (target.approve(Vec::new()).await, true)
+            } else {
+                (response, false)
+            }
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             drop(this.update(cx, |page, cx| {
@@ -355,17 +392,17 @@ impl SettingsPage {
                 {
                     return;
                 }
-                if let Ok(Ok(response)) = result {
-                    page.scripts = Some(
-                        response
-                            .pending_approvals
-                            .into_iter()
-                            .filter(|p| p.harness == "workspace")
-                            .collect(),
-                    );
+                page.approval_refresh.busy = false;
+                let failed = if let Ok((Ok(response), rejected)) = result {
+                    page.scripts = Some(response.pending_approvals);
+                    rejected
                 } else {
+                    page.scripts = None;
+                    true
+                };
+                if failed {
                     cx.emit(SettingsEvent::Toast {
-                        text: "Cannot update script approvals. Refresh and retry.".into(),
+                        text: "Cannot confirm approvals. Review the pending entries again.".into(),
                         is_error: true,
                     });
                 }
@@ -1281,6 +1318,7 @@ mod tests {
                 workspace_add_busy: false,
                 workspace_confirm: None,
                 rtk: RtkView::Pending("Disconnected"),
+                approval_refresh: ApprovalRefresh::default(),
                 scripts: None,
                 rtk_status: None,
                 save_queue: ClientSaveQueue::default(),
@@ -1353,6 +1391,7 @@ mod tests {
                 workspace_add_busy: false,
                 workspace_confirm: None,
                 rtk: RtkView::Pending("Disconnected"),
+                approval_refresh: ApprovalRefresh::default(),
                 scripts: None,
                 rtk_status: None,
                 save_queue: ClientSaveQueue::default(),
@@ -2040,6 +2079,91 @@ mod tests {
             view.debug_bounds("settings-script-path-warning-3")
                 .is_some(),
             "`bash check.sh` runs a checkout-relative script and should show a warning"
+        );
+    }
+
+    #[gpui::test]
+    fn native_approvals_refresh_after_replacement_and_cli_approval(app: &mut TestAppContext) {
+        use zaino_protocol::ApprovalKind;
+        let executor = app.executor();
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let client = Arc::new(crate::daemon_client::MockDaemonClient::new());
+        let entry = |kind, id: &str| zaino_protocol::PendingApproval {
+            kind,
+            id: id.into(),
+            harness: "fixture".into(),
+            store_path: "hooks/test.toml".into(),
+            new: format!("echo {id}"),
+            redacted: Some(false),
+            old: None,
+            old_not_compared: false,
+        };
+        *client.pending.lock().unwrap() = vec![
+            entry(ApprovalKind::Hook, "old"),
+            entry(ApprovalKind::McpServer, "server"),
+            entry(ApprovalKind::GuardedSetting, "setting"),
+            zaino_protocol::PendingApproval {
+                redacted: Some(true),
+                ..entry(ApprovalKind::Hook, "hidden")
+            },
+        ];
+        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        page.update(view, |page, cx| {
+            page.client = Some(client.clone());
+            page.review_scripts(None, cx);
+        });
+        let pump = |view: &mut gpui::VisualTestContext| {
+            view.run_until_parked();
+            rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+            view.run_until_parked();
+        };
+        pump(view);
+        for selector in [
+            "approval-kind-0-Hook",
+            "approval-kind-1-MCP server",
+            "approval-kind-2-Guarded setting",
+            "settings-script-path-hooks/test.toml",
+            "settings-script-command-echo old",
+            "settings-script-approve-0",
+            "settings-script-approve-1",
+            "settings-script-approve-2",
+            "settings-script-incomplete-3",
+        ] {
+            assert!(view.debug_bounds(selector).is_some(), "{selector}");
+        }
+        assert!(view.debug_bounds("settings-script-approve-3").is_none());
+        client.pending.lock().unwrap()[0] = entry(ApprovalKind::Hook, "changed");
+        page.update(view, |page, cx| page.review_scripts(Some("old".into()), cx));
+        pump(view);
+        assert!(
+            view.debug_bounds("settings-script-command-echo changed")
+                .is_some()
+        );
+        assert_eq!(client.pending.lock().unwrap().len(), 4);
+        page.update(view, |page, cx| {
+            page.review_scripts(Some("changed".into()), cx);
+        });
+        pump(view);
+        assert_eq!(client.pending.lock().unwrap().len(), 3);
+        assert!(
+            view.debug_bounds("settings-script-command-echo changed")
+                .is_none()
+        );
+        rt.block_on(client.approve(vec!["server".into()])).unwrap();
+        executor.advance_clock(Duration::from_secs(5));
+        pump(view);
+        assert!(
+            view.debug_bounds("settings-script-command-echo server")
+                .is_none()
+        );
+        assert!(
+            view.debug_bounds("settings-script-command-echo setting")
+                .is_some()
         );
     }
 

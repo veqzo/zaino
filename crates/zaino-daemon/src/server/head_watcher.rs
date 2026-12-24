@@ -58,9 +58,15 @@ impl Heads {
         }
     }
 
-    fn head_changed(&self, workspaces: &WorkspaceManager, programs: &ProgramTable, dir: &Path) {
+    /// Reads the branch of the checkouts in `dir`, or of all checkouts.
+    fn head_changed(
+        &self,
+        workspaces: &WorkspaceManager,
+        programs: &ProgramTable,
+        dir: Option<&Path>,
+    ) {
         for (watched, checkout) in self.watched.values() {
-            if watched == dir {
+            if dir.is_none_or(|dir| watched == dir) {
                 refresh(workspaces, programs, watched, checkout);
             }
         }
@@ -81,6 +87,26 @@ fn refresh(
     }
 }
 
+/// The Git directories to read again after an event. `None` means all of them.
+fn changed_heads(event: &Event) -> Vec<Option<PathBuf>> {
+    // A full event queue drops events, so each HEAD can have changed.
+    if event.need_rescan() {
+        return vec![None];
+    }
+    if !matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    ) {
+        return Vec::new();
+    }
+    event
+        .paths
+        .iter()
+        .filter(|path| path.file_name().is_some_and(|name| name == "HEAD"))
+        .filter_map(|path| path.parent().map(|dir| Some(dir.to_owned())))
+        .collect()
+}
+
 pub(super) fn spawn(
     workspaces: Arc<WorkspaceManager>,
     programs: ProgramTable,
@@ -94,19 +120,9 @@ pub(super) fn spawn(
         let Ok(event) = event else {
             return;
         };
-        if !matches!(
-            event.kind,
-            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-        ) {
-            return;
-        }
-        for path in event.paths {
-            if path.file_name().is_some_and(|name| name == "HEAD")
-                && let Some(dir) = path.parent()
-            {
-                // The receiver is gone only when the Daemon stops.
-                drop(sender.send(dir.to_owned()));
-            }
+        for dir in changed_heads(&event) {
+            // The receiver is gone only when the Daemon stops.
+            drop(sender.send(dir));
         }
     });
     tokio::spawn(async move {
@@ -121,7 +137,8 @@ pub(super) fn spawn(
             }
         };
         loop {
-            let dir = tokio::select! {
+            // `None` is a change of the registry.
+            let changed = tokio::select! {
                 () = shutdown.cancelled() => break,
                 changed = registry.changed() => {
                     if changed.is_err() {
@@ -130,7 +147,7 @@ pub(super) fn spawn(
                     notifications.lists_changed();
                     None
                 }
-                Some(dir) = heads_changed.recv() => Some(dir),
+                Some(changed) = heads_changed.recv() => Some(changed),
             };
             let Some(mut current) = heads.take() else {
                 continue;
@@ -138,8 +155,8 @@ pub(super) fn spawn(
             let workspaces = Arc::clone(&workspaces);
             let programs = programs.clone();
             let done = tokio::task::spawn_blocking(move || {
-                match dir {
-                    Some(dir) => current.head_changed(&workspaces, &programs, &dir),
+                match changed {
+                    Some(dir) => current.head_changed(&workspaces, &programs, dir.as_deref()),
                     None => current.sync(&workspaces, &programs),
                 }
                 current
@@ -151,4 +168,19 @@ pub(super) fn spawn(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use notify::event::Flag;
+    use notify::{Event, EventKind};
+
+    use super::changed_heads;
+
+    #[test]
+    fn a_queue_overflow_reads_all_checkouts_again() {
+        let overflow = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        assert_eq!(changed_heads(&overflow), [None]);
+        assert_eq!(changed_heads(&Event::new(EventKind::Other)).len(), 0);
+    }
 }

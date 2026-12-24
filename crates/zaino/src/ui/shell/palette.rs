@@ -77,7 +77,7 @@ impl CommandPalette {
     }
 
     fn open(&mut self, reduce_motion: bool, window: &mut Window, cx: &mut Context<ZainoShell>) {
-        let now = Instant::now();
+        let now = cx.background_executor().now();
         self.open = true;
         self.query.clear();
         self.selected = 0;

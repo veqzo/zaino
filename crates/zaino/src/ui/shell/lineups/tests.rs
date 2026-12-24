@@ -102,6 +102,7 @@ fn usage_fixture() -> UsageGetResult {
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 fn wait_for(
     runtime: &Arc<tokio::runtime::Runtime>,
     view: &mut VisualTestContext,
@@ -134,6 +135,7 @@ async fn open_lineups(
     clippy::expect_used,
     reason = "a missing runtime, mock response or UI element fails the test"
 )]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn open_lineups_with_usage(
     app: &mut TestAppContext,
     fixture: LineupListResult,
@@ -346,6 +348,7 @@ async fn orb_scales_with_window_rem_size(app: &mut TestAppContext) {
     clippy::expect_used,
     reason = "a missing mock response or UI element fails the test"
 )]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn switch_lineup(
     app: &mut TestAppContext,
     refusal: Option<&str>,
@@ -894,6 +897,7 @@ async fn usage_table_is_one_card_and_fills_from_zero_on_open(app: &mut TestAppCo
 }
 
 #[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn lineups_animations_jump_under_reduce_motion_without_idle_frames(app: &mut TestAppContext) {
     let (runtime, _client, shell, view) = open_lineups(app, orb_fixture()).await;
     view.update(|window, _| window.activate_window());

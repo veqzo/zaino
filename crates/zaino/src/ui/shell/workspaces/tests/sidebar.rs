@@ -107,6 +107,7 @@ impl<'a> Fixture<'a> {
         self.view.run_until_parked();
     }
 
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn settle_frames(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(1);
         loop {
@@ -117,6 +118,7 @@ impl<'a> Fixture<'a> {
         }
     }
 
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn wait(&mut self, selector: &'static str) -> gpui::Bounds<gpui::Pixels> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -136,6 +138,7 @@ impl<'a> Fixture<'a> {
             .simulate_click(bounds.center(), Modifiers::default());
     }
 
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn wait_until(&mut self, label: &str, mut condition: impl FnMut(&Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -404,6 +407,7 @@ async fn nav_rows_scale_with_the_window_rem_size(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn workspace_header_shows_daemon_count_and_remote_tag(app: &mut TestAppContext) {
     let runtime = Arc::new(
         tokio::runtime::Builder::new_current_thread()

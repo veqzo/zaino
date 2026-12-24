@@ -181,6 +181,7 @@ impl McpProber for RequestMcpProber<'_> {
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "MCP probe timing")]
 fn probe_stdio_tools_list_with_limits(
     command: &str,
     args: &[String],
@@ -435,6 +436,7 @@ impl McpSchemaCache {
         write_bytes_atomic(&path, &bytes, FilePermissions::UserOnly)
     }
 
+    #[expect(clippy::disallowed_methods, reason = "MCP probe timing")]
     pub(crate) fn lookup_or_probe(
         &mut self,
         cache_key: &str,
@@ -634,6 +636,7 @@ mod cache_tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "MCP probe timing")]
     fn probe_budget_clamps_cache_misses_and_preserves_hits() {
         let remaining = Duration::from_secs(2);
         let mut cache = McpSchemaCache {
@@ -726,6 +729,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "MCP probe timing")]
     fn probe_stdio_times_out_and_kills_hanging_server() {
         let tmp = tempfile::tempdir().expect("temp dir");
         let pid_file = tmp.path().join("child.pid");
@@ -836,6 +840,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "MCP probe timing")]
     fn probe_stops_endless_output_without_newline_at_cap() {
         let args = vec!["-c".to_owned(), "while :; do printf 'x'; done".to_owned()];
         let started = Instant::now();

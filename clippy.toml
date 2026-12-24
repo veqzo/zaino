@@ -2,5 +2,7 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 
 disallowed-methods = [
+    { path = "gpui::svg", reason = "Use ui::components::icon with a registered IconName and a ColorToken." },
+    { path = "std::time::Instant::now", reason = "UI code uses cx.background_executor().now()." },
     { path = "std::env::set_current_dir", reason = "Mutates global process cwd and breaks parallel tests; pass explicit paths." },
 ]

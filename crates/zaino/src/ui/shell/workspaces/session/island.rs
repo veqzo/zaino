@@ -293,6 +293,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn island_content_fade_is_160ms_interrupts_and_jumps_under_reduce_motion() {
         assert_eq!(ISLAND_CONTENT_FADE, Duration::from_millis(160));
         assert_eq!(ISLAND_MORPH, Duration::from_millis(280));

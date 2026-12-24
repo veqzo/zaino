@@ -238,6 +238,7 @@ fn restrict_windows_acl(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
+#[expect(clippy::disallowed_methods, reason = "File replacement timeout")]
 fn run_windows_acl_tool(
     program: &str,
     args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,

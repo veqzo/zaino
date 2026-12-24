@@ -87,6 +87,7 @@ async fn two_workspace_fixture(
     Ok((runtime, client, shell, view, s1.id, s2.id))
 }
 
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 fn wait_for(
     runtime: &Arc<tokio::runtime::Runtime>,
     view: &mut VisualTestContext,
@@ -391,6 +392,7 @@ async fn ctrl_or_cmd_click_opens_session_in_new_tab(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn context_menu_actions_open_copy_branch_and_archive_with_toast(app: &mut TestAppContext) {
     let (runtime, _client, shell, view, s1, s2) = two_workspace_fixture(app).await.unwrap();
     let first_ws = shell.read_with(view, |shell, _| {

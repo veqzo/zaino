@@ -1250,6 +1250,7 @@ fn markdown_unterminated_encrypted_pem_skips_headers_and_body() -> Result<(), Bo
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "Integration test timing")]
 fn long_no_whitespace_token_is_scanned_in_linear_time() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
@@ -2079,6 +2080,7 @@ fn pgp_private_key_blocks_are_skipped_in_support_and_dropped_in_markdown()
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "Integration test timing")]
 fn repeated_begin_markers_and_inline_assignments_are_scanned_in_linear_time()
 -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new()?;
@@ -2486,6 +2488,7 @@ fn skills_equal_uses_bounded_reads_for_oversized_support_files() -> Result<(), B
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "Integration test timing")]
 fn repeated_url_schemes_are_scanned_in_linear_time() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new()?;
     let home = tmp.path().join("home");

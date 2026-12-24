@@ -4,6 +4,7 @@ use crate::{theme::unit, ui::components::card};
 
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Settings);
         let content = crate::ui::scrollbar::scrolled(
             "settings-scroll",
             div()

@@ -280,6 +280,7 @@ fn try_graceful_shutdown(client: &Arc<dyn DaemonClient>) -> Duration {
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "Daemon process timeout")]
 fn wait_or_kill(mut child: Child, grace: Duration) {
     let deadline = Instant::now() + grace;
     loop {
@@ -320,6 +321,7 @@ pub struct LaunchedDaemon {
 }
 
 /// Connects to an already-running local `zaino-daemon`, or spawns one on demand.
+#[expect(clippy::disallowed_methods, reason = "Daemon process timeout")]
 pub async fn connect_or_launch(
     config: &DaemonLaunchConfig,
 ) -> Result<LaunchedDaemon, DaemonLaunchError> {
@@ -554,6 +556,7 @@ mod windows_job {
 mod tests {
     #[cfg(windows)]
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Daemon process timeout")]
     fn windows_job_kills_the_daemon_when_its_handle_closes() {
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
@@ -598,6 +601,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Daemon process timeout")]
     fn unix_parent_pipe_reaches_eof_when_the_client_closes_it() {
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};

@@ -4,6 +4,8 @@ pub(crate) mod components;
 pub mod hold_delete;
 pub(crate) mod orb;
 pub(crate) mod progress_pill;
+#[cfg(all(test, debug_assertions))]
+pub(crate) mod redraw_budget;
 mod scrollbar;
 pub(crate) mod segmented;
 pub mod shell;
@@ -18,6 +20,20 @@ pub mod pixel_bar;
 pub(crate) mod pixel_wave;
 
 pub use shell::ZainoShell;
+
+/// Counts a view render in debug test builds; compiles to nothing elsewhere.
+#[cfg(all(test, debug_assertions))]
+macro_rules! count_render {
+    ($view:expr) => {
+        $crate::ui::redraw_budget::record_render($view)
+    };
+}
+/// Counts a view render in debug test builds; compiles to nothing elsewhere.
+#[cfg(not(all(test, debug_assertions)))]
+macro_rules! count_render {
+    ($view:expr) => {};
+}
+pub(crate) use count_render;
 
 pub(crate) struct EditorFailure(pub(crate) String);
 

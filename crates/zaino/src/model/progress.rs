@@ -911,6 +911,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn step_text_change_crossfades_over_160ms() {
         let t0 = Instant::now();
         let mut fade = StepTextFade::new(false);
@@ -988,6 +989,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn sidebar_row_height_and_step_text_animate_and_honor_reduce_motion() {
         let t0 = Instant::now();
         let first = SidebarProgressLine {
@@ -1046,6 +1048,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn reduce_motion_disables_step_text_crossfade() {
         let t0 = Instant::now();
         let mut fade = StepTextFade::new(true);

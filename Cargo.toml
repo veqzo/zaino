@@ -12,6 +12,13 @@ repository = "https://github.com/veqzo/zaino"
 [profile.dev]
 debug = "line-tables-only"
 
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
+
 [workspace.dependencies]
 zaino-protocol = { path = "crates/zaino-protocol" }
 zaino-config = { path = "crates/zaino-config" }

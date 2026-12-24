@@ -7,6 +7,11 @@ use gpui::{Div, InteractiveElement as _, ParentElement as _, Styled as _, div};
 use std::time::Duration;
 
 /// Paints a registered icon asset with an explicit colour token.
+/// GPUI paints an SVG only when the element has its own colour.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Set the registered path and colour together."
+)]
 pub(crate) fn icon(name: IconName, color: ColorToken) -> gpui::Svg {
     gpui::svg()
         .path(name.asset_path())
@@ -330,6 +335,7 @@ pub(crate) fn chip(
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
 fn hover_reversal_and_reduced_motion_settle_without_a_restart() {
     let now = std::time::Instant::now();
     let mut hover = Tween::settled(0., Duration::from_millis(100), false);
@@ -351,6 +357,7 @@ fn hover_reversal_and_reduced_motion_settle_without_a_restart() {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
 fn settled_controls_never_request_frames_on_the_window_clock() {
     let now = std::time::Instant::now();
     let duration = Duration::from_millis(140);

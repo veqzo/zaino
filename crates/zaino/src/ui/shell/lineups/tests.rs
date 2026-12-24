@@ -939,3 +939,59 @@ async fn lineups_animations_jump_under_reduce_motion_without_idle_frames(app: &m
         "Reduce motion must not leave Lineups animations requesting frames"
     );
 }
+
+/// Opens Lineups with a visible usage notice that offers a switch to "two".
+fn limited_fixtures() -> (LineupListResult, UsageGetResult) {
+    let mut fixture = orb_fixture();
+    if let Some(lineup) = fixture.lineups.first_mut() {
+        lineup.fallback = Some("two".into());
+    }
+    let mut usage = usage_fixture();
+    if let Some(snapshot) = usage.harnesses.get_mut(PRIMARY.as_str()) {
+        snapshot.status = UsageStatus::Limited;
+    }
+    (fixture, usage)
+}
+
+/// Presses the mouse on `selector`, lets one frame of the orb render, then releases.
+fn click_across_an_orb_frame(
+    runtime: &Arc<tokio::runtime::Runtime>,
+    view: &mut VisualTestContext,
+    selector: &'static str,
+) {
+    view.update(|window, _| window.activate_window());
+    view.run_until_parked();
+    let _ = wait_for(runtime, view, selector);
+    view.background_executor
+        .advance_clock(Duration::from_millis(700));
+    view.update(|window, _| window.refresh());
+    view.run_until_parked();
+    let position = wait_for(runtime, view, selector).center();
+    view.simulate_mouse_move(position, None, Modifiers::default());
+    view.run_until_parked();
+    view.simulate_mouse_down(position, gpui::MouseButton::Left, Modifiers::default());
+    view.run_until_parked();
+    assert!(
+        view.update(gpui::Window::simulate_next_frame) > 0,
+        "the orb must be animating"
+    );
+    view.run_until_parked();
+    view.simulate_mouse_up(position, gpui::MouseButton::Left, Modifiers::default());
+    view.run_until_parked();
+}
+
+#[gpui::test]
+async fn usage_dismiss_reacts_across_an_orb_frame(app: &mut TestAppContext) {
+    let (fixture, usage) = limited_fixtures();
+    let (runtime, _client, shell, view) = open_lineups_with_usage(app, fixture, usage).await;
+    click_across_an_orb_frame(&runtime, view, "usage-dismiss");
+    assert!(!shell.read_with(view, |shell, _| shell.usage.has_notice(&shell.lineups)));
+}
+
+#[gpui::test]
+async fn usage_switch_reacts_across_an_orb_frame(app: &mut TestAppContext) {
+    let (fixture, usage) = limited_fixtures();
+    let (runtime, _client, _shell, view) = open_lineups_with_usage(app, fixture, usage).await;
+    click_across_an_orb_frame(&runtime, view, "usage-switch");
+    let _ = wait_for(&runtime, view, "lineup-active-0-two");
+}

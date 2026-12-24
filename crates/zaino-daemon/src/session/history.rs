@@ -257,6 +257,10 @@ impl SessionRecord {
                         &SessionEventKind::AgentUpdate { update },
                     );
                 }
+                // A cancelled turn clears the Step, so the replay must apply it too.
+                event @ SessionEventKind::TurnCompleted { .. } => {
+                    progress::reduce(&mut self.dto.progress, event);
+                }
                 _ => {}
             }
         }

@@ -317,6 +317,20 @@ impl JsonRpcError {
     }
 }
 
+/// Client notification that stops one of its open requests. `session.create` then
+/// leaves no Session. A Daemon that does not know it ignores it.
+pub const METHOD_REQUEST_CANCEL: &str = "request.cancel";
+
+/// Parameters of [`METHOD_REQUEST_CANCEL`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CancelRequestParams {
+    /// ID of the request to stop.
+    pub id: RequestId,
+}
+
+/// Longest time the Daemon spends on one `session.create`. A Client waits longer.
+pub const SESSION_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Outgoing server-push JSON-RPC 2.0 notification envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JsonRpcNotification {

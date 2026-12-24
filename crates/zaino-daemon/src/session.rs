@@ -40,6 +40,12 @@ use store::{PersistedSessionMeta, SessionDiskStore};
 /// Errors produced by Session lifecycle operations.
 #[derive(Debug, Error)]
 pub(crate) enum SessionError {
+    /// The Client cancelled the start or disconnected.
+    #[error("Session start cancelled")]
+    StartCancelled,
+    /// The start did not finish within the Daemon limit.
+    #[error("Session start timed out")]
+    StartTimeout,
     /// Workspace lookup failed.
     #[error("{0}")]
     Workspace(#[from] WorkspaceError),
@@ -246,6 +252,15 @@ impl Drop for ChildSlotGuard {
     }
 }
 
+/// How the caller of a start follows and stops it.
+#[derive(Default)]
+pub(crate) struct StartSignals {
+    /// Cancelled to stop a Session that is not published yet.
+    pub(crate) stop: tokio_util::sync::CancellationToken,
+    /// Cancelled just before the first event of the Session goes out.
+    pub(crate) publishing: tokio_util::sync::CancellationToken,
+}
+
 /// Manages active and persisted Sessions across Workspaces.
 pub(crate) struct SessionManager {
     // Acquire after Workspace lifecycle and before any Session lifecycle.
@@ -409,9 +424,13 @@ impl SessionManager {
     pub(crate) async fn create(
         self: &Arc<Self>,
         params: SessionCreateParams,
+        signals: StartSignals,
     ) -> Result<SessionDto, SessionError> {
-        let _workspace_lifecycle = self.workspaces.lifecycle.read().await;
-        self.create_with_parent(params, None, None).await
+        let _workspace_lifecycle = tokio::select! {
+            () = signals.stop.cancelled() => return Err(SessionError::StartCancelled),
+            guard = self.workspaces.lifecycle.read() => guard,
+        };
+        self.create_with_parent(params, None, None, &signals).await
     }
 
     fn release_child_slot(&self, id: u64) {
@@ -473,7 +492,9 @@ impl SessionManager {
         mut params: SessionCreateParams,
         parent_id: Option<String>,
         slot: Option<ChildSlotGuard>,
+        signals: &StartSignals,
     ) -> Result<SessionDto, SessionError> {
+        let stop = &signals.stop;
         let workspace = self.workspaces.get(&params.workspace_id)?;
         let remote = self.workspaces.github_remote(&workspace.id)?;
         let binding = workspace.branch.as_deref().and_then(|branch| {
@@ -510,6 +531,9 @@ impl SessionManager {
         let mut launch = self
             .prepare_launch(Arc::clone(&adapter), &cwd, &session_id, params.role, None)
             .await?;
+        if stop.is_cancelled() {
+            return Err(SessionError::StartCancelled);
+        }
         // Start before the process: a refresh can happen during the handshake.
         let relay =
             CredentialRelay::start(std::mem::take(&mut launch.credential_links), RELAY_INTERVAL);
@@ -522,25 +546,28 @@ impl SessionManager {
         )?;
         let acp = Arc::new(acp);
 
-        let supports_load_session = match acp.initialize().await {
-            Ok(supports) => supports,
-            Err(err) => {
-                acp.kill_and_reap().await;
-                return Err(err.into());
-            }
+        let handshake = async {
+            let supports_load_session = acp.initialize().await?;
+            let (agent_session_id, advertised) = acp
+                .new_session(&cwd, &launch.metadata, params.model.as_deref())
+                .await?;
+            let missing = discovery::missing(discovery.as_ref()).await;
+            Ok::<_, AcpError>((supports_load_session, agent_session_id, advertised, missing))
         };
-        let (agent_session_id, advertised) = match acp
-            .new_session(&cwd, &launch.metadata, params.model.as_deref())
-            .await
-        {
-            Ok(id) => id,
+        let started = tokio::select! {
+            biased;
+            () = stop.cancelled() => Err(SessionError::StartCancelled),
+            result = handshake => result.map_err(SessionError::from),
+        };
+        let (supports_load_session, agent_session_id, advertised, missing) = match started {
+            Ok(started) => started,
             Err(err) => {
-                acp.kill_and_reap().await;
-                return Err(err.into());
+                // The config directory goes when `launch` drops, after its users.
+                abandon_start(&acp, relay).await;
+                return Err(err);
             }
         };
 
-        let missing = discovery::missing(discovery.as_ref()).await;
         let now = now_epoch_ms();
         let dto = SessionDto {
             progress: binding.map(|binding| zaino_protocol::SessionProgress {
@@ -595,6 +622,13 @@ impl SessionManager {
             None
         };
         let mut sessions = self.sessions.write().await;
+        // The last point where a cancel leaves no Session.
+        if stop.is_cancelled() {
+            drop(sessions);
+            drop(tree);
+            abandon_start(&acp, record.relay.take()).await;
+            return Err(SessionError::StartCancelled);
+        }
         if let Some(pid) = record.parent_id.as_ref() {
             let parent_live = if let Some(parent_entry) = sessions.get(pid) {
                 let parent_record = parent_entry.record.lock().await;
@@ -609,6 +643,7 @@ impl SessionManager {
                 return Err(SessionError::Archived { id: pid.clone() });
             }
         }
+        signals.publishing.cancel();
         record_and_emit(
             &mut record,
             &self.notifications,
@@ -1631,6 +1666,14 @@ impl SessionManager {
 }
 
 // Retain the last known ID when a live connection stops advertising a choice.
+/// Stops the Harness of a Session that was never published.
+async fn abandon_start(acp: &AcpClient, relay: Option<CredentialRelay>) {
+    acp.kill_and_reap().await;
+    if let Some(relay) = relay {
+        relay.stop().await;
+    }
+}
+
 fn apply_advertisement(record: &mut SessionRecord, result: &Value) -> bool {
     let mut changed = false;
     record.config_options.clear();

@@ -10,19 +10,38 @@ use zaino_protocol::{
 };
 
 use crate::session::acp::SelectionKind;
+use crate::session::{SessionError, StartSignals};
 
 use super::{ServerState, parse_params, parse_required_params, to_json};
 
 pub(super) async fn handle_session_create(
     state: &ServerState,
     params: Option<Value>,
+    cancellation: tokio_util::sync::CancellationToken,
+    publishing: &tokio_util::sync::CancellationToken,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SessionCreateParams = parse_required_params(params)?;
-    let session = state
-        .sessions
-        .create(parsed)
-        .await
-        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    let stop = cancellation.child_token();
+    let create = state.sessions.create(
+        parsed,
+        StartSignals {
+            stop: stop.clone(),
+            publishing: publishing.clone(),
+        },
+    );
+    tokio::pin!(create);
+    let session = tokio::select! {
+        result = &mut create => result,
+        () = tokio::time::sleep(zaino_protocol::SESSION_START_TIMEOUT) => {
+            // Wait for the start to stop its Harness and remove its files.
+            stop.cancel();
+            create.await.map_err(|error| match error {
+                SessionError::StartCancelled => SessionError::StartTimeout,
+                other => other,
+            })
+        }
+    }
+    .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
     to_json(&SessionCreateResult { session })
 }
 

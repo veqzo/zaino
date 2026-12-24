@@ -4885,3 +4885,20 @@ async fn leaving_workspace_stops_diff_requests(app: &mut TestAppContext) {
         before + 1
     );
 }
+
+#[gpui::test]
+async fn new_session_shows_a_slow_start_and_its_error(app: &mut TestAppContext) {
+    let mut fixture = new_session_fixture(app).await.unwrap();
+    let release = fixture.client.hold_session_create();
+    fixture.click("new-prompt");
+    fixture.view.simulate_input("Plan changes");
+    fixture.click("start-session");
+    fixture.wait("session-starting");
+    release
+        .send(Err(crate::daemon_client::DaemonClientError::Transport {
+            detail: "synthetic start failure".to_owned(),
+        }))
+        .unwrap();
+    fixture.wait("session-start-failed");
+    assert!(fixture.view.debug_bounds("session-starting").is_none());
+}

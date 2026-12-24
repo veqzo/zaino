@@ -84,6 +84,7 @@ pub(crate) async fn dispatch_request(
     client: &mut Option<zaino_protocol::ClientCapabilities>,
     req: JsonRpcRequest,
     cancellation: CancellationToken,
+    publishing: &CancellationToken,
 ) -> Option<(JsonRpcResponse, bool)> {
     if req.jsonrpc != JSONRPC_VERSION || req.method.trim().is_empty() {
         return Some((
@@ -174,7 +175,9 @@ pub(crate) async fn dispatch_request(
         | zaino_protocol::METHOD_RTK_WIRE => {
             rtk::handle(state, &req.method, req.params, cancellation).await
         }
-        METHOD_SESSION_CREATE => handle_session_create(state, req.params).await,
+        METHOD_SESSION_CREATE => {
+            handle_session_create(state, req.params, cancellation, publishing).await
+        }
         METHOD_SESSION_LIST => handle_session_list(state, req.params).await,
         METHOD_SESSION_GET => handle_session_get(state, req.params).await,
         METHOD_SESSION_PROMPT => handle_session_prompt(state, req.params).await,

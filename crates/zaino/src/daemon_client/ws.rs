@@ -61,6 +61,9 @@ use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// The Daemon ends a start at its own limit and then answers.
+const SESSION_CREATE_TIMEOUT: Duration =
+    zaino_protocol::SESSION_START_TIMEOUT.saturating_add(Duration::from_secs(15));
 const NOTIFICATION_CAPACITY: usize = 128;
 const SSH_BRIDGE_INIT_FAILED: &str = "SSH Bridge failed to initialize. Check SSH authentication and the host key. Interactive prompts are disabled.";
 const SSH_BRIDGE_HANDSHAKE_TIMEOUT: &str = "SSH Bridge handshake timed out before `initialize` completed. Interactive prompts are disabled.";
@@ -118,6 +121,8 @@ enum OutboundCommand {
     },
     Cancel {
         id: i64,
+        /// Also tell the Daemon to stop the request.
+        stop: bool,
     },
     Shutdown,
 }
@@ -375,21 +380,19 @@ impl WsDaemonClient {
                 detail: "WebSocket client loop is closed".to_owned(),
             })?;
 
-        let value = if let Ok(reply) = tokio::time::timeout(
-            if method == zaino_protocol::METHOD_RTK_INSTALL {
-                Duration::from_secs(620)
-            } else {
-                RPC_TIMEOUT
-            },
-            reply_rx,
-        )
-        .await
-        {
+        let limit = match method {
+            zaino_protocol::METHOD_RTK_INSTALL => Duration::from_secs(620),
+            METHOD_SESSION_CREATE => SESSION_CREATE_TIMEOUT,
+            _ => RPC_TIMEOUT,
+        };
+        let value = if let Ok(reply) = tokio::time::timeout(limit, reply_rx).await {
             reply.map_err(|_| DaemonClientError::Transport {
                 detail: "WebSocket connection closed before RPC response".to_owned(),
             })??
         } else {
-            if let Err(err) = self.tx.try_send(OutboundCommand::Cancel { id }) {
+            // Only a start is stopped on the Daemon. Other work may still finish.
+            let stop = method == METHOD_SESSION_CREATE;
+            if let Err(err) = self.tx.try_send(OutboundCommand::Cancel { id, stop }) {
                 tracing::debug!(error = %err, id, "failed to cancel timed-out RPC");
             }
             return Err(DaemonClientError::Timeout {
@@ -732,6 +735,15 @@ impl DaemonClient for WsDaemonClient {
     }
 }
 
+fn cancel_frame(id: i64) -> String {
+    serde_json::json!({
+        "jsonrpc": JSONRPC_VERSION,
+        "method": zaino_protocol::METHOD_REQUEST_CANCEL,
+        "params": zaino_protocol::CancelRequestParams { id: RequestId::Number(id) },
+    })
+    .to_string()
+}
+
 async fn run_ws_loop<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     ws_stream: tokio_tungstenite::WebSocketStream<S>,
     mut rx: mpsc::Receiver<OutboundCommand>,
@@ -759,8 +771,12 @@ async fn run_ws_loop<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             break;
                         }
                     }
-                    Some(OutboundCommand::Cancel { id }) => {
+                    Some(OutboundCommand::Cancel { id, stop }) => {
                         drop(pending.remove(&id));
+                        if stop && let Err(err) = sink.send(Message::Text(cancel_frame(id).into())).await {
+                            close_reason = Some(err.to_string());
+                            break;
+                        }
                     }
                     Some(OutboundCommand::Shutdown) | None => {
                         requested_shutdown = true;
@@ -986,5 +1002,56 @@ mod tests {
             read_auth_token(&path),
             Err(DaemonClientError::InsecureTokenPermissions { mode: 0o644, .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod start_limit_tests {
+    use super::*;
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    /// `session.create` outlives the usual limit, and a timeout stops it on the Daemon.
+    #[tokio::test(start_paused = true)]
+    async fn session_create_waits_longer_than_the_daemon_then_cancels() -> anyhow::Result<()> {
+        let (client_io, daemon_io) = tokio::io::duplex(64 * 1024);
+        let stream = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let mut daemon = WebSocketStream::from_raw_socket(daemon_io, Role::Server, None).await;
+        let (tx, rx) = mpsc::channel(8);
+        let (notifications, _) = broadcast::channel(8);
+        drop(tokio::spawn(run_ws_loop(stream, rx, notifications.clone())));
+        let client = WsDaemonClient {
+            endpoint: String::new(),
+            auth: None,
+            ssh: None,
+            next_id: AtomicI64::new(1),
+            tx,
+            notifications,
+        };
+        let started = tokio::time::Instant::now();
+        let create = client.session_create(SessionCreateParams {
+            workspace_id: "ws-1".to_owned(),
+            role: None,
+            harness: "fake".to_owned(),
+            model: None,
+            title: None,
+        });
+        let daemon = async {
+            let mut frames = Vec::new();
+            while frames.len() < 2 {
+                if let Some(Ok(Message::Text(text))) = daemon.next().await {
+                    frames.push(serde_json::from_str::<Value>(&text)?);
+                }
+            }
+            anyhow::Ok(frames)
+        };
+        let (result, frames) = tokio::join!(create, daemon);
+
+        assert!(matches!(result, Err(DaemonClientError::Timeout { .. })));
+        assert!(started.elapsed() > zaino_protocol::SESSION_START_TIMEOUT);
+        let frames = frames?;
+        assert_eq!(frames[1]["method"], zaino_protocol::METHOD_REQUEST_CANCEL);
+        assert_eq!(frames[1]["params"]["id"], frames[0]["id"]);
+        Ok(())
     }
 }

@@ -120,6 +120,7 @@ pub struct MockDaemonClient {
     workspace_add_calls: Mutex<Vec<WorkspaceAddParams>>,
     workspace_confirmations: Mutex<HashMap<String, MockWorkspaceConfirmation>>,
     workspace_add_responses: ControlledResponses<WorkspaceAddResult>,
+    session_create_responses: ControlledResponses<SessionCreateResult>,
     diffs: Mutex<Vec<zaino_protocol::FileDiff>>,
     fail_file_diff: Mutex<Option<String>>,
     pub(crate) install_calls: AtomicUsize,
@@ -270,6 +271,7 @@ impl MockDaemonClient {
             workspace_add_calls: Mutex::new(Vec::new()),
             workspace_confirmations: Mutex::new(HashMap::new()),
             workspace_add_responses: ControlledResponses::new(),
+            session_create_responses: ControlledResponses::new(),
             diffs: Mutex::new(Vec::new()),
             fail_file_diff: Mutex::new(None),
             install_calls: AtomicUsize::new(0),
@@ -850,6 +852,12 @@ impl MockDaemonClient {
     #[cfg(test)]
     pub fn hold_workspace_add(&self) -> oneshot::Sender<MockResponse<WorkspaceAddResult>> {
         self.workspace_add_responses.hold()
+    }
+
+    /// Holds the next `session.create` response until the returned sender resolves.
+    #[cfg(test)]
+    pub fn hold_session_create(&self) -> oneshot::Sender<MockResponse<SessionCreateResult>> {
+        self.session_create_responses.hold()
     }
 
     /// Returns all recorded `workspace.add` parameter payloads.
@@ -1502,6 +1510,9 @@ impl DaemonClient for MockDaemonClient {
 
     fn session_create(&self, params: SessionCreateParams) -> ClientFuture<'_, SessionCreateResult> {
         Box::pin(async move {
+            if let Some(controlled) = self.session_create_responses.next().await {
+                return controlled;
+            }
             let mut guard = self
                 .sessions
                 .lock()

@@ -390,6 +390,8 @@ async fn execute(
                     },
                     Some(caller.id.clone()),
                     Some(slot),
+                    // An MCP call has no cancel. The ACP limits bound the start.
+                    &crate::session::StartSignals::default(),
                 )
                 .await
                 .map_err(

@@ -113,6 +113,7 @@ mod tests {
                 sessions: false,
                 lineups: false,
                 usage: false,
+                list_notifications: false,
                 supported_harnesses: Vec::new(),
             },
         });

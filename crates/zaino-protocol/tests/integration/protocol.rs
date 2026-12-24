@@ -4,10 +4,32 @@ use proptest::prelude::*;
 use serde_json::json;
 use zaino_protocol::{BindAddrError, DEFAULT_DAEMON_PORT, resolve_bind_addr};
 use zaino_protocol::{
-    ClientCapabilities, DaemonAuth, EffectiveComputeParams, HarnessKind, InitializeParams,
-    JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, METHOD_INITIALIZE,
-    NOTIFY_CONFIG_CHANGED, PROTOCOL_VERSION, ProtocolVersion, RequestId, StoreRelativePath,
+    ClientCapabilities, DaemonAuth, DaemonCapabilities, EffectiveComputeParams, HarnessKind,
+    InitializeParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    METHOD_INITIALIZE, NOTIFY_CONFIG_CHANGED, PROTOCOL_VERSION, ProtocolVersion, RequestId,
+    StoreRelativePath,
 };
+
+#[test]
+fn an_older_peer_has_no_list_notifications() {
+    let client: ClientCapabilities =
+        serde_json::from_value(json!({"live_notifications": true})).expect("older Client");
+    assert!(!client.list_notifications);
+    assert_eq!(
+        serde_json::to_value(&client).expect("serialize"),
+        json!({"live_notifications": true})
+    );
+
+    let daemon: DaemonCapabilities = serde_json::from_value(json!({
+        "live_notifications": true,
+        "agent_config": true,
+        "skill_packages": true,
+        "store_sync": true,
+        "supported_harnesses": [],
+    }))
+    .expect("older Daemon");
+    assert!(!daemon.list_notifications);
+}
 
 #[test]
 fn harness_metadata_matches_wire_ids_and_client_assets() {
@@ -101,6 +123,7 @@ fn jsonrpc_envelopes_and_phase1_schemas_round_trip() {
         capabilities: ClientCapabilities {
             session_progress: true,
             live_notifications: true,
+            list_notifications: true,
         },
     };
     let req = JsonRpcRequest {

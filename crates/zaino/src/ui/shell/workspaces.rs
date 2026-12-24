@@ -18,11 +18,11 @@ use zaino_protocol::{
 use super::ZainoShell;
 use crate::assets::{FontFamilies, IconName};
 use crate::daemon_client::DaemonClient;
-use crate::model::NavRoute;
 use crate::model::progress::{
     SessionProgressView, SidebarProgressLine, SidebarRowMotion, SidebarTicket,
 };
-use crate::model::workspaces::{Tab, TabLayout, WorkspaceSnapshot, Workspaces};
+use crate::model::workspaces::{ListFeed, Tab, TabLayout, WorkspaceSnapshot, Workspaces};
+use crate::model::{ConnectionState, NavRoute};
 use crate::motion::Tween;
 use crate::theme::{colors, layout, unit};
 use crate::ui::KeyboardControl as _;
@@ -163,6 +163,11 @@ impl ZainoShell {
         let load = !self.workspace_shell.loaded;
         let runtime = self.tokio_rt.clone();
         let executor = cx.background_executor().clone();
+        let announces = matches!(
+            &*self.connection,
+            ConnectionState::Connected { capabilities, .. } if capabilities.list_notifications
+        );
+        let mut lists = ListFeed::new(client.as_ref(), announces);
         self.workspace_shell.watch = Some(cx.spawn(async move |this, cx| {
             if load {
                 let restored = match path {
@@ -192,67 +197,98 @@ impl ZainoShell {
             }
 
             // List RPCs are authoritative for new and archived Sessions even when no
-            // Client subscribed to that Session's stream.
+            // Client subscribed to that Session's stream. A current Daemon announces
+            // each change. An older one is asked on every tick. The tick also keeps
+            // the diff and the selected Session current.
+            let mut tick = executor.timer(WORKSPACE_REFRESH);
+            let mut stale = true;
             loop {
-                let daemon = daemon.clone();
-                let client = client.clone();
-                let result = runtime
-                    .spawn(async move { WorkspaceSnapshot::fetch(client.as_ref(), &daemon).await })
-                    .await;
-                let update = this.update(cx, |shell, cx| match result {
-                    Ok(Ok(snapshot)) => {
-                        let previous = shell.workspace_shell.model.layout.clone();
-                        if shell.workspace_shell.model.apply(snapshot) {
-                            let ids: BTreeSet<String> = shell
-                                .workspace_shell
-                                .model
-                                .workspaces()
-                                .iter()
-                                .flat_map(|ws| {
-                                    shell
-                                        .workspace_shell
-                                        .model
-                                        .sessions_in(&ws.id)
-                                        .map(|session| session.id.clone())
-                                })
-                                .collect();
-                            shell
-                                .workspace_shell
-                                .session_focus
-                                .retain(|id, _| ids.contains(id));
-                            shell.sidebar_rows.retain(|id, _| ids.contains(id));
-                            shell.sidebar_pulses.retain(|id, _| ids.contains(id));
-                            for id in ids {
-                                let debug_id = format!("session-pulse-{id}");
-                                shell.sidebar_pulses.entry(id.clone()).or_insert_with(|| {
-                                    cx.new(|_| {
-                                        crate::ui::sync_row::PulseRing::new(
-                                            debug_id,
-                                            colors::SUCCESS,
-                                        )
+                let read = if stale {
+                    lists.start_read();
+                    let daemon = daemon.clone();
+                    let client = client.clone();
+                    let result = runtime
+                        .spawn(
+                            async move { WorkspaceSnapshot::fetch(client.as_ref(), &daemon).await },
+                        )
+                        .await;
+                    tick = executor.timer(WORKSPACE_REFRESH);
+                    Some(result)
+                } else {
+                    None
+                };
+                let update = this.update(cx, |shell, cx| {
+                    match read {
+                        None => {}
+                        Some(Ok(Ok(snapshot))) => {
+                            let previous = shell.workspace_shell.model.layout.clone();
+                            if shell.workspace_shell.model.apply(snapshot) {
+                                let ids: BTreeSet<String> = shell
+                                    .workspace_shell
+                                    .model
+                                    .workspaces()
+                                    .iter()
+                                    .flat_map(|ws| {
+                                        shell
+                                            .workspace_shell
+                                            .model
+                                            .sessions_in(&ws.id)
+                                            .map(|session| session.id.clone())
                                     })
-                                });
+                                    .collect();
                                 shell
                                     .workspace_shell
                                     .session_focus
-                                    .entry(id)
-                                    .or_insert_with(|| cx.focus_handle().tab_stop(true));
+                                    .retain(|id, _| ids.contains(id));
+                                shell.sidebar_rows.retain(|id, _| ids.contains(id));
+                                shell.sidebar_pulses.retain(|id, _| ids.contains(id));
+                                for id in ids {
+                                    let debug_id = format!("session-pulse-{id}");
+                                    shell.sidebar_pulses.entry(id.clone()).or_insert_with(|| {
+                                        cx.new(|_| {
+                                            crate::ui::sync_row::PulseRing::new(
+                                                debug_id,
+                                                colors::SUCCESS,
+                                            )
+                                        })
+                                    });
+                                    shell
+                                        .workspace_shell
+                                        .session_focus
+                                        .entry(id)
+                                        .or_insert_with(|| cx.focus_handle().tab_stop(true));
+                                }
+                                if previous != shell.workspace_shell.model.layout {
+                                    shell.save_workspace_tabs();
+                                }
+                                cx.notify();
                             }
-                            if previous != shell.workspace_shell.model.layout {
-                                shell.save_workspace_tabs();
-                            }
-                            cx.notify();
                         }
-                        shell.watch_selected_session(cx);
-                        shell.report_shown_sessions();
+                        Some(Ok(Err(err))) => {
+                            tracing::warn!(%err, "could not list Workspaces and Sessions");
+                            return false;
+                        }
+                        Some(Err(err)) => {
+                            tracing::warn!(%err, "Workspace refresh worker stopped");
+                            return false;
+                        }
                     }
-                    Ok(Err(err)) => tracing::warn!(%err, "could not list Workspaces and Sessions"),
-                    Err(err) => tracing::warn!(%err, "Workspace refresh worker stopped"),
+                    shell.watch_selected_session(cx);
+                    shell.report_shown_sessions();
+                    true
                 });
-                if update.is_err() {
+                let Ok(current) = update else {
                     break;
+                };
+                // A failed read is tried again on the next tick.
+                stale &= !current;
+                tokio::select! {
+                    () = lists.changed() => stale = true,
+                    () = &mut tick => {
+                        tick = executor.timer(WORKSPACE_REFRESH);
+                        stale |= !lists.announces();
+                    }
                 }
-                executor.timer(WORKSPACE_REFRESH).await;
             }
         }));
     }

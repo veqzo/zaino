@@ -130,6 +130,8 @@ pub struct MockDaemonClient {
     diffs: Mutex<Vec<zaino_protocol::FileDiff>>,
     fail_file_diff: Mutex<Option<String>>,
     pub(crate) install_calls: AtomicUsize,
+    list_notifications: AtomicBool,
+    list_calls: AtomicUsize,
     pub(crate) diff_calls: AtomicUsize,
     pub(crate) patch_calls: AtomicUsize,
     sessions: Mutex<Vec<SessionDto>>,
@@ -287,6 +289,8 @@ impl MockDaemonClient {
             workspace_cancel_calls: Mutex::new(Vec::new()),
             diffs: Mutex::new(Vec::new()),
             fail_file_diff: Mutex::new(None),
+            list_notifications: AtomicBool::new(false),
+            list_calls: AtomicUsize::new(0),
             install_calls: AtomicUsize::new(0),
             diff_calls: AtomicUsize::new(0),
             patch_calls: AtomicUsize::new(0),
@@ -577,6 +581,17 @@ impl MockDaemonClient {
     /// Emits a notification to all subscribers.
     pub fn emit_notification(&self, notification: DaemonNotification) {
         drop(self.notifications.send(notification));
+    }
+
+    /// Announces list changes like a current Daemon. Without this the mock is
+    /// an older one. Call it before `initialize`.
+    pub fn announce_list_changes(&self) {
+        self.list_notifications.store(true, Ordering::SeqCst);
+    }
+
+    /// Number of `workspace.list` and `session.list` requests so far.
+    pub fn list_calls(&self) -> usize {
+        self.list_calls.load(Ordering::SeqCst)
     }
 
     /// Supplies the recorded launch config for a Session.
@@ -994,6 +1009,7 @@ impl DaemonClient for MockDaemonClient {
                     sessions: true,
                     lineups: true,
                     usage: false,
+                    list_notifications: self.list_notifications.load(Ordering::SeqCst),
                     supported_harnesses: Vec::new(),
                 },
             })
@@ -1597,6 +1613,7 @@ impl DaemonClient for MockDaemonClient {
     }
     fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult> {
         Box::pin(async move {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
             let guard = self
                 .workspaces
                 .lock()
@@ -1743,6 +1760,7 @@ impl DaemonClient for MockDaemonClient {
 
     fn session_list(&self, params: SessionListParams) -> ClientFuture<'_, SessionListResult> {
         Box::pin(async move {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
             let guard = self
                 .sessions
                 .lock()

@@ -5,6 +5,7 @@ mod github;
 mod guards;
 mod history;
 mod lineups;
+mod lists;
 mod orchestration;
 mod progress;
 mod rtk;

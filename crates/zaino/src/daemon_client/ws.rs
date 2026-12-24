@@ -57,8 +57,8 @@ use zaino_protocol::{
 
 use zaino_protocol::{
     LineupActivateParams, LineupListResult, METHOD_LINEUP_ACTIVATE, METHOD_LINEUP_LIST,
-    METHOD_USAGE_GET, METHOD_USAGE_REFRESH, NOTIFY_LINEUP_CHANGED, NOTIFY_USAGE_CHANGED,
-    UsageGetResult, UsageRefreshParams,
+    METHOD_USAGE_GET, METHOD_USAGE_REFRESH, NOTIFY_LINEUP_CHANGED, NOTIFY_LISTS_CHANGED,
+    NOTIFY_USAGE_CHANGED, UsageGetResult, UsageRefreshParams,
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
@@ -437,6 +437,7 @@ impl DaemonClient for WsDaemonClient {
                 capabilities: ClientCapabilities {
                     session_progress: true,
                     live_notifications: true,
+                    list_notifications: true,
                 },
             };
             let init: InitializeResult = self.call(METHOD_INITIALIZE, Some(&params)).await?;
@@ -949,6 +950,7 @@ fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNotification> 
         }
         NOTIFY_LINEUP_CHANGED => Some(DaemonNotification::LineupChanged),
         NOTIFY_USAGE_CHANGED => Some(DaemonNotification::UsageChanged),
+        NOTIFY_LISTS_CHANGED => Some(DaemonNotification::ListsChanged),
         NOTIFY_WORKSPACE_CHANGED => {
             match serde_json::from_value::<WorkspaceChangedNotification>(params) {
                 Ok(notification) => Some(DaemonNotification::WorkspaceChanged(notification)),
@@ -991,6 +993,18 @@ fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNotification> 
 #[cfg(test)]
 mod tests {
     use super::read_auth_token;
+
+    #[test]
+    fn a_list_announcement_reaches_the_client() {
+        let parsed = super::parse_notification(zaino_protocol::JsonRpcNotification::new(
+            zaino_protocol::NOTIFY_LISTS_CHANGED,
+            serde_json::json!({}),
+        ));
+        assert_eq!(
+            parsed,
+            Some(crate::daemon_client::DaemonNotification::ListsChanged)
+        );
+    }
 
     #[test]
     fn ssh_bridge_timeout_and_login_failure_have_different_messages() {

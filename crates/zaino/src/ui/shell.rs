@@ -539,6 +539,8 @@ impl ZainoShell {
                             break;
                         }
                     }
+                    // `ListFeed` reads these. They change nothing on screen by themselves.
+                    Ok(DaemonNotification::ListsChanged) => {}
                     Ok(notification) => {
                         let updated = this.update(cx, |shell, cx| {
                             if !shell

@@ -176,6 +176,52 @@ pub(crate) struct WorkspaceManager {
     persist_path: Option<PathBuf>,
     pub(crate) lifecycle: Arc<tokio::sync::RwLock<()>>,
     pub(crate) diff_cache: diff::Cache,
+    /// Signals each change of the registry.
+    changes: tokio::sync::watch::Sender<()>,
+}
+
+/// A registered checkout, for the watch on its `HEAD`.
+pub(crate) struct Checkout {
+    pub(crate) id: String,
+    path: PathBuf,
+    /// The Git common directory that registration pinned.
+    pin: Option<PathBuf>,
+}
+
+impl Checkout {
+    /// The Git directory that holds `HEAD`, while the checkout is still the registered one.
+    pub(crate) fn git_dir(&self, programs: &ProgramTable) -> Option<PathBuf> {
+        let verified = worktree::verify_and_resolve_common_dir(programs, &self.path).ok()?;
+        if self
+            .pin
+            .as_ref()
+            .is_some_and(|pin| *pin != verified.common_dir)
+        {
+            return None;
+        }
+        dunce::canonicalize(verified.git_dir).ok()
+    }
+
+    /// The branch that `HEAD` names, or `None` when it is detached. It starts Git
+    /// only for an unusual `HEAD`.
+    pub(crate) fn branch(
+        &self,
+        programs: &ProgramTable,
+        git_dir: &Path,
+    ) -> std::io::Result<Option<String>> {
+        let head = git_dir.join("HEAD");
+        let is_link = fs::symlink_metadata(&head)?.is_symlink();
+        let content = fs::read_to_string(head)?;
+        Ok(match content.trim().strip_prefix("ref: ") {
+            None if !is_link => None,
+            // A reftable repository keeps the name elsewhere.
+            Some(target) => match target.strip_prefix("refs/heads/") {
+                Some(name) if name != ".invalid" => Some(name.to_owned()),
+                _ => read_current_branch(programs, &self.path),
+            },
+            None => read_current_branch(programs, &self.path),
+        })
+    }
 }
 
 const WORKSPACE_DTO_KEYS: &[&str] = &[
@@ -480,6 +526,52 @@ impl WorkspaceManager {
                 .map_err(|err| error(std::io::Error::other(err)))?;
             write_bytes_atomic_nofollow(path, &bytes, FilePermissions::UserOnly).map_err(error)?;
         }
+        self.changes.send_replace(());
+        Ok(())
+    }
+
+    /// Wakes after each change of the registry, and once right away.
+    pub(crate) fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        let mut changes = self.changes.subscribe();
+        changes.mark_changed();
+        changes
+    }
+
+    pub(crate) fn checkouts(&self) -> Result<Vec<Checkout>, WorkspaceError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| WorkspaceError::LockPoisoned)?;
+        Ok(guard
+            .by_id
+            .values()
+            .map(|ws| Checkout {
+                id: ws.id.clone(),
+                path: PathBuf::from(&ws.path),
+                pin: guard.pin(&ws.id).cloned(),
+            })
+            .collect())
+    }
+
+    /// Records the branch of a Workspace after it changed outside the Daemon.
+    pub(crate) fn set_branch(
+        &self,
+        id: &str,
+        branch: Option<String>,
+    ) -> Result<(), WorkspaceError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| WorkspaceError::LockPoisoned)?;
+        if guard.by_id.get(id).is_none_or(|ws| ws.branch == branch) {
+            return Ok(());
+        }
+        let mut updated = guard.clone();
+        if let Some(workspace) = updated.by_id.get_mut(id) {
+            workspace.branch = branch;
+        }
+        self.persist(&updated)?;
+        *guard = updated;
         Ok(())
     }
 

@@ -5,6 +5,29 @@ use zaino_protocol::{
     WorkspaceAddParams,
 };
 
+#[tokio::test]
+async fn a_change_during_a_read_is_not_lost() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let daemon = MockDaemonClient::new();
+    let mut lists = ListFeed::new(&daemon, true);
+    let wait = Duration::from_millis(20);
+
+    // The next read covers an announcement that is already here.
+    daemon.emit_notification(DaemonNotification::ListsChanged);
+    lists.start_read();
+    assert!(timeout(wait, lists.changed()).await.is_err());
+
+    lists.start_read();
+    daemon.emit_notification(DaemonNotification::ListsChanged);
+    timeout(wait, lists.changed()).await.unwrap();
+
+    let mut older = ListFeed::new(&daemon, false);
+    daemon.emit_notification(DaemonNotification::ListsChanged);
+    assert!(timeout(wait, older.changed()).await.is_err());
+}
+
 #[test]
 fn daemon_scope_keeps_local_tabs_and_separates_remote_files() {
     let local = DaemonId::default().tabs_file();

@@ -116,6 +116,9 @@ pub struct ClientCapabilities {
     /// Client supports receiving live `config.changed` / `sync.status_changed` / `packages.changed` pushes.
     #[serde(default)]
     pub live_notifications: bool,
+    /// Client reads the lists again on `lists.changed`. The Daemon sends it to no other Client.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub list_notifications: bool,
 }
 
 /// Daemon capability flags returned from `initialize`.
@@ -142,6 +145,10 @@ pub struct DaemonCapabilities {
     /// Daemon can report account Usage limits.
     #[serde(default)]
     pub usage: bool,
+    /// Daemon announces each change of the Workspace and Session lists with
+    /// `lists.changed`. Without it a Client has to ask again and again.
+    #[serde(default)]
+    pub list_notifications: bool,
     /// Harnesses supported by this Daemon build.
     pub supported_harnesses: Vec<HarnessKind>,
 }

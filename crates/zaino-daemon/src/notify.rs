@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Utf8Bytes;
-use zaino_protocol::{JsonRpcNotification, NOTIFY_SESSION_EVENT};
+use zaino_protocol::{JsonRpcNotification, NOTIFY_LISTS_CHANGED, NOTIFY_SESSION_EVENT};
 
 /// A fast Harness must not push a Client out of the channel between two reads.
 const CAPACITY: usize = 4096;
@@ -24,11 +24,12 @@ impl Notifier {
         &self,
         notification: JsonRpcNotification,
     ) -> Result<usize, broadcast::error::SendError<Outgoing>> {
-        self.0.send(Outgoing(Arc::new(Frames {
-            notification,
-            current: OnceLock::new(),
-            legacy: OnceLock::new(),
-        })))
+        self.0.send(Outgoing::new(notification))
+    }
+
+    /// Tells the Clients to read the Workspace and Session lists again.
+    pub(crate) fn lists_changed(&self) {
+        drop(self.0.send(Outgoing::lists_changed()));
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Outgoing> {
@@ -57,6 +58,22 @@ impl Deref for Outgoing {
 }
 
 impl Outgoing {
+    fn new(notification: JsonRpcNotification) -> Self {
+        Self(Arc::new(Frames {
+            notification,
+            current: OnceLock::new(),
+            legacy: OnceLock::new(),
+        }))
+    }
+
+    /// Also for one connection that missed notifications.
+    pub(crate) fn lists_changed() -> Self {
+        Self::new(JsonRpcNotification::new(
+            NOTIFY_LISTS_CHANGED,
+            serde_json::json!({}),
+        ))
+    }
+
     /// The wire text. `adapt` changes the event of a Session for an older Client.
     pub(crate) fn frame(&self, adapt: Option<fn(&mut serde_json::Value)>) -> Option<Utf8Bytes> {
         let encode = |notification: &JsonRpcNotification| {

@@ -403,6 +403,31 @@ async fn ws_daemon_client_auto_starts_live_daemon_and_receives_watch_notificatio
     .await??;
     assert_ne!(notif.paths.len(), 0);
 
+    // This Client and this Daemon both know `lists.changed`.
+    assert!(launched.init.capabilities.list_notifications);
+    let repo = tmp.path().join("repo");
+    anyhow::ensure!(
+        Command::new("git")
+            .args(["init", "-b", "main"])
+            .arg(&repo)
+            .output()?
+            .status
+            .success(),
+        "git init failed"
+    );
+    launched
+        .client
+        .workspace_add(zaino_protocol::WorkspaceAddParams {
+            path: repo.display().to_string(),
+            confirmed_common_dir: None,
+        })
+        .await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rx.recv().await? != DaemonNotification::ListsChanged {}
+        Ok::<_, tokio::sync::broadcast::error::RecvError>(())
+    })
+    .await??;
+
     // Request shutdown and verify the closed transport reaches the offline state.
     assert!(launched.client.daemon_shutdown().await?.accepted);
     let closed = tokio::time::timeout(Duration::from_secs(5), async {

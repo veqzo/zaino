@@ -4,10 +4,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast::{self, error::RecvError};
 use zaino_protocol::{SessionDto, SessionListParams, WorkspaceDto};
 
 use super::settings::{ClientSettingsError, load_client_json, save_client_json};
-use crate::daemon_client::{DaemonClient, DaemonClientError};
+use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
 
 /// Orders Sessions by the number in their ID before falling back to text order.
 fn compare_session_ids(a: &str, b: &str) -> std::cmp::Ordering {
@@ -210,6 +211,47 @@ impl WorkspaceSnapshot {
                 .collect(),
             sessions,
         })
+    }
+}
+
+/// Tells when to read the lists of one Daemon again.
+pub(crate) struct ListFeed {
+    /// `None` for an older Daemon, which does not announce changes.
+    announced: Option<broadcast::Receiver<DaemonNotification>>,
+}
+
+impl ListFeed {
+    /// Create it before the first read, so no change gets lost.
+    pub(crate) fn new(client: &dyn DaemonClient, announces: bool) -> Self {
+        Self {
+            announced: announces.then(|| client.subscribe_notifications()),
+        }
+    }
+
+    pub(crate) fn announces(&self) -> bool {
+        self.announced.is_some()
+    }
+
+    /// Call it before each read. The read covers all earlier announcements.
+    pub(crate) fn start_read(&mut self) {
+        if let Some(announced) = &mut self.announced {
+            *announced = announced.resubscribe();
+        }
+    }
+
+    /// Completes when the lists can be old: after an announcement, or after the
+    /// Client missed notifications. It never completes for an older Daemon.
+    pub(crate) async fn changed(&mut self) {
+        if let Some(announced) = &mut self.announced {
+            loop {
+                match announced.recv().await {
+                    Ok(DaemonNotification::ListsChanged) | Err(RecvError::Lagged(_)) => return,
+                    Ok(_) => {}
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        }
+        std::future::pending::<()>().await;
     }
 }
 

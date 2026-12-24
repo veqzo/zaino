@@ -12,6 +12,9 @@ pub const METHOD_WORKSPACE_RUN_SCRIPT: &str = "workspace.run_script";
 pub const METHOD_WORKSPACE_CANCEL_OPERATION: &str = "workspace.cancel_operation";
 /// A Workspace was created or archived, or creation failed.
 pub const NOTIFY_WORKSPACE_CHANGED: &str = "workspace.changed";
+/// The result of `workspace.list` or `session.list` changed. No parameters.
+/// A change of only `latest_seq` or `updated_at_ms` is not announced.
+pub const NOTIFY_LISTS_CHANGED: &str = "lists.changed";
 /// An output chunk or the terminal result of a Workspace script.
 pub const NOTIFY_SCRIPT_OUTPUT: &str = "script.output";
 

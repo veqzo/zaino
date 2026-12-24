@@ -68,6 +68,7 @@ pub(super) async fn handle_initialize(
             sessions: true,
             lineups: true,
             usage: true,
+            list_notifications: true,
             supported_harnesses: HarnessKind::ALL.to_vec(),
         },
     })

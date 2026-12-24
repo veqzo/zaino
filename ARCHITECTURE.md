@@ -36,6 +36,23 @@ A cancel, a disconnect or a failed start stops the Harness and removes the
 `sess-N` directory. A cancel that arrives after the Session was published
 keeps the Session.
 
+## List changes
+
+A Daemon with the `list_notifications` capability sends `lists.changed` after
+each change of `workspace.list` or `session.list`. It sends it only to a Client
+that declares the same capability. A change of only `latest_seq` or
+`updated_at_ms` is not announced, because each event carries both. A
+connection that missed notifications gets one `lists.changed`.
+
+The Client reads both lists after a connection, after an announcement and after
+it missed notifications itself. It asks an older Daemon every two seconds. The
+same tick keeps the diff of the shown Workspace current for both.
+
+A branch switch outside the Daemon arrives through a watch on the `HEAD` of
+each registered checkout
+([head_watcher.rs](crates/zaino-daemon/src/server/head_watcher.rs)). The Daemon
+then records the new branch in `workspaces.json`.
+
 ## Crate Map and Dependency Direction
 
 | Crate | Workspace dependencies | Responsibility |

@@ -1053,6 +1053,7 @@ impl SessionManager {
             guard.dto.read_only_reason = Some(reason.clone());
             guard.supports_load_session = false;
             guard.save_meta("failed to save read-only session metadata");
+            guard.announce(&self.notifications);
             return Err(SessionError::ReadOnly {
                 id: session_id.to_owned(),
                 reason,
@@ -1114,6 +1115,7 @@ impl SessionManager {
                 warn_session(&mut guard, &self.notifications, warning);
             }
             guard.save_meta("failed to save resumed session metadata");
+            guard.announce(&self.notifications);
         }
 
         self.spawn_incoming_pump(

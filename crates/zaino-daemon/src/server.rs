@@ -3,6 +3,7 @@
 mod auth;
 mod handlers;
 mod handshake;
+mod head_watcher;
 mod orchestration;
 mod order;
 mod watcher;
@@ -25,8 +26,8 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, 
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::sync::CancellationToken;
 use zaino_protocol::{
-    BindAddrError, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES, RequestId,
-    resolve_bind_addr as resolve_shared_bind_addr,
+    BindAddrError, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES,
+    NOTIFY_LISTS_CHANGED, RequestId, resolve_bind_addr as resolve_shared_bind_addr,
 };
 
 use crate::identity::{MachineIdentityError, read_env_role};
@@ -146,6 +147,8 @@ pub struct ServeHandle {
     harnesses: Arc<HarnessRegistry>,
     #[cfg(test)]
     agent_task: tokio::task::AbortHandle,
+    #[cfg(test)]
+    notifications: Notifier,
     task: tokio::task::JoinHandle<Result<(), ServerError>>,
 }
 
@@ -278,6 +281,8 @@ async fn start_with_github(
     let cleanup_path = token_path.clone();
 
     let notif_tx = Notifier::default();
+    #[cfg(test)]
+    let agent_notifications = notif_tx.clone();
     let harnesses = Arc::new(HarnessRegistry::with_builtins());
     let workspaces = Arc::new(
         WorkspaceManager::load_or_new(config.paths.data_dir())
@@ -318,6 +323,12 @@ async fn start_with_github(
         usage,
     };
 
+    let head_task = head_watcher::spawn(
+        Arc::clone(&state.workspaces),
+        config.paths.programs().clone(),
+        notif_tx.clone(),
+        config.shutdown.clone(),
+    );
     let watcher_task = spawn_watcher(config.paths, notif_tx, config.shutdown.clone()).await;
     let shutdown = config.shutdown.clone();
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
@@ -395,6 +406,9 @@ async fn start_with_github(
         }
         sessions.shutdown_all().await;
         while usage_tasks.join_next().await.is_some() {}
+        if let Err(err) = head_task.await {
+            tracing::debug!(?err, "Git HEAD watcher ended with join error");
+        }
         if let Err(err) = watcher_task.await {
             tracing::debug!(?err, "watcher task ended with join error");
         }
@@ -423,6 +437,8 @@ async fn start_with_github(
         harnesses,
         #[cfg(test)]
         agent_task,
+        #[cfg(test)]
+        notifications: agent_notifications,
         task,
     })
 }
@@ -459,6 +475,72 @@ async fn transient_token_lock_and_failed_mcp_task_still_allow_restart() -> anyho
     assert!(matches!(server.wait().await,Err(ServerError::Task(err)) if err.is_cancelled()));
     assert!(!paths.auth_token_path().exists());
     start().await?.shutdown().await;
+    Ok(())
+}
+
+/// The test and the server share one thread, so the connection cannot read the
+/// channel while the test fills it.
+#[cfg(test)]
+#[tokio::test]
+async fn a_slow_client_is_told_to_read_the_lists_again() -> anyhow::Result<()> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    let dir = tempfile::tempdir()?;
+    let paths = DaemonPaths::resolve(&crate::PathOverrides {
+        home_dir: Some(dir.path().to_owned()),
+        store_dir: Some(dir.path().join(".zaino")),
+        config_dir: Some(dir.path().join("config")),
+        data_dir: Some(dir.path().join("data")),
+        ..crate::PathOverrides::default()
+    })?;
+    zaino_config::init_store(paths.store_root())?;
+    let server = start_server(ServeConfig {
+        paths,
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        env_role: None,
+        shutdown: CancellationToken::new(),
+    })
+    .await?;
+    let token = std::fs::read_to_string(&server.token_path)?;
+    let mut request = format!("ws://{}", server.local_addr).into_client_request()?;
+    let key = request.headers()["sec-websocket-key"].as_bytes().to_vec();
+    let credential = zaino_protocol::DaemonAuth::new(token.trim()).upgrade_token(&key);
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {credential}").parse()?);
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await?;
+    let initialize = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"initialize",
+        "params":{"protocol_version":zaino_protocol::PROTOCOL_VERSION, "nonce":([42_u8; 32]),
+            "client_name":"slow", "client_version":"0.1.0",
+            "capabilities":{"list_notifications":true}}});
+    socket
+        .send(Message::Text(initialize.to_string().into()))
+        .await?;
+    socket
+        .next()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("closed"))??;
+
+    for _ in 0..10_000 {
+        drop(
+            server
+                .notifications
+                .send(zaino_protocol::JsonRpcNotification::new(
+                    "test.noise",
+                    serde_json::json!({}),
+                )),
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(message) = socket.next().await {
+            if message?.to_text()?.contains(NOTIFY_LISTS_CHANGED) {
+                return anyhow::Ok(());
+            }
+        }
+        anyhow::bail!("closed")
+    })
+    .await??;
+    server.shutdown().await;
     Ok(())
 }
 
@@ -675,6 +757,13 @@ async fn handle_connection(
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "notification receiver lagged");
+                        // The missed ones can have announced a list change.
+                        held.push_back(Outgoing::lists_changed());
+                        if !requests.holds_notifications()
+                            && !send_notifications(&mut ws_tx, &mut held, requests.client.as_ref()).await
+                        {
+                            break;
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -696,8 +785,10 @@ async fn send_notifications<S: Sink<Message> + Unpin>(
     let adapt = client
         .is_some_and(|c| !c.session_progress)
         .then_some(handlers::session::adapt_legacy_event as fn(&mut serde_json::Value));
+    let lists = client.is_some_and(|c| c.list_notifications);
     while let Some(notif) = held.pop_front() {
-        if let Some(encoded) = notif.frame(adapt)
+        if (lists || notif.method != NOTIFY_LISTS_CHANGED)
+            && let Some(encoded) = notif.frame(adapt)
             && !send_frame(socket, Message::Text(encoded)).await
         {
             return false;

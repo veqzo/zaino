@@ -40,6 +40,8 @@ pub(super) struct Writes {
     meta_stale: bool,
     /// The last written metadata, without the values that the log restores.
     saved_meta: Option<Vec<u8>>,
+    /// The last announced list entry, without the values that each event changes.
+    listed: Option<Vec<u8>>,
 }
 
 impl Writes {
@@ -168,6 +170,21 @@ impl SessionRecord {
         }
         for notification in self.writes.outbox.drain(..) {
             drop(notifications.send(notification));
+        }
+        self.announce(notifications);
+    }
+
+    /// Tells the Clients when `session.list` shows something new. Call it after
+    /// each change that does not end in a commit.
+    pub(super) fn announce(&mut self, notifications: &Notifier) {
+        let mut dto = self.presented();
+        // Each chunk changes these. A Client gets them with the event.
+        dto.latest_seq = 0;
+        dto.updated_at_ms = 0;
+        let listed = serde_json::to_vec(&dto).ok();
+        if listed.is_none() || listed != self.writes.listed {
+            self.writes.listed = listed;
+            notifications.lists_changed();
         }
     }
 
@@ -322,7 +339,13 @@ impl SessionManager {
             .await
             .unwrap_or_else(|error| Err(std::io::Error::other(error)));
         let harness = self.config_harness(&record.dto.harness);
-        record.apply_log(read, harness)
+        let damaged = record.history.damage.is_some();
+        let events = record.apply_log(read, harness);
+        // Damage shows as an error state, and a repair takes it away.
+        if damaged != record.history.damage.is_some() {
+            record.announce(&self.notifications);
+        }
+        events
     }
 
     /// Locks a Session for `session.list` and `session.get`. They show the Step,
@@ -367,6 +390,8 @@ impl SessionManager {
 #[cfg(test)]
 mod tests {
     use std::fs;
+
+    use zaino_protocol::NOTIFY_SESSION_EVENT;
 
     use super::*;
     use crate::session::store::SYNCS;
@@ -474,14 +499,15 @@ mod tests {
         fs::create_dir(&log)?;
         chunk(&mut record, &notifications);
         // The Client still gets the event, and a replay has it.
-        assert_eq!(
-            client.try_recv()?.params.as_ref().map(|p| &p["seq"]),
-            Some(&1.into())
-        );
-        assert_eq!(
-            client.try_recv()?.params.as_ref().map(|p| &p["seq"]),
-            Some(&2.into())
-        );
+        let mut events = std::iter::from_fn(|| client.try_recv().ok())
+            .filter(|notification| notification.method == NOTIFY_SESSION_EVENT);
+        for seq in [1, 2] {
+            let event = events.next();
+            assert_eq!(
+                event.and_then(|event| Some(event.params.as_ref()?["seq"].clone())),
+                Some(seq.into())
+            );
+        }
         fs::remove_dir(&log)?;
         fs::rename(&aside, &log)?;
         assert_eq!(fs::read(&log)?, first);

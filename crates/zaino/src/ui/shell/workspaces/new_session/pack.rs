@@ -1,6 +1,7 @@
 use super::*;
 use crate::model::effective::{bar_category, category_color, category_totals, token_label};
 use crate::motion::Tween;
+use crate::theme::tabular_figures;
 use crate::ui::segmented::{StackedBar, segment_fractions};
 use std::time::Duration;
 use zaino_protocol::{
@@ -73,10 +74,6 @@ fn pack_kind(category: Category) -> &'static str {
         Category::Lineups => "lineup",
         Category::Settings => "setting",
     }
-}
-
-fn tabular_figures() -> gpui::FontFeatures {
-    gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
 }
 
 impl ZainoShell {

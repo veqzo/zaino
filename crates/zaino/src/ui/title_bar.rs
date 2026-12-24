@@ -342,7 +342,8 @@ fn toggle_maximize(window: &mut Window) {
 
 #[cfg(windows)]
 fn windows_zoom_command(maximized: bool) -> winsafe::co::SW {
-    // GPUI 0.3 zoom always maximizes on Windows. Match its native mouse handler.
+    // GPUI 0.3 zoom only maximized on Windows. The pinned commit toggles, but keep
+    // this native path until a Windows run confirms the toggle.
     if maximized {
         winsafe::co::SW::SHOWNORMAL
     } else {

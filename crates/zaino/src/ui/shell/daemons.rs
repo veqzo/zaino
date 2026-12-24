@@ -207,6 +207,8 @@ impl Render for Connections {
 mod tests {
     use super::*;
     use crate::daemon_client::MockDaemonClient;
+    use crate::ui::test_frames::DrawnBounds as _;
+    use gpui::TestBackgroundExecutorExt as _;
     use gpui::{Modifiers, TestAppContext};
     use zaino_protocol::{ConfigCategoryKind, ConfigListResult, StoreEntrySummary};
 
@@ -224,7 +226,7 @@ mod tests {
             ui: ".SystemUIFont".into(),
             mono: ".SystemUIFont".into(),
         };
-        let (root, view) = app.add_window_view(|_, cx| {
+        let (root, mut view) = app.add_window_view(|_, cx| {
             let mut shell = ZainoShell::new_with_client(rt.clone(), fonts, client, init, cx);
             shell.start_remotes(
                 &[RemoteDaemon {
@@ -236,12 +238,13 @@ mod tests {
             shell.state.navigate(NavRoute::Settings);
             shell
         });
+        let view = &mut view;
         rt.block_on(tokio::task::yield_now());
-        view.run_until_parked();
-        assert!(view.debug_bounds("settings-github-tickets-1").is_none());
-        let button = view.debug_bounds("daemon-reconnect-1").unwrap();
+        view.run_until_parked_with_frame();
+        assert!(view.drawn_bounds("settings-github-tickets-1").is_none());
+        let button = view.drawn_bounds("daemon-reconnect-1").unwrap();
         assert_eq!(button.size.height, px(30.));
-        assert!(button.right() < view.debug_bounds("Daemon").unwrap().right());
+        assert!(button.right() < view.drawn_bounds("Daemon").unwrap().right());
         view.simulate_click(button.center(), Modifiers::default());
         view.update(|_, cx| {
             let local = root.read(cx);
@@ -255,11 +258,7 @@ mod tests {
 
     async fn settings_window(
         app: &mut TestAppContext,
-    ) -> (
-        Arc<Runtime>,
-        Entity<ZainoShell>,
-        &mut gpui::VisualTestContext,
-    ) {
+    ) -> (Arc<Runtime>, Entity<ZainoShell>, gpui::VisualTestContext) {
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -274,7 +273,7 @@ mod tests {
         let remote = Arc::new(MockDaemonClient::new());
         let init = local.initialize().await.unwrap();
         let other = remote.initialize().await.unwrap();
-        let (root, view) = app.add_window_view(|_, cx| {
+        let (root, mut view) = app.add_window_view(|_, cx| {
             // An asynchronous device settings load could reset the test's motion preference.
             let build = |client: Arc<MockDaemonClient>, init, cx: &mut Context<ZainoShell>| {
                 let page = cx.new(|cx| SettingsPage::new(rt.clone(), None, cx));
@@ -288,12 +287,14 @@ mod tests {
             shell.state.navigate(NavRoute::Settings);
             shell
         });
-        (rt, root, view)
+        let view = &mut view;
+        (rt, root, view.clone())
     }
 
     #[gpui::test]
     async fn settings_column_scales(app: &mut TestAppContext) {
-        let (_rt, _root, view) = settings_window(app).await;
+        let (_rt, _root, mut view) = settings_window(app).await;
+        let view = &mut view;
         for (width, height, base, expected) in [
             (1024., 700., 16., 600.),
             (1280., 800., 16., 600.),
@@ -305,17 +306,17 @@ mod tests {
                 window.set_rem_size(px(base));
                 window.refresh();
             });
-            view.run_until_parked();
-            let column = view.debug_bounds("settings-panel").unwrap();
-            let card = view.debug_bounds("Daemon").unwrap();
+            view.run_until_parked_with_frame();
+            let column = view.drawn_bounds("settings-panel").unwrap();
+            let card = view.drawn_bounds("Daemon").unwrap();
             assert_eq!(card.size.width, px(expected));
             assert_eq!(card.center().x, column.center().x);
             assert_eq!(
-                view.debug_bounds("Editor").unwrap().size.width,
+                view.drawn_bounds("Editor").unwrap().size.width,
                 card.size.width
             );
             assert_eq!(
-                view.debug_bounds("settings-machine").unwrap().left() - card.left(),
+                view.drawn_bounds("settings-machine").unwrap().left() - card.left(),
                 px(1. + base)
             );
         }
@@ -324,23 +325,24 @@ mod tests {
     #[gpui::test]
     #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     async fn remote_switch_reverses_during_slide(app: &mut TestAppContext) {
-        let (rt, root, view) = settings_window(app).await;
+        let (rt, root, mut view) = settings_window(app).await;
+        let view = &mut view;
         view.simulate_resize(gpui::size(px(1200.), px(3000.)));
         rt.block_on(tokio::task::yield_now());
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
         let position = |view: &mut gpui::VisualTestContext| {
-            view.debug_bounds("settings-github-tickets-1-knob")
+            view.drawn_bounds("settings-github-tickets-1-knob")
                 .unwrap()
                 .left()
         };
         let start = position(view);
         let change = |view: &mut gpui::VisualTestContext, expected| {
-            let switch = view.debug_bounds("settings-github-tickets-1").unwrap();
+            let switch = view.drawn_bounds("settings-github-tickets-1").unwrap();
             view.simulate_click(switch.center(), Modifiers::default());
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 rt.block_on(tokio::task::yield_now());
-                view.run_until_parked();
+                view.run_until_parked_with_frame();
                 if view.update(|_, cx| root.read(cx).remotes[0].read(cx).show_github_tickets(cx))
                     == expected
                 {
@@ -350,10 +352,10 @@ mod tests {
             }
         };
         let advance = |view: &mut gpui::VisualTestContext, ms| {
-            view.background_executor
+            view.background_executor()
                 .advance_clock(Duration::from_millis(ms));
             view.update(|window, _| window.refresh());
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             position(view)
         };
         change(view, false);
@@ -374,25 +376,26 @@ mod tests {
     #[gpui::test]
     #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     async fn github_switch_tracks_remote_settings_and_connection(app: &mut TestAppContext) {
-        let (rt, root, view) = settings_window(app).await;
-        assert!(view.debug_bounds("settings-github-tickets-0").is_some());
-        assert!(view.debug_bounds("settings-github-tickets-1").is_some());
+        let (rt, root, mut view) = settings_window(app).await;
+        let view = &mut view;
+        assert!(view.drawn_bounds("settings-github-tickets-0").is_some());
+        assert!(view.drawn_bounds("settings-github-tickets-1").is_some());
         assert!(
-            view.debug_bounds("settings-session-progress-sidebar")
+            view.drawn_bounds("settings-session-progress-sidebar")
                 .is_some()
         );
         view.simulate_resize(gpui::size(px(1200.), px(3000.)));
         rt.block_on(tokio::task::yield_now());
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
         view.update(|_, cx| cx.set_reduce_motion(true));
         let knob = "settings-github-tickets-1-knob";
-        let before = view.debug_bounds(knob).unwrap().origin.x;
-        let switch = view.debug_bounds("settings-github-tickets-1").unwrap();
+        let before = view.drawn_bounds(knob).unwrap().origin.x;
+        let switch = view.drawn_bounds("settings-github-tickets-1").unwrap();
         view.simulate_click(switch.center(), Modifiers::default());
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             rt.block_on(tokio::task::yield_now());
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             if view.update(|_, cx| {
                 let local = root.read(cx);
                 assert!(local.show_github_tickets(cx));
@@ -402,20 +405,20 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "remote switch did not change");
         }
-        assert_eq!(view.debug_bounds(knob).unwrap().origin.x, before - px(12.));
+        assert_eq!(view.drawn_bounds(knob).unwrap().origin.x, before - px(12.));
         let peer = view.update(|_, cx| root.read(cx).remotes[0].clone());
         let connected = peer.update(view, |shell, cx| {
             cx.notify();
             std::mem::replace(&mut shell.connection, ConnectionState::Retrying)
         });
-        view.run_until_parked();
-        assert!(view.debug_bounds("settings-github-tickets-1").is_none());
+        view.run_until_parked_with_frame();
+        assert!(view.drawn_bounds("settings-github-tickets-1").is_none());
         peer.update(view, |shell, cx| {
             shell.connection = connected;
             cx.notify();
         });
-        view.run_until_parked();
-        assert_eq!(view.debug_bounds(knob).unwrap().origin.x, before - px(12.));
+        view.run_until_parked_with_frame();
+        assert_eq!(view.drawn_bounds(knob).unwrap().origin.x, before - px(12.));
     }
 
     #[gpui::test]
@@ -447,7 +450,7 @@ mod tests {
         });
         let init = local.initialize().await.unwrap();
         let other = remote.initialize().await.unwrap();
-        let (root, view) = app.add_window_view(|_, cx| {
+        let (root, mut view) = app.add_window_view(|_, cx| {
             let mut shell = ZainoShell::new_with_client(rt.clone(), fonts.clone(), local, init, cx);
             let peer =
                 cx.new(|cx| ZainoShell::new_with_client(rt.clone(), fonts, remote, other, cx));
@@ -455,12 +458,13 @@ mod tests {
             shell.state.navigate(NavRoute::Settings);
             shell
         });
-        let button = view.debug_bounds("daemon-select-1").unwrap();
+        let view = &mut view;
+        let button = view.drawn_bounds("daemon-select-1").unwrap();
         view.simulate_click(button.center(), Modifiers::default());
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             rt.block_on(tokio::task::yield_now());
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             if view.update(|_, cx| {
                 let selected = root.read(cx).selected_remote.as_ref().unwrap().read(cx);
                 selected.files_view.read(cx).selected_path() == Some("rules/remote.md")

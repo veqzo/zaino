@@ -96,6 +96,7 @@ impl ZainoShell {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::test_frames::DrawnBounds as _;
     use std::process::Command;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -138,7 +139,7 @@ mod tests {
             ui: ".SystemUIFont".into(),
             mono: ".SystemUIFont".into(),
         };
-        let (root, view) = app.add_window_view(|_, cx| {
+        let (root, mut view) = app.add_window_view(|_, cx| {
             let mut shell = ZainoShell::new_with_client(
                 rt.clone(),
                 fonts.clone(),
@@ -152,8 +153,9 @@ mod tests {
             shell.state.navigate(crate::model::NavRoute::Settings);
             shell
         });
+        let view = &mut view;
         view.update(|_, cx| ZainoShell::register_quit(&root, cx));
-        let button = view.debug_bounds("daemon-select-1").unwrap();
+        let button = view.drawn_bounds("daemon-select-1").unwrap();
         view.simulate_click(button.center(), gpui::Modifiers::default());
         view.update(|_, cx| assert!(root.read(cx).selected_remote.is_some()));
         view.simulate_keystrokes(if cfg!(target_os = "macos") {
@@ -161,7 +163,7 @@ mod tests {
         } else {
             "ctrl-q"
         });
-        view.update(|_, cx| {
+        view.cx.update(|cx| {
             let shell = root.read(cx);
             assert!(shell.quitting);
             assert!(shell.remotes[0].read(cx).quitting);
@@ -201,7 +203,7 @@ mod tests {
             cx.dispatch_action(&Quit);
             cx.dispatch_action(&Quit);
         });
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         let deadline = Instant::now() + Duration::from_secs(5);
         while mock.shutdown_count() == 0 {
             assert!(Instant::now() < deadline, "missing shutdown request");
@@ -218,7 +220,7 @@ mod tests {
         for (window, quitting) in [(first, false), (last, true)] {
             app.update(|cx| window.update(cx, |_, window, _| window.remove_window()))
                 .expect("close window");
-            app.run_until_parked();
+            app.run_until_parked_with_frame();
             app.update(|cx| assert_eq!(shell.read(cx).quitting, quitting));
         }
     }
@@ -227,7 +229,7 @@ mod tests {
     async fn quit_leaves_reused_daemon_running(app: &mut TestAppContext) {
         let (shell, mock) = shell(app).await;
         app.update(|cx| cx.dispatch_action(&Quit));
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         app.update(|cx| assert!(shell.read(cx).quitting));
         assert_eq!(mock.shutdown_count(), 0);
     }

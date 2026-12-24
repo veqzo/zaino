@@ -14,7 +14,7 @@ use zaino_protocol::{
 
 use crate::assets::IconName;
 use crate::motion::Tween;
-use crate::theme::{ColorToken, colors, unit};
+use crate::theme::{ColorToken, colors, tabular_figures, unit};
 use crate::ui::KeyboardControl as _;
 use crate::ui::components::{
     Button, button as shared_button, icon, section_label as shared_section_label, surface,
@@ -899,10 +899,6 @@ fn tick_bar(
         )
 }
 
-fn tabular_figures() -> gpui::FontFeatures {
-    gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
-}
-
 fn table_tick_color(harness: HarnessKind, value: Option<f64>) -> gpui::Hsla {
     match value {
         Some(pct) if pct >= WARNING_PERCENT => colors::WARNING.to_hsla(),
@@ -1010,7 +1006,7 @@ mod tests {
         });
         // Complete the startup request before injecting an RPC failure.
         runtime.block_on(tokio::task::yield_now());
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         app.update(|cx| {
             assert!(shell.read(cx).usage.task.is_none());
             assert_eq!(
@@ -1025,7 +1021,7 @@ mod tests {
         client.set_usage_failure(true);
         shell.update(app, |shell, cx| shell.load_usage(refresh, cx));
         runtime.block_on(tokio::task::yield_now());
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         app.update(|cx| {
             let usage = &shell.read(cx).usage;
             assert!(usage.task.is_none());

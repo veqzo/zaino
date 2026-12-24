@@ -245,7 +245,10 @@ impl Field {
         } else if is_primary_shortcut(key, "c") {
             let selected = &editor.text[range.clone()];
             if !selected.is_empty() {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected.to_owned()));
+                cx.write_clipboard(
+                    gpui::ClipboardKind::Standard,
+                    gpui::ClipboardItem::new_string(selected.to_owned()),
+                );
             }
             cx.stop_propagation();
             return;
@@ -255,7 +258,10 @@ impl Field {
                 cx.stop_propagation();
                 return;
             }
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected.to_owned()));
+            cx.write_clipboard(
+                gpui::ClipboardKind::Standard,
+                gpui::ClipboardItem::new_string(selected.to_owned()),
+            );
             editor.replace(range, "");
             drop(editor);
             self.commit(window, cx);
@@ -263,7 +269,10 @@ impl Field {
             return;
         } else if key.key == "v" && (modifiers.control || modifiers.platform) && !modifiers.alt {
             drop(editor);
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            if let Some(text) = cx
+                .read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|item| item.text())
+            {
                 self.insert(&text, window, cx);
             }
             cx.stop_propagation();

@@ -1,7 +1,8 @@
+use crate::ui::test_frames::DrawnBounds as _;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, Window};
+use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext};
 use tokio::runtime::Builder;
 use zaino_protocol::{
     HarnessKind, LineupAssignmentDto, LineupDto, LineupListResult, SessionCreateParams,
@@ -14,25 +15,25 @@ use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonNotification, MockDaemonClient};
 use crate::ui::redraw_budget::{self, Measurement, View};
 
-struct Fixture<'a> {
+struct Fixture {
     runtime: Arc<tokio::runtime::Runtime>,
     client: Arc<MockDaemonClient>,
     shell: Entity<ZainoShell>,
-    view: &'a mut VisualTestContext,
+    view: VisualTestContext,
     workspace_id: String,
     session_id: String,
 }
 
-impl<'a> Fixture<'a> {
-    async fn base(app: &'a mut TestAppContext) -> anyhow::Result<Self> {
+impl Fixture {
+    async fn base(app: &mut TestAppContext) -> anyhow::Result<Self> {
         Self::build(app, false).await
     }
 
-    async fn with_lineups(app: &'a mut TestAppContext) -> anyhow::Result<Self> {
+    async fn with_lineups(app: &mut TestAppContext) -> anyhow::Result<Self> {
         Self::build(app, true).await
     }
 
-    async fn build(app: &'a mut TestAppContext, lineups: bool) -> anyhow::Result<Self> {
+    async fn build(app: &mut TestAppContext, lineups: bool) -> anyhow::Result<Self> {
         let runtime = Arc::new(Builder::new_current_thread().enable_all().build()?);
         let client = Arc::new(MockDaemonClient::new());
         if lineups {
@@ -60,18 +61,19 @@ impl<'a> Fixture<'a> {
         if lineups {
             init.capabilities.usage = true;
         }
-        let (shell, view) = app.add_window_view(|_, cx| {
+        let (shell, mut view) = app.add_window_view(|_, cx| {
             let fonts = FontFamilies {
                 ui: ".SystemUIFont".into(),
                 mono: ".SystemUIFont".into(),
             };
             ZainoShell::new_with_client(runtime.clone(), fonts, client.clone(), init, cx)
         });
+        let view = &mut view;
         Ok(Self {
             runtime,
             client,
             shell,
-            view,
+            view: view.clone(),
             workspace_id: workspace.id,
             session_id: session.id,
         })
@@ -79,15 +81,15 @@ impl<'a> Fixture<'a> {
 
     fn activate(&mut self) {
         self.view.update(|window, _| window.activate_window());
-        self.view.run_until_parked();
+        self.view.run_until_parked_with_frame();
     }
 
     #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn wait(&mut self, selector: &'static str) -> Bounds<Pixels> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            self.view.run_until_parked();
-            if let Some(bounds) = self.view.debug_bounds(selector) {
+            self.view.run_until_parked_with_frame();
+            if let Some(bounds) = self.view.drawn_bounds(selector) {
                 return bounds;
             }
             assert!(Instant::now() < deadline, "Missing {selector}");
@@ -100,8 +102,8 @@ impl<'a> Fixture<'a> {
     fn wait_lineups_loaded(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            self.view.run_until_parked();
-            if self.shell.read_with(self.view, |shell, _| {
+            self.view.run_until_parked_with_frame();
+            if self.shell.read_with(&self.view, |shell, _| {
                 !shell.lineups.busy() && shell.lineups.first_status().is_some()
             }) {
                 return;
@@ -117,7 +119,7 @@ impl<'a> Fixture<'a> {
         let bounds = self.wait(row);
         self.view
             .simulate_click(bounds.center(), Modifiers::default());
-        self.view.run_until_parked();
+        self.view.run_until_parked_with_frame();
     }
 
     fn record(&self, seq: u64, event: SessionEventKind) {
@@ -145,7 +147,7 @@ impl<'a> Fixture<'a> {
 
     fn measure(&mut self, duration: Duration) -> Measurement {
         let runtime = Arc::clone(&self.runtime);
-        redraw_budget::measure(self.view, Some(runtime.as_ref()), duration)
+        redraw_budget::measure(&mut self.view, Some(runtime.as_ref()), duration)
     }
 }
 
@@ -250,7 +252,7 @@ async fn focused_text_field(app: &mut TestAppContext) {
     fixture
         .view
         .simulate_click(composer.center(), Modifiers::default());
-    fixture.view.run_until_parked();
+    fixture.view.run_until_parked_with_frame();
     assert!(
         fixture
             .view
@@ -273,7 +275,7 @@ async fn focused_text_field(app: &mut TestAppContext) {
             (View::RightPanel, 63, "#279"),
         ],
     );
-    measured.assert_frame_budget(64, "#279");
+    measured.assert_frame_budget(63, "#279");
 }
 
 #[gpui::test]
@@ -369,11 +371,11 @@ async fn one_streamed_chunk(app: &mut TestAppContext) {
         },
     );
     for _ in 0..8 {
-        fixture.view.run_until_parked();
+        fixture.view.run_until_parked_with_frame();
         fixture
             .runtime
             .block_on(async { tokio::task::yield_now().await });
-        fixture.view.run_until_parked();
+        fixture.view.run_until_parked_with_frame();
         if redraw_budget::measurement(0).total_renders() > 0 {
             break;
         }
@@ -382,8 +384,8 @@ async fn one_streamed_chunk(app: &mut TestAppContext) {
         redraw_budget::measurement(0).total_renders() > 0,
         "the streamed chunk did not render"
     );
-    let frames = fixture.view.update(Window::simulate_next_frame);
-    fixture.view.run_until_parked();
+    let frames = fixture.view.update(gpui::Window::run_next_frame_callbacks);
+    fixture.view.run_until_parked_with_frame();
     let measured = redraw_budget::measurement(frames);
     // One chunk renders once today, but it rebuilds every area of the shell.
     // #306 keeps the Session view and leaves the composer, Sidebar and tab bar
@@ -421,7 +423,7 @@ async fn pointer_moves_over_sidebar(app: &mut TestAppContext) {
     let runtime = Arc::clone(&fixture.runtime);
     let mut index = 0_usize;
     let measured = redraw_budget::measure_with(
-        fixture.view,
+        &mut fixture.view,
         Some(runtime.as_ref()),
         Duration::from_millis(16 * 24),
         |view| {

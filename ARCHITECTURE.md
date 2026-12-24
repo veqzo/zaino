@@ -20,9 +20,17 @@ for the SSH child. Neither operation shuts down the remote Daemon.
 | `zaino-config` | None | Synchronous Store domain and data formats |
 | `zaino-harness` | `zaino-config` | Synchronous native Harness adapters |
 | `zaino-daemon` | `zaino-protocol`, `zaino-config`, `zaino-harness` | Store and native I/O, CLI, and WebSocket server |
-| `zaino` | `zaino-protocol` | Native GPUI Client for Windows and macOS. Uses official `gpui` and `gpui_platform`, pinned to `=0.3.0` |
+| `zaino` | `zaino-protocol` | Native GPUI Client for Windows and macOS. Uses official `gpui` and `gpui_platform`, pinned to [one Git commit](#gpui-source) |
 
 The Client accesses the Store through the Daemon's wire API. The synchronous core computes plans without an async runtime or process globals. The Daemon owns filesystem writes and subprocesses. Async concurrency stays at the Daemon and Client edges. [Tidy](crates/zaino-daemon/tests/integration/tidy.rs) checks the manifest dependencies.
+
+### GPUI source
+
+The Client takes `gpui`, `gpui_platform` and the test renderer `gpui_renderer_wgpu` from [zed-industries/gpui](https://github.com/zed-industries/gpui) at commit `c267f389bcaee615f712d2dfcd9c6154471852d7`.
+
+- **Reason:** 0.3.0 wakes each window on Windows at every display refresh. The fix for that (upstream #757, frames on demand) and frame records for nested cached views (#648) have no common release.
+- **Allowed sources:** `deny.toml` accepts this repository and its own Git dependencies `Veykril/async-task` and `zed-industries/font-kit`. Tidy checks each commit in `Cargo.lock`.
+- **Way back:** when a crates.io release contains #757 and #648, pin that exact version, remove the Git entries from `deny.toml` and remove the Git constants and their test from Tidy.
 
 ## Key Seams
 

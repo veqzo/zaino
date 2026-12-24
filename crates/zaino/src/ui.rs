@@ -11,6 +11,8 @@ pub(crate) mod segmented;
 pub mod shell;
 pub mod sidebar;
 pub(crate) mod sync_row;
+#[cfg(all(test, debug_assertions))]
+pub(crate) mod test_frames;
 pub(crate) mod text_input;
 pub mod title_bar;
 pub(crate) mod views;

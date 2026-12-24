@@ -25,7 +25,7 @@ use crate::model::effective::{
     SourceKind, bar_category, category_color, row_action, source_kind, source_note_color,
     source_pill, suggestion_origin_label, token_hint, token_label,
 };
-use crate::theme::{ColorToken, colors, unit};
+use crate::theme::{ColorToken, colors, tabular_figures, unit};
 use crate::ui::components::{Popover, icon, section_label, surface};
 use crate::ui::segmented::{
     SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, StackedBar, highlight_overlay,
@@ -1156,7 +1156,7 @@ impl EffectiveConfigView {
                     .child(
                         div()
                             .debug_selector(|| "effective-total".into())
-                            .font_features(gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+                            .font_features(tabular_figures())
                             .text_size(unit(34.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(colors::TEXT.to_hsla())
@@ -1334,7 +1334,7 @@ impl EffectiveConfigView {
         let token_label_text = token_label(row);
         let token = div()
             .font_family(self.fonts.mono.clone())
-            .font_features(gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+            .font_features(tabular_figures())
             .text_size(unit(11.0))
             .text_color(colors::TEXT_3.to_hsla())
             .child(token_label_text);

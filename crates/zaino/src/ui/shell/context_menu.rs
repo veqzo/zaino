@@ -228,7 +228,10 @@ impl ZainoShell {
                     .and_then(|session| self.workspace_shell.model.workspace(&session.workspace_id))
                     .and_then(|workspace| workspace.branch.clone());
                 if let Some(branch) = branch {
-                    cx.write_to_clipboard(ClipboardItem::new_string(branch.clone()));
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        ClipboardItem::new_string(branch.clone()),
+                    );
                     self.show_toast(format!("Copied {branch}"), false, cx);
                 } else {
                     self.show_toast("No branch name", true, cx);

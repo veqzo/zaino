@@ -1492,22 +1492,23 @@ fn thinking_frames_leave_parent_idle(app: &mut gpui::TestAppContext) {
             div().child(thinking(window, cx))
         }
     }
-    let (parent, view) = app.add_window_view(|_, _| Host);
+    let (parent, mut view) = app.add_window_view(|_, _| Host);
+    let view = &mut view;
     view.update(|window, _| window.activate_window());
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     let notified = std::rc::Rc::new(std::cell::Cell::new(false));
     let flag = notified.clone();
     let _observer = view.update(|_, cx| cx.observe(&parent, move |_, _| flag.set(true)));
-    assert!(view.update(Window::simulate_next_frame) > 0);
+    assert!(view.update(gpui::Window::run_next_frame_callbacks) > 0);
     assert!(!notified.get(), "thinking frames notified the parent");
     view.update(|window, cx| {
         cx.set_reduce_motion(true);
         window.refresh();
     });
-    view.run_until_parked();
-    view.update(Window::simulate_next_frame);
-    view.run_until_parked();
-    assert_eq!(view.update(Window::simulate_next_frame), 0);
+    view.run_until_parked_with_frame();
+    view.update(gpui::Window::run_next_frame_callbacks);
+    view.run_until_parked_with_frame();
+    assert_eq!(view.update(gpui::Window::run_next_frame_callbacks), 0);
 }
 
 #[cfg(test)]

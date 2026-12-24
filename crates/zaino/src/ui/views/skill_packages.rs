@@ -10,7 +10,7 @@ use crate::model::packages::{
     AddDialogPhase, ConflictState, PackageBusy, PackageCard, PackageSkillRow,
     SkillPackagesViewModel, UpdateState, short_commit,
 };
-use crate::theme::{colors, layout, unit};
+use crate::theme::{colors, layout, tabular_figures, unit};
 use crate::ui::KeyboardControl as _;
 use crate::ui::components::{Button, Dialog, button, surface};
 use crate::ui::shell::ZainoShell;
@@ -761,8 +761,4 @@ fn muted_label(label: impl Into<String>) -> Div {
         .text_size(unit(11.0))
         .text_color(colors::TEXT_MUTED.to_hsla())
         .child(label.into())
-}
-
-fn tabular_figures() -> gpui::FontFeatures {
-    gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
 }

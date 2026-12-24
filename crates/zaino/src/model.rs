@@ -23,4 +23,4 @@ pub(crate) use settings::{
     ClientSaveQueue, ClientSettings, EditorPreset, SaveFinish, SaveStart, SettingsField,
     SettingsViewModel, client_settings_path,
 };
-pub(crate) use sync::{SyncAction, SyncToast, SyncViewModel};
+pub(crate) use sync::{SyncAction, SyncViewModel};

@@ -2782,11 +2782,12 @@ async fn closed_tab_releases_history_and_reloads_with_draft(app: &mut TestAppCon
         },
     );
     fixture.wait_until("completion toast", |f| {
-        f.root_shell.read_with(&f.view, |shell, _| {
+        f.root_shell.read_with(&f.view, |shell, cx| {
             shell
-                .ui_toast
-                .as_ref()
-                .is_some_and(|toast| toast.text.ends_with("finished"))
+                .toast_view
+                .read(cx)
+                .text()
+                .is_some_and(|text| text.ends_with("finished"))
         })
     });
     fixture.root_shell.read_with(&fixture.view, |shell, _| {
@@ -2821,12 +2822,13 @@ async fn closed_tab_releases_history_and_reloads_with_draft(app: &mut TestAppCon
     fixture.click("close-tab-0");
     fixture.permission(5);
     fixture.wait("session-island");
-    fixture.root_shell.read_with(&fixture.view, |shell, _| {
+    fixture.root_shell.read_with(&fixture.view, |shell, cx| {
         assert!(
             shell
-                .ui_toast
-                .as_ref()
-                .is_some_and(|toast| toast.text.ends_with("needs you"))
+                .toast_view
+                .read(cx)
+                .text()
+                .is_some_and(|text| text.ends_with("needs you"))
         );
     });
 }

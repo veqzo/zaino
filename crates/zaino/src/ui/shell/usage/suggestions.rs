@@ -1,9 +1,6 @@
 //! Usage warnings and confirmed Lineup switches.
 
-use super::{
-    HarnessKind, Lineups, UsageStatus, UsageView, WARNING_PERCENT, ZainoShell,
-    button as toast_button, colors,
-};
+use super::{HarnessKind, Lineups, UsageStatus, UsageView, WARNING_PERCENT, ZainoShell, colors};
 use crate::theme::{layout, unit};
 use crate::ui::components::{Button, button, presence};
 use gpui::prelude::FluentBuilder as _;
@@ -13,7 +10,7 @@ use gpui::{
 };
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct NoticeKey {
+pub(in crate::ui::shell) struct NoticeKey {
     lineup: String,
     harness: HarnessKind,
     window: Option<String>,
@@ -166,9 +163,7 @@ impl Render for UsageNotice {
                     button.on_click(cx.listener(move |_, _, _, cx| {
                         if let Some(shell) = dismiss_shell.upgrade() {
                             shell.update(cx, |shell, cx| {
-                                if shell.dismiss_suggestion(&dismiss_key) {
-                                    shell.notify_toast(cx);
-                                }
+                                shell.dismiss_suggestion(&dismiss_key, cx);
                                 cx.notify();
                             });
                         }
@@ -344,18 +339,19 @@ impl ZainoShell {
         )
     }
 
-    fn clear_suggestion(&mut self) -> bool {
-        if let Some(previous) = self.usage.suggestion.take()
-            && previous.sequence == self.ui_toast_seq
-        {
-            self.ui_toast = None;
-            return true;
+    fn clear_suggestion(&mut self, cx: &mut Context<Self>) {
+        if let Some(previous) = self.usage.suggestion.take() {
+            self.toast_view
+                .update(cx, |toast, cx| toast.hide(previous.sequence, cx));
         }
-        false
     }
 
-    fn dismiss_suggestion(&mut self, key: &NoticeKey) -> bool {
-        let cleared = self.clear_suggestion();
+    pub(in crate::ui::shell) fn dismiss_suggestion(
+        &mut self,
+        key: &NoticeKey,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_suggestion(cx);
         // Keep only the latest dismissal for each window and event kind.
         self.usage.dismissed.retain(|old| {
             old.lineup != key.lineup
@@ -365,16 +361,18 @@ impl ZainoShell {
                 || old.limited != key.limited
         });
         self.usage.dismissed.push(key.clone());
-        cleared
     }
 
-    fn confirm_suggestion(&mut self, key: &NoticeKey, id: &str, cx: &mut Context<Self>) {
+    pub(in crate::ui::shell) fn confirm_suggestion(
+        &mut self,
+        key: &NoticeKey,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
         if self.lineups.busy() {
             return;
         }
-        if self.clear_suggestion() {
-            self.notify_toast(cx);
-        }
+        self.clear_suggestion(cx);
         if !key.returning {
             self.usage.last_switch = Some(LastSwitch {
                 from: key.clone(),
@@ -390,9 +388,7 @@ impl ZainoShell {
             target: Some((target, name)),
         }) = self.usage.notice(&self.lineups)
         else {
-            if self.clear_suggestion() {
-                self.notify_toast(cx);
-            }
+            self.clear_suggestion(cx);
             return;
         };
         // Remember the event after auto-hide so polling cannot reopen the same toast.
@@ -409,54 +405,18 @@ impl ZainoShell {
         } else {
             "Switch"
         };
-        self.show_toast(format!("{} {action} to {name}?", key.label()), false, cx);
+        let text = format!("{} {action} to {name}?", key.label());
+        let offer = crate::ui::shell::toast::Offer {
+            key: key.clone(),
+            target: target.clone(),
+        };
+        let sequence = self
+            .toast_view
+            .update(cx, |toast, cx| toast.show(&text, false, Some(offer), cx));
         self.usage.suggestion = Some(Suggestion {
             key,
             target,
-            sequence: self.ui_toast_seq,
+            sequence,
         });
-    }
-
-    pub(in crate::ui::shell) fn suggestion_toast(
-        &mut self,
-        toast: Div,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let Some(current) = self
-            .usage
-            .suggestion
-            .as_ref()
-            .filter(|item| item.sequence == self.ui_toast_seq && self.ui_toast.is_some())
-        else {
-            return toast;
-        };
-        let key = current.key.clone();
-        let dismiss = key.clone();
-        let target = current.target.clone();
-        toast
-            .w(unit(420.0))
-            .occlude()
-            .flex()
-            .items_center()
-            .gap(unit(8.0))
-            .text_color(colors::TEXT.to_hsla())
-            .child(toast_button("suggestion-switch", "Switch").when(
-                !self.lineups.busy(),
-                |button| {
-                    button.on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.confirm_suggestion(&key, &target, cx);
-                    }))
-                },
-            ))
-            .child(
-                toast_button("suggestion-dismiss", "Not now").on_click(cx.listener(
-                    move |shell, _, _, cx| {
-                        if shell.dismiss_suggestion(&dismiss) {
-                            shell.notify_toast(cx);
-                        }
-                        cx.notify();
-                    },
-                )),
-            )
     }
 }

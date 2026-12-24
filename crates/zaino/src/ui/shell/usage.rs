@@ -27,7 +27,7 @@ use super::lineups::Lineups;
 
 pub(super) use suggestions::UsageNotice;
 
-mod suggestions;
+pub(super) mod suggestions;
 use suggestions::{LastSwitch, Notice, NoticeKey, Suggestion};
 const WARNING_PERCENT: f64 = 80.0;
 /// Fits `100%` in Figtree with tabular figures at every supported UI scale.
@@ -1030,7 +1030,7 @@ fn section_label(label: &'static str) -> Div {
         .child(label)
 }
 
-fn button(
+pub(super) fn button(
     id: impl Into<gpui::SharedString>,
     label: impl Into<gpui::SharedString>,
 ) -> gpui::Stateful<Div> {

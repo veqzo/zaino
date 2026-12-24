@@ -218,7 +218,7 @@ async fn archive_worktree_refuses_then_confirms_with_second_hold_and_updates_sid
     let calls = fixture.client.workspace_archive_calls();
     assert_eq!(calls.len(), 2);
     assert!(calls[1].force);
-    fixture.shell.read_with(&fixture.view, |shell, _cx| {
+    fixture.shell.read_with(&fixture.view, |shell, cx| {
         assert!(
             !shell
                 .workspace_shell
@@ -230,7 +230,7 @@ async fn archive_worktree_refuses_then_confirms_with_second_hold_and_updates_sid
         assert_eq!(shell.workspace_shell.model.tabs().len(), 0);
         assert_eq!(shell.state.route, NavRoute::Settings);
         assert_eq!(
-            shell.ui_toast.as_ref().map(|toast| toast.text.as_str()),
+            shell.toast_view.read(cx).text(),
             Some("Worktree wt-demo archived")
         );
     });
@@ -253,9 +253,9 @@ async fn archived_worktree_toast_escapes_control_characters_in_name(app: &mut Te
     fixture.shell.update(&mut fixture.view, |shell, cx| {
         assert!(shell.workspace_archived(&managed.id, "wt-\u{1b}[31mdemo", cx));
     });
-    fixture.shell.read_with(&fixture.view, |shell, _| {
+    fixture.shell.read_with(&fixture.view, |shell, cx| {
         assert_eq!(
-            shell.ui_toast.as_ref().map(|toast| toast.text.as_str()),
+            shell.toast_view.read(cx).text(),
             Some("Worktree wt-\\u{1b}[31mdemo archived")
         );
     });

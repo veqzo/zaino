@@ -281,6 +281,7 @@ mod tests {
     use crate::ui::test_frames::DrawnBounds as _;
     use gpui::TestBackgroundExecutorExt as _;
     use gpui::{Modifiers, TestAppContext};
+    use std::time::Duration;
     use zaino_protocol::{ConfigCategoryKind, ConfigListResult, StoreEntrySummary};
 
     #[gpui::test]

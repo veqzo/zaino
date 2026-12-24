@@ -140,7 +140,7 @@ fn capture_client_views() -> anyhow::Result<()> {
             .advance_clock(Duration::from_millis(220));
         window.update(&mut app, |shell, window, cx| {
             if shell.state.route == NavRoute::Lineups {
-                shell.ui_toast = None;
+                shell.toast_view.update(cx, super::toast::ToastView::clear);
                 shell.usage.clear_suggestion_for_screenshot();
                 shell.lineups.settle_highlight_for_screenshot();
             }
@@ -173,7 +173,7 @@ fn capture_client_views() -> anyhow::Result<()> {
         Ok(())
     };
     shot("01-session", &|s, _, cx| {
-        s.ui_toast = None;
+        s.toast_view.update(cx, super::toast::ToastView::clear);
         s.usage.clear_suggestion_for_screenshot();
         s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
     })?;
@@ -670,7 +670,7 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.show_toast("Copied feat/client-design", false, cx);
     })?;
     shot("252-settings-scrollbar", &|s, w, cx| {
-        s.ui_toast = None;
+        s.toast_view.update(cx, super::toast::ToastView::clear);
         s.activate_sidebar(SidebarItem::Settings, w, cx);
     })?;
     shot("252-composer-scrollbar", &|s, _, cx| {
@@ -679,7 +679,7 @@ fn capture_client_views() -> anyhow::Result<()> {
     })?;
     shot("252-offline-notice", &|s, _, cx| {
         s.edit_prompt(&session, "", 0, cx);
-        s.ui_toast = None;
+        s.toast_view.update(cx, super::toast::ToastView::clear);
         *s.connection = crate::model::ConnectionState::Offline {
             reason: "connection closed".into(),
         };

@@ -24,7 +24,7 @@ use crate::ui::KeyboardControl as _;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -34,9 +34,7 @@ use gpui::{
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
-use zaino_protocol::{
-    InitializeResult, SessionDto, SessionGetParams, ShownSessionsParams, escape_terminal_text,
-};
+use zaino_protocol::{InitializeResult, SessionDto, SessionGetParams, ShownSessionsParams};
 
 use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
@@ -47,7 +45,7 @@ use crate::daemon_launcher::{
 use crate::model::workspaces::Tab;
 use crate::model::{
     AgentConfigMode, ConnectionState, NavRoute, ShellState, SidebarItem, SyncAction, SyncBadge,
-    SyncToast, SyncViewModel,
+    SyncViewModel,
 };
 use crate::theme::{colors, layout, unit};
 use crate::ui::agent_config::AgentConfigFiles;
@@ -205,8 +203,6 @@ pub struct ZainoShell {
     settings_page: gpui::Entity<SettingsPage>,
     settings_subscription: Option<gpui::Subscription>,
     effective_subscription: Option<gpui::Subscription>,
-    ui_toast: Option<SyncToast>,
-    ui_toast_seq: u64,
     restart_pending: bool,
     palette: palette::CommandPalette,
     context_menu: context_menu::SessionContextMenu,
@@ -476,8 +472,6 @@ impl ZainoShell {
             settings_page,
             settings_subscription: None,
             effective_subscription: None,
-            ui_toast: None,
-            ui_toast_seq: 0,
             restart_pending: false,
             palette,
             context_menu,
@@ -1098,24 +1092,9 @@ impl ZainoShell {
         is_error: bool,
         cx: &mut Context<Self>,
     ) {
-        // Toasts can contain Workspace names, paths and errors; escape them all at the slot.
-        let text = escape_terminal_text(&text.into());
-        self.ui_toast_seq = self.ui_toast_seq.wrapping_add(1);
-        let id = self.ui_toast_seq;
-        self.ui_toast = Some(SyncToast { text, is_error });
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(2200))
-                .await;
-            drop(this.update(cx, |shell, cx| {
-                if shell.ui_toast_seq == id {
-                    shell.ui_toast = None;
-                    shell.notify_toast(cx);
-                }
-            }));
-        })
-        .detach();
-        self.notify_toast(cx);
+        let text = text.into();
+        self.toast_view
+            .update(cx, |toast, cx| toast.show(&text, is_error, None, cx));
     }
 
     fn schedule_toast_clear(&mut self, cx: &mut Context<Self>) {
@@ -1560,9 +1539,6 @@ impl ZainoShell {
         self.context_menu.notify_if_open(cx);
         self.notify_ticket_details(cx);
         self.notify_island(cx);
-        if self.ui_toast.is_some() {
-            self.notify_toast(cx);
-        }
         if self.sync.is_popover_open() {
             self.notify_sync_popover(cx);
         }

@@ -387,18 +387,12 @@ async fn one_streamed_chunk(app: &mut TestAppContext) {
     let frames = fixture.view.update(gpui::Window::run_next_frame_callbacks);
     fixture.view.run_until_parked_with_frame();
     let measured = redraw_budget::measurement(frames);
-    // One chunk renders once today, but it rebuilds every area of the shell.
-    // #306 keeps the Session view and leaves the composer, Sidebar and tab bar
-    // untouched; #307 makes the closed right panel its own view.
+    assert_eq!(measured.renders(View::Session), 1);
     assert_render_budgets(
         &measured,
         &[
             (View::Shell, 1, "#306"),
-            (View::Sidebar, 1, "#306"),
-            (View::TabBar, 1, "#306"),
             (View::Session, 1, ""),
-            (View::Composer, 1, "#306"),
-            (View::Field, 1, "#306"),
             (View::RightPanel, 1, "#307"),
         ],
     );
@@ -452,4 +446,59 @@ async fn pointer_moves_over_sidebar(app: &mut TestAppContext) {
         ],
     );
     measured.assert_frame_budget(0, "");
+}
+
+#[gpui::test]
+async fn typing_leaves_messages_idle(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.open_session();
+    let composer = fixture.wait("session-composer");
+    fixture.activate();
+    fixture
+        .view
+        .simulate_click(composer.center(), Modifiers::default());
+    // GPUI refreshes every view when input switches from mouse to keyboard
+    // to clear hover styles. Measure typing in keyboard mode.
+    fixture.view.simulate_keystrokes("left");
+    fixture.settle(Duration::from_secs(1));
+    redraw_budget::reset();
+    fixture.view.simulate_input("draft");
+    fixture.view.run_until_parked_with_frame();
+    let measured = redraw_budget::measurement(0);
+    assert!(measured.renders(View::Composer) > 0);
+    assert_eq!(measured.renders(View::Session), 0, "{measured:?}");
+}
+
+#[gpui::test]
+async fn burst_at_end_of_long_answer_has_bounded_layout(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.record(
+        1,
+        SessionEventKind::AgentMessageChunk {
+            text: "completed paragraph\n".repeat(4096),
+        },
+    );
+    fixture.open_session();
+    fixture.wait("session-agent-1");
+    fixture.settle(Duration::from_secs(1));
+    redraw_budget::reset();
+    for seq in 2..=33 {
+        fixture.emit(
+            seq,
+            SessionEventKind::AgentMessageChunk {
+                text: "word ".into(),
+            },
+        );
+    }
+    fixture.view.run_until_parked_with_frame();
+    let measured = redraw_budget::measurement(0);
+    assert_eq!(measured.renders(View::Session), 1);
+    measured.assert_render_budget(View::Composer, 0, "");
+    measured.assert_render_budget(View::Sidebar, 0, "");
+    measured.assert_render_budget(View::TabBar, 0, "");
+    let bytes = redraw_budget::MESSAGE_BYTES.get();
+    assert!(
+        (160..=4096).contains(&bytes),
+        "{bytes} bytes sent to layout"
+    );
 }

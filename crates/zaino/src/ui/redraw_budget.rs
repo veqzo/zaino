@@ -74,6 +74,7 @@ impl View {
 }
 
 thread_local! {
+    pub(crate) static MESSAGE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RENDERS: RefCell<BTreeMap<View, usize>> = const { RefCell::new(BTreeMap::new()) };
 }
 
@@ -85,6 +86,7 @@ pub(crate) fn record_render(view: View) {
 
 /// Clears every render counter. Call this after setup has settled.
 pub(crate) fn reset() {
+    MESSAGE_BYTES.set(0);
     RENDERS.with(|counts| counts.borrow_mut().clear());
 }
 

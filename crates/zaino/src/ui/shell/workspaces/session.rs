@@ -18,6 +18,7 @@ mod effective;
 mod island;
 mod motion;
 mod timeline;
+mod views;
 
 use self::motion::{
     ColorTransition, DECK_FAN_DURATION, PERMISSION_BORDER_DURATION, PERMISSION_BUTTONS_DURATION,
@@ -86,6 +87,8 @@ pub(super) fn motion_enabled(window: &gpui::Window, cx: &gpui::App) -> bool {
 
 #[derive(Default)]
 pub(in crate::ui::shell) struct Sessions {
+    views: views::Views,
+    pending: Vec<PreparedEvent>,
     timelines: HashMap<String, Timeline>,
     answering: HashSet<(String, String)>,
     drafts: HashMap<String, composer::Draft>,
@@ -227,11 +230,49 @@ impl ZainoShell {
         }
     }
 
-    pub(in crate::ui::shell) fn session_event(
+    pub(in crate::ui::shell) fn queue_session_event(
         &mut self,
-        envelope: PreparedEvent,
+        event: PreparedEvent,
         cx: &mut Context<Self>,
     ) {
+        let visible = self.visible_session_id() == Some(&event.session_id);
+        let sessions = &mut self.workspace_shell.sessions;
+        if visible
+            && matches!(
+                event.wire(),
+                Some(SessionEventKind::AgentMessageChunk { .. })
+            )
+            && let Some(view) = &sessions.views.messages
+        {
+            if sessions.pending.is_empty() {
+                gpui::App::notify(cx, view.entity_id());
+            }
+            sessions.pending.push(event);
+        } else {
+            self.flush_session_events(cx);
+            self.session_event(event, cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::ui::shell) fn flush_session_events(&mut self, cx: &mut Context<Self>) {
+        let sessions = &mut self.workspace_shell.sessions;
+        let pending = std::mem::take(&mut sessions.pending);
+        if let Some(first) = pending.first()
+            && pending
+                .iter()
+                .all(|event| event.session_id == first.session_id)
+            && let Some(timeline) = sessions.timelines.get_mut(&first.session_id)
+            && timeline.ingest_chunks(&pending)
+        {
+            return;
+        }
+        for event in pending {
+            self.session_event(event, cx);
+        }
+    }
+
+    fn session_event(&mut self, envelope: PreparedEvent, cx: &mut Context<Self>) {
         let id = envelope.session_id.clone();
         let model = &mut self.workspace_shell.model;
         if let Some(session) = model
@@ -677,11 +718,18 @@ impl ZainoShell {
                     .text_color(colors::TEXT_2.to_hsla())
                     .child(text.clone()),
             ),
-            Content::Agent(text) => div().child(
-                marked("agent", seq)
-                    .line_height(gpui::relative(1.6))
-                    .child(text.clone()),
-            ),
+            Content::Agent(text) => {
+                #[cfg(all(test, debug_assertions))]
+                crate::ui::redraw_budget::MESSAGE_BYTES
+                    .with(|bytes| bytes.set(bytes.get() + text.len()));
+                let line = text.strip_suffix('\n').unwrap_or(text);
+                div().child(
+                    marked("agent", seq)
+                        .line_height(gpui::relative(1.6))
+                        .when(line.is_empty(), |row| row.h(unit(13.0 * 1.6)))
+                        .child(line.to_owned()),
+                )
+            }
             Content::Permission(permission) => {
                 self.render_permission(id, index, seq, permission, shell, &mut render)
             }
@@ -975,12 +1023,15 @@ impl ZainoShell {
             }
         };
         div()
-            .id(("timeline-row", seq))
+            .id(("timeline-row", index))
             .relative()
             .top(unit(8.0 * (1.0 - rise)))
             .opacity(rise)
             .w_full()
-            .pb(unit(14.0))
+            .when(
+                !matches!(&row.content, Content::Agent(text) if text.ends_with('\n')),
+                |row| row.pb(unit(14.0)),
+            )
             .text_size(unit(13.0))
             .line_height(gpui::relative(1.5))
             .text_color(colors::TEXT_BODY.to_hsla())

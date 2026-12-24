@@ -1360,6 +1360,11 @@ impl Render for ZainoShell {
         let usage_sidebar = self.render_usage_sidebar(window, cx, now);
         let new_session_active = self.state.route == NavRoute::Workspace
             && self.workspace_shell.model.active() == Some(&Tab::NewSession);
+        self.set_new_session_page_visible(new_session_active);
+        if self.state.route != NavRoute::Settings && self.settings_page.read(cx).has_notice() {
+            self.settings_page
+                .update(cx, |page, _| page.leave_settings());
+        }
         let sidebar = render_sidebar(
             &self.state,
             &self.sidebar_focus,

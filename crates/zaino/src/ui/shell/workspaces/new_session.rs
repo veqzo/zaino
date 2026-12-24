@@ -14,6 +14,7 @@ pub(super) struct Draft {
     prompt_focus: Option<gpui::FocusHandle>,
     starting: bool,
     outcome: Option<Result<(), String>>,
+    visible: bool,
     pack: pack::Preview,
     role: String,
     lineup: String,
@@ -25,6 +26,28 @@ pub(super) struct Draft {
     workspace_option_focus: std::collections::BTreeMap<String, gpui::FocusHandle>,
     lineup_option_focus: std::collections::BTreeMap<String, gpui::FocusHandle>,
     menu: Option<Menu>,
+}
+
+impl Draft {
+    /// Drops a successful start notice when the page opens again.
+    pub(super) fn dismiss_started_notice(&mut self) {
+        if matches!(self.outcome, Some(Ok(()))) {
+            self.outcome = None;
+        }
+    }
+
+    /// Drops old status text when the developer edits the form.
+    pub(super) fn clear_status(&mut self) {
+        self.outcome = None;
+    }
+
+    /// Tracks page visibility so returning to the page clears only the success notice.
+    pub(super) fn set_page_visible(&mut self, visible: bool) {
+        if visible && !self.visible {
+            self.dismiss_started_notice();
+        }
+        self.visible = visible;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -113,6 +136,11 @@ fn lineup_subtitle(lineup: &LineupDto, role: &str) -> String {
 impl ZainoShell {
     pub(in crate::ui::shell) fn creating_session(&self) -> bool {
         self.workspace_shell.model.active() == Some(&Tab::NewSession)
+    }
+
+    /// Tracks whether the New session page is visible in the current route.
+    pub(in crate::ui::shell) fn set_new_session_page_visible(&mut self, visible: bool) {
+        self.workspace_shell.new_session.set_page_visible(visible);
     }
 
     fn active_lineup(&self) -> Option<&LineupDto> {
@@ -450,6 +478,7 @@ impl ZainoShell {
                             .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                             .on_click(cx.listener(move |shell, _, window, cx| {
                                 shell.workspace_shell.new_session.menu = None;
+                                shell.workspace_shell.new_session.clear_status();
                                 let id = id.clone();
                                 let focus =
                                     shell.workspace_shell.new_session.workspace_focus.clone();
@@ -550,6 +579,7 @@ impl ZainoShell {
                             .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                             .on_click(cx.listener(move |shell, _, window, cx| {
                                 shell.workspace_shell.new_session.menu = None;
+                                shell.workspace_shell.new_session.clear_status();
                                 let id = id.clone();
                                 let focus = shell.workspace_shell.new_session.lineup_focus.clone();
                                 shell.update_lineups(Some(id), cx);
@@ -688,6 +718,7 @@ impl ZainoShell {
                                 draft.role.clone_from(&role);
                                 draft.model.clear();
                                 draft.menu = None;
+                                draft.clear_status();
                                 shell.sync_new_session(cx);
                                 cx.notify();
                             }
@@ -759,7 +790,9 @@ impl ZainoShell {
                     cx,
                     move |text, _, cx| {
                         drop(shell.update(cx, |shell, cx| {
-                            text.clone_into(&mut shell.workspace_shell.new_session.model);
+                            let draft = &mut shell.workspace_shell.new_session;
+                            text.clone_into(&mut draft.model);
+                            draft.clear_status();
                             cx.notify();
                         }));
                     },
@@ -797,9 +830,13 @@ impl ZainoShell {
                     Ok(()) => div()
                         .debug_selector(|| "session-started".into())
                         .child("Session started"),
-                    Err(message) => div()
-                        .text_color(colors::DANGER.to_hsla())
-                        .child(message.clone()),
+                    Err(message) => {
+                        let selector = format!("new-session-error-{message}");
+                        div()
+                            .debug_selector(move || selector.clone())
+                            .text_color(colors::DANGER.to_hsla())
+                            .child(message.clone())
+                    }
                 });
         let column = column.child(self.render_pack(window, cx)).children(outcome);
         div().size_full().child(crate::ui::scrollbar::scrolled(

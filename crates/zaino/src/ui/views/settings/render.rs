@@ -47,8 +47,10 @@ impl Render for SettingsPage {
             .child(content);
 
         if let Some(error) = self.model.error() {
+            let selector = format!("settings-error-{error}");
             page = page.child(
                 div()
+                    .debug_selector(move || selector.clone())
                     .text_size(unit(12.0))
                     .text_color(colors::DANGER.to_hsla())
                     .child(error.to_owned()),
@@ -74,8 +76,10 @@ impl SettingsPage {
             .text_size(unit(12.0))
             .text_color(colors::TEXT_3.to_hsla());
         if let Some(notice) = self.model.notice() {
+            let selector = format!("settings-notice-{notice}");
             bar = bar.child(
                 div()
+                    .debug_selector(move || selector.clone())
                     .text_color(colors::SUCCESS.to_hsla())
                     .child(notice.to_owned()),
             );
@@ -153,6 +157,7 @@ impl SettingsPage {
                 ))
                 .child(
                     button("settings-add-workspace", Button::Bordered, true, window, cx)
+                        .debug_selector(|| "settings-add-workspace".into())
                         .on_click(cx.listener(|this, _, _, cx| this.add_workspace(cx)))
                         .child("Add workspace"),
                 ),

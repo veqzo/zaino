@@ -292,6 +292,64 @@ fn platform_shortcut(key: &str) -> String {
 }
 
 #[gpui::test]
+async fn new_session_nav_row_is_active_only_on_its_page(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait("session-sess-1");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("nav-label-new-session-tab-false")
+            .is_some(),
+        "the row starts inactive on the default page"
+    );
+
+    fixture.click("new-session-tab");
+    fixture.wait("new-session-column");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("nav-label-new-session-tab-true")
+            .is_some()
+    );
+    assert!(
+        fixture
+            .view
+            .debug_bounds("nav-label-new-session-tab-false")
+            .is_none()
+    );
+
+    fixture.click("nav-lineups");
+    fixture.wait("lineup-page");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("nav-label-new-session-tab-false")
+            .is_some(),
+        "a page hides the active New session row"
+    );
+
+    let session: &'static str = format!("session-{}", fixture.session_id).leak();
+    fixture.click(session);
+    fixture.wait("session-composer");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("nav-label-new-session-tab-false")
+            .is_some(),
+        "another Workspace tab hides the active New session row"
+    );
+
+    fixture.click("new-session-tab");
+    fixture.wait("new-session-column");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("nav-label-new-session-tab-true")
+            .is_some()
+    );
+}
+
+#[gpui::test]
 async fn search_row_opens_palette_and_nav_rows_have_icons_and_shortcuts(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
 

@@ -1,9 +1,17 @@
 //! Shared Client controls. Measurements use the window's rem size.
-use crate::theme::{colors, unit};
+use crate::assets::IconName;
+use crate::theme::{ColorToken, colors, unit};
 use crate::{motion::Tween, ui::KeyboardControl as _};
 use gpui::{App, BoxShadow, Pixels, Stateful, StatefulInteractiveElement as _, Window};
 use gpui::{Div, InteractiveElement as _, ParentElement as _, Styled as _, div};
 use std::time::Duration;
+
+/// Paints a registered icon asset with an explicit colour token.
+pub(crate) fn icon(name: IconName, color: ColorToken) -> gpui::Svg {
+    gpui::svg()
+        .path(name.asset_path())
+        .text_color(color.to_hsla())
+}
 
 /// Shared shadow of the floating surfaces: composer, island, and popovers (`DESIGN.md` §2).
 pub(crate) fn floating_shadow(

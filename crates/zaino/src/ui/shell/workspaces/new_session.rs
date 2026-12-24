@@ -3,6 +3,7 @@ mod pack;
 mod start;
 use crate::model::ConnectionState;
 use crate::theme::ColorToken;
+use crate::ui::components::icon;
 use crate::ui::text_input::text_field;
 use gpui::prelude::FluentBuilder as _;
 use zaino_protocol::{HarnessKind, LineupDto};
@@ -77,6 +78,17 @@ fn roles(lineup: &LineupDto) -> Vec<&str> {
         _ => 4,
     });
     roles
+}
+
+fn role_icon(role: &str) -> crate::assets::IconName {
+    use crate::assets::IconName;
+    match role.to_ascii_lowercase().as_str() {
+        "planner" => IconName::Planner,
+        "implementer" => IconName::Implementer,
+        "explorer" => IconName::Explorer,
+        "reviewer" => IconName::Reviewer,
+        _ => IconName::Role,
+    }
 }
 
 fn lineup_subtitle(lineup: &LineupDto, role: &str) -> String {
@@ -633,7 +645,8 @@ impl ZainoShell {
             for role in &role_names {
                 let role = role.as_str();
                 let selected = active_role == role;
-                let icon = role.to_ascii_lowercase();
+                let icon_name = role_icon(role);
+                let icon_selector = format!("role-icon-{role}");
                 let mut label = role.to_owned();
                 if let Some(first) = label.get_mut(..1) {
                     first.make_ascii_uppercase();
@@ -663,19 +676,10 @@ impl ZainoShell {
                         .when(!selected, |pill| {
                             pill.hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                         })
-                        .when(
-                            matches!(
-                                icon.as_str(),
-                                "planner" | "implementer" | "explorer" | "reviewer"
-                            ),
-                            |pill| {
-                                pill.child(
-                                    svg()
-                                        .path(format!("icons/{icon}.svg"))
-                                        .size(unit(14.))
-                                        .text_color(style.icon.to_hsla()),
-                                )
-                            },
+                        .child(
+                            icon(icon_name, style.icon)
+                                .debug_selector(move || icon_selector.clone())
+                                .size(unit(14.)),
                         )
                         .child(label)
                         .on_click(cx.listener(move |shell, _, _, cx| {
@@ -817,7 +821,8 @@ impl ZainoShell {
 
 #[cfg(test)]
 mod tests {
-    use super::{RolePillStyle, daemon_status_color, role_pill_style};
+    use super::{RolePillStyle, daemon_status_color, role_icon, role_pill_style};
+    use crate::assets::IconName;
     use crate::model::ConnectionState;
     use crate::theme::colors;
     use zaino_protocol::{DaemonCapabilities, InitializeResult, ProtocolVersion};
@@ -834,6 +839,16 @@ mod tests {
             capabilities: DaemonCapabilities::default(),
         });
         state
+    }
+
+    #[test]
+    fn roles_with_a_design_icon_keep_it_and_others_use_the_neutral_icon() {
+        assert_eq!(role_icon("planner"), IconName::Planner);
+        assert_eq!(role_icon("Implementer"), IconName::Implementer);
+        assert_eq!(role_icon("EXPLORER"), IconName::Explorer);
+        assert_eq!(role_icon("reviewer"), IconName::Reviewer);
+        assert_eq!(role_icon("Default"), IconName::Role);
+        assert_eq!(role_icon("asker"), IconName::Role);
     }
 
     #[test]

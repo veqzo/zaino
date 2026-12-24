@@ -1233,3 +1233,33 @@ async fn open_right_panel_skips_unrelated_stream_frames(app: &mut TestAppContext
     measured.assert_frame_budget(0, "");
     fixture.wait("session-context-323-200000");
 }
+
+#[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+async fn a_new_drift_count_redraws_the_cached_sidebar(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.activate();
+    fixture.wait("nav-agent-config");
+    fixture.settle(Duration::from_secs(1));
+    seed_regenerate(&fixture.client);
+    fixture
+        .client
+        .emit_notification(DaemonNotification::ConfigChanged(
+            zaino_protocol::ConfigChangedNotification {
+                paths: Vec::new(),
+                reason: "filesystem".into(),
+            },
+        ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut renders = 0;
+    while renders == 0 {
+        assert!(Instant::now() < deadline, "the Sidebar was not redrawn");
+        renders += fixture
+            .measure(Duration::from_millis(16))
+            .renders(View::Sidebar);
+    }
+    let hint = fixture.shell.read_with(&fixture.view, |shell, _| {
+        shell.sidebar_model.drift_hint.clone()
+    });
+    assert_eq!(hint.as_deref(), Some("1 drift"));
+}

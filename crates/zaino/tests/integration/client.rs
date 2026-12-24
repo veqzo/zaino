@@ -372,7 +372,7 @@ async fn ws_daemon_client_auto_starts_live_daemon_and_receives_watch_notificatio
     Ok(())
 }
 
-/// Writes a fake `ssh` that records its own PID and runs the local Bridge.
+/// Writes a fake `ssh` that validates arguments and runs the local Bridge.
 fn write_fake_ssh(dir: &Path) -> anyhow::Result<PathBuf> {
     #[cfg(unix)]
     {
@@ -382,7 +382,6 @@ fn write_fake_ssh(dir: &Path) -> anyhow::Result<PathBuf> {
             &fake,
             r#"#!/bin/sh
 [ "$#" = 4 ] && [ "$1" = -oBatchMode=yes ] && [ "$2" = user@remote ] && [ "$3" = zaino-daemon ] && [ "$4" = bridge ] || exit 1
-echo $$ > "$PID_FILE"
 exec "$DAEMON" bridge
 "#,
         )?;
@@ -391,8 +390,6 @@ exec "$DAEMON" bridge
     }
     #[cfg(windows)]
     {
-        // A batch file cannot exec, so it records its own PID through its PowerShell child.
-        // That child reads NUL so it cannot consume the handshake from the stdin pipe.
         let fake = dir.join("ssh.cmd");
         std::fs::write(
             &fake,
@@ -402,7 +399,6 @@ if not \"%~2\"==\"user@remote\" exit /b 1\r\n\
 if not \"%~3\"==\"zaino-daemon\" exit /b 1\r\n\
 if not \"%~4\"==\"bridge\" exit /b 1\r\n\
 if not \"%~5\"==\"\" exit /b 1\r\n\
-for /f \"usebackq\" %%p in (`powershell -NoProfile -Command \"(Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID)).ParentProcessId\" ^<nul`) do >\"%PID_FILE%\" echo %%p\r\n\
 \"%DAEMON%\" bridge\r\n",
         )?;
         Ok(fake)
@@ -458,14 +454,13 @@ async fn ssh_bridge_reconnects_and_receives_store_events() -> anyhow::Result<()>
     })
     .await?;
     let fake = write_fake_ssh(tmp.path())?;
-    let pid_path = tmp.path().join("pid");
     for attempt in 0..2 {
         let mut ssh = tokio::process::Command::new(&fake);
         ssh.envs(env.clone())
             .env("DAEMON", &daemon)
-            .env("ZAINO_BIND", addr.to_string())
-            .env("PID_FILE", &pid_path);
+            .env("ZAINO_BIND", addr.to_string());
         let (client, init) = WsDaemonClient::connect_ssh(ssh, "user@remote").await?;
+        let pid = client.ssh_child_pid().context("SSH child pid")?;
         assert_eq!(init.machine.as_deref(), Some("remote"));
         // Settings competes with the other startup requests on the same connection.
         let (sync, usage, workspaces, lineups, status) = tokio::join!(
@@ -489,7 +484,6 @@ async fn ssh_bridge_reconnects_and_receives_store_events() -> anyhow::Result<()>
             Ok::<_, anyhow::Error>(())
         })
         .await??;
-        let pid: u32 = std::fs::read_to_string(&pid_path)?.trim().parse()?;
         drop(client);
         tokio::time::timeout(Duration::from_secs(5), async {
             while process_exists(pid)? {

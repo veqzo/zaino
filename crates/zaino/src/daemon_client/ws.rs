@@ -62,6 +62,8 @@ use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const NOTIFICATION_CAPACITY: usize = 128;
+const SSH_BRIDGE_INIT_FAILED: &str = "SSH Bridge failed to initialize. Check SSH authentication and the host key. Interactive prompts are disabled.";
+const SSH_BRIDGE_HANDSHAKE_TIMEOUT: &str = "SSH Bridge handshake timed out before `initialize` completed. Interactive prompts are disabled.";
 
 /// Reads the `0600` authentication token file written by `zaino-daemon serve`.
 ///
@@ -123,6 +125,8 @@ enum OutboundCommand {
 pub(crate) struct SshProcess {
     stop: oneshot::Sender<()>,
     worker: tokio::task::JoinHandle<()>,
+    #[cfg(any(test, feature = "test-support"))]
+    pid: Option<u32>,
 }
 
 impl SshProcess {
@@ -131,6 +135,18 @@ impl SshProcess {
         if let Err(err) = self.worker.await {
             tracing::warn!(%err,"SSH cleanup task stopped");
         }
+    }
+}
+
+fn ssh_bridge_init_error(err: DaemonClientError) -> DaemonClientError {
+    match err {
+        DaemonClientError::Timeout { .. } => DaemonClientError::Transport {
+            detail: SSH_BRIDGE_HANDSHAKE_TIMEOUT.to_owned(),
+        },
+        DaemonClientError::Transport { .. } => DaemonClientError::Transport {
+            detail: SSH_BRIDGE_INIT_FAILED.to_owned(),
+        },
+        other => other,
     }
 }
 
@@ -150,6 +166,14 @@ impl fmt::Debug for WsDaemonClient {
         f.debug_struct("WsDaemonClient")
             .field("endpoint", &self.endpoint)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl WsDaemonClient {
+    /// Returns the OS process ID of the spawned SSH child, if this client uses SSH.
+    pub fn ssh_child_pid(&self) -> Option<u32> {
+        self.ssh.as_ref().and_then(|ssh| ssh.pid)
     }
 }
 
@@ -270,12 +294,7 @@ impl WsDaemonClient {
         let stream = WebSocketStream::from_raw_socket(pipes, Role::Client, Some(config)).await;
         Self::start(stream, destination.into(), None, Some(child))
             .await
-            .map_err(|err| match err {
-                DaemonClientError::Transport { .. } | DaemonClientError::Timeout { .. } => error(
-                    "SSH Bridge failed to initialize. Check SSH authentication and the host key. Interactive prompts are disabled.".into(),
-                ),
-                other => other,
-            })
+            .map_err(ssh_bridge_init_error)
     }
 
     async fn start<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
@@ -289,6 +308,8 @@ impl WsDaemonClient {
         let notif_tx_bg = notif_tx.clone();
         let io = run_ws_loop(ws_stream, rx, notif_tx_bg);
         let ssh = if let Some(mut child) = child {
+            #[cfg(any(test, feature = "test-support"))]
+            let pid = child.id();
             let (stop, cancel) = oneshot::channel();
             let worker = tokio::spawn(async move {
                 tokio::select! { () = io => {}, _ = cancel => {} }
@@ -300,7 +321,12 @@ impl WsDaemonClient {
                     }
                 }
             });
-            Some(SshProcess { stop, worker })
+            Some(SshProcess {
+                stop,
+                worker,
+                #[cfg(any(test, feature = "test-support"))]
+                pid,
+            })
         } else {
             drop(tokio::spawn(io));
             None
@@ -902,6 +928,30 @@ fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNotification> 
 #[cfg(test)]
 mod tests {
     use super::read_auth_token;
+
+    #[test]
+    fn ssh_bridge_timeout_and_login_failure_have_different_messages() {
+        use super::ssh_bridge_init_error;
+        use crate::daemon_client::DaemonClientError;
+
+        let timeout = ssh_bridge_init_error(DaemonClientError::Timeout {
+            operation: "initialize".to_owned(),
+        })
+        .to_string();
+        let refused = ssh_bridge_init_error(DaemonClientError::Transport {
+            detail: "connection closed".to_owned(),
+        })
+        .to_string();
+
+        assert_ne!(timeout, refused);
+        assert!(timeout.contains("timed out"), "{timeout}");
+        assert!(!timeout.contains("authentication"), "{timeout}");
+        assert!(!timeout.contains("host key"), "{timeout}");
+        assert!(
+            refused.contains("SSH authentication and the host key"),
+            "{refused}"
+        );
+    }
 
     #[test]
     fn reads_trimmed_token_from_user_only_file() {

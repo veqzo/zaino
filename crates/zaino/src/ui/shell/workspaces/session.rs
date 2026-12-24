@@ -319,11 +319,14 @@ impl ZainoShell {
             }
         }
         let background = !model.has_session_tab(&id);
-        // A closed tab leaves no record after a restart, so each Session without a tab counts.
         if background && let Some(session) = model.session(&id) {
+            // A request blocks its Session, so each one counts. A result counts only
+            // for a Session that the user opened in this run.
             let message = match envelope.wire() {
                 Some(SessionEventKind::PermissionRequested { .. }) => Some("needs you"),
-                Some(SessionEventKind::TurnCompleted { .. }) => Some("finished"),
+                Some(SessionEventKind::TurnCompleted { .. }) if model.opened_session(&id) => {
+                    Some("finished")
+                }
                 _ => None,
             };
             if let Some(message) = message {

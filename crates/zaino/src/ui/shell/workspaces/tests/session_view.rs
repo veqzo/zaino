@@ -2874,8 +2874,12 @@ fn permission_request() -> SessionEventKind {
 }
 
 fn permission_resolved() -> SessionEventKind {
+    permission_resolved_for("request-2")
+}
+
+fn permission_resolved_for(request_id: &str) -> SessionEventKind {
     SessionEventKind::PermissionResolved {
-        request_id: "request-2".into(),
+        request_id: request_id.into(),
         decision: zaino_protocol::PermissionDecision::Allow,
     }
 }
@@ -2983,14 +2987,70 @@ async fn reconnect_drops_a_closed_tab_request_answered_offline(app: &mut TestApp
 }
 
 #[gpui::test]
-async fn closed_tab_without_a_draft_shows_the_toast(app: &mut TestAppContext) {
-    // A restored tab that was never viewed, or one closed before a restart.
+async fn never_opened_session_shows_a_toast_only_for_a_request(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.wait(format!("session-{}", fixture.session_id).leak());
-    fixture.permission(1);
+    let finished = SessionEventKind::TurnCompleted {
+        stop_reason: "end_turn".into(),
+    };
+    fixture.emit(1, finished.clone());
+    fixture.permission(2);
     fixture.wait_until("request toast", |f| toast_ends_with(f, "needs you"));
+    fixture.emit(3, finished);
+    // The answer follows the result in the stream, so the Client has read both.
+    fixture.emit(4, permission_resolved_for("request-2"));
+    fixture.wait_until("answer", |f| {
+        timeline_state(f).is_some_and(|(seq, pending, _)| seq == 4 && pending == 0)
+    });
+    assert!(toast_ends_with(&fixture, "needs you"));
+}
+
+#[gpui::test]
+async fn restored_tab_closed_without_viewing_shows_the_result_toast(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait(format!("session-{}", fixture.session_id).leak());
+    let workspace_id = fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        let model = &shell.workspace_shell.model;
+        model.current().unwrap().to_owned()
+    });
+    let viewed = fixture
+        .client
+        .session_create(SessionCreateParams {
+            workspace_id: workspace_id.clone(),
+            title: Some("Other work".into()),
+            harness: zaino_protocol::HarnessKind::DEFAULT.as_str().into(),
+            role: None,
+            model: None,
+        })
+        .await
+        .unwrap()
+        .session
+        .id;
+    let tab = |id: &str| serde_json::json!({"kind": "session", "value": id});
+    let layout = serde_json::json!({
+        "current": workspace_id,
+        "sets": { workspace_id.clone(): {
+            "tabs": [tab(&viewed), tab(&fixture.session_id)],
+            "active": tab(&viewed),
+        }},
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace-tabs.json");
+    std::fs::write(&path, layout.to_string()).unwrap();
+    // Load the saved tabs in the same way as a new Client does.
+    // The file reader wakes the Client from a Tokio thread.
+    fixture.view.background_executor().allow_parking();
+    let init = fixture.client.initialize().await.unwrap();
+    let client = fixture.client.clone();
+    fixture.root_shell.update(&mut fixture.view, |shell, cx| {
+        shell.workspace_shell.path = Some(path);
+        shell.workspace_shell.loaded = false;
+        shell.attach_daemon(client, init, None, cx);
+    });
+    fixture.wait("close-tab-1");
+    fixture.click("close-tab-1");
     fixture.emit(
-        2,
+        1,
         SessionEventKind::TurnCompleted {
             stop_reason: "end_turn".into(),
         },

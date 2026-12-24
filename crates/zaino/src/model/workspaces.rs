@@ -1,6 +1,6 @@
 //! Workspace navigation and Client-local tab sets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -260,12 +260,22 @@ pub(crate) struct Workspaces {
     pub(crate) layout: TabLayout,
     snapshot: std::sync::Arc<WorkspaceSnapshot>,
     loaded: bool,
+    /// Sessions that had a tab since this Client started. It is not saved.
+    opened: BTreeSet<String>,
 }
 
 impl Workspaces {
     pub(crate) fn with_layout(layout: TabLayout) -> Self {
+        let opened = layout
+            .sets
+            .values()
+            .flat_map(|set| &set.tabs)
+            .filter_map(Tab::session_id)
+            .map(str::to_owned)
+            .collect();
         Self {
             layout,
+            opened,
             ..Self::default()
         }
     }
@@ -388,6 +398,11 @@ impl Workspaces {
             .any(|set| set.tabs.iter().any(|tab| tab.session_id() == Some(id)))
     }
 
+    /// Whether the Session has a tab now or had one earlier in this run.
+    pub(crate) fn opened_session(&self, id: &str) -> bool {
+        self.opened.contains(id)
+    }
+
     pub(crate) fn tabs(&self) -> &[Tab] {
         self.set().map_or(&[], |set| set.tabs.as_slice())
     }
@@ -417,6 +432,9 @@ impl Workspaces {
             return false;
         }
         let set = self.layout.sets.entry(workspace.to_owned()).or_default();
+        if let Some(id) = tab.session_id() {
+            self.opened.insert(id.to_owned());
+        }
         if !set.tabs.contains(&tab) {
             set.tabs.push(tab.clone());
         }

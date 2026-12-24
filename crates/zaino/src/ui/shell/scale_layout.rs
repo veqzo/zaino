@@ -510,8 +510,7 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
     }
     fixture.view.update(|window, cx| {
         fixture.shell.update(cx, |shell, cx| {
-            let root = shell.root_focus.clone();
-            shell.palette.close(window, &root, cx);
+            shell.close_palette(window, cx);
         });
     });
 

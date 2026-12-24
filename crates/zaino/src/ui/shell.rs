@@ -205,7 +205,6 @@ pub struct ZainoShell {
     settings_subscription: Option<gpui::Subscription>,
     effective_subscription: Option<gpui::Subscription>,
     restart_pending: bool,
-    palette: palette::CommandPalette,
     palette_view: gpui::Entity<palette::PaletteView>,
     context_menu_view: gpui::Entity<context_menu::ContextMenuView>,
     toast_view: gpui::Entity<toast::ToastView>,
@@ -395,7 +394,8 @@ impl ZainoShell {
         let offline_bar_view = cx.new(|_| daemons::OfflineBar::new());
         let right_panel = cx.new(|_| workspaces::RightPanel::new(&shell_entity, fonts.clone()));
         let shell_weak = cx.weak_entity();
-        let palette_view = cx.new(|_| palette::PaletteView::new(shell_weak.clone()));
+        let palette_view =
+            cx.new(|cx| palette::PaletteView::new(shell_weak.clone(), reduce_motion, cx));
         let context_menu_view = cx.new(|_| context_menu::ContextMenuView::new(shell_weak.clone()));
         let toast_view = cx.new(|_| toast::ToastView::new(shell_weak.clone()));
         let island_view = cx.new(|_| workspaces::IslandView::new(shell_weak.clone()));
@@ -419,8 +419,6 @@ impl ZainoShell {
         packages.update(cx, |page, _| {
             page.set_dialog_view(package_dialog_view.entity_id());
         });
-        let mut palette = palette::CommandPalette::new(reduce_motion, cx);
-        palette.set_view(palette_view.entity_id());
         let mut shell = Self {
             tokio_rt,
             fonts,
@@ -479,7 +477,6 @@ impl ZainoShell {
             settings_subscription: None,
             effective_subscription: None,
             restart_pending: false,
-            palette,
             palette_view,
             context_menu_view,
             toast_view,
@@ -561,7 +558,6 @@ impl ZainoShell {
                         shell.ticket_details.close();
                         shell.notify_ticket_details(cx);
                     }
-                    shell.palette.notify_if_open(cx);
                     cx.notify();
                 }
                 SettingsEvent::HoldDelete(request) => {
@@ -959,6 +955,10 @@ impl ZainoShell {
         usage_table: &Entity<usage::UsageTable>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(model) = &self.workspace_shell.model.entity {
+            self.palette_view
+                .update(cx, |view, cx| view.attach(model, cx));
+        }
         let models = &self.view_models;
         if let Some(model) = &models.usage_sidebar.entity {
             self.usage_sidebar
@@ -1331,7 +1331,7 @@ impl ZainoShell {
         }
         // Focus can leave the hold button, so Escape also arrives here.
         if event.keystroke.key == "escape"
-            && !self.palette.is_open()
+            && !self.palette_view.read(cx).is_open()
             && let Some(dialog) = self.hold_delete_dialog.clone()
         {
             dialog.update(cx, |dialog, cx| dialog.escape(window, cx));
@@ -1598,7 +1598,6 @@ impl ZainoShell {
     /// A shell change can change what an open overlay shows, such as a new list.
     /// Each overlay is a cached view, so the change must reach it.
     fn notify_open_overlays(&self, cx: &mut Context<Self>) {
-        self.palette.notify_if_open(cx);
         self.notify_ticket_details(cx);
         self.notify_island(cx);
         if self.sync.is_popover_open() {
@@ -2116,8 +2115,9 @@ impl ZainoShell {
                 if shell.pin_view.read(cx).is_open() || shell.hold_delete_dialog.is_some() {
                     return;
                 }
-                if shell.palette.is_open() {
-                    window.focus(&shell.palette.focus, cx);
+                if shell.palette_view.read(cx).is_open() {
+                    let focus = shell.palette_view.read(cx).focus.clone();
+                    window.focus(&focus, cx);
                 } else if shell.packages.read(cx).focus.footer_last.is_focused(window) {
                     let repo = shell.packages.read(cx).focus.dialog_repo.clone();
                     window.focus(&repo, cx);
@@ -2129,8 +2129,9 @@ impl ZainoShell {
                 if shell.pin_view.read(cx).is_open() || shell.hold_delete_dialog.is_some() {
                     return;
                 }
-                if shell.palette.is_open() {
-                    window.focus(&shell.palette.focus, cx);
+                if shell.palette_view.read(cx).is_open() {
+                    let focus = shell.palette_view.read(cx).focus.clone();
+                    window.focus(&focus, cx);
                 } else if shell.packages.read(cx).focus.dialog_repo.is_focused(window) {
                     let last = shell.packages.read(cx).focus.footer_last.clone();
                     window.focus(&last, cx);

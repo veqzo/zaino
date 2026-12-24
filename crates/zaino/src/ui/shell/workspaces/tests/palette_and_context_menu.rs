@@ -541,7 +541,8 @@ async fn palette_blocks_shell_shortcuts_and_tab_escape(app: &mut TestAppContext)
     });
 
     // Tab and Shift+Tab must keep focus inside the palette.
-    let palette_focus = shell.read_with(view, |shell, _| shell.palette.focus.clone());
+    let palette_focus =
+        shell.read_with(view, |shell, cx| shell.palette_view.read(cx).focus.clone());
     assert!(view.update(|window, _| palette_focus.is_focused(window)));
     view.simulate_keystrokes("tab");
     view.run_until_parked_with_frame();

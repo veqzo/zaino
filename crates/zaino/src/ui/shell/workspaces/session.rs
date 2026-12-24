@@ -258,7 +258,6 @@ impl ZainoShell {
             self.session_event(event, cx);
             self.notify_island(cx);
             self.notify_ticket_details(cx);
-            self.palette.notify_if_open(cx);
             cx.notify();
         }
     }

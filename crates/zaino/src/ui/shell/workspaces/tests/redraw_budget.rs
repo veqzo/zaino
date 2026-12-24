@@ -1925,11 +1925,9 @@ async fn hold_delete_dialog_keeps_the_shell_keys_and_text_style(app: &mut TestAp
     );
     fixture.view.simulate_keystrokes("ctrl-k");
     fixture.view.run_until_parked_with_frame();
-    assert!(
-        fixture
-            .shell
-            .read_with(&fixture.view, |shell, _| shell.palette.is_open())
-    );
+    assert!(fixture.shell.read_with(&fixture.view, |shell, cx| {
+        shell.palette_view.read(cx).is_open()
+    }));
 }
 
 #[gpui::test]

@@ -582,9 +582,11 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
         }));
     fixture.show(Page::Packages);
     fixture.view.update(|window, cx| {
-        fixture
-            .shell
-            .update(cx, |shell, cx| shell.packages_open_dialog(window, cx));
+        fixture.shell.update(cx, |shell, cx| {
+            shell
+                .packages
+                .update(cx, |page, cx| page.packages_open_dialog(window, cx));
+        });
     });
     fixture.settle();
     for selector in [
@@ -599,17 +601,23 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
         );
     }
     fixture.shell.update(&mut fixture.view, |shell, cx| {
-        shell.packages_set_text(
-            crate::ui::views::skill_packages::DialogField::Repo,
-            "https://github.com/acme/plugins.git".to_owned(),
-            cx,
-        );
-        shell.packages_discover(cx);
+        shell.packages.update(cx, |page, cx| {
+            page.packages_set_text(
+                crate::ui::views::skill_packages::DialogField::Repo,
+                "https://github.com/acme/plugins.git".to_owned(),
+                cx,
+            );
+        });
+        shell
+            .packages
+            .update(cx, super::packages::SkillPackagesPage::packages_discover);
     });
     fixture.wait_until("add package discovery", |fixture| {
         matches!(
-            fixture.shell.read_with(&fixture.view, |shell, _| shell
-                .skill_packages
+            fixture.shell.read_with(&fixture.view, |shell, cx| shell
+                .packages
+                .read(cx)
+                .model
                 .add_dialog
                 .as_ref()
                 .map(|dialog| dialog.phase.clone())),
@@ -639,7 +647,10 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
         );
     }
     fixture.shell.update(&mut fixture.view, |shell, cx| {
-        shell.packages_close_dialog(cx);
+        shell.packages.update(
+            cx,
+            super::packages::SkillPackagesPage::packages_close_dialog,
+        );
         cx.notify();
     });
 

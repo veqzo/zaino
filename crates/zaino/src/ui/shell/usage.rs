@@ -551,7 +551,7 @@ impl Render for UsageSidebar {
         highlight.set_reduce_motion(reduce_motion);
         highlight.retarget_at(&PERIOD_WIDTHS, period.index(), now);
         if highlight.active_at(now) && window.is_visible() {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         let span = highlight.span_at(now);
         let highlight = div()
@@ -640,7 +640,7 @@ impl Render for UsageSidebar {
                     .or_insert_with(|| BarMotion::new(ratio, tint, reduce_motion, now));
                 motion.prepare(ratio, tint, reduce_motion, now);
                 if motion.active_at(now) && window.is_visible() {
-                    window.request_animation_frame();
+                    crate::ui::next_motion_frame(window);
                 }
                 let displayed_ratio = motion.width_at(now);
                 let displayed_tint = motion.tint_at(now);
@@ -783,7 +783,7 @@ impl Render for UsageTable {
                 .get_or_insert_with(|| Tween::settled(1.0, FILL_DURATION, reduce_motion));
             fill.set_reduce_motion(reduce_motion);
             if fill.active_at(now) && window.is_visible() {
-                window.request_animation_frame();
+                crate::ui::next_motion_frame(window);
             }
             #[cfg(test)]
             {

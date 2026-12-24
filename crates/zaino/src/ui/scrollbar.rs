@@ -240,7 +240,8 @@ impl Element for Overlay {
         // hitboxes and painted bounds keep using the same offset.
         if self.scroll_to_focused(window) {
             super::focus_scroll::request_scroll();
-            window.defer(cx, |window, _| window.refresh());
+            let view = window.current_view();
+            window.defer(cx, move |_, cx| cx.notify(view));
         }
         self.thumbs(window, cx)
     }

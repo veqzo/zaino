@@ -73,6 +73,41 @@ The Client takes `gpui`, `gpui_platform` and the test renderer `gpui_renderer_wg
 - **Allowed sources:** `deny.toml` accepts this repository and its own Git dependencies `Veykril/async-task`, `zed-industries/font-kit` and `zed-industries/xim-rs`. Tidy checks each commit in `Cargo.lock`.
 - **Way back:** when a crates.io release contains #757 and #648, pin that exact version, remove the Git entries from `deny.toml` and remove the Git constants and their test from Tidy.
 
+## Client views and models
+
+The shell (`ui/shell.rs`) places the areas of the window. Each area is a
+cached GPUI view, so it renders only when it changes:
+
+| View | Source of its state |
+| --- | --- |
+| Sidebar | `SidebarModel`, Workspaces and usage models |
+| Settings, Agent config, Effective config | Its own page view |
+| Skill packages page and its dialog | `SkillPackagesPage`, which owns the package model and the dialog focus |
+| Lineups, usage, usage notice, offline bar, right panel | A snapshot that the view copies from the shell |
+| Tab bar, messages, composer | The shell |
+| Search palette, menus, dialogs, popovers, toast, island | The shell |
+
+Views with state in the shell observe the shell or get an explicit notify.
+Moving that state out of the shell is open work (#309).
+
+The shared models (`model/shared.rs`) hold the connection, Workspaces and
+Sessions, usage, Lineups, the sync badge and the Client settings. The owner
+publishes a model at the end of its update. A model notifies only when its
+value changed. `RelativeClock` has one timer for the next visible time label.
+
+A page view that talks to the Daemon gets the Client from the shell, and tells
+the shell about toasts and navigation with events. A cached view that measures
+an animation slot ages that slot itself.
+
+Animated views draw at the window root in the measured slot
+(`ui/animation_slot.rs`), so a frame renders only that view.
+
+`clippy.toml` rejects a redraw of the whole window, `Animation::repeat` and
+`request_animation_frame`. Motion that ends calls `ui::next_motion_frame`. A UI
+scale change is the one redraw of the whole window. Each other exception has
+its reason at the call. The redraw budget tests require no render and no frame
+on each page while nothing changes.
+
 ## Key Seams
 
 - `DaemonClient` separates UI logic from WebSocket transport so UI tests can run headless.

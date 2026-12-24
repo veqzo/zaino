@@ -36,7 +36,7 @@ pub enum DiffStatus {
 }
 
 /// File summary. Binary files have no line counts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffFile {
     /// Repository-relative path.
     pub path: String,

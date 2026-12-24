@@ -416,7 +416,7 @@ impl ZainoShell {
         underline.retarget_at(f32::from(active.is_some()), now);
         let opacity = underline.value_at(now);
         if underline.active_at(now) {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         let target = active.and_then(|tab| {
             let idx = model.tabs().iter().position(|item| item == tab)?;
@@ -449,7 +449,7 @@ impl ZainoShell {
         position.retarget_at(remembered_left, now);
         let underline_left = TAB_INSET + position.value_at(now) - remembered_left;
         if opacity > 0.0 && position.active_at(now) {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         if target != workspace.scroll_target {
             if let Some((_, idx)) = &target {

@@ -250,6 +250,55 @@ fn lineups_snapshot_from(shell: &ZainoShell, reduce_motion: bool) -> LineupsSnap
     }
 }
 
+/// Each Lineup once, in the order of the Daemons.
+fn definitions(snapshot: &LineupsSnapshot) -> Vec<&LineupDto> {
+    let mut definitions: Vec<&LineupDto> = Vec::new();
+    for status in snapshot
+        .daemons
+        .iter()
+        .filter_map(|daemon| daemon.status.as_ref())
+    {
+        for lineup in &status.lineups {
+            if !definitions.iter().any(|existing| existing.id == lineup.id) {
+                definitions.push(lineup);
+            }
+        }
+    }
+    definitions
+}
+
+/// The Lineup that every Daemon has active.
+fn active_id(snapshot: &LineupsSnapshot) -> Option<&str> {
+    snapshot
+        .daemons
+        .first()
+        .and_then(|daemon| daemon.status.as_ref())
+        .and_then(|status| status.active_id.as_deref())
+        .filter(|id| {
+            snapshot.daemons.iter().all(|daemon| {
+                daemon
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.active_id.as_deref())
+                    == Some(*id)
+            })
+        })
+}
+
+fn preview<'a>(snapshot: &LineupsSnapshot, definitions: &[&'a LineupDto]) -> Option<&'a LineupDto> {
+    active_id(snapshot)
+        .or(snapshot.choice.as_deref())
+        .and_then(|id| definitions.iter().find(|lineup| lineup.id == id).copied())
+        .or_else(|| definitions.first().copied())
+}
+
+fn selected_role<'a>(snapshot: &'a LineupsSnapshot, lineup: &LineupDto) -> Option<&'a str> {
+    snapshot
+        .role
+        .as_deref()
+        .filter(|role| lineup.roles.contains_key(*role))
+}
+
 impl LineupsPage {
     pub(super) fn new(
         shell: &Entity<ZainoShell>,
@@ -283,9 +332,25 @@ impl LineupsPage {
 
     fn set_snapshot(&mut self, snapshot: LineupsSnapshot, cx: &mut Context<Self>) {
         if self.snapshot.as_ref() != Some(&snapshot) {
+            self.sync_orb(&snapshot, cx);
             self.snapshot = Some(snapshot);
             cx.notify();
         }
+    }
+
+    /// Outside of a draw, because GPUI drops a notification from a draw.
+    fn sync_orb(&self, snapshot: &LineupsSnapshot, cx: &mut Context<Self>) {
+        let definitions = definitions(snapshot);
+        let Some(lineup) = preview(snapshot, &definitions) else {
+            return;
+        };
+        let selected = selected_role(snapshot, lineup).map(str::to_owned);
+        let now = cx.background_executor().now();
+        self.orb.update(cx, |orb, cx| {
+            if orb.sync(orb_roles(lineup), selected, now) {
+                cx.notify();
+            }
+        });
     }
 }
 
@@ -317,42 +382,16 @@ impl Render for LineupsPage {
                 let shell = shell.read(cx);
                 lineups_snapshot_from(shell, reduce_motion)
             };
+            self.sync_orb(&snapshot, cx);
             self.snapshot = Some(snapshot);
         }
         let Some(snapshot) = self.snapshot.clone() else {
             return div();
         };
         let lineups = &snapshot;
-        let mut definitions: Vec<&LineupDto> = Vec::new();
-        for status in lineups
-            .daemons
-            .iter()
-            .filter_map(|daemon| daemon.status.as_ref())
-        {
-            for lineup in &status.lineups {
-                if !definitions.iter().any(|existing| existing.id == lineup.id) {
-                    definitions.push(lineup);
-                }
-            }
-        }
-        let active = lineups
-            .daemons
-            .first()
-            .and_then(|daemon| daemon.status.as_ref())
-            .and_then(|status| status.active_id.as_deref())
-            .filter(|id| {
-                lineups.daemons.iter().all(|daemon| {
-                    daemon
-                        .status
-                        .as_ref()
-                        .and_then(|status| status.active_id.as_deref())
-                        == Some(*id)
-                })
-            });
-        let preview = active
-            .or(lineups.choice.as_deref())
-            .and_then(|id| definitions.iter().find(|lineup| lineup.id == id).copied())
-            .or_else(|| definitions.first().copied());
+        let definitions = definitions(lineups);
+        let active = active_id(lineups);
+        let preview = preview(lineups, &definitions);
         let busy = lineups.busy;
         let reduce_motion = lineups.reduce_motion;
         let motion_now = cx.background_executor().now();
@@ -388,7 +427,7 @@ impl Render for LineupsPage {
             highlight.set_reduce_motion(reduce_motion);
             highlight.retarget_at(SWITCH_PADDING + target, motion_now);
             if highlight.active_at(motion_now) && window.is_visible() {
-                window.request_animation_frame();
+                crate::ui::next_motion_frame(window);
             }
             switch = switch.child(
                 div()
@@ -477,19 +516,7 @@ impl Render for LineupsPage {
                     ),
             );
         if let Some(lineup) = preview {
-            let selected_role = lineups
-                .role
-                .as_deref()
-                .filter(|role| lineup.roles.contains_key(*role));
-            self.orb.update(cx, |orb, cx| {
-                if orb.sync(
-                    orb_roles(lineup),
-                    selected_role.map(str::to_owned),
-                    motion_now,
-                ) {
-                    cx.notify();
-                }
-            });
+            let selected_role = selected_role(lineups, lineup);
             body = body.child(self.render_lineup_card(lineup, selected_role, cx));
         } else if busy {
             body = body.child("Loading Lineups…");

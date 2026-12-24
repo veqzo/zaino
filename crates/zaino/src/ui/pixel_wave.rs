@@ -189,6 +189,10 @@ impl Render for PixelWave {
         #[cfg(not(any(test, feature = "test-support")))]
         let animate = true;
         if animate {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the wave loops while a test runs. Only its own view renders, and it stops when hidden"
+            )]
             window.request_animation_frame();
         }
 

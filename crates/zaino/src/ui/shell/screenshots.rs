@@ -150,7 +150,7 @@ fn capture_client_views() -> anyhow::Result<()> {
                     crate::ui::views::EffectiveConfigView::settle_for_screenshot,
                 );
             }
-            window.refresh();
+            crate::ui::full_redraw(window);
             cx.notify();
         })?;
         app.run_until_parked_with_frame();
@@ -534,58 +534,82 @@ fn capture_client_views() -> anyhow::Result<()> {
     shot("skill-packages", &|s, w, cx| {
         s.activate_sidebar(SidebarItem::SkillPackages, w, cx);
     })?;
-    shot("skill-packages-update", &|s, _, _| {
-        if let Some(card) = s.skill_packages.packages.first_mut() {
-            card.update = UpdateState::UpdateAvailable {
-                commit: "cafebabe1234567890abcdef1234567890abcdef".into(),
-            };
-        }
+    shot("skill-packages-update", &|s, _, cx| {
+        s.packages.update(cx, |page, cx| {
+            cx.notify();
+            if let Some(card) = page.model.packages.first_mut() {
+                card.update = UpdateState::UpdateAvailable {
+                    commit: "cafebabe1234567890abcdef1234567890abcdef".into(),
+                };
+            }
+        });
     })?;
-    shot("skill-packages-conflict", &|s, _, _| {
-        if let Some(card) = s.skill_packages.packages.first_mut() {
-            card.conflict = Some(ConflictState {
-                files: vec![
-                    "skills/auth-oauth-pkce/SKILL.md".into(),
-                    "skills/release-notes/SKILL.md".into(),
-                ],
-                markers_written: false,
-            });
-        }
+    shot("skill-packages-conflict", &|s, _, cx| {
+        s.packages.update(cx, |page, cx| {
+            cx.notify();
+            if let Some(card) = page.model.packages.first_mut() {
+                card.conflict = Some(ConflictState {
+                    files: vec![
+                        "skills/auth-oauth-pkce/SKILL.md".into(),
+                        "skills/release-notes/SKILL.md".into(),
+                    ],
+                    markers_written: false,
+                });
+            }
+        });
     })?;
-    shot("skill-packages-empty", &|s, _, _| {
-        s.skill_packages.packages.clear();
+    shot("skill-packages-empty", &|s, _, cx| {
+        s.packages.update(cx, |page, cx| {
+            page.model.packages.clear();
+            cx.notify();
+        });
     })?;
     shot("09-search", &|s, w, cx| s.toggle_palette(w, cx))?;
     shot("add-package", &|s, w, cx| {
         s.activate_sidebar(SidebarItem::SkillPackages, w, cx);
         s.toggle_palette(w, cx);
-        s.packages_open_dialog(w, cx);
+        s.packages
+            .update(cx, |page, cx| page.packages_open_dialog(w, cx));
     })?;
     shot("add-package-discovered", &|s, _, cx| {
-        s.packages_set_text(
-            DialogField::Repo,
-            "https://github.com/acme/plugins.git".to_owned(),
-            cx,
-        );
-        s.packages_discover(cx);
+        s.packages.update(cx, |page, cx| {
+            page.packages_set_text(
+                DialogField::Repo,
+                "https://github.com/acme/plugins.git".to_owned(),
+                cx,
+            );
+        });
+        s.packages
+            .update(cx, super::packages::SkillPackagesPage::packages_discover);
     })?;
     shot("add-package-selected", &|s, _, cx| {
-        s.packages_toggle_skill("code-review", cx);
+        s.packages
+            .update(cx, |page, cx| page.packages_toggle_skill("code-review", cx));
     })?;
     let error_client = sync_client.clone();
     shot("add-package-error", &|s, w, cx| {
-        s.packages_close_dialog(cx);
-        s.packages_open_dialog(w, cx);
-        s.packages_set_text(
-            DialogField::Repo,
-            "https://example.invalid/missing.git".to_owned(),
+        s.packages.update(
             cx,
+            super::packages::SkillPackagesPage::packages_close_dialog,
         );
+        s.packages
+            .update(cx, |page, cx| page.packages_open_dialog(w, cx));
+        s.packages.update(cx, |page, cx| {
+            page.packages_set_text(
+                DialogField::Repo,
+                "https://example.invalid/missing.git".to_owned(),
+                cx,
+            );
+        });
         error_client.set_discover_result(Err("repository not reachable".to_owned()));
-        s.packages_discover(cx);
+        s.packages
+            .update(cx, super::packages::SkillPackagesPage::packages_discover);
     })?;
     shot("259-session-tool-open", &|s, _, cx| {
-        s.packages_close_dialog(cx);
+        s.packages.update(
+            cx,
+            super::packages::SkillPackagesPage::packages_close_dialog,
+        );
         s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
         s.screenshot_expand_tool(&session, cx);
     })?;

@@ -39,13 +39,14 @@ pub(crate) enum View {
     Island,
     TicketDetails,
     PinDialog,
+    SkillPackages,
     SyncPopover,
     PackageDialog,
     HoldDelete,
 }
 
 impl View {
-    pub(crate) const ALL: [Self; 29] = [
+    pub(crate) const ALL: [Self; 30] = [
         Self::Shell,
         Self::Sidebar,
         Self::TabBar,
@@ -72,6 +73,7 @@ impl View {
         Self::Island,
         Self::TicketDetails,
         Self::PinDialog,
+        Self::SkillPackages,
         Self::SyncPopover,
         Self::PackageDialog,
         Self::HoldDelete,
@@ -105,6 +107,7 @@ impl View {
             Self::Island => "island",
             Self::TicketDetails => "ticket details",
             Self::PinDialog => "pin dialog",
+            Self::SkillPackages => "skill packages",
             Self::SyncPopover => "sync popover",
             Self::PackageDialog => "package dialog",
             Self::HoldDelete => "hold delete",

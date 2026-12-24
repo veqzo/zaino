@@ -240,22 +240,10 @@ async fn nothing_changes_for_ten_seconds(app: &mut TestAppContext) {
     fixture.wait("session-composer");
     fixture.activate();
     fixture.settle(Duration::from_secs(1));
-    // Today the two-second list request refreshes the diff list and notifies
-    // the shell even when nothing changed: five renders in ten seconds.
-    // #300 removes the list request; #309 keeps every page at zero.
+    // The two-second list request of an older Daemon reads equal lists and an
+    // equal diff, so it renders nothing.
     let measured = fixture.measure(Duration::from_secs(10));
-    assert_render_budgets(
-        &measured,
-        &[
-            (View::Shell, 5, "#300"),
-            (View::Sidebar, 0, ""),
-            (View::TabBar, 5, "#300"),
-            (View::Session, 5, "#300"),
-            (View::Composer, 5, "#300"),
-            (View::Field, 5, "#300"),
-            (View::RightPanel, 5, "#300"),
-        ],
-    );
+    assert_render_budgets(&measured, &[]);
     measured.assert_frame_budget(0, "");
 }
 
@@ -278,22 +266,9 @@ async fn focused_text_field(app: &mut TestAppContext) {
         "the composer field has focus"
     );
     fixture.settle(Duration::from_secs(1));
-    // The caret changes twice per second. Only the caret of the field redraws.
-    // The five other renders are the two-second list request (#300), which also
-    // redraws the field with its page.
-    let list_request = |field| {
-        [
-            (View::Shell, 5, "#300"),
-            (View::Sidebar, 0, ""),
-            (View::TabBar, 5, "#300"),
-            (View::Session, 5, "#300"),
-            (View::Composer, 5, "#300"),
-            (View::Field, field, "#300"),
-            (View::RightPanel, 5, "#300"),
-        ]
-    };
+    // The caret changes twice per second. Only the field redraws.
     let measured = fixture.measure(Duration::from_secs(10));
-    assert_render_budgets(&measured, &list_request(25));
+    assert_render_budgets(&measured, &[(View::Field, 20, "")]);
     assert!(
         measured.renders(View::Field) >= 19,
         "the caret blinks: {measured}"
@@ -304,7 +279,7 @@ async fn focused_text_field(app: &mut TestAppContext) {
     fixture.view.run_until_parked_with_frame();
     fixture.settle(Duration::from_secs(1));
     let measured = fixture.measure(Duration::from_secs(10));
-    assert_render_budgets(&measured, &list_request(5));
+    assert_render_budgets(&measured, &[]);
 }
 
 #[gpui::test]
@@ -1085,21 +1060,27 @@ async fn right_panel_width_still_tweens_smoothly(app: &mut TestAppContext) {
     fixture
         .view
         .simulate_click(toggle.center(), Modifiers::default());
-    fixture.view.update(|window, _| window.refresh());
+    fixture
+        .view
+        .update(|window, _| crate::ui::full_redraw(window));
     fixture.view.run_until_parked_with_frame();
     let start = fixture.wait("right-panel-host").size.width;
     fixture
         .view
         .background_executor()
         .advance_clock(Duration::from_millis(80));
-    fixture.view.update(|window, _| window.refresh());
+    fixture
+        .view
+        .update(|window, _| crate::ui::full_redraw(window));
     fixture.view.run_until_parked_with_frame();
     let middle = fixture.wait("right-panel-host").size.width;
     fixture
         .view
         .background_executor()
         .advance_clock(Duration::from_millis(200));
-    fixture.view.update(|window, _| window.refresh());
+    fixture
+        .view
+        .update(|window, _| crate::ui::full_redraw(window));
     fixture.view.run_until_parked_with_frame();
     let end = fixture.wait("right-panel-host").size.width;
     assert!(
@@ -1730,4 +1711,294 @@ async fn hold_delete_motion_renders_only_the_dialog(app: &mut TestAppContext) {
     assert_page_idle(&measured, "hold-to-delete");
     measured.assert_render_budget(View::HoldDelete, 12, "");
     measured.assert_frame_budget(32, "");
+}
+
+/// Opens a page from the Sidebar and waits until its content is drawn.
+fn open_page(fixture: &mut Fixture, nav: &'static str, content: &'static str) {
+    let nav = fixture.wait(nav);
+    fixture
+        .view
+        .simulate_click(nav.center(), Modifiers::default());
+    fixture.view.run_until_parked_with_frame();
+    fixture.wait(content);
+}
+
+/// Lets the page settle, then expects no render and no frame for ten seconds.
+#[track_caller]
+fn assert_idle(fixture: &mut Fixture, page: &str) {
+    fixture.settle(Duration::from_secs(3));
+    let measured = fixture.measure(Duration::from_secs(10));
+    assert_eq!(measured.total_renders(), 0, "{page}: {measured}");
+    measured.assert_frame_budget(0, "");
+}
+
+#[gpui::test]
+async fn each_page_is_idle_while_nothing_changes(app: &mut TestAppContext) {
+    let mut fixture = Fixture::with_lineups(app).await.unwrap();
+    fixture.activate();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    assert_idle(&mut fixture, "Session");
+
+    open_page(
+        &mut fixture,
+        "nav-label-new-session-tab-false",
+        "new-session-title",
+    );
+    assert_idle(&mut fixture, "New session");
+
+    open_page(&mut fixture, "nav-agent-config", "agent-config-files");
+    assert_idle(&mut fixture, "Agent config files");
+
+    open_page(
+        &mut fixture,
+        "agent-config-effective",
+        "agent-config-effective",
+    );
+    assert_idle(&mut fixture, "Effective config");
+
+    open_page(&mut fixture, "nav-skill-packages", "packages-page");
+    assert_idle(&mut fixture, "Skill packages");
+
+    open_page(&mut fixture, "nav-settings", "settings-content");
+    assert_idle(&mut fixture, "Settings");
+
+    // The orb moves all the time. Reduce motion stops it, so the page is idle.
+    open_page(&mut fixture, "nav-lineups", "lineup-page");
+    fixture.wait_lineups_loaded();
+    fixture.view.update(|_, cx| cx.set_reduce_motion(true));
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.settings_page.update(cx, |page, cx| {
+            page.set_reduce_motion_for_test(true, cx);
+        });
+        cx.notify();
+    });
+    assert_idle(&mut fixture, "Lineups");
+}
+
+#[gpui::test]
+async fn offline_page_is_idle(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.activate();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture
+        .client
+        .emit_notification(DaemonNotification::ConnectionClosed {
+            reason: "gone".into(),
+        });
+    fixture.view.run_until_parked_with_frame();
+    assert!(
+        fixture
+            .shell
+            .read_with(&fixture.view, |shell, _| shell.connection.is_offline())
+    );
+    assert_idle(&mut fixture, "Offline");
+}
+
+fn sync_labels(fixture: &mut Fixture) -> (String, String) {
+    fixture.shell.read_with(&fixture.view, |shell, _| {
+        let label = |badge: &crate::model::SyncBadge| match badge {
+            crate::model::SyncBadge::Clean { label } => label.clone(),
+            other => format!("{other:?}"),
+        };
+        (label(&shell.state.sync), label(&shell.sidebar_model.sync))
+    })
+}
+
+fn synced_fixture(fixture: &mut Fixture) {
+    fixture.activate();
+    frame_until(fixture, |fixture| fixture.client.sync_status_count() > 0);
+    fixture.settle(Duration::from_millis(100));
+    fixture
+        .client
+        .emit_notification(DaemonNotification::SyncStatusChanged(
+            zaino_protocol::SyncStatusChangedNotification {
+                status: zaino_protocol::SyncStatusResult {
+                    initialized: true,
+                    remote: Some("origin".into()),
+                    branch: Some("main".into()),
+                    dirty: false,
+                    ahead: 0,
+                    behind: 0,
+                    state: "idle".into(),
+                },
+            },
+        ));
+    frame_until(fixture, |fixture| sync_labels(fixture).1 == "Synced");
+    let sync_row = fixture.wait("nav-sync-row");
+    fixture
+        .view
+        .simulate_click(sync_row.center(), Modifiers::default());
+    frame_until(fixture, |fixture| {
+        sync_labels(fixture).1 == "Synced just now"
+    });
+    fixture.settle(Duration::from_millis(200));
+}
+
+#[gpui::test]
+async fn sidebar_sync_label_is_current_after_the_window_was_hidden(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    synced_fixture(&mut fixture);
+    fixture
+        .view
+        .simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    fixture.view.run_until_parked_with_frame();
+    fixture
+        .view
+        .background_executor()
+        .advance_clock(Duration::from_secs(300));
+    fixture
+        .view
+        .simulate_visibility_change(gpui::WindowVisibility::Visible);
+    fixture.view.run_until_parked_with_frame();
+    assert_eq!(
+        sync_labels(&mut fixture),
+        ("Synced 5 min ago".into(), "Synced 5 min ago".into())
+    );
+}
+
+#[gpui::test]
+async fn sidebar_sync_label_is_current_after_a_remote_daemon(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    synced_fixture(&mut fixture);
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        let rt = shell.tokio_rt.clone();
+        let fonts = shell.fonts.clone();
+        let peer = cx.new(|cx| {
+            let page = cx.new(|cx| crate::ui::views::SettingsPage::new(rt.clone(), None, cx));
+            ZainoShell::build(rt, fonts, page, cx)
+        });
+        shell.set_remotes(vec![("vps".into(), peer)], cx);
+        shell.state.navigate(crate::model::NavRoute::Settings);
+        cx.notify();
+    });
+    let remote = fixture.wait("daemon-select-1");
+    fixture
+        .view
+        .simulate_click(remote.center(), Modifiers::default());
+    fixture.view.run_until_parked_with_frame();
+    fixture
+        .view
+        .background_executor()
+        .advance_clock(Duration::from_secs(300));
+    let local = fixture.wait("daemon-select-0");
+    fixture
+        .view
+        .simulate_click(local.center(), Modifiers::default());
+    fixture.view.run_until_parked_with_frame();
+    assert_eq!(
+        sync_labels(&mut fixture),
+        ("Synced 5 min ago".into(), "Synced 5 min ago".into())
+    );
+}
+
+#[gpui::test]
+async fn hold_delete_dialog_keeps_the_shell_keys_and_text_style(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.activate();
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.show_hold_delete(
+            crate::ui::views::settings::HoldDeleteRequest {
+                title: "Delete worktree".into(),
+                explanation: "This removes the worktree.".into(),
+                item_name: "zaino-wt".into(),
+                branch: "feat/x".into(),
+            },
+            cx,
+        );
+    });
+    let title = fixture.wait("hold-delete-title");
+    let line = f32::from(title.size.height);
+    assert!((line - 25.5).abs() <= 1.0, "title line height {line}");
+
+    let scale = fixture.shell.read_with(&fixture.view, |shell, cx| {
+        shell.settings_page.read(cx).ui_scale()
+    });
+    fixture.view.simulate_keystrokes("ctrl-=");
+    fixture.view.run_until_parked_with_frame();
+    assert_eq!(
+        fixture.shell.read_with(&fixture.view, |shell, cx| {
+            shell.settings_page.read(cx).ui_scale()
+        }),
+        scale.step(true)
+    );
+    fixture.view.simulate_keystrokes("ctrl-k");
+    fixture.view.run_until_parked_with_frame();
+    assert!(
+        fixture
+            .shell
+            .read_with(&fixture.view, |shell, _| shell.palette.is_open())
+    );
+}
+
+#[gpui::test]
+async fn orb_takes_a_selection_without_a_draw_of_the_lineups_page(app: &mut TestAppContext) {
+    let mut fixture = Fixture::with_lineups(app).await.unwrap();
+    fixture.activate();
+    let nav = fixture.wait("nav-lineups");
+    fixture
+        .view
+        .simulate_click(nav.center(), Modifiers::default());
+    fixture.wait("lineup-page");
+    fixture.wait_lineups_loaded();
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.state.navigate(crate::model::NavRoute::Workspace);
+        shell.lineups.toggle_role("planner");
+        cx.notify();
+    });
+    fixture.view.run_until_parked_with_frame();
+    let selected = fixture.shell.read_with(&fixture.view, |shell, cx| {
+        shell
+            .lineups
+            .orb
+            .read(cx)
+            .selected_role()
+            .map(str::to_owned)
+    });
+    assert_eq!(selected.as_deref(), Some("planner"));
+}
+
+#[gpui::test]
+async fn offline_bar_height_follows_the_connections(app: &mut TestAppContext) {
+    use crate::model::ConnectionState;
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.activate();
+    let peer = fixture.shell.update(&mut fixture.view, |shell, cx| {
+        let rt = shell.tokio_rt.clone();
+        let fonts = shell.fonts.clone();
+        let peer = cx.new(|cx| {
+            let page = cx.new(|cx| crate::ui::views::SettingsPage::new(rt.clone(), None, cx));
+            ZainoShell::build(rt, fonts, page, cx)
+        });
+        shell.set_remotes(vec![("vps".into(), peer.clone())], cx);
+        *shell.connection = ConnectionState::Retrying;
+        cx.notify();
+        peer
+    });
+    // A row is 31.5 high without a Reconnect button and 42 with it.
+    let height = |fixture: &mut Fixture| f32::from(fixture.wait("offline-bar").size.height);
+    fixture.wait("daemon-select-0");
+    let connecting = height(&mut fixture);
+    assert!((connecting - 80.0).abs() <= 1.0, "connecting {connecting}");
+
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        *shell.connection = ConnectionState::Offline {
+            reason: "gone".into(),
+        };
+        cx.notify();
+    });
+    fixture.view.run_until_parked_with_frame();
+    let offline = height(&mut fixture);
+    assert!((offline - 90.5).abs() <= 1.0, "offline {offline}");
+
+    peer.update(&mut fixture.view, |shell, cx| {
+        *shell.connection = ConnectionState::Offline {
+            reason: "gone".into(),
+        };
+        cx.notify();
+    });
+    fixture.view.run_until_parked_with_frame();
+    let both = height(&mut fixture);
+    assert!((both - 101.0).abs() <= 1.0, "both offline {both}");
 }

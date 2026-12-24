@@ -340,7 +340,7 @@ impl ZainoShell {
         let rise_progress = self.palette.rise.value_at(now);
         let scrim_progress = self.palette.scrim.value_at(now);
         if self.palette.rise.active_at(now) || self.palette.scrim.active_at(now) {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         let top_offset = PALETTE_TOP + (1.0 - rise_progress) * RISE_DISTANCE;
 

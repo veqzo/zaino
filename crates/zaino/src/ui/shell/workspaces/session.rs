@@ -772,7 +772,7 @@ impl ZainoShell {
             .borrow_mut()
             .progress(fresh, render.now, render.reduce);
         if rise_active {
-            render.window.request_animation_frame();
+            crate::ui::next_motion_frame(render.window);
         }
         let toggle = |label: &'static str| {
             let id = id.to_owned();
@@ -849,7 +849,7 @@ impl ZainoShell {
                     }
                     bar.truncate(steps.len());
                     if active {
-                        render.window.request_animation_frame();
+                        crate::ui::next_motion_frame(render.window);
                     }
                     segments
                 };
@@ -918,7 +918,7 @@ impl ZainoShell {
                     TOOL_OUTPUT_DURATION,
                 );
                 if output_active {
-                    render.window.request_animation_frame();
+                    crate::ui::next_motion_frame(render.window);
                 }
                 let appearance = tool_appearance(&tool.status);
                 let mut tool_row = div()
@@ -1025,7 +1025,7 @@ impl ZainoShell {
                     DECK_FAN_DURATION,
                 );
                 if fan_active {
-                    render.window.request_animation_frame();
+                    crate::ui::next_motion_frame(render.window);
                 }
                 let tools = &deck.tools;
                 let stack = tools.len().min(3);
@@ -1157,7 +1157,7 @@ impl ZainoShell {
             let color = anim.color_at(now);
             drop(border_anim);
             if active {
-                render.window.request_animation_frame();
+                crate::ui::next_motion_frame(render.window);
             }
             color
         };
@@ -1169,7 +1169,7 @@ impl ZainoShell {
             PERMISSION_BUTTONS_DURATION,
         );
         if actions_active {
-            render.window.request_animation_frame();
+            crate::ui::next_motion_frame(render.window);
         }
         let mut card = div()
             .debug_selector(move || format!("session-permission-card-{seq}"))
@@ -1614,18 +1614,23 @@ impl gpui::Render for Thinking {
         if !animate {
             return text.child("Thinking…").into_any_element();
         }
-        text.child(div().flex().with_animation(
-            "thinking-wave",
-            Animation::new(Duration::from_millis(1200)).repeat(),
-            move |el, phase| {
-                el.children((0_u16..).zip("Thinking…".chars()).map(|(index, letter)| {
-                    let letter_phase = (phase + 1.0 - f32::from(index) * 0.07 / 1.2).fract();
-                    div()
-                        .child(letter.to_string())
-                        .opacity(0.3 + 0.7 * (1.0 - (letter_phase * 2.0 - 1.0).abs()))
-                }))
-            },
-        ))
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the wave runs while the Session thinks. Only its own view renders, and Reduce motion or a hidden window stops it"
+        )]
+        let wave = Animation::new(Duration::from_millis(1200)).repeat();
+        text.child(
+            div()
+                .flex()
+                .with_animation("thinking-wave", wave, move |el, phase| {
+                    el.children((0_u16..).zip("Thinking…".chars()).map(|(index, letter)| {
+                        let letter_phase = (phase + 1.0 - f32::from(index) * 0.07 / 1.2).fract();
+                        div()
+                            .child(letter.to_string())
+                            .opacity(0.3 + 0.7 * (1.0 - (letter_phase * 2.0 - 1.0).abs()))
+                    }))
+                }),
+        )
         .into_any_element()
     }
 }
@@ -1682,7 +1687,7 @@ fn thinking_frames_leave_parent_idle(app: &mut gpui::TestAppContext) {
     assert!(!notified.get(), "thinking frames notified the parent");
     view.update(|window, cx| {
         cx.set_reduce_motion(true);
-        window.refresh();
+        crate::ui::full_redraw(window);
     });
     view.run_until_parked_with_frame();
     view.update(gpui::Window::run_next_frame_callbacks);

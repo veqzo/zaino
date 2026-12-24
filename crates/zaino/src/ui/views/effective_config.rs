@@ -1408,7 +1408,7 @@ impl Render for EffectiveConfigView {
             && (self.harness_highlight.active_at(now)
                 || (ready && (self.count_up.active() || self.category_bar.active_at(now))))
         {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         div()
             .id("effective-view-root")

@@ -663,7 +663,7 @@ async fn lineup_switch_matches_design_and_handles_many_lineups(app: &mut TestApp
     let second = wait_for(&runtime, view, "lineup-choice-lineup-1");
     view.background_executor()
         .advance_clock(Duration::from_millis(20));
-    view.update(|window, _| window.refresh());
+    view.update(|window, _| crate::ui::full_redraw(window));
     view.run_until_parked_with_frame();
     let mid = wait_for(&runtime, view, "lineup-switch-highlight");
     assert!(
@@ -675,7 +675,7 @@ async fn lineup_switch_matches_design_and_handles_many_lineups(app: &mut TestApp
     );
     view.background_executor()
         .advance_clock(Duration::from_millis(240));
-    view.update(|window, _| window.refresh());
+    view.update(|window, _| crate::ui::full_redraw(window));
     view.run_until_parked_with_frame();
     let settled = wait_for(&runtime, view, "lineup-switch-highlight");
     assert_eq!(settled.left(), second.left());
@@ -691,7 +691,7 @@ async fn usage_fill_continues_when_the_page_reopens_mid_flight(app: &mut TestApp
     let _ = wait_for(&runtime, view, fill0);
     view.background_executor()
         .advance_clock(Duration::from_millis(300));
-    view.update(|window, _| window.refresh());
+    view.update(|window, _| crate::ui::full_redraw(window));
     view.run_until_parked_with_frame();
     let nav = view.drawn_bounds("nav-agent-config").unwrap();
     view.simulate_click(nav.center(), Modifiers::default());
@@ -706,7 +706,7 @@ async fn usage_fill_continues_when_the_page_reopens_mid_flight(app: &mut TestApp
     assert!(view.drawn_bounds(fill86).is_none());
     view.background_executor()
         .advance_clock(Duration::from_millis(300));
-    view.update(|window, _| window.refresh());
+    view.update(|window, _| crate::ui::full_redraw(window));
     view.run_until_parked_with_frame();
     let _ = wait_for(&runtime, view, fill86);
 }
@@ -718,7 +718,7 @@ async fn lineups_page_fits_small_and_wide_windows(app: &mut TestAppContext) {
     let _ = wait_for(&runtime, view, "lineup-choice-lineup-0");
     for (width, height) in [(1024.0, 700.0), (1920.0, 1080.0)] {
         view.simulate_resize(gpui::size(px(width), px(height)));
-        view.update(|window, _| window.refresh());
+        view.update(|window, _| crate::ui::full_redraw(window));
         view.run_until_parked_with_frame();
         let page = wait_for(&runtime, view, "lineup-page");
         let card = wait_for(&runtime, view, "lineup-card");
@@ -830,7 +830,7 @@ async fn usage_table_keeps_100_percent_on_one_line(app: &mut TestAppContext) {
     let fill41 = usage_selector("fill", "week", "41%");
     view.background_executor()
         .advance_clock(Duration::from_millis(700));
-    view.update(|window, _| window.refresh());
+    view.update(|window, _| crate::ui::full_redraw(window));
     view.run_until_parked_with_frame();
 
     for rem in [16.0, 24.0] {
@@ -841,7 +841,7 @@ async fn usage_table_keeps_100_percent_on_one_line(app: &mut TestAppContext) {
         let required = percent_advance(13.0 * scale, "100%");
         for width in [1024.0, 1280.0, 1920.0] {
             view.simulate_resize(gpui::size(px(width), px(800.0)));
-            view.update(|window, _| window.refresh());
+            view.update(|window, _| crate::ui::full_redraw(window));
             view.run_until_parked_with_frame();
             let value = wait_for(&runtime, view, fill100);
             let single_line = wait_for(&runtime, view, fill41);
@@ -886,14 +886,14 @@ async fn usage_table_is_one_card_and_fills_from_zero_on_open(app: &mut TestAppCo
 
     view.background_executor()
         .advance_clock(Duration::from_millis(300));
-    view.update(|window, _| window.refresh());
+    view.update(|window, _| crate::ui::full_redraw(window));
     view.run_until_parked_with_frame();
     assert!(view.drawn_bounds(fill0).is_none());
     assert!(view.drawn_bounds(fill86).is_none());
 
     view.background_executor()
         .advance_clock(Duration::from_millis(300));
-    view.update(|window, _| window.refresh());
+    view.update(|window, _| crate::ui::full_redraw(window));
     view.run_until_parked_with_frame();
     let _ = wait_for(&runtime, view, fill86);
     let _ = wait_for(&runtime, view, ticks21);
@@ -980,7 +980,7 @@ fn click_across_an_orb_frame(
     let _ = wait_for(runtime, view, selector);
     view.background_executor()
         .advance_clock(Duration::from_millis(700));
-    view.update(|window, _| window.refresh());
+    view.update(|window, _| crate::ui::full_redraw(window));
     view.run_until_parked_with_frame();
     let position = wait_for(runtime, view, selector).center();
     view.simulate_mouse_move(position, None, Modifiers::default());

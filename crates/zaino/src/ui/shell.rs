@@ -6,7 +6,7 @@ pub(crate) mod daemons;
 #[path = "../../tests/fixtures/screenshot_demo.rs"]
 pub(super) mod demo;
 mod lineups;
-mod packages;
+pub(crate) mod packages;
 mod palette;
 mod quit;
 #[cfg(all(test, debug_assertions))]
@@ -17,6 +17,7 @@ mod ticket_pin;
 mod toast;
 mod usage;
 mod workspaces;
+pub(crate) use packages::SkillPackagesPage;
 pub(crate) use workspaces::{session_status, session_title, workspace_color};
 
 use crate::ui::KeyboardControl as _;
@@ -43,7 +44,6 @@ use crate::daemon_launcher::{
     DaemonLaunchConfig, ManagedDaemonProcess, RESTART_STOP_TIMEOUT, connect_after_restart,
     connect_or_launch,
 };
-use crate::model::packages::SkillPackagesViewModel;
 use crate::model::workspaces::Tab;
 use crate::model::{
     AgentConfigMode, ConnectionState, NavRoute, ShellState, SidebarItem, SyncAction, SyncBadge,
@@ -62,7 +62,6 @@ use crate::ui::views::EffectiveConfigView;
 use crate::ui::views::SettingsPage;
 use crate::ui::views::effective_config::EffectiveEvent;
 use crate::ui::views::settings::SettingsEvent;
-use crate::ui::views::skill_packages::{self, SkillPackagesFocus};
 
 gpui::actions!(zaino, [FocusNext, FocusPrev]);
 
@@ -192,8 +191,7 @@ pub struct ZainoShell {
     #[cfg(test)]
     renders: usize,
     sidebar_focus: SidebarFocus,
-    packages_focus: SkillPackagesFocus,
-    skill_packages: SkillPackagesViewModel,
+    packages: Entity<SkillPackagesPage>,
     retry_focus: FocusHandle,
     retry_focus_pending: bool,
     mode_highlight: SlidingHighlight,
@@ -328,7 +326,8 @@ impl ZainoShell {
         let orb_bounds = AnimationSlot::new(wake_id);
         let thinking_bounds = slot().with_generation(Rc::clone(&messages_generation));
         let wave_bounds = slot();
-        let pixel_bar_bounds = slot();
+        // The Agent config page is cached, so it ages this slot itself.
+        let pixel_bar_bounds = AnimationSlot::new(wake_id);
         let thinking = cx.new(|_| workspaces::session::Thinking::new());
         let sync_pulse = cx.new(|_| PulseRing::new("sync-pulse", colors::SUCCESS));
         let files_view = cx.new(|cx| {
@@ -403,8 +402,20 @@ impl ZainoShell {
         let sync_popover_view = cx.new(|_| SyncPopoverView {
             owner: shell_weak.clone(),
         });
-        let pin_view = cx.new(|_| ticket_pin::PinView::new(shell_weak.clone()));
-        let package_dialog_view = cx.new(|_| packages::PackageDialogView::new(shell_weak));
+        let pin_view = cx.new(|_| ticket_pin::PinView::new(shell_weak));
+        let packages = cx.new(|cx| {
+            SkillPackagesPage::new(
+                Arc::clone(&tokio_rt),
+                fonts.clone(),
+                settings_page.clone(),
+                cx,
+            )
+        });
+        let package_dialog_view =
+            cx.new(|_| packages::PackageDialogView::new(packages.downgrade()));
+        packages.update(cx, |page, _| {
+            page.set_dialog_view(package_dialog_view.entity_id());
+        });
         let mut palette = palette::CommandPalette::new(reduce_motion, cx);
         palette.set_view(palette_view.entity_id());
         let mut context_menu = context_menu::SessionContextMenu::default();
@@ -446,8 +457,7 @@ impl ZainoShell {
             #[cfg(test)]
             renders: 0,
             sidebar_focus,
-            packages_focus: SkillPackagesFocus::new(cx),
-            skill_packages: SkillPackagesViewModel::new(),
+            packages,
             retry_focus: cx.focus_handle().tab_stop(true),
             retry_focus_pending: false,
             mode_highlight: SlidingHighlight::new_at(
@@ -497,6 +507,10 @@ impl ZainoShell {
         };
         shell.publish_models(cx);
         cx.observe_self(Self::publish_models).detach();
+        cx.subscribe(&shell.packages, |shell, page, event, cx| {
+            shell.handle_packages_event(&page, event, cx);
+        })
+        .detach();
         if let (Some(sidebar_model), Some(workspaces), Some(usage_observed)) = (
             shell.sidebar_model.entity.clone(),
             shell.workspace_shell.model.entity.clone(),
@@ -587,6 +601,31 @@ impl ZainoShell {
         shell
     }
 
+    /// The page views that talk to the Daemon follow the shell connection.
+    fn set_client(&mut self, client: Option<Arc<dyn DaemonClient>>, cx: &mut Context<Self>) {
+        self.packages
+            .update(cx, |page, _| page.client.clone_from(&client));
+        self.client = client;
+    }
+
+    fn handle_packages_event(
+        &mut self,
+        page: &Entity<SkillPackagesPage>,
+        event: &packages::PackagesEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            packages::PackagesEvent::Changed => {
+                page.read(cx).model.apply_sidebar_hint(&mut self.state);
+            }
+            packages::PackagesEvent::Toast { text, is_error } => {
+                self.show_toast(text.clone(), *is_error, cx);
+            }
+            packages::PackagesEvent::OpenSkill(path) => self.state.open_store_file(path),
+        }
+        cx.notify();
+    }
+
     fn start_daemon_connection(&mut self, launch: Launch, cx: &mut Context<Self>) {
         let rt = Arc::clone(&self.tokio_rt);
         let previous = self.ssh.take();
@@ -670,10 +709,12 @@ impl ZainoShell {
         let paths = init
             .container
             .then(|| Arc::new(std::mem::take(&mut init.host_paths)));
-        self.settings_page
-            .update(cx, |page, _| page.host_paths = paths);
+        self.settings_page.update(cx, |page, cx| {
+            page.host_paths = paths;
+            cx.notify();
+        });
         self.connection.mark_connected(init);
-        self.client = Some(Arc::clone(&client));
+        self.set_client(Some(Arc::clone(&client)), cx);
         self.reported_shown = None;
         self.ticket_details.close();
         self.notify_ticket_details(cx);
@@ -747,7 +788,9 @@ impl ZainoShell {
                                 shell.connection.apply_notification(&notification);
                             }
                             if was_connected
-                                && shell.skill_packages.apply_notification(&notification)
+                                && shell.packages.update(cx, |page, _| {
+                                    page.model.apply_notification(&notification)
+                                })
                             {
                                 shell.reload_skill_packages(cx);
                             }
@@ -787,7 +830,7 @@ impl ZainoShell {
                                 let status = changed.status.clone();
                                 shell
                                     .settings_page
-                                    .update(cx, |page, _cx| page.apply_sync_status(status));
+                                    .update(cx, |page, cx| page.apply_sync_status(status, cx));
                             }
                             if let DaemonNotification::CompletePathsDegraded(degraded) =
                                 &notification
@@ -796,7 +839,7 @@ impl ZainoShell {
                             }
                             shell.refresh_sync_state(cx);
                             if was_connected && shell.connection.is_offline() {
-                                shell.client = None;
+                                shell.set_client(None, cx);
                                 shell.reported_shown = None;
                                 shell.pin_dialog = None;
                                 shell.ticket_details.close();
@@ -865,6 +908,11 @@ impl ZainoShell {
     }
 
     fn publish_models(&mut self, cx: &mut Context<Self>) {
+        // A hidden clock leaves a relative label old. Refresh it before the first publish,
+        // because GPUI drops a notification from a draw.
+        if matches!(*self.state.sync, SyncBadge::Clean { .. }) && !self.clock.read(cx).visible {
+            self.refresh_sync_state(cx);
+        }
         self.state.sync.publish(cx);
         self.connection.publish(cx);
         self.workspace_shell.model.publish(cx);
@@ -1096,7 +1144,7 @@ impl ZainoShell {
 
     fn restart_connection(&mut self, launch: Launch, cx: &mut Context<Self>) {
         self.retry_focus_pending = false;
-        self.client = None;
+        self.set_client(None, cx);
         self.start_daemon_connection(launch, cx);
         cx.notify();
     }
@@ -1155,8 +1203,10 @@ impl ZainoShell {
             _ => AgentConfigMode::Files,
         };
         let content: gpui::AnyElement = match mode {
-            AgentConfigMode::Files => self.files_view.clone().into_any_element(),
-            AgentConfigMode::Effective => self.effective_view.clone().into_any_element(),
+            AgentConfigMode::Files => cached_page(self.files_view.clone()).into_any_element(),
+            AgentConfigMode::Effective => {
+                cached_page(self.effective_view.clone()).into_any_element()
+            }
         };
         div()
             .size_full()
@@ -1246,17 +1296,15 @@ impl ZainoShell {
             cx.stop_propagation();
             return;
         }
-        if self.skill_packages.add_dialog.is_some() {
+        if self.packages.read(cx).model.add_dialog.is_some() {
             match event.keystroke.key.as_str() {
                 "escape" => {
-                    self.skill_packages.close_add_dialog();
-                    self.notify_package_dialog(cx);
+                    self.packages
+                        .update(cx, SkillPackagesPage::packages_close_dialog);
                 }
-                "enter"
-                    if self.packages_focus.dialog_repo.is_focused(window)
-                        || self.packages_focus.dialog_ref.is_focused(window) =>
-                {
-                    self.packages_dialog_enter(cx);
+                "enter" if self.packages.read(cx).focus.in_field(window) => {
+                    self.packages
+                        .update(cx, SkillPackagesPage::packages_dialog_enter);
                 }
                 _ => {}
             }
@@ -1419,15 +1467,10 @@ impl ZainoShell {
                 .children(self.offline_draft(window, cx, now)),
             ConnectionState::Connected { .. } => match self.state.route {
                 NavRoute::AgentConfig(_) => self.render_agent_config_page(cx, now),
-                NavRoute::Settings => div().size_full().child(self.settings_page.clone()),
+                NavRoute::Settings => cached_page(self.settings_page.clone()),
                 NavRoute::Workspace => self.render_workspace_content(window, cx, now),
                 NavRoute::Lineups => self.render_lineups(window, cx, now),
-                NavRoute::SkillPackages => skill_packages::render_skill_packages_page(
-                    &self.skill_packages,
-                    &self.fonts,
-                    window,
-                    cx,
-                ),
+                NavRoute::SkillPackages => cached_page(self.packages.clone()),
             },
         };
         let island = self.island_view.clone().cached(overlay_style());
@@ -1525,9 +1568,6 @@ impl ZainoShell {
         }
         if self.pin_dialog.is_some() {
             self.notify_pin(cx);
-        }
-        if self.skill_packages.add_dialog.is_some() {
-            self.notify_package_dialog(cx);
         }
     }
 
@@ -1939,6 +1979,10 @@ impl ZainoShell {
             window.set_rem_size(scale.rem_size());
             self.remeasure_timelines();
             self.applied_scale = scale;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a UI scale change moves every pixel. It is the one allowed redraw of the whole window"
+            )]
             window.refresh();
         }
         let reduce_motion = self.settings_page.read(cx).reduce_motion();
@@ -1972,10 +2016,6 @@ impl ZainoShell {
         });
 
         let now = cx.background_executor().now();
-        if matches!(*self.state.sync, SyncBadge::Clean { .. }) && !self.clock.read(cx).visible {
-            self.refresh_sync_state(cx);
-            self.state.sync.publish(cx);
-        }
         self.state.drift_count = self.files_view.read(cx).drift_count();
         let editor = self.settings_page.read(cx).editor();
         self.files_view.update(cx, |view, cx| {
@@ -2010,7 +2050,7 @@ impl ZainoShell {
             && matches!(self.state.route, NavRoute::AgentConfig(_))
             && self.mode_highlight.active_at(now)
         {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         let updated = self
             .ticket_details
@@ -2043,8 +2083,9 @@ impl ZainoShell {
                 }
                 if shell.palette.is_open() {
                     window.focus(&shell.palette.focus, cx);
-                } else if shell.packages_focus.footer_last.is_focused(window) {
-                    window.focus(&shell.packages_focus.dialog_repo, cx);
+                } else if shell.packages.read(cx).focus.footer_last.is_focused(window) {
+                    let repo = shell.packages.read(cx).focus.dialog_repo.clone();
+                    window.focus(&repo, cx);
                 } else {
                     window.focus_next(cx);
                 }
@@ -2055,32 +2096,13 @@ impl ZainoShell {
                 }
                 if shell.palette.is_open() {
                     window.focus(&shell.palette.focus, cx);
-                } else if shell.packages_focus.dialog_repo.is_focused(window) {
-                    window.focus(&shell.packages_focus.footer_last, cx);
+                } else if shell.packages.read(cx).focus.dialog_repo.is_focused(window) {
+                    let last = shell.packages.read(cx).focus.footer_last.clone();
+                    window.focus(&last, cx);
                 } else {
                     window.focus_prev(cx);
                 }
             }))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let key = &event.keystroke;
-                let modifiers = key.modifiers;
-                if !(modifiers.control || modifiers.platform) || modifiers.alt || modifiers.function
-                {
-                    return;
-                }
-                let current = this.settings_page.read(cx).ui_scale();
-                let scale = match key.key_char.as_deref().unwrap_or(&key.key) {
-                    "+" | "=" => current.step(true),
-                    "-" => current.step(false),
-                    "0" => crate::model::settings::UiScale::default(),
-                    _ => return,
-                };
-                window.prevent_default();
-                cx.stop_propagation();
-                this.settings_page
-                    .update(cx, |page, cx| page.set_ui_scale(scale, cx));
-            }))
-            .on_key_down(cx.listener(Self::handle_key_down))
             .child(sidebar)
             .child(content)
             .children(title_bar.resize_handles(window))
@@ -2115,10 +2137,12 @@ impl ZainoShell {
         if let Some(overlay) = self.render_lineups_overlay(cx) {
             overlays.push(overlay.into_any_element());
         }
-        if matches!(
-            self.state.route,
-            NavRoute::AgentConfig(AgentConfigMode::Files)
-        ) {
+        if self.connection.is_connected()
+            && matches!(
+                self.state.route,
+                NavRoute::AgentConfig(AgentConfigMode::Files)
+            )
+        {
             let visible = self
                 .files_view
                 .read_with(cx, |view, _| view.pixel_bar_visible());
@@ -2194,18 +2218,44 @@ impl Render for ZainoShell {
             return div().size_full().child(remote.clone()).into_any_element();
         }
         let overlays = self.render_overlays(cx);
-        div()
+        // The overlays are siblings of the shell, so its keys and text style are set here.
+        crate::theme::typography(crate::theme::TextRole::Body)
             .relative()
             .size_full()
             .flex()
             .font_family(self.fonts.ui.clone())
             .text_color(colors::TEXT.to_hsla())
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                let modifiers = key.modifiers;
+                if !(modifiers.control || modifiers.platform) || modifiers.alt || modifiers.function
+                {
+                    return;
+                }
+                let current = this.settings_page.read(cx).ui_scale();
+                let scale = match key.key_char.as_deref().unwrap_or(&key.key) {
+                    "+" | "=" => current.step(true),
+                    "-" => current.step(false),
+                    "0" => crate::model::settings::UiScale::default(),
+                    _ => return,
+                };
+                window.prevent_default();
+                cx.stop_propagation();
+                this.settings_page
+                    .update(cx, |page, cx| page.set_ui_scale(scale, cx));
+            }))
+            .on_key_down(cx.listener(Self::handle_key_down))
             .child(self.shell_view.clone().cached(overlay_fill()))
             .child(self.wake.clone())
             .children(overlays)
             .child(crate::ui::text_input::caret_layer(window, cx))
             .into_any_element()
     }
+}
+
+/// A page view that renders again only when it changes.
+fn cached_page<T: Render>(view: Entity<T>) -> gpui::Div {
+    div().size_full().child(view.cached(overlay_fill()))
 }
 
 fn overlay_style() -> gpui::StyleRefinement {

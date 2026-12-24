@@ -273,7 +273,7 @@ async fn new_session_geometry_matches_the_design_and_scales_with_rem(app: &mut T
         .simulate_resize(gpui::size(px(1920.0), px(1080.0)));
     fixture.view.update(|window, _| {
         window.set_rem_size(px(24.0));
-        window.refresh();
+        crate::ui::full_redraw(window);
     });
     fixture.view.run_until_parked_with_frame();
     let column = fixture.wait("new-session-column");
@@ -299,13 +299,15 @@ async fn new_session_geometry_matches_the_design_and_scales_with_rem(app: &mut T
 
     fixture.view.update(|window, _| {
         window.set_rem_size(px(16.0));
-        window.refresh();
+        crate::ui::full_redraw(window);
     });
     for (width, height) in [(1024.0, 700.0), (1280.0, 800.0), (1920.0, 1080.0)] {
         fixture
             .view
             .simulate_resize(gpui::size(px(width), px(height)));
-        fixture.view.update(|window, _| window.refresh());
+        fixture
+            .view
+            .update(|window, _| crate::ui::full_redraw(window));
         fixture.view.run_until_parked_with_frame();
         let main = fixture.wait("main-panel");
         let column = fixture.wait("new-session-column");
@@ -1293,7 +1295,7 @@ async fn diff_measurements_scale_with_rem(app: &mut TestAppContext) {
         .simulate_resize(gpui::size(px(1920.0), px(1080.0)));
     fixture.view.update(|window, _| {
         window.set_rem_size(px(24.0));
-        window.refresh();
+        crate::ui::full_redraw(window);
     });
     fixture.view.run_until_parked_with_frame();
     assert_eq!(fixture.wait("diff-header").size.height, px(66.0));
@@ -1388,7 +1390,7 @@ async fn context_menu_measurements_scale_with_rem(app: &mut TestAppContext) {
         .simulate_resize(gpui::size(px(1920.0), px(1080.0)));
     fixture.view.update(|window, _| {
         window.set_rem_size(px(24.0));
-        window.refresh();
+        crate::ui::full_redraw(window);
     });
     fixture.view.run_until_parked_with_frame();
     open_session_context_menu(&mut fixture);
@@ -1527,7 +1529,7 @@ async fn active_tab_stays_visible_on_width_changes_and_manual_scroll_stays_put(
 
     fixture.view.update(|window, _| {
         window.set_rem_size(px(20.0));
-        window.refresh();
+        crate::ui::full_redraw(window);
     });
     fixture.view.run_until_parked_with_frame();
     assert_active_tab_visible(
@@ -1538,7 +1540,7 @@ async fn active_tab_stays_visible_on_width_changes_and_manual_scroll_stays_put(
 
     fixture.view.update(|window, _| {
         window.set_rem_size(px(16.0));
-        window.refresh();
+        crate::ui::full_redraw(window);
     });
     fixture
         .view
@@ -1902,7 +1904,7 @@ async fn right_panel_fits_window_sizes_and_scales_with_rem(app: &mut TestAppCont
             .simulate_resize(gpui::size(px(width), px(height)));
         fixture.view.update(|window, _| {
             window.set_rem_size(px(base));
-            window.refresh();
+            crate::ui::full_redraw(window);
         });
         fixture.view.run_until_parked_with_frame();
         let host = fixture.wait("right-panel-host");
@@ -2175,7 +2177,7 @@ async fn agent_config_and_effective_fit_window_sizes_and_scale(app: &mut TestApp
     f.view.simulate_resize(gpui::size(px(1920.0), px(1080.0)));
     f.view.update(|window, _| {
         window.set_rem_size(px(24.0));
-        window.refresh();
+        crate::ui::full_redraw(window);
     });
     f.view.run_until_parked_with_frame();
     let bar = f.wait("regenerate-bar");
@@ -2278,14 +2280,14 @@ impl Fixture {
         self.view
             .background_executor()
             .advance_clock(Duration::from_millis(ms));
-        self.view.update(|window, _| window.refresh());
+        self.view.update(|window, _| crate::ui::full_redraw(window));
         self.view.run_until_parked_with_frame();
     }
 
     fn wait_real(&mut self, ms: u64) {
         self.runtime
             .block_on(async { tokio::time::sleep(Duration::from_millis(ms)).await });
-        self.view.update(|window, _| window.refresh());
+        self.view.update(|window, _| crate::ui::full_redraw(window));
         self.view.run_until_parked_with_frame();
     }
 
@@ -3409,7 +3411,7 @@ async fn session_view_measurements_scale_with_rem(app: &mut TestAppContext) {
         .simulate_resize(gpui::size(px(1920.0), px(1080.0)));
     fixture.view.update(|window, _| {
         window.set_rem_size(px(24.0));
-        window.refresh();
+        crate::ui::full_redraw(window);
     });
     fixture.view.run_until_parked_with_frame();
     let user = fixture.wait("session-user-1");
@@ -4308,7 +4310,9 @@ async fn failed_tool_and_stopped_session_rows_show_failed_and_idle(app: &mut Tes
         },
     );
     fixture.wait("session-tool-3");
-    fixture.view.update(|window, _| window.refresh());
+    fixture
+        .view
+        .update(|window, _| crate::ui::full_redraw(window));
     fixture.view.run_until_parked_with_frame();
     let tree = fixture
         .view
@@ -4703,7 +4707,7 @@ async fn ticket_popover_rises_unless_motion_is_reduced(app: &mut TestAppContext)
     fixture.click("session-progress-pill");
     let start = fixture.wait("ticket-details").origin.y;
     clock.advance_clock(Duration::from_millis(130));
-    fixture.view.update(|w, _| w.refresh());
+    fixture.view.update(|w, _| crate::ui::full_redraw(w));
     let end = fixture.wait("ticket-details").origin.y;
     assert_eq!(start - end, px(8.));
     fixture.view.simulate_keystrokes("escape");
@@ -4923,7 +4927,7 @@ async fn bind_dialog_rises_and_keeps_tab_in_the_field(app: &mut TestAppContext) 
     f.click("ticket-details-change");
     let first = f.wait("ticket-pin-input");
     clock.advance_clock(Duration::from_millis(200));
-    f.view.update(|w, _| w.refresh());
+    f.view.update(|w, _| crate::ui::full_redraw(w));
     let last = f.wait("ticket-pin-input");
     assert_eq!(first.origin.y - last.origin.y, px(8.));
     assert_eq!(last.size.width, px(306.));
@@ -5206,14 +5210,18 @@ async fn pixel_wave_respects_reduce_motion_and_hidden_window(app: &mut TestAppCo
         .view
         .simulate_visibility_change(gpui::WindowVisibility::Hidden);
     fixture.view.run_until_parked_with_frame();
-    fixture.view.update(|window, _| window.refresh());
+    fixture
+        .view
+        .update(|window, _| crate::ui::full_redraw(window));
     fixture.view.run_until_parked_with_frame();
     assert!(fixture.view.drawn_bounds("pixel-wave").is_none());
     fixture
         .view
         .simulate_visibility_change(gpui::WindowVisibility::Visible);
     fixture.view.run_until_parked_with_frame();
-    fixture.view.update(|window, _| window.refresh());
+    fixture
+        .view
+        .update(|window, _| crate::ui::full_redraw(window));
     fixture.view.run_until_parked_with_frame();
     fixture.assert_no_wave();
 }

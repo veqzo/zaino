@@ -5,4 +5,10 @@ disallowed-methods = [
     { path = "gpui::svg", reason = "Use ui::components::icon with a registered IconName and a ColorToken." },
     { path = "std::time::Instant::now", reason = "UI code uses cx.background_executor().now()." },
     { path = "std::env::set_current_dir", reason = "Mutates global process cwd and breaks parallel tests; pass explicit paths." },
+    { path = "gpui::Window::refresh", reason = "It redraws the whole window. Notify the view that changed. Only a UI scale change redraws all." },
+    { path = "gpui::App::refresh_windows", reason = "It redraws each window. Notify the view that changed." },
+    { path = "gpui::AsyncApp::refresh", reason = "It redraws each window. Notify the view that changed." },
+    { path = "gpui::Animation::repeat", reason = "An endless animation draws at the full frame rate. Use ui::next_motion_frame for motion that ends, or give a reason." },
+    { path = "gpui::Animation::repeat_synced", reason = "An endless animation draws at the full frame rate. Use ui::next_motion_frame for motion that ends, or give a reason." },
+    { path = "gpui::Window::request_animation_frame", reason = "A loop of these draws at the full frame rate. Use ui::next_motion_frame for motion that ends, or give a reason." },
 ]

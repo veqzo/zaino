@@ -335,7 +335,7 @@ impl Sidebar {
                 motion.set_reduce_motion(reduce_motion);
                 motion.retarget_at(group_target, now);
                 if motion.active_at(now) && window.is_visible() {
-                    window.request_animation_frame();
+                    crate::ui::next_motion_frame(window);
                 }
                 motion.value_at(now)
             };
@@ -474,7 +474,7 @@ impl Sidebar {
                     let shown = motion.fade().shown().map(str::to_owned);
                     let previous = motion.fade().previous().map(str::to_owned);
                     if row_active && window.is_visible() {
-                        window.request_animation_frame();
+                        crate::ui::next_motion_frame(window);
                     }
                     content_height += row_height;
                     let dot_color = dot.to_hsla();

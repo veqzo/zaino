@@ -87,7 +87,7 @@ pub(crate) fn render_progress_pill(
     match &progress.step {
         ProgressView::Step(step) => {
             if state.active_at(now) && window.is_visible() {
-                window.request_animation_frame();
+                crate::ui::next_motion_frame(window);
             }
             let position_selector =
                 format!("session-progress-position-{}-{}", step.position, step.count);

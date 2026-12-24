@@ -19,13 +19,16 @@ mod usage;
 mod workspaces;
 
 use crate::ui::KeyboardControl as _;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, StatefulInteractiveElement as _,
+    Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
@@ -42,6 +45,7 @@ use crate::model::{
 };
 use crate::theme::{colors, layout, unit};
 use crate::ui::agent_config::AgentConfigFiles;
+use crate::ui::animation_slot::{AnimationSlot, fill as overlay_fill};
 use crate::ui::pixel_wave::PixelWave;
 use crate::ui::segmented::{SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, highlight_overlay};
 use crate::ui::sidebar::{SidebarFocus, SidebarSlots, render_sidebar};
@@ -111,6 +115,15 @@ pub struct ZainoShell {
     reported_shown: Option<Vec<String>>,
     pixel_wave: gpui::Entity<PixelWave>,
     wave_visibility: Option<gpui::Subscription>,
+    shell_view: Entity<ShellView>,
+    _shell_observer: Subscription,
+    wake: Entity<OverlayWake>,
+    thinking: Entity<workspaces::session::Thinking>,
+    thinking_bounds: AnimationSlot,
+    wave_bounds: AnimationSlot,
+    sync_pulse_bounds: AnimationSlot,
+    pulse_bounds: std::collections::BTreeMap<String, AnimationSlot>,
+    animation_generation: Rc<Cell<u64>>,
 }
 
 impl ZainoShell {
@@ -160,14 +173,37 @@ impl ZainoShell {
         ]);
         let reduce_motion = settings_page.read(cx).reduce_motion();
         cx.set_reduce_motion(reduce_motion);
+        let wake = cx.new(|_| OverlayWake);
+        let wake_id = wake.entity_id();
+        let animation_generation = Rc::new(Cell::new(1_u64));
+        let slot = || AnimationSlot::new(wake_id).with_generation(Rc::clone(&animation_generation));
+        let sync_pulse_bounds = slot();
+        let orb_bounds = slot();
+        let thinking_bounds = slot();
+        let wave_bounds = slot();
+        let pixel_bar_bounds = slot();
+        let thinking = cx.new(|_| workspaces::session::Thinking::new());
         let sync_pulse = cx.new(|_| PulseRing::new("sync-pulse", colors::SUCCESS));
         let files_view = cx.new(|cx| {
-            AgentConfigFiles::new(Arc::clone(&tokio_rt), fonts.clone(), reduce_motion, cx)
+            AgentConfigFiles::new(
+                Arc::clone(&tokio_rt),
+                fonts.clone(),
+                reduce_motion,
+                pixel_bar_bounds,
+                cx,
+            )
         });
         let effective_view = cx.new(|cx| {
             EffectiveConfigView::new(Arc::clone(&tokio_rt), fonts.clone(), reduce_motion, cx)
         });
         let pixel_wave = cx.new(|_| PixelWave::new());
+        let shell_view = {
+            let weak = cx.weak_entity();
+            cx.new(|_| ShellView { shell: weak })
+        };
+        let shell_observer = cx.observe_self(|shell, cx| {
+            shell.shell_view.update(cx, |_, cx| cx.notify());
+        });
         let mut shell = Self {
             tokio_rt,
             fonts,
@@ -183,7 +219,7 @@ impl ZainoShell {
             workspace_shell: workspaces::WorkspaceShell::default(),
             sidebar_rows: std::collections::BTreeMap::new(),
             sidebar_pulses: std::collections::BTreeMap::new(),
-            lineups: lineups::Lineups::new(cx),
+            lineups: lineups::Lineups::new(cx, orb_bounds),
             usage: usage::UsageView::default(),
             connection: ConnectionState::Connecting,
             client: None,
@@ -224,6 +260,15 @@ impl ZainoShell {
             reported_shown: None,
             pixel_wave,
             wave_visibility: None,
+            shell_view,
+            _shell_observer: shell_observer,
+            wake,
+            thinking,
+            thinking_bounds,
+            wave_bounds,
+            sync_pulse_bounds,
+            pulse_bounds: std::collections::BTreeMap::new(),
+            animation_generation,
         };
         let subscription = cx.subscribe(
             &shell.settings_page,
@@ -998,7 +1043,7 @@ impl ZainoShell {
                             .into_any_element()
                     })
                     .children(island)
-                    .child(self.pixel_wave.clone())
+                    .child(self.wave_bounds.measure().absolute().inset_0().size_full())
                     .children(toast),
             )
     }
@@ -1320,9 +1365,10 @@ impl Drop for ZainoShell {
     }
 }
 
-impl Render for ZainoShell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::ui::count_render!(crate::ui::redraw_budget::View::Shell);
+impl ZainoShell {
+    fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.animation_generation
+            .set(self.animation_generation.get() + 1);
         if let Some(remote) = &self.selected_remote {
             return div().size_full().child(remote.clone()).into_any_element();
         }
@@ -1357,28 +1403,30 @@ impl Render for ZainoShell {
         if self.state.reduce_motion != reduce_motion {
             self.state.reduce_motion = reduce_motion;
             self.mode_highlight.set_reduce_motion(reduce_motion);
+            self.notify_animations(cx);
         }
         if self.wave_visibility.is_none() {
             let wave = self.pixel_wave.downgrade();
             self.wave_visibility = Some(window.observe_window_visibility(
                 move |visibility, _window, cx| {
                     drop(wave.update(cx, |wave, cx| {
-                        wave.set_visible(visibility.is_visible(), cx);
+                        wave.set_window_visible(visibility.is_visible(), cx);
                     }));
                 },
             ));
         }
         let window_visible = window.is_visible();
         self.pixel_wave.update(cx, |wave, cx| {
-            wave.set_visible(window_visible, cx);
+            wave.set_window_visible(window_visible, cx);
+            wave.set_page_visible(self.state.route == NavRoute::Workspace, cx);
         });
 
         let now = cx.background_executor().now();
 
         self.state.drift_count = self.files_view.read(cx).drift_count();
         let editor = self.settings_page.read(cx).editor();
-        self.files_view.update(cx, |view, _| {
-            view.set_reduce_motion(self.state.reduce_motion);
+        self.files_view.update(cx, |view, cx| {
+            view.set_reduce_motion(self.state.reduce_motion, cx);
             view.set_editor(editor.clone());
         });
         self.effective_view.update(cx, |view, _| {
@@ -1408,13 +1456,13 @@ impl Render for ZainoShell {
             &self.state,
             &self.sidebar_focus,
             self.connection.is_connected(),
-            &self.sync_pulse,
             SidebarSlots {
                 workspace_rows,
                 usage: usage_sidebar,
                 new_session_active,
                 top_inset: title_bar.sidebar_inset,
                 drag_area: sidebar_drag,
+                sync_pulse_bounds: self.sync_pulse_bounds.clone(),
             },
             cx,
             Self::activate_sidebar,
@@ -1449,10 +1497,6 @@ impl Render for ZainoShell {
         let context_menu = self.render_context_menu(window, cx);
         let ticket_details =
             self.render_ticket_details_overlay(window, cx, crate::model::progress::now_epoch_ms());
-        let hold_delete_dialog = self
-            .hold_delete_dialog
-            .clone()
-            .map(IntoElement::into_any_element);
         let content = title_bar.content(main_panel, right_panel, window, cx);
         crate::theme::typography(crate::theme::TextRole::Body)
             .id("zaino-shell-root")
@@ -1534,12 +1578,148 @@ impl Render for ZainoShell {
                 gpui::ParentElement::child,
             )
             .when_some(self.render_pin(window, cx), gpui::ParentElement::child)
-            .when_some(hold_delete_dialog, gpui::ParentElement::child)
             // The palette stays above the deferred popovers of a page.
             .when_some(
                 palette.map(|palette| gpui::deferred(palette).with_priority(1)),
                 gpui::ParentElement::child,
             )
+            .into_any_element()
+    }
+}
+
+impl ZainoShell {
+    fn notify_animations(&self, cx: &mut Context<Self>) {
+        self.thinking.update(cx, |_, cx| cx.notify());
+        self.lineups.refresh_orb(cx);
+        self.sync_pulse.update(cx, |_, cx| cx.notify());
+        for pulse in self.sidebar_pulses.values() {
+            pulse.update(cx, |_, cx| cx.notify());
+        }
+        self.pixel_wave.update(cx, |_, cx| cx.notify());
+        let bar = self
+            .files_view
+            .read_with(cx, |view, _| view.pixel_bar_entity());
+        bar.update(cx, |_, cx| cx.notify());
+    }
+
+    fn render_overlays(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut overlays = Vec::new();
+        if matches!(self.state.sync, SyncBadge::Syncing)
+            && let Some(overlay) = overlay_entity(&self.sync_pulse_bounds, self.sync_pulse.clone())
+        {
+            overlays.push(overlay);
+        }
+        let pulses: Vec<_> = self
+            .pulse_bounds
+            .iter()
+            .filter_map(|(id, slot)| {
+                let running = self
+                    .workspace_shell
+                    .model
+                    .session(id)
+                    .is_some_and(|session| {
+                        session.state == zaino_protocol::SessionStateKind::Running
+                    });
+                if !running {
+                    return None;
+                }
+                self.sidebar_pulses
+                    .get(id)
+                    .map(|pulse| (slot.clone(), pulse.clone()))
+            })
+            .collect();
+        for (slot, pulse) in pulses {
+            if let Some(overlay) = overlay_entity(&slot, pulse) {
+                overlays.push(overlay);
+            }
+        }
+        if let Some(overlay) = self.render_lineups_overlay(cx) {
+            overlays.push(overlay.into_any_element());
+        }
+        if matches!(
+            self.state.route,
+            NavRoute::AgentConfig(AgentConfigMode::Files)
+        ) {
+            let visible = self
+                .files_view
+                .read_with(cx, |view, _| view.pixel_bar_visible());
+            if visible {
+                let (bar, slot) = self
+                    .files_view
+                    .read_with(cx, |view, _| view.pixel_bar_overlay());
+                if let Some(overlay) = overlay_entity(&slot, bar) {
+                    overlays.push(overlay);
+                }
+            }
+        }
+        if let Some(overlay) = self.render_thinking_overlay(cx) {
+            overlays.push(overlay.into_any_element());
+        }
+        if self.pixel_wave.read(cx).overlay_active()
+            && let Some(overlay) = overlay_entity(&self.wave_bounds, self.pixel_wave.clone())
+        {
+            overlays.push(overlay);
+        }
+        if let Some(dialog) = &self.hold_delete_dialog {
+            overlays.push(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(dialog.clone().cached(overlay_fill()))
+                    .into_any_element(),
+            );
+        }
+        overlays
+    }
+}
+
+fn overlay_entity<T: Render + 'static>(
+    slot: &AnimationSlot,
+    view: Entity<T>,
+) -> Option<AnyElement> {
+    let element = view.cached(overlay_fill()).into_any_element();
+    crate::ui::animation_slot::overlay(slot, || element).map(IntoElement::into_any_element)
+}
+
+struct ShellView {
+    shell: WeakEntity<ZainoShell>,
+}
+
+impl Render for ShellView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(shell) = self.shell.upgrade() else {
+            return div().into_any_element();
+        };
+        shell.update(cx, |shell, cx| {
+            crate::ui::count_render!(crate::ui::redraw_budget::View::Shell);
+            shell.render_body(window, cx)
+        })
+    }
+}
+
+struct OverlayWake;
+
+impl Render for OverlayWake {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+impl Render for ZainoShell {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(remote) = &self.selected_remote {
+            return div().size_full().child(remote.clone()).into_any_element();
+        }
+        let overlays = self.render_overlays(cx);
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .font_family(self.fonts.ui.clone())
+            .text_color(colors::TEXT.to_hsla())
+            .child(self.shell_view.clone().cached(overlay_fill()))
+            .child(self.wake.clone())
+            .children(overlays)
             .into_any_element()
     }
 }

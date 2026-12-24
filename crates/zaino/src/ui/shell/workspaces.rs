@@ -32,7 +32,7 @@ use crate::ui::title_bar::TitleBar;
 
 mod diff;
 mod new_session;
-mod session;
+pub(super) mod session;
 
 const TAB_WIDTH: f32 = 160.0;
 const TAB_INSET: f32 = 16.0;
@@ -218,6 +218,7 @@ impl ZainoShell {
                                 .retain(|id, _| ids.contains(id));
                             shell.sidebar_rows.retain(|id, _| ids.contains(id));
                             shell.sidebar_pulses.retain(|id, _| ids.contains(id));
+                            shell.pulse_bounds.retain(|id, _| ids.contains(id));
                             for id in ids {
                                 let debug_id = format!("session-pulse-{id}");
                                 shell.sidebar_pulses.entry(id.clone()).or_insert_with(|| {
@@ -228,6 +229,15 @@ impl ZainoShell {
                                         )
                                     })
                                 });
+                                if !shell.pulse_bounds.contains_key(&id) {
+                                    let slot = crate::ui::animation_slot::AnimationSlot::new(
+                                        shell.wake.entity_id(),
+                                    )
+                                    .with_generation(std::rc::Rc::clone(
+                                        &shell.animation_generation,
+                                    ));
+                                    shell.pulse_bounds.insert(id.clone(), slot);
+                                }
                                 shell
                                     .workspace_shell
                                     .session_focus
@@ -503,7 +513,23 @@ impl ZainoShell {
                     let running = session.state == SessionStateKind::Running;
                     let dot: AnyElement = if let Some(pulse) = self.sidebar_pulses.get(&id) {
                         pulse.update(cx, |ring, cx| ring.configure(running, dot, cx));
-                        pulse.clone().into_any_element()
+                        if let Some(slot) = self.pulse_bounds.get(&id) {
+                            div()
+                                .relative()
+                                .size(unit(6.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(dot_color)
+                                .child(slot.measure().absolute().inset_0().size_full())
+                                .into_any_element()
+                        } else {
+                            div()
+                                .size(unit(6.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(dot_color)
+                                .into_any_element()
+                        }
                     } else {
                         div()
                             .size(unit(6.0))

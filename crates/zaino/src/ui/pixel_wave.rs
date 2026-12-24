@@ -67,7 +67,8 @@ pub(crate) fn cell_inside_rounded_rect(
 /// One-shot Pixel Wave overlay rendered over the main panel.
 pub(crate) struct PixelWave {
     started: Option<Instant>,
-    visible: bool,
+    window_visible: bool,
+    page_visible: bool,
     #[cfg(any(test, feature = "test-support"))]
     frozen: Option<f32>,
 }
@@ -77,15 +78,34 @@ impl PixelWave {
     pub(crate) fn new() -> Self {
         Self {
             started: None,
-            visible: true,
+            window_visible: true,
+            page_visible: true,
             #[cfg(any(test, feature = "test-support"))]
             frozen: None,
         }
     }
 
     /// Starts one linear 1.1 s pass unless Reduce motion is on or the window is hidden.
+    fn is_visible(&self) -> bool {
+        self.window_visible && self.page_visible
+    }
+
+    pub(crate) fn overlay_active(&self) -> bool {
+        if self.started.is_some() {
+            return true;
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.frozen.is_some()
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn start(&mut self, cx: &mut Context<Self>) {
-        if cx.reduce_motion() || !self.visible {
+        if cx.reduce_motion() || !self.is_visible() {
             self.started = None;
             return;
         }
@@ -98,9 +118,18 @@ impl PixelWave {
     }
 
     /// Tracks window visibility. Hiding the window stops an active pass and blocks new ones.
-    pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        let changed = self.visible != visible;
-        self.visible = visible;
+    pub(crate) fn set_window_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let changed = self.window_visible != visible;
+        self.window_visible = visible;
+        if !visible && self.started.take().is_some() && changed {
+            cx.notify();
+        }
+    }
+
+    /// Tracks whether the Workspace page is visible. Leaving it stops an active pass.
+    pub(crate) fn set_page_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let changed = self.page_visible != visible;
+        self.page_visible = visible;
         if !visible && self.started.take().is_some() && changed {
             cx.notify();
         }
@@ -123,14 +152,14 @@ impl PixelWave {
     }
 
     fn progress(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<f32> {
-        if cx.reduce_motion() || !window.is_visible() {
+        if cx.reduce_motion() || !window.is_visible() || !self.page_visible {
             if self.started.take().is_some() {
                 cx.notify();
             }
-            self.visible = window.is_visible();
+            self.window_visible = window.is_visible();
             return None;
         }
-        self.visible = true;
+        self.window_visible = true;
         #[cfg(any(test, feature = "test-support"))]
         if let Some(t) = self.frozen {
             return (0.0..1.0).contains(&t).then_some(t);
@@ -151,6 +180,7 @@ impl PixelWave {
 
 impl Render for PixelWave {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::PixelWave);
         let Some(t) = self.progress(window, cx) else {
             return div().into_any_element();
         };

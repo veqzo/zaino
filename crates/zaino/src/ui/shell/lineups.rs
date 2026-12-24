@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use futures_util::future::join_all;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Context, Entity, InteractiveElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div,
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use zaino_protocol::{
     HarnessKind, LineupActivateParams, LineupAssignmentDto, LineupDto, LineupListResult,
@@ -49,10 +49,14 @@ pub(super) struct Lineups {
     role: Option<String>,
     highlight: Option<Tween>,
     orb: Entity<Orb>,
+    orb_bounds: crate::ui::animation_slot::AnimationSlot,
 }
 
 impl Lineups {
-    pub(super) fn new(cx: &mut Context<ZainoShell>) -> Self {
+    pub(super) fn new(
+        cx: &mut Context<ZainoShell>,
+        orb_bounds: crate::ui::animation_slot::AnimationSlot,
+    ) -> Self {
         Self {
             daemons: Vec::new(),
             task: None,
@@ -61,11 +65,19 @@ impl Lineups {
             role: None,
             highlight: None,
             orb: cx.new(|_| Orb::new()),
+            orb_bounds,
         }
     }
 
     pub(super) fn set_page_visible(&mut self, visible: bool, cx: &mut Context<ZainoShell>) {
-        self.orb.update(cx, |orb, _| orb.set_page_visible(visible));
+        let changed = self.orb.update(cx, |orb, _| orb.set_page_visible(visible));
+        if changed {
+            self.orb.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    pub(super) fn refresh_orb(&self, cx: &mut Context<ZainoShell>) {
+        self.orb.update(cx, |_, cx| cx.notify());
     }
 
     pub(super) fn toggle_role(&mut self, role: &str) {
@@ -376,7 +388,7 @@ impl ZainoShell {
             body = body.child(Self::render_lineup_card(
                 lineup,
                 selected_role,
-                &lineups.orb,
+                &lineups.orb_bounds,
                 &self.fonts,
                 cx,
             ));
@@ -486,10 +498,24 @@ impl ZainoShell {
         ))
     }
 
+    pub(super) fn render_lineups_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if self.state.route != crate::model::NavRoute::Lineups {
+            return None;
+        }
+        let view = self
+            .lineups
+            .orb
+            .clone()
+            .cached(crate::ui::animation_slot::fill())
+            .into_any_element();
+        let _ = cx;
+        crate::ui::animation_slot::overlay(&self.lineups.orb_bounds, || view)
+    }
+
     fn render_lineup_card(
         lineup: &LineupDto,
         selected_role: Option<&str>,
-        orb: &Entity<Orb>,
+        orb_bounds: &crate::ui::animation_slot::AnimationSlot,
         fonts: &FontFamilies,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -631,7 +657,12 @@ impl ZainoShell {
             .flex_none()
             .border_l_1()
             .border_color(colors::BORDER_FAINT.to_hsla())
-            .child(orb.clone())
+            .child(
+                orb_bounds
+                    .measure()
+                    .w(unit(BOX_WIDTH))
+                    .h(unit(crate::motion::orb::BOX_HEIGHT)),
+            )
             .child(legend);
         surface()
             .debug_selector(|| "lineup-card".into())

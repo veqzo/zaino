@@ -29,10 +29,14 @@ pub(crate) enum View {
     EffectiveConfig,
     Orb,
     Thinking,
+    PulseRing,
+    PixelWave,
+    PixelBar,
+    HoldDelete,
 }
 
 impl View {
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 20] = [
         Self::Shell,
         Self::Sidebar,
         Self::TabBar,
@@ -49,6 +53,10 @@ impl View {
         Self::EffectiveConfig,
         Self::Orb,
         Self::Thinking,
+        Self::PulseRing,
+        Self::PixelWave,
+        Self::PixelBar,
+        Self::HoldDelete,
     ];
 
     pub(crate) const fn label(self) -> &'static str {
@@ -69,6 +77,10 @@ impl View {
             Self::EffectiveConfig => "effective config",
             Self::Orb => "orb",
             Self::Thinking => "thinking",
+            Self::PulseRing => "pulse ring",
+            Self::PixelWave => "pixel wave",
+            Self::PixelBar => "pixel bar",
+            Self::HoldDelete => "hold delete",
         }
     }
 }

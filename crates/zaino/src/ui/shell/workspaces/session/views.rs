@@ -126,7 +126,9 @@ impl ZainoShell {
     }
 
     pub(super) fn notify_composer(&self, resize: bool, cx: &mut Context<Self>) {
-        if let Some(view) = &self.workspace_shell.sessions.views.composer {
+        // An offline page draws the composer itself, without the cached view.
+        let cached = self.workspace_shell.sessions.views.composer.as_ref();
+        if let Some(view) = cached.filter(|_| self.connection.is_connected()) {
             if resize {
                 view.read(cx).height.set(None);
             }

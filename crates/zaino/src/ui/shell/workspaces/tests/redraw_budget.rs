@@ -1263,3 +1263,32 @@ async fn a_new_drift_count_redraws_the_cached_sidebar(app: &mut TestAppContext) 
     });
     assert_eq!(hint.as_deref(), Some("1 drift"));
 }
+
+#[gpui::test]
+async fn offline_typing_redraws_the_draft_with_reduce_motion(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.open_session();
+    let composer = fixture.wait("session-composer");
+    fixture.activate();
+    fixture.view.update(|_, cx| cx.set_reduce_motion(true));
+    fixture
+        .view
+        .simulate_click(composer.center(), Modifiers::default());
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        *shell.connection = crate::model::ConnectionState::Offline {
+            reason: "gone".into(),
+        };
+        cx.notify();
+    });
+    fixture.wait("session-composer");
+    // The first key after a click redraws the window. The later keys do not.
+    fixture.view.simulate_input("d");
+    fixture.settle(Duration::from_secs(1));
+    redraw_budget::reset();
+    fixture.view.simulate_input("raft");
+    fixture.view.run_until_parked_with_frame();
+    assert!(
+        redraw_budget::measurement(0).renders(View::Composer) > 0,
+        "the typed text must be drawn"
+    );
+}

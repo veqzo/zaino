@@ -17,6 +17,8 @@ mod session;
 mod status;
 mod sync;
 mod usage;
+#[cfg(windows)]
+mod windows_job;
 mod workspace;
 
 use zaino_harness::Harness;

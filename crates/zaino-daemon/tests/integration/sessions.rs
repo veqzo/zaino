@@ -2394,3 +2394,200 @@ async fn agy_session_relays_a_replaced_login_and_restores_its_link() -> anyhow::
     harness.handle.shutdown().await;
     Ok(())
 }
+
+#[cfg(windows)]
+fn register_background_harness(handle: &ServeHandle, pid_path: &Path) {
+    let args = vec![
+        "--scenario".to_owned(),
+        "background_child".to_owned(),
+        "--background-pid".to_owned(),
+        pid_path.display().to_string(),
+    ];
+    register_fake_harness(handle, "background_child", None, args);
+}
+
+#[cfg(windows)]
+fn windows_process_exists(pid: u32) -> anyhow::Result<bool> {
+    let output = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()?;
+    anyhow::ensure!(output.status.success(), "tasklist failed");
+    let pid = pid.to_string();
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .any(|word| word == pid))
+}
+
+#[cfg(windows)]
+async fn wait_for_windows_process_gone(pid: u32) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while windows_process_exists(pid)? {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "process {pid} is still alive after archive"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn read_background_pid(path: &Path) -> anyhow::Result<u32> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => {
+                if let Ok(pid) = raw.trim().parse::<u32>() {
+                    return Ok(pid);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[cfg(windows)]
+struct BackgroundCleanup(Vec<u32>);
+
+#[cfg(windows)]
+impl Drop for BackgroundCleanup {
+    fn drop(&mut self) {
+        for pid in self.0.drain(..) {
+            let _taskkill = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .output();
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn start_background_session(
+    harness: &SessionTestHarness,
+    ws: &mut WsClient,
+    workspace_id: &str,
+    pid_path: &Path,
+    request_id: i64,
+) -> anyhow::Result<(String, u32)> {
+    register_background_harness(&harness.handle, pid_path);
+    let created = send_rpc(
+        ws,
+        request_id,
+        METHOD_SESSION_CREATE,
+        Some(json!({"workspace_id": workspace_id, "harness": "fake"})),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "create failed: {created}");
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .context("session id")?
+        .to_owned();
+    wait_for_event(ws, |ev| {
+        ev["session_id"].as_str() == Some(session_id.as_str())
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+    let prompted = send_rpc(
+        ws,
+        request_id + 1,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": &session_id, "text": "start background child"})),
+    )
+    .await?;
+    assert!(prompted["error"].is_null(), "prompt failed: {prompted}");
+    wait_for_event(ws, |ev| {
+        ev["session_id"].as_str() == Some(session_id.as_str())
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+    let pid = read_background_pid(pid_path).await?;
+    Ok((session_id, pid))
+}
+
+/// Closing the Session job stops the Harness's background grandchild, and leaves
+/// another Session's Harness processes untouched.
+#[cfg(windows)]
+#[tokio::test]
+async fn archive_kills_background_grandchild_without_affecting_other_sessions() -> anyhow::Result<()>
+{
+    let harness = SessionTestHarness::start().await?;
+    let repo_dir = harness.tmp.path().join("repo");
+    init_git_repo(&repo_dir)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo_dir})),
+    )
+    .await?;
+    assert!(added["error"].is_null(), "workspace add failed: {added}");
+    let workspace_id = added["result"]["workspace"]["id"]
+        .as_str()
+        .expect("workspace id")
+        .to_owned();
+
+    let archived_pid_path = harness.tmp.path().join("archived-background.pid");
+    let (session_to_archive, archived_grandchild) =
+        start_background_session(&harness, &mut ws, &workspace_id, &archived_pid_path, 3).await?;
+    let mut cleanup = BackgroundCleanup(vec![archived_grandchild]);
+    assert!(
+        windows_process_exists(archived_grandchild)?,
+        "archived Session background grandchild must be running"
+    );
+
+    let surviving_pid_path = harness.tmp.path().join("surviving-background.pid");
+    let (surviving_session, surviving_grandchild) =
+        start_background_session(&harness, &mut ws, &workspace_id, &surviving_pid_path, 5).await?;
+    cleanup.0.push(surviving_grandchild);
+    assert!(
+        windows_process_exists(surviving_grandchild)?,
+        "surviving Session background grandchild must be running"
+    );
+
+    let archived = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_ARCHIVE,
+        Some(json!({"session_id": session_to_archive})),
+    )
+    .await?;
+    assert_eq!(archived["result"]["session"]["archived"], true);
+    wait_for_windows_process_gone(archived_grandchild).await?;
+
+    assert!(
+        windows_process_exists(surviving_grandchild)?,
+        "archiving one Session killed another Session's background process"
+    );
+    let second = send_rpc(
+        &mut ws,
+        8,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": &surviving_session})),
+    )
+    .await?;
+    assert_eq!(second["result"]["session"]["archived"], false);
+    assert_eq!(second["result"]["session"]["state"], "idle");
+
+    let archived_second = send_rpc(
+        &mut ws,
+        9,
+        METHOD_SESSION_ARCHIVE,
+        Some(json!({"session_id": &surviving_session})),
+    )
+    .await?;
+    assert_eq!(archived_second["result"]["session"]["archived"], true);
+    wait_for_windows_process_gone(surviving_grandchild).await?;
+
+    harness.handle.shutdown().await;
+    Ok(())
+}

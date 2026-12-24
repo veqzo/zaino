@@ -15,8 +15,6 @@ use tokio_util::sync::CancellationToken;
 use crate::programs::{ExternalProgram, ProgramTable};
 
 mod transfer;
-#[cfg(windows)]
-mod windows_job;
 
 #[cfg(test)]
 pub(crate) use transfer::GUARD_EVIDENCE;
@@ -166,19 +164,10 @@ impl ChildGuard {
 
     #[cfg(windows)]
     fn spawn_in_windows_job(cmd: &mut Command) -> std::io::Result<Self> {
-        use std::io;
         use std::os::windows::io::AsRawHandle as _;
 
-        let mut info = win32job::ExtendedLimitInfo::new();
-        info.limit_kill_on_job_close();
-        let job = win32job::Job::create_with_limit_info(&info).map_err(|err| {
-            io::Error::other(format!(
-                "failed to create Windows Job Object: {}",
-                io::Error::from(err)
-            ))
-        })?;
-
-        let (child, job) = windows_job::spawn(cmd, job, |job, child| {
+        let job = crate::windows_job::create_kill_on_close()?;
+        let (child, job) = crate::windows_job::spawn(cmd, job, |job, child| {
             job.assign_process(child.as_raw_handle() as isize)
         })?;
         Ok(Self {

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::{ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -10,8 +10,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use zaino_harness::{AcpLaunchSpec, Harness, LimitSignal};
 use zaino_protocol::{SessionDto, SessionSelection, SessionSelectionOption};
 
@@ -246,7 +245,10 @@ pub(crate) struct AcpClient {
     outbound: mpsc::UnboundedSender<String>,
     pending: PendingResponses,
     incoming: mpsc::UnboundedSender<AcpIncoming>,
-    child: Arc<Mutex<Option<Child>>>,
+    child: StdMutex<Option<std::process::Child>>,
+    /// Kill-on-close Job Object containing the ACP process and all its descendants.
+    #[cfg(windows)]
+    job: StdMutex<Option<win32job::Job>>,
     #[cfg_attr(
         not(unix),
         expect(dead_code, reason = "pid is used for Unix process-group kill")
@@ -273,26 +275,53 @@ impl AcpClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // The subprocess may emit credentials from its environment or native config.
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+            .stderr(Stdio::null());
 
         #[cfg(unix)]
-        cmd.process_group(0);
-
-        #[cfg(windows)]
         {
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+            use std::os::unix::process::CommandExt as _;
+            cmd.process_group(0);
         }
 
+        // On Windows the Harness process joins a kill-on-close Job Object before it can
+        // run, so Archive and Daemon death stop every descendant process it starts.
+        #[cfg(windows)]
+        let (mut child, job) = {
+            use std::os::windows::io::AsRawHandle as _;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            let program = spec.program.display().to_string();
+            let job =
+                crate::windows_job::create_kill_on_close().map_err(|source| AcpError::Spawn {
+                    program: program.clone(),
+                    source,
+                })?;
+            crate::windows_job::spawn_with_flags(
+                &mut cmd,
+                job,
+                CREATE_NEW_PROCESS_GROUP,
+                |job, child| job.assign_process(child.as_raw_handle() as isize),
+            )
+            .map_err(|source| AcpError::Spawn { program, source })?
+        };
+        #[cfg(not(windows))]
         let mut child = cmd.spawn().map_err(|source| AcpError::Spawn {
             program: spec.program.display().to_string(),
             source,
         })?;
-        let pid = child.id();
+        let pid = Some(child.id());
 
         let stdin = child.stdin.take().ok_or(AcpError::MissingPipe)?;
         let stdout = child.stdout.take().ok_or(AcpError::MissingPipe)?;
+        let stdin =
+            tokio::process::ChildStdin::from_std(stdin).map_err(|source| AcpError::Spawn {
+                program: spec.program.display().to_string(),
+                source,
+            })?;
+        let stdout =
+            tokio::process::ChildStdout::from_std(stdout).map_err(|source| AcpError::Spawn {
+                program: spec.program.display().to_string(),
+                source,
+            })?;
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {
@@ -440,7 +469,9 @@ impl AcpClient {
                 outbound: out_tx,
                 pending,
                 incoming,
-                child: Arc::new(Mutex::new(Some(child))),
+                child: StdMutex::new(Some(child)),
+                #[cfg(windows)]
+                job: StdMutex::new(Some(job)),
                 pid,
             },
             in_rx,
@@ -872,28 +903,19 @@ impl AcpClient {
             .map_err(|_| AcpError::Write("ACP stdin channel closed".to_owned()))
     }
 
-    /// Waits for the child process to exit (reaping it).
-    pub(crate) async fn wait_exit(&self) -> Option<ExitStatus> {
-        let mut child_opt = self.child.lock().await;
-        let child = child_opt.as_mut()?;
-        match child.wait().await {
-            Ok(status) => {
-                *child_opt = None;
-                Some(status)
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "failed to wait on ACP child");
-                None
-            }
-        }
+    /// Closes the Windows Job Object, terminating every process the Session started.
+    #[cfg(windows)]
+    fn close_job(&self) {
+        let job = self
+            .job
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(job);
     }
 
-    /// Kills and reaps the ACP subprocess (and its process group on Unix).
-    pub(crate) async fn kill_and_reap(&self) -> Option<ExitStatus> {
-        let mut child_opt = self.child.lock().await;
-        let mut child = child_opt.take()?;
-
-        #[cfg(unix)]
+    #[cfg(unix)]
+    fn kill_process_group(&self) {
         if let Some(pid) = self.pid
             && let Ok(raw_pid) = i32::try_from(pid)
             && raw_pid > 0
@@ -904,8 +926,86 @@ impl AcpClient {
         {
             tracing::debug!(?err, "failed to kill ACP process group");
         }
+    }
 
-        drop(child.kill().await);
-        child.wait().await.ok()
+    fn take_child(&self) -> Option<std::process::Child> {
+        self.child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Waits for the child process to exit (reaping it).
+    pub(crate) async fn wait_exit(&self) -> Option<ExitStatus> {
+        let Some(mut child) = self.take_child() else {
+            #[cfg(windows)]
+            self.close_job();
+            return None;
+        };
+        let status = match tokio::task::spawn_blocking(move || child.wait()).await {
+            Ok(Ok(status)) => Some(status),
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "failed to wait on ACP child");
+                None
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "ACP wait task failed");
+                None
+            }
+        };
+        #[cfg(windows)]
+        self.close_job();
+        status
+    }
+
+    /// Kills and reaps the ACP subprocess and its process tree.
+    pub(crate) async fn kill_and_reap(&self) -> Option<ExitStatus> {
+        // Closing the job first terminates every descendant the Session started,
+        // including when the direct child was already reaped.
+        #[cfg(windows)]
+        self.close_job();
+        #[cfg(unix)]
+        self.kill_process_group();
+        let mut child = self.take_child()?;
+        tokio::task::spawn_blocking(move || {
+            if let Err(err) = child.kill() {
+                tracing::debug!(?err, "failed to kill ACP child");
+            }
+            match child.wait() {
+                Ok(status) => Some(status),
+                Err(err) => {
+                    tracing::debug!(error = %err, "failed to wait on ACP child");
+                    None
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|err| {
+            tracing::debug!(error = %err, "ACP kill task failed");
+            None
+        })
+    }
+}
+
+impl Drop for AcpClient {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        self.close_job();
+        #[cfg(unix)]
+        self.kill_process_group();
+        let Some(mut child) = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        if let Err(err) = child.kill() {
+            tracing::debug!(?err, "failed to kill ACP child on drop");
+        }
+        if let Err(err) = child.wait() {
+            tracing::debug!(?err, "failed to reap ACP child on drop");
+        }
     }
 }

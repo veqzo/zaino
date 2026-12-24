@@ -250,6 +250,7 @@ fn run_windows_acl_tool(
     use std::time::{Duration, Instant};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const TIMEOUT: Duration = Duration::from_secs(10);
     let root = std::env::var_os("SystemRoot")
         .ok_or_else(|| std::io::Error::other("missing SystemRoot"))?;
     let executable = PathBuf::from(root).join("System32").join(program);
@@ -260,7 +261,6 @@ fn run_windows_acl_tool(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    const TIMEOUT: Duration = Duration::from_secs(10);
     let deadline = Instant::now() + TIMEOUT;
     let mut pipe = child
         .stdout

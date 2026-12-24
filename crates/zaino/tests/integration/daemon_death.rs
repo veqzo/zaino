@@ -183,6 +183,7 @@ fn toml_string(value: &str) -> String {
     out
 }
 
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn read_pid(path: &Path) -> anyhow::Result<u32> {
     let deadline = Instant::now() + READY_TIMEOUT;
     loop {
@@ -204,6 +205,7 @@ async fn read_pid(path: &Path) -> anyhow::Result<u32> {
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn wait_for_process_gone(pid: u32) -> anyhow::Result<()> {
     let deadline = Instant::now() + EXIT_TIMEOUT;
     while process_exists(pid)? {

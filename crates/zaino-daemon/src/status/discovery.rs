@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use zaino_config::{ManifestEntry, StateManifest, estimate_tokens, parse_markdown_document};
 use zaino_harness::{AncestorProjectLayout, Harness, NativeTargetKind, ProjectLayout};
 
-use crate::paths::{is_strictly_within, paths_lexically_equal};
+use crate::paths::{display_path, is_strictly_within, paths_lexically_equal};
 
 use super::mcp_probe::{McpProber, McpSchemaCache, probe_target_from_json};
 use super::{ConfigCategory, EffectiveConfigRow, ItemSource, LoadTiming, TokenEstimate};
@@ -181,7 +181,7 @@ fn discover_home_leak(
             };
             rows.push(EffectiveConfigRow {
                 name: format!("~/{config_dir}/{file_name}"),
-                path: path.display().to_string(),
+                path: display_path(&path),
                 category,
                 timing: LoadTiming::AtStart,
                 source: leak_source(),
@@ -198,7 +198,7 @@ fn discover_home_leak(
             let name = file_name_string(&rule_path);
             rows.push(EffectiveConfigRow {
                 name: format!("~/{config_dir}/rules/{name}"),
-                path: rule_path.display().to_string(),
+                path: display_path(&rule_path),
                 category: ConfigCategory::Rules,
                 timing: LoadTiming::AtStart,
                 source: leak_source(),
@@ -235,7 +235,7 @@ fn discover_root_imports(
         if let Some(content) = read_optional_string(&path) {
             rows.push(EffectiveConfigRow {
                 name: rel.to_owned(),
-                path: path.display().to_string(),
+                path: display_path(&path),
                 category: ConfigCategory::Rules,
                 timing: LoadTiming::AtStart,
                 source: ItemSource::Project,
@@ -267,7 +267,7 @@ fn discover_ancestor_dir(
     if let Some(content) = read_optional_string(&nested_rule) {
         discovery.rows.push(EffectiveConfigRow {
             name: format!("{config_dir}/{nested_instruction}"),
-            path: nested_rule.display().to_string(),
+            path: display_path(&nested_rule),
             category: ConfigCategory::Rules,
             timing: LoadTiming::AtStart,
             source: ItemSource::Project,
@@ -288,7 +288,7 @@ fn discover_ancestor_dir(
             let (timing, tokens) = classify_rule(harness, &content);
             discovery.rows.push(EffectiveConfigRow {
                 name,
-                path: rule_path.display().to_string(),
+                path: display_path(&rule_path),
                 category: ConfigCategory::Rules,
                 timing,
                 source: ItemSource::Project,
@@ -310,7 +310,7 @@ fn discover_ancestor_dir(
         {
             discovery.rows.push(EffectiveConfigRow {
                 name: format!("{config_dir}/{settings_name}"),
-                path: path.display().to_string(),
+                path: display_path(&path),
                 category: ConfigCategory::Policy,
                 timing: LoadTiming::AtStart,
                 source: ItemSource::Project,
@@ -333,7 +333,7 @@ fn discover_repository_dir<'a>(
         if let Some(content) = read_optional_string(&path) {
             discovery.rows.push(EffectiveConfigRow {
                 name: file_name.to_owned(),
-                path: path.display().to_string(),
+                path: display_path(&path),
                 category: ConfigCategory::Rules,
                 timing: LoadTiming::AtStart,
                 source: ItemSource::Project,
@@ -354,7 +354,7 @@ fn discover_repository_dir<'a>(
             let (timing, tokens) = classify_rule(harness, &content);
             discovery.rows.push(EffectiveConfigRow {
                 name,
-                path: rule_path.display().to_string(),
+                path: display_path(&rule_path),
                 category: ConfigCategory::Rules,
                 timing,
                 source: ItemSource::Project,
@@ -399,7 +399,7 @@ fn resolve_at_imports(
             if size > MAX_IMPORT_BYTES {
                 rows.push(EffectiveConfigRow {
                     name: format!("@{token}"),
-                    path: canon.display().to_string(),
+                    path: display_path(&canon),
                     category: ConfigCategory::Rules,
                     timing: LoadTiming::AtStart,
                     source: ItemSource::Project,
@@ -412,7 +412,7 @@ fn resolve_at_imports(
             if let Some(imported) = read_optional_string(&canon) {
                 rows.push(EffectiveConfigRow {
                     name: format!("@{token}"),
-                    path: canon.display().to_string(),
+                    path: display_path(&canon),
                     category: ConfigCategory::Rules,
                     timing: LoadTiming::AtStart,
                     source: ItemSource::Project,
@@ -493,7 +493,7 @@ fn discover_mcp_json(
         };
         discovery.rows.push(EffectiveConfigRow {
             name: server_name.clone(),
-            path: path.display().to_string(),
+            path: display_path(path),
             category: ConfigCategory::Mcp,
             timing: LoadTiming::AtStart,
             source: ItemSource::Project,
@@ -534,7 +534,7 @@ fn push_skill_rows(
     };
     rows.push(EffectiveConfigRow {
         name: display_name.clone(),
-        path: skill_md.display().to_string(),
+        path: display_path(skill_md),
         category: ConfigCategory::Skills,
         timing: LoadTiming::AtStart,
         source: source.clone(),
@@ -542,7 +542,7 @@ fn push_skill_rows(
     });
     rows.push(EffectiveConfigRow {
         name: display_name,
-        path: skill_md.display().to_string(),
+        path: display_path(skill_md),
         category: ConfigCategory::Skills,
         timing: LoadTiming::OnDemand,
         source,
@@ -570,7 +570,7 @@ pub(crate) fn discover_unmanaged_items(
     {
         rows.push(EffectiveConfigRow {
             name: file_name_string(root_rule),
-            path: root_rule.display().to_string(),
+            path: display_path(root_rule),
             category: ConfigCategory::Rules,
             timing: LoadTiming::AtStart,
             source: ItemSource::Unmanaged,
@@ -586,7 +586,7 @@ pub(crate) fn discover_unmanaged_items(
             let (timing, tokens) = classify_rule(harness, &content);
             rows.push(EffectiveConfigRow {
                 name: file_name_string(&rule_path),
-                path: rule_path.display().to_string(),
+                path: display_path(&rule_path),
                 category: ConfigCategory::Rules,
                 timing,
                 source: ItemSource::Unmanaged,
@@ -603,7 +603,7 @@ pub(crate) fn discover_unmanaged_items(
             let (skill_name, at_start, body) = parse_skill_tokens(&dir_name, &content);
             rows.push(EffectiveConfigRow {
                 name: skill_name.clone(),
-                path: skill_md.display().to_string(),
+                path: display_path(&skill_md),
                 category: ConfigCategory::Skills,
                 timing: LoadTiming::AtStart,
                 source: ItemSource::Unmanaged,
@@ -611,7 +611,7 @@ pub(crate) fn discover_unmanaged_items(
             });
             rows.push(EffectiveConfigRow {
                 name: skill_name,
-                path: skill_md.display().to_string(),
+                path: display_path(&skill_md),
                 category: ConfigCategory::Skills,
                 timing: LoadTiming::OnDemand,
                 source: ItemSource::Unmanaged,
@@ -628,7 +628,7 @@ pub(crate) fn discover_unmanaged_items(
     {
         rows.push(EffectiveConfigRow {
             name: file_name_string(settings_path),
-            path: settings_path.display().to_string(),
+            path: display_path(settings_path),
             category: ConfigCategory::Policy,
             timing: LoadTiming::AtStart,
             source: ItemSource::Unmanaged,
@@ -642,7 +642,7 @@ pub(crate) fn discover_unmanaged_items(
     {
         rows.push(EffectiveConfigRow {
             name: file_name_string(hooks_json),
-            path: hooks_json.display().to_string(),
+            path: display_path(hooks_json),
             category: ConfigCategory::Policy,
             timing: LoadTiming::AtStart,
             source: ItemSource::Unmanaged,
@@ -719,7 +719,7 @@ fn collect_unmanaged_mcp_entries(
         };
         rows.push(EffectiveConfigRow {
             name: server_name.clone(),
-            path: path.display().to_string(),
+            path: display_path(path),
             category: ConfigCategory::Mcp,
             timing: LoadTiming::AtStart,
             source: ItemSource::Unmanaged,

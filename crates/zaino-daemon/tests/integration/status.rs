@@ -564,6 +564,70 @@ fn claude_project_discovery_resolves_at_imports_and_flags_home_leak() {
 }
 
 #[test]
+fn effective_project_paths_have_no_windows_verbatim_prefix() {
+    let tmp = TempDir::new().expect("temp dir");
+    let paths = test_paths(&tmp);
+    init_store(paths.store_root()).expect("init store");
+    let machine = MachineName::new("workstation").expect("machine");
+
+    let project = tmp.path().join("project");
+    let skill_dir = project.join(".claude").join("skills").join("demo");
+    fs::create_dir_all(&skill_dir).expect("create project skill");
+    fs::write(project.join("CLAUDE.md"), "Project rules.\n").expect("write CLAUDE.md");
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill.\n---\nSkill body.\n",
+    )
+    .expect("write skill");
+
+    let prober = FakeMcpProber::new(BTreeMap::new());
+    let report = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &project,
+            harness: Harness::Claude,
+            role: None,
+            machine_role: None,
+            probe_project_mcp: false,
+        },
+        &prober,
+    )
+    .expect("evaluate project");
+
+    let rows: Vec<_> = report
+        .at_start_rows
+        .iter()
+        .chain(report.on_demand_rows.iter())
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|row| row.name == "CLAUDE.md" && matches!(row.source, ItemSource::Project)),
+        "missing project rules row: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.name == "demo" && matches!(row.source, ItemSource::Project)),
+        "missing project skill row: {rows:?}"
+    );
+    for row in rows {
+        assert!(
+            !row.path.starts_with(r"\\?\"),
+            "row path kept the Windows verbatim prefix: {}",
+            row.path
+        );
+    }
+
+    let mut out = Vec::new();
+    format_effective_config(&report, &mut out).expect("format report");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(
+        !text.contains(r"\\?\"),
+        "CLI output kept the Windows verbatim prefix: {text}"
+    );
+}
+
+#[test]
 fn claude_home_leak_excludes_manifest_managed_files() {
     let tmp = TempDir::new().expect("temp dir");
     let paths = test_paths(&tmp);

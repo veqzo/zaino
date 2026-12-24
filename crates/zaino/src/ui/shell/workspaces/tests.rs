@@ -3,6 +3,7 @@ mod redraw_budget;
 mod session_view;
 mod sidebar;
 mod status_and_errors;
+mod worktrees;
 use crate::ui::test_frames::DrawnBounds as _;
 use gpui::{Modifiers, TestAppContext};
 use tokio::runtime::Builder;

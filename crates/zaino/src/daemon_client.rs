@@ -26,7 +26,7 @@ use zaino_protocol::{
     SessionSetModelParams, SessionSetModelResult, SessionSubscribeParams, SessionSubscribeResult,
     SettingsGetResult, SettingsUpdateParams, ShownSessionsParams, SyncRunResult,
     SyncStatusChangedNotification, SyncStatusResult, WorkspaceAddParams, WorkspaceAddResult,
-    WorkspaceListResult,
+    WorkspaceArchiveParams, WorkspaceChangedNotification, WorkspaceListResult,
 };
 /// Settings actions for the optional RTK executable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +65,10 @@ pub enum DaemonNotification {
     UsageChanged,
     /// A Session produced a live sequenced event (`session.event`).
     SessionEvent(SessionEventEnvelope),
+    /// A Workspace was created or archived, or creation failed (`workspace.changed`).
+    WorkspaceChanged(WorkspaceChangedNotification),
+    /// A Workspace script emitted output or finished (`script.output`).
+    ScriptOutput(zaino_protocol::ScriptOutputNotification),
     /// A Workspace's file-completion watch entered degraded mode (`complete.paths.degraded`).
     CompletePathsDegraded(CompletePathsDegradedNotification),
     /// The WebSocket transport closed; the Client must enter the offline state.
@@ -290,6 +294,15 @@ pub trait DaemonClient: Send + Sync {
 
     /// Lists registered Workspaces via `workspace.list`.
     fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult>;
+
+    /// Archives a managed worktree Workspace via `workspace.archive`.
+    fn workspace_archive(&self, params: WorkspaceArchiveParams) -> ClientFuture<'_, ()>;
+
+    /// Cancels an accepted Workspace script operation via `workspace.cancel_operation`.
+    fn workspace_cancel_operation(
+        &self,
+        params: zaino_protocol::WorkspaceOperation,
+    ) -> ClientFuture<'_, ()>;
 
     /// Creates and starts a Session via `session.create`.
     fn session_create(&self, params: SessionCreateParams) -> ClientFuture<'_, SessionCreateResult>;

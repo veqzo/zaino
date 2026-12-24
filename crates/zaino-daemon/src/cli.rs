@@ -513,7 +513,14 @@ fn write_pending_approval(
         None => "(none identified)".to_owned(),
     };
     writeln!(out, "  Old: {old_text}")?;
-    writeln!(out, "  New: {}", escape_terminal_text(&entry.new))
+    writeln!(out, "  New: {}", escape_terminal_text(&entry.new))?;
+    if !entry.has_complete_preview() {
+        writeln!(
+            out,
+            "  Incomplete preview: parts of this command are redacted or not shown."
+        )?;
+    }
+    Ok(())
 }
 
 fn run_sync_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), DaemonError> {
@@ -880,6 +887,8 @@ mod tests {
 
     fn entry(id: &str) -> PendingApproval {
         PendingApproval {
+            kind: zaino_protocol::ApprovalKind::Hook,
+            redacted: Some(false),
             id: id.to_owned(),
             harness: "fixture".to_owned(),
             store_path: format!("hooks/{id}.toml"),

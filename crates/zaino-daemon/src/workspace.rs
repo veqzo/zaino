@@ -178,7 +178,14 @@ pub(crate) struct WorkspaceManager {
     pub(crate) diff_cache: diff::Cache,
 }
 
-const WORKSPACE_DTO_KEYS: &[&str] = &["id", "path", "name", "branch", "created_at_ms"];
+const WORKSPACE_DTO_KEYS: &[&str] = &[
+    "id",
+    "path",
+    "name",
+    "branch",
+    "created_at_ms",
+    "managed_worktree",
+];
 const REGISTRY_KEYS: &[&str] = &[
     "by_id",
     "by_path",
@@ -297,6 +304,11 @@ impl WorkspaceRegistry {
         self.common_dirs
             .get(id)
             .or_else(|| self.managed_worktrees.get(id))
+    }
+
+    fn with_managed_flag(&self, mut dto: WorkspaceDto) -> WorkspaceDto {
+        dto.managed_worktree = self.managed_worktrees.contains_key(&dto.id);
+        dto
     }
 }
 
@@ -431,7 +443,7 @@ impl WorkspaceManager {
                 self.persist(&updated)?;
                 *guard = updated;
             }
-            return Ok(display_workspace(existing));
+            return Ok(display_workspace(guard.with_managed_flag(existing)));
         }
 
         ensure_linked_worktree_confirmed(&guard, &verified, &canonical_str, confirmed_common_dir)?;
@@ -445,6 +457,7 @@ impl WorkspaceManager {
             name,
             branch,
             created_at_ms: now_epoch_ms(),
+            managed_worktree: false,
         };
         updated.by_path.insert(canonical, id.clone());
         updated.common_dirs.insert(id.clone(), verified.common_dir);
@@ -480,7 +493,7 @@ impl WorkspaceManager {
             .by_id
             .values()
             .cloned()
-            .map(display_workspace)
+            .map(|dto| display_workspace(guard.with_managed_flag(dto)))
             .collect())
     }
 
@@ -494,7 +507,7 @@ impl WorkspaceManager {
             .by_id
             .get(id)
             .cloned()
-            .map(display_workspace)
+            .map(|dto| display_workspace(guard.with_managed_flag(dto)))
             .ok_or_else(|| WorkspaceError::NotFound { id: id.to_owned() })
     }
 
@@ -622,6 +635,7 @@ mod tests {
             name: "repo".to_owned(),
             branch: Some("main".to_owned()),
             created_at_ms: 0,
+            managed_worktree: false,
         };
         let shown = display_workspace(dto.clone());
         assert_eq!(shown.path, r"C:\Users\ana\repo");
@@ -642,6 +656,7 @@ mod tests {
                 name: "repo".to_owned(),
                 branch: None,
                 created_at_ms: 0,
+                managed_worktree: false,
             },
         );
         assert_eq!(

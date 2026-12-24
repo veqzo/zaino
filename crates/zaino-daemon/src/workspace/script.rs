@@ -110,6 +110,7 @@ pub(crate) fn run_script(
         text,
     })?;
     stream(stderr, sender, |text| ScriptOutputEvent::Stderr { text })?;
+    emit(ScriptOutputEvent::Started);
 
     let deadline = Instant::now() + SCRIPT_TIMEOUT;
     let mut open_pipes = 2;

@@ -548,7 +548,12 @@ async fn script(
         "mcp-{}",
         getrandom::u64().map_err(|_| "Cannot start script")?
     );
-    tokio::task::spawn_blocking(move || {
+    state
+        .workspace_jobs
+        .register_token(operation_id.clone(), cancel.clone())
+        .await;
+    let task_id = operation_id.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
         let output = std::cell::RefCell::new(String::new());
         let send = |event| {
             let payload = ScriptOutputNotification {
@@ -602,6 +607,7 @@ async fn script(
                 }
             })
     })
-    .await
-    .map_err(|_| "Script task failed")?
+    .await;
+    state.workspace_jobs.unregister_token(&task_id).await;
+    outcome.map_err(|_| "Script task failed")?
 }

@@ -980,6 +980,28 @@ async fn legacy_unpinned_workspace_refuses_cross_workspace_scoping() -> anyhow::
 }
 
 #[tokio::test]
+async fn workspace_approval_flags_incomplete_commands() -> anyhow::Result<()> {
+    let (daemon, mut ws, _, server) = lead().await?;
+    let config = daemon.tmp.path().join("repo/zaino.toml");
+    for (id, command, hidden) in [
+        (20, "echo C:        end", false),
+        (21, "echo Bearer synthetic123456789        end", true),
+    ] {
+        std::fs::write(&config, format!("[scripts]\ncheck = '{command}'\n"))?;
+        refused(&server, "run_check", json!({})).await?;
+        let list = send_rpc(&mut ws, id, "config.approve", Some(json!({"ids": []}))).await?;
+        let item = &list["result"]["pending_approvals"][0];
+        assert_eq!(item["kind"], "workspace_script");
+        assert_eq!(item["redacted"], hidden);
+        let preview = item["new"].as_str().context("missing preview")?;
+        assert!(!preview.contains("synthetic123456789"));
+        assert!(preview.contains(r"\x20{8}end"));
+        assert_eq!(preview.contains("[redacted]"), hidden);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn replaced_workspace_script_cannot_be_approved_by_old_id() -> anyhow::Result<()> {
     let (daemon, mut ws, _, server) = lead().await?;
     let repo = daemon.tmp.path().join("repo");
@@ -1063,6 +1085,63 @@ async fn archiving_session_stops_running_script() -> anyhow::Result<()> {
     let reply = tokio::time::timeout(Duration::from_secs(5), check_task)
         .await
         .context("running script was not stopped when calling Session was archived")???;
+    let body: Value = serde_json::from_slice(&reply.bytes().await?)?;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn running_mcp_script_can_be_cancelled_by_operation_id() -> anyhow::Result<()> {
+    let (daemon, mut ws, _parent, server) = lead().await?;
+    let repo = daemon.tmp.path().join("repo");
+    std::fs::write(
+        repo.join("zaino.toml"),
+        "[scripts]\ncheck = 'echo started && sleep 30'\n",
+    )?;
+    refused(&server, "run_check", json!({})).await?;
+    approve(&mut ws, "check").await?;
+
+    let server_clone = server.clone();
+    let check_task = tokio::spawn(async move {
+        post(
+            &server_clone,
+            "tools/call",
+            json!({"name": "run_check", "arguments": {}}),
+        )
+        .await
+    });
+
+    let operation_id = loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await?
+            .context("ws closed before script.output")??;
+        let Message::Text(text) = frame else {
+            continue;
+        };
+        let msg: Value = serde_json::from_str(&text)?;
+        if msg["method"] == "script.output"
+            && msg["params"]["kind"] == "stdout"
+            && msg["params"]["text"] == "started\n"
+        {
+            break msg["params"]["operation_id"]
+                .as_str()
+                .context("script operation id")?
+                .to_owned();
+        }
+    };
+
+    let cancelled = send_rpc(
+        &mut ws,
+        30,
+        "workspace.cancel_operation",
+        Some(json!({"operation_id": operation_id})),
+    )
+    .await?;
+    assert!(cancelled["error"].is_null(), "{cancelled}");
+    let reply = tokio::time::timeout(Duration::from_secs(5), check_task)
+        .await
+        .context("running script was not cancelled by operation id")???;
     let body: Value = serde_json::from_slice(&reply.bytes().await?)?;
     assert_eq!(body["result"]["isError"], true, "{body}");
     Ok(())

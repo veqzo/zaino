@@ -702,7 +702,8 @@ fn session_plan(
         true,
         &mut generation,
         &mut |command| {
-            let path = command.store_path.to_owned();
+            let path =
+                crate::visible_approval_spaces(&command.store_path.escape_debug().to_string());
             if allow(command) {
                 true
             } else {

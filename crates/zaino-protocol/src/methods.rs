@@ -361,9 +361,37 @@ pub struct ConfigRegenerateResult {
     pub pending_approvals: Vec<PendingApproval>,
 }
 
+/// Source of a pending approval. Older Daemons omit the kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    /// A native hook.
+    Hook,
+    /// An MCP server.
+    McpServer,
+    /// A guarded Harness setting.
+    GuardedSetting,
+    /// A Workspace setup or check script.
+    WorkspaceScript,
+    /// No reliable description is available.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
 /// A withheld command and its redacted native command previews.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingApproval {
+    /// What would run or change.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub kind: ApprovalKind,
+    /// True for omitted content. Older Daemons leave completeness unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redacted: Option<bool>,
     /// Stable identifier for this normalized command entry.
     pub id: String,
     /// Harness that would receive the command.
@@ -377,6 +405,21 @@ pub struct PendingApproval {
     pub old_not_compared: bool,
     /// Proposed native command.
     pub new: String,
+}
+
+impl PendingApproval {
+    /// Clients must withhold approval unless the Daemon supplied a complete preview.
+    pub fn has_complete_preview(&self) -> bool {
+        if self.new.trim().is_empty() {
+            return false;
+        }
+        match self.kind {
+            // Older Daemons always sent the whole Workspace script, but could
+            // omit parts of native previews without marking them.
+            ApprovalKind::Unknown => self.harness == "workspace" && self.redacted.is_none(),
+            _ => self.redacted == Some(false),
+        }
+    }
 }
 
 /// Parameters for `config.approve`. An empty list requests pending commands.
@@ -922,6 +965,9 @@ pub struct WorkspaceDto {
     pub branch: Option<String>,
     /// Unix epoch milliseconds when the Workspace was added.
     pub created_at_ms: u64,
+    /// Whether this Workspace is a worktree managed by the Daemon under its Workspace root.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_worktree: bool,
 }
 
 /// Parameters for `workspace.add`.

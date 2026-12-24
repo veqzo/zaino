@@ -11,7 +11,7 @@ use zaino_harness::{
     CommandKind, FilePermissions, Harness, NativeTargetKind, PlannedCommand, classify_native_path,
     mcp_approval_template, native_scan_files,
 };
-use zaino_protocol::{ConfigApproveResult, PendingApproval};
+use zaino_protocol::{ApprovalKind, ConfigApproveResult, PendingApproval, escape_terminal_text};
 
 use crate::lock_file::open_lock_file;
 use crate::paths::DaemonPaths;
@@ -87,9 +87,16 @@ fn load(paths: &DaemonPaths) -> Result<Option<Record>, GenerateError> {
         path: path.clone(),
         source,
     })?;
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|_| GenerateError::InvalidApprovals { path })
+    let mut record: Record =
+        serde_json::from_slice(&bytes).map_err(|_| GenerateError::InvalidApprovals { path })?;
+    for entry in &mut record.pending {
+        if entry.kind == ApprovalKind::Unknown {
+            entry.old = entry.old.as_ref().map(|_| "[redacted]".to_owned());
+            entry.new = approval_text(&entry.new);
+            entry.store_path = approval_text(&entry.store_path);
+        }
+    }
+    Ok(Some(record))
 }
 
 pub(crate) struct ApprovedCommands(BTreeSet<String>);
@@ -102,14 +109,7 @@ impl ApprovedCommands {
     ) -> Option<PendingApproval> {
         let command = NormalizedEntry::from(candidate);
         let id = command.id();
-        (!self.0.contains(&id)).then(|| PendingApproval {
-            id,
-            harness: candidate.harness.as_str().to_owned(),
-            store_path: candidate.store_path.to_owned(),
-            old: None,
-            old_not_compared: true,
-            new: command.preview(None, secrets),
-        })
+        (!self.0.contains(&id)).then(|| command.pending(candidate, id, secrets, None, true))
     }
 
     pub(crate) fn contains(&self, command: &PlannedCommand<'_>) -> bool {
@@ -200,17 +200,21 @@ pub(crate) fn workspace_script(
     if record.approved.contains(&id) {
         return Ok(true);
     }
-    let store_path = format!("{cwd}/zaino.toml [scripts].{name}");
+    let (secrets, _) = super::load_secrets(paths)?;
+    let preview = secrets.redact_approval(text);
+    let store_path = approval_text(&format!("{cwd}/zaino.toml [scripts].{name}"));
     record
         .pending
         .retain(|p| p.harness != WORKSPACE || p.store_path != store_path);
     record.pending.push(PendingApproval {
         id,
         harness: WORKSPACE.to_owned(),
+        kind: ApprovalKind::WorkspaceScript,
+        redacted: Some(preview != text),
         store_path,
         old: None,
         old_not_compared: false,
-        new: format!("{text:?}"),
+        new: approval_text(&format!("{preview:?}")),
     });
     save(paths, &record)?;
     Ok(false)
@@ -221,7 +225,7 @@ pub(crate) fn remove_workspace_pending(
     paths: &DaemonPaths,
     cwd: &str,
 ) -> Result<(), GenerateError> {
-    let prefix = format!("{cwd}/zaino.toml [scripts].");
+    let prefix = approval_text(&format!("{cwd}/zaino.toml [scripts]."));
     let _lock = lock_record(paths)?;
     let Some(mut record) = load(paths)? else {
         return Ok(());
@@ -365,14 +369,22 @@ impl Approvals {
                 let first = matching.next()?;
                 matching.next().is_none().then_some(first)
             });
-        let pending = PendingApproval {
-            id,
-            harness: candidate.harness.as_str().to_owned(),
-            store_path: candidate.store_path.to_owned(),
-            old: old.map(|entry| entry.command().preview(Some(&entry.value), secrets)),
-            old_not_compared: false,
-            new: command.preview(None, secrets),
-        };
+        // A substituted native command can contain values absent from today's
+        // secret map. Only show an exact, previously approved template.
+        let old = old.map(|entry| {
+            let installed = entry.command();
+            if previous.is_some_and(|state| state.entries.contains_key(&entry.path))
+                && self
+                    .original
+                    .as_ref()
+                    .is_some_and(|record| record.approved.contains(&installed.id()))
+            {
+                approval_text(&installed.preview(Some(&entry.value), secrets).0)
+            } else {
+                "[redacted]".to_owned()
+            }
+        });
+        let pending = command.pending(candidate, id, secrets, old, false);
         if prompt(&pending) {
             self.record.approved.insert(pending.id);
             true
@@ -624,11 +636,48 @@ impl NormalizedEntry<'_> {
         sha256_hex(normalized.to_string().as_bytes())
     }
 
-    fn preview(&self, native: Option<&Value>, secrets: &SecretMap) -> String {
-        if let Some(setting) = self.guarded_setting {
-            return json!({ self.name: preview_setting(self.name, setting, secrets) }).to_string();
+    fn pending(
+        &self,
+        candidate: &PlannedCommand<'_>,
+        id: String,
+        secrets: &SecretMap,
+        old: Option<String>,
+        old_not_compared: bool,
+    ) -> PendingApproval {
+        let (new, redacted) = self.preview(None, secrets);
+        let omitted_headers = candidate.kind == CommandKind::McpServer
+            && candidate
+                .value
+                .get("headers")
+                .and_then(Value::as_object)
+                .is_some_and(|headers| !headers.is_empty());
+        PendingApproval {
+            id,
+            kind: match candidate.kind {
+                CommandKind::Hook { .. } => ApprovalKind::Hook,
+                CommandKind::GuardedSetting => ApprovalKind::GuardedSetting,
+                CommandKind::McpServer => ApprovalKind::McpServer,
+            },
+            harness: candidate.harness.as_str().to_owned(),
+            store_path: approval_text(candidate.store_path),
+            old,
+            old_not_compared,
+            redacted: Some(redacted || omitted_headers),
+            new: approval_text(&new),
         }
-        let redact = |text: &str| {
+    }
+
+    fn preview(&self, native: Option<&Value>, secrets: &SecretMap) -> (String, bool) {
+        if let Some(setting) = self.guarded_setting {
+            let visible = preview_setting(self.name, setting, secrets);
+            return (
+                json!({ self.name: visible }).to_string(),
+                &visible != setting,
+            );
+        }
+        let mut hidden = self.args.iter().any(|arg| !arg.is_string())
+            || self.url.is_some_and(|url| url_preview(url) != url);
+        let mut redact = |text: &str| {
             let contains_native_secret = native.is_some_and(|native| {
                 ["env", "headers"]
                     .iter()
@@ -637,15 +686,24 @@ impl NormalizedEntry<'_> {
                     .filter_map(|(_, value)| value.as_str())
                     .any(|value| !value.is_empty() && text.contains(value))
             });
-            if secrets.contains_value_in(text) || contains_native_secret {
+            let visible = if contains_native_secret {
                 "[redacted]".to_owned()
             } else {
-                text.to_owned()
-            }
+                secrets.redact_approval(text)
+            };
+            hidden |= visible != text;
+            visible
         };
         let mut fields = BTreeMap::new();
         if let Some(script_hash) = self.script_hash {
             fields.insert("script_sha256", json!(script_hash));
+        }
+        // The event and matcher decide when a hook runs.
+        if let Some((event, matcher)) = self.hook {
+            fields.insert("event", json!(redact(event)));
+            if let Some(matcher) = matcher {
+                fields.insert("matcher", json!(redact(matcher)));
+            }
         }
         if let Some(command) = self.command {
             let decoded = self
@@ -668,17 +726,37 @@ impl NormalizedEntry<'_> {
             fields.insert("url", json!(redact(&url_preview(url))));
             fields.insert("transport", json!(self.transport));
         }
-        if !self.env_keys.is_empty() {
-            fields.insert("env_keys", json!(self.env_keys));
+        if let Some(env) = self.env.filter(|_| !self.env_keys.is_empty()) {
+            if native.is_some() {
+                // Installed values may contain substitutions from before rotation.
+                fields.insert("env_keys", json!(self.env_keys));
+                hidden = true;
+            } else {
+                let visible = Value::Object(
+                    object(env)
+                        .map(|(key, value)| {
+                            let shown =
+                                if value.as_str().is_some_and(zaino_config::is_only_var_refs) {
+                                    value.clone()
+                                } else {
+                                    hidden = true;
+                                    json!("[redacted]")
+                                };
+                            (key.to_owned(), shown)
+                        })
+                        .collect(),
+                );
+                fields.insert("env", visible);
+            }
         }
-        json!(fields).to_string()
+        (json!(fields).to_string(), hidden)
     }
 }
 
 fn preview_setting(key: &str, value: &Value, secrets: &SecretMap) -> Value {
     if matches!(key, "env" | "headers") {
         let keys: BTreeSet<_> = object(value).map(|(key, _)| key).collect();
-        return json!({ "keys": keys });
+        return json!({ "keys": keys, "values": "[redacted]" });
     }
     match value {
         Value::Object(fields) => Value::Object(
@@ -693,8 +771,16 @@ fn preview_setting(key: &str, value: &Value, secrets: &SecretMap) -> Value {
                 .map(|value| preview_setting(key, value, secrets))
                 .collect(),
         ),
-        Value::String(text) if secrets.contains_value_in(text) => json!("[redacted]"),
+        Value::String(text) => preview_value(key, text, secrets),
         _ => value.clone(),
+    }
+}
+
+fn preview_value(key: &str, text: &str, secrets: &SecretMap) -> Value {
+    if zaino_config::secret_key_value(key, text, false, false) {
+        json!("[redacted]")
+    } else {
+        json!(secrets.redact_approval(text))
     }
 }
 
@@ -707,4 +793,8 @@ fn url_preview(url: &str) -> String {
     let path = tail.get(authority.len()..).unwrap_or_default();
     let path = path.split(['?', '#']).next().unwrap_or_default();
     format!("{scheme}://{host}{path}")
+}
+
+fn approval_text(text: &str) -> String {
+    zaino_harness::visible_approval_spaces(&escape_terminal_text(text))
 }

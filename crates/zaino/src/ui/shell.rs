@@ -29,7 +29,9 @@ use gpui::{
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
-use zaino_protocol::{InitializeResult, SessionDto, SessionGetParams, ShownSessionsParams};
+use zaino_protocol::{
+    InitializeResult, SessionDto, SessionGetParams, ShownSessionsParams, escape_terminal_text,
+};
 
 use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
@@ -116,6 +118,7 @@ pub struct ZainoShell {
     context_menu: context_menu::SessionContextMenu,
     pin_dialog: Option<ticket_pin::Dialog>,
     hold_delete_dialog: Option<gpui::Entity<crate::ui::hold_delete::HoldDeleteDialog>>,
+    hold_delete_subscription: Option<gpui::Subscription>,
     ticket_details: crate::ui::views::ticket_details::TicketDetailsState,
     reported_shown: Option<Vec<String>>,
     pixel_wave: gpui::Entity<PixelWave>,
@@ -231,6 +234,7 @@ impl ZainoShell {
             context_menu: context_menu::SessionContextMenu::default(),
             pin_dialog: None,
             hold_delete_dialog: None,
+            hold_delete_subscription: None,
             ticket_details: crate::ui::views::ticket_details::TicketDetailsState::default(),
             reported_shown: None,
             pixel_wave,
@@ -256,6 +260,16 @@ impl ZainoShell {
                     shell.show_toast(text.clone(), *is_error, cx);
                 }
                 SettingsEvent::ClientSettingsChanged => cx.notify(),
+                SettingsEvent::HoldDelete(request) => {
+                    shell.show_hold_delete(request.clone(), cx);
+                }
+                SettingsEvent::CloseHoldDelete => {
+                    shell.hold_delete_dialog = None;
+                    cx.notify();
+                }
+                SettingsEvent::WorkspaceArchived { workspace_id, name } => {
+                    shell.workspace_archived(workspace_id, name, cx);
+                }
             },
         );
         shell.settings_subscription = Some(subscription);
@@ -442,6 +456,37 @@ impl ZainoShell {
                                 shell.reload_skill_packages(cx);
                             }
                             shell.sync.apply_notification(&notification);
+                            if let DaemonNotification::ScriptOutput(output) = &notification {
+                                let output = output.clone();
+                                shell.settings_page.update(cx, |page, cx| {
+                                    page.apply_script_output(output, cx);
+                                });
+                            }
+                            if let DaemonNotification::WorkspaceChanged(changed) = &notification {
+                                let changed = changed.clone();
+                                if changed.archived {
+                                    let workspace_id = changed.workspace.as_ref().map_or_else(
+                                        || changed.workspace_id.clone(),
+                                        |workspace| workspace.id.clone(),
+                                    );
+                                    let name = changed
+                                        .workspace
+                                        .as_ref()
+                                        .map_or_default(|workspace| workspace.name.clone());
+                                    shell.workspace_archived(&workspace_id, &name, cx);
+                                    shell.settings_page.update(cx, |page, cx| {
+                                        page.apply_workspace_archived(&workspace_id, cx);
+                                    });
+                                } else {
+                                    shell.settings_page.update(cx, |page, cx| {
+                                        page.reload_workspaces(cx);
+                                    });
+                                }
+                                if let Some(client) = shell.client.clone() {
+                                    shell.workspace_shell.watch = None;
+                                    shell.watch_workspaces(client, cx);
+                                }
+                            }
                             if let DaemonNotification::SyncStatusChanged(changed) = &notification {
                                 let status = changed.status.clone();
                                 shell
@@ -612,13 +657,58 @@ impl ZainoShell {
         .detach();
     }
 
-    fn show_toast(&mut self, text: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+    fn show_hold_delete(
+        &mut self,
+        request: crate::ui::views::settings::HoldDeleteRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let props = crate::ui::hold_delete::HoldDeleteProps {
+            title: request.title.into(),
+            explanation: request.explanation.into(),
+            item_name: request.item_name.into(),
+            branch: request.branch.into(),
+        };
+        let fonts = self.fonts.clone();
+        let page = self.settings_page.clone();
+        let dialog = cx.new(|cx| {
+            crate::ui::hold_delete::HoldDeleteDialog::new(
+                props,
+                fonts,
+                move |_window, cx| {
+                    page.update(cx, SettingsPage::archive_hold_completed);
+                },
+                cx,
+            )
+        });
+        let subscription = cx.subscribe(
+            &dialog,
+            |shell, closed, event: &crate::ui::hold_delete::HoldDeleteEvent, cx| {
+                if shell.hold_delete_dialog.as_ref() != Some(&closed) {
+                    return;
+                }
+                shell.hold_delete_dialog = None;
+                if matches!(event, crate::ui::hold_delete::HoldDeleteEvent::Dismissed) {
+                    shell.settings_page.update(cx, SettingsPage::cancel_archive);
+                }
+                cx.notify();
+            },
+        );
+        self.hold_delete_dialog = Some(dialog);
+        self.hold_delete_subscription = Some(subscription);
+        cx.notify();
+    }
+
+    pub(in crate::ui::shell) fn show_toast(
+        &mut self,
+        text: impl Into<String>,
+        is_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // Toasts can contain Workspace names, paths and errors; escape them all at the slot.
+        let text = escape_terminal_text(&text.into());
         self.ui_toast_seq = self.ui_toast_seq.wrapping_add(1);
         let id = self.ui_toast_seq;
-        self.ui_toast = Some(SyncToast {
-            text: text.into(),
-            is_error,
-        });
+        self.ui_toast = Some(SyncToast { text, is_error });
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(2200))
@@ -791,6 +881,15 @@ impl ZainoShell {
     ) {
         if self.pin_dialog.is_some() {
             self.pin_key(&event.keystroke.key, cx);
+            return;
+        }
+        // Focus can leave the hold button, so Escape also arrives here.
+        if event.keystroke.key == "escape"
+            && !self.palette.is_open()
+            && let Some(dialog) = self.hold_delete_dialog.clone()
+        {
+            dialog.update(cx, |dialog, cx| dialog.escape(window, cx));
+            cx.stop_propagation();
             return;
         }
         if self.skill_packages.add_dialog.is_some() {

@@ -97,6 +97,70 @@ async fn mock_daemon_client_supports_offline_and_notifications() -> anyhow::Resu
 }
 
 #[tokio::test]
+async fn mock_daemon_client_archives_only_managed_worktrees() -> anyhow::Result<()> {
+    let mock = MockDaemonClient::new();
+    let normal = mock
+        .workspace_add(zaino_protocol::WorkspaceAddParams {
+            path: "/work/normal".into(),
+            confirmed_common_dir: None,
+        })
+        .await?
+        .workspace;
+    let managed = mock.add_managed_worktree("/work/root/wt", "wt", "feature/one");
+    let refused = mock
+        .workspace_archive(zaino_protocol::WorkspaceArchiveParams {
+            workspace_id: normal.id.clone(),
+            force: false,
+        })
+        .await
+        .expect_err("normal workspace archive should fail");
+    assert!(
+        refused
+            .to_string()
+            .contains("not a Daemon-managed worktree")
+    );
+
+    mock.require_workspace_archive_confirmation(
+        &managed.id,
+        "worktree has uncommitted changes; confirmation required",
+    );
+    let refused = mock
+        .workspace_archive(zaino_protocol::WorkspaceArchiveParams {
+            workspace_id: managed.id.clone(),
+            force: false,
+        })
+        .await
+        .expect_err("dirty worktree needs confirmation");
+    assert!(refused.to_string().contains("confirmation required"));
+    assert_eq!(
+        mock.workspace_list().await?.workspaces.len(),
+        2,
+        "refusal keeps the worktree registered"
+    );
+
+    let mut notifications = mock.subscribe_notifications();
+    mock.workspace_archive(zaino_protocol::WorkspaceArchiveParams {
+        workspace_id: managed.id.clone(),
+        force: true,
+    })
+    .await?;
+    let changed = tokio::time::timeout(Duration::from_secs(5), notifications.recv()).await??;
+    assert!(matches!(
+        changed,
+        DaemonNotification::WorkspaceChanged(ref event)
+            if event.archived && event.workspace_id == managed.id
+    ));
+    let listed = mock.workspace_list().await?;
+    assert_eq!(listed.workspaces.len(), 1);
+    assert_eq!(listed.workspaces[0].id, normal.id);
+    assert_eq!(mock.workspace_archive_calls().len(), 3);
+    assert!(!mock.workspace_archive_calls()[0].force);
+    assert!(!mock.workspace_archive_calls()[1].force);
+    assert!(mock.workspace_archive_calls()[2].force);
+    Ok(())
+}
+
+#[tokio::test]
 async fn files_view_model_uses_mock_daemon_client_for_list_read_and_drift_actions()
 -> anyhow::Result<()> {
     let mock = MockDaemonClient::new();

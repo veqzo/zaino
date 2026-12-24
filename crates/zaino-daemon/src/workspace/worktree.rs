@@ -149,6 +149,7 @@ impl WorkspaceManager {
                 name: branch.to_owned(),
                 branch: Some(branch.to_owned()),
                 created_at_ms: now_epoch_ms(),
+                managed_worktree: true,
             };
             updated.by_path.insert(path.clone(), id.clone());
             updated.managed_worktrees.insert(id.clone(), common.clone());
@@ -226,19 +227,17 @@ impl WorkspaceManager {
             );
             if !force {
                 with_isolated_checkout(programs, &path, &common, |repo| {
-                    // Recursive status loads each submodule's own config.
                     let entries = repo.run(
                         programs,
                         &["ls-files", "--stage", "-z"],
                         WorkspaceGitAccess::ReadOnly,
                     )?;
-                    ensure!(
-                        !entries
-                            .stdout
-                            .split(|byte| *byte == 0)
-                            .any(|entry| entry.starts_with(b"160000 ")),
-                        "worktree contains submodules; confirmation required"
-                    );
+                    let submodules = entries
+                        .stdout
+                        .split(|byte| *byte == 0)
+                        .any(|entry| entry.starts_with(b"160000 "));
+                    // Recursive status loads each submodule's own config, so
+                    // `--ignore-submodules=dirty` keeps it out of the submodules.
                     let status = repo.run(
                         programs,
                         &[
@@ -249,11 +248,20 @@ impl WorkspaceManager {
                         ],
                         WorkspaceGitAccess::ReadOnly,
                     )?;
-                    ensure!(
-                        status.stdout.is_empty(),
-                        "worktree has uncommitted changes; confirmation required"
-                    );
-                    Ok(())
+                    let dirty = !status.stdout.is_empty();
+                    // One refusal names every reason: a confirmed archive skips both checks.
+                    match (submodules, dirty) {
+                        (false, false) => Ok(()),
+                        (false, true) => {
+                            bail!("worktree has uncommitted changes; confirmation required")
+                        }
+                        (true, false) => {
+                            bail!("worktree contains submodules; confirmation required")
+                        }
+                        (true, true) => bail!(
+                            "worktree contains submodules and has uncommitted changes; confirmation required"
+                        ),
+                    }
                 })?;
             }
         } else {

@@ -322,11 +322,11 @@ fn sync_requires_local_approval_for_a_pushed_hook_change() -> anyhow::Result<()>
     let pending = stderr_text(&blocked);
     assert!(pending.contains("Pending approval"), "{pending}");
     assert!(
-        pending.contains("Old: {\"command\":\"echo original-hook\"}"),
+        pending.contains("Old: {\"command\":\"echo original-hook\",\"event\":\"SessionStart\"}"),
         "{pending}"
     );
     assert!(
-        pending.contains("New: {\"command\":\"echo changed-hook\"}"),
+        pending.contains("New: {\"command\":\"echo changed-hook\",\"event\":\"SessionStart\"}"),
         "{pending}"
     );
     let carried: Value = serde_json::from_slice(&fs::read(&settings)?)?;

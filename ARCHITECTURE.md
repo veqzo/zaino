@@ -190,7 +190,9 @@ and Sessions unchanged. Once Session archival begins, the Daemon finishes the
 operation even if the caller disconnects. It keeps Session history and the Git
 branch. A Git removal error leaves the registry entry for a retry, with the
 Sessions already archived. If Git removal succeeds and the registry write
-fails, a retry completes registry cleanup without the checkout.
+fails, a retry completes registry cleanup without the checkout. `workspace.list`
+marks Daemon-managed worktrees with `managed_worktree` so the Client offers
+archive only for those Workspaces.
 
 ## Orchestration MCP
 

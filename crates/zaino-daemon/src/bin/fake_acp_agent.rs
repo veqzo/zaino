@@ -468,7 +468,21 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         send_update(&mut stdout, &session_id, "login replaced")?;
                         "end_turn"
                     }
+                    "clean_exit" => {
+                        use std::io::Write as _;
+                        writeln!(std::io::stderr(), "clean diagnostic")?;
+                        return Ok(ExitCode::SUCCESS);
+                    }
                     "crash" => {
+                        use std::io::Write as _;
+                        let mut stderr = std::io::stderr().lock();
+                        for _ in 0..256 {
+                            stderr.write_all(&[b'x'; 4096])?;
+                        }
+                        writeln!(stderr, "discarded suffix")?;
+                        writeln!(stderr, "{}", std::env::var("ZAINO_FAKE_TEST_ENV_KEY")?)?;
+                        writeln!(stderr, "Bearer synthetic123456789")?;
+                        writeln!(stderr, "connection refused\x1b")?;
                         send_update(&mut stdout, &session_id, "about to crash")?;
                         return Ok(ExitCode::from(42));
                     }

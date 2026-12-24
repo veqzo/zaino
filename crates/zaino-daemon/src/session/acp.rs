@@ -14,6 +14,8 @@ use tokio::sync::{mpsc, oneshot};
 use zaino_harness::{AcpLaunchSpec, Harness, LimitSignal};
 use zaino_protocol::{SessionDto, SessionSelection, SessionSelectionOption};
 
+mod stderr;
+
 use super::program::resolve_program_in_env;
 
 const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -347,6 +349,7 @@ pub(crate) struct AcpClient {
     pending: PendingResponses,
     incoming: mpsc::UnboundedSender<AcpIncoming>,
     process: AcpProcess,
+    stderr: stderr::Tail,
     /// Kill-on-close Job Object containing the ACP process and all its descendants.
     #[cfg(windows)]
     job: StdMutex<Option<win32job::Job>>,
@@ -370,8 +373,7 @@ impl AcpClient {
             .envs(&spec.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            // The subprocess may emit credentials from its environment or native config.
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
         #[cfg(unix)]
         {
@@ -417,7 +419,9 @@ impl AcpClient {
                 program: spec.program.display().to_string(),
                 source,
             })?;
+        let stderr = child.stderr.take().ok_or(AcpError::MissingPipe)?;
         let process = AcpProcess::new(child);
+        let stderr = stderr::Tail::start(stderr, secrets.clone(), &spec.env);
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {
@@ -566,6 +570,7 @@ impl AcpClient {
                 pending,
                 incoming,
                 process,
+                stderr,
                 #[cfg(windows)]
                 job: StdMutex::new(Some(job)),
             },
@@ -1016,11 +1021,16 @@ impl AcpClient {
     /// shutdown or failed start) or dropping an unreaped client signals it. On
     /// Windows closing the Job Object after the leader exits also stops leftover
     /// descendants.
-    pub(crate) async fn wait_exit(&self) -> Option<ExitStatus> {
+    pub(crate) async fn wait_exit(&self) -> (Option<ExitStatus>, String) {
         let status = self.process.wait_leader().await;
         #[cfg(windows)]
         self.close_job();
-        status
+        let tail = if status.is_some_and(|s| !s.success()) {
+            self.stderr.finish().await
+        } else {
+            String::new()
+        };
+        (status, tail)
     }
 
     /// Kills and reaps the ACP subprocess and its process tree.

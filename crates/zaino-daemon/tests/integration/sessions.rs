@@ -1342,8 +1342,17 @@ async fn session_permission_round_trip_allow_and_deny_covers_needs_you_state() -
 
 #[tokio::test]
 async fn session_agent_crash_sets_error_state_with_exit_status() -> anyhow::Result<()> {
+    check_agent_exit("crash").await
+}
+
+#[tokio::test]
+async fn session_clean_exit_omits_stderr() -> anyhow::Result<()> {
+    check_agent_exit("clean_exit").await
+}
+
+async fn check_agent_exit(scenario: &str) -> anyhow::Result<()> {
     let harness = SessionTestHarness::start().await?;
-    register_fake_harness(&harness.handle, "crash", None, Vec::new());
+    register_fake_harness(&harness.handle, scenario, None, Vec::new());
 
     let repo_dir = harness.tmp.path().join("crash-repo");
     init_git_repo(&repo_dir)?;
@@ -1359,7 +1368,7 @@ async fn session_agent_crash_sets_error_state_with_exit_status() -> anyhow::Resu
     .await?;
     let workspace_id = ws_added["result"]["workspace"]["id"]
         .as_str()
-        .expect("ws id")
+        .ok_or_else(|| anyhow::anyhow!("ws id"))?
         .to_owned();
 
     let created = send_rpc(
@@ -1371,7 +1380,7 @@ async fn session_agent_crash_sets_error_state_with_exit_status() -> anyhow::Resu
     .await?;
     let session_id = created["result"]["session"]["id"]
         .as_str()
-        .expect("session id")
+        .ok_or_else(|| anyhow::anyhow!("session id"))?
         .to_owned();
 
     send_rpc(
@@ -1390,7 +1399,19 @@ async fn session_agent_crash_sets_error_state_with_exit_status() -> anyhow::Resu
     .await?;
     let err_msg = err_ev["event"]["error"]
         .as_str()
-        .expect("error state message");
+        .ok_or_else(|| anyhow::anyhow!("error state message"))?;
+    if scenario == "clean_exit" {
+        assert!(!err_msg.contains("clean diagnostic"));
+        harness.handle.shutdown().await;
+        return Ok(());
+    }
+    assert!(
+        err_msg.ends_with("\n[redacted]\n[redacted]\nconnection refused\\u{1b}"),
+        "{err_msg}"
+    );
+    assert!(!err_msg.contains("discarded suffix"));
+    assert!(!err_msg.contains("fake-env-secret-value"));
+    assert!(!err_msg.contains("synthetic123456789"));
     assert!(
         err_msg.contains("42"),
         "expected exit status 42 in error message, got: {err_msg}"
@@ -1404,6 +1425,7 @@ async fn session_agent_crash_sets_error_state_with_exit_status() -> anyhow::Resu
     )
     .await?;
     assert_eq!(got["result"]["session"]["state"], "error");
+    assert_eq!(got["result"]["session"]["error"], err_msg);
     assert!(
         got["result"]["session"]["error"]
             .as_str()

@@ -813,8 +813,21 @@ impl Requests {
                 biased;
                 // A request that has not started does not start after a disconnect.
                 () = connection.cancelled() => return None,
-                () = turn.wait() => {}
                 () = token.cancelled() => {}
+                () = turn.wait() => {}
+            }
+            // A cancelled request that has not started does not start.
+            if token.is_cancelled() {
+                // Later changes of the same thing still wait for the earlier ones.
+                if turn.holds_order {
+                    tokio::select! {
+                        biased;
+                        () = connection.cancelled() => return None,
+                        () = turn.wait() => {}
+                    }
+                }
+                let error = JsonRpcError::domain_error("request cancelled");
+                return Some((JsonRpcResponse::err(request.id, error), false));
             }
             // A start emits only when it publishes the Session, which can be much later.
             if request.method != zaino_protocol::METHOD_SESSION_CREATE {

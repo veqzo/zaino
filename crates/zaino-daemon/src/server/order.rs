@@ -112,6 +112,8 @@ pub(super) struct Order(HashMap<Lane, CancellationToken>);
 /// The place of one request in the order.
 pub(super) struct Turn {
     after: Vec<CancellationToken>,
+    /// True when later requests wait for this one.
+    pub(super) holds_order: bool,
     _done: DropGuard,
 }
 
@@ -130,12 +132,14 @@ impl Order {
             })
             .map(|(_, previous)| previous.clone())
             .collect();
+        let holds_order = rule.changes.is_some();
         if let Some(lane) = rule.changes {
             self.0.insert(lane, done.clone());
         }
         self.0.retain(|_, token| !token.is_cancelled());
         Turn {
             after,
+            holds_order,
             _done: done.drop_guard(),
         }
     }

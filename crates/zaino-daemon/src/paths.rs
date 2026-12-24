@@ -502,6 +502,87 @@ fn canonicalize_existing_or_ancestor(path: &Path) -> Result<Option<PathBuf>, Dae
     Ok(None)
 }
 
+/// Formats `path` for display, removing a Windows verbatim `\\?\` prefix only when the
+/// shortened form is valid for legacy Windows path APIs.
+///
+/// Stored and compared paths are not changed. Long paths, network paths, device paths,
+/// and paths with components that need the verbatim form keep it.
+pub(crate) fn display_path(path: &Path) -> String {
+    match path.to_str() {
+        Some(text) => shorten_verbatim_display(text).to_owned(),
+        None => path.display().to_string(),
+    }
+}
+
+/// Returns the display form of a Windows path string, without the `\\?\` prefix when the
+/// legacy disk form is unambiguous and valid.
+///
+/// This function is pure and applies the same Windows rules on every host so Linux tests
+/// cover normal, very long, and network paths. A path without the prefix is returned as is.
+pub(crate) fn shorten_verbatim_display(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix(r"\\?\") else {
+        return text;
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return text;
+    }
+    // Match the Windows legacy path limit used by `dunce`: keep the verbatim form when the
+    // simplified path would be too long for APIs without long-path support.
+    if text.len() > 260 && windows_char_len(text) > 260 {
+        return text;
+    }
+    let tail = &rest[3..];
+    if !tail.is_empty() {
+        let components = match tail.strip_suffix('\\') {
+            Some("") => return text,
+            Some(trimmed) => trimmed,
+            None => tail,
+        };
+        if components
+            .split('\\')
+            .any(|component| !is_safe_windows_component(component))
+        {
+            return text;
+        }
+    }
+    rest
+}
+
+fn windows_char_len(text: &str) -> usize {
+    text.chars()
+        .map(|c| if u32::from(c) <= 0xFFFF { 1 } else { 2 })
+        .sum()
+}
+
+const WINDOWS_RESERVED_NAMES: [&str; 22] = [
+    "AUX", "NUL", "PRN", "CON", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+fn is_safe_windows_component(component: &str) -> bool {
+    if component.is_empty() || component == "." || component == ".." {
+        return false;
+    }
+    if component.len() > 255 && windows_char_len(component) > 255 {
+        return false;
+    }
+    if component.chars().any(|c| {
+        u32::from(c) <= 31 || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
+        return false;
+    }
+    if component.ends_with([' ', '.']) {
+        return false;
+    }
+    let stem = component.split('.').next().unwrap_or(component);
+    let trimmed = stem.trim_end_matches([' ', '.']);
+    !(trimmed.len() <= 4
+        && WINDOWS_RESERVED_NAMES
+            .iter()
+            .any(|name| trimmed.eq_ignore_ascii_case(name)))
+}
+
 /// Returns `true` when `path` is strictly nested inside `dir` after lexical normalization.
 pub(crate) fn is_strictly_within(path: &Path, dir: &Path) -> bool {
     let norm_path = normalize_lexical(path);
@@ -552,7 +633,43 @@ pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
 mod tests {
     use std::path::Path;
 
-    use super::strip_root_prefix;
+    use super::{display_path, strip_root_prefix};
+
+    #[test]
+    fn shortens_a_normal_verbatim_disk_path_for_display() {
+        assert_eq!(
+            display_path(Path::new(r"\\?\C:\Users\ana\repo\SKILL.md")),
+            r"C:\Users\ana\repo\SKILL.md"
+        );
+        assert_eq!(
+            display_path(Path::new(r"C:\Users\ana\repo")),
+            r"C:\Users\ana\repo"
+        );
+    }
+
+    #[test]
+    fn keeps_a_very_long_verbatim_path_for_display() {
+        let long = format!(r"\\?\C:\{}", "segment\\".repeat(50));
+        assert_eq!(display_path(Path::new(&long)), long);
+    }
+
+    #[test]
+    fn keeps_a_network_verbatim_path_for_display() {
+        let network = r"\\?\UNC\server\share\repo\SKILL.md";
+        assert_eq!(display_path(Path::new(network)), network);
+    }
+
+    #[test]
+    fn keeps_a_verbatim_path_with_an_unsafe_short_component() {
+        for unsafe_path in [
+            r"\\?\C:\Users\CON\repo",
+            r"\\?\C:\Users\ana.\repo",
+            r"\\?\C:\Users\ana\repo\file?.md",
+            r"\\?\C:\Users\ana\..\repo",
+        ] {
+            assert_eq!(display_path(Path::new(unsafe_path)), unsafe_path);
+        }
+    }
 
     #[test]
     fn strips_the_lexical_root_first() {

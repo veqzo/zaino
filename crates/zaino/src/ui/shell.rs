@@ -15,6 +15,7 @@ mod scale_layout;
 mod screenshots;
 mod sync_popover;
 mod ticket_pin;
+mod ticket_popover;
 mod toast;
 mod usage;
 mod workspaces;
@@ -210,7 +211,7 @@ pub struct ZainoShell {
     context_menu_view: gpui::Entity<context_menu::ContextMenuView>,
     toast_view: gpui::Entity<toast::ToastView>,
     island_view: gpui::Entity<workspaces::IslandView>,
-    ticket_details_view: gpui::Entity<TicketDetailsView>,
+    ticket_details_view: gpui::Entity<ticket_popover::TicketPopover>,
     sync_popover_view: gpui::Entity<sync_popover::SyncPopoverView>,
     pin_view: gpui::Entity<ticket_pin::PinView>,
     package_dialog_view: gpui::Entity<packages::PackageDialogView>,
@@ -238,26 +239,10 @@ struct ViewModels {
     usage_sidebar: crate::model::shared::Shared<Option<usage::UsageSidebarSnapshot>>,
     usage_table: crate::model::shared::Shared<Option<usage::UsageTableSnapshot>>,
     sync_popover: crate::model::shared::Shared<Option<sync_popover::SyncPopoverModel>>,
+    ticket_details: crate::model::shared::Shared<Option<ticket_popover::TicketPopoverModel>>,
     notice: crate::model::shared::Shared<Option<usage::UsageNoticeSnapshot>>,
     lineups: crate::model::shared::Shared<Option<lineups::LineupsSnapshot>>,
     right_panel: crate::model::shared::Shared<Option<workspaces::RightPanelModel>>,
-}
-
-struct TicketDetailsView {
-    owner: WeakEntity<ZainoShell>,
-}
-
-impl Render for TicketDetailsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let overlay = self
-            .owner
-            .update(cx, |shell, cx| {
-                shell.render_ticket_details_overlay(window, cx)
-            })
-            .ok()
-            .flatten();
-        div().relative().size_full().children(overlay)
-    }
 }
 
 impl ZainoShell {
@@ -337,7 +322,7 @@ impl ZainoShell {
         let clock = cx.new(super::relative_clock::RelativeClock::new);
         cx.observe(&clock, |shell, _, cx| {
             shell.refresh_sync_state(cx);
-            shell.notify_ticket_details(cx);
+            shell.publish_ticket_details(cx);
             cx.notify();
         })
         .detach();
@@ -386,9 +371,8 @@ impl ZainoShell {
         let context_menu_view = cx.new(|_| context_menu::ContextMenuView::new(shell_weak.clone()));
         let toast_view = cx.new(|_| toast::ToastView::new(shell_weak.clone()));
         let island_view = cx.new(|_| workspaces::IslandView::new(shell_weak.clone()));
-        let ticket_details_view = cx.new(|_| TicketDetailsView {
-            owner: shell_weak.clone(),
-        });
+        let ticket_details_view =
+            cx.new(|_| ticket_popover::TicketPopover::new(shell_weak.clone()));
         let sync_popover_view =
             cx.new(|_| sync_popover::SyncPopoverView::new(shell_weak.clone(), fonts.clone()));
         let pin_view = cx.new(|_| ticket_pin::PinView::default());
@@ -542,7 +526,7 @@ impl ZainoShell {
                             .context_menu_view
                             .update(cx, context_menu::ContextMenuView::hide_ticket_actions);
                         shell.ticket_details.close();
-                        shell.notify_ticket_details(cx);
+                        shell.publish_ticket_details(cx);
                     }
                     cx.notify();
                 }
@@ -699,7 +683,7 @@ impl ZainoShell {
         self.set_client(Some(Arc::clone(&client)), cx);
         self.reported_shown = None;
         self.ticket_details.close();
-        self.notify_ticket_details(cx);
+        self.publish_ticket_details(cx);
         if process.is_some() {
             self.managed_daemon = process;
         }
@@ -825,7 +809,7 @@ impl ZainoShell {
                                 shell.reported_shown = None;
                                 shell.pin_view.update(cx, ticket_pin::PinView::close);
                                 shell.ticket_details.close();
-                                shell.notify_ticket_details(cx);
+                                shell.publish_ticket_details(cx);
                                 shell.lineups.set_daemons(Vec::new());
                                 shell.usage.set_supported(false);
                                 shell.workspace_shell.watch = None;
@@ -935,6 +919,7 @@ impl ZainoShell {
         models.lineups.publish(cx);
         models.right_panel.publish(cx);
         self.publish_sync_popover(cx);
+        self.publish_ticket_details(cx);
     }
 
     fn attach_view_models(
@@ -947,6 +932,10 @@ impl ZainoShell {
                 .update(cx, |view, cx| view.attach(model, cx));
         }
         let models = &self.view_models;
+        if let Some(model) = &models.ticket_details.entity {
+            self.ticket_details_view
+                .update(cx, |view, cx| view.attach(model, cx));
+        }
         if let Some(model) = &models.sync_popover.entity {
             self.sync_popover_view
                 .update(cx, |view, cx| view.attach(model, cx));
@@ -1368,7 +1357,7 @@ impl ZainoShell {
         }
         if self.ticket_details.is_open() && event.keystroke.key == "escape" {
             self.ticket_details.dismiss(window, cx);
-            self.notify_ticket_details(cx);
+            self.publish_ticket_details(cx);
             cx.notify();
             cx.stop_propagation();
             return;
@@ -1576,16 +1565,9 @@ impl ZainoShell {
         cx.notify();
     }
 
-    pub(super) fn notify_ticket_details(&self, cx: &mut Context<Self>) {
-        if self.ticket_details.is_open() {
-            gpui::App::notify(cx, self.ticket_details_view.entity_id());
-        }
-    }
-
     /// A shell change can change what an open overlay shows, such as a new list.
     /// Each overlay is a cached view, so the change must reach it.
     fn notify_open_overlays(&self, cx: &mut Context<Self>) {
-        self.notify_ticket_details(cx);
         self.notify_island(cx);
     }
 }
@@ -1617,7 +1599,7 @@ impl ZainoShell {
             .update(cx, |clock, cx| clock.resume(cx.background_executor().now()));
         self.ticket_details
             .open(session_id, anchor, position, window, cx);
-        self.notify_ticket_details(cx);
+        self.publish_ticket_details(cx);
         cx.notify();
     }
 
@@ -1655,7 +1637,7 @@ impl ZainoShell {
                     Ok(Err(err)) => shell.show_toast(err.to_string(), true, cx),
                     Err(err) => shell.show_toast(err.to_string(), true, cx),
                 }
-                shell.notify_ticket_details(cx);
+                shell.publish_ticket_details(cx);
                 cx.notify();
             }));
         })
@@ -1697,92 +1679,6 @@ impl ZainoShell {
                 tracing::debug!(%error, "failed to report shown Sessions");
             }
         });
-    }
-
-    fn render_ticket_details_overlay(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
-        if !self.show_github_tickets(cx) {
-            self.ticket_details.close();
-            return None;
-        }
-        let now = cx.background_executor().now();
-        let now_ms = self.clock.read(cx).millis(now);
-        let (first, session_id, anchor, raw) = self.ticket_details.target()?;
-        crate::ui::count_render!(crate::ui::redraw_budget::View::TicketDetails);
-        let session_id = session_id.to_owned();
-        let session = self.workspace_shell.model.session(&session_id)?;
-        let details = crate::model::progress::TicketDetailsView::from_session(
-            session.progress.as_ref(),
-            session.state,
-            now_ms,
-        )?;
-        let pinned = session.progress.as_ref().is_some_and(|p| p.pinned);
-        let refresh_id = session_id.clone();
-        let card = crate::ui::views::ticket_details::render_ticket_details(
-            &details,
-            first,
-            cx,
-            move |shell, _, cx| shell.refresh_ticket(&refresh_id, cx),
-            pinned,
-            move |shell, remove, window, cx| {
-                shell.ticket_details.close();
-                shell.notify_ticket_details(cx);
-                if remove {
-                    shell.change_pin(&session_id, ticket_pin::Change::Unpin, cx);
-                } else {
-                    shell.open_pin(&session_id, window, cx);
-                }
-            },
-        );
-        let viewport = window.viewport_size();
-        let scaled = |v| f32::from(crate::theme::unit(v).to_pixels(window.rem_size()));
-        let width = scaled(crate::ui::views::ticket_details::TICKET_DETAILS_WIDTH);
-        let height = scaled(crate::ui::views::ticket_details::TICKET_DETAILS_HEIGHT_ESTIMATE);
-        let max_left = (f32::from(viewport.width) - width - scaled(8.0)).max(scaled(8.0));
-        let max_top = (f32::from(viewport.height) - height - scaled(8.0)).max(scaled(8.0));
-        let (left, top) = match anchor {
-            crate::ui::views::ticket_details::TicketDetailsAnchor::Pill => {
-                let left = f32::from(raw.x) - width / 2.0;
-                let top = f32::from(raw.y) - height - scaled(8.0);
-                (
-                    left.clamp(scaled(8.0), max_left),
-                    top.clamp(scaled(8.0), max_top),
-                )
-            }
-            crate::ui::views::ticket_details::TicketDetailsAnchor::Sidebar => {
-                let left = f32::from(raw.x).max(scaled(layout::SIDEBAR_WIDTH) + scaled(8.0));
-                let top = f32::from(raw.y) - scaled(16.0);
-                (
-                    left.clamp(scaled(8.0), max_left),
-                    top.clamp(scaled(8.0), max_top),
-                )
-            }
-        };
-        Some(
-            div()
-                .id("ticket-details-scrim")
-                .debug_selector(|| "ticket-details-scrim".into())
-                .absolute()
-                .inset_0()
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|shell, _, window, cx| {
-                        shell.ticket_details.dismiss(window, cx);
-                        shell.notify_ticket_details(cx);
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(left))
-                        .top(px(top))
-                        .child(crate::ui::components::Popover("ticket-entry", card)),
-                ),
-        )
     }
 }
 

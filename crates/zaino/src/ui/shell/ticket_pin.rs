@@ -175,7 +175,7 @@ impl ZainoShell {
                         }
                     }
                 }
-                shell.notify_ticket_details(cx);
+                shell.publish_ticket_details(cx);
                 cx.notify();
             }));
         })

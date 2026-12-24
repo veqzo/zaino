@@ -209,7 +209,7 @@ impl ZainoShell {
                     Err(err) => shell.show_toast(err.to_string(), true, cx),
                 }
                 shell.notify_island(cx);
-                shell.notify_ticket_details(cx);
+                shell.publish_ticket_details(cx);
                 cx.notify();
             }));
         })
@@ -257,7 +257,7 @@ impl ZainoShell {
             self.flush_session_events(cx);
             self.session_event(event, cx);
             self.notify_island(cx);
-            self.notify_ticket_details(cx);
+            self.publish_ticket_details(cx);
             cx.notify();
         }
     }
@@ -662,7 +662,7 @@ impl ZainoShell {
                     Err(err) => shell.show_toast(err.to_string(), true, cx),
                 }
                 shell.notify_island(cx);
-                shell.notify_ticket_details(cx);
+                shell.publish_ticket_details(cx);
                 cx.notify();
             }));
         })

@@ -149,7 +149,7 @@ pub(crate) async fn dispatch_request(
             .await
         }
         zaino_protocol::METHOD_WORKSPACE_CREATE_WORKTREE => {
-            workspace::create_worktree(state, req.params).await
+            workspace::create_worktree(state, req.params)
         }
         zaino_protocol::METHOD_WORKSPACE_ARCHIVE => {
             workspace::archive(state, req.params, cancellation).await
@@ -158,7 +158,7 @@ pub(crate) async fn dispatch_request(
             workspace::check_script(state, req.params, cancellation).await
         }
         zaino_protocol::METHOD_WORKSPACE_CANCEL_OPERATION => {
-            workspace::cancel_operation(state, req.params).await
+            workspace::cancel_operation(state, req.params)
         }
         METHOD_WORKSPACE_LIST => handle_workspace_list(state, req.params).await,
         METHOD_LINEUP_LIST => lineup::list(state, req.params).await,

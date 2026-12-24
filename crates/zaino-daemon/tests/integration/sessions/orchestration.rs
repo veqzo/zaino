@@ -1147,6 +1147,71 @@ async fn running_mcp_script_can_be_cancelled_by_operation_id() -> anyhow::Result
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn dropped_mcp_request_unregisters_script_cancel_token() -> anyhow::Result<()> {
+    let (daemon, mut ws, _parent, server) = lead().await?;
+    let repo = daemon.tmp.path().join("repo");
+    std::fs::write(
+        repo.join("zaino.toml"),
+        "[scripts]\ncheck = 'echo started && sleep 30'\n",
+    )?;
+    refused(&server, "run_check", json!({})).await?;
+    approve(&mut ws, "check").await?;
+
+    let server_clone = server.clone();
+    let check_task = tokio::spawn(async move {
+        post(
+            &server_clone,
+            "tools/call",
+            json!({"name": "run_check", "arguments": {}}),
+        )
+        .await
+    });
+
+    let operation_id = loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await?
+            .context("ws closed before script.output")??;
+        let Message::Text(text) = frame else {
+            continue;
+        };
+        let msg: Value = serde_json::from_str(&text)?;
+        if msg["method"] == "script.output"
+            && msg["params"]["kind"] == "stdout"
+            && msg["params"]["text"] == "started\n"
+        {
+            break msg["params"]["operation_id"]
+                .as_str()
+                .context("script operation id")?
+                .to_owned();
+        }
+    };
+
+    // Dropping the HTTP request future disconnects the Client mid-script.
+    check_task.abort();
+    assert!(check_task.await.is_err(), "request task was not aborted");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let cancelled = send_rpc(
+                &mut ws,
+                31,
+                "workspace.cancel_operation",
+                Some(json!({"operation_id": operation_id})),
+            )
+            .await?;
+            if !cancelled["error"].is_null() {
+                return Ok::<(), anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("operation token stayed registered after the request was dropped")??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn create_workspace_enforces_managed_limit() -> anyhow::Result<()> {
     let (daemon, mut ws, _, server) = lead().await?;

@@ -33,7 +33,7 @@ gpui = { git = "https://github.com/zed-industries/gpui", rev = "c267f389bcaee615
 gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "c267f389bcaee615f712d2dfcd9c6154471852d7", default-features = false }
 hmac = { version = "0.12", default-features = false }
 http = "1.4"
-notify = "8.0"
+notify = "9.0"
 pulldown-cmark = { version = "0.12", default-features = false }
 serde = { version = "1.0", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["std", "preserve_order", "float_roundtrip"] }

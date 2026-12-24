@@ -218,8 +218,10 @@ fn shell_command(script: &str) -> Command {
 fn shell_command(script: &str) -> Command {
     use std::os::windows::process::CommandExt as _;
 
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut command = Command::new("cmd.exe");
     command
+        .creation_flags(CREATE_NO_WINDOW)
         .args(["/D", "/S", "/C"])
         .raw_arg(format!("\"{script}\""));
     command

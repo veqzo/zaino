@@ -599,6 +599,12 @@ where
     let spec = programs.get(ExternalProgram::Git);
     let mut cmd = Command::new(spec.command());
     cmd.args(spec.leading_args());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     for var in GIT_ENV_OVERRIDES_TO_REMOVE {
         cmd.env_remove(var);
     }

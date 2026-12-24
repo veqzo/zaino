@@ -199,6 +199,12 @@ fn probe_stdio_tools_list_with_limits(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
     for key in ENV_ALLOWLIST {
         if let Some(value) = std::env::var_os(key) {

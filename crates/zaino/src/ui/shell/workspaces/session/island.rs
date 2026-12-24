@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, Div, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div,
+    Context, Div, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div,
 };
 use zaino_protocol::PermissionDecision;
 
@@ -25,12 +25,43 @@ pub(super) const ISLAND_CONTENT_FADE: Duration = Duration::from_millis(160);
 #[derive(Default)]
 pub(super) struct Island {
     location: Option<(NavRoute, Option<String>, Option<Tab>)>,
+    connected: Option<bool>,
     expanded: Option<Request>,
     size: Option<Tween>,
     content: Option<Tween>,
 }
 
+pub(in crate::ui::shell) struct IslandView {
+    owner: WeakEntity<ZainoShell>,
+}
+
+impl IslandView {
+    pub(in crate::ui::shell) fn new(owner: WeakEntity<ZainoShell>) -> Self {
+        Self { owner }
+    }
+}
+
+impl Render for IslandView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = cx.background_executor().now();
+        let island = self
+            .owner
+            .update(cx, |shell, cx| shell.render_session_island(window, cx, now))
+            .ok()
+            .flatten();
+        div().relative().size_full().children(island)
+    }
+}
+
 impl Island {
+    pub(in crate::ui::shell) fn location_outdated(
+        &self,
+        location: &(NavRoute, Option<String>, Option<Tab>),
+        connected: bool,
+    ) -> bool {
+        self.location.as_ref() != Some(location) || self.connected != Some(connected)
+    }
+
     fn prepare_content(&mut self, expanded: bool, now: Instant, reduce: bool) -> (f32, bool) {
         let target = f32::from(expanded);
         let tween = self
@@ -49,6 +80,26 @@ impl Island {
 }
 
 impl ZainoShell {
+    pub(in crate::ui::shell) fn notify_island(&self, cx: &mut Context<Self>) {
+        gpui::App::notify(cx, self.island_view.entity_id());
+    }
+
+    pub(in crate::ui::shell) fn refresh_island(&mut self, cx: &mut Context<Self>) {
+        let location = (
+            self.state.route,
+            self.workspace_shell.model.current().map(str::to_owned),
+            self.workspace_shell.model.active().cloned(),
+        );
+        if self
+            .workspace_shell
+            .sessions
+            .island
+            .location_outdated(&location, self.connection.is_connected())
+        {
+            self.notify_island(cx);
+        }
+    }
+
     pub(in crate::ui::shell) fn render_session_island(
         &mut self,
         window: &mut Window,
@@ -74,10 +125,12 @@ impl ZainoShell {
             (NavRoute::Workspace, Some(Tab::Session(id))) => Some(id.as_str()),
             _ => None,
         };
+        let connected = self.connection.is_connected();
         let sessions = &mut workspace.sessions;
         let island = &mut sessions.island;
-        if island.location.as_ref() != Some(&location) {
+        if island.location.as_ref() != Some(&location) || island.connected != Some(connected) {
             island.location = Some(location);
+            island.connected = Some(connected);
             island.expanded = None;
         }
         let pending = self
@@ -107,6 +160,7 @@ impl ZainoShell {
             island.content = None;
             return None;
         };
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Island);
         let request = (id.clone(), permission.request_id.clone());
         let expanded = island.expanded.as_ref() == Some(&request);
         let busy = sessions.answering.contains(&request);
@@ -152,7 +206,7 @@ impl ZainoShell {
             .on_click(cx.listener(move |shell, _, _, cx| {
                 shell.workspace_shell.sessions.island.expanded =
                     (!expanded).then(|| request.clone());
-                cx.notify();
+                shell.notify_island(cx);
             }));
         let details = (expanded || content_phase > 0.0).then(|| {
             div()
@@ -271,8 +325,10 @@ impl ZainoShell {
         };
         let tab = self.workspace_shell.model.active().cloned();
         let workspace = self.workspace_shell.model.current().map(str::to_owned);
+        let connected = self.connection.is_connected();
         let island = &mut self.workspace_shell.sessions.island;
         island.location = Some((self.state.route, workspace, tab));
+        island.connected = Some(connected);
         island.expanded = Some(request);
     }
 }

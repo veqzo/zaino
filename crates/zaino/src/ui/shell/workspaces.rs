@@ -33,6 +33,7 @@ use crate::ui::title_bar::TitleBar;
 mod diff;
 mod new_session;
 mod session;
+pub(in crate::ui::shell) use session::island::IslandView;
 
 const TAB_WIDTH: f32 = 160.0;
 const TAB_INSET: f32 = 16.0;

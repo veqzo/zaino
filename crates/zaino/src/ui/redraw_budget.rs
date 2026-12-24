@@ -29,10 +29,19 @@ pub(crate) enum View {
     EffectiveConfig,
     Orb,
     Thinking,
+    Palette,
+    ContextMenu,
+    Toast,
+    Island,
+    TicketDetails,
+    PinDialog,
+    SyncPopover,
+    PackageDialog,
+    HoldDelete,
 }
 
 impl View {
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 25] = [
         Self::Shell,
         Self::Sidebar,
         Self::TabBar,
@@ -49,6 +58,15 @@ impl View {
         Self::EffectiveConfig,
         Self::Orb,
         Self::Thinking,
+        Self::Palette,
+        Self::ContextMenu,
+        Self::Toast,
+        Self::Island,
+        Self::TicketDetails,
+        Self::PinDialog,
+        Self::SyncPopover,
+        Self::PackageDialog,
+        Self::HoldDelete,
     ];
 
     pub(crate) const fn label(self) -> &'static str {
@@ -69,6 +87,15 @@ impl View {
             Self::EffectiveConfig => "effective config",
             Self::Orb => "orb",
             Self::Thinking => "thinking",
+            Self::Palette => "palette",
+            Self::ContextMenu => "context menu",
+            Self::Toast => "toast",
+            Self::Island => "island",
+            Self::TicketDetails => "ticket details",
+            Self::PinDialog => "pin dialog",
+            Self::SyncPopover => "sync popover",
+            Self::PackageDialog => "package dialog",
+            Self::HoldDelete => "hold delete",
         }
     }
 }

@@ -113,10 +113,12 @@ impl Editor {
 
 type Change = dyn Fn(&str, usize, &mut Window, &mut App);
 type Submit = dyn Fn(&mut Window, &mut App);
+type Redraw = dyn Fn(&mut App);
 
 #[derive(Clone)]
 struct FieldBehavior {
     local_redraw: bool,
+    redraw: Option<Rc<Redraw>>,
     change: Rc<Change>,
     submit: Option<Rc<Submit>>,
 }
@@ -155,11 +157,23 @@ impl Field {
         });
     }
 
-    fn selection_changed(&self, window: &mut Window) {
+    fn selection_changed(&self, window: &mut Window, cx: &mut App) {
         // A field that the user scrolled away comes back when the caret moves.
         crate::ui::focus_scroll::request_scroll();
         window.notify_text_selection_changed(&self.focus);
-        window.refresh();
+        if let Some(redraw) = &self.behavior.redraw {
+            redraw(cx);
+        } else {
+            window.refresh();
+        }
+    }
+
+    fn redraw_owner(&self, window: &mut Window, cx: &mut App) {
+        if let Some(redraw) = &self.behavior.redraw {
+            redraw(cx);
+        } else {
+            window.refresh();
+        }
     }
 
     fn commit(&self, window: &mut Window, cx: &mut App) {
@@ -206,7 +220,7 @@ impl Field {
             editor.cancel_composition();
             drop(editor);
             window.notify_text_input_changed(&self.focus);
-            window.refresh();
+            self.redraw_owner(window, cx);
             return;
         }
         let range = range.unwrap_or_else(|| editor.replacement_range());
@@ -356,7 +370,7 @@ impl Field {
         let changed = editor.selection != selection;
         drop(editor);
         if changed {
-            self.selection_changed(window);
+            self.selection_changed(window, cx);
         }
         cx.stop_propagation();
     }
@@ -416,6 +430,38 @@ pub(crate) fn text_field(
         cx,
         FieldBehavior {
             local_redraw: false,
+            redraw: None,
+            change: Rc::new(move |text, _, window, cx| change(text, window, cx)),
+            submit: None,
+        },
+    )
+}
+
+/// A single-line field that redraws only its owner view when the text or caret moves.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-line fields pass the element, text, focus, callbacks and render context together"
+)]
+pub(crate) fn local_text_field(
+    element: Stateful<Div>,
+    value: &str,
+    placeholder: &str,
+    focus: &FocusHandle,
+    window: &Window,
+    cx: &App,
+    redraw: impl Fn(&mut App) + 'static,
+    change: impl Fn(&str, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    render_field(
+        element,
+        value,
+        placeholder,
+        focus,
+        window,
+        cx,
+        FieldBehavior {
+            local_redraw: true,
+            redraw: Some(Rc::new(redraw)),
             change: Rc::new(move |text, _, window, cx| change(text, window, cx)),
             submit: None,
         },
@@ -447,6 +493,7 @@ pub(crate) fn composer_field_with_placeholder(
         cx,
         FieldBehavior {
             local_redraw: false,
+            redraw: None,
             change: Rc::new(change),
             submit: Some(Rc::new(submit)),
         },
@@ -471,6 +518,7 @@ pub(crate) fn session_composer_field(
         cx,
         FieldBehavior {
             local_redraw: true,
+            redraw: None,
             change: Rc::new(change),
             submit: Some(Rc::new(submit)),
         },
@@ -589,7 +637,7 @@ fn render_field(
             }
             editor.dragging = event.click_count == 1;
             drop(editor);
-            click_field.selection_changed(window);
+            click_field.selection_changed(window, cx);
         })
         .on_key_down(move |event, window, cx| {
             key_field.key_down(event, key_layout.get().map(Rc::as_ref), window, cx);
@@ -830,7 +878,7 @@ fn track_drag(field: Field, layout: Rc<FieldLayout>, window: &mut Window) {
             release.borrow_mut().dragging = false;
         }
     });
-    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
         if phase != DispatchPhase::Capture || !field.focus.is_focused(window) {
             return;
         }
@@ -848,7 +896,7 @@ fn track_drag(field: Field, layout: Rc<FieldLayout>, window: &mut Window) {
             if head != editor.selection.head {
                 editor.selection.head = head;
                 drop(editor);
-                field.selection_changed(window);
+                field.selection_changed(window, cx);
             }
         }
     });

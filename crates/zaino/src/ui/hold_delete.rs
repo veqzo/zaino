@@ -230,6 +230,7 @@ impl Render for HoldDeleteDialog {
         reason = "fixed 81x12 bar grid indices fit exactly in f32"
     )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::HoldDelete);
         self.ensure_observers(window, cx);
         if !self.initial_focus_done {
             self.initial_focus_done = true;

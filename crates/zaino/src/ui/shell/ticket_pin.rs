@@ -3,7 +3,31 @@ use super::{
     Context, DaemonClientError, FocusHandle, SessionGetParams, Window, ZainoShell, colors,
 };
 use gpui::prelude::FluentBuilder as _;
-use gpui::{InteractiveElement as _, ParentElement as _, Styled as _, div};
+use gpui::{
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, WeakEntity, div,
+};
+
+pub(super) struct PinView {
+    owner: WeakEntity<ZainoShell>,
+}
+
+impl PinView {
+    pub(super) fn new(owner: WeakEntity<ZainoShell>) -> Self {
+        Self { owner }
+    }
+}
+
+impl Render for PinView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dialog = self
+            .owner
+            .update(cx, |shell, cx| shell.render_pin(window, cx))
+            .ok()
+            .flatten()
+            .map(IntoElement::into_any_element);
+        div().relative().size_full().children(dialog)
+    }
+}
 
 pub(super) struct Dialog {
     id: String,
@@ -18,6 +42,10 @@ pub(super) enum Change {
 }
 
 impl ZainoShell {
+    pub(super) fn notify_pin(&self, cx: &mut Context<Self>) {
+        gpui::App::notify(cx, self.pin_view.entity_id());
+    }
+
     pub(super) fn open_pin(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -28,7 +56,7 @@ impl ZainoShell {
             error: None,
             pending: false,
         });
-        cx.notify();
+        self.notify_pin(cx);
     }
     pub(super) fn pin_key(&mut self, key: &str, cx: &mut Context<Self>) {
         let Some(dialog) = self.pin_dialog.as_mut() else {
@@ -49,7 +77,7 @@ impl ZainoShell {
             _ => return,
         }
         cx.stop_propagation();
-        cx.notify();
+        self.notify_pin(cx);
     }
     pub(super) fn change_pin(&mut self, id: &str, change: Change, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
@@ -113,6 +141,8 @@ impl ZainoShell {
                         }
                     }
                 }
+                shell.notify_pin(cx);
+                shell.notify_ticket_details(cx);
                 cx.notify();
             }));
         })
@@ -121,10 +151,13 @@ impl ZainoShell {
     pub(super) fn render_pin(
         &self,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<crate::ui::components::Dialog> {
         let d = self.pin_dialog.as_ref()?;
-        let field = crate::ui::text_input::text_field(
+        crate::ui::count_render!(crate::ui::redraw_budget::View::PinDialog);
+        let shell_entity = cx.entity();
+        let view_id = self.pin_view.entity_id();
+        let field = crate::ui::text_input::local_text_field(
             div()
                 .id("ticket-pin-input")
                 .debug_selector(|| "ticket-pin-input".into())
@@ -142,13 +175,17 @@ impl ZainoShell {
             &d.focus,
             window,
             cx,
-            cx.listener(|shell, text: &str, _, cx| {
-                if let Some(d) = shell.pin_dialog.as_mut() {
-                    text.clone_into(&mut d.input);
-                    d.error = None;
-                    cx.notify();
-                }
-            }),
+            move |cx| gpui::App::notify(cx, view_id),
+            move |text, _, cx| {
+                let text = text.to_owned();
+                shell_entity.update(cx, |shell, _| {
+                    if let Some(d) = shell.pin_dialog.as_mut() {
+                        text.clone_into(&mut d.input);
+                        d.error = None;
+                    }
+                });
+                gpui::App::notify(cx, view_id);
+            },
         );
         Some(crate::ui::components::Dialog {
             id: "ticket-pin",

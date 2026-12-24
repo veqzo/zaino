@@ -695,6 +695,13 @@ impl NormalizedEntry<'_> {
         if let Some(script_hash) = self.script_hash {
             fields.insert("script_sha256", json!(script_hash));
         }
+        // The event and matcher decide when a hook runs.
+        if let Some((event, matcher)) = self.hook {
+            fields.insert("event", json!(redact(event)));
+            if let Some(matcher) = matcher {
+                fields.insert("matcher", json!(redact(matcher)));
+            }
+        }
         if let Some(command) = self.command {
             let decoded = self
                 .hook

@@ -214,7 +214,7 @@ impl SettingsPage {
                                             .text_size(unit(13.0))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(colors::TEXT.to_hsla())
-                                            .child(workspace.name.clone()),
+                                            .child(escape_terminal_text(&workspace.name)),
                                     )
                                     .child(
                                         div()
@@ -265,9 +265,18 @@ impl SettingsPage {
     }
 
     fn render_script_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
-        let Some(run) = &self.script_run else {
-            return Vec::new();
-        };
+        self.script_runs
+            .iter()
+            .map(|run| self.render_script_run(run, window, cx))
+            .collect()
+    }
+
+    fn render_script_run(
+        &self,
+        run: &ScriptRunView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let workspace_name = self
             .model
             .workspaces()
@@ -277,12 +286,18 @@ impl SettingsPage {
                 || run.workspace_id.clone(),
                 |workspace| workspace.name.clone(),
             );
+        let workspace_name = escape_terminal_text(&workspace_name);
+        let operation = run.operation_id.clone();
+        let cancel_operation = run.operation_id.clone();
         let script_label = match run.script {
             zaino_protocol::WorkspaceScript::Setup => "Setup",
             zaino_protocol::WorkspaceScript::Check => "Check",
         };
         let status = match &run.finished {
-            Some(finished) => match (&finished.exit_code, &finished.error) {
+            Some(finished) => match (
+                &finished.exit_code,
+                finished.error.as_deref().map(escape_terminal_text),
+            ) {
                 (Some(code), None) => format!("Exit code {code}"),
                 (Some(code), Some(error)) => format!("Exit code {code} · {error}"),
                 (None, Some(error)) => format!("Stopped: {error}"),
@@ -293,14 +308,34 @@ impl SettingsPage {
         };
         let output_selector = "settings-script-output";
         let status_selector = "settings-script-status";
-        let output = if run.output.is_empty() {
-            "(no output yet)".to_owned()
+        let (head, tail) = if run.output.is_empty() {
+            (String::new(), "(no output yet)".to_owned())
         } else {
-            run.output.clone()
+            visible_script_output(&run.output)
         };
+        let run_selector = format!("settings-script-run-{operation}");
+        let cancel_selector = format!("settings-script-cancel-{operation}");
+        let end_selector = format!("settings-script-output-end-{operation}");
+        let scroll_name = gpui::SharedString::from(format!("settings-script-output-{operation}"));
+        let output_box = div()
+            .id(scroll_name.clone())
+            .debug_selector(move || output_selector.into())
+            .w_full()
+            .max_h(unit(200.0))
+            .overflow_y_scroll()
+            .track_scroll(&run.scroll)
+            .rounded(unit(8.0))
+            .bg(colors::BG_WINDOW.to_hsla())
+            .p(unit(10.0))
+            .font_family(layout::FONT_MONO)
+            .text_size(unit(11.0))
+            .line_height(unit(16.0))
+            .text_color(colors::TEXT_2.to_hsla())
+            .when(!head.is_empty(), |output| output.child(head))
+            .child(div().debug_selector(move || end_selector).child(tail));
         let finished = run.finished.is_some();
         let cancel_enabled = !finished && !run.cancel_requested;
-        let mut card = card("Workspace script").child(
+        let body = div().debug_selector(move || run_selector).child(
             div()
                 .debug_selector(|| "settings-script-card".into())
                 .flex()
@@ -328,49 +363,44 @@ impl SettingsPage {
                                 .child(status.clone()),
                         )
                         .child(
-                            button(
-                                "settings-script-cancel",
-                                Button::Bordered,
-                                cancel_enabled,
-                                window,
-                                cx,
-                            )
-                            .debug_selector(|| "settings-script-cancel".into())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_script(cx);
-                            }))
-                            .child(if run.cancel_requested {
-                                "Cancelling…"
-                            } else {
-                                "Cancel"
-                            }),
+                            div().debug_selector(move || cancel_selector).child(
+                                button(
+                                    gpui::SharedString::from(format!(
+                                        "settings-script-cancel-{operation}"
+                                    )),
+                                    Button::Bordered,
+                                    cancel_enabled,
+                                    window,
+                                    cx,
+                                )
+                                .debug_selector(|| "settings-script-cancel".into())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_script(&cancel_operation, cx);
+                                }))
+                                .child(if run.cancel_requested {
+                                    "Cancelling…"
+                                } else {
+                                    "Cancel"
+                                }),
+                            ),
                         ),
                 )
-                .child(
-                    div()
-                        .debug_selector(move || output_selector.into())
-                        .w_full()
-                        .max_h(unit(200.0))
-                        .overflow_hidden()
-                        .rounded(unit(8.0))
-                        .bg(colors::BG_WINDOW.to_hsla())
-                        .p(unit(10.0))
-                        .font_family(layout::FONT_MONO)
-                        .text_size(unit(11.0))
-                        .line_height(unit(16.0))
-                        .text_color(colors::TEXT_2.to_hsla())
-                        .child(output),
-                ),
+                .child(crate::ui::scrollbar::scrollbars_for(
+                    scroll_name,
+                    crate::ui::scrollbar::ScrollSource::Handle(run.scroll.clone()),
+                    output_box,
+                )),
         );
+        let mut card = card("Workspace script").child(body);
         if let Some(error) = &run.cancel_error {
             card = card.child(
                 div()
                     .text_size(unit(11.0))
                     .text_color(colors::DANGER.to_hsla())
-                    .child(format!("Cancel failed: {error}")),
+                    .child(format!("Cancel failed: {}", escape_terminal_text(error))),
             );
         }
-        vec![card]
+        card
     }
 
     fn render_workspaces_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -523,7 +553,8 @@ impl SettingsPage {
                             .child(escaped_command),
                     );
                 if script.harness == "workspace"
-                    && let Some(warning) = script_checkout_path_warning(&script.new)
+                    && let Some(warning) =
+                        script_checkout_path_warning(&approval_command(&script.new))
                 {
                     view = view.child(
                         div()
@@ -959,6 +990,80 @@ fn read_only_row(label: &'static str, value: &str) -> Div {
         )
 }
 
+/// Splits script output into all lines but the last, and the last line, with
+/// control characters escaped.
+fn visible_script_output(output: &str) -> (String, String) {
+    let mut lines: Vec<String> = output
+        .strip_suffix('\n')
+        .unwrap_or(output)
+        .split('\n')
+        .map(|line| {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            escape_terminal_text(&line.replace('\t', "    "))
+        })
+        .collect();
+    let tail = lines.pop().unwrap_or_default();
+    (lines.join("\n"), tail)
+}
+
+/// Returns the command behind an approval preview of a Workspace script.
+///
+/// The Daemon sends the command as a quoted debug string, with control characters as
+/// escapes and runs of spaces as `\x20{n}`. Other text is returned as it is.
+fn approval_command(shown: &str) -> String {
+    let Some(mut rest) = shown
+        .strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))
+    else {
+        return shown.to_owned();
+    };
+    let mut command = String::new();
+    while let Some((plain, escape)) = rest.split_once('\\') {
+        command.push_str(plain);
+        let mut chars = escape.chars();
+        let Some(kind) = chars.next() else {
+            rest = "\\";
+            break;
+        };
+        rest = chars.as_str();
+        match kind {
+            'n' => command.push('\n'),
+            'r' => command.push('\r'),
+            't' => command.push('\t'),
+            '0' => command.push('\0'),
+            '\\' | '"' | '\'' => command.push(kind),
+            'x' | 'u' => {
+                let prefix = if kind == 'x' { "20{" } else { "{" };
+                let decoded = rest
+                    .strip_prefix(prefix)
+                    .and_then(|body| body.split_once('}'))
+                    .and_then(|(digits, after)| {
+                        let text = if kind == 'x' {
+                            // Bounded by the 64 KiB size limit of `zaino.toml`.
+                            " ".repeat(digits.parse::<usize>().ok()?.min(64 * 1024))
+                        } else {
+                            char::from_u32(u32::from_str_radix(digits, 16).ok()?)?.to_string()
+                        };
+                        Some((text, after))
+                    });
+                if let Some((text, after)) = decoded {
+                    command.push_str(&text);
+                    rest = after;
+                } else {
+                    command.push('\\');
+                    command.push(kind);
+                }
+            }
+            _ => {
+                command.push('\\');
+                command.push(kind);
+            }
+        }
+    }
+    command.push_str(rest);
+    command
+}
+
 /// Script interpreters whose argument is a file inside the checkout.
 const SCRIPT_INTERPRETERS: &[&str] = &[
     "sh",
@@ -1108,4 +1213,36 @@ fn text_field(
         cx,
         cx.listener(move |view, text: &str, _, cx| view.set_text(field, text.to_owned(), cx)),
     )
+}
+
+#[cfg(test)]
+mod warning_tests {
+    use super::{approval_command, script_checkout_path_warning, visible_script_output};
+
+    // The Daemon sends `{command:?}` with runs of spaces marked.
+    fn warns(shown: &str) -> bool {
+        script_checkout_path_warning(&approval_command(shown)).is_some()
+    }
+
+    #[test]
+    fn checkout_warning_reads_the_command_behind_the_escapes() {
+        assert!(warns(r#""bash\x20{2}check.sh""#));
+        assert!(warns(r#""python\x20{3}check.py""#));
+        assert!(warns(r#"".\\scripts\\check.ps1""#));
+        assert!(!warns(r#""cargo\x20{2}test""#));
+        assert!(!warns(r#""echo\x20{2}ok""#));
+        assert!(!warns(r#""cargo test\ncargo lint""#));
+        assert_eq!(
+            approval_command(r#""a \\x20{2} \u{202e}""#),
+            "a \\x20{2} \u{202e}"
+        );
+    }
+
+    #[test]
+    fn script_output_keeps_lines_and_escapes_controls() {
+        assert_eq!(
+            visible_script_output("a\u{1b}[2J\r\nb\u{202e}\nc\n"),
+            ("a\\u{1b}[2J\nb\\u{202e}".to_owned(), "c".to_owned())
+        );
+    }
 }

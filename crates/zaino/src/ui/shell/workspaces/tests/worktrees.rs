@@ -265,7 +265,7 @@ async fn script_output_notification_shows_output_exit_code_and_cancel_in_setting
     );
     fixture.shell.update(fixture.view, |shell, cx| {
         shell.settings_page.update(cx, |page, cx| {
-            page.cancel_script(cx);
+            page.cancel_script("workspace-op-1", cx);
         });
     });
     fixture.pump();
@@ -300,4 +300,72 @@ async fn script_output_notification_shows_output_exit_code_and_cancel_in_setting
             Some(7)
         );
     });
+}
+
+#[gpui::test]
+async fn delete_dialog_closes_on_escape_and_scrim_and_drops_the_pending_archive(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let managed = fixture
+        .client
+        .add_managed_worktree("/work/root/wt-demo", "wt-demo", "feat/demo");
+    fixture.client.require_workspace_archive_confirmation(
+        &managed.id,
+        "worktree has uncommitted changes; confirmation required",
+    );
+    let client = fixture.client.clone();
+    fixture.shell.update(fixture.view, |shell, cx| {
+        shell.workspace_shell.watch = None;
+        shell.watch_workspaces(client, cx);
+    });
+    fixture.open_settings();
+    let archive_button: &'static str = format!("settings-archive-{}", managed.id).leak();
+    let closed = |fixture: &mut Fixture<'_>| {
+        fixture.view.update(|window, _| window.refresh());
+        fixture.view.run_until_parked();
+        assert!(fixture.view.debug_bounds("hold-delete-dialog").is_none());
+        fixture.shell.read_with(fixture.view, |shell, _| {
+            assert!(shell.hold_delete_dialog.is_none());
+        });
+    };
+
+    fixture.click(archive_button);
+    fixture.wait("hold-delete-dialog");
+    fixture.view.simulate_keystrokes("escape");
+    closed(&mut fixture);
+
+    // A press inside the card keeps the dialog; a press on the scrim closes it.
+    fixture.click(archive_button);
+    fixture.click("hold-delete-item");
+    fixture.wait("hold-delete-dialog");
+    fixture.view.simulate_click(
+        gpui::point(gpui::px(4.0), gpui::px(4.0)),
+        Modifiers::default(),
+    );
+    closed(&mut fixture);
+
+    // The second, forced confirmation closes too and forgets the force flag.
+    fixture.click(archive_button);
+    fixture.wait("hold-delete-dialog");
+    fixture.shell.update(fixture.view, |shell, cx| {
+        shell.settings_page.update(
+            cx,
+            crate::ui::views::settings::SettingsPage::archive_hold_completed,
+        );
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fixture.shell.read_with(fixture.view, |shell, cx| {
+        shell.settings_page.read(cx).archive_confirmation_pending()
+    }) {
+        fixture.pump();
+        assert!(Instant::now() < deadline, "confirmation did not appear");
+    }
+    fixture.wait("hold-delete-dialog");
+    fixture.view.simulate_keystrokes("escape");
+    closed(&mut fixture);
+    fixture.shell.read_with(fixture.view, |shell, cx| {
+        assert!(!shell.settings_page.read(cx).archive_confirmation_pending());
+    });
+    assert_eq!(fixture.client.workspace_archive_calls().len(), 1);
 }

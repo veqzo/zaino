@@ -688,6 +688,7 @@ pub(crate) fn render_add_dialog(
         id: "add-package",
         width: DIALOG_WIDTH,
         body: body.child(footer),
+        on_scrim: None,
     })
 }
 

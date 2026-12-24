@@ -153,6 +153,7 @@ impl ZainoShell {
         Some(crate::ui::components::Dialog {
             id: "ticket-pin",
             width: 360.,
+            on_scrim: None,
             body: div()
                 .flex()
                 .flex_col()

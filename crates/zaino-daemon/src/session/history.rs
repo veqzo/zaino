@@ -197,6 +197,13 @@ impl SessionRecord {
     pub(super) fn flush(&mut self) {
         self.history.write(&self.store, &self.dto.id);
         self.history.close(&self.dto.id);
+        if !self.history.unsaved.is_empty() {
+            tracing::warn!(
+                session_id = %self.dto.id,
+                events = self.history.unsaved.len(),
+                "session events are not in the log and are dropped"
+            );
+        }
         if self.writes.meta_stale {
             self.save_meta("failed to save session metadata");
         }
@@ -213,21 +220,27 @@ impl SessionRecord {
     }
 
     /// Checks one read of the log. The first good one brings the metadata up to date.
+    /// Only a corrupt line is damage. After another error, appends go on.
     pub(super) fn apply_log(
         &mut self,
         read: std::io::Result<Vec<SessionEventEnvelope>>,
         harness: Option<Harness>,
-    ) -> Option<Vec<SessionEventEnvelope>> {
+    ) -> Result<Vec<SessionEventEnvelope>, SessionError> {
         let mut events = match read {
             Ok(events) => events,
             Err(err) => {
                 tracing::warn!(session_id = %self.dto.id, error = %err, "cannot read session event log");
-                self.history.damage = Some(format!(
+                let id = self.dto.id.clone();
+                if err.kind() != std::io::ErrorKind::InvalidData {
+                    return Err(SessionError::UnreadableHistory { id, source: err });
+                }
+                let detail = format!(
                     "The history of this Session is damaged: {err}. The file events.jsonl was not changed."
-                ));
+                );
+                self.history.damage = Some(detail.clone());
                 // A repair can replace the file, so the next append opens it again.
                 self.history.close(&self.dto.id);
-                return None;
+                return Err(SessionError::DamagedHistory { id, detail });
             }
         };
         self.history.damage = None;
@@ -239,7 +252,7 @@ impl SessionRecord {
             self.history.applied = true;
             self.recover(&events, harness);
         }
-        Some(events)
+        Ok(events)
     }
 
     /// Old logs can contain only raw ACP updates. Replay them without emitting new events.
@@ -305,12 +318,7 @@ impl SessionManager {
             .await
             .unwrap_or_else(|error| Err(std::io::Error::other(error)));
         let harness = self.config_harness(&record.dto.harness);
-        record
-            .apply_log(read, harness)
-            .ok_or_else(|| SessionError::DamagedHistory {
-                id: record.dto.id.clone(),
-                detail: record.history.damage().unwrap_or_default().to_owned(),
-            })
+        record.apply_log(read, harness)
     }
 
     /// Locks a Session for `session.list` and `session.get`. They show the Step,
@@ -332,6 +340,7 @@ impl SessionManager {
         let mut record = entry.record.lock().await;
         if !record.history.applied || record.history.damage.is_some() {
             // The damage stays on the record for the caller to show.
+            // A caller that needs the events reads again and gets other errors.
             drop(self.events(&mut record).await);
         }
         record
@@ -342,14 +351,12 @@ impl SessionManager {
         &self,
         entry: &'a SessionEntry,
     ) -> Result<MutexGuard<'a, SessionRecord>, SessionError> {
-        let record = self.load(entry).await;
-        match record.history.damage() {
-            Some(damage) => Err(SessionError::DamagedHistory {
-                id: record.dto.id.clone(),
-                detail: damage.to_owned(),
-            }),
-            None => Ok(record),
+        let mut record = entry.record.lock().await;
+        // Without one good read, `latest_seq` can be behind the log.
+        if !record.history.applied || record.history.damage.is_some() {
+            self.events(&mut record).await?;
         }
+        Ok(record)
     }
 }
 
@@ -427,6 +434,26 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_read_that_is_not_damage_keeps_appends_open() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let notifications = Notifier::default();
+        let mut record = record(dir.path())?;
+        chunk(&mut record, &notifications);
+
+        let read = Err(std::io::Error::other("too many open files"));
+        assert!(matches!(
+            record.apply_log(read, None),
+            Err(SessionError::UnreadableHistory { .. })
+        ));
+        assert_eq!(record.history.damage(), None);
+
+        chunk(&mut record, &notifications);
+        let stored = record.store.read_events("sess-1")?;
+        assert_eq!(stored.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2]);
+        Ok(())
+    }
+
+    #[test]
     fn a_failed_append_loses_no_event_and_the_next_one_writes_all() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let notifications = Notifier::default();
@@ -454,9 +481,7 @@ mod tests {
         fs::remove_dir(&log)?;
         fs::rename(&aside, &log)?;
         assert_eq!(fs::read(&log)?, first);
-        let replay = record
-            .apply_log(record.store.read_events("sess-1"), None)
-            .unwrap_or_default();
+        let replay = record.apply_log(record.store.read_events("sess-1"), None)?;
         assert_eq!(replay.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2]);
 
         chunk(&mut record, &notifications);

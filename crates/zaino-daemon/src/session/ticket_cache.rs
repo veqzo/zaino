@@ -294,6 +294,7 @@ impl SessionManager {
             .store
             .save_meta(&meta)
             .map_err(|e| JsonRpcError::domain_error(e.to_string()))?;
+        record.writes.forget_saved_meta();
         record.observed = meta.observed;
         progress.github = github;
         record.dto.progress = Some(progress.clone());

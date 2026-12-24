@@ -90,6 +90,27 @@ On Linux with glibc, `serve` runs its own program again with
 ([arena.rs](crates/zaino-daemon/src/arena.rs)). Harnesses and Workspace
 scripts do not get this variable.
 
+## Session writes
+
+`events.jsonl` stays open while the Session is live. Harness updates that are
+ready together form one batch. The Daemon appends the batch with one write,
+then writes `meta.json` if needed, and only then notifies the Clients. So a
+killed Daemon keeps each event that a Client received. A power loss can lose
+the events of the open turn, because the log is synced only at the end of a
+turn and before a normal stop.
+
+`meta.json` is written on each state change, and when a value changes that the
+log cannot restore. Chunks change only the latest sequence and the update
+time. A read of the log restores both, so the file can be behind the log after
+a crash.
+
+A failed append removes its partial bytes. The events stay in memory, the
+Clients still get them and a replay includes them. The next append writes
+them. If the Daemon stops before an append succeeds, they are lost.
+
+Each notification is serialized once for all Clients
+([notify.rs](crates/zaino-daemon/src/notify.rs)).
+
 ## Usage limits
 
 The Daemon keeps each Harness's latest Usage observation in memory.

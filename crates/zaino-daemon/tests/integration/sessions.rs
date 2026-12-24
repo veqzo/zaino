@@ -1,3 +1,4 @@
+mod appends;
 mod completion;
 #[cfg(unix)]
 mod github;
@@ -105,7 +106,12 @@ impl SessionTestHarness {
     }
 
     async fn connect(&self) -> anyhow::Result<WsClient> {
-        let url = format!("ws://{}", self.handle.local_addr);
+        self.connect_to(self.handle.local_addr).await
+    }
+
+    /// Connects to a Daemon that uses the same token file at another address.
+    async fn connect_to(&self, addr: SocketAddr) -> anyhow::Result<WsClient> {
+        let url = format!("ws://{addr}");
         let mut req = url.into_client_request()?;
         let key = req
             .headers()

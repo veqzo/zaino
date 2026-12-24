@@ -107,3 +107,12 @@ Daemon used 9 MiB before the first open.
 Without the arena limit the last two rows were 103 and 238 MiB.
 The open turn exceeded its limit of 33 switches, and both binary sizes
 exceeded their limits. The command exited with status 1.
+
+## Turn writes in few appends
+
+Ticket #298, Linux x86_64, headless, 12 cores, load 1-minute average about 6.
+The open turn measured 0 CPU ms, 12 MiB, 7 threads and 0 switches. The turn
+limits for CPU, memory and threads follow these values. The fixture sends one
+chunk and then waits, so this scenario does not measure a streamed answer. The
+Daemon test `long_turn_replaces_the_metadata_only_for_state_changes` covers
+the writes of a streamed turn.

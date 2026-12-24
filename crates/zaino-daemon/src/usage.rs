@@ -10,7 +10,7 @@ use reqwest::header::{AUTHORIZATION, HeaderValue};
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
-use tokio::sync::{Mutex, RwLock, broadcast, watch};
+use tokio::sync::{Mutex, RwLock, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -34,7 +34,7 @@ pub(crate) struct UsageManager {
     http: Option<reqwest::Client>,
     snapshots: RwLock<HashMap<Harness, Observation>>,
     manual_read: Mutex<()>,
-    notifications: broadcast::Sender<JsonRpcNotification>,
+    notifications: crate::notify::Notifier,
     /// Number of connected Clients and running turns.
     demand: watch::Sender<usize>,
 }
@@ -56,10 +56,7 @@ struct Observation {
 }
 
 impl UsageManager {
-    pub(crate) fn new(
-        paths: DaemonPaths,
-        notifications: broadcast::Sender<JsonRpcNotification>,
-    ) -> Self {
+    pub(crate) fn new(paths: DaemonPaths, notifications: crate::notify::Notifier) -> Self {
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

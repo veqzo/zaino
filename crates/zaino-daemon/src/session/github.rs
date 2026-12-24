@@ -307,6 +307,11 @@ impl ReaderConfig {
         if let Some(bin) = &self.bin {
             command.env("PATH", bin);
         }
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         let mut child = command
             .args(["auth", "token", "--hostname", host])
             .stdin(Stdio::null())

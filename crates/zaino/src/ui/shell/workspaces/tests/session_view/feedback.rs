@@ -105,7 +105,7 @@ async fn offline_bar_stays_inside_the_rounded_panel(app: &mut TestAppContext) {
             ZainoShell::build(rt, fonts, page, cx)
         });
         shell.set_remotes(vec![("vps".into(), peer)], cx);
-        shell.connection = ConnectionState::Offline {
+        *shell.connection = ConnectionState::Offline {
             reason: "gone".into(),
         };
         cx.notify();

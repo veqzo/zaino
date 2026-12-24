@@ -6,6 +6,7 @@ pub(crate) mod orb;
 pub(crate) mod progress_pill;
 #[cfg(all(test, debug_assertions))]
 pub(crate) mod redraw_budget;
+pub(crate) mod relative_clock;
 mod scrollbar;
 pub(crate) mod segmented;
 pub mod shell;

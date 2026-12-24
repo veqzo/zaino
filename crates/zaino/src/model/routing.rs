@@ -158,7 +158,7 @@ pub struct ShellState {
     /// Number of available Skill package updates shown after an update check.
     pub update_count: Option<usize>,
     /// Current Sync row state (`DESIGN.md` §15.3).
-    pub sync: SyncBadge,
+    pub(crate) sync: super::shared::Shared<SyncBadge>,
     /// Reduce motion preference (`DESIGN.md` §5.1, §15.4).
     pub reduce_motion: bool,
 }

@@ -73,7 +73,7 @@ pub struct ZainoShell {
         std::collections::BTreeMap<String, gpui::Entity<crate::ui::sync_row::PulseRing>>,
     lineups: lineups::Lineups,
     usage: usage::UsageView,
-    connection: ConnectionState,
+    connection: crate::model::shared::Shared<ConnectionState>,
     client: Option<Arc<dyn DaemonClient>>,
     managed_daemon: Option<ManagedDaemonProcess>,
     ssh: Option<crate::daemon_client::ws::SshProcess>,
@@ -94,6 +94,7 @@ pub struct ZainoShell {
     retry_focus_pending: bool,
     mode_highlight: SlidingHighlight,
     sync: SyncViewModel,
+    clock: gpui::Entity<super::relative_clock::RelativeClock>,
     sync_pulse: gpui::Entity<PulseRing>,
     applied_scale: crate::model::settings::UiScale,
     settings_page: gpui::Entity<SettingsPage>,
@@ -167,6 +168,12 @@ impl ZainoShell {
             EffectiveConfigView::new(Arc::clone(&tokio_rt), fonts.clone(), reduce_motion, cx)
         });
         let pixel_wave = cx.new(|_| PixelWave::new());
+        let clock = cx.new(super::relative_clock::RelativeClock::new);
+        cx.observe(&clock, |shell, _, cx| {
+            shell.refresh_sync_state(cx);
+            cx.notify();
+        })
+        .detach();
         let mut shell = Self {
             tokio_rt,
             fonts,
@@ -184,7 +191,7 @@ impl ZainoShell {
             sidebar_pulses: std::collections::BTreeMap::new(),
             lineups: lineups::Lineups::new(cx),
             usage: usage::UsageView::default(),
-            connection: ConnectionState::Connecting,
+            connection: crate::model::shared::Shared::default(),
             client: None,
             managed_daemon: None,
             ssh: None,
@@ -209,6 +216,7 @@ impl ZainoShell {
                 cx.background_executor().now(),
             ),
             sync: SyncViewModel::new(),
+            clock,
             sync_pulse,
             applied_scale: crate::model::settings::UiScale::default(),
             settings_page,
@@ -226,6 +234,8 @@ impl ZainoShell {
             pixel_wave,
             wave_visibility: None,
         };
+        shell.publish_models(cx);
+        cx.observe_self(Self::publish_models).detach();
         let subscription = cx.subscribe(
             &shell.settings_page,
             |shell, _page, event, cx| match event {
@@ -376,12 +386,13 @@ impl ZainoShell {
         if self.state.route == NavRoute::SkillPackages {
             self.reload_skill_packages(cx);
         }
-        if self.state.route == NavRoute::Lineups || self.usage.supported {
+        if self.state.route == NavRoute::Lineups || self.usage.observed.is_some() {
             self.update_lineups(None, cx);
         }
         // `connect` takes ownership, so this consumes the last reference.
         self.settings_page
             .update(cx, |page, cx| page.connect(client, cx));
+        self.publish_models(cx);
     }
 
     fn listen_for_daemon_notifications(&self, cx: &mut Context<Self>) {
@@ -421,7 +432,10 @@ impl ZainoShell {
                                 return;
                             }
                             let was_connected = shell.connection.is_connected();
-                            shell.connection.apply_notification(&notification);
+                            if matches!(&notification, DaemonNotification::ConnectionClosed { .. })
+                            {
+                                shell.connection.apply_notification(&notification);
+                            }
                             if was_connected
                                 && shell.skill_packages.apply_notification(&notification)
                             {
@@ -463,7 +477,7 @@ impl ZainoShell {
                             }
                             if shell.connection.is_connected()
                                 && (shell.state.route == NavRoute::Lineups
-                                    || shell.usage.supported
+                                    || shell.usage.observed.is_some()
                                     || shell.creating_session())
                             {
                                 match &notification {
@@ -505,9 +519,19 @@ impl ZainoShell {
         .detach();
     }
 
+    fn publish_models(&mut self, cx: &mut Context<Self>) {
+        self.state.sync.publish(cx);
+        self.connection.publish(cx);
+        self.workspace_shell.model.publish(cx);
+        self.lineups.daemons.publish(cx);
+        self.usage.observed.publish(cx);
+    }
+
     fn refresh_sync_state(&mut self, cx: &mut Context<Self>) {
-        self.state.sync = self.sync.badge_at(cx.background_executor().now());
-        let syncing = matches!(self.state.sync, SyncBadge::Syncing);
+        self.state
+            .sync
+            .replace(self.sync.badge_at(cx.background_executor().now()));
+        let syncing = matches!(*self.state.sync, SyncBadge::Syncing);
         self.sync_pulse.update(cx, |pulse, cx| {
             pulse.configure(syncing, colors::SUCCESS, cx);
         });
@@ -883,7 +907,7 @@ impl ZainoShell {
         now: Instant,
     ) -> gpui::Div {
         let usage_notice = self.render_usage_notice(window, cx);
-        let content = match &self.connection {
+        let content = match &*self.connection {
             ConnectionState::Connecting | ConnectionState::Retrying => div()
                 .size_full()
                 .flex()
@@ -1155,6 +1179,8 @@ impl ZainoShell {
         if !self.show_github_tickets(cx) || !has_binding {
             return;
         }
+        self.clock
+            .update(cx, |clock, cx| clock.resume(cx.background_executor().now()));
         self.ticket_details
             .open(session_id, anchor, position, window, cx);
         cx.notify();
@@ -1334,6 +1360,7 @@ impl Render for ZainoShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::ui::count_render!(crate::ui::redraw_budget::View::Shell);
         if let Some(remote) = &self.selected_remote {
+            self.clock.update(cx, |clock, _| clock.hide());
             return div().size_full().child(remote.clone()).into_any_element();
         }
         // Keep shell shortcuts reachable at startup and after the focused control disappears.
@@ -1379,8 +1406,16 @@ impl Render for ZainoShell {
         }
         if self.wave_visibility.is_none() {
             let wave = self.pixel_wave.downgrade();
+            let owner = cx.weak_entity();
             self.wave_visibility = Some(window.observe_window_visibility(
                 move |visibility, _window, cx| {
+                    drop(owner.update(cx, |shell, cx| {
+                        if visibility.is_visible() {
+                            cx.notify();
+                        } else {
+                            shell.clock.update(cx, |clock, _| clock.hide());
+                        }
+                    }));
                     drop(wave.update(cx, |wave, cx| {
                         wave.set_visible(visibility.is_visible(), cx);
                     }));
@@ -1393,7 +1428,11 @@ impl Render for ZainoShell {
         });
 
         let now = cx.background_executor().now();
-
+        let now_ms = self.clock.read(cx).millis(now);
+        if matches!(*self.state.sync, SyncBadge::Clean { .. }) && !self.clock.read(cx).visible {
+            self.refresh_sync_state(cx);
+            self.state.sync.publish(cx);
+        }
         self.state.drift_count = self.files_view.read(cx).drift_count();
         let editor = self.settings_page.read(cx).editor();
         self.files_view.update(cx, |view, _| {
@@ -1466,8 +1505,19 @@ impl Render for ZainoShell {
         };
         let palette = self.render_palette(window, cx, now);
         let context_menu = self.render_context_menu(window, cx);
-        let ticket_details =
-            self.render_ticket_details_overlay(window, cx, crate::model::progress::now_epoch_ms());
+        let ticket_details = self.render_ticket_details_overlay(window, cx, now_ms);
+        let updated = ticket_details
+            .as_ref()
+            .and_then(|_| self.ticket_details.target())
+            .and_then(|(_, id, _, _)| self.workspace_shell.model.session(id))
+            .and_then(|session| session.progress.as_ref()?.github.last_updated_ms);
+        self.clock.update(cx, |clock, cx| {
+            if window_visible {
+                clock.show(now, self.sync.next_change(now), updated, cx);
+            } else {
+                clock.hide();
+            }
+        });
         let hold_delete_dialog = self
             .hold_delete_dialog
             .clone()

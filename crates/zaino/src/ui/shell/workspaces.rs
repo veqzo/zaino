@@ -40,7 +40,7 @@ const WORKSPACE_REFRESH: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(super) struct WorkspaceShell {
-    pub(super) model: Workspaces,
+    pub(super) model: crate::model::shared::Shared<Workspaces>,
     new_session: new_session::Draft,
     drawer: diff::Drawer,
     pub(super) collapsed: BTreeSet<String>,
@@ -170,10 +170,12 @@ impl ZainoShell {
                     None => Ok(Ok(TabLayout::default())),
                 };
                 if this
-                    .update(cx, |shell, _| {
+                    .update(cx, |shell, cx| {
                         let workspace = &mut shell.workspace_shell;
                         match restored {
-                            Ok(Ok(layout)) => workspace.model = Workspaces::with_layout(layout),
+                            Ok(Ok(layout)) => {
+                                workspace.model.replace(Workspaces::with_layout(layout));
+                            }
                             Ok(Err(err)) => {
                                 tracing::warn!(%err, "could not restore Workspace tabs");
                                 workspace.path = None;
@@ -181,6 +183,7 @@ impl ZainoShell {
                             Err(err) => tracing::warn!(%err, "Workspace tab reader stopped"),
                         }
                         workspace.loaded = true;
+                        workspace.model.publish(cx);
                     })
                     .is_err()
                 {
@@ -305,7 +308,7 @@ impl ZainoShell {
         &mut self,
         window: &Window,
         cx: &mut Context<Self>,
-        _now: Instant,
+        frame_time: Instant,
     ) -> Div {
         let content = div().flex_1().min_h(unit(0.0)).flex().flex_col();
         if !self.connection.is_connected() {
@@ -316,7 +319,7 @@ impl ZainoShell {
             .read(cx)
             .show_session_progress_in_sidebar();
         let animate = session::motion_enabled(window, cx);
-        let now_ms = crate::model::progress::now_epoch_ms();
+        let now_ms = self.clock.read(cx).millis(frame_time);
         let daemon_count = self.daemon_count;
         let daemon_label = self.daemon_label.clone();
         let now = cx.background_executor().now();
@@ -565,6 +568,13 @@ impl ZainoShell {
                             shown,
                             previous.as_deref(),
                             &self.fonts,
+                            &crate::ui::relative_clock::TicketTime(
+                                self.clock.clone(),
+                                session
+                                    .progress
+                                    .as_ref()
+                                    .and_then(|p| p.github.last_updated_ms),
+                            ),
                         ));
                     }
                     sessions = sessions.child(
@@ -1281,6 +1291,7 @@ fn sidebar_progress_line(
     shown: &str,
     previous: Option<&str>,
     fonts: &FontFamilies,
+    time: &crate::ui::relative_clock::TicketTime,
 ) -> Div {
     let line_selector = format!("session-row-progress-{id}");
     let mut row = div()
@@ -1319,7 +1330,7 @@ fn sidebar_progress_line(
                 .rounded_full()
                 .bg(colors::WARNING.to_hsla());
             if let Some(tooltip) = stale_tooltip {
-                dot = dot.tooltip(sync_tooltip(tooltip.clone().into()));
+                dot = dot.tooltip(time.tooltip(tooltip));
             }
             ticket = ticket.child(dot);
         }

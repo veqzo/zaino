@@ -4706,6 +4706,12 @@ async fn ticket_details_open_from_pill_and_selected_row_and_run_actions(app: &mu
     fixture.wait("ticket-details-bound-by-branch");
     fixture.wait("ticket-details-step-3/4 · Add a GPUI test");
     fixture.wait("ticket-details-last-updated-14 min ago");
+    fixture
+        .view
+        .background_executor()
+        .advance_clock(Duration::from_secs(61));
+    fixture.view.run_until_parked_with_frame();
+    fixture.wait("ticket-details-last-updated-15 min ago");
 
     fixture.click("ticket-details-refresh");
     fixture.wait_until("session.progress.refresh", |fixture| {

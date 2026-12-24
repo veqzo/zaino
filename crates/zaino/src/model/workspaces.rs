@@ -163,7 +163,7 @@ impl TabLayout {
     }
 }
 
-#[derive(Default, Eq, PartialEq)]
+#[derive(Clone, Default, Eq, PartialEq)]
 pub(crate) struct WorkspaceSnapshot {
     workspaces: Vec<OwnedByDaemon<WorkspaceDto>>,
     sessions: BTreeMap<SessionKey, OwnedByDaemon<SessionDto>>,
@@ -213,10 +213,10 @@ impl WorkspaceSnapshot {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct Workspaces {
     pub(crate) layout: TabLayout,
-    snapshot: WorkspaceSnapshot,
+    snapshot: std::sync::Arc<WorkspaceSnapshot>,
     loaded: bool,
 }
 
@@ -230,11 +230,11 @@ impl Workspaces {
 
     /// Reconcile persisted tabs only after both Daemon lists succeed.
     pub(crate) fn apply(&mut self, snapshot: WorkspaceSnapshot) -> bool {
-        if self.loaded && self.snapshot == snapshot {
+        if self.loaded && *self.snapshot == snapshot {
             return false;
         }
         self.loaded = true;
-        self.snapshot = snapshot;
+        self.snapshot = snapshot.into();
         let workspaces = &self.snapshot.workspaces;
         let sessions = &self.snapshot.sessions;
         self.layout.sets.retain(|id, set| {
@@ -286,7 +286,9 @@ impl Workspaces {
 
     pub(crate) fn refresh_session(&mut self, session: SessionDto) {
         let key = SessionKey::new(&session.id);
-        if let Some(current) = self.snapshot.sessions.get_mut(&key)
+        if let Some(current) = std::sync::Arc::make_mut(&mut self.snapshot)
+            .sessions
+            .get_mut(&key)
             && current.latest_seq <= session.latest_seq
         {
             current.value = session;
@@ -294,7 +296,9 @@ impl Workspaces {
     }
 
     pub(crate) fn remove_archived_session(&mut self, id: &str) {
-        self.snapshot.sessions.remove(&SessionKey::new(id));
+        std::sync::Arc::make_mut(&mut self.snapshot)
+            .sessions
+            .remove(&SessionKey::new(id));
         for set in self.layout.sets.values_mut() {
             set.remove_missing_sessions(&self.snapshot.sessions);
         }

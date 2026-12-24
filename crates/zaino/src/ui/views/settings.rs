@@ -240,13 +240,17 @@ impl SettingsPage {
     }
 
     fn build(rt: Arc<Runtime>, settings_path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+        let mut model = SettingsViewModel::new(ClientSettings::default());
+        model.client.publish(cx);
+        cx.observe_self(|page, cx| page.model.client.publish(cx))
+            .detach();
         Self {
             local: None,
             host_paths: None,
             connections: None,
             progress_subscriptions: Vec::new(),
             rt,
-            model: SettingsViewModel::new(ClientSettings::default()),
+            model,
             focus: SettingsFocus::new(cx),
             client: None,
             settings_path,
@@ -264,7 +268,7 @@ impl SettingsPage {
     }
 
     /// Returns the Reduce motion preference loaded from local Client settings.
-    pub const fn reduce_motion(&self) -> bool {
+    pub fn reduce_motion(&self) -> bool {
         self.model.reduce_motion()
     }
 
@@ -299,7 +303,7 @@ impl SettingsPage {
     }
 
     /// Returns whether sidebar Session rows show the Session Progress line.
-    pub const fn show_session_progress_in_sidebar(&self) -> bool {
+    pub fn show_session_progress_in_sidebar(&self) -> bool {
         self.model.show_session_progress_in_sidebar()
     }
 
@@ -604,7 +608,7 @@ impl SettingsPage {
         cx.notify();
     }
 
-    pub(crate) const fn ui_scale(&self) -> UiScale {
+    pub(crate) fn ui_scale(&self) -> UiScale {
         self.model.client_settings().ui_scale
     }
 

@@ -368,7 +368,7 @@ mod tests {
             window.update(cx, |shell, window, cx| {
                 assert!(shell.packages_focus.dialog_repo.is_focused(window));
                 shell.packages_close_dialog(cx);
-                shell.connection = ConnectionState::Offline {
+                *shell.connection = ConnectionState::Offline {
                     reason: "Disconnected".into(),
                 };
                 shell.retry_focus_pending = true;

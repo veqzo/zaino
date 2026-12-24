@@ -138,3 +138,11 @@ Time to the first window was not measured.
 With load 1-minute averages from 9 to 12, the Daemon read 8, 9 and 8 threads
 against a limit of 7. The unchanged and the new Daemon both had 7 threads
 2 s after the start and 5 threads 15 s after it, in three runs each.
+
+## Linux Client size with a display backend (#312)
+
+Commit 806a39b, Linux x86_64 release: the Client is 29,411,056 bytes. The
+old limit of 18,053,328 bytes came from a build without Wayland and X11,
+which opened no window. It was not a valid limit. The maintainer approved
+one new limit, equal to the measured size. The rule to never raise a limit
+stays in force.

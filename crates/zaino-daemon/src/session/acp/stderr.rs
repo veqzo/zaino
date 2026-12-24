@@ -121,7 +121,7 @@ async fn drain(mut pipe: impl AsyncRead + Unpin, known: &SecretMap, launch: &Sec
 }
 
 fn sanitize(text: &str, known: &SecretMap, launch: &SecretMap) -> String {
-    // Launch values come from the configuration, so each of them stays private.
+    // Launch values come from the configuration, so their names do not matter.
     if known.contains_private_value_line_in(text)
         || launch.contains_value_line_in(text)
         || is_secret_key_name(text)
@@ -181,6 +181,22 @@ mod tests {
         assert_eq!(
             drain(input.as_bytes(), &known, &launch).await,
             "\nat C:\\\\app\\\\main.js:1:1\n[redacted]\n[redacted]"
+        );
+    }
+
+    #[tokio::test]
+    async fn short_values_do_not_hide_ordinary_lines() {
+        let mut known = SecretMap::new();
+        known.insert_env("COREPACK_ENABLE_AUTO_PIN".into(), "0".into());
+        known.insert_dotenv("PORT".into(), "80".into());
+        let launch = SecretMap::from_map(BTreeMap::from([
+            ("DEBUG".to_owned(), "1".to_owned()),
+            ("PLAIN".to_owned(), "s3cr3t".to_owned()),
+        ]));
+        let input = "port 8080 step 1\nxs3cr3tx\n-p s3cr3t";
+        assert_eq!(
+            drain(input.as_bytes(), &known, &launch).await,
+            "\nport 8080 step 1\nxs3cr3tx\n[redacted]"
         );
     }
 }

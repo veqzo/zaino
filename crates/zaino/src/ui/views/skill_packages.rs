@@ -15,7 +15,7 @@ use crate::theme::{colors, layout, tabular_figures, unit};
 use crate::ui::KeyboardControl as _;
 use crate::ui::components::{Button, Dialog, button, surface};
 use crate::ui::shell::ZainoShell;
-use crate::ui::text_input::local_text_field;
+use crate::ui::text_input::text_field;
 
 const COLUMN_MAX_WIDTH: f32 = 900.0;
 const DIALOG_WIDTH: f32 = 460.0;
@@ -739,14 +739,11 @@ fn render_text_field(
             this.packages_dialog_key(field, event, window, cx);
         }));
     let shell_entity = cx.entity();
-    let input = local_text_field(
+    let input = text_field(
         input,
         value,
         placeholder,
         focus_handle,
-        window,
-        cx,
-        move |cx| gpui::App::notify(cx, view_id),
         move |text, _, cx| {
             let text = text.to_owned();
             shell_entity.update(cx, |shell, cx| {

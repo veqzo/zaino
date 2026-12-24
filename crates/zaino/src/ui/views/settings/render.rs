@@ -427,7 +427,6 @@ impl SettingsPage {
                     "Add a git repository…",
                     SettingsField::WorkspacePath,
                     &self.focus,
-                    window,
                     cx,
                 ))
                 .child(
@@ -658,14 +657,13 @@ impl SettingsPage {
         card("Rust Token Killer").child(row)
     }
 
-    fn render_machine_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_machine_card(&self, _: &mut Window, cx: &mut Context<Self>) -> Div {
         card("Machine").child(self.edit_row(
             "settings-machine",
             "Machine name",
             self.model.machine(),
             "workstation",
             SettingsField::Machine,
-            window,
             cx,
         ))
     }
@@ -683,7 +681,6 @@ impl SettingsPage {
                 self.model.remote(),
                 "git@example.com:zaino.git",
                 SettingsField::Remote,
-                window,
                 cx,
             ))
             .child(read_only_row("Branch", branch))
@@ -760,7 +757,6 @@ impl SettingsPage {
                     "Add a search root…",
                     SettingsField::SearchRoot,
                     &self.focus,
-                    window,
                     cx,
                 ))
                 .child(
@@ -800,7 +796,6 @@ impl SettingsPage {
                     self.model.custom_template(),
                     "{path}:{line}",
                     SettingsField::CustomTemplate,
-                    window,
                     cx,
                 ))
                 .child(self.edit_row(
@@ -809,7 +804,6 @@ impl SettingsPage {
                     &self.model.client_settings().custom_remote_template,
                     "editor {host} {path}:{line}",
                     SettingsField::RemoteTemplate,
-                    window,
                     cx,
                 ));
         }
@@ -946,10 +940,6 @@ impl SettingsPage {
             )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "text field helper groups id, value, placeholder, field kind, focus handle, and render context"
-    )]
     fn edit_row(
         &self,
         id: &'static str,
@@ -957,7 +947,6 @@ impl SettingsPage {
         value: &str,
         placeholder: &'static str,
         field: SettingsField,
-        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         div()
@@ -970,15 +959,7 @@ impl SettingsPage {
                     .text_color(colors::TEXT_MUTED.to_hsla())
                     .child(label),
             )
-            .child(text_field(
-                id,
-                value,
-                placeholder,
-                field,
-                &self.focus,
-                window,
-                cx,
-            ))
+            .child(text_field(id, value, placeholder, field, &self.focus, cx))
     }
 }
 
@@ -1199,7 +1180,6 @@ fn text_field(
     placeholder: &'static str,
     field: SettingsField,
     focus: &super::SettingsFocus,
-    window: &Window,
     cx: &mut Context<SettingsPage>,
 ) -> impl IntoElement {
     let focus = focus.handle(field);
@@ -1222,8 +1202,6 @@ fn text_field(
         value,
         placeholder,
         focus,
-        window,
-        cx,
         cx.listener(move |view, text: &str, _, cx| view.set_text(field, text.to_owned(), cx)),
     )
 }

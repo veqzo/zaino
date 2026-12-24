@@ -4,7 +4,7 @@ use gpui::{
 };
 use std::ops::Range;
 
-use super::{Editor, Selection, colors};
+use super::{Editor, colors};
 
 use crate::theme::unit;
 
@@ -20,6 +20,7 @@ pub(super) fn height(text: &str) -> gpui::Rems {
 
 pub(super) struct Multiline {
     line_height: Pixels,
+    rem_size: Pixels,
     lines: Vec<Line>,
     pub(super) bounds: Bounds<Pixels>,
     text: SharedString,
@@ -88,6 +89,7 @@ impl Multiline {
         }
         let mut layout = Self {
             line_height,
+            rem_size: window.rem_size(),
             lines,
             bounds,
             text,
@@ -231,20 +233,12 @@ impl Multiline {
         }
     }
 
-    pub(super) fn paint_caret(&self, selection: Selection, window: &mut Window) {
-        if selection.anchor == selection.head {
-            let caret = self.position(selection.head);
-            window.paint_quad(fill(
-                Bounds::from_corners(
-                    caret + point(px(0.0), unit(2.).to_pixels(window.rem_size())),
-                    caret
-                        + point(
-                            px(1.0),
-                            self.line_height - unit(2.).to_pixels(window.rem_size()),
-                        ),
-                ),
-                colors::TEXT.to_hsla(),
-            ));
-        }
+    pub(super) fn caret_bounds(&self, head: usize) -> Bounds<Pixels> {
+        let caret = self.position(head);
+        let inset = unit(2.).to_pixels(self.rem_size);
+        Bounds::from_corners(
+            caret + point(px(0.0), inset),
+            caret + point(px(1.0), self.line_height - inset),
+        )
     }
 }

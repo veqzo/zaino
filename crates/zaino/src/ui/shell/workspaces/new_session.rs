@@ -803,8 +803,6 @@ impl ZainoShell {
                     &draft.model,
                     "Model ID (empty for Lineup default)",
                     &focus,
-                    window,
-                    cx,
                     move |text, _, cx| {
                         drop(shell.update(cx, |shell, cx| {
                             let draft = &mut shell.workspace_shell.new_session;

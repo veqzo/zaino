@@ -150,14 +150,14 @@ impl ZainoShell {
     }
     pub(super) fn render_pin(
         &self,
-        window: &Window,
-        cx: &mut Context<Self>,
+        _: &Window,
+        cx: &Context<Self>,
     ) -> Option<crate::ui::components::Dialog> {
         let d = self.pin_dialog.as_ref()?;
         crate::ui::count_render!(crate::ui::redraw_budget::View::PinDialog);
         let shell_entity = cx.entity();
         let view_id = self.pin_view.entity_id();
-        let field = crate::ui::text_input::local_text_field(
+        let field = crate::ui::text_input::text_field(
             div()
                 .id("ticket-pin-input")
                 .debug_selector(|| "ticket-pin-input".into())
@@ -173,9 +173,6 @@ impl ZainoShell {
             &d.input,
             "#42, owner/repo#42 or issue URL",
             &d.focus,
-            window,
-            cx,
-            move |cx| gpui::App::notify(cx, view_id),
             move |text, _, cx| {
                 let text = text.to_owned();
                 shell_entity.update(cx, |shell, _| {

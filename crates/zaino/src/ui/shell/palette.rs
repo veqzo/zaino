@@ -13,7 +13,7 @@ use super::workspaces::session_title;
 use crate::model::{AgentConfigMode, SidebarItem};
 use crate::motion::Tween;
 use crate::theme::colors;
-use crate::ui::text_input::{is_text_keystroke, local_text_field};
+use crate::ui::text_input::{is_text_keystroke, text_field};
 
 const MAX_RESULTS: usize = 7;
 const PALETTE_WIDTH: f32 = 540.0;
@@ -352,7 +352,7 @@ impl ZainoShell {
         };
         let shell_entity = cx.entity();
         let view_id = self.palette_view.entity_id();
-        let input = local_text_field(
+        let input = text_field(
             div()
                 .id("palette-input")
                 .debug_selector(|| "palette-input".into())
@@ -369,9 +369,6 @@ impl ZainoShell {
             &self.palette.query,
             "Type a command or search sessions…",
             &self.palette.focus,
-            window,
-            cx,
-            move |cx| gpui::App::notify(cx, view_id),
             move |text, _, cx| {
                 let text = text.to_owned();
                 shell_entity.update(cx, |shell, _| {

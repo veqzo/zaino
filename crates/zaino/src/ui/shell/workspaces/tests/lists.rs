@@ -137,3 +137,27 @@ async fn an_older_daemon_is_asked_every_two_seconds(app: &mut TestAppContext) {
     assert!(fixture.client.list_calls() >= 10);
     assert!(fixture.view.drawn_bounds(row).is_some());
 }
+
+#[gpui::test]
+async fn an_announced_change_reaches_an_open_palette(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app, true).await.unwrap();
+    fixture
+        .view
+        .simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-k"
+        } else {
+            "ctrl-k"
+        });
+    fixture.settle();
+    fixture.view.simulate_input("From another");
+    // The open motion draws the palette on each frame. Let it end.
+    fixture.run(2);
+    assert!(fixture.view.drawn_bounds("palette-item-0").is_none());
+
+    fixture.create_elsewhere().await.unwrap();
+    fixture
+        .client
+        .emit_notification(DaemonNotification::ListsChanged);
+    fixture.wait_calls(5);
+    assert!(fixture.view.drawn_bounds("palette-item-0").is_some());
+}

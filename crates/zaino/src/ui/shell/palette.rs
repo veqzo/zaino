@@ -3,9 +3,9 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    BoxShadow, Context, FocusHandle, Hsla, InteractiveElement as _, Keystroke, MouseButton,
-    ParentElement as _, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, point,
-    px,
+    BoxShadow, Context, EntityId, FocusHandle, Hsla, InteractiveElement as _, IntoElement,
+    Keystroke, MouseButton, ParentElement as _, Render, Stateful, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, Window, div, point, px,
 };
 
 use super::ZainoShell;
@@ -13,7 +13,7 @@ use super::workspaces::session_title;
 use crate::model::{AgentConfigMode, SidebarItem};
 use crate::motion::Tween;
 use crate::theme::colors;
-use crate::ui::text_input::{is_text_keystroke, text_field};
+use crate::ui::text_input::{is_text_keystroke, local_text_field};
 
 const MAX_RESULTS: usize = 7;
 const PALETTE_WIDTH: f32 = 540.0;
@@ -51,6 +51,29 @@ pub(super) struct CommandPalette {
     focus_pending: bool,
     rise: Tween,
     scrim: Tween,
+    view: Option<EntityId>,
+}
+
+pub(super) struct PaletteView {
+    owner: WeakEntity<ZainoShell>,
+}
+
+impl PaletteView {
+    pub(super) fn new(owner: WeakEntity<ZainoShell>) -> Self {
+        Self { owner }
+    }
+}
+
+impl Render for PaletteView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = cx.background_executor().now();
+        let overlay = self
+            .owner
+            .update(cx, |shell, cx| shell.render_palette(window, cx, now))
+            .ok()
+            .flatten();
+        div().relative().size_full().children(overlay)
+    }
 }
 
 impl CommandPalette {
@@ -64,6 +87,25 @@ impl CommandPalette {
             focus_pending: false,
             rise: Tween::settled(1.0, RISE_DURATION, reduce_motion),
             scrim: Tween::settled(1.0, SCRIM_DURATION, reduce_motion),
+            view: None,
+        }
+    }
+
+    pub(super) fn set_view(&mut self, view: EntityId) {
+        self.view = Some(view);
+    }
+
+    fn notify(&self, cx: &mut Context<ZainoShell>) {
+        if let Some(view) = self.view {
+            gpui::App::notify(cx, view);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn notify_if_open(&self, cx: &mut Context<ZainoShell>) {
+        if self.open {
+            self.notify(cx);
         }
     }
 
@@ -88,7 +130,7 @@ impl CommandPalette {
         self.scrim = Tween::settled(0.0, SCRIM_DURATION, reduce_motion);
         self.scrim.retarget_at(1.0, now);
         window.focus(&self.focus, cx);
-        cx.notify();
+        self.notify(cx);
     }
 
     pub(super) fn close(
@@ -112,7 +154,7 @@ impl CommandPalette {
         } else {
             window.focus(root_focus, cx);
         }
-        cx.notify();
+        self.notify(cx);
     }
 }
 
@@ -123,7 +165,7 @@ impl ZainoShell {
             self.palette.close(window, &root, cx);
         } else {
             self.context_menu.close(window, cx);
-            self.palette.open(self.state.reduce_motion, window, cx);
+            self.palette.open(cx.reduce_motion(), window, cx);
         }
     }
 
@@ -151,7 +193,7 @@ impl ZainoShell {
                     } else {
                         self.palette.selected - 1
                     };
-                    cx.notify();
+                    self.palette.notify(cx);
                 }
                 cx.stop_propagation();
                 true
@@ -159,7 +201,7 @@ impl ZainoShell {
             "down" => {
                 if !entries.is_empty() {
                     self.palette.selected = (self.palette.selected + 1) % entries.len();
-                    cx.notify();
+                    self.palette.notify(cx);
                 }
                 cx.stop_propagation();
                 true
@@ -284,16 +326,17 @@ impl ZainoShell {
         if !self.palette.is_open() {
             return None;
         }
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Palette);
         if self.palette.focus_pending {
             self.palette.focus_pending = false;
             cx.on_next_frame(window, |shell, window, cx| {
                 if shell.palette.is_open() {
                     window.focus(&shell.palette.focus, cx);
-                    cx.notify();
+                    shell.palette.notify(cx);
                 }
             });
         }
-        self.palette.set_reduce_motion(self.state.reduce_motion);
+        self.palette.set_reduce_motion(cx.reduce_motion());
         let rise_progress = self.palette.rise.value_at(now);
         let scrim_progress = self.palette.scrim.value_at(now);
         if self.palette.rise.active_at(now) || self.palette.scrim.active_at(now) {
@@ -307,7 +350,9 @@ impl ZainoShell {
         } else {
             self.palette.selected.min(entries.len() - 1)
         };
-        let input = text_field(
+        let shell_entity = cx.entity();
+        let view_id = self.palette_view.entity_id();
+        let input = local_text_field(
             div()
                 .id("palette-input")
                 .debug_selector(|| "palette-input".into())
@@ -326,11 +371,15 @@ impl ZainoShell {
             &self.palette.focus,
             window,
             cx,
-            cx.listener(|shell, text: &str, _, cx| {
-                text.clone_into(&mut shell.palette.query);
-                shell.palette.selected = 0;
-                cx.notify();
-            }),
+            move |cx| gpui::App::notify(cx, view_id),
+            move |text, _, cx| {
+                let text = text.to_owned();
+                shell_entity.update(cx, |shell, _| {
+                    text.clone_into(&mut shell.palette.query);
+                    shell.palette.selected = 0;
+                });
+                gpui::App::notify(cx, view_id);
+            },
         );
 
         let mut list = div()

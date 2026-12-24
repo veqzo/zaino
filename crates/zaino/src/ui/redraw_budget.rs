@@ -33,11 +33,19 @@ pub(crate) enum View {
     PulseRing,
     PixelWave,
     PixelBar,
+    Palette,
+    ContextMenu,
+    Toast,
+    Island,
+    TicketDetails,
+    PinDialog,
+    SyncPopover,
+    PackageDialog,
     HoldDelete,
 }
 
 impl View {
-    pub(crate) const ALL: [Self; 21] = [
+    pub(crate) const ALL: [Self; 29] = [
         Self::Shell,
         Self::Sidebar,
         Self::TabBar,
@@ -58,6 +66,14 @@ impl View {
         Self::PulseRing,
         Self::PixelWave,
         Self::PixelBar,
+        Self::Palette,
+        Self::ContextMenu,
+        Self::Toast,
+        Self::Island,
+        Self::TicketDetails,
+        Self::PinDialog,
+        Self::SyncPopover,
+        Self::PackageDialog,
         Self::HoldDelete,
     ];
 
@@ -83,6 +99,14 @@ impl View {
             Self::PulseRing => "pulse ring",
             Self::PixelWave => "pixel wave",
             Self::PixelBar => "pixel bar",
+            Self::Palette => "palette",
+            Self::ContextMenu => "context menu",
+            Self::Toast => "toast",
+            Self::Island => "island",
+            Self::TicketDetails => "ticket details",
+            Self::PinDialog => "pin dialog",
+            Self::SyncPopover => "sync popover",
+            Self::PackageDialog => "package dialog",
             Self::HoldDelete => "hold delete",
         }
     }

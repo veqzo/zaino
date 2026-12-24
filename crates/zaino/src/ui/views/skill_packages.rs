@@ -1,5 +1,6 @@
 //! Skill packages page and Add package dialog (`DESIGN.md` §15.2).
 
+use gpui::EntityId;
 use gpui::{
     Context, Div, FocusHandle, InteractiveElement as _, KeyDownEvent, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div,
@@ -14,7 +15,7 @@ use crate::theme::{colors, layout, tabular_figures, unit};
 use crate::ui::KeyboardControl as _;
 use crate::ui::components::{Button, Dialog, button, surface};
 use crate::ui::shell::ZainoShell;
-use crate::ui::text_input::text_field;
+use crate::ui::text_input::local_text_field;
 
 const COLUMN_MAX_WIDTH: f32 = 900.0;
 const DIALOG_WIDTH: f32 = 460.0;
@@ -492,6 +493,7 @@ pub(crate) fn render_add_dialog(
     view_model: &SkillPackagesViewModel,
     fonts: &FontFamilies,
     focus: &SkillPackagesFocus,
+    view_id: EntityId,
     window: &mut Window,
     cx: &mut Context<ZainoShell>,
 ) -> Option<Dialog> {
@@ -515,6 +517,7 @@ pub(crate) fn render_add_dialog(
             &dialog.repo,
             DialogField::Repo,
             &focus.dialog_repo,
+            view_id,
             window,
             fonts,
             cx,
@@ -525,6 +528,7 @@ pub(crate) fn render_add_dialog(
             &dialog.git_ref,
             DialogField::GitRef,
             &focus.dialog_ref,
+            view_id,
             window,
             fonts,
             cx,
@@ -702,6 +706,7 @@ fn render_text_field(
     value: &str,
     field: DialogField,
     focus_handle: &FocusHandle,
+    view_id: EntityId,
     window: &Window,
     fonts: &FontFamilies,
     cx: &mut Context<ZainoShell>,
@@ -733,16 +738,22 @@ fn render_text_field(
         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
             this.packages_dialog_key(field, event, window, cx);
         }));
-    let input = text_field(
+    let shell_entity = cx.entity();
+    let input = local_text_field(
         input,
         value,
         placeholder,
         focus_handle,
         window,
         cx,
-        cx.listener(move |this, text: &str, _, cx| {
-            this.packages_set_text(field, text.to_owned(), cx);
-        }),
+        move |cx| gpui::App::notify(cx, view_id),
+        move |text, _, cx| {
+            let text = text.to_owned();
+            shell_entity.update(cx, |shell, cx| {
+                shell.packages_set_text(field, text, cx);
+            });
+            gpui::App::notify(cx, view_id);
+        },
     );
     div()
         .flex()

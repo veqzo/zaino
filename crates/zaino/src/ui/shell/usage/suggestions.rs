@@ -166,7 +166,9 @@ impl Render for UsageNotice {
                     button.on_click(cx.listener(move |_, _, _, cx| {
                         if let Some(shell) = dismiss_shell.upgrade() {
                             shell.update(cx, |shell, cx| {
-                                shell.dismiss_suggestion(&dismiss_key);
+                                if shell.dismiss_suggestion(&dismiss_key) {
+                                    shell.notify_toast(cx);
+                                }
                                 cx.notify();
                             });
                         }
@@ -342,16 +344,18 @@ impl ZainoShell {
         )
     }
 
-    fn clear_suggestion(&mut self) {
+    fn clear_suggestion(&mut self) -> bool {
         if let Some(previous) = self.usage.suggestion.take()
             && previous.sequence == self.ui_toast_seq
         {
             self.ui_toast = None;
+            return true;
         }
+        false
     }
 
-    fn dismiss_suggestion(&mut self, key: &NoticeKey) {
-        self.clear_suggestion();
+    fn dismiss_suggestion(&mut self, key: &NoticeKey) -> bool {
+        let cleared = self.clear_suggestion();
         // Keep only the latest dismissal for each window and event kind.
         self.usage.dismissed.retain(|old| {
             old.lineup != key.lineup
@@ -361,13 +365,16 @@ impl ZainoShell {
                 || old.limited != key.limited
         });
         self.usage.dismissed.push(key.clone());
+        cleared
     }
 
     fn confirm_suggestion(&mut self, key: &NoticeKey, id: &str, cx: &mut Context<Self>) {
         if self.lineups.busy() {
             return;
         }
-        self.clear_suggestion();
+        if self.clear_suggestion() {
+            self.notify_toast(cx);
+        }
         if !key.returning {
             self.usage.last_switch = Some(LastSwitch {
                 from: key.clone(),
@@ -383,7 +390,9 @@ impl ZainoShell {
             target: Some((target, name)),
         }) = self.usage.notice(&self.lineups)
         else {
-            self.clear_suggestion();
+            if self.clear_suggestion() {
+                self.notify_toast(cx);
+            }
             return;
         };
         // Remember the event after auto-hide so polling cannot reopen the same toast.
@@ -442,7 +451,9 @@ impl ZainoShell {
             .child(
                 toast_button("suggestion-dismiss", "Not now").on_click(cx.listener(
                     move |shell, _, _, cx| {
-                        shell.dismiss_suggestion(&dismiss);
+                        if shell.dismiss_suggestion(&dismiss) {
+                            shell.notify_toast(cx);
+                        }
                         cx.notify();
                     },
                 )),

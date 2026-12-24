@@ -31,6 +31,7 @@ mod diff;
 mod new_session;
 pub(super) mod session;
 pub(super) use diff::RightPanel;
+pub(in crate::ui::shell) use session::island::IslandView;
 
 const TAB_WIDTH: f32 = 160.0;
 const TAB_INSET: f32 = 16.0;

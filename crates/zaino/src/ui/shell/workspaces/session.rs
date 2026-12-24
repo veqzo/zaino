@@ -14,7 +14,7 @@ use zaino_protocol::{
 };
 
 mod composer;
-mod island;
+pub(super) mod island;
 mod motion;
 mod timeline;
 mod views;
@@ -208,6 +208,8 @@ impl ZainoShell {
                     Ok(Err(err)) => shell.show_toast(err.to_string(), true, cx),
                     Err(err) => shell.show_toast(err.to_string(), true, cx),
                 }
+                shell.notify_island(cx);
+                shell.notify_ticket_details(cx);
                 cx.notify();
             }));
         })
@@ -254,6 +256,10 @@ impl ZainoShell {
         } else {
             self.flush_session_events(cx);
             self.session_event(event, cx);
+            self.notify_island(cx);
+            self.notify_ticket_details(cx);
+            self.palette.notify_if_open(cx);
+            self.context_menu.notify_if_open(cx);
             cx.notify();
         }
     }
@@ -500,6 +506,7 @@ impl ZainoShell {
                             for event in batch {
                                 let _moment = timeline.ingest(event);
                             }
+                            shell.notify_island(cx);
                             cx.notify();
                             true
                         });
@@ -559,6 +566,7 @@ impl ZainoShell {
                 if newly_subscribed {
                     shell.report_shown_sessions();
                 }
+                shell.notify_island(cx);
                 cx.notify();
             }));
         })
@@ -594,6 +602,8 @@ impl ZainoShell {
                     Ok(Err(err)) => shell.show_toast(err.to_string(), true, cx),
                     Err(err) => shell.show_toast(err.to_string(), true, cx),
                 }
+                shell.notify_island(cx);
+                shell.notify_ticket_details(cx);
                 cx.notify();
             }));
         })

@@ -1,8 +1,9 @@
 //! Session context menu (`DESIGN.md` §11, §5.2).
 
 use gpui::{
-    ClipboardItem, Context, FocusHandle, InteractiveElement as _, MouseButton, ParentElement as _,
-    Pixels, Point, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
+    ClipboardItem, Context, EntityId, FocusHandle, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Pixels, Point, Render, Stateful,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, point, px,
 };
 
 use super::ZainoShell;
@@ -106,9 +107,49 @@ struct OpenMenu {
 #[derive(Default)]
 pub(super) struct SessionContextMenu {
     open: Option<OpenMenu>,
+    view: Option<EntityId>,
+}
+
+pub(super) struct ContextMenuView {
+    owner: WeakEntity<ZainoShell>,
+}
+
+impl ContextMenuView {
+    pub(super) fn new(owner: WeakEntity<ZainoShell>) -> Self {
+        Self { owner }
+    }
+}
+
+impl Render for ContextMenuView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let overlay = self
+            .owner
+            .update(cx, |shell, cx| shell.render_context_menu(window, cx))
+            .ok()
+            .flatten();
+        div().relative().size_full().children(overlay)
+    }
 }
 
 impl SessionContextMenu {
+    pub(super) fn set_view(&mut self, view: EntityId) {
+        self.view = Some(view);
+    }
+
+    fn notify(&self, cx: &mut Context<ZainoShell>) {
+        if let Some(view) = self.view {
+            gpui::App::notify(cx, view);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn notify_if_open(&self, cx: &mut Context<ZainoShell>) {
+        if self.open.is_some() {
+            self.notify(cx);
+        }
+    }
+
     pub(super) fn target(&self) -> Option<&str> {
         self.open.as_ref().map(|menu| menu.session_id.as_str())
     }
@@ -120,6 +161,8 @@ impl SessionContextMenu {
         if let Some(focus) = menu.return_focus {
             window.focus(&focus, cx);
         }
+        self.notify(cx);
+        // The target row changes its highlight in the Sidebar.
         cx.notify();
     }
 }
@@ -163,6 +206,7 @@ impl ZainoShell {
             return_focus,
         });
         window.focus(&focus, cx);
+        self.context_menu.notify(cx);
         cx.notify();
     }
 
@@ -187,12 +231,12 @@ impl ZainoShell {
                 } else {
                     menu.selected - 1
                 };
-                cx.notify();
+                self.context_menu.notify(cx);
                 true
             }
             "down" => {
                 menu.selected = (menu.selected + 1) % count;
-                cx.notify();
+                self.context_menu.notify(cx);
                 true
             }
             "enter" => {
@@ -253,11 +297,12 @@ impl ZainoShell {
 
     pub(super) fn render_context_menu(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<gpui::Div>> {
         let show_tickets = self.show_github_tickets(cx);
         let menu = self.context_menu.open.as_mut()?;
+        crate::ui::count_render!(crate::ui::redraw_budget::View::ContextMenu);
         if !show_tickets {
             menu.actions.truncate(ContextAction::ALL.len());
             menu.selected = menu.selected.min(menu.actions.len() - 1);

@@ -86,6 +86,7 @@ pub struct MockDaemonClient {
     status: Mutex<DaemonStatusResult>,
     config_entries: Mutex<ConfigListResult>,
     config_contents: Mutex<HashMap<String, String>>,
+    pub(crate) pending: Mutex<Vec<zaino_protocol::PendingApproval>>,
     adopt_calls: Mutex<Vec<ConfigAdoptParams>>,
     adopt_into_source_calls: Mutex<Vec<ConfigAdoptParams>>,
     regenerate_calls: Mutex<Vec<ConfigRegenerateParams>>,
@@ -169,6 +170,7 @@ impl MockDaemonClient {
                 entries: Vec::new(),
             }),
             config_contents: Mutex::new(HashMap::new()),
+            pending: Mutex::default(),
             adopt_calls: Mutex::new(Vec::new()),
             adopt_into_source_calls: Mutex::new(Vec::new()),
             regenerate_calls: Mutex::new(Vec::new()),
@@ -1364,11 +1366,24 @@ impl DaemonClient for MockDaemonClient {
         Box::pin(async move { Ok(self.lineups.lock().expect("mock lock").clone()) })
     }
 
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     fn approve(&self, ids: Vec<String>) -> ClientFuture<'_, zaino_protocol::ConfigApproveResult> {
         Box::pin(async move {
+            let mut pending = self.pending.lock().expect("mock lock");
+            if ids
+                .iter()
+                .any(|id| !pending.iter().any(|entry| &entry.id == id))
+            {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: "Unknown approval".into(),
+                    data: None,
+                });
+            }
+            pending.retain(|entry| !ids.contains(&entry.id));
             Ok(zaino_protocol::ConfigApproveResult {
                 approved: ids.len(),
-                pending_approvals: Vec::new(),
+                pending_approvals: pending.clone(),
             })
         })
     }

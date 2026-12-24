@@ -509,25 +509,6 @@ impl ZainoShell {
         window.focus(&self.usage_pin_trigger, cx);
         cx.notify();
     }
-
-    pub(crate) fn render_usage_sidebar(
-        &mut self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-        _now: Instant,
-    ) -> Option<Div> {
-        if self.usage.observed.is_none() {
-            return None;
-        }
-        let height = sidebar_height_design(&self.usage);
-        Some(
-            div().w_full().flex_shrink_0().h(unit(height)).child(
-                self.usage_sidebar
-                    .clone()
-                    .cached(gpui::StyleRefinement::default().size_full()),
-            ),
-        )
-    }
 }
 
 impl Render for UsageSidebar {

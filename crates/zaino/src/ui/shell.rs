@@ -482,8 +482,9 @@ impl ZainoShell {
             shell.workspace_shell.model.entity.clone(),
             shell.usage.observed.entity.clone(),
         ) {
+            let usage_view = shell.usage_sidebar.clone().into();
             shell.sidebar.update(cx, |sidebar, cx| {
-                sidebar.attach_models(&sidebar_model, &workspaces, &usage_observed, cx);
+                sidebar.attach_models(&sidebar_model, &workspaces, &usage_observed, usage_view, cx);
             });
         }
         let files_view = shell.files_view.clone();
@@ -983,6 +984,11 @@ impl ZainoShell {
             sync: (*self.state.sync).clone(),
             context_menu_target: self.context_menu_view.read(cx).target().map(str::to_owned),
             usage_controls: self.usage.sidebar_controls(),
+            usage_height: self
+                .usage
+                .observed
+                .is_some()
+                .then(|| usage::sidebar_height_design(&self.usage)),
         };
         self.sidebar_model.replace(model);
         self.sidebar_model.publish(cx);

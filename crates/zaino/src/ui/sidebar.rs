@@ -61,7 +61,7 @@ const RING_OUTSET: f32 = (RING_MAX_DIAMETER - DOT_DIAMETER) / 2.0;
     clippy::struct_excessive_bools,
     reason = "the Sidebar draws independent connection, tab and setting flags"
 )]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SidebarModel {
     pub(crate) route: NavRoute,
     pub(crate) drift_hint: Option<String>,
@@ -76,6 +76,8 @@ pub(crate) struct SidebarModel {
     pub(crate) sync: SyncBadge,
     pub(crate) context_menu_target: Option<String>,
     pub(crate) usage_controls: (usize, BTreeSet<HarnessKind>, bool),
+    /// Height of the usage view. `None` while there is no usage to show.
+    pub(crate) usage_height: Option<f32>,
 }
 
 /// Focus handles for keyboard navigation (`↑` / `↓` / `Enter` / `Esc`) across sidebar rows.
@@ -146,6 +148,7 @@ pub(crate) struct Sidebar {
     pulse_slots: BTreeMap<String, AnimationSlot>,
     model: Option<Entity<Arc<SidebarModel>>>,
     workspaces: Option<Entity<Arc<Workspaces>>>,
+    usage_view: Option<gpui::AnyView>,
     observations: Vec<Subscription>,
     session_focus: BTreeMap<String, FocusHandle>,
     group_motion: BTreeMap<String, Tween>,
@@ -177,6 +180,7 @@ impl Sidebar {
             sync_pulse,
             model: None,
             workspaces: None,
+            usage_view: None,
             observations: Vec::new(),
             session_focus: BTreeMap::new(),
             group_motion: BTreeMap::new(),
@@ -191,10 +195,12 @@ impl Sidebar {
         model: &Entity<Arc<SidebarModel>>,
         workspaces: &Entity<Arc<Workspaces>>,
         usage_observed: &Entity<Arc<Option<UsageGetResult>>>,
+        usage_view: gpui::AnyView,
         cx: &mut Context<Self>,
     ) {
         self.model = Some(model.clone());
         self.workspaces = Some(workspaces.clone());
+        self.usage_view = Some(usage_view);
         self.observations
             .push(cx.observe(model, |_, _, cx| cx.notify()));
         self.observations
@@ -716,11 +722,16 @@ impl Render for Sidebar {
         let drag_area = title_bar.drag_area("title-drag-sidebar", window, cx);
         let now = cx.background_executor().now();
         let workspace_rows = self.render_workspace_rows(window, cx, now, &state, &workspaces);
-        let usage = self
-            .shell
-            .update(cx, |shell, cx| shell.render_usage_sidebar(window, cx, now))
-            .ok()
-            .flatten();
+        let usage = state
+            .usage_height
+            .zip(self.usage_view.clone())
+            .map(|(height, view)| {
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .h(unit(height))
+                    .child(view.cached(gpui::StyleRefinement::default().size_full()))
+            });
 
         let brand = div()
             .debug_selector(|| "sidebar-brand".into())

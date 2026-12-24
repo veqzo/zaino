@@ -234,6 +234,26 @@ async fn failed_start_reports_the_error_and_leaves_nothing() -> anyhow::Result<(
 }
 
 #[tokio::test]
+async fn short_launch_value_does_not_hide_an_acp_error() -> anyhow::Result<()> {
+    let mut test = SlowStart::new(100, &[]).await?;
+    let env = BTreeMap::from([("DEBUG".to_owned(), "a".to_owned())]);
+    let adapter = FakeHarnessAdapter::new(env!("CARGO_BIN_EXE_fake-acp-agent"))
+        .with_args(vec!["--fail-start".to_owned()])
+        .with_env(env);
+    test.harness.handle.register_test_harness(Arc::new(adapter));
+    test.create(10).await?;
+    let response = next_response(&mut test.ws).await?;
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("synthetic start failure")),
+        "{response}"
+    );
+    test.harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancelled_queued_change_does_not_run_and_keeps_the_order() -> anyhow::Result<()> {
     let mut test = SlowStart::new(HANGS_MS, &[]).await?;
     let other = test.harness.tmp.path().join("other");

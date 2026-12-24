@@ -510,12 +510,7 @@ impl AcpClient {
         let (in_tx, in_rx) = mpsc::unbounded_channel::<AcpIncoming>();
         let incoming = in_tx.clone();
         let reader_pending = Arc::clone(&pending);
-        let launch_values: Vec<_> = spec
-            .env
-            .values()
-            .filter(|value| !value.is_empty())
-            .cloned()
-            .collect();
+        let launch = zaino_config::SecretMap::from_map(spec.env.clone());
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -591,8 +586,8 @@ impl AcpClient {
                             .unwrap_or("ACP error");
                         let message = if secrets
                             .as_ref()
-                            .is_some_and(|vars| vars.contains_value_in(message))
-                            || launch_values.iter().any(|value| message.contains(value))
+                            .is_some_and(|vars| vars.contains_value_line_in(message))
+                            || launch.contains_value_line_in(message)
                         {
                             "ACP error contained a local configuration value"
                         } else {

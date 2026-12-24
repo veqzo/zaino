@@ -24,7 +24,9 @@ use gpui::{
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
-use zaino_protocol::{InitializeResult, SessionDto, SessionGetParams, ShownSessionsParams};
+use zaino_protocol::{
+    InitializeResult, SessionDto, SessionGetParams, ShownSessionsParams, escape_terminal_text,
+};
 
 use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
@@ -665,12 +667,11 @@ impl ZainoShell {
         is_error: bool,
         cx: &mut Context<Self>,
     ) {
+        // Toasts can contain Workspace names, paths and errors; escape them all at the slot.
+        let text = escape_terminal_text(&text.into());
         self.ui_toast_seq = self.ui_toast_seq.wrapping_add(1);
         let id = self.ui_toast_seq;
-        self.ui_toast = Some(SyncToast {
-            text: text.into(),
-            is_error,
-        });
+        self.ui_toast = Some(SyncToast { text, is_error });
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(2200))

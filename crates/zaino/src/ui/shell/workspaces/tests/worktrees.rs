@@ -230,6 +230,31 @@ async fn archive_worktree_refuses_then_confirms_with_second_hold_and_updates_sid
 }
 
 #[gpui::test]
+async fn archived_worktree_toast_escapes_control_characters_in_name(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let managed =
+        fixture
+            .client
+            .add_managed_worktree("/work/root/wt-demo", "wt-\u{1b}[31mdemo", "feat/demo");
+    let client = fixture.client.clone();
+    fixture.shell.update(fixture.view, |shell, cx| {
+        shell.workspace_shell.watch = None;
+        shell.watch_workspaces(client, cx);
+    });
+    let row: &'static str = format!("workspace-{}", managed.id).leak();
+    fixture.wait(row);
+    fixture.shell.update(fixture.view, |shell, cx| {
+        assert!(shell.workspace_archived(&managed.id, "wt-\u{1b}[31mdemo", cx));
+    });
+    fixture.shell.read_with(fixture.view, |shell, _| {
+        assert_eq!(
+            shell.ui_toast.as_ref().map(|toast| toast.text.as_str()),
+            Some("Worktree wt-\\u{1b}[31mdemo archived")
+        );
+    });
+}
+
+#[gpui::test]
 async fn script_output_notification_shows_output_exit_code_and_cancel_in_settings(
     app: &mut TestAppContext,
 ) {

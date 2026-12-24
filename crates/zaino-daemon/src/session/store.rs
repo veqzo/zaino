@@ -139,6 +139,7 @@ impl SessionDiskStore {
     }
 
     /// Reads the event log of one Session, dropping a torn last line if present.
+    /// A line is torn if it has no newline. Another bad line is `InvalidData`.
     /// The file is never changed. A missing log has no events.
     pub(crate) fn read_events(
         &self,
@@ -228,34 +229,33 @@ fn end_last_line(file: &mut fs::File, path: &Path) -> std::io::Result<()> {
 fn load_events_jsonl(path: &Path) -> std::io::Result<Vec<SessionEventEnvelope>> {
     // One line at a time: the raw text of a long log does not stay in memory.
     // Bytes, not text: a torn last line can end inside a character.
-    let mut lines = BufReader::new(fs::File::open(path)?).split(b'\n');
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    let mut line = Vec::new();
     let mut events = Vec::new();
     let mut number = 0_usize;
-    let mut failed: Option<(usize, serde_json::Error)> = None;
 
-    while let Some(line) = lines.next().transpose()? {
-        if line.trim_ascii().is_empty() {
-            continue;
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        if !line.trim_ascii().is_empty() {
+            number += 1;
+            match serde_json::from_slice::<SessionEventEnvelope>(&line) {
+                Ok(event) => events.push(event),
+                // Only a line without its newline is torn.
+                Err(err) if !line.ends_with(b"\n") => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "dropping torn last line in session event log"
+                    );
+                }
+                Err(err) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("corrupt event log line {number}: {err}"),
+                    ));
+                }
+            }
         }
-        number += 1;
-        // Only the last line can be torn.
-        if let Some((number, err)) = failed {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("corrupt event log line {number}: {err}"),
-            ));
-        }
-        match serde_json::from_slice::<SessionEventEnvelope>(&line) {
-            Ok(event) => events.push(event),
-            Err(err) => failed = Some((number, err)),
-        }
-    }
-    if let Some((_, err)) = failed {
-        tracing::warn!(
-            path = %path.display(),
-            error = %err,
-            "dropping torn last line in session event log"
-        );
+        line.clear();
     }
 
     Ok(events)

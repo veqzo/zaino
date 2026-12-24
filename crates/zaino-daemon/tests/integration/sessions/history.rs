@@ -146,6 +146,80 @@ async fn damaged_log_affects_only_its_session_and_stays_unchanged() -> anyhow::R
 }
 
 #[tokio::test]
+async fn damaged_last_line_with_a_newline_is_not_torn() -> anyhow::Result<()> {
+    let (daemon, ids) = finished_sessions(1).await?;
+    let id = ids[0].as_str();
+    let path = dir(&daemon, id).join("events.jsonl");
+    let tmp = daemon.tmp;
+    daemon.handle.shutdown().await;
+    let mut broken = fs::read(&path)?;
+    let line = broken.split_inclusive(|byte| *byte == b'\n').count() + 1;
+    broken.extend_from_slice(b"not an event\n");
+    fs::write(&path, &broken)?;
+
+    let (daemon, mut ws) = restarted(tmp).await?;
+    let opened = subscribe(&mut ws, id).await?;
+    let error = opened["session"]["error"].as_str().context("error")?;
+    assert!(
+        error.contains(&format!("corrupt event log line {line}")),
+        "{error}"
+    );
+    let refused = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id":id,"text":"again"})),
+    )
+    .await?;
+    assert!(!refused["error"].is_null(), "{refused}");
+    daemon.handle.shutdown().await;
+    assert_eq!(fs::read(&path)?, broken);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_read_error_is_returned_and_is_not_damage() -> anyhow::Result<()> {
+    let (daemon, ids) = finished_sessions(1).await?;
+    let id = ids[0].as_str();
+    let path = dir(&daemon, id).join("events.jsonl");
+    let aside = path.with_extension("aside");
+    let tmp = daemon.tmp;
+    daemon.handle.shutdown().await;
+    // A directory in place of the log: the read fails, but no line is corrupt.
+    fs::rename(&path, &aside)?;
+    fs::create_dir(&path)?;
+
+    let (daemon, mut ws) = restarted(tmp).await?;
+    for (method, params) in [
+        (METHOD_SESSION_SUBSCRIBE, json!({"session_id":id})),
+        (
+            METHOD_SESSION_PROMPT,
+            json!({"session_id":id,"text":"again"}),
+        ),
+        (METHOD_SESSION_ARCHIVE, json!({"session_id":id})),
+    ] {
+        let reply = send_rpc(&mut ws, 2, method, Some(params)).await?;
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("cannot read the history")),
+            "{method}: {reply}"
+        );
+    }
+    let listed = send_rpc(&mut ws, 3, METHOD_SESSION_LIST, Some(json!({}))).await?;
+    let session = &listed["result"]["sessions"][0];
+    assert_eq!(session["state"], "idle", "{session}");
+    assert_eq!(session["archived"], false, "{session}");
+
+    fs::remove_dir(&path)?;
+    fs::rename(&aside, &path)?;
+    let opened = subscribe(&mut ws, id).await?;
+    assert_ne!(opened["events"], json!([]));
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn restart_corrects_a_running_session_from_its_log() -> anyhow::Result<()> {
     let (daemon, ids) = finished_sessions(1).await?;
     let meta = dir(&daemon, &ids[0]).join("meta.json");

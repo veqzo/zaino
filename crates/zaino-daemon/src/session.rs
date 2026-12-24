@@ -85,6 +85,14 @@ pub(crate) enum SessionError {
         /// What is wrong with the log.
         detail: String,
     },
+    /// The event log could not be read this time. A later try can succeed.
+    #[error("session `{id}`: cannot read the history: {source}")]
+    UnreadableHistory {
+        /// Session ID.
+        id: String,
+        /// Why the read failed.
+        source: std::io::Error,
+    },
     /// Session is busy with another turn.
     #[error("session `{id}` is busy ({state:?})")]
     Busy {
@@ -371,7 +379,8 @@ impl SessionManager {
                 // No ACP subprocess runs yet.
                 record.dto.state = SessionStateKind::Idle;
                 let read = store.read_events(&id);
-                record.apply_log(read, harness);
+                // A failed read is on the record or in the log. The next one tries again.
+                drop(record.apply_log(read, harness));
             }
             let entry = Arc::new(SessionEntry {
                 calls: Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
@@ -1307,6 +1316,11 @@ impl SessionManager {
 
     async fn archive_one(&self, session_id: &str) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
+        // The archive appends an event, so the log must be readable or damaged.
+        match self.loaded(&entry).await {
+            Ok(_) | Err(SessionError::DamagedHistory { .. }) => {}
+            Err(error) => return Err(error),
+        }
         entry.cancel.cancel();
         let _lifecycle = entry.lifecycle.lock().await;
         let config_dir = self
@@ -1362,10 +1376,11 @@ impl SessionManager {
         let min_seq = after_seq.unwrap_or(0);
         let harness = self.config_harness(&guard.dto.harness);
         // A damaged log sends no events. `session.error` says why.
-        let events = self
-            .events(&mut guard)
-            .await
-            .unwrap_or_default()
+        let events = match self.events(&mut guard).await {
+            Err(SessionError::DamagedHistory { .. }) => Vec::new(),
+            read => read?,
+        };
+        let events = events
             .into_iter()
             .filter(|ev| ev.seq > min_seq)
             .map(|mut envelope| {
@@ -1511,11 +1526,10 @@ impl SessionManager {
     pub(crate) async fn snapshot(&self, id: &str) -> Result<Value, SessionError> {
         let entry = self.lookup(id).await?;
         let mut guard = self.load(&entry).await;
-        let last = self
-            .events(&mut guard)
-            .await
-            .ok()
-            .and_then(|events| last_result(&events));
+        let last = match self.events(&mut guard).await {
+            Err(SessionError::DamagedHistory { .. }) => None,
+            read => last_result(&read?),
+        };
         let mut result = serde_json::json!(guard.presented());
         result["last_result"] = serde_json::json!(last);
         Ok(result)

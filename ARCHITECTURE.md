@@ -66,6 +66,30 @@ The two traits serve crate-level boundaries. Local traits can isolate a concrete
 4. **Subprocess and UI-thread discipline:** External commands (`git`, probes, hooks) use explicit argument lists with timeouts and cleanup on drop. On Windows, `git` and Harness subprocesses join a kill-on-close Job Object before they run, so Archive and Daemon death stop their descendants. An auto-started Daemon dies with the Client: a kill-on-close Windows Job Object, or on Unix a standard-input pipe that the Daemon watches for EOF. GPUI UI threads never run blocking I/O, filesystem walks, subprocess calls, or Markdown/YAML parsing.
 5. **Headless Linux builds:** While the Linux GPUI Client is deferred, GPUI dependencies require desktop XCB/XKB system libraries on Linux; headless VPS builds target the Daemon crates via `cargo lint-daemon`.
 
+## Session history
+
+The Daemon reads only `meta.json` at startup. It does not keep events in
+memory. Each operation that needs the history reads `events.jsonl` again:
+`session.subscribe`, a prompt without a Ticket binding, result delivery to a
+parent and the MCP Session snapshot.
+
+The first read of a log brings the metadata up to date: the latest sequence,
+the Step and a selection that a crash left out. Startup reads a log at once
+only when the metadata says that a turn was open. `session.list` and
+`session.get` read the log of an open Session once, to show its Step.
+
+A damaged log affects only its Session. The Session shows the state `error`
+with the line number, sends no events and refuses a prompt. The Daemon does
+not write to the file. Archive still works and changes only `meta.json`. The
+next open reads the file again, so a repaired log needs no restart. A result
+for or from that Session stays pending. A torn last line is not damage. The
+next append cuts it off.
+
+On Linux with glibc, `serve` runs its own program again with
+`MALLOC_ARENA_MAX=1`, so the memory of a long history goes back to the OS
+([arena.rs](crates/zaino-daemon/src/arena.rs)). Harnesses and Workspace
+scripts do not get this variable.
+
 ## Usage limits
 
 The Daemon keeps each Harness's latest Usage observation in memory.

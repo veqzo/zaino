@@ -412,3 +412,34 @@ fn import_with_piped_stdin_falls_back_to_non_interactive_and_skips_secrets() {
         "piped `y` must not replace secrets or write secret-b.md"
     );
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn serve_runs_with_one_malloc_arena_so_freed_history_leaves_memory() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let init = daemon_cmd(&tmp)
+        .args(["init", "--machine", "arena"])
+        .output()?;
+    assert!(init.status.success(), "{}", stderr_text(&init));
+    let mut server = daemon_cmd(&tmp)
+        .args(["serve", "--bind", "127.0.0.1:0"])
+        .env_remove("MALLOC_ARENA_MAX")
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let token = tmp.path().join("data/auth-token");
+    for _ in 0..1500 {
+        if token.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let environment = std::fs::read(format!("/proc/{}/environ", server.id()));
+    server.kill()?;
+    server.wait()?;
+    assert!(
+        environment?
+            .split(|byte| *byte == 0)
+            .any(|entry| entry == b"MALLOC_ARENA_MAX=1")
+    );
+    Ok(())
+}

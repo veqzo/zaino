@@ -1,13 +1,13 @@
 //! On-disk Session metadata (`meta.json`) and append-only event log (`events.jsonl`).
 
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::generate::atomic_write::write_bytes_atomic_nofollow;
 use serde::{Deserialize, Serialize};
-use zaino_harness::{FilePermissions, Harness};
-use zaino_protocol::{SessionDto, SessionEventEnvelope, SessionEventKind, SessionStateKind};
+use zaino_harness::FilePermissions;
+use zaino_protocol::{SessionDto, SessionEventEnvelope};
 
 /// Persisted metadata for a single Session stored under `<data_dir>/sessions/<id>/meta.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,22 +80,17 @@ impl SessionDiskStore {
         line.push('\n');
         let mut file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(log_path)?;
+        end_last_line(&mut file)?;
         file.write_all(line.as_bytes())?;
         file.flush()?;
         Ok(())
     }
 
-    /// Loads all persisted Sessions from disk, dropping a torn last log line if present.
-    ///
-    /// `harness_for` resolves the adapter Harness for a persisted Session identifier.
-    /// Progress recovery normalizes old raw ACP updates through that adapter without
-    /// changing the events kept in memory or the bytes on disk.
-    pub(crate) fn load_all(
-        &self,
-        harness_for: impl Fn(&str) -> Option<Harness>,
-    ) -> std::io::Result<Vec<(PersistedSessionMeta, Vec<SessionEventEnvelope>)>> {
+    /// Loads the metadata of all persisted Sessions. It does not read event logs.
+    pub(crate) fn load_all(&self) -> std::io::Result<Vec<PersistedSessionMeta>> {
         if !self.sessions_root.exists() {
             return Ok(Vec::new());
         }
@@ -115,39 +110,9 @@ impl SessionDiskStore {
             let mut meta: PersistedSessionMeta = serde_json::from_str(&meta_raw)
                 .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
 
-            let events_path = dir.join("events.jsonl");
-            let events = if events_path.is_file() {
-                load_events_jsonl(&events_path)?
-            } else {
-                Vec::new()
-            };
-
-            // Old logs can contain only raw ACP updates. Replay them without emitting new events.
+            // The event log supplies the Step when it is read.
             if let Some(progress) = &mut meta.dto.progress {
                 progress.step = None;
-            }
-            let harness = harness_for(&meta.dto.harness);
-            for envelope in &events {
-                let mut event = envelope.event.clone();
-                if let (Some(harness), SessionEventKind::AgentUpdate { update }) =
-                    (harness, &mut event)
-                {
-                    harness.normalize_acp_update(update);
-                }
-                super::progress::reduce(&mut meta.dto.progress, &event);
-            }
-
-            // Recover a selection event written before its metadata snapshot.
-            for event in events
-                .iter()
-                .rev()
-                .take_while(|event| event.seq > meta.dto.latest_seq)
-            {
-                if let SessionEventKind::ModelModeChanged { model, mode } = &event.event {
-                    meta.dto.model.clone_from(model);
-                    meta.dto.mode.clone_from(mode);
-                    break;
-                }
             }
             // The current selection is historical until a live Harness advertises choices.
             for selection in [&mut meta.dto.model, &mut meta.dto.mode]
@@ -157,53 +122,84 @@ impl SessionDiskStore {
                 selection.available.clear();
             }
 
-            if let Some(last) = events.last() {
-                meta.dto.latest_seq = last.seq;
-            } else {
-                meta.dto.latest_seq = 0;
-            }
-
-            // On Daemon restart, no ACP subprocess is running yet, so active states normalize to Idle.
-            if matches!(
-                meta.dto.state,
-                SessionStateKind::Running
-                    | SessionStateKind::WaitingForReply
-                    | SessionStateKind::NeedsYou
-            ) {
-                meta.dto.state = SessionStateKind::Idle;
-            }
-
-            loaded.push((meta, events));
+            loaded.push(meta);
         }
 
         Ok(loaded)
     }
+
+    /// Reads the event log of one Session, dropping a torn last line if present.
+    /// The file is never changed. A missing log has no events.
+    pub(crate) fn read_events(
+        &self,
+        session_id: &str,
+    ) -> std::io::Result<Vec<SessionEventEnvelope>> {
+        let path = self.session_dir(session_id).join("events.jsonl");
+        match load_events_jsonl(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            result => result,
+        }
+    }
+}
+
+/// A crash can leave a part of a line at the end. An append must not continue it.
+/// The reader ignores that part, so it is cut off. A complete event gets its newline.
+fn end_last_line(file: &mut fs::File) -> std::io::Result<()> {
+    if file.seek(SeekFrom::End(0))? == 0 {
+        return Ok(());
+    }
+    let mut last = [0];
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    if last == *b"\n" {
+        return Ok(());
+    }
+    let mut raw = Vec::new();
+    file.seek(SeekFrom::Start(0))?;
+    file.read_to_end(&mut raw)?;
+    let start = raw
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |at| at + 1);
+    let tail = &raw[start..];
+    if serde_json::from_slice::<SessionEventEnvelope>(tail).is_ok() {
+        file.write_all(b"\n")
+    } else {
+        file.set_len(start as u64)
+    }
 }
 
 fn load_events_jsonl(path: &Path) -> std::io::Result<Vec<SessionEventEnvelope>> {
-    let raw = fs::read_to_string(path)?;
-    let lines: Vec<&str> = raw.lines().filter(|line| !line.trim().is_empty()).collect();
-    let total = lines.len();
-    let mut events = Vec::with_capacity(total);
+    // One line at a time: the raw text of a long log does not stay in memory.
+    // Bytes, not text: a torn last line can end inside a character.
+    let mut lines = BufReader::new(fs::File::open(path)?).split(b'\n');
+    let mut events = Vec::new();
+    let mut number = 0_usize;
+    let mut failed: Option<(usize, serde_json::Error)> = None;
 
-    for (idx, line) in lines.into_iter().enumerate() {
-        let is_last = idx + 1 == total;
-        match serde_json::from_str::<SessionEventEnvelope>(line) {
-            Ok(ev) => events.push(ev),
-            Err(err) if is_last => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %err,
-                    "dropping torn last line in session event log"
-                );
-            }
-            Err(err) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("corrupt event log line {}: {err}", idx + 1),
-                ));
-            }
+    while let Some(line) = lines.next().transpose()? {
+        if line.trim_ascii().is_empty() {
+            continue;
         }
+        number += 1;
+        // Only the last line can be torn.
+        if let Some((number, err)) = failed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("corrupt event log line {number}: {err}"),
+            ));
+        }
+        match serde_json::from_slice::<SessionEventEnvelope>(&line) {
+            Ok(event) => events.push(event),
+            Err(err) => failed = Some((number, err)),
+        }
+    }
+    if let Some((_, err)) = failed {
+        tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "dropping torn last line in session event log"
+        );
     }
 
     Ok(events)
@@ -212,6 +208,7 @@ fn load_events_jsonl(path: &Path) -> std::io::Result<Vec<SessionEventEnvelope>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zaino_protocol::SessionStateKind;
 
     #[test]
     fn session_dto_omits_false_policy_rules_unenforced_and_meta_parses_without_it()
@@ -269,9 +266,9 @@ mod tests {
             "stored meta.json should omit false policy_rules_unenforced: {raw_meta}"
         );
 
-        let loaded = store.load_all(|_| None)?;
+        let loaded = store.load_all()?;
         assert_eq!(loaded.len(), 1);
-        assert!(!loaded[0].0.dto.policy_rules_unenforced);
+        assert!(!loaded[0].dto.policy_rules_unenforced);
         Ok(())
     }
 }

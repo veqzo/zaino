@@ -9,9 +9,9 @@
     "turn.daemon.cpu_ms": 10,
     "turn.daemon.rss_MiB": 14,
     "turn.daemon.wakeups_proxy": 33,
-    "archives.daemon.reply_ms": 1676,
+    "archives.daemon.reply_ms": 40,
     "archives.daemon.cpu_ms": 0,
-    "archives.daemon.rss_MiB": 211,
+    "archives.daemon.rss_MiB": 11,
     "archives.daemon.wakeups_proxy": 0
   }
 }

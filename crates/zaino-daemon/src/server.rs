@@ -462,6 +462,7 @@ async fn transient_token_lock_and_failed_mcp_task_still_allow_restart() -> anyho
 
 /// Runs `zaino-daemon serve` synchronously until a shutdown signal or lifecycle RPC.
 pub fn run_serve(paths: DaemonPaths, bind_addr: SocketAddr) -> Result<(), ServerError> {
+    crate::arena::limit();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

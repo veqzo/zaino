@@ -173,13 +173,18 @@ impl Field {
                 text.clone()
             })
         };
+        let changed = change.is_some();
         if let Some(text) = change {
             let caret = self.editor.borrow().selection.head;
             crate::ui::focus_scroll::request_scroll();
             (self.behavior.change)(&text, caret, window, cx);
         }
         window.notify_text_input_changed(&self.focus);
-        window.refresh();
+        // A changed field notifies its owner, which schedules the redraw.
+        // A full window refresh would redraw every cached view.
+        if !changed {
+            window.refresh();
+        }
     }
 
     /// Replaces `range` (UTF-8), or the active selection/composition, with filtered text.

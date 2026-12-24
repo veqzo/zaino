@@ -17,6 +17,7 @@ mod ticket_pin;
 mod toast;
 mod usage;
 mod workspaces;
+pub(crate) use workspaces::{session_status, session_title, workspace_color};
 
 use crate::ui::KeyboardControl as _;
 use std::sync::Arc;
@@ -44,7 +45,7 @@ use crate::theme::{colors, layout, unit};
 use crate::ui::agent_config::AgentConfigFiles;
 use crate::ui::pixel_wave::PixelWave;
 use crate::ui::segmented::{SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, highlight_overlay};
-use crate::ui::sidebar::{SidebarFocus, SidebarSlots, render_sidebar};
+use crate::ui::sidebar::{Sidebar, SidebarFocus, SidebarModel};
 use crate::ui::sync_row::PulseRing;
 use crate::ui::title_bar::TitleBar;
 use crate::ui::views::EffectiveConfigView;
@@ -68,9 +69,8 @@ pub struct ZainoShell {
     selected_remote: Option<gpui::Entity<Self>>,
     state: ShellState,
     workspace_shell: workspaces::WorkspaceShell,
-    sidebar_rows: std::collections::BTreeMap<String, crate::model::progress::SidebarRowMotion>,
-    sidebar_pulses:
-        std::collections::BTreeMap<String, gpui::Entity<crate::ui::sync_row::PulseRing>>,
+    sidebar_model: crate::model::shared::Shared<SidebarModel>,
+    sidebar: gpui::Entity<Sidebar>,
     lineups: lineups::Lineups,
     usage: usage::UsageView,
     connection: crate::model::shared::Shared<ConnectionState>,
@@ -174,6 +174,17 @@ impl ZainoShell {
             cx.notify();
         })
         .detach();
+        let sidebar_focus = SidebarFocus::new(cx);
+        let shell_weak = cx.weak_entity();
+        let sidebar = cx.new(|_| {
+            Sidebar::new(
+                shell_weak,
+                sidebar_focus.clone(),
+                fonts.clone(),
+                clock.clone(),
+                sync_pulse.clone(),
+            )
+        });
         let mut shell = Self {
             tokio_rt,
             fonts,
@@ -187,8 +198,8 @@ impl ZainoShell {
                 ..ShellState::default()
             },
             workspace_shell: workspaces::WorkspaceShell::default(),
-            sidebar_rows: std::collections::BTreeMap::new(),
-            sidebar_pulses: std::collections::BTreeMap::new(),
+            sidebar_model: crate::model::shared::Shared::default(),
+            sidebar,
             lineups: lineups::Lineups::new(cx),
             usage: usage::UsageView::default(),
             connection: crate::model::shared::Shared::default(),
@@ -204,7 +215,7 @@ impl ZainoShell {
             scrolled_focus: None,
             #[cfg(test)]
             renders: 0,
-            sidebar_focus: SidebarFocus::new(cx),
+            sidebar_focus,
             packages_focus: SkillPackagesFocus::new(cx),
             skill_packages: SkillPackagesViewModel::new(),
             retry_focus: cx.focus_handle().tab_stop(true),
@@ -236,6 +247,29 @@ impl ZainoShell {
         };
         shell.publish_models(cx);
         cx.observe_self(Self::publish_models).detach();
+        if let (Some(sidebar_model), Some(workspaces), Some(usage_observed)) = (
+            shell.sidebar_model.entity.clone(),
+            shell.workspace_shell.model.entity.clone(),
+            shell.usage.observed.entity.clone(),
+        ) {
+            shell.sidebar.update(cx, |sidebar, cx| {
+                sidebar.attach_models(&sidebar_model, &workspaces, &usage_observed, cx);
+            });
+        }
+        let files_view = shell.files_view.clone();
+        cx.observe(&files_view, |shell, files, cx| {
+            let drift = files.read(cx).drift_count();
+            if shell.state.drift_count != drift {
+                shell.state.drift_count = drift;
+                shell.publish_models(cx);
+            }
+        })
+        .detach();
+        let settings_page = shell.settings_page.clone();
+        cx.observe(&settings_page, |shell, _, cx| {
+            shell.publish_models(cx);
+        })
+        .detach();
         let subscription = cx.subscribe(
             &shell.settings_page,
             |shell, _page, event, cx| match event {
@@ -525,6 +559,37 @@ impl ZainoShell {
         self.workspace_shell.model.publish(cx);
         self.lineups.daemons.publish(cx);
         self.usage.observed.publish(cx);
+        self.publish_sidebar_model(cx);
+        let focus = self.workspace_shell.session_focus.clone();
+        self.sidebar
+            .update(cx, |sidebar, _| sidebar.set_session_focus(focus));
+    }
+
+    fn publish_sidebar_model(&mut self, cx: &mut Context<Self>) {
+        let show_github_tickets = self.settings_page.read(cx).show_github_tickets();
+        let show_progress = self
+            .settings_page
+            .read(cx)
+            .show_session_progress_in_sidebar();
+        let new_session_active = self.state.route == NavRoute::Workspace
+            && self.workspace_shell.model.active() == Some(&Tab::NewSession);
+        let model = SidebarModel {
+            route: self.state.route,
+            drift_hint: self.state.drift_hint(),
+            update_hint: self.state.update_hint(),
+            connected: self.connection.is_connected(),
+            daemon_count: self.daemon_count,
+            daemon_label: self.daemon_label.clone(),
+            new_session_active,
+            collapsed: self.workspace_shell.collapsed.clone(),
+            show_progress,
+            show_github_tickets,
+            sync: (*self.state.sync).clone(),
+            context_menu_target: self.context_menu.target().map(str::to_owned),
+            usage_controls: self.usage.sidebar_controls(),
+        };
+        self.sidebar_model.replace(model);
+        self.sidebar_model.publish(cx);
     }
 
     fn refresh_sync_state(&mut self, cx: &mut Context<Self>) {
@@ -662,7 +727,12 @@ impl ZainoShell {
         cx.notify();
     }
 
-    fn activate_sidebar(&mut self, item: SidebarItem, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn activate_sidebar(
+        &mut self,
+        item: SidebarItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match item {
             SidebarItem::NewSession => self.open_new_session_tab(cx),
             SidebarItem::Search => self.toggle_palette(window, cx),
@@ -1452,9 +1522,6 @@ impl Render for ZainoShell {
             cx.reduce_motion(),
         );
         let title_bar = TitleBar::new(window, cx);
-        let sidebar_drag = title_bar.drag_area("title-drag-sidebar", window, cx);
-        let workspace_rows = self.render_workspace_rows(window, cx, now);
-        let usage_sidebar = self.render_usage_sidebar(window, cx, now);
         let new_session_active = self.state.route == NavRoute::Workspace
             && self.workspace_shell.model.active() == Some(&Tab::NewSession);
         self.set_new_session_page_visible(new_session_active);
@@ -1462,21 +1529,12 @@ impl Render for ZainoShell {
             self.settings_page
                 .update(cx, |page, _| page.leave_settings());
         }
-        let sidebar = render_sidebar(
-            &self.state,
-            &self.sidebar_focus,
-            self.connection.is_connected(),
-            &self.sync_pulse,
-            SidebarSlots {
-                workspace_rows,
-                usage: usage_sidebar,
-                new_session_active,
-                top_inset: title_bar.sidebar_inset,
-                drag_area: sidebar_drag,
-            },
-            cx,
-            Self::activate_sidebar,
-        );
+        let sidebar_style = gpui::StyleRefinement::default()
+            .relative()
+            .w(unit(layout::SIDEBAR_WIDTH))
+            .h_full()
+            .flex_shrink_0();
+        let sidebar = self.sidebar.clone().cached(sidebar_style);
         let main_panel = self.render_main_panel(window, cx, now);
         let right_panel = self.render_right_panel(window, cx, now);
         if !self.state.reduce_motion

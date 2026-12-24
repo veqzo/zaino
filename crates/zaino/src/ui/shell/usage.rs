@@ -166,6 +166,11 @@ fn mix_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
 }
 
 impl UsageView {
+    /// The usage controls shown inside the Sidebar.
+    pub(crate) fn sidebar_controls(&self) -> (usize, BTreeSet<HarnessKind>, bool) {
+        (self.period.index(), self.hidden.clone(), self.pins_open)
+    }
+
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn freeze_fill_for_screenshot(&mut self, progress: Option<f32>) {
         self.frozen_fill = progress;
@@ -288,7 +293,7 @@ impl ZainoShell {
         }
         cx.notify();
     }
-    pub(super) fn render_usage_sidebar(
+    pub(crate) fn render_usage_sidebar(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,

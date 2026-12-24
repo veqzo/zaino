@@ -2,7 +2,10 @@ use crate::ui::test_frames::DrawnBounds as _;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext};
+use gpui::{
+    Bounds, Entity, Modifiers, Pixels, TestAppContext, TestBackgroundExecutorExt as _,
+    VisualTestContext,
+};
 use tokio::runtime::Builder;
 use zaino_protocol::{
     HarnessKind, LineupAssignmentDto, LineupDto, LineupListResult, SessionCreateParams,
@@ -230,7 +233,7 @@ async fn nothing_changes_for_ten_seconds(app: &mut TestAppContext) {
         &measured,
         &[
             (View::Shell, 5, "#300"),
-            (View::Sidebar, 5, "#300"),
+            (View::Sidebar, 0, ""),
             (View::TabBar, 5, "#300"),
             (View::Session, 5, "#300"),
             (View::Composer, 5, "#300"),
@@ -267,7 +270,7 @@ async fn focused_text_field(app: &mut TestAppContext) {
         &measured,
         &[
             (View::Shell, 63, "#279"),
-            (View::Sidebar, 63, "#279"),
+            (View::Sidebar, 0, ""),
             (View::TabBar, 63, "#279"),
             (View::Session, 63, "#279"),
             (View::Composer, 63, "#279"),
@@ -299,7 +302,7 @@ async fn lineups_page_open(app: &mut TestAppContext) {
         &measured,
         &[
             (View::Shell, 63, "#303"),
-            (View::Sidebar, 63, "#303"),
+            (View::Sidebar, 0, ""),
             (View::TabBar, 63, "#303"),
             (View::Lineups, 63, "#303 and #307"),
             (View::UsageSidebar, 63, "#303 and #307"),
@@ -332,7 +335,7 @@ async fn session_thinking(app: &mut TestAppContext) {
         &measured,
         &[
             (View::Shell, 63, "#303"),
-            (View::Sidebar, 63, "#303"),
+            (View::Sidebar, 0, ""),
             (View::TabBar, 63, "#303"),
             (View::Session, 63, "#303"),
             (View::Composer, 63, "#303"),
@@ -394,7 +397,7 @@ async fn one_streamed_chunk(app: &mut TestAppContext) {
         &measured,
         &[
             (View::Shell, 1, "#306"),
-            (View::Sidebar, 1, "#306"),
+            (View::Sidebar, 0, ""),
             (View::TabBar, 1, "#306"),
             (View::Session, 1, ""),
             (View::Composer, 1, "#306"),
@@ -452,4 +455,169 @@ async fn pointer_moves_over_sidebar(app: &mut TestAppContext) {
         ],
     );
     measured.assert_frame_budget(0, "");
+}
+
+fn frame_until(fixture: &mut Fixture, mut done: impl FnMut(&mut Fixture) -> bool) {
+    let mut satisfied = false;
+    for _ in 0..64 {
+        fixture
+            .runtime
+            .block_on(async { tokio::task::yield_now().await });
+        fixture.view.run_until_parked_with_frame();
+        if done(fixture) {
+            satisfied = true;
+            break;
+        }
+    }
+    assert!(satisfied, "condition did not become true");
+}
+
+#[gpui::test]
+async fn typing_and_open_dialog_do_not_render_sidebar(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.settle(Duration::from_secs(1));
+    let composer = fixture.wait("session-composer");
+    fixture
+        .view
+        .simulate_click(composer.center(), Modifiers::default());
+    fixture.view.run_until_parked_with_frame();
+    fixture.view.simulate_input("x");
+    fixture.view.run_until_parked_with_frame();
+    fixture.settle(Duration::from_millis(200));
+
+    redraw_budget::reset();
+    fixture.view.simulate_input("hello");
+    fixture.view.run_until_parked_with_frame();
+    let measured = redraw_budget::measurement(0);
+    assert_eq!(
+        measured.renders(View::Sidebar),
+        0,
+        "typing in the composer rendered the Sidebar: {measured}"
+    );
+
+    let packages = fixture.wait("nav-skill-packages");
+    fixture
+        .view
+        .simulate_click(packages.center(), Modifiers::default());
+    fixture.wait("packages-add");
+    fixture.wait("packages-page");
+    let add = fixture.wait("packages-add");
+    fixture
+        .view
+        .simulate_click(add.center(), Modifiers::default());
+    fixture.wait("add-package-title");
+    fixture.view.run_until_parked_with_frame();
+    fixture.view.simulate_input("x");
+    fixture.view.run_until_parked_with_frame();
+    fixture.settle(Duration::from_millis(200));
+
+    redraw_budget::reset();
+    fixture.view.simulate_input("owner/repo");
+    fixture.view.run_until_parked_with_frame();
+    let measured = redraw_budget::measurement(0);
+    assert_eq!(
+        measured.renders(View::Sidebar),
+        0,
+        "typing in an open dialog rendered the Sidebar: {measured}"
+    );
+}
+
+#[gpui::test]
+async fn session_state_change_renders_sidebar_once(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.wait(format!("session-row-step-{}-Idle", fixture.session_id).leak());
+    fixture.activate();
+    fixture.settle(Duration::from_secs(1));
+
+    redraw_budget::reset();
+    fixture.emit(
+        1,
+        SessionEventKind::StateChanged {
+            state: zaino_protocol::SessionStateKind::NeedsYou,
+            reason: None,
+            error: None,
+        },
+    );
+    frame_until(&mut fixture, |fixture| {
+        fixture
+            .view
+            .debug_bounds(format!("session-row-step-{}-Needs you", fixture.session_id).leak())
+            .is_some()
+    });
+    let measured = redraw_budget::measurement(0);
+    assert_eq!(
+        measured.renders(View::Sidebar),
+        1,
+        "a Session state change rendered the Sidebar {measured}"
+    );
+}
+
+#[gpui::test]
+async fn sidebar_sync_label_ages_while_nothing_else_changes(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.activate();
+    frame_until(&mut fixture, |fixture| {
+        fixture.client.sync_status_count() > 0
+    });
+    fixture.settle(Duration::from_millis(100));
+    fixture
+        .client
+        .emit_notification(DaemonNotification::SyncStatusChanged(
+            zaino_protocol::SyncStatusChangedNotification {
+                status: zaino_protocol::SyncStatusResult {
+                    initialized: true,
+                    remote: Some("origin".into()),
+                    branch: Some("main".into()),
+                    dirty: false,
+                    ahead: 0,
+                    behind: 0,
+                    state: "idle".into(),
+                },
+            },
+        ));
+    frame_until(&mut fixture, |fixture| {
+        fixture.shell.read_with(&fixture.view, |shell, _| {
+            matches!(
+                &*shell.state.sync,
+                crate::model::SyncBadge::Clean { label } if label == "Synced"
+            )
+        })
+    });
+    let sync_row = fixture.wait("nav-sync-row");
+    fixture
+        .view
+        .simulate_click(sync_row.center(), Modifiers::default());
+    frame_until(&mut fixture, |fixture| {
+        fixture.shell.read_with(&fixture.view, |shell, _| {
+            matches!(
+                &*shell.state.sync,
+                crate::model::SyncBadge::Clean { label } if label == "Synced just now"
+            )
+        })
+    });
+    fixture.settle(Duration::from_millis(200));
+
+    redraw_budget::reset();
+    fixture
+        .view
+        .background_executor()
+        .advance_clock(Duration::from_secs(60));
+    frame_until(&mut fixture, |fixture| {
+        fixture.shell.read_with(&fixture.view, |shell, _| {
+            matches!(
+                &*shell.state.sync,
+                crate::model::SyncBadge::Clean { label } if label == "Synced 1 min ago"
+            )
+        })
+    });
+    let measured = redraw_budget::measurement(0);
+    assert_eq!(
+        measured.renders(View::Sidebar),
+        1,
+        "a relative time tick rendered the Sidebar {measured}"
+    );
 }

@@ -749,6 +749,7 @@ impl AgentConfigFiles {
 impl Render for AgentConfigFiles {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::ui::count_render!(crate::ui::redraw_budget::View::AgentConfig);
+        self.pixel_bar_bounds.age();
         div()
             .size_full()
             .flex()

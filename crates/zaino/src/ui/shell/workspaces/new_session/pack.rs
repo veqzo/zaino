@@ -161,7 +161,7 @@ impl ZainoShell {
         pack.open.set_reduce_motion(reduce_motion);
         pack.open.retarget_at(target, now);
         if pack.open.active_at(now) && window.is_visible() {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         let height = pack.open.value_at(now);
         let marker = if expanded { "▾" } else { "▸" };
@@ -212,7 +212,7 @@ impl ZainoShell {
         pack.bar.set_reduce_motion(reduce_motion);
         pack.bar.retarget_at(values, now);
         if pack.bar.active_at(now) && window.is_visible() {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         let displayed = pack.bar.values_at(now);
         let mut bar = div()

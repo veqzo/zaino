@@ -46,7 +46,7 @@ async fn open(
         .window(window)
         .ok_or_else(|| anyhow::anyhow!("the test window is closed"))?
         .simulate_decorations_change(decorations);
-    view.update(|window, _| window.refresh());
+    view.update(|window, _| crate::ui::full_redraw(window));
     view.run_until_parked_with_frame();
     Ok((window, view.clone()))
 }
@@ -109,7 +109,7 @@ async fn window_buttons_follow_the_ui_scale(app: &mut TestAppContext) {
     let view = &mut view;
     view.update(|window, _| {
         window.set_rem_size(px(24.0));
-        window.refresh();
+        crate::ui::full_redraw(window);
     });
     view.run_until_parked_with_frame();
     assert_eq!(
@@ -349,7 +349,7 @@ async fn full_screen_drops_the_bar_and_the_traffic_light_inset(app: &mut TestApp
         .unwrap();
     let view = &mut view;
     view.update(|window, _| window.toggle_fullscreen());
-    view.update(|window, _| window.refresh());
+    view.update(|window, _| crate::ui::full_redraw(window));
     view.run_until_parked_with_frame();
     assert!(view.drawn_bounds("title-drag-sidebar").is_none());
     assert!(bounds(view, "sidebar-brand").top() < px(28.0));

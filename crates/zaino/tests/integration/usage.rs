@@ -431,6 +431,10 @@ async fn limit_toast_offers_return_only_after_reset(app: &mut TestAppContext) {
 fn settle_notice(view: &mut VisualTestContext) {
     view.background_executor()
         .advance_clock(Duration::from_millis(250));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test compares with a full redraw"
+    )]
     view.update(|window, _| window.refresh());
     view.run_until_parked_with_frame();
 }

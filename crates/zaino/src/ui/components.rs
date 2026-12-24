@@ -72,7 +72,7 @@ pub(crate) fn presence(
     state.update(cx, |tween, cx| {
         let (progress, active) = transition(tween, shown, now, cx.reduce_motion(), duration);
         if active {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         progress
     })
@@ -215,7 +215,7 @@ pub(crate) fn switch(id: String, on: bool, window: &mut Window, cx: &mut App) ->
     let progress = slide.update(cx, |slide, cx| {
         let (value, active) = transition(slide, on, now, cx.reduce_motion(), duration);
         if active {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         value
     });
@@ -313,7 +313,7 @@ pub(crate) fn button(
         )
     });
     if active {
-        window.request_animation_frame();
+        crate::ui::next_motion_frame(window);
     }
     let bg = match kind {
         Button::Primary => colors::PRIMARY_BG

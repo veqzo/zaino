@@ -174,7 +174,7 @@ impl ZainoShell {
         };
         let (content_phase, content_active) = island.prepare_content(expanded, now, !animate);
         if size_active || content_active {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         let title = session.title.as_deref().unwrap_or(id);
         let button = div()

@@ -388,7 +388,7 @@ impl Render for LineupsPage {
             highlight.set_reduce_motion(reduce_motion);
             highlight.retarget_at(SWITCH_PADDING + target, motion_now);
             if highlight.active_at(motion_now) && window.is_visible() {
-                window.request_animation_frame();
+                crate::ui::next_motion_frame(window);
             }
             switch = switch.child(
                 div()

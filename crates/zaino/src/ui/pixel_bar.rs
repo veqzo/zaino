@@ -105,7 +105,7 @@ impl Render for PixelBar {
         #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
         let (progress, animate) = (self.tween.value_at(now), self.tween.active_at(now));
         if animate && window.is_visible() {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         let cells = bar_cells(progress, BAR_COLS, BAR_ROWS, self.reduce_motion);
         let mut lit = [false; BAR_COLS * BAR_ROWS];

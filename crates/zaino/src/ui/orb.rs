@@ -161,6 +161,10 @@ impl Render for Orb {
                     sweep = Some(progress);
                 }
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the orb moves all the time. Only its own view renders, and Reduce motion or a hidden window stops it"
+            )]
             window.request_animation_frame();
             (self.angle, sweep)
         } else {

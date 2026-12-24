@@ -283,7 +283,7 @@ impl Render for HoldDeleteDialog {
         let animate = frozen.is_none()
             && (self.state.is_active() || (self.state.is_complete() && !self.state.is_closed()));
         if animate && window.is_visible() {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
 
         let reduce_motion = cx.reduce_motion();
@@ -646,7 +646,7 @@ mod tests {
             self.view
                 .background_executor()
                 .advance_clock(Duration::from_millis(millis));
-            self.view.update(|window, _| window.refresh());
+            self.view.update(|window, _| crate::ui::full_redraw(window));
             self.view.run_until_parked_with_frame();
         }
 
@@ -855,7 +855,7 @@ mod tests {
             f.view.simulate_resize(gpui::size(px(width), px(height)));
             f.view.update(|window, _| {
                 window.set_rem_size(px(base));
-                window.refresh();
+                crate::ui::full_redraw(window);
             });
             f.view.run_until_parked_with_frame();
             let dialog = f.wait("hold-delete-dialog");

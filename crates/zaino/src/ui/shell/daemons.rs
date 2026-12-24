@@ -93,7 +93,7 @@ impl ZainoShell {
             *self.connection = ConnectionState::Retrying;
             self.workspace_shell.watch = None;
             self.reset_session_streams();
-            self.client = None;
+            self.set_client(None, cx);
             self.start_daemon_connection(super::Launch::Fresh, cx);
             cx.notify();
         }
@@ -402,7 +402,7 @@ mod tests {
             view.simulate_resize(gpui::size(px(width), px(height)));
             view.update(|window, _| {
                 window.set_rem_size(px(base));
-                window.refresh();
+                crate::ui::full_redraw(window);
             });
             view.run_until_parked_with_frame();
             let column = view.drawn_bounds("settings-panel").unwrap();
@@ -452,7 +452,7 @@ mod tests {
         let advance = |view: &mut gpui::VisualTestContext, ms| {
             view.background_executor()
                 .advance_clock(Duration::from_millis(ms));
-            view.update(|window, _| window.refresh());
+            view.update(|window, _| crate::ui::full_redraw(window));
             view.run_until_parked_with_frame();
             position(view)
         };

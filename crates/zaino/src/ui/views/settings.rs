@@ -431,8 +431,13 @@ impl SettingsPage {
     }
 
     /// Applies a `sync.status` payload to the read-only branch row.
-    pub fn apply_sync_status(&mut self, status: zaino_protocol::SyncStatusResult) {
+    pub fn apply_sync_status(
+        &mut self,
+        status: zaino_protocol::SyncStatusResult,
+        cx: &mut Context<Self>,
+    ) {
         self.model.apply_sync_status(status);
+        cx.notify();
     }
 
     fn request_rtk_install(&mut self, cx: &mut Context<Self>) {
@@ -950,6 +955,7 @@ impl SettingsPage {
 
     pub fn open_store_in_editor(&mut self, cx: &mut Context<Self>) {
         self.model.clear_status();
+        cx.notify();
         let Some(store) = self.model.store_path().map(str::to_owned) else {
             self.model.set_error("Store path is unavailable");
             return;
@@ -3205,7 +3211,7 @@ mod tests {
                 page.apply_script_output(script_event("op", event), cx);
             });
             view.run_until_parked_with_frame();
-            view.update(|window, _| window.refresh());
+            view.update(|window, _| crate::ui::full_redraw(window));
             view.run_until_parked_with_frame();
             let output = view
                 .drawn_bounds("settings-script-output")

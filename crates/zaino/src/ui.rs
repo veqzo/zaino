@@ -40,6 +40,28 @@ macro_rules! count_render {
 }
 pub(crate) use count_render;
 
+/// Asks for one more frame of the current view, for motion that ends.
+///
+/// Call it only while the motion is active. An endless animation needs its own
+/// view and its own reason at the call.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "motion that ends needs each frame until its end. The callers check that it is active"
+)]
+pub(crate) fn next_motion_frame(window: &gpui::Window) {
+    window.request_animation_frame();
+}
+
+/// Tests redraw the whole window to check what a full frame draws.
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test compares with a full redraw"
+)]
+pub(crate) fn full_redraw(window: &mut gpui::Window) {
+    window.refresh();
+}
+
 pub(crate) struct EditorFailure(pub(crate) String);
 
 pub(crate) fn with_omitted_secrets(message: String, count: usize) -> String {

@@ -1,35 +1,98 @@
-//! Skill packages shell actions and async plumbing (`DESIGN.md` §15.2).
+//! The Skill packages page view, its dialog view and their actions (`DESIGN.md` §15.2).
 
 use std::future::Future;
 use std::sync::Arc;
 
 use gpui::{
-    Context, IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _, WeakEntity,
-    Window, div,
+    Context, Entity, EntityId, EventEmitter, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    Styled as _, WeakEntity, Window, div,
 };
+use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
+use crate::assets::FontFamilies;
+use crate::daemon_client::DaemonClient;
 use crate::model::AddDialogPhase;
 use crate::model::packages::SkillPackagesViewModel;
-use crate::ui::views::skill_packages::DialogField;
+use crate::ui::views::SettingsPage;
+use crate::ui::views::skill_packages::{DialogField, SkillPackagesFocus};
 
 use super::ZainoShell;
 
+/// What the shell must do for the page.
+pub(crate) enum PackagesEvent {
+    /// The package list or the update count changed.
+    Changed,
+    Toast {
+        text: String,
+        is_error: bool,
+    },
+    OpenSkill(String),
+}
+
+/// The Skill packages page. It owns the package model and the dialog focus.
+pub(crate) struct SkillPackagesPage {
+    pub(super) model: SkillPackagesViewModel,
+    pub(super) focus: SkillPackagesFocus,
+    pub(super) client: Option<Arc<dyn DaemonClient>>,
+    fonts: FontFamilies,
+    runtime: Arc<Runtime>,
+    settings: Entity<SettingsPage>,
+    dialog_view: Option<EntityId>,
+}
+
+impl EventEmitter<PackagesEvent> for SkillPackagesPage {}
+
+impl SkillPackagesPage {
+    pub(super) fn new(
+        runtime: Arc<Runtime>,
+        fonts: FontFamilies,
+        settings: Entity<SettingsPage>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            model: SkillPackagesViewModel::new(),
+            focus: SkillPackagesFocus::new(cx),
+            client: None,
+            fonts,
+            runtime,
+            settings,
+            dialog_view: None,
+        }
+    }
+
+    pub(super) fn set_dialog_view(&mut self, view: EntityId) {
+        self.dialog_view = Some(view);
+    }
+}
+
+impl Render for SkillPackagesPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::SkillPackages);
+        crate::ui::views::skill_packages::render_skill_packages_page(
+            &self.model,
+            &self.fonts,
+            window,
+            cx,
+        )
+    }
+}
+
 pub(super) struct PackageDialogView {
-    owner: WeakEntity<ZainoShell>,
+    page: WeakEntity<SkillPackagesPage>,
 }
 
 impl PackageDialogView {
-    pub(super) fn new(owner: WeakEntity<ZainoShell>) -> Self {
-        Self { owner }
+    pub(super) fn new(page: WeakEntity<SkillPackagesPage>) -> Self {
+        Self { page }
     }
 }
 
 impl Render for PackageDialogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dialog = self
-            .owner
-            .update(cx, |shell, cx| shell.render_package_dialog(window, cx))
+            .page
+            .update(cx, |page, cx| page.render_dialog(window, cx))
             .ok()
             .flatten();
         div().relative().size_full().children(dialog)
@@ -37,20 +100,28 @@ impl Render for PackageDialogView {
 }
 
 impl ZainoShell {
-    pub(super) fn notify_package_dialog(&self, cx: &mut Context<Self>) {
-        gpui::App::notify(cx, self.package_dialog_view.entity_id());
+    pub(super) fn reload_skill_packages(&mut self, cx: &mut Context<Self>) {
+        self.packages.update(cx, SkillPackagesPage::reload);
+    }
+}
+
+impl SkillPackagesPage {
+    fn notify_dialog(&self, cx: &mut Context<Self>) {
+        if let Some(view) = self.dialog_view {
+            gpui::App::notify(cx, view);
+        }
     }
 
-    pub(super) fn render_package_dialog(
+    fn render_dialog(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let view_id = self.package_dialog_view.entity_id();
+        let view_id = self.dialog_view?;
         let dialog = crate::ui::views::skill_packages::render_add_dialog(
-            &self.skill_packages,
+            &self.model,
             &self.fonts,
-            &self.packages_focus,
+            &self.focus,
             view_id,
             window,
             cx,
@@ -59,11 +130,12 @@ impl ZainoShell {
         Some(dialog.into_any_element())
     }
 
-    pub(super) fn reload_skill_packages(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let generation = self.skill_packages.begin_load();
+        let generation = self.model.begin_load();
+        cx.notify();
         let future = async move { SkillPackagesViewModel::fetch_packages(&*client).await };
         self.spawn_packages_op(
             cx,
@@ -87,7 +159,7 @@ impl ZainoShell {
         Apply: FnOnce(&mut SkillPackagesViewModel, T) + 'static,
         Lost: FnOnce(&mut SkillPackagesViewModel) + 'static,
     {
-        let runtime = Arc::clone(&self.tokio_rt);
+        let runtime = Arc::clone(&self.runtime);
         let (tx, rx) = oneshot::channel();
         runtime.spawn(async move {
             drop(tx.send(future.await));
@@ -95,55 +167,54 @@ impl ZainoShell {
 
         cx.spawn(async move |this, cx| {
             let outcome = rx.await;
-            drop(this.update(cx, |shell, cx| {
-                let toast_id = shell.skill_packages.toast_id();
+            drop(this.update(cx, |page, cx| {
+                let toast_id = page.model.toast_id();
                 match outcome {
-                    Ok(result) => apply(&mut shell.skill_packages, result),
-                    Err(_) => on_lost(&mut shell.skill_packages),
+                    Ok(result) => apply(&mut page.model, result),
+                    Err(_) => on_lost(&mut page.model),
                 }
-                shell.sync_update_hint();
-                if shell.skill_packages.toast_id() != toast_id
-                    && let Some(toast) = shell.skill_packages.toast().cloned()
+                if page.model.toast_id() != toast_id
+                    && let Some(toast) = page.model.toast().cloned()
                 {
-                    shell.skill_packages.clear_toast();
-                    shell.show_toast(toast.text, toast.is_error, cx);
+                    page.model.clear_toast();
+                    cx.emit(PackagesEvent::Toast {
+                        text: toast.text,
+                        is_error: toast.is_error,
+                    });
                 }
-                shell.notify_package_dialog(cx);
+                cx.emit(PackagesEvent::Changed);
+                page.notify_dialog(cx);
                 cx.notify();
             }));
         })
         .detach();
     }
 
-    fn sync_update_hint(&mut self) {
-        self.skill_packages.apply_sidebar_hint(&mut self.state);
-    }
-
     pub(crate) fn packages_open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.skill_packages.open_add_dialog();
-        window.focus(&self.packages_focus.dialog_repo, cx);
-        self.notify_package_dialog(cx);
+        self.model.open_add_dialog();
+        window.focus(&self.focus.dialog_repo, cx);
+        self.notify_dialog(cx);
     }
 
     pub(crate) fn packages_close_dialog(&mut self, cx: &mut Context<Self>) {
-        self.skill_packages.close_add_dialog();
-        self.notify_package_dialog(cx);
+        self.model.close_add_dialog();
+        self.notify_dialog(cx);
     }
 
     pub(super) fn packages_dialog_enter(&mut self, cx: &mut Context<Self>) {
         let phase = self
-            .skill_packages
+            .model
             .add_dialog
             .as_ref()
             .map(|dialog| dialog.phase.clone());
         match phase {
             Some(AddDialogPhase::Editing) => self.packages_discover(cx),
-            Some(AddDialogPhase::Discovered { .. }) if self.skill_packages.can_install() => {
+            Some(AddDialogPhase::Discovered { .. }) if self.model.can_install() => {
                 self.packages_install(cx);
             }
             _ => {}
         }
-        self.notify_package_dialog(cx);
+        self.notify_dialog(cx);
     }
 
     pub(crate) fn packages_dialog_key(
@@ -153,13 +224,13 @@ impl ZainoShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.skill_packages.add_dialog.is_some() && event.keystroke.key == "tab" {
+        if self.model.add_dialog.is_some() && event.keystroke.key == "tab" {
             let target = match field {
-                DialogField::Repo => &self.packages_focus.dialog_ref,
-                DialogField::GitRef => &self.packages_focus.dialog_repo,
+                DialogField::Repo => &self.focus.dialog_ref,
+                DialogField::GitRef => &self.focus.dialog_repo,
             };
             window.focus(target, cx);
-            self.notify_package_dialog(cx);
+            self.notify_dialog(cx);
         }
     }
 
@@ -169,25 +240,25 @@ impl ZainoShell {
         text: String,
         cx: &mut Context<Self>,
     ) {
-        self.skill_packages.set_dialog_field(
+        self.model.set_dialog_field(
             match field {
                 DialogField::Repo => |dialog| &mut dialog.repo,
                 DialogField::GitRef => |dialog| &mut dialog.git_ref,
             },
             text,
         );
-        self.notify_package_dialog(cx);
+        self.notify_dialog(cx);
     }
 
     pub(crate) fn packages_discover(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let Some(request) = self.skill_packages.begin_discover() else {
-            self.notify_package_dialog(cx);
+        let Some(request) = self.model.begin_discover() else {
+            self.notify_dialog(cx);
             return;
         };
-        self.notify_package_dialog(cx);
+        self.notify_dialog(cx);
         let generation = request.generation;
         let future =
             async move { SkillPackagesViewModel::fetch_discover(&*client, &request).await };
@@ -202,19 +273,19 @@ impl ZainoShell {
     }
 
     pub(crate) fn packages_toggle_skill(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.skill_packages.toggle_discovered_skill(name);
-        self.notify_package_dialog(cx);
+        self.model.toggle_discovered_skill(name);
+        self.notify_dialog(cx);
     }
 
     pub(crate) fn packages_install(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let Some(params) = self.skill_packages.begin_install() else {
-            self.notify_package_dialog(cx);
+        let Some(params) = self.model.begin_install() else {
+            self.notify_dialog(cx);
             return;
         };
-        self.notify_package_dialog(cx);
+        self.notify_dialog(cx);
         let future = async move { SkillPackagesViewModel::fetch_add(&*client, params).await };
         self.spawn_packages_op(
             cx,
@@ -230,9 +301,10 @@ impl ZainoShell {
         let Some(client) = self.client.clone() else {
             return;
         };
-        if !self.skill_packages.begin_check_updates() {
+        if !self.model.begin_check_updates() {
             return;
         }
+        cx.notify();
         let future = async move { SkillPackagesViewModel::fetch_check_updates(&*client).await };
         self.spawn_packages_op(
             cx,
@@ -249,9 +321,10 @@ impl ZainoShell {
             return;
         };
         let name = name.to_owned();
-        if !self.skill_packages.begin_update(&name) {
+        if !self.model.begin_update(&name) {
             return;
         }
+        cx.notify();
         let fetch_name = name.clone();
         let apply_name = name.clone();
         let lost_name = name;
@@ -272,9 +345,10 @@ impl ZainoShell {
             return;
         };
         let name = name.to_owned();
-        if !self.skill_packages.begin_update(&name) {
+        if !self.model.begin_update(&name) {
             return;
         }
+        cx.notify();
         let fetch_name = name.clone();
         let apply_name = name.clone();
         let lost_name = name;
@@ -295,9 +369,10 @@ impl ZainoShell {
             return;
         };
         let name = name.to_owned();
-        if !self.skill_packages.begin_remove(&name) {
+        if !self.model.begin_remove(&name) {
             return;
         }
+        cx.notify();
         let fetch_name = name.clone();
         let apply_name = name.clone();
         let lost_name = name;
@@ -314,12 +389,7 @@ impl ZainoShell {
     }
 
     pub(crate) fn packages_dismiss_conflict(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.skill_packages.dismiss_conflict(name);
-        cx.notify();
-    }
-
-    pub(crate) fn packages_open_skill(&mut self, store_path: &str, cx: &mut Context<Self>) {
-        self.state.open_store_file(store_path);
+        self.model.dismiss_conflict(name);
         cx.notify();
     }
 
@@ -334,10 +404,10 @@ impl ZainoShell {
         let Some(client) = self.client.clone() else {
             return;
         };
-        if !self.skill_packages.begin_editor_launch() {
+        if !self.model.begin_editor_launch() {
             return;
         }
-        let editor = self.settings_page.read(cx).editor();
+        let editor = self.settings.read(cx).editor();
         let fetch_file = file.clone();
         let future = async move {
             match client.daemon_status().await {
@@ -418,8 +488,10 @@ mod tests {
         app.simulate_keystrokes(window.into(), "enter");
         app.update(|cx| {
             window.update(cx, |shell, window, cx| {
-                assert!(shell.packages_focus.dialog_repo.is_focused(window));
-                shell.packages_close_dialog(cx);
+                assert!(shell.packages.read(cx).focus.dialog_repo.is_focused(window));
+                shell
+                    .packages
+                    .update(cx, super::SkillPackagesPage::packages_close_dialog);
                 *shell.connection = ConnectionState::Offline {
                     reason: "Disconnected".into(),
                 };
@@ -504,7 +576,7 @@ mod tests {
             let settings = cx.new(|cx| crate::ui::views::SettingsPage::new(rt.clone(), None, cx));
             let mut shell = ZainoShell::build(rt.clone(), fonts, settings, cx);
             shell.connection.mark_connected(init);
-            shell.client = Some(mock.clone());
+            shell.set_client(Some(mock.clone()), cx);
             shell.listen_for_daemon_notifications(cx);
             shell.state.route = NavRoute::SkillPackages;
             shell
@@ -517,13 +589,13 @@ mod tests {
             };
         let assert_state = |app: &TestAppContext, discovering, loading, git_ref: &str| {
             app.update(|cx| {
-                window.update(cx, |shell, window, _| {
+                window.update(cx, |shell, window, cx| {
                     assert!(
-                        shell.packages_focus.dialog_ref.is_focused(window),
+                        shell.packages.read(cx).focus.dialog_ref.is_focused(window),
                         "ref field lost focus"
                     );
-                    assert!(!shell.packages_focus.dialog_repo.is_focused(window));
-                    let model = &shell.skill_packages;
+                    assert!(!shell.packages.read(cx).focus.dialog_repo.is_focused(window));
+                    let model = &shell.packages.read(cx).model;
                     let dialog = model.add_dialog.as_ref().expect("dialog is open");
                     assert_eq!(dialog.repo, "https://github.com/acme/plugins.git");
                     assert_eq!(dialog.git_ref, git_ref);
@@ -556,18 +628,22 @@ mod tests {
         };
 
         update(app, |shell, window, cx| {
-            shell.packages_open_dialog(window, cx);
-            shell.packages_set_text(
-                DialogField::Repo,
-                "https://github.com/acme/plugins.git".to_owned(),
-                cx,
-            );
+            shell
+                .packages
+                .update(cx, |page, cx| page.packages_open_dialog(window, cx));
+            shell.packages.update(cx, |page, cx| {
+                page.packages_set_text(
+                    DialogField::Repo,
+                    "https://github.com/acme/plugins.git".to_owned(),
+                    cx,
+                );
+            });
         });
         app.run_until_parked_with_frame();
         app.simulate_keystrokes(window.into(), "shift-tab");
         app.update(|cx| {
-            window.update(cx, |shell, window, _| {
-                assert!(shell.packages_focus.footer_last.is_focused(window));
+            window.update(cx, |shell, window, cx| {
+                assert!(shell.packages.read(cx).focus.footer_last.is_focused(window));
             })
         })
         .expect("inspect dialog wrap");
@@ -575,7 +651,11 @@ mod tests {
         assert_state(app, false, false, "");
 
         let old = mock.hold_packages_discover();
-        update(app, |shell, _, cx| shell.packages_discover(cx));
+        update(app, |shell, _, cx| {
+            shell
+                .packages
+                .update(cx, super::SkillPackagesPage::packages_discover);
+        });
         run_rpc_tasks(1);
         assert_state(app, true, false, "");
 
@@ -590,11 +670,17 @@ mod tests {
         assert_state(app, true, true, "");
 
         update(app, |shell, _, cx| {
-            shell.packages_set_text(DialogField::GitRef, "main".to_owned(), cx);
+            shell.packages.update(cx, |page, cx| {
+                page.packages_set_text(DialogField::GitRef, "main".to_owned(), cx);
+            });
         });
         assert_state(app, false, true, "main");
         let current = mock.hold_packages_discover();
-        update(app, |shell, _, cx| shell.packages_discover(cx));
+        update(app, |shell, _, cx| {
+            shell
+                .packages
+                .update(cx, super::SkillPackagesPage::packages_discover);
+        });
         run_rpc_tasks(3);
         assert_state(app, true, true, "main");
 
@@ -612,9 +698,9 @@ mod tests {
         run_rpc_tasks(2);
         app.run_until_parked_with_frame();
         assert_state(app, false, true, "main");
-        update(app, |shell, _, _| {
+        update(app, |shell, _, cx| {
             assert!(matches!(
-                shell.skill_packages.add_dialog.as_ref().map(|dialog| &dialog.phase),
+                shell.packages.read(cx).model.add_dialog.as_ref().map(|dialog| &dialog.phase),
                 Some(AddDialogPhase::Discovered { commit, .. }) if commit == "current-commit"
             ));
         });
@@ -636,10 +722,12 @@ mod tests {
         run_rpc_tasks(0);
         app.run_until_parked_with_frame();
         assert_state(app, false, false, "main-final");
-        update(app, |shell, _, _| {
+        update(app, |shell, _, cx| {
             assert!(
                 shell
-                    .skill_packages
+                    .packages
+                    .read(cx)
+                    .model
                     .load_error
                     .as_deref()
                     .is_some_and(|error| error.contains("reload failed"))
@@ -727,8 +815,9 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             view.run_until_parked_with_frame();
-            if shell.read_with(view, |shell, _| {
-                !shell.skill_packages.is_loading() && !shell.skill_packages.packages.is_empty()
+            if shell.read_with(view, |shell, cx| {
+                let model = &shell.packages.read(cx).model;
+                !model.is_loading() && !model.packages.is_empty()
             }) {
                 break;
             }
@@ -778,7 +867,7 @@ mod tests {
             view.simulate_resize(gpui::size(px(width), px(height)));
             view.update(|window, _| {
                 window.set_rem_size(px(base));
-                window.refresh();
+                crate::ui::full_redraw(window);
             });
             shell.update(view, |_, cx| cx.notify());
             view.run_until_parked_with_frame();
@@ -821,13 +910,15 @@ mod tests {
         let (runtime, _client, shell, mut view) = open_skill_packages(app).await;
         let view = &mut view;
         shell.update(view, |shell, cx| {
-            if let Some(card) = shell.skill_packages.packages.first_mut() {
-                card.conflict = Some(crate::model::packages::ConflictState {
-                    files: vec!["skills/alpha/SKILL.md".into()],
-                    markers_written: false,
-                });
-            }
-            cx.notify();
+            shell.packages.update(cx, |page, cx| {
+                if let Some(card) = page.model.packages.first_mut() {
+                    card.conflict = Some(crate::model::packages::ConflictState {
+                        files: vec!["skills/alpha/SKILL.md".into()],
+                        markers_written: false,
+                    });
+                }
+                cx.notify();
+            });
         });
         view.run_until_parked_with_frame();
         let card = wait_for_bounds(&runtime, view, "packages-card-0");
@@ -845,7 +936,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             view.run_until_parked_with_frame();
-            if shell.read_with(view, |shell, _| shell.skill_packages.is_empty()) {
+            if shell.read_with(view, |shell, cx| shell.packages.read(cx).model.is_empty()) {
                 break;
             }
             assert!(Instant::now() < deadline, "Remove did not drop the card");
@@ -866,7 +957,7 @@ mod tests {
         let first = wait_for_bounds(&runtime, view, "add-package-repo");
         view.background_executor()
             .advance_clock(Duration::from_millis(220));
-        view.update(|window, _| window.refresh());
+        view.update(|window, _| crate::ui::full_redraw(window));
         view.run_until_parked_with_frame();
         let settled = wait_for_bounds(&runtime, view, "add-package-repo");
         assert_eq!(first.origin.y - settled.origin.y, px(8.0));
@@ -894,7 +985,13 @@ mod tests {
         view.simulate_keystrokes("shift-tab");
         view.update(|window, cx| {
             assert!(
-                shell.read(cx).packages_focus.footer_last.is_focused(window),
+                shell
+                    .read(cx)
+                    .packages
+                    .read(cx)
+                    .focus
+                    .footer_last
+                    .is_focused(window),
                 "Shift+Tab must focus the dialog footer"
             );
         });
@@ -913,10 +1010,12 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             view.run_until_parked_with_frame();
-            if shell.read_with(view, |shell, _| {
+            if shell.read_with(view, |shell, cx| {
                 matches!(
                     shell
-                        .skill_packages
+                        .packages
+                        .read(cx)
+                        .model
                         .add_dialog
                         .as_ref()
                         .map(|dialog| &dialog.phase),
@@ -933,7 +1032,9 @@ mod tests {
         view.simulate_keystrokes("tab tab");
         view.simulate_keystrokes("space");
         view.run_until_parked_with_frame();
-        assert!(shell.read_with(view, |shell, _| { shell.skill_packages.can_install() }));
+        assert!(shell.read_with(view, |shell, cx| {
+            shell.packages.read(cx).model.can_install()
+        }));
         let _ = wait_for_bounds(&runtime, view, "add-package-add");
         assert!(view.drawn_bounds("add-package-add-disabled").is_none());
 

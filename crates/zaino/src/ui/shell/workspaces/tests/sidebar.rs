@@ -103,7 +103,7 @@ impl Fixture {
         self.view
             .background_executor()
             .advance_clock(Duration::from_millis(millis));
-        self.view.update(|window, _| window.refresh());
+        self.view.update(|window, _| crate::ui::full_redraw(window));
         self.view.run_until_parked_with_frame();
     }
 
@@ -584,7 +584,9 @@ async fn workspace_group_collapses_in_220ms_with_an_svg_chevron(app: &mut TestAp
     fixture.view.run_until_parked_with_frame();
     assert_eq!(fixture.wait(sessions).size.height, initial);
     clock.advance_clock(Duration::from_millis(40));
-    fixture.view.update(|window, _| window.refresh());
+    fixture
+        .view
+        .update(|window, _| crate::ui::full_redraw(window));
     fixture.view.run_until_parked_with_frame();
     let mid = fixture.wait(sessions).size.height;
     assert!(mid < initial && mid > gpui::px(0.0), "{mid:?}");
@@ -627,7 +629,9 @@ async fn usage_bar_moves_to_new_value_in_320ms_and_honors_reduce_motion(app: &mu
     fixture.click("week");
     fixture.view.run_until_parked_with_frame();
     clock.advance_clock(Duration::from_millis(40));
-    fixture.view.update(|window, _| window.refresh());
+    fixture
+        .view
+        .update(|window, _| crate::ui::full_redraw(window));
     fixture.view.run_until_parked_with_frame();
     let mid = fixture.wait(bar).size.width;
     assert!(mid > start, "{start:?} -> {mid:?}");

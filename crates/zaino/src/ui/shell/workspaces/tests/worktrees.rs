@@ -158,7 +158,9 @@ async fn archive_worktree_refuses_then_confirms_with_second_hold_and_updates_sid
                 .view
                 .background_executor()
                 .advance_clock(Duration::from_millis(100));
-            fixture.view.update(|window, _| window.refresh());
+            fixture
+                .view
+                .update(|window, _| crate::ui::full_redraw(window));
             fixture.view.run_until_parked();
             fixture.frame();
             fixture.pump();
@@ -354,7 +356,9 @@ async fn delete_dialog_closes_on_escape_and_scrim_and_drops_the_pending_archive(
     fixture.open_settings();
     let archive_button: &'static str = format!("settings-archive-{}", managed.id).leak();
     let closed = |fixture: &mut Fixture| {
-        fixture.view.update(|window, _| window.refresh());
+        fixture
+            .view
+            .update(|window, _| crate::ui::full_redraw(window));
         fixture.view.run_until_parked();
         assert!(fixture.view.drawn_bounds("hold-delete-dialog").is_none());
         fixture.shell.read_with(&fixture.view, |shell, _| {

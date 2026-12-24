@@ -9,6 +9,45 @@ use zaino_protocol::{SessionDto, SessionListParams, WorkspaceDto};
 use super::settings::{ClientSettingsError, load_client_json, save_client_json};
 use crate::daemon_client::{DaemonClient, DaemonClientError};
 
+/// Orders Sessions by the number in their ID before falling back to text order.
+fn compare_session_ids(a: &str, b: &str) -> std::cmp::Ordering {
+    session_id_number(a)
+        .cmp(&session_id_number(b))
+        .then_with(|| a.cmp(b))
+}
+
+/// Returns the trailing decimal number of a Session ID, if it has one.
+fn session_id_number(id: &str) -> Option<u64> {
+    let start = id
+        .rfind(|ch: char| !ch.is_ascii_digit())
+        .map_or(0, |i| i + 1);
+    if start == id.len() {
+        return None;
+    }
+    id[start..].parse().ok()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SessionKey(String);
+
+impl SessionKey {
+    fn new(id: &str) -> Self {
+        Self(id.to_owned())
+    }
+}
+
+impl Ord for SessionKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        compare_session_ids(&self.0, &other.0)
+    }
+}
+
+impl PartialOrd for SessionKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DaemonId(pub(crate) Option<String>);
 
@@ -66,14 +105,17 @@ struct TabSet {
 }
 
 impl TabSet {
-    fn remove_missing_sessions(&mut self, sessions: &BTreeMap<String, OwnedByDaemon<SessionDto>>) {
+    fn remove_missing_sessions(
+        &mut self,
+        sessions: &BTreeMap<SessionKey, OwnedByDaemon<SessionDto>>,
+    ) {
         // Drop the active tab last so fallback only considers tabs that will survive.
         let mut closed: Vec<_> = self
             .tabs
             .iter()
             .filter(|tab| {
                 tab.session_id()
-                    .is_some_and(|id| !sessions.contains_key(id))
+                    .is_some_and(|id| !sessions.contains_key(&SessionKey::new(id)))
             })
             .cloned()
             .collect();
@@ -124,7 +166,7 @@ impl TabLayout {
 #[derive(Default, Eq, PartialEq)]
 pub(crate) struct WorkspaceSnapshot {
     workspaces: Vec<OwnedByDaemon<WorkspaceDto>>,
-    sessions: BTreeMap<String, OwnedByDaemon<SessionDto>>,
+    sessions: BTreeMap<SessionKey, OwnedByDaemon<SessionDto>>,
 }
 
 impl WorkspaceSnapshot {
@@ -147,8 +189,9 @@ impl WorkspaceSnapshot {
                         .any(|ws| ws.id == session.workspace_id)
             })
             .map(|session| {
+                let key = SessionKey::new(&session.id);
                 (
-                    session.id.clone(),
+                    key,
                     OwnedByDaemon {
                         daemon: daemon.clone(),
                         value: session,
@@ -238,11 +281,12 @@ impl Workspaces {
     }
 
     pub(crate) fn session(&self, id: &str) -> Option<&OwnedByDaemon<SessionDto>> {
-        self.snapshot.sessions.get(id)
+        self.snapshot.sessions.get(&SessionKey::new(id))
     }
 
     pub(crate) fn refresh_session(&mut self, session: SessionDto) {
-        if let Some(current) = self.snapshot.sessions.get_mut(&session.id)
+        let key = SessionKey::new(&session.id);
+        if let Some(current) = self.snapshot.sessions.get_mut(&key)
             && current.latest_seq <= session.latest_seq
         {
             current.value = session;
@@ -250,7 +294,7 @@ impl Workspaces {
     }
 
     pub(crate) fn remove_archived_session(&mut self, id: &str) {
-        self.snapshot.sessions.remove(id);
+        self.snapshot.sessions.remove(&SessionKey::new(id));
         for set in self.layout.sets.values_mut() {
             set.remove_missing_sessions(&self.snapshot.sessions);
         }

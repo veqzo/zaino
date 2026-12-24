@@ -29,6 +29,21 @@ impl<'a> Fixture<'a> {
         app: &'a mut TestAppContext,
         usage: Option<UsageGetResult>,
     ) -> anyhow::Result<Self> {
+        Self::with_options(app, usage, 1).await
+    }
+
+    async fn with_sessions(
+        app: &'a mut TestAppContext,
+        session_count: usize,
+    ) -> anyhow::Result<Self> {
+        Self::with_options(app, None, session_count).await
+    }
+
+    async fn with_options(
+        app: &'a mut TestAppContext,
+        usage: Option<UsageGetResult>,
+        session_count: usize,
+    ) -> anyhow::Result<Self> {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -42,16 +57,24 @@ impl<'a> Fixture<'a> {
             })
             .await?
             .workspace;
-        let session = client
-            .session_create(SessionCreateParams {
-                workspace_id: workspace.id.clone(),
-                title: Some("Alpha session".into()),
-                harness: HarnessKind::DEFAULT.as_str().to_owned(),
-                role: None,
-                model: None,
-            })
-            .await?
-            .session;
+        let mut session_id = String::new();
+        for index in 0..session_count {
+            let session = client
+                .session_create(SessionCreateParams {
+                    workspace_id: workspace.id.clone(),
+                    title: Some(if index == 0 {
+                        "Alpha session".into()
+                    } else {
+                        format!("Session {index}")
+                    }),
+                    harness: HarnessKind::DEFAULT.as_str().to_owned(),
+                    role: None,
+                    model: None,
+                })
+                .await?
+                .session;
+            session_id = session.id;
+        }
         let mut init = client.initialize().await?;
         if let Some(usage) = usage {
             client.set_usage(usage);
@@ -70,7 +93,7 @@ impl<'a> Fixture<'a> {
             shell,
             view,
             workspace_id: workspace.id,
-            session_id: session.id,
+            session_id,
         };
         fixture.wait(format!("session-{}", fixture.session_id).leak());
         Ok(fixture)
@@ -607,4 +630,18 @@ fn session_tag_colors_follow_state() {
         session_status(SessionStateKind::WaitingForReply).2,
         colors::TEXT_MUTED
     );
+}
+
+#[gpui::test]
+async fn sidebar_orders_sessions_by_id_number(app: &mut TestAppContext) {
+    let mut fixture = Fixture::with_sessions(app, 10).await.unwrap();
+    let mut previous = None;
+    for n in 1..=10 {
+        let selector: &'static str = format!("session-sess-{n}").leak();
+        let y = fixture.wait(selector).origin.y;
+        if let Some(previous) = previous {
+            assert!(y > previous, "sess-{n} must follow the previous session");
+        }
+        previous = Some(y);
+    }
 }

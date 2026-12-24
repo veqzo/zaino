@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, AppContext as _, BoxShadow, Context, Div, Hsla,
-    InteractiveElement as _, IntoElement as _, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, WeakEntity, Window, div, list, px,
+    InteractiveElement as _, IntoElement as _, ParentElement as _, Role,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, list, px,
 };
 use zaino_protocol::{
     PermissionDecision, PermissionOptionDto, SessionArchiveParams, SessionDto,
@@ -24,7 +24,7 @@ use self::motion::{
     PLAN_COLOR_DURATION, TOOL_OUTPUT_DURATION,
 };
 use self::timeline::{
-    Content, Permission, PermissionStatus, PreparedEvent, ResultKind, StepStatus, Timeline,
+    Content, Permission, PermissionStatus, PreparedEvent, ResultKind, StepStatus, Timeline, Tool,
     ToolStatus,
 };
 use super::{Tab, ZainoShell};
@@ -244,6 +244,15 @@ impl ZainoShell {
                     session.state = *state;
                     session.error.clone_from(error);
                     true
+                }
+                Some(SessionEventKind::TurnCompleted { stop_reason })
+                    if stop_reason.eq_ignore_ascii_case("cancelled")
+                        || stop_reason.eq_ignore_ascii_case("canceled") =>
+                {
+                    session
+                        .progress
+                        .as_mut()
+                        .is_some_and(|progress| progress.step.take().is_some())
                 }
                 Some(SessionEventKind::ModelModeChanged { model, mode }) => {
                     session.model.clone_from(model);
@@ -770,12 +779,16 @@ impl ZainoShell {
                 if output_active {
                     render.window.request_animation_frame();
                 }
+                let appearance = tool_appearance(&tool.status);
                 let mut tool_row = div()
                     .font_family(self.fonts.mono.clone())
                     .text_size(unit(12.0))
-                    .text_color(colors::TEXT_3.to_hsla());
+                    .text_color(appearance.row.to_hsla());
                 tool_row = tool_row.child(
                     toggle("tool")
+                        .role(Role::Button)
+                        .aria_label(tool_accessible_label(tool))
+                        .aria_expanded(tool.expanded)
                         .px(unit(4.0))
                         .py(unit(2.0))
                         .rounded(unit(7.0))
@@ -803,12 +816,12 @@ impl ZainoShell {
                                 div()
                                     .mt(unit(6.0))
                                     .border_l(unit(2.0))
-                                    .border_color(colors::TREE_LINE.to_hsla())
+                                    .border_color(appearance.rule.to_hsla())
                                     .pl(unit(12.0))
                                     .py(unit(4.0))
                                     .text_size(unit(11.5))
                                     .line_height(unit(17.0))
-                                    .text_color(colors::TEXT_2.to_hsla())
+                                    .text_color(appearance.output.to_hsla())
                                     .children(
                                         tool.output
                                             .iter()
@@ -1328,6 +1341,42 @@ fn step_text_color(status: StepStatus) -> ColorToken {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ToolAppearance {
+    row: ColorToken,
+    output: ColorToken,
+    rule: ColorToken,
+}
+
+fn tool_appearance(status: &ToolStatus) -> ToolAppearance {
+    if status.is_failed() {
+        ToolAppearance {
+            row: colors::DANGER,
+            output: colors::DANGER,
+            rule: colors::DANGER,
+        }
+    } else {
+        ToolAppearance {
+            row: colors::TEXT_3,
+            output: colors::TEXT_2,
+            rule: colors::TREE_LINE,
+        }
+    }
+}
+
+fn tool_accessible_label(tool: &Tool) -> String {
+    let mut label = tool.title.to_string();
+    if tool.status.is_failed() {
+        label.push_str(" · failed");
+    }
+    if let Some(ms) = tool.duration {
+        label.push_str(" · ");
+        label.push_str(&ms.to_string());
+        label.push_str("ms");
+    }
+    label
+}
+
 fn subagent_state(status: &ToolStatus) -> (String, ColorToken) {
     match status {
         ToolStatus::InProgress => ("Running".to_owned(), colors::SUCCESS),
@@ -1462,10 +1511,50 @@ fn thinking_frames_leave_parent_idle(app: &mut gpui::TestAppContext) {
 #[cfg(test)]
 mod tests {
     use super::{
-        PermissionStatus, ResultKind, answered_permission_title, answered_permission_title_for,
-        colors, permission_border, short_result,
+        PermissionStatus, ResultKind, ToolAppearance, answered_permission_title,
+        answered_permission_title_for, colors, permission_border, short_result,
+        tool_accessible_label, tool_appearance,
     };
     use zaino_protocol::PermissionDecision;
+
+    #[test]
+    fn failed_tool_rows_use_danger_and_other_statuses_keep_todays_colors() {
+        assert_eq!(
+            tool_appearance(&super::ToolStatus::Failed),
+            ToolAppearance {
+                row: colors::DANGER,
+                output: colors::DANGER,
+                rule: colors::DANGER,
+            }
+        );
+        for status in [
+            super::ToolStatus::default(),
+            super::ToolStatus::Pending,
+            super::ToolStatus::InProgress,
+            super::ToolStatus::Completed,
+            super::ToolStatus::Other("cancelled".into()),
+        ] {
+            assert_eq!(
+                tool_appearance(&status),
+                ToolAppearance {
+                    row: colors::TEXT_3,
+                    output: colors::TEXT_2,
+                    rule: colors::TREE_LINE,
+                },
+                "{status:?}"
+            );
+        }
+
+        let mut failed = super::Tool::default();
+        failed.title = "cargo test".into();
+        failed.status = super::ToolStatus::Failed;
+        failed.duration = Some(42);
+        assert_eq!(tool_accessible_label(&failed), "cargo test · failed · 42ms");
+        let mut statusless = super::Tool::default();
+        statusless.title = "cargo test".into();
+        statusless.duration = Some(42);
+        assert_eq!(tool_accessible_label(&statusless), "cargo test · 42ms");
+    }
 
     #[test]
     fn permission_card_uses_its_surface_and_status_border_colours() {

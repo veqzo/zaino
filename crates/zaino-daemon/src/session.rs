@@ -830,11 +830,17 @@ impl SessionManager {
                         let seq = guard.dto.latest_seq + 1;
                         guard.pending_results.push_back(seq);
                     }
-                    record_and_emit(
-                        &mut guard,
-                        &notifications,
-                        SessionEventKind::TurnCompleted { stop_reason },
-                    );
+                    let completed = SessionEventKind::TurnCompleted { stop_reason };
+                    let progress_changed = progress::reduce(&mut guard.dto.progress, &completed);
+                    record_and_emit(&mut guard, &notifications, completed);
+                    if progress_changed {
+                        let progress = guard.dto.progress.clone().unwrap_or_default();
+                        record_and_emit(
+                            &mut guard,
+                            &notifications,
+                            SessionEventKind::ProgressChanged { progress },
+                        );
+                    }
                     set_state(
                         &mut guard,
                         &notifications,

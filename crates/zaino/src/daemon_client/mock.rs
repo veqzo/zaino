@@ -1660,6 +1660,10 @@ impl DaemonClient for MockDaemonClient {
                     data: None,
                 })?;
             session.state = SessionStateKind::Idle;
+            session.latest_seq += 1;
+            if let Some(progress) = &mut session.progress {
+                progress.step = None;
+            }
             Ok(SessionCancelResult {
                 session: session.clone(),
             })

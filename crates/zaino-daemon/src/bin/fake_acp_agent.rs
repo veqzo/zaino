@@ -134,6 +134,14 @@ fn mode_selection(current: &str) -> Value {
 }
 
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    if std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == "--background-child-sleep")
+    {
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
     record_launch()?;
     if std::env::args_os()
         .nth(1)
@@ -428,6 +436,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let Some(req_id) = id else {
                     continue;
                 };
+                if scenario == "background_child" {
+                    spawn_background_child(&args)?;
+                }
                 if let Some(path) = turn_error {
                     let error: Value = serde_json::from_slice(&std::fs::read(path)?)?;
                     send_json(
@@ -617,6 +628,35 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+/// Spawns a detached background grandchild and records its PID for a containment test.
+fn spawn_background_child(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::{Command, Stdio};
+
+    let pid_path = match args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--background-pid").then_some(pair[1].clone()))
+        .or_else(|| std::env::var_os("ZAINO_FAKE_ACP_BACKGROUND_PID"))
+    {
+        Some(path) => PathBuf::from(path),
+        None => return Err(std::io::Error::other("missing --background-pid").into()),
+    };
+    let child = Command::new(std::env::current_exe()?)
+        .arg("--background-child-sleep")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let pid = child.id().to_string();
+    if let Some(parent) = pid_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temp = pid_path.with_extension("tmp");
+    std::fs::write(&temp, pid)?;
+    std::fs::rename(&temp, &pid_path)?;
+    drop(child);
+    Ok(())
 }
 
 fn fake_usage_command(

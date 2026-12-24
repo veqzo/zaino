@@ -409,7 +409,7 @@ for /f \"usebackq\" %%p in (`powershell -NoProfile -Command \"(Get-CimInstance W
     }
 }
 
-fn process_exists(pid: u32) -> anyhow::Result<bool> {
+pub(super) fn process_exists(pid: u32) -> anyhow::Result<bool> {
     #[cfg(unix)]
     {
         let pid = i32::try_from(pid)?;
@@ -554,17 +554,39 @@ fn allocate_free_loopback_port() -> anyhow::Result<u16> {
 const DAEMON_BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(super) fn resolve_or_build_daemon_bin() -> anyhow::Result<PathBuf> {
+    let (workspace_root, target_dir) = workspace_and_target_dir()?;
+    build_daemon_binary(&workspace_root)?;
+    resolve_built_bin(
+        &target_dir,
+        if cfg!(windows) {
+            "zaino-daemon.exe"
+        } else {
+            "zaino-daemon"
+        },
+    )
+}
+
+#[cfg(windows)]
+pub(super) fn resolve_or_build_fake_acp_bin() -> anyhow::Result<PathBuf> {
+    let (workspace_root, target_dir) = workspace_and_target_dir()?;
+    build_daemon_binary(&workspace_root)?;
+    resolve_built_bin(
+        &target_dir,
+        if cfg!(windows) {
+            "fake-acp-agent.exe"
+        } else {
+            "fake-acp-agent"
+        },
+    )
+}
+
+fn workspace_and_target_dir() -> anyhow::Result<(PathBuf, PathBuf)> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
         .parent()
         .and_then(Path::parent)
-        .context("workspace root")?;
-    let exe_name = if cfg!(windows) {
-        "zaino-daemon.exe"
-    } else {
-        "zaino-daemon"
-    };
-
+        .context("workspace root")?
+        .to_path_buf();
     let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
         Some(dir) => {
             let dir = PathBuf::from(dir);
@@ -576,13 +598,14 @@ pub(super) fn resolve_or_build_daemon_bin() -> anyhow::Result<PathBuf> {
         }
         None => workspace_root.join("target"),
     };
+    Ok((workspace_root, target_dir))
+}
 
-    build_daemon_binary(workspace_root)?;
-
+fn resolve_built_bin(target_dir: &Path, exe_name: &str) -> anyhow::Result<PathBuf> {
     let candidate = target_dir.join("debug").join(exe_name);
     anyhow::ensure!(
         candidate.is_file(),
-        "zaino-daemon binary not found at {} after build",
+        "{exe_name} not found at {} after build",
         candidate.display()
     );
     Ok(candidate)
@@ -600,6 +623,8 @@ fn build_daemon_binary(workspace_root: &Path) -> anyhow::Result<()> {
             "zaino-daemon",
             "--bin",
             "zaino-daemon",
+            "--bin",
+            "fake-acp-agent",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

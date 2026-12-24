@@ -19,6 +19,9 @@ pub(crate) fn resolve_program_in_env(
         .into_iter()
         .flatten()
         .collect();
+    #[cfg(windows)]
+    let pathext = path_extensions(env);
+    #[cfg(not(windows))]
     let mut pathext = path_extensions(env);
     #[cfg(not(windows))]
     pathext.insert(0, OsString::new());

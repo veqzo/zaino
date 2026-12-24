@@ -17,7 +17,7 @@ use zaino_harness::Harness;
 // Exercise the Daemon's real Windows spawn path with a failing assignment
 // without adding a test option to the Daemon's runtime configuration.
 #[cfg(windows)]
-#[path = "../../src/git/windows_job.rs"]
+#[path = "../../src/windows_job.rs"]
 mod windows_job;
 
 struct FakeMcpProber {
@@ -76,9 +76,7 @@ async fn project_probe_fails_when_windows_job_assignment_is_denied() -> anyhow::
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.args(["--ignored", "--exact", "status::pipe_wait_fixture"])
         .env("ZAINO_TEST_PIPE_MONITOR", monitor.local_addr()?.to_string());
-    let mut info = win32job::ExtendedLimitInfo::new();
-    info.limit_kill_on_job_close();
-    let job = win32job::Job::create_with_limit_info(&info)?;
+    let job = windows_job::create_kill_on_close()?;
 
     let mut pid = None;
     let result = windows_job::spawn(&mut cmd, job, |job, child| {

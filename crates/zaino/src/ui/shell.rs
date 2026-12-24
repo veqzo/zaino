@@ -908,6 +908,11 @@ impl ZainoShell {
     }
 
     fn publish_models(&mut self, cx: &mut Context<Self>) {
+        // A hidden clock leaves a relative label old. Refresh it before the first publish,
+        // because GPUI drops a notification from a draw.
+        if matches!(*self.state.sync, SyncBadge::Clean { .. }) && !self.clock.read(cx).visible {
+            self.refresh_sync_state(cx);
+        }
         self.state.sync.publish(cx);
         self.connection.publish(cx);
         self.workspace_shell.model.publish(cx);
@@ -2011,10 +2016,6 @@ impl ZainoShell {
         });
 
         let now = cx.background_executor().now();
-        if matches!(*self.state.sync, SyncBadge::Clean { .. }) && !self.clock.read(cx).visible {
-            self.refresh_sync_state(cx);
-            self.state.sync.publish(cx);
-        }
         self.state.drift_count = self.files_view.read(cx).drift_count();
         let editor = self.settings_page.read(cx).editor();
         self.files_view.update(cx, |view, cx| {
@@ -2102,26 +2103,6 @@ impl ZainoShell {
                     window.focus_prev(cx);
                 }
             }))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let key = &event.keystroke;
-                let modifiers = key.modifiers;
-                if !(modifiers.control || modifiers.platform) || modifiers.alt || modifiers.function
-                {
-                    return;
-                }
-                let current = this.settings_page.read(cx).ui_scale();
-                let scale = match key.key_char.as_deref().unwrap_or(&key.key) {
-                    "+" | "=" => current.step(true),
-                    "-" => current.step(false),
-                    "0" => crate::model::settings::UiScale::default(),
-                    _ => return,
-                };
-                window.prevent_default();
-                cx.stop_propagation();
-                this.settings_page
-                    .update(cx, |page, cx| page.set_ui_scale(scale, cx));
-            }))
-            .on_key_down(cx.listener(Self::handle_key_down))
             .child(sidebar)
             .child(content)
             .children(title_bar.resize_handles(window))
@@ -2237,12 +2218,33 @@ impl Render for ZainoShell {
             return div().size_full().child(remote.clone()).into_any_element();
         }
         let overlays = self.render_overlays(cx);
-        div()
+        // The overlays are siblings of the shell, so its keys and text style are set here.
+        crate::theme::typography(crate::theme::TextRole::Body)
             .relative()
             .size_full()
             .flex()
             .font_family(self.fonts.ui.clone())
             .text_color(colors::TEXT.to_hsla())
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                let modifiers = key.modifiers;
+                if !(modifiers.control || modifiers.platform) || modifiers.alt || modifiers.function
+                {
+                    return;
+                }
+                let current = this.settings_page.read(cx).ui_scale();
+                let scale = match key.key_char.as_deref().unwrap_or(&key.key) {
+                    "+" | "=" => current.step(true),
+                    "-" => current.step(false),
+                    "0" => crate::model::settings::UiScale::default(),
+                    _ => return,
+                };
+                window.prevent_default();
+                cx.stop_propagation();
+                this.settings_page
+                    .update(cx, |page, cx| page.set_ui_scale(scale, cx));
+            }))
+            .on_key_down(cx.listener(Self::handle_key_down))
             .child(self.shell_view.clone().cached(overlay_fill()))
             .child(self.wake.clone())
             .children(overlays)

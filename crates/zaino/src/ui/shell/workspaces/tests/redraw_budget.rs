@@ -1795,3 +1795,210 @@ async fn offline_page_is_idle(app: &mut TestAppContext) {
     );
     assert_idle(&mut fixture, "Offline");
 }
+
+fn sync_labels(fixture: &mut Fixture) -> (String, String) {
+    fixture.shell.read_with(&fixture.view, |shell, _| {
+        let label = |badge: &crate::model::SyncBadge| match badge {
+            crate::model::SyncBadge::Clean { label } => label.clone(),
+            other => format!("{other:?}"),
+        };
+        (label(&shell.state.sync), label(&shell.sidebar_model.sync))
+    })
+}
+
+fn synced_fixture(fixture: &mut Fixture) {
+    fixture.activate();
+    frame_until(fixture, |fixture| fixture.client.sync_status_count() > 0);
+    fixture.settle(Duration::from_millis(100));
+    fixture
+        .client
+        .emit_notification(DaemonNotification::SyncStatusChanged(
+            zaino_protocol::SyncStatusChangedNotification {
+                status: zaino_protocol::SyncStatusResult {
+                    initialized: true,
+                    remote: Some("origin".into()),
+                    branch: Some("main".into()),
+                    dirty: false,
+                    ahead: 0,
+                    behind: 0,
+                    state: "idle".into(),
+                },
+            },
+        ));
+    frame_until(fixture, |fixture| sync_labels(fixture).1 == "Synced");
+    let sync_row = fixture.wait("nav-sync-row");
+    fixture
+        .view
+        .simulate_click(sync_row.center(), Modifiers::default());
+    frame_until(fixture, |fixture| {
+        sync_labels(fixture).1 == "Synced just now"
+    });
+    fixture.settle(Duration::from_millis(200));
+}
+
+#[gpui::test]
+async fn sidebar_sync_label_is_current_after_the_window_was_hidden(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    synced_fixture(&mut fixture);
+    fixture
+        .view
+        .simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    fixture.view.run_until_parked_with_frame();
+    fixture
+        .view
+        .background_executor()
+        .advance_clock(Duration::from_secs(300));
+    fixture
+        .view
+        .simulate_visibility_change(gpui::WindowVisibility::Visible);
+    fixture.view.run_until_parked_with_frame();
+    assert_eq!(
+        sync_labels(&mut fixture),
+        ("Synced 5 min ago".into(), "Synced 5 min ago".into())
+    );
+}
+
+#[gpui::test]
+async fn sidebar_sync_label_is_current_after_a_remote_daemon(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    synced_fixture(&mut fixture);
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        let rt = shell.tokio_rt.clone();
+        let fonts = shell.fonts.clone();
+        let peer = cx.new(|cx| {
+            let page = cx.new(|cx| crate::ui::views::SettingsPage::new(rt.clone(), None, cx));
+            ZainoShell::build(rt, fonts, page, cx)
+        });
+        shell.set_remotes(vec![("vps".into(), peer)], cx);
+        shell.state.navigate(crate::model::NavRoute::Settings);
+        cx.notify();
+    });
+    let remote = fixture.wait("daemon-select-1");
+    fixture
+        .view
+        .simulate_click(remote.center(), Modifiers::default());
+    fixture.view.run_until_parked_with_frame();
+    fixture
+        .view
+        .background_executor()
+        .advance_clock(Duration::from_secs(300));
+    let local = fixture.wait("daemon-select-0");
+    fixture
+        .view
+        .simulate_click(local.center(), Modifiers::default());
+    fixture.view.run_until_parked_with_frame();
+    assert_eq!(
+        sync_labels(&mut fixture),
+        ("Synced 5 min ago".into(), "Synced 5 min ago".into())
+    );
+}
+
+#[gpui::test]
+async fn hold_delete_dialog_keeps_the_shell_keys_and_text_style(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.activate();
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.show_hold_delete(
+            crate::ui::views::settings::HoldDeleteRequest {
+                title: "Delete worktree".into(),
+                explanation: "This removes the worktree.".into(),
+                item_name: "zaino-wt".into(),
+                branch: "feat/x".into(),
+            },
+            cx,
+        );
+    });
+    let title = fixture.wait("hold-delete-title");
+    let line = f32::from(title.size.height);
+    assert!((line - 25.5).abs() <= 1.0, "title line height {line}");
+
+    let scale = fixture.shell.read_with(&fixture.view, |shell, cx| {
+        shell.settings_page.read(cx).ui_scale()
+    });
+    fixture.view.simulate_keystrokes("ctrl-=");
+    fixture.view.run_until_parked_with_frame();
+    assert_eq!(
+        fixture.shell.read_with(&fixture.view, |shell, cx| {
+            shell.settings_page.read(cx).ui_scale()
+        }),
+        scale.step(true)
+    );
+    fixture.view.simulate_keystrokes("ctrl-k");
+    fixture.view.run_until_parked_with_frame();
+    assert!(
+        fixture
+            .shell
+            .read_with(&fixture.view, |shell, _| shell.palette.is_open())
+    );
+}
+
+#[gpui::test]
+async fn orb_takes_a_selection_without_a_draw_of_the_lineups_page(app: &mut TestAppContext) {
+    let mut fixture = Fixture::with_lineups(app).await.unwrap();
+    fixture.activate();
+    let nav = fixture.wait("nav-lineups");
+    fixture
+        .view
+        .simulate_click(nav.center(), Modifiers::default());
+    fixture.wait("lineup-page");
+    fixture.wait_lineups_loaded();
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.state.navigate(crate::model::NavRoute::Workspace);
+        shell.lineups.toggle_role("planner");
+        cx.notify();
+    });
+    fixture.view.run_until_parked_with_frame();
+    let selected = fixture.shell.read_with(&fixture.view, |shell, cx| {
+        shell
+            .lineups
+            .orb
+            .read(cx)
+            .selected_role()
+            .map(str::to_owned)
+    });
+    assert_eq!(selected.as_deref(), Some("planner"));
+}
+
+#[gpui::test]
+async fn offline_bar_height_follows_the_connections(app: &mut TestAppContext) {
+    use crate::model::ConnectionState;
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.activate();
+    let peer = fixture.shell.update(&mut fixture.view, |shell, cx| {
+        let rt = shell.tokio_rt.clone();
+        let fonts = shell.fonts.clone();
+        let peer = cx.new(|cx| {
+            let page = cx.new(|cx| crate::ui::views::SettingsPage::new(rt.clone(), None, cx));
+            ZainoShell::build(rt, fonts, page, cx)
+        });
+        shell.set_remotes(vec![("vps".into(), peer.clone())], cx);
+        *shell.connection = ConnectionState::Retrying;
+        cx.notify();
+        peer
+    });
+    // A row is 31.5 high without a Reconnect button and 42 with it.
+    let height = |fixture: &mut Fixture| f32::from(fixture.wait("offline-bar").size.height);
+    fixture.wait("daemon-select-0");
+    let connecting = height(&mut fixture);
+    assert!((connecting - 80.0).abs() <= 1.0, "connecting {connecting}");
+
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        *shell.connection = ConnectionState::Offline {
+            reason: "gone".into(),
+        };
+        cx.notify();
+    });
+    fixture.view.run_until_parked_with_frame();
+    let offline = height(&mut fixture);
+    assert!((offline - 90.5).abs() <= 1.0, "offline {offline}");
+
+    peer.update(&mut fixture.view, |shell, cx| {
+        *shell.connection = ConnectionState::Offline {
+            reason: "gone".into(),
+        };
+        cx.notify();
+    });
+    fixture.view.run_until_parked_with_frame();
+    let both = height(&mut fixture);
+    assert!((both - 101.0).abs() <= 1.0, "both offline {both}");
+}

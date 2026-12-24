@@ -130,10 +130,10 @@ runtime got two workers instead of one per processor.
 | Client bytes | 16,939,192 | 16,427,192 |
 | Client threads | 23 | 15 |
 
-The Linux release Client is built without a display backend (#312), so its
-size does not include one and the Client size limit is unchanged. Ten of the
-remaining 15 threads belong to GPUI. Time to the first window was not
-measured.
+Both sides were built before #312, without a display backend. The Client sizes
+do not include one. The Linux Client now builds with Wayland and X11, and that
+build is not measured here. Ten of the remaining 15 threads belong to GPUI.
+Time to the first window was not measured.
 
 With load 1-minute averages from 9 to 12, the Daemon read 8, 9 and 8 threads
 against a limit of 7. The unchanged and the new Daemon both had 7 threads

@@ -43,6 +43,10 @@ impl Orb {
         self.sweep_start.is_some()
     }
 
+    pub(crate) fn selected_role(&self) -> Option<&str> {
+        self.selected_role.as_deref()
+    }
+
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn freeze_for_screenshot(&mut self, angle: f32, sweep: Option<f32>) {
         self.frozen_angle = Some(angle);

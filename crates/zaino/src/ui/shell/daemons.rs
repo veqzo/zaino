@@ -14,47 +14,37 @@ pub(crate) struct Connections {
     selected: usize,
 }
 
-#[derive(Clone, PartialEq)]
-struct OfflineBarSnapshot {
-    connections: Entity<Connections>,
-    height: f32,
-}
-
 pub(crate) struct OfflineBar {
     shell: WeakEntity<ZainoShell>,
-    snapshot: Option<OfflineBarSnapshot>,
+    connections: Option<Entity<Connections>>,
     _shell_subscription: Subscription,
 }
 
-fn offline_snapshot_from(shell: &ZainoShell, cx: &gpui::App) -> Option<OfflineBarSnapshot> {
-    let connections = shell.settings_page.read(cx).connections.clone()?;
-    let height = connections.read(cx).bar_height_design(cx);
-    Some(OfflineBarSnapshot {
-        connections,
-        height,
-    })
+fn connections_of(shell: &ZainoShell, cx: &gpui::App) -> Option<Entity<Connections>> {
+    shell.settings_page.read(cx).connections.clone()
 }
 
 impl OfflineBar {
     pub(super) fn new(shell: &Entity<ZainoShell>, cx: &mut Context<Self>) -> Self {
         let weak = shell.downgrade();
         let subscription = cx.observe(shell, |view, shell, cx| {
-            let snapshot = {
-                let shell = shell.read(cx);
-                offline_snapshot_from(shell, cx)
-            };
-            view.set_snapshot(snapshot, cx);
+            let connections = connections_of(shell.read(cx), cx);
+            view.set_connections(connections, cx);
         });
         Self {
             shell: weak,
-            snapshot: None,
+            connections: None,
             _shell_subscription: subscription,
         }
     }
 
-    fn set_snapshot(&mut self, snapshot: Option<OfflineBarSnapshot>, cx: &mut Context<Self>) {
-        if self.snapshot != snapshot {
-            self.snapshot = snapshot;
+    fn set_connections(
+        &mut self,
+        connections: Option<Entity<Connections>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connections != connections {
+            self.connections = connections;
             cx.notify();
         }
     }
@@ -63,16 +53,12 @@ impl OfflineBar {
 impl Render for OfflineBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         crate::ui::count_render!(crate::ui::redraw_budget::View::OfflineBar);
-        if self.snapshot.is_none()
+        if self.connections.is_none()
             && let Some(shell) = self.shell.upgrade()
         {
-            let snapshot = {
-                let shell = shell.read(cx);
-                offline_snapshot_from(shell, cx)
-            };
-            self.snapshot = snapshot;
+            self.connections = connections_of(shell.read(cx), cx);
         }
-        let Some(snapshot) = self.snapshot.clone() else {
+        let Some(connections) = self.connections.clone() else {
             return div();
         };
         div()
@@ -81,7 +67,7 @@ impl Render for OfflineBar {
             .p(unit(6.0))
             .border_b_1()
             .border_color(colors::BORDER_FAINT.to_hsla())
-            .child(snapshot.connections)
+            .child(connections)
     }
 }
 
@@ -101,8 +87,8 @@ impl ZainoShell {
 
     /// The Daemon list above an offline page, inset so it follows the rounded main panel.
     pub(super) fn offline_bar(&mut self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        self.settings_page.read(cx).connections.as_ref()?;
-        let height = self.offline_bar_view.read(cx).snapshot.as_ref()?.height;
+        // The draw of the shell reads each connection, so a change also draws the new height.
+        let height = connections_of(self, cx)?.read(cx).bar_height_design(cx);
         Some(
             div().w_full().flex_none().h(unit(height)).child(
                 self.offline_bar_view

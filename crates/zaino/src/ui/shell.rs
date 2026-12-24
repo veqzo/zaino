@@ -199,7 +199,12 @@ impl ZainoShell {
             skill_packages: SkillPackagesViewModel::new(),
             retry_focus: cx.focus_handle().tab_stop(true),
             retry_focus_pending: false,
-            mode_highlight: SlidingHighlight::new(&MODE_SWITCH_WIDTHS, 0, reduce_motion),
+            mode_highlight: SlidingHighlight::new_at(
+                &MODE_SWITCH_WIDTHS,
+                0,
+                reduce_motion,
+                cx.background_executor().now(),
+            ),
             sync: SyncViewModel::new(),
             sync_pulse,
             applied_scale: crate::model::settings::UiScale::default(),
@@ -502,7 +507,7 @@ impl ZainoShell {
     }
 
     fn refresh_sync_state(&mut self, cx: &mut Context<Self>) {
-        self.state.sync = self.sync.badge();
+        self.state.sync = self.sync.badge_at(cx.background_executor().now());
         let syncing = matches!(self.state.sync, SyncBadge::Syncing);
         self.sync_pulse.update(cx, |pulse, cx| {
             pulse.configure(syncing, colors::SUCCESS, cx);
@@ -553,14 +558,17 @@ impl ZainoShell {
     }
 
     fn run_sync(&mut self, cx: &mut Context<Self>) {
-        if !self.sync.begin_sync() {
+        if !self.sync.begin_sync(cx.background_executor().now()) {
             return;
         }
         self.refresh_sync_state(cx);
         let Some(client) = self.client.clone() else {
-            self.sync.finish_sync(Err(DaemonClientError::Transport {
-                detail: "Daemon is not connected".to_owned(),
-            }));
+            self.sync.finish_sync(
+                cx.background_executor().now(),
+                Err(DaemonClientError::Transport {
+                    detail: "Daemon is not connected".to_owned(),
+                }),
+            );
             self.refresh_sync_state(cx);
             self.schedule_toast_clear(cx);
             cx.notify();
@@ -580,7 +588,9 @@ impl ZainoShell {
                 }),
             };
             drop(this.update(cx, |shell, cx| {
-                shell.sync.finish_sync(result);
+                shell
+                    .sync
+                    .finish_sync(cx.background_executor().now(), result);
                 shell.refresh_sync_state(cx);
                 shell.schedule_toast_clear(cx);
                 cx.notify();
@@ -646,7 +656,7 @@ impl ZainoShell {
         match item {
             SidebarItem::NewSession => self.open_new_session_tab(cx),
             SidebarItem::Search => self.toggle_palette(window, cx),
-            SidebarItem::SyncRow => match self.sync.action() {
+            SidebarItem::SyncRow => match self.sync.action(cx.background_executor().now()) {
                 SyncAction::RunSync => self.run_sync(cx),
                 SyncAction::OpenSettings => self.state.navigate(NavRoute::Settings),
                 SyncAction::OpenConflictPopover => self.sync.toggle_conflict_popover(),
@@ -1313,6 +1323,7 @@ impl Drop for ZainoShell {
 
 impl Render for ZainoShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Shell);
         if let Some(remote) = &self.selected_remote {
             return div().size_full().child(remote.clone()).into_any_element();
         }
@@ -1360,7 +1371,7 @@ impl Render for ZainoShell {
             wave.set_visible(window_visible, cx);
         });
 
-        let now = Instant::now();
+        let now = cx.background_executor().now();
 
         self.state.drift_count = self.files_view.read(cx).drift_count();
         let editor = self.settings_page.read(cx).editor();

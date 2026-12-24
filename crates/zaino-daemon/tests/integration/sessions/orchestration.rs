@@ -1289,6 +1289,7 @@ async fn cross_path_script_approval_is_refused() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[expect(clippy::disallowed_methods, reason = "Integration test timing")]
 async fn parent_reply_to_child_result_is_not_forwarded_to_grandparent() -> anyhow::Result<()> {
     let (daemon, mut ws, grandparent, grandparent_server) = lead().await?;
     let home = daemon.tmp.path();
@@ -1379,6 +1380,7 @@ async fn parent_reply_to_child_result_is_not_forwarded_to_grandparent() -> anyho
 }
 
 #[tokio::test]
+#[expect(clippy::disallowed_methods, reason = "Integration test timing")]
 async fn slow_child_creation_does_not_delay_archive_in_another_tree() -> anyhow::Result<()> {
     let (daemon, mut ws, parent, server) = lead().await?;
     let other = send_rpc(
@@ -1552,6 +1554,7 @@ async fn failed_create_workspace_frees_reserved_slot() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[expect(clippy::disallowed_methods, reason = "Integration test timing")]
 async fn cancelled_create_session_frees_reserved_slot() -> anyhow::Result<()> {
     let (daemon, mut ws, _, server) = lead().await?;
     let home = daemon.tmp.path();

@@ -633,7 +633,13 @@ impl ZainoShell {
             for role in &role_names {
                 let role = role.as_str();
                 let selected = active_role == role;
-                let icon = role.to_ascii_lowercase();
+                let role_icon = match role.to_ascii_lowercase().as_str() {
+                    "planner" => Some(IconName::Planner),
+                    "implementer" => Some(IconName::Implementer),
+                    "explorer" => Some(IconName::Explorer),
+                    "reviewer" => Some(IconName::Reviewer),
+                    _ => None,
+                };
                 let mut label = role.to_owned();
                 if let Some(first) = label.get_mut(..1) {
                     first.make_ascii_uppercase();
@@ -663,20 +669,9 @@ impl ZainoShell {
                         .when(!selected, |pill| {
                             pill.hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                         })
-                        .when(
-                            matches!(
-                                icon.as_str(),
-                                "planner" | "implementer" | "explorer" | "reviewer"
-                            ),
-                            |pill| {
-                                pill.child(
-                                    svg()
-                                        .path(format!("icons/{icon}.svg"))
-                                        .size(unit(14.))
-                                        .text_color(style.icon.to_hsla()),
-                                )
-                            },
-                        )
+                        .when_some(role_icon, |pill, name| {
+                            pill.child(icon(name, style.icon).size(unit(14.)))
+                        })
                         .child(label)
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             let draft = &mut shell.workspace_shell.new_session;
@@ -727,10 +722,11 @@ impl ZainoShell {
                     shell.open_new_session_menu(Menu::Model, window, cx);
                 }))
                 .child(
-                    svg()
-                        .path(harness.icon_path())
-                        .size(unit(12.))
-                        .text_color(gpui::rgb(harness.identity_rgb())),
+                    icon(
+                        IconName::Harness(harness),
+                        ColorToken::opaque(harness.identity_rgb()),
+                    )
+                    .size(unit(12.)),
                 )
                 .child(format!("{} · {model} ▾", harness.display_name()));
             let model_popover = (active_menu == Some(Menu::Model)).then(|| {

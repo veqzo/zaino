@@ -186,6 +186,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     async fn quit_requests_shutdown_once_for_owned_daemon(app: &mut TestAppContext) {
         let (shell, mock) = shell(app).await;
         let child = Command::new(std::env::current_exe().expect("test binary"))

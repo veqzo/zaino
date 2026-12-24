@@ -3,12 +3,13 @@
 use crate::ui::KeyboardControl as _;
 use gpui::{
     Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, svg,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
 use crate::assets::IconName;
 use crate::model::{NavRoute, ShellState, SidebarItem, SyncBadge};
 use crate::theme::{colors, layout, unit};
+use crate::ui::components::icon;
 use crate::ui::sync_row::{PulseRing, sync_tooltip};
 
 /// Formats a primary-modifier shortcut hint (`⌘` on macOS, `Ctrl+` elsewhere).
@@ -100,6 +101,7 @@ pub(crate) fn render_sidebar<V: 'static>(
     cx: &mut Context<V>,
     on_activate: impl Fn(&mut V, SidebarItem, &mut Window, &mut Context<V>) + Copy + 'static,
 ) -> Div {
+    crate::ui::count_render!(crate::ui::redraw_budget::View::Sidebar);
     let SidebarSlots {
         workspace_rows,
         usage,
@@ -260,16 +262,12 @@ fn render_nav_row(
     id: &'static str,
     label: &'static str,
     hint: Option<String>,
-    icon: IconName,
+    name: IconName,
     active: bool,
     focus_handle: &FocusHandle,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    let fg = if active {
-        colors::TEXT.to_hsla()
-    } else {
-        colors::TEXT_2.to_hsla()
-    };
+    let fg = if active { colors::TEXT } else { colors::TEXT_2 };
     let icon_selector = format!("nav-icon-{id}");
     let mut row = div()
         .id(id)
@@ -302,14 +300,14 @@ fn render_nav_row(
                         .debug_selector(move || icon_selector.clone())
                         .flex()
                         .items_center()
-                        .child(
-                            svg()
-                                .path(icon.asset_path())
-                                .size(unit(16.0))
-                                .text_color(fg),
-                        ),
+                        .child(icon(name, fg).size(unit(16.0))),
                 )
-                .child(div().text_size(unit(13.0)).text_color(fg).child(label)),
+                .child(
+                    div()
+                        .text_size(unit(13.0))
+                        .text_color(fg.to_hsla())
+                        .child(label),
+                ),
         );
 
     if let Some(hint_text) = hint {

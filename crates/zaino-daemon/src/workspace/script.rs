@@ -19,6 +19,7 @@ const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 #[error("Workspace script requires approval")]
 pub(crate) struct ApprovalRequired;
 
+#[expect(clippy::disallowed_methods, reason = "Workspace script timeout")]
 pub(crate) fn run_script(
     mcp: Option<&crate::paths::DaemonPaths>,
     cwd: &Path,

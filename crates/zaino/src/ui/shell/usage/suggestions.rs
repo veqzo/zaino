@@ -242,6 +242,7 @@ impl ZainoShell {
                     }))
                 }),
         );
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Notice);
         Some(
             div()
                 .debug_selector(|| "usage-notice".into())

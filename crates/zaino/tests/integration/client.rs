@@ -816,6 +816,7 @@ fn resolve_built_bin(target_dir: &Path, exe_name: &str) -> anyhow::Result<PathBu
     Ok(candidate)
 }
 
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 fn build_daemon_binary(workspace_root: &Path) -> anyhow::Result<()> {
     let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let stderr_file = tempfile::NamedTempFile::new()?;

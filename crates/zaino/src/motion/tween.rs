@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 pub struct Tween {
     from: f32,
     to: f32,
-    start: Instant,
+    start: Option<Instant>,
     dur: Duration,
     reduce_motion: bool,
 }
@@ -15,17 +15,20 @@ pub struct Tween {
 impl Tween {
     /// Creates a settled tween at `initial` with the given transition duration.
     pub fn settled(initial: f32, dur: Duration, reduce_motion: bool) -> Self {
-        Self::settled_at(initial, dur, reduce_motion, Instant::now())
+        Self {
+            from: initial,
+            to: initial,
+            start: None,
+            dur,
+            reduce_motion,
+        }
     }
 
     /// Creates a settled tween on the supplied clock.
     pub fn settled_at(initial: f32, dur: Duration, reduce_motion: bool, now: Instant) -> Self {
         Self {
-            from: initial,
-            to: initial,
-            start: now.checked_sub(dur).unwrap_or(now),
-            dur,
-            reduce_motion,
+            start: Some(now),
+            ..Self::settled(initial, dur, reduce_motion)
         }
     }
 
@@ -34,7 +37,10 @@ impl Tween {
         if self.reduce_motion || self.dur.is_zero() {
             return self.to;
         }
-        let elapsed = now.saturating_duration_since(self.start);
+        let Some(start) = self.start else {
+            return self.to;
+        };
+        let elapsed = now.saturating_duration_since(start);
         let t = (elapsed.as_secs_f32() / self.dur.as_secs_f32()).clamp(0.0, 1.0);
         let eased = 1.0 - (1.0 - t).powi(5);
         self.from + (self.to - self.from) * eased
@@ -45,7 +51,8 @@ impl Tween {
         if self.reduce_motion || self.dur.is_zero() || (self.to - self.from).abs() <= f32::EPSILON {
             return false;
         }
-        now.saturating_duration_since(self.start) < self.dur
+        self.start
+            .is_some_and(|start| now.saturating_duration_since(start) < self.dur)
     }
 
     /// Applies a new Reduce motion preference immediately.
@@ -69,7 +76,7 @@ impl Tween {
     /// The target stays unchanged. This keeps coupled tweens on one timeline.
     pub(crate) fn restart_at(&mut self, now: Instant) {
         self.from = self.value_at(now);
-        self.start = now;
+        self.start = Some(now);
     }
 
     /// Retargets the tween toward `to` starting from its current value at `now`.
@@ -80,12 +87,7 @@ impl Tween {
         let current = self.value_at(now);
         self.from = current;
         self.to = to;
-        self.start = now;
-    }
-
-    /// Retargets the tween toward `to` starting from its current value at `Instant::now()`.
-    pub fn retarget(&mut self, to: f32) {
-        self.retarget_at(to, Instant::now());
+        self.start = Some(now);
     }
 }
 
@@ -96,6 +98,7 @@ mod tests {
     use super::Tween;
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn tween_follows_ease_out_quint_curve() {
         let t0 = Instant::now();
         let dur = Duration::from_millis(200);
@@ -116,6 +119,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn tween_retargets_from_mid_flight_value() {
         let t0 = Instant::now();
         let dur = Duration::from_millis(200);
@@ -131,6 +135,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn settled_tween_on_a_supplied_clock_is_inactive_immediately() {
         let t0 = Instant::now();
         let tween = Tween::settled_at(4.0, Duration::from_millis(220), false, t0);
@@ -139,6 +144,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn reduce_motion_jumps_to_target_and_never_activates() {
         let t0 = Instant::now();
         let dur = Duration::from_millis(220);
@@ -150,6 +156,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn enabling_reduce_motion_mid_flight_jumps_to_the_end_state() {
         let t0 = Instant::now();
         let dur = Duration::from_millis(220);
@@ -164,6 +171,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn disabling_reduce_motion_after_the_jump_stays_settled() {
         let t0 = Instant::now();
         let dur = Duration::from_millis(220);

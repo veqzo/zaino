@@ -379,6 +379,7 @@ fn capture_pipe(
 /// function returns without joining the readers. This prevents git helper processes
 /// (for example `git-remote-https` or `ssh`) that keep the pipes open from blocking a
 /// timed-out call forever.
+#[expect(clippy::disallowed_methods, reason = "Git process timeout")]
 fn spawn_and_capture(
     mut cmd: Command,
     args_display: String,
@@ -1055,6 +1056,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Git process timeout")]
     fn spawn_and_capture_times_out_when_grandchild_holds_pipes() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
         let pid_file = tmp.path().join("grandchild.pid");

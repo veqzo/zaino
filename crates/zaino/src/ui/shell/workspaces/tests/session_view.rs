@@ -814,6 +814,7 @@ async fn diff_drawer_deleted_file_disables_editor(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn open_diff_refreshes_equal_counts_in_place_and_clears_stale_selection(
     app: &mut TestAppContext,
 ) {
@@ -1335,6 +1336,7 @@ fn shortcut_b() -> &'static str {
 }
 
 #[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn right_panel_is_a_separate_panel_and_honors_reduce_motion(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture
@@ -1418,6 +1420,7 @@ async fn panel_button_works_on_pages_for_the_last_active_session(app: &mut TestA
 }
 
 #[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn panel_button_is_disabled_without_a_session(app: &mut TestAppContext) {
     let runtime = Arc::new(Builder::new_current_thread().enable_all().build().unwrap());
     let client = Arc::new(MockDaemonClient::new());
@@ -1577,6 +1580,7 @@ async fn right_panel_fits_window_sizes_and_scales_with_rem(app: &mut TestAppCont
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 fn enable_reduce_motion(fixture: &mut Fixture<'_>) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -1957,6 +1961,7 @@ impl<'a> Fixture<'a> {
         callbacks > 0
     }
 
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn wait(&mut self, selector: &'static str) -> Bounds<Pixels> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -1993,6 +1998,7 @@ impl<'a> Fixture<'a> {
         self.click(format!("session-{}", self.session_id).leak());
     }
 
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn wait_until(&mut self, label: &str, mut condition: impl FnMut(&Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -2057,6 +2063,7 @@ impl<'a> Fixture<'a> {
         );
     }
 
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn assert_no_wave(&mut self) {
         let deadline = Instant::now() + Duration::from_millis(80);
         loop {
@@ -2329,6 +2336,7 @@ async fn history_joins_the_live_timeline_and_renders_acp_updates(app: &mut TestA
 }
 
 #[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn composer_sends_a_multiline_message_and_cancels_the_turn(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
@@ -2376,6 +2384,7 @@ async fn composer_sends_a_multiline_message_and_cancels_the_turn(app: &mut TestA
 }
 
 #[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn island_collapses_on_navigation_and_hides_when_session_is_open(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.wait(format!("session-{}", fixture.session_id).leak());
@@ -3115,6 +3124,7 @@ async fn plan_segments_and_subagent_deck_animate(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn composer_keeps_the_draft_but_hides_paths_offline(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture
@@ -3260,6 +3270,7 @@ async fn composer_dismisses_completions_without_losing_input(app: &mut TestAppCo
 }
 
 #[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn composer_prefixes_zaino_commands_on_collision_and_shows_source_labels(
     app: &mut TestAppContext,
 ) {
@@ -3323,6 +3334,7 @@ async fn composer_prefixes_zaino_commands_on_collision_and_shows_source_labels(
 }
 
 #[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn composer_shows_only_zaino_commands_when_disconnected(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
@@ -3429,6 +3441,7 @@ async fn session_view_and_permission_card_hide_notice_when_policy_rules_enforced
 }
 
 #[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn composer_shows_degraded_completion_notice_and_clears_offline(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture
@@ -4516,6 +4529,8 @@ async fn pixel_wave_does_not_take_clicks_keys_or_focus(app: &mut TestAppContext)
     assert!(fixture.view.debug_bounds("pixel-wave").is_some());
 
     fixture.click("panel-toggle");
+    fixture.view.run_until_parked();
+    fixture.advance(250);
     fixture.wait("effective-panel");
     assert!(fixture.view.debug_bounds("pixel-wave").is_some());
 }
@@ -4532,9 +4547,10 @@ async fn pixel_wave_runs_one_pass_for_1_1_seconds(app: &mut TestAppContext) {
     let callbacks = fixture.view.update(gpui::Window::simulate_next_frame);
     assert!(callbacks > 0);
     fixture.view.run_until_parked();
-    fixture.runtime.block_on(async {
-        tokio::time::sleep(Duration::from_millis(1150)).await;
-    });
+    fixture
+        .view
+        .background_executor
+        .advance_clock(Duration::from_millis(1100));
     let callbacks = fixture.view.update(gpui::Window::simulate_next_frame);
     assert!(callbacks > 0);
     fixture.view.run_until_parked();

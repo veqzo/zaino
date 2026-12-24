@@ -133,6 +133,7 @@ fn mode_selection(current: &str) -> Value {
     })
 }
 
+#[expect(clippy::disallowed_methods, reason = "Fake agent process timing")]
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     if std::env::args_os()
         .skip(1)
@@ -708,6 +709,7 @@ fn fake_account_command(
     Ok(ExitCode::SUCCESS)
 }
 
+#[expect(clippy::disallowed_methods, reason = "Fake agent process timing")]
 fn wait_or_cancel(rx: &mpsc::Receiver<Option<Value>>, duration: Duration) -> bool {
     let deadline = Instant::now() + duration;
     loop {

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     AnyElement, AppContext as _, Context, Div, FocusHandle, InteractiveElement as _,
     IntoElement as _, KeyDownEvent, MouseButton, ParentElement as _, ScrollHandle,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px, svg,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use zaino_protocol::{
     SessionSelection, SessionSetModeParams, SessionSetModelParams, SessionStateKind,
@@ -23,7 +23,7 @@ use crate::model::workspaces::{Tab, TabLayout, WorkspaceSnapshot, Workspaces};
 use crate::motion::Tween;
 use crate::theme::{colors, layout, unit};
 use crate::ui::KeyboardControl as _;
-use crate::ui::components::{Button, button as shared_button};
+use crate::ui::components::{Button, button as shared_button, icon};
 use crate::ui::sync_row::sync_tooltip;
 use crate::ui::title_bar::TitleBar;
 
@@ -363,10 +363,8 @@ impl ZainoShell {
                         .flex_none()
                         .items_center()
                         .child(
-                            svg()
-                                .path(IconName::Chevron.asset_path())
+                            icon(IconName::Chevron, colors::TEXT_MUTED)
                                 .size(unit(12.0))
-                                .text_color(colors::TEXT_MUTED.to_hsla())
                                 .with_transformation(gpui::Transformation::rotate(gpui::radians(
                                     rotation,
                                 ))),
@@ -601,6 +599,7 @@ impl ZainoShell {
     }
 
     pub(super) fn render_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::TabBar);
         let now = cx.background_executor().now();
         let workspace = &mut self.workspace_shell;
         let model = &workspace.model;
@@ -703,19 +702,16 @@ impl ZainoShell {
                         .items_center()
                         .gap(unit(7.0))
                         .children(matches!(tab, Tab::Diff { .. }).then(|| {
-                            svg()
-                                .path("icons/file-diff.svg")
-                                .size(unit(12.0))
-                                .flex_shrink_0()
-                                // GPUI paints an SVG only with its own colour.
-                                .text_color(
-                                    if is_active {
-                                        colors::TEXT
-                                    } else {
-                                        colors::TEXT_2
-                                    }
-                                    .to_hsla(),
-                                )
+                            icon(
+                                IconName::FileDiff,
+                                if is_active {
+                                    colors::TEXT
+                                } else {
+                                    colors::TEXT_2
+                                },
+                            )
+                            .size(unit(12.0))
+                            .flex_shrink_0()
                         }))
                         .child(div().min_w(px(0.0)).truncate().child(title)),
                 )
@@ -1273,84 +1269,4 @@ fn session_status(
 }
 
 #[cfg(all(test, debug_assertions))]
-mod tests {
-    mod palette_and_context_menu;
-    mod session_view;
-    mod sidebar;
-    use gpui::{Modifiers, TestAppContext};
-    use tokio::runtime::Builder;
-    use zaino_protocol::{SessionCreateParams, WorkspaceAddParams};
-
-    use super::*;
-    use crate::assets::FontFamilies;
-    use crate::daemon_client::MockDaemonClient;
-
-    #[gpui::test]
-    async fn session_tabs_stay_visible_on_pages_and_return_to_workspace(app: &mut TestAppContext) {
-        let runtime = Arc::new(Builder::new_current_thread().enable_all().build().unwrap());
-        let client = Arc::new(MockDaemonClient::new());
-        let workspace = client
-            .workspace_add(WorkspaceAddParams {
-                path: "/work/project".into(),
-                confirmed_common_dir: None,
-            })
-            .await
-            .unwrap()
-            .workspace;
-        let session = client
-            .session_create(SessionCreateParams {
-                workspace_id: workspace.id,
-                title: Some("Review changes".into()),
-                harness: zaino_protocol::HarnessKind::DEFAULT.as_str().to_owned(),
-                role: None,
-                model: None,
-            })
-            .await
-            .unwrap()
-            .session;
-        let init = client.initialize().await.unwrap();
-
-        let (shell, view) = app.add_window_view(|_, cx| {
-            let fonts = FontFamilies {
-                ui: ".SystemUIFont".into(),
-                mono: ".SystemUIFont".into(),
-            };
-            ZainoShell::new_with_client(runtime.clone(), fonts, client, init, cx)
-        });
-        let selector: &'static str = format!("session-{}", session.id).leak();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let row = loop {
-            view.run_until_parked();
-            if let Some(bounds) = view.debug_bounds(selector) {
-                break bounds;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "Workspace and Session lists did not render"
-            );
-            runtime.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
-        };
-        assert!(view.debug_bounds("tab-label-0").is_none());
-        view.simulate_click(row.center(), Modifiers::default());
-        let tab = view.debug_bounds("tab-label-0").expect("Session tab");
-        shell.read_with(view, |shell, _| {
-            assert_eq!(shell.state.route, NavRoute::Workspace);
-        });
-
-        let lineups = view.debug_bounds("nav-lineups").expect("Lineups row");
-        view.simulate_click(lineups.center(), Modifiers::default());
-        shell.read_with(view, |shell, _| {
-            assert_eq!(shell.state.route, NavRoute::Lineups);
-        });
-        assert!(view.debug_bounds("tab-label-0").is_some());
-        assert!(view.debug_bounds("tab-label-1").is_none());
-
-        view.simulate_click(tab.center(), Modifiers::default());
-        shell.read_with(view, |shell, _| {
-            assert_eq!(shell.state.route, NavRoute::Workspace);
-        });
-        let close = view.debug_bounds("close-tab-0").expect("Close button");
-        view.simulate_click(close.center(), Modifiers::default());
-        assert!(view.debug_bounds("tab-label-0").is_none());
-    }
-}
+mod tests;

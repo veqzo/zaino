@@ -89,7 +89,7 @@ impl PixelWave {
             self.started = None;
             return;
         }
-        self.started = Some(Instant::now());
+        self.started = Some(cx.background_executor().now());
         #[cfg(any(test, feature = "test-support"))]
         {
             self.frozen = None;
@@ -136,7 +136,10 @@ impl PixelWave {
             return (0.0..1.0).contains(&t).then_some(t);
         }
         let started = self.started?;
-        let elapsed = Instant::now().saturating_duration_since(started);
+        let elapsed = cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(started);
         if elapsed >= DURATION {
             self.started = None;
             return None;

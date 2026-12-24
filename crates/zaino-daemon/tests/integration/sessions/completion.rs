@@ -145,6 +145,7 @@ async fn newer_query_cancels_pending_search() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[expect(clippy::disallowed_methods, reason = "Integration test timing")]
 async fn paths_follow_workspace_changes_and_limit_matches() -> anyhow::Result<()> {
     let (harness, mut ws, mut params) = repository(60).await?;
     let reply = send_rpc(&mut ws, 3, "complete.paths", Some(params.clone())).await?;
@@ -175,6 +176,7 @@ async fn paths_follow_workspace_changes_and_limit_matches() -> anyhow::Result<()
 
 #[tokio::test]
 #[ignore = "#169 creates 100,000 files for the latency benchmark"]
+#[expect(clippy::disallowed_methods, reason = "Integration test timing")]
 async fn benchmark_complete_paths() -> anyhow::Result<()> {
     let (_harness, mut ws, mut params) = repository(100_000).await?;
     let start = std::time::Instant::now();
@@ -331,6 +333,7 @@ async fn completion_skips_tracked_file_when_parent_replaced_by_file() -> anyhow:
 
 #[cfg(unix)]
 #[tokio::test]
+#[expect(clippy::disallowed_methods, reason = "Integration test timing")]
 async fn completion_skips_unreadable_directory() -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -389,6 +392,7 @@ async fn completion_skips_unreadable_directory() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[expect(clippy::disallowed_methods, reason = "Integration test timing")]
 async fn completion_watches_empty_and_ignored_only_directories() -> anyhow::Result<()> {
     let (harness, mut ws, mut params) = repository(0).await?;
     let root = harness.tmp.path().join("repo");
@@ -429,6 +433,7 @@ async fn completion_watches_empty_and_ignored_only_directories() -> anyhow::Resu
 }
 
 #[tokio::test]
+#[expect(clippy::disallowed_methods, reason = "Integration test timing")]
 async fn completion_rewatches_deleted_and_recreated_directory() -> anyhow::Result<()> {
     let (harness, mut ws, mut params) = repository(0).await?;
     let root = harness.tmp.path().join("repo");
@@ -483,6 +488,7 @@ async fn completion_rewatches_deleted_and_recreated_directory() -> anyhow::Resul
 // macOS FSEvents watches the root stream without opening subdirectories.
 #[cfg(target_os = "linux")]
 #[tokio::test]
+#[expect(clippy::disallowed_methods, reason = "Integration test timing")]
 async fn completion_degrades_on_unreadable_directory_notifies_and_refreshes_after_ttl()
 -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;

@@ -6,17 +6,18 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, Div, Hsla, InteractiveElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, rgb, svg,
+    StatefulInteractiveElement as _, Styled as _, Window, div, rgb,
 };
 use zaino_protocol::{
     HarnessKind, UsageGetResult, UsageRefreshParams, UsageSnapshot, UsageStatus, UsageWindowDto,
 };
 
+use crate::assets::IconName;
 use crate::motion::Tween;
-use crate::theme::{colors, unit};
+use crate::theme::{ColorToken, colors, unit};
 use crate::ui::KeyboardControl as _;
 use crate::ui::components::{
-    Button, button as shared_button, section_label as shared_section_label, surface,
+    Button, button as shared_button, icon, section_label as shared_section_label, surface,
 };
 use crate::ui::segmented::SlidingHighlight;
 
@@ -297,6 +298,7 @@ impl ZainoShell {
         if !self.usage.supported {
             return None;
         }
+        crate::ui::count_render!(crate::ui::redraw_budget::View::UsageSidebar);
         let now = cx.background_executor().now();
         let reduce_motion = cx.reduce_motion();
         let state = &mut self.usage;
@@ -488,6 +490,7 @@ impl ZainoShell {
         if !self.usage.supported {
             return None;
         }
+        crate::ui::count_render!(crate::ui::redraw_budget::View::UsageTable);
         let reduce_motion = cx.reduce_motion();
         #[cfg(test)]
         let frozen_fill = self.usage.frozen_fill;
@@ -764,10 +767,11 @@ fn harness_label(harness: HarnessKind) -> Div {
         .gap(unit(5.0))
         .text_color(colors::TEXT.to_hsla())
         .child(
-            svg()
-                .path(harness.icon_path())
-                .size(unit(11.0))
-                .text_color(rgb(harness.identity_rgb())),
+            icon(
+                IconName::Harness(harness),
+                ColorToken::opaque(harness.identity_rgb()),
+            )
+            .size(unit(11.0)),
         )
         .child(harness.display_name())
 }

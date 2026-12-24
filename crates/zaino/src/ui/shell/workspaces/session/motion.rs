@@ -163,6 +163,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn collapse_starts_from_the_current_value_when_it_reverses() {
         let t0 = Instant::now();
         let duration = TOOL_OUTPUT_DURATION;
@@ -188,6 +189,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn rise_stays_settled_for_replay_scrolling_and_reduce_motion() {
         let t0 = Instant::now();
         let mut replay = RiseState::default();
@@ -206,6 +208,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn color_transition_interpolates_retargets_and_honors_reduce_motion() {
         let t0 = Instant::now();
         let mut transition = ColorTransition::settled(colors::SUCCESS, PLAN_COLOR_DURATION);

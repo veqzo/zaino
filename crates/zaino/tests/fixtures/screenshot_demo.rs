@@ -839,6 +839,7 @@ cargo nextest run --no-capture tab_bar
 - Flaky tests go into the `ci` profile with retries";
 
 #[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn demo_usage_in_sidebar_and_lineups(app: &mut gpui::TestAppContext) {
     use std::sync::Arc;
     use std::time::{Duration, Instant};

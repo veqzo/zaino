@@ -1011,14 +1011,10 @@ impl SessionManager {
                 return Err(err.into());
             }
         };
-        let missing = discovery::missing(discovery.as_ref()).await;
         launch.keep_config();
 
         {
             let mut guard = entry.record.lock().await;
-            if missing {
-                warn_missing_tools(&mut guard, &self.notifications);
-            }
             guard.authorization = launch.authorization.take();
             guard.acp = Some(Arc::clone(&acp));
             guard.relay = relay;
@@ -1050,6 +1046,22 @@ impl SessionManager {
             Arc::clone(&acp),
             in_rx,
         );
+        // The tool-discovery wait reports a warning only. Keep a cold resume
+        // (and a pending child result) off the two-second timeout.
+        if let Some(discovery) = discovery {
+            let notifications = self.notifications.clone();
+            let entry = Arc::clone(entry);
+            tokio::spawn(async move {
+                if !discovery::missing(Some(&discovery)).await {
+                    return;
+                }
+                let mut guard = entry.record.lock().await;
+                if guard.dto.archived || guard.archiving {
+                    return;
+                }
+                warn_missing_tools(&mut guard, &notifications);
+            });
+        }
         Ok((acp, agent_session_id))
     }
 

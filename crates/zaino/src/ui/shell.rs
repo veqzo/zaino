@@ -13,6 +13,7 @@ mod quit;
 mod scale_layout;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod screenshots;
+mod sync_popover;
 mod ticket_pin;
 mod toast;
 mod usage;
@@ -210,7 +211,7 @@ pub struct ZainoShell {
     toast_view: gpui::Entity<toast::ToastView>,
     island_view: gpui::Entity<workspaces::IslandView>,
     ticket_details_view: gpui::Entity<TicketDetailsView>,
-    sync_popover_view: gpui::Entity<SyncPopoverView>,
+    sync_popover_view: gpui::Entity<sync_popover::SyncPopoverView>,
     pin_view: gpui::Entity<ticket_pin::PinView>,
     package_dialog_view: gpui::Entity<packages::PackageDialogView>,
     hold_delete_dialog: Option<gpui::Entity<crate::ui::hold_delete::HoldDeleteDialog>>,
@@ -236,16 +237,13 @@ pub struct ZainoShell {
 struct ViewModels {
     usage_sidebar: crate::model::shared::Shared<Option<usage::UsageSidebarSnapshot>>,
     usage_table: crate::model::shared::Shared<Option<usage::UsageTableSnapshot>>,
+    sync_popover: crate::model::shared::Shared<Option<sync_popover::SyncPopoverModel>>,
     notice: crate::model::shared::Shared<Option<usage::UsageNoticeSnapshot>>,
     lineups: crate::model::shared::Shared<Option<lineups::LineupsSnapshot>>,
     right_panel: crate::model::shared::Shared<Option<workspaces::RightPanelModel>>,
 }
 
 struct TicketDetailsView {
-    owner: WeakEntity<ZainoShell>,
-}
-
-struct SyncPopoverView {
     owner: WeakEntity<ZainoShell>,
 }
 
@@ -259,17 +257,6 @@ impl Render for TicketDetailsView {
             .ok()
             .flatten();
         div().relative().size_full().children(overlay)
-    }
-}
-
-impl Render for SyncPopoverView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let popover = self
-            .owner
-            .update(cx, ZainoShell::render_sync_popover)
-            .ok()
-            .flatten();
-        div().relative().size_full().children(popover)
     }
 }
 
@@ -402,9 +389,8 @@ impl ZainoShell {
         let ticket_details_view = cx.new(|_| TicketDetailsView {
             owner: shell_weak.clone(),
         });
-        let sync_popover_view = cx.new(|_| SyncPopoverView {
-            owner: shell_weak.clone(),
-        });
+        let sync_popover_view =
+            cx.new(|_| sync_popover::SyncPopoverView::new(shell_weak.clone(), fonts.clone()));
         let pin_view = cx.new(|_| ticket_pin::PinView::default());
         let packages = cx.new(|cx| {
             SkillPackagesPage::new(
@@ -948,6 +934,7 @@ impl ZainoShell {
         models.notice.publish(cx);
         models.lineups.publish(cx);
         models.right_panel.publish(cx);
+        self.publish_sync_popover(cx);
     }
 
     fn attach_view_models(
@@ -960,6 +947,10 @@ impl ZainoShell {
                 .update(cx, |view, cx| view.attach(model, cx));
         }
         let models = &self.view_models;
+        if let Some(model) = &models.sync_popover.entity {
+            self.sync_popover_view
+                .update(cx, |view, cx| view.attach(model, cx));
+        }
         if let Some(model) = &models.usage_sidebar.entity {
             self.usage_sidebar
                 .update(cx, |view, cx| view.attach(model, cx));
@@ -1037,7 +1028,7 @@ impl ZainoShell {
                     tracing::warn!(error = %err, "sync.status failed");
                     shell.sync.record_failure(&err);
                     shell.refresh_sync_state(cx);
-                    shell.notify_sync_popover(cx);
+                    shell.publish_sync_popover(cx);
                     shell.schedule_toast_clear(cx);
                     cx.notify();
                 }));
@@ -1053,7 +1044,7 @@ impl ZainoShell {
                         tracing::warn!(error = %err, "sync.status failed");
                         shell.sync.record_failure(&err);
                         shell.refresh_sync_state(cx);
-                        shell.notify_sync_popover(cx);
+                        shell.publish_sync_popover(cx);
                         shell.schedule_toast_clear(cx);
                     }
                 }
@@ -1068,7 +1059,7 @@ impl ZainoShell {
             return;
         }
         self.refresh_sync_state(cx);
-        self.notify_sync_popover(cx);
+        self.publish_sync_popover(cx);
         let Some(client) = self.client.clone() else {
             self.sync.finish_sync(
                 cx.background_executor().now(),
@@ -1077,7 +1068,7 @@ impl ZainoShell {
                 }),
             );
             self.refresh_sync_state(cx);
-            self.notify_sync_popover(cx);
+            self.publish_sync_popover(cx);
             self.schedule_toast_clear(cx);
             cx.notify();
             return;
@@ -1100,7 +1091,7 @@ impl ZainoShell {
                     .sync
                     .finish_sync(cx.background_executor().now(), result);
                 shell.refresh_sync_state(cx);
-                shell.notify_sync_popover(cx);
+                shell.publish_sync_popover(cx);
                 shell.schedule_toast_clear(cx);
                 cx.notify();
             }));
@@ -1205,7 +1196,7 @@ impl ZainoShell {
                 SyncAction::OpenSettings => self.state.navigate(NavRoute::Settings),
                 SyncAction::OpenConflictPopover => {
                     self.sync.toggle_conflict_popover();
-                    self.notify_sync_popover(cx);
+                    self.publish_sync_popover(cx);
                 }
                 SyncAction::Ignore => {}
             },
@@ -1580,7 +1571,7 @@ impl ZainoShell {
     }
     fn dismiss_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync.close_conflict_popover();
-        self.notify_sync_popover(cx);
+        self.publish_sync_popover(cx);
         window.focus(&self.sidebar_focus.sync_row, cx);
         cx.notify();
     }
@@ -1591,154 +1582,11 @@ impl ZainoShell {
         }
     }
 
-    pub(super) fn notify_sync_popover(&self, cx: &mut Context<Self>) {
-        gpui::App::notify(cx, self.sync_popover_view.entity_id());
-    }
-
     /// A shell change can change what an open overlay shows, such as a new list.
     /// Each overlay is a cached view, so the change must reach it.
     fn notify_open_overlays(&self, cx: &mut Context<Self>) {
         self.notify_ticket_details(cx);
         self.notify_island(cx);
-        if self.sync.is_popover_open() {
-            self.notify_sync_popover(cx);
-        }
-    }
-
-    fn render_sync_popover(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        if !self.sync.is_popover_open() {
-            return None;
-        }
-        crate::ui::count_render!(crate::ui::redraw_budget::View::SyncPopover);
-        let card = self.render_conflict_popover(cx);
-        Some(
-            div()
-                .id("sync-popover-scrim")
-                .absolute()
-                .top(px(0.0))
-                .left(px(0.0))
-                .right(px(0.0))
-                .bottom(px(0.0))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.dismiss_conflict(window, cx);
-                }))
-                .child(crate::ui::components::Popover("sync-entry", card))
-                .into_any_element(),
-        )
-    }
-    fn render_conflict_popover(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let files = self.sync.conflict_files().to_vec();
-        let mut card = div()
-            .id("sync-conflict-popover")
-            .debug_selector(|| "sync-conflict-popover".into())
-            .absolute()
-            .left(unit(12.0))
-            .bottom(unit(48.0))
-            .w(unit(320.0))
-            .p(unit(12.0))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|_, _, _, cx| cx.stop_propagation()),
-            )
-            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-            .flex()
-            .flex_col()
-            .gap(unit(6.0))
-            .child(
-                div()
-                    .text_size(unit(12.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(colors::TEXT.to_hsla())
-                    .child("Sync stopped"),
-            );
-        let mut file_list = div()
-            .id("sync-conflict-files")
-            .flex()
-            .flex_col()
-            .gap(unit(6.0));
-        for file in files {
-            file_list = file_list.child(
-                div()
-                    .font_family(self.fonts.mono.clone())
-                    .text_size(unit(11.0))
-                    .text_color(colors::TEXT_2.to_hsla())
-                    .child(file),
-            );
-        }
-        card = card.child(crate::ui::scrollbar::scrolled(
-            "sync-conflict-files",
-            file_list.max_h(unit(200.0)).overflow_y_scroll(),
-        ));
-        card.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .pt(unit(4.0))
-                .child(
-                    div()
-                        .id("sync-open-store")
-                        .px(unit(10.0))
-                        .py(unit(4.0))
-                        .rounded(unit(7.0))
-                        .border_1()
-                        .border_color(colors::BORDER.to_hsla())
-                        .text_size(unit(11.0))
-                        .text_color(colors::TEXT_2.to_hsla())
-                        .map(
-                            |button| match self.settings_page.read(cx).store_editor_disabled() {
-                                Some(reason) => button
-                                    .opacity(0.45)
-                                    .tooltip(crate::ui::sync_row::sync_tooltip(reason.into())),
-                                None => button
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                                    .keyboard_control()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings_page.update(cx, |page, page_cx| {
-                                            page.open_store_in_editor(page_cx);
-                                        });
-                                        cx.notify();
-                                    })),
-                            },
-                        )
-                        .child("Open Store in editor"),
-                )
-                .child(
-                    div()
-                        .id("sync-retry")
-                        .px(unit(8.0))
-                        .py(unit(4.0))
-                        .rounded(unit(7.0))
-                        .text_size(unit(11.0))
-                        .text_color(colors::TEXT_2.to_hsla())
-                        .cursor_pointer()
-                        .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                        .keyboard_control()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sync.resolve_failure();
-                            this.notify_sync_popover(cx);
-                            this.run_sync(cx);
-                        }))
-                        .child("Retry sync"),
-                )
-                .child(
-                    div()
-                        .id("sync-close-popover")
-                        .px(unit(8.0))
-                        .py(unit(4.0))
-                        .rounded(unit(7.0))
-                        .text_size(unit(11.0))
-                        .text_color(colors::TEXT_3.to_hsla())
-                        .cursor_pointer()
-                        .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                        .keyboard_control()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.dismiss_conflict(window, cx);
-                        }))
-                        .child("Close"),
-                ),
-        )
     }
 }
 

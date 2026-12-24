@@ -219,7 +219,7 @@ impl ZainoShell {
 }
 
 #[derive(Clone, PartialEq)]
-struct LineupsSnapshot {
+pub(super) struct LineupsSnapshot {
     daemons: Arc<Vec<DaemonLineups>>,
     choice: Option<String>,
     role: Option<String>,
@@ -236,10 +236,10 @@ pub(super) struct LineupsPage {
     orb_bounds: crate::ui::animation_slot::AnimationSlot,
     usage_table: Entity<super::usage::UsageTable>,
     fonts: FontFamilies,
-    _shell_subscription: Subscription,
+    model: Option<Subscription>,
 }
 
-fn lineups_snapshot_from(shell: &ZainoShell, reduce_motion: bool) -> LineupsSnapshot {
+pub(super) fn lineups_snapshot_from(shell: &ZainoShell, reduce_motion: bool) -> LineupsSnapshot {
     LineupsSnapshot {
         daemons: shell.lineups.daemons.arc(),
         choice: shell.lineups.choice.clone(),
@@ -307,26 +307,31 @@ impl LineupsPage {
         orb_bounds: crate::ui::animation_slot::AnimationSlot,
         highlight: Rc<RefCell<Option<Tween>>>,
         usage_table: Entity<super::usage::UsageTable>,
-        cx: &mut Context<Self>,
     ) -> Self {
-        let weak = shell.downgrade();
-        let subscription = cx.observe(shell, |view, shell, cx| {
-            let reduce_motion = cx.reduce_motion();
-            let snapshot = {
-                let shell = shell.read(cx);
-                lineups_snapshot_from(shell, reduce_motion)
-            };
-            view.set_snapshot(snapshot, cx);
-        });
         Self {
-            shell: weak,
+            shell: shell.downgrade(),
             snapshot: None,
             highlight,
             orb,
             orb_bounds,
             usage_table,
             fonts,
-            _shell_subscription: subscription,
+            model: None,
+        }
+    }
+
+    pub(super) fn attach(
+        &mut self,
+        model: &Entity<Arc<Option<LineupsSnapshot>>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model = Some(cx.observe(model, |view, model, cx| {
+            if let Some(snapshot) = model.read(cx).as_ref().clone() {
+                view.set_snapshot(snapshot, cx);
+            }
+        }));
+        if let Some(snapshot) = model.read(cx).as_ref().clone() {
+            self.set_snapshot(snapshot, cx);
         }
     }
 
@@ -374,17 +379,6 @@ impl Render for LineupsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         crate::ui::count_render!(crate::ui::redraw_budget::View::Lineups);
         self.orb_bounds.age();
-        if self.snapshot.is_none()
-            && let Some(shell) = self.shell.upgrade()
-        {
-            let reduce_motion = cx.reduce_motion();
-            let snapshot = {
-                let shell = shell.read(cx);
-                lineups_snapshot_from(shell, reduce_motion)
-            };
-            self.sync_orb(&snapshot, cx);
-            self.snapshot = Some(snapshot);
-        }
         let Some(snapshot) = self.snapshot.clone() else {
             return div();
         };

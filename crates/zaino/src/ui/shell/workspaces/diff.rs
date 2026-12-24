@@ -670,7 +670,7 @@ impl ZainoShell {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct RightPanelKey {
+pub(in crate::ui::shell) struct RightPanelKey {
     panel: Panel,
     drawer_revision: u64,
     target_session: Option<String>,
@@ -680,7 +680,7 @@ struct RightPanelKey {
 
 type EffectiveKey = (bool, Option<(u64, u64)>, u64);
 
-fn right_panel_key(shell: &ZainoShell) -> RightPanelKey {
+pub(in crate::ui::shell) fn right_panel_key(shell: &ZainoShell) -> RightPanelKey {
     let panel = shell
         .workspace_shell
         .drawer
@@ -726,7 +726,10 @@ fn right_panel_key(shell: &ZainoShell) -> RightPanelKey {
     }
 }
 
-fn right_panel_snapshot(shell: &ZainoShell, key: &RightPanelKey) -> RightPanelSnapshot {
+pub(in crate::ui::shell) fn right_panel_snapshot(
+    shell: &ZainoShell,
+    key: &RightPanelKey,
+) -> RightPanelSnapshot {
     match key.panel {
         Panel::Effective => {
             let session_id = key.target_session.clone();
@@ -777,69 +780,66 @@ enum RightPanelBody {
 }
 
 #[derive(Clone)]
-struct RightPanelSnapshot {
+pub(in crate::ui::shell) struct RightPanelSnapshot {
     body: RightPanelBody,
+}
+
+/// The published panel content. The key says when it changed.
+pub(in crate::ui::shell) struct RightPanelModel {
+    pub(in crate::ui::shell) key: RightPanelKey,
+    pub(in crate::ui::shell) snapshot: RightPanelSnapshot,
+}
+
+impl PartialEq for RightPanelModel {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
 }
 
 pub(crate) struct RightPanel {
     shell: WeakEntity<ZainoShell>,
     fonts: FontFamilies,
-    key: Option<RightPanelKey>,
     snapshot: Option<RightPanelSnapshot>,
     category_bar: StackedBar<BAR_SEGMENTS>,
-    _shell_subscription: Subscription,
+    model: Option<Subscription>,
 }
 
 impl RightPanel {
-    pub(in crate::ui::shell) fn new(
-        shell: &Entity<ZainoShell>,
-        fonts: FontFamilies,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let weak = shell.downgrade();
-        let subscription = cx.observe(shell, |view, shell, cx| {
-            let key = {
-                let shell = shell.read(cx);
-                right_panel_key(shell)
-            };
-            if view.key.as_ref() != Some(&key) {
-                let snapshot = {
-                    let shell = shell.read(cx);
-                    right_panel_snapshot(shell, &key)
-                };
-                view.key = Some(key);
-                view.snapshot = Some(snapshot);
-                cx.notify();
-            }
-        });
+    pub(in crate::ui::shell) fn new(shell: &Entity<ZainoShell>, fonts: FontFamilies) -> Self {
         Self {
-            shell: weak,
+            shell: shell.downgrade(),
             fonts,
-            key: None,
             snapshot: None,
             category_bar: StackedBar::new(false),
-            _shell_subscription: subscription,
+            model: None,
         }
+    }
+
+    pub(in crate::ui::shell) fn attach(
+        &mut self,
+        model: &Entity<Arc<Option<RightPanelModel>>>,
+        cx: &mut Context<Self>,
+    ) {
+        // The model notifies only when its key changed.
+        self.model = Some(cx.observe(model, |view, model, cx| {
+            view.snapshot = model
+                .read(cx)
+                .as_ref()
+                .as_ref()
+                .map(|model| model.snapshot.clone());
+            cx.notify();
+        }));
+        self.snapshot = model
+            .read(cx)
+            .as_ref()
+            .as_ref()
+            .map(|model| model.snapshot.clone());
     }
 }
 
 impl Render for RightPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         crate::ui::count_render!(crate::ui::redraw_budget::View::RightPanel);
-        if self.snapshot.is_none()
-            && let Some(shell) = self.shell.upgrade()
-        {
-            let key = {
-                let shell = shell.read(cx);
-                right_panel_key(shell)
-            };
-            let snapshot = {
-                let shell = shell.read(cx);
-                right_panel_snapshot(shell, &key)
-            };
-            self.key = Some(key);
-            self.snapshot = Some(snapshot);
-        }
         let Some(snapshot) = self.snapshot.clone() else {
             return div();
         };

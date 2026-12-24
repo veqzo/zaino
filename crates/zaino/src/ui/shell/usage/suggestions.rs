@@ -1,6 +1,8 @@
 //! Usage warnings and confirmed Lineup switches.
 
 use super::{HarnessKind, Lineups, UsageStatus, UsageView, WARNING_PERCENT, ZainoShell, colors};
+use std::sync::Arc;
+
 use crate::theme::{layout, unit};
 use crate::ui::components::{Button, button, presence};
 use gpui::prelude::FluentBuilder as _;
@@ -26,7 +28,7 @@ pub(super) struct Notice {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct UsageNoticeSnapshot {
+pub(in crate::ui::shell) struct UsageNoticeSnapshot {
     notice: Option<Notice>,
     live: bool,
     can_switch: bool,
@@ -36,10 +38,10 @@ struct UsageNoticeSnapshot {
 pub(in crate::ui::shell) struct UsageNotice {
     shell: WeakEntity<ZainoShell>,
     snapshot: Option<UsageNoticeSnapshot>,
-    _shell_subscription: Subscription,
+    model: Option<Subscription>,
 }
 
-fn notice_snapshot_from(shell: &ZainoShell) -> UsageNoticeSnapshot {
+pub(in crate::ui::shell) fn notice_snapshot_from(shell: &ZainoShell) -> UsageNoticeSnapshot {
     let current = shell.usage.notice(&shell.lineups);
     let live = current.is_some();
     let notice = current.or_else(|| shell.usage.shown_notice.clone());
@@ -52,19 +54,26 @@ fn notice_snapshot_from(shell: &ZainoShell) -> UsageNoticeSnapshot {
 }
 
 impl UsageNotice {
-    pub(in crate::ui::shell) fn new(shell: &Entity<ZainoShell>, cx: &mut Context<Self>) -> Self {
-        let weak = shell.downgrade();
-        let subscription = cx.observe(shell, |view, shell, cx| {
-            let snapshot = {
-                let shell = shell.read(cx);
-                notice_snapshot_from(shell)
-            };
-            view.set_snapshot(snapshot, cx);
-        });
+    pub(in crate::ui::shell) fn new(shell: &Entity<ZainoShell>) -> Self {
         Self {
-            shell: weak,
+            shell: shell.downgrade(),
             snapshot: None,
-            _shell_subscription: subscription,
+            model: None,
+        }
+    }
+
+    pub(in crate::ui::shell) fn attach(
+        &mut self,
+        model: &Entity<Arc<Option<UsageNoticeSnapshot>>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model = Some(cx.observe(model, |view, model, cx| {
+            if let Some(snapshot) = model.read(cx).as_ref().clone() {
+                view.set_snapshot(snapshot, cx);
+            }
+        }));
+        if let Some(snapshot) = model.read(cx).as_ref().clone() {
+            self.set_snapshot(snapshot, cx);
         }
     }
 
@@ -79,15 +88,6 @@ impl UsageNotice {
 impl Render for UsageNotice {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         crate::ui::count_render!(crate::ui::redraw_budget::View::Notice);
-        if self.snapshot.is_none()
-            && let Some(shell) = self.shell.upgrade()
-        {
-            let snapshot = {
-                let shell = shell.read(cx);
-                notice_snapshot_from(shell)
-            };
-            self.snapshot = Some(snapshot);
-        }
         let Some(snapshot) = self.snapshot.clone() else {
             return div();
         };

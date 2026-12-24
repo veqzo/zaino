@@ -30,7 +30,7 @@ use crate::ui::title_bar::TitleBar;
 mod diff;
 mod new_session;
 pub(super) mod session;
-pub(super) use diff::RightPanel;
+pub(super) use diff::{RightPanel, RightPanelModel, right_panel_key, right_panel_snapshot};
 pub(in crate::ui::shell) use session::island::IslandView;
 
 const TAB_WIDTH: f32 = 160.0;

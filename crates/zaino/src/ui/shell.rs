@@ -174,6 +174,7 @@ pub struct ZainoShell {
     usage_notice: gpui::Entity<usage::UsageNotice>,
     offline_bar_view: gpui::Entity<daemons::OfflineBar>,
     right_panel: gpui::Entity<workspaces::RightPanel>,
+    view_models: ViewModels,
     connection: crate::model::shared::Shared<ConnectionState>,
     client: Option<Arc<dyn DaemonClient>>,
     managed_daemon: Option<ManagedDaemonProcess>,
@@ -231,6 +232,16 @@ pub struct ZainoShell {
     // A cached region that GPUI reuses does not measure its slots again. Each
     // region therefore ages its own slots, only when it renders.
     messages_generation: Rc<Cell<u64>>,
+}
+
+/// The content that the shell publishes for the views that only show it.
+#[derive(Default)]
+struct ViewModels {
+    usage_sidebar: crate::model::shared::Shared<Option<usage::UsageSidebarSnapshot>>,
+    usage_table: crate::model::shared::Shared<Option<usage::UsageTableSnapshot>>,
+    notice: crate::model::shared::Shared<Option<usage::UsageNoticeSnapshot>>,
+    lineups: crate::model::shared::Shared<Option<lineups::LineupsSnapshot>>,
+    right_panel: crate::model::shared::Shared<Option<workspaces::RightPanelModel>>,
 }
 
 struct TicketDetailsView {
@@ -368,12 +379,12 @@ impl ZainoShell {
         });
         let shell_entity = cx.entity();
         let lineups = lineups::Lineups::new(cx, orb_bounds);
-        let usage_table = cx.new(|cx| usage::UsageTable::new(&shell_entity, fonts.clone(), cx));
+        let usage_table = cx.new(|_| usage::UsageTable::new(&shell_entity, fonts.clone()));
         let usage_pin_trigger = cx.focus_handle().tab_stop(true);
         let usage_sidebar =
-            cx.new(|cx| usage::UsageSidebar::new(&shell_entity, usage_pin_trigger.clone(), cx));
-        let usage_notice = cx.new(|cx| usage::UsageNotice::new(&shell_entity, cx));
-        let lineups_page = cx.new(|cx| {
+            cx.new(|_| usage::UsageSidebar::new(&shell_entity, usage_pin_trigger.clone()));
+        let usage_notice = cx.new(|_| usage::UsageNotice::new(&shell_entity));
+        let lineups_page = cx.new(|_| {
             lineups::LineupsPage::new(
                 &shell_entity,
                 fonts.clone(),
@@ -381,12 +392,10 @@ impl ZainoShell {
                 lineups.orb_bounds.clone(),
                 lineups.highlight.clone(),
                 usage_table.clone(),
-                cx,
             )
         });
         let offline_bar_view = cx.new(|_| daemons::OfflineBar::new());
-        let right_panel =
-            cx.new(|cx| workspaces::RightPanel::new(&shell_entity, fonts.clone(), cx));
+        let right_panel = cx.new(|_| workspaces::RightPanel::new(&shell_entity, fonts.clone()));
         let shell_weak = cx.weak_entity();
         let palette_view = cx.new(|_| palette::PaletteView::new(shell_weak.clone()));
         let context_menu_view = cx.new(|_| context_menu::ContextMenuView::new(shell_weak.clone()));
@@ -439,6 +448,7 @@ impl ZainoShell {
             usage_notice,
             offline_bar_view,
             right_panel,
+            view_models: ViewModels::default(),
             connection: crate::model::shared::Shared::default(),
             client: None,
             managed_daemon: None,
@@ -501,6 +511,7 @@ impl ZainoShell {
         };
         shell.publish_models(cx);
         cx.observe_self(Self::publish_models).detach();
+        shell.attach_view_models(&usage_table, cx);
         cx.subscribe(&shell.packages, |shell, page, event, cx| {
             shell.handle_packages_event(&page, event, cx);
         })
@@ -912,10 +923,68 @@ impl ZainoShell {
         self.workspace_shell.model.publish(cx);
         self.lineups.daemons.publish(cx);
         self.usage.observed.publish(cx);
+        self.publish_view_models(cx);
         self.publish_sidebar_model(cx);
         let focus = self.workspace_shell.session_focus.clone();
         self.sidebar
             .update(cx, |sidebar, _| sidebar.set_session_focus(focus));
+    }
+
+    /// Each view observes its model and never reads the shell.
+    fn publish_view_models(&mut self, cx: &mut Context<Self>) {
+        let reduce_motion = cx.reduce_motion();
+        let usage_sidebar = usage::sidebar_snapshot_from(self, reduce_motion);
+        let usage_table = usage::table_snapshot_from(self, reduce_motion);
+        let notice = usage::notice_snapshot_from(self);
+        let lineups = lineups::lineups_snapshot_from(self, reduce_motion);
+        let panel_key = workspaces::right_panel_key(self);
+        let panel = self.view_models.right_panel.as_ref();
+        if panel.is_none_or(|model| model.key != panel_key) {
+            let snapshot = workspaces::right_panel_snapshot(self, &panel_key);
+            self.view_models
+                .right_panel
+                .replace(Some(workspaces::RightPanelModel {
+                    key: panel_key,
+                    snapshot,
+                }));
+        }
+        let models = &mut self.view_models;
+        models.usage_sidebar.replace(Some(usage_sidebar));
+        models.usage_table.replace(Some(usage_table));
+        models.notice.replace(Some(notice));
+        models.lineups.replace(Some(lineups));
+        models.usage_sidebar.publish(cx);
+        models.usage_table.publish(cx);
+        models.notice.publish(cx);
+        models.lineups.publish(cx);
+        models.right_panel.publish(cx);
+    }
+
+    fn attach_view_models(
+        &mut self,
+        usage_table: &Entity<usage::UsageTable>,
+        cx: &mut Context<Self>,
+    ) {
+        let models = &self.view_models;
+        if let Some(model) = &models.usage_sidebar.entity {
+            self.usage_sidebar
+                .update(cx, |view, cx| view.attach(model, cx));
+        }
+        if let Some(model) = &models.usage_table.entity {
+            usage_table.update(cx, |view, cx| view.attach(model, cx));
+        }
+        if let Some(model) = &models.notice.entity {
+            self.usage_notice
+                .update(cx, |view, cx| view.attach(model, cx));
+        }
+        if let Some(model) = &models.lineups.entity {
+            self.lineups_page
+                .update(cx, |view, cx| view.attach(model, cx));
+        }
+        if let Some(model) = &models.right_panel.entity {
+            self.right_panel
+                .update(cx, |view, cx| view.attach(model, cx));
+        }
     }
 
     fn publish_sidebar_model(&mut self, cx: &mut Context<Self>) {

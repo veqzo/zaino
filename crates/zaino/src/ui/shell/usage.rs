@@ -25,7 +25,7 @@ use crate::ui::segmented::SlidingHighlight;
 use super::ZainoShell;
 use super::lineups::Lineups;
 
-pub(super) use suggestions::UsageNotice;
+pub(super) use suggestions::{UsageNotice, UsageNoticeSnapshot, notice_snapshot_from};
 
 pub(super) mod suggestions;
 use suggestions::{LastSwitch, Notice, NoticeKey, Suggestion};
@@ -301,7 +301,7 @@ pub(super) fn table_height_design(usage: &UsageView) -> Option<f32> {
 }
 
 #[derive(Clone, PartialEq)]
-struct UsageSidebarSnapshot {
+pub(super) struct UsageSidebarSnapshot {
     observed: Arc<Option<UsageGetResult>>,
     period: Period,
     hidden: BTreeSet<HarnessKind>,
@@ -322,10 +322,13 @@ pub(super) struct UsageSidebar {
     period_highlight: Option<SlidingHighlight>,
     bars: BTreeMap<HarnessKind, BarMotion>,
     pin_trigger: gpui::FocusHandle,
-    _shell_subscription: Subscription,
+    model: Option<Subscription>,
 }
 
-fn sidebar_snapshot_from(shell: &ZainoShell, reduce_motion: bool) -> UsageSidebarSnapshot {
+pub(super) fn sidebar_snapshot_from(
+    shell: &ZainoShell,
+    reduce_motion: bool,
+) -> UsageSidebarSnapshot {
     UsageSidebarSnapshot {
         observed: shell.usage.observed.arc(),
         period: shell.usage.period,
@@ -336,27 +339,29 @@ fn sidebar_snapshot_from(shell: &ZainoShell, reduce_motion: bool) -> UsageSideba
 }
 
 impl UsageSidebar {
-    pub(super) fn new(
-        shell: &Entity<ZainoShell>,
-        pin_trigger: gpui::FocusHandle,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let weak = shell.downgrade();
-        let subscription = cx.observe(shell, |view, shell, cx| {
-            let reduce_motion = cx.reduce_motion();
-            let snapshot = {
-                let shell = shell.read(cx);
-                sidebar_snapshot_from(shell, reduce_motion)
-            };
-            view.set_snapshot(snapshot, cx);
-        });
+    pub(super) fn new(shell: &Entity<ZainoShell>, pin_trigger: gpui::FocusHandle) -> Self {
         Self {
-            shell: weak,
+            shell: shell.downgrade(),
             snapshot: None,
             period_highlight: None,
             bars: BTreeMap::new(),
             pin_trigger,
-            _shell_subscription: subscription,
+            model: None,
+        }
+    }
+
+    pub(super) fn attach(
+        &mut self,
+        model: &Entity<Arc<Option<UsageSidebarSnapshot>>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model = Some(cx.observe(model, |view, model, cx| {
+            if let Some(snapshot) = model.read(cx).as_ref().clone() {
+                view.set_snapshot(snapshot, cx);
+            }
+        }));
+        if let Some(snapshot) = model.read(cx).as_ref().clone() {
+            self.set_snapshot(snapshot, cx);
         }
     }
 
@@ -369,7 +374,7 @@ impl UsageSidebar {
 }
 
 #[derive(Clone, PartialEq)]
-struct UsageTableSnapshot {
+pub(super) struct UsageTableSnapshot {
     observed: Arc<Option<UsageGetResult>>,
     period: Period,
     refresh: RefreshState,
@@ -385,10 +390,10 @@ pub(super) struct UsageTable {
     fonts: FontFamilies,
     snapshot: Option<UsageTableSnapshot>,
     fill: Option<Tween>,
-    _shell_subscription: Subscription,
+    model: Option<Subscription>,
 }
 
-fn table_snapshot_from(shell: &ZainoShell, reduce_motion: bool) -> UsageTableSnapshot {
+pub(super) fn table_snapshot_from(shell: &ZainoShell, reduce_motion: bool) -> UsageTableSnapshot {
     UsageTableSnapshot {
         observed: shell.usage.observed.arc(),
         period: shell.usage.period,
@@ -402,26 +407,28 @@ fn table_snapshot_from(shell: &ZainoShell, reduce_motion: bool) -> UsageTableSna
 }
 
 impl UsageTable {
-    pub(super) fn new(
-        shell: &Entity<ZainoShell>,
-        fonts: FontFamilies,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let weak = shell.downgrade();
-        let subscription = cx.observe(shell, move |view, shell, cx| {
-            let reduce_motion = cx.reduce_motion();
-            let snapshot = {
-                let shell = shell.read(cx);
-                table_snapshot_from(shell, reduce_motion)
-            };
-            view.set_snapshot(snapshot, cx);
-        });
+    pub(super) fn new(shell: &Entity<ZainoShell>, fonts: FontFamilies) -> Self {
         Self {
-            shell: weak,
+            shell: shell.downgrade(),
             fonts,
             snapshot: None,
             fill: None,
-            _shell_subscription: subscription,
+            model: None,
+        }
+    }
+
+    pub(super) fn attach(
+        &mut self,
+        model: &Entity<Arc<Option<UsageTableSnapshot>>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model = Some(cx.observe(model, |view, model, cx| {
+            if let Some(snapshot) = model.read(cx).as_ref().clone() {
+                view.set_snapshot(snapshot, cx);
+            }
+        }));
+        if let Some(snapshot) = model.read(cx).as_ref().clone() {
+            self.set_snapshot(snapshot, cx);
         }
     }
 
@@ -526,16 +533,6 @@ impl ZainoShell {
 impl Render for UsageSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         crate::ui::count_render!(crate::ui::redraw_budget::View::UsageSidebar);
-        if self.snapshot.is_none() {
-            let reduce_motion = cx.reduce_motion();
-            if let Some(shell) = self.shell.upgrade() {
-                let snapshot = {
-                    let shell = shell.read(cx);
-                    sidebar_snapshot_from(shell, reduce_motion)
-                };
-                self.snapshot = Some(snapshot);
-            }
-        }
         let Some(snapshot) = self.snapshot.clone() else {
             return div();
         };
@@ -757,16 +754,6 @@ impl Render for UsageSidebar {
 impl Render for UsageTable {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         crate::ui::count_render!(crate::ui::redraw_budget::View::UsageTable);
-        if self.snapshot.is_none() {
-            let reduce_motion = cx.reduce_motion();
-            if let Some(shell) = self.shell.upgrade() {
-                let snapshot = {
-                    let shell = shell.read(cx);
-                    table_snapshot_from(shell, reduce_motion)
-                };
-                self.snapshot = Some(snapshot);
-            }
-        }
         let Some(snapshot) = self.snapshot.clone() else {
             return div();
         };

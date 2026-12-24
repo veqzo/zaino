@@ -5,16 +5,19 @@ use std::sync::{Arc, Mutex};
 use subtle::ConstantTimeEq as _;
 use tokio::sync::Notify;
 
-#[derive(Default)]
-pub(crate) struct Registry(Mutex<Vec<(String, Arc<Notify>)>>);
+type Entries = Arc<Mutex<Vec<(String, Arc<Notify>)>>>;
 
-pub(super) struct Registration<'a> {
-    registry: &'a Registry,
+#[derive(Clone, Default)]
+pub(crate) struct Registry(Entries);
+
+// Owns a registry reference so a resumed Session can await discovery in a task.
+pub(super) struct Registration {
+    registry: Registry,
     ready: Arc<Notify>,
 }
 
 impl Registry {
-    pub(super) fn register(&self, auth: Option<&str>) -> Option<Registration<'_>> {
+    pub(super) fn register(&self, auth: Option<&str>) -> Option<Registration> {
         let auth = auth?;
         let ready = Arc::new(Notify::new());
         self.0
@@ -22,7 +25,7 @@ impl Registry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((auth.to_owned(), ready.clone()));
         Some(Registration {
-            registry: self,
+            registry: self.clone(),
             ready,
         })
     }
@@ -37,7 +40,7 @@ impl Registry {
     }
 }
 
-impl Drop for Registration<'_> {
+impl Drop for Registration {
     fn drop(&mut self) {
         self.registry
             .0
@@ -47,7 +50,7 @@ impl Drop for Registration<'_> {
     }
 }
 
-pub(super) async fn missing(registration: Option<&Registration<'_>>) -> bool {
+pub(super) async fn missing(registration: Option<&Registration>) -> bool {
     let Some(registration) = registration else {
         return false;
     };

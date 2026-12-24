@@ -1509,7 +1509,8 @@ async fn island_motion_renders_only_the_island(app: &mut TestAppContext) {
     fixture.wait(row);
     permission(&fixture, 1);
     fixture.wait("session-island");
-    fixture.measure(Duration::from_millis(16 * 2));
+    // The closed Session also shows a toast. Its motion is not part of the island budget.
+    fixture.settle(Duration::from_secs(3));
     flush_dirty(&mut fixture);
 
     let pill = fixture.wait("session-island");
@@ -1753,7 +1754,7 @@ async fn each_page_is_idle_while_nothing_changes(app: &mut TestAppContext) {
     open_page(
         &mut fixture,
         "agent-config-effective",
-        "agent-config-effective",
+        "effective-directory",
     );
     assert_idle(&mut fixture, "Effective config");
 

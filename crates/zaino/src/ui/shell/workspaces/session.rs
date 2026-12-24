@@ -319,10 +319,8 @@ impl ZainoShell {
             }
         }
         let background = !model.has_session_tab(&id);
-        if background
-            && self.workspace_shell.sessions.drafts.contains_key(&id)
-            && let Some(session) = model.session(&id)
-        {
+        // A closed tab leaves no record after a restart, so each Session without a tab counts.
+        if background && let Some(session) = model.session(&id) {
             let message = match envelope.wire() {
                 Some(SessionEventKind::PermissionRequested { .. }) => Some("needs you"),
                 Some(SessionEventKind::TurnCompleted { .. }) => Some("finished"),
@@ -462,14 +460,21 @@ impl ZainoShell {
             self.replay_session(&id, cx);
         }
         let model = &self.workspace_shell.model;
-        let needs_you: Vec<_> = model
+        let timelines = &self.workspace_shell.sessions.timelines;
+        // A retained request without a subscription can have its answer in the unread history.
+        let unread_or_needs_you: Vec<_> = model
             .workspaces()
             .iter()
             .flat_map(|workspace| model.sessions_in(&workspace.id))
-            .filter(|session| session.state == zaino_protocol::SessionStateKind::NeedsYou)
+            .filter(|session| {
+                session.state == zaino_protocol::SessionStateKind::NeedsYou
+                    || timelines
+                        .get(&session.id)
+                        .is_some_and(|timeline| timeline.background && !timeline.subscribed)
+            })
             .map(|session| session.id.clone())
             .collect();
-        for id in needs_you {
+        for id in unread_or_needs_you {
             self.replay_session(&id, cx);
         }
     }
@@ -621,6 +626,12 @@ impl ZainoShell {
                         }
                     }
                     Err(err) => shell.show_toast(err, true, cx),
+                }
+                // A Session without a tab keeps only its unanswered requests.
+                if let Some(timeline) = shell.workspace_shell.sessions.timelines.get_mut(&id)
+                    && timeline.background
+                {
+                    timeline.release_history();
                 }
                 if newly_subscribed {
                     shell.report_shown_sessions();

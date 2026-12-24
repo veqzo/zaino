@@ -2833,6 +2833,171 @@ async fn closed_tab_releases_history_and_reloads_with_draft(app: &mut TestAppCon
     });
 }
 
+const LONG_HISTORY: u64 = 130;
+
+/// History with a permission request in the first replay batch and its answer in the second.
+fn record_answered_request(fixture: &Fixture) {
+    for seq in 1..=LONG_HISTORY {
+        let event = match seq {
+            1 => SessionEventKind::PromptSubmitted {
+                text: "Review".into(),
+            },
+            2 => permission_request(),
+            LONG_HISTORY => permission_resolved(),
+            _ => SessionEventKind::AgentMessageChunk { text: "a".into() },
+        };
+        record(fixture, seq, event);
+    }
+}
+
+fn record(fixture: &Fixture, seq: u64, event: SessionEventKind) {
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq,
+        timestamp_ms: 0,
+        event,
+    });
+}
+
+fn permission_request() -> SessionEventKind {
+    SessionEventKind::PermissionRequested {
+        request_id: "request-2".into(),
+        tool_call_id: None,
+        title: "Run cargo test".into(),
+        policy_files: Vec::new(),
+        options: vec![PermissionOptionDto {
+            option_id: "once".into(),
+            name: "Allow once".into(),
+            kind: "allow_once".into(),
+        }],
+    }
+}
+
+fn permission_resolved() -> SessionEventKind {
+    SessionEventKind::PermissionResolved {
+        request_id: "request-2".into(),
+        decision: zaino_protocol::PermissionDecision::Allow,
+    }
+}
+
+/// The last replayed sequence number and the counts of unanswered requests and rows.
+fn timeline_state(fixture: &Fixture) -> Option<(u64, usize, usize)> {
+    fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        let timelines = &shell.workspace_shell.sessions.timelines;
+        let timeline = timelines.get(&fixture.session_id)?;
+        Some(timeline.replay_state())
+    })
+}
+
+/// Opens the Session and stops after the first replay batch.
+fn open_until_first_batch(fixture: &mut Fixture) {
+    record_answered_request(fixture);
+    fixture.open_session();
+    // The pause between two batches needs the Tokio runtime, which only `wait_until` drives.
+    fixture.wait_until("first batch", |f| {
+        timeline_state(f).is_some_and(|(seq, ..)| seq > 0)
+    });
+    assert!(matches!(timeline_state(fixture), Some((128, 1, _))));
+}
+
+fn toast_ends_with(fixture: &Fixture, suffix: &str) -> bool {
+    fixture.root_shell.read_with(&fixture.view, |shell, cx| {
+        shell
+            .toast_view
+            .read(cx)
+            .text()
+            .is_some_and(|text| text.ends_with(suffix))
+    })
+}
+
+#[gpui::test]
+async fn close_during_loading_drops_a_request_answered_later(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    open_until_first_batch(&mut fixture);
+    fixture.click("close-tab-0");
+    fixture.wait_until("released history", |f| {
+        timeline_state(f).is_none_or(|state| state == (LONG_HISTORY, 0, 0))
+    });
+}
+
+#[gpui::test]
+async fn reopen_during_loading_shows_the_complete_history(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    open_until_first_batch(&mut fixture);
+    fixture.click("session-composer");
+    fixture.view.simulate_input("Keep this draft");
+    fixture.click("close-tab-0");
+    fixture.open_session();
+    fixture.wait_until("complete history", |f| {
+        timeline_state(f).is_some_and(|(seq, pending, _)| seq == LONG_HISTORY && pending == 0)
+    });
+    fixture.click("session-composer");
+    fixture.press_enter();
+    fixture.wait_until("sent draft", |f| {
+        let history = f
+            .runtime
+            .block_on(
+                f.client
+                    .session_subscribe(zaino_protocol::SessionSubscribeParams {
+                        session_id: f.session_id.clone(),
+                        after_seq: Some(LONG_HISTORY),
+                    }),
+            )
+            .unwrap();
+        history.events.first().is_some_and(|event| {
+            event.event
+                == SessionEventKind::PromptSubmitted {
+                    text: "Keep this draft".into(),
+                }
+        })
+    });
+}
+
+#[gpui::test]
+async fn reconnect_drops_a_closed_tab_request_answered_offline(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.emit(1, permission_request());
+    fixture.wait_until("request", |f| timeline_state(f) == Some((1, 1, 1)));
+    record(&fixture, 1, permission_request());
+    fixture.click("close-tab-0");
+    fixture.wait("session-island");
+    fixture
+        .client
+        .emit_notification(crate::daemon_client::DaemonNotification::ConnectionClosed {
+            reason: "offline".into(),
+        });
+    fixture.wait_until("offline", |f| {
+        f.root_shell
+            .read_with(&f.view, |shell, _| shell.client.is_none())
+    });
+    record(&fixture, 2, permission_resolved());
+    let init = fixture.client.initialize().await.unwrap();
+    let client = fixture.client.clone();
+    fixture.root_shell.update(&mut fixture.view, |shell, cx| {
+        shell.attach_daemon(client, init, None, cx);
+    });
+    fixture.wait_until("answered request", |f| {
+        timeline_state(f).is_none_or(|(_, pending, _)| pending == 0)
+    });
+}
+
+#[gpui::test]
+async fn closed_tab_without_a_draft_shows_the_toast(app: &mut TestAppContext) {
+    // A restored tab that was never viewed, or one closed before a restart.
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait(format!("session-{}", fixture.session_id).leak());
+    fixture.permission(1);
+    fixture.wait_until("request toast", |f| toast_ends_with(f, "needs you"));
+    fixture.emit(
+        2,
+        SessionEventKind::TurnCompleted {
+            stop_reason: "end_turn".into(),
+        },
+    );
+    fixture.wait_until("result toast", |f| toast_ends_with(f, "finished"));
+}
+
 #[gpui::test]
 async fn history_joins_the_live_timeline_and_renders_acp_updates(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();

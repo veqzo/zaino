@@ -307,7 +307,9 @@ impl Timeline {
             },
         );
         self.seq = old.seq;
-        self.subscribed = old.subscribed;
+        // A cancelled replay leaves the rest of its history unread.
+        self.subscribed = old.subscribed && old.replay.is_none();
+        self.waiting = old.waiting;
         for row in old.rows {
             if let Content::Permission(permission) = &row.content
                 && matches!(permission.status, PermissionStatus::Pending)
@@ -330,6 +332,13 @@ impl Timeline {
                 *self = Self::default();
             }
         }
+    }
+
+    /// The last applied sequence number and the counts of unanswered requests and rows.
+    #[cfg(test)]
+    pub(in crate::ui::shell) fn replay_state(&self) -> (u64, usize, usize) {
+        let pending = self.pending_permissions().count();
+        (self.seq, pending, self.rows.len())
     }
 
     pub(super) fn pending_permissions(&self) -> impl Iterator<Item = &Row> {

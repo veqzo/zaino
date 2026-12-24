@@ -1,7 +1,9 @@
 //! A streamed turn reaches the disk in few appends, and a kill loses nothing.
 
+use std::collections::HashSet;
 use std::fs;
 use std::net::{Ipv4Addr, TcpListener};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -64,6 +66,67 @@ fn chunks(events: &[Value]) -> Vec<&str> {
         .collect()
 }
 
+#[cfg(unix)]
+type FileIdentity = (u64, u64, i64, i64, u64);
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = fs::metadata(path)?;
+    Ok((
+        meta.dev(),
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.len(),
+    ))
+}
+
+#[cfg(windows)]
+type FileIdentity = (u32, u64, u64, u64);
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
+    use std::os::windows::fs::MetadataExt as _;
+    let meta = fs::metadata(path)?;
+    Ok((
+        meta.volume_serial_number().unwrap_or_default(),
+        meta.file_index().unwrap_or_default(),
+        meta.last_write_time(),
+        meta.file_size(),
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+type FileIdentity = (u128, u64);
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
+    let meta = fs::metadata(path)?;
+    let modified = meta
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    Ok((modified, meta.len()))
+}
+
+/// Counts distinct `meta.json` versions. Repeated notifications for one atomic
+/// replacement have the same file identity and count once.
+#[derive(Default)]
+struct MetaReplacements {
+    identities: HashSet<FileIdentity>,
+}
+
+impl MetaReplacements {
+    fn record_identity(&mut self, identity: FileIdentity) {
+        self.identities.insert(identity);
+    }
+
+    fn count(&self) -> usize {
+        self.identities.len()
+    }
+}
+
 #[tokio::test]
 async fn long_turn_replaces_the_metadata_only_for_state_changes() -> anyhow::Result<()> {
     let daemon = SessionTestHarness::start().await?;
@@ -72,8 +135,25 @@ async fn long_turn_replaces_the_metadata_only_for_state_changes() -> anyhow::Res
     initialize_v3(&mut ws, 1).await?;
     let id = create(&daemon, &mut ws, "fake").await?;
     let data = daemon.tmp.path().join("data");
+    let meta_path = data.join("sessions").join(&id).join("meta.json");
+    let watched_meta = meta_path.clone();
     let (tx, rx) = mpsc::channel();
-    let mut watcher = notify::recommended_watcher(tx)?;
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let recorded = event.and_then(|event| {
+            // A replacement is a rename onto the file.
+            let replaced = matches!(
+                event.kind,
+                EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Any))
+            ) && event.paths.iter().any(|path| path.ends_with("meta.json"));
+            let identity = if replaced {
+                Some(file_identity(&watched_meta)?)
+            } else {
+                None
+            };
+            Ok((event, identity))
+        });
+        drop(tx.send(recorded));
+    })?;
     watcher.watch(&data, RecursiveMode::Recursive)?;
 
     send_rpc(
@@ -92,21 +172,17 @@ async fn long_turn_replaces_the_metadata_only_for_state_changes() -> anyhow::Res
 
     // Everything the Daemon did before this file is reported before it.
     fs::write(data.join("watch-end"), b"")?;
-    let mut replaced = 0;
+    let mut replacements = MetaReplacements::default();
     loop {
-        let event = rx.recv_timeout(Duration::from_secs(10))??;
+        let (event, identity) = rx.recv_timeout(Duration::from_secs(10))??;
         if event.paths.iter().any(|path| path.ends_with("watch-end")) {
             break;
         }
-        // A replacement is a rename onto the file.
-        if matches!(
-            event.kind,
-            EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Any))
-        ) && event.paths.iter().any(|path| path.ends_with("meta.json"))
-        {
-            replaced += 1;
+        if let Some(identity) = identity {
+            replacements.record_identity(identity);
         }
     }
+    let replaced = replacements.count();
     // Waiting for a reply, running and idle.
     assert!(replaced <= 3, "meta.json was replaced {replaced} times");
     #[cfg(target_os = "linux")]
@@ -213,4 +289,28 @@ async fn a_killed_daemon_keeps_each_event_that_a_client_received() -> anyhow::Re
     }
     daemon.handle.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MetaReplacements, file_identity};
+    use std::fs;
+
+    #[test]
+    fn duplicate_notifications_of_one_meta_file_count_once() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let meta = dir.path().join("meta.json");
+        fs::write(&meta, b"one")?;
+        let mut replacements = MetaReplacements::default();
+        replacements.record_identity(file_identity(&meta)?);
+        replacements.record_identity(file_identity(&meta)?);
+        assert_eq!(replacements.count(), 1);
+
+        let staged = dir.path().join("staged.json");
+        fs::write(&staged, b"two")?;
+        fs::rename(&staged, &meta)?;
+        replacements.record_identity(file_identity(&meta)?);
+        assert_eq!(replacements.count(), 2);
+        Ok(())
+    }
 }

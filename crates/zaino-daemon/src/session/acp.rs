@@ -285,7 +285,7 @@ impl AcpProcess {
 
     /// Waits for the leader and reaps it.
     async fn wait_leader(&self) -> Option<ExitStatus> {
-        let mut child = self.take_child()?;
+        let child = self.take_child()?;
         let state = Arc::clone(&self.state);
         #[cfg(any(
             windows,
@@ -293,7 +293,10 @@ impl AcpProcess {
             target_os = "android",
             target_os = "freebsd"
         ))]
-        let waiter = tokio::task::spawn_blocking(move || reap(&mut child, &state));
+        let waiter = tokio::task::spawn_blocking(move || {
+            let mut child = child;
+            reap(&mut child, &state)
+        });
         // A task, so a dropped caller does not lose the unreaped child.
         #[cfg(all(
             unix,

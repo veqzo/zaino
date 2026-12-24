@@ -1907,6 +1907,25 @@ async fn session_after_restart_uses_session_load_or_marks_read_only() -> anyhow:
     let mut ws2 = harness.connect().await?;
     initialize_v3(&mut ws2, 10).await?;
 
+    // send_rpc skips notifications before the response. Observe the entire resume
+    // on a separate connection so an early duplicate cannot escape the assertion.
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let history = send_rpc(
+        &mut observer,
+        2,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({ "session_id": s1_id, "after_seq": 0 })),
+    )
+    .await?;
+    let stored: Vec<_> = history["result"]["events"]
+        .as_array()
+        .expect("stored events")
+        .iter()
+        .filter_map(|ev| ev["event"]["text"].as_str())
+        .collect();
+    assert_eq!(stored, ["original", "echo:original"]);
+
     // Path 1: agent advertises loadSession: true -> session/load succeeds and prompt runs.
     register_fake_harness(&harness.handle, "replay_on_load", None, Vec::new());
     let resumed = send_rpc(
@@ -1920,12 +1939,18 @@ async fn session_after_restart_uses_session_load_or_marks_read_only() -> anyhow:
         resumed["error"].is_null(),
         "resume prompt failed: {resumed}"
     );
-    let (_, after_resume) = wait_for_event(&mut ws2, |ev| {
+    let (_, after_resume) = wait_for_event(&mut observer, |ev| {
         ev["session_id"] == s1_id
             && ev["event"]["kind"] == "state_changed"
             && ev["event"]["state"] == "idle"
     })
     .await?;
+    let updates: Vec<_> = after_resume
+        .iter()
+        .filter(|ev| ev["session_id"] == s1_id)
+        .filter_map(|ev| ev["event"]["text"].as_str())
+        .collect();
+    assert_eq!(updates, ["resumed", "echo:resumed"]);
     assert!(after_resume.iter().any(|ev| {
         ev["event"]["kind"] == "agent_message_chunk" && ev["event"]["text"] == "echo:resumed"
     }));

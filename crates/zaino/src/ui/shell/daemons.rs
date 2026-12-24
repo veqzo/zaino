@@ -5,7 +5,7 @@ use crate::{
     theme::{layout, unit},
     ui::components::{Button, button},
 };
-use gpui::{Context, Entity, Render, Subscription, WeakEntity, Window};
+use gpui::{Context, Entity, Render, WeakEntity, Window};
 use std::sync::Arc;
 
 pub(crate) struct Connections {
@@ -15,9 +15,7 @@ pub(crate) struct Connections {
 }
 
 pub(crate) struct OfflineBar {
-    shell: WeakEntity<ZainoShell>,
     connections: Option<Entity<Connections>>,
-    _shell_subscription: Subscription,
 }
 
 fn connections_of(shell: &ZainoShell, cx: &gpui::App) -> Option<Entity<Connections>> {
@@ -25,39 +23,19 @@ fn connections_of(shell: &ZainoShell, cx: &gpui::App) -> Option<Entity<Connectio
 }
 
 impl OfflineBar {
-    pub(super) fn new(shell: &Entity<ZainoShell>, cx: &mut Context<Self>) -> Self {
-        let weak = shell.downgrade();
-        let subscription = cx.observe(shell, |view, shell, cx| {
-            let connections = connections_of(shell.read(cx), cx);
-            view.set_connections(connections, cx);
-        });
-        Self {
-            shell: weak,
-            connections: None,
-            _shell_subscription: subscription,
-        }
+    pub(super) fn new() -> Self {
+        Self { connections: None }
     }
 
-    fn set_connections(
-        &mut self,
-        connections: Option<Entity<Connections>>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.connections != connections {
-            self.connections = connections;
-            cx.notify();
-        }
+    fn set_connections(&mut self, connections: Entity<Connections>, cx: &mut Context<Self>) {
+        self.connections = Some(connections);
+        cx.notify();
     }
 }
 
 impl Render for OfflineBar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl gpui::IntoElement {
         crate::ui::count_render!(crate::ui::redraw_budget::View::OfflineBar);
-        if self.connections.is_none()
-            && let Some(shell) = self.shell.upgrade()
-        {
-            self.connections = connections_of(shell.read(cx), cx);
-        }
         let Some(connections) = self.connections.clone() else {
             return div();
         };
@@ -162,6 +140,15 @@ impl ZainoShell {
             page.update(cx, |page, cx| {
                 page.set_connections(connections.clone(), &pages, cx);
             });
+        }
+        let mut bars = vec![self.offline_bar_view.clone()];
+        bars.extend(
+            self.remotes
+                .iter()
+                .map(|peer| peer.read(cx).offline_bar_view.clone()),
+        );
+        for bar in bars {
+            bar.update(cx, |bar, cx| bar.set_connections(connections.clone(), cx));
         }
         cx.notify();
     }

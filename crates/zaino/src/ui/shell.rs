@@ -388,7 +388,7 @@ impl ZainoShell {
                 cx,
             )
         });
-        let offline_bar_view = cx.new(|cx| daemons::OfflineBar::new(&shell_entity, cx));
+        let offline_bar_view = cx.new(|_| daemons::OfflineBar::new());
         let right_panel =
             cx.new(|cx| workspaces::RightPanel::new(&shell_entity, fonts.clone(), cx));
         let shell_weak = cx.weak_entity();

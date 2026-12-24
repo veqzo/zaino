@@ -29,7 +29,9 @@ use zaino_harness::CredentialLink;
 
 /// Delay before the next pass when no filesystem event announces it: after a failed
 /// pass, or without a filesystem watch. This poll stays so that the relay recovers
-/// from a full disk, an exhausted watch limit or a refused directory.
+/// from a full disk, an exhausted watch limit or a refused directory. It also
+/// covers a sign-in while the directory of the shared login does not exist yet,
+/// because nothing there can be watched.
 pub(super) const RELAY_RETRY: Duration = Duration::from_secs(1);
 
 /// Quiet time after an event, so that a save in several steps is complete.
@@ -125,6 +127,16 @@ impl RelayedLink {
     /// Restores the link and publishes a private copy when the compare-and-swap allows it.
     pub(super) fn repair(&mut self) -> std::io::Result<Repair> {
         imp::repair(self)
+    }
+
+    /// Whether the relay still has to see the shared login appear. Without a
+    /// baseline, a later refresh by the Harness would be dropped.
+    fn awaits_sign_in(&self) -> bool {
+        self.baseline.is_none() && !self.diverged
+    }
+
+    fn shared_directory(&self) -> Option<&Path> {
+        self.link.source.parent()
     }
 
     fn repair_logged(&mut self) {
@@ -473,7 +485,7 @@ async fn settle(changed: &mut mpsc::Receiver<()>) {
 struct Relayed {
     links: Vec<RelayedLink>,
     watch: Option<RecommendedWatcher>,
-    /// Whether every directory that can change a link is watched.
+    /// Whether every directory that can change what a pass does is watched.
     watching: bool,
 }
 
@@ -484,14 +496,12 @@ impl Relayed {
             if let Some(changed) = create {
                 self.watch = create_watch(&self.links, changed);
             }
-            // Watching again covers a directory that was replaced since the last pass.
-            self.watching = self
-                .watch
-                .as_mut()
-                .is_some_and(|watch| watch_directories(watch, &self.links));
-            for link in &mut self.links {
-                link.repair_logged();
-            }
+            self.watching = if let Some(watch) = &mut self.watch {
+                watch_and_repair(watch, &mut self.links)
+            } else {
+                self.links.iter_mut().for_each(RelayedLink::repair_logged);
+                false
+            };
             self
         })
         .await
@@ -509,20 +519,29 @@ impl Relayed {
     }
 }
 
-/// The directories from the Session root to the link's parent.
+/// The directories from the Session root down to the link's parent. Watched in
+/// this order, a directory replaced between two watches still raises an event in
+/// its parent.
 fn link_directories(link: &RelayedLink) -> impl Iterator<Item = &Path> {
-    link.link
+    let mut directories: Vec<_> = link
+        .link
         .destination
         .ancestors()
         .skip(1)
         .take_while(|directory| directory.starts_with(&link.root))
+        .collect();
+    directories.reverse();
+    directories.into_iter()
 }
 
 fn create_watch(links: &[RelayedLink], changed: mpsc::Sender<()>) -> Option<RecommendedWatcher> {
     let names: HashSet<OsString> = links
         .iter()
         .flat_map(|link| {
-            std::iter::once(link.link.destination.as_path()).chain(link_directories(link))
+            [link.link.destination.as_path(), link.link.source.as_path()]
+                .into_iter()
+                .chain(link.shared_directory())
+                .chain(link_directories(link))
         })
         .filter_map(|path| path.file_name().map(OsStr::to_owned))
         .collect();
@@ -549,15 +568,43 @@ fn create_watch(links: &[RelayedLink], changed: mpsc::Sender<()>) -> Option<Reco
     .ok()
 }
 
-fn watch_directories(watch: &mut RecommendedWatcher, links: &[RelayedLink]) -> bool {
+/// Watches, then repairs, and returns whether the watches cover the next change.
+///
+/// The directory of a shared login stays watched only while a link awaits a
+/// sign-in: the Harness writes other files there, and each one wakes the Daemon.
+fn watch_and_repair(watch: &mut RecommendedWatcher, links: &mut [RelayedLink]) -> bool {
+    let mut add = |directory: &Path| watch.watch(directory, RecursiveMode::NonRecursive).is_ok();
+    // Watched before the repair, so that a sign-in during the pass is not lost.
+    let unwatched: HashSet<PathBuf> = links
+        .iter()
+        .filter_map(RelayedLink::shared_directory)
+        .filter(|directory| !add(directory))
+        .map(Path::to_owned)
+        .collect();
     let mut watching = true;
+    // Watching again covers a directory that was replaced since the last pass.
     for directory in links.iter().flat_map(link_directories) {
         // A symlinked or missing directory is covered by the watch on its parent.
         if std::fs::symlink_metadata(directory).is_ok_and(|meta| meta.is_dir()) {
-            watching &= watch.watch(directory, RecursiveMode::NonRecursive).is_ok();
+            watching &= add(directory);
+        }
+    }
+    links.iter_mut().for_each(RelayedLink::repair_logged);
+    let awaited: HashSet<&Path> = links
+        .iter()
+        .filter(|link| link.awaits_sign_in())
+        .filter_map(RelayedLink::shared_directory)
+        .collect();
+    for directory in links.iter().filter_map(RelayedLink::shared_directory) {
+        if !awaited.contains(directory) {
+            // Fails if it was never watched or is already gone; both are fine.
+            watch.unwatch(directory).ok();
         }
     }
     watching
+        && awaited
+            .iter()
+            .all(|directory| !unwatched.contains(*directory))
 }
 
 /// Aligns the links of an idle Session directory, for example after a Daemon crash.
@@ -898,6 +945,73 @@ mod tests {
         replace_path(&root.join(LOGIN), br#"{"token":"synthetic-third"}"#);
         wait_for_shared(&fixture, br#"{"token":"synthetic-third"}"#).await;
         relay.stop().await;
+    }
+
+    /// Longer than the settle time, so that the pass after an event has run.
+    async fn let_the_relay_settle() {
+        tokio::time::sleep(super::MAX_SETTLE * 2).await;
+    }
+
+    async fn sign_in_then_refresh(fixture: &Fixture, root: &Path) {
+        write_user_only(&fixture.shared, br#"{"token":"synthetic-sign-in"}"#);
+        let_the_relay_settle().await;
+        replace_path(&root.join(LOGIN), br#"{"token":"synthetic-refreshed"}"#);
+        wait_for_shared(fixture, br#"{"token":"synthetic-refreshed"}"#).await;
+    }
+
+    #[tokio::test]
+    async fn resume_before_sign_in_publishes_a_later_refresh_without_a_timer() {
+        let fixture = Fixture::new();
+        std::fs::remove_file(&fixture.shared).expect("sign out");
+        let root = fixture.root("a");
+        let (link, _) = RelayedLink::resume(&root, fixture.link(&root)).expect("resume");
+        let relay = CredentialRelay::start(vec![link], Duration::from_secs(3600)).expect("relay");
+        let_the_relay_settle().await;
+
+        sign_in_then_refresh(&fixture, &root).await;
+        relay.stop().await;
+        fixture.assert_linked(&root);
+    }
+
+    #[tokio::test]
+    async fn sign_in_after_a_session_sign_out_publishes_a_later_refresh() {
+        let fixture = Fixture::new();
+        let (root, link) = fixture.install("a");
+        let relay = CredentialRelay::start(vec![link], Duration::from_secs(3600)).expect("relay");
+        let_the_relay_settle().await;
+        // The Harness signs out: the shared login and then the link disappear.
+        std::fs::remove_file(&fixture.shared).expect("sign out");
+        std::fs::remove_file(root.join(LOGIN)).expect("remove link");
+        let_the_relay_settle().await;
+
+        sign_in_then_refresh(&fixture, &root).await;
+        relay.stop().await;
+        fixture.assert_linked(&root);
+    }
+
+    #[tokio::test]
+    async fn resume_without_a_shared_directory_keeps_the_timed_pass() {
+        let fixture = Fixture::new();
+        let directory = fixture.shared.parent().expect("shared dir");
+        std::fs::remove_dir_all(directory).expect("remove shared dir");
+        let root = fixture.root("a");
+        let (link, _) = RelayedLink::resume(&root, fixture.link(&root)).expect("resume");
+        let relay = CredentialRelay::start(vec![link], Duration::from_millis(10)).expect("relay");
+        let_the_relay_settle().await;
+
+        std::fs::create_dir_all(directory).expect("shared dir");
+        sign_in_then_refresh(&fixture, &root).await;
+        relay.stop().await;
+    }
+
+    #[test]
+    fn watches_session_directories_from_the_root_down() {
+        let fixture = Fixture::new();
+        let (root, link) = fixture.install("a");
+        assert_eq!(
+            super::link_directories(&link).collect::<Vec<_>>(),
+            [root.clone(), root.join("app")]
+        );
     }
 
     #[tokio::test]

@@ -121,8 +121,9 @@ table and does not schedule agy reads.
 ## Shared Harness logins
 
 A Session config dir shares the main Harness login and never owns a copy (ADR 0003). When an adapter plans a credential link, the Daemon installs a symlink to the main login file and runs a credential relay while the Session process runs (`session/credential_relay.rs`). The relay
-watches the link's directories and polls only after a failed pass or without a
-watch. If the Harness replaces the link with a private file on refresh, the relay publishes it to the main file only when the main file is unchanged since the link was aligned, then restores the link. A changed main file, an invalid copy or an unknown baseline after restart drops the copy. After a changed main file that Session never publishes again. The relay refuses symlinked directories inside the Session. The relay stops with one final pass on process exit, archive and shutdown. Daemon start aligns the links of idle Sessions. The adapter supplies only the link paths and a format check, so the Daemon names no Harness. Today only agy on Linux plans a link; Windows and macOS share the OS keyring.
+watches the link's directories, and the shared file's directory while a link has
+no baseline. It polls only after a failed pass or while a needed watch is
+missing. If the Harness replaces the link with a private file on refresh, the relay publishes it to the main file only when the main file is unchanged since the link was aligned, then restores the link. A changed main file, an invalid copy or an unknown baseline after restart drops the copy. After a changed main file that Session never publishes again. The relay refuses symlinked directories inside the Session. The relay stops with one final pass on process exit, archive and shutdown. Daemon start aligns the links of idle Sessions. The adapter supplies only the link paths and a format check, so the Daemon names no Harness. Today only agy on Linux plans a link; Windows and macOS share the OS keyring.
 
 ## Waits and threads
 

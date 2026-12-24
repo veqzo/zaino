@@ -3036,7 +3036,14 @@ async fn restored_tab_closed_without_viewing_shows_the_result_toast(app: &mut Te
     });
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workspace-tabs.json");
-    std::fs::write(&path, layout.to_string()).unwrap();
+    let saved = path.clone();
+    fixture
+        .runtime
+        .block_on(async {
+            tokio::task::spawn_blocking(move || std::fs::write(saved, layout.to_string())).await
+        })
+        .unwrap()
+        .unwrap();
     // Load the saved tabs in the same way as a new Client does.
     // The file reader wakes the Client from a Tokio thread.
     fixture.view.background_executor().allow_parking();

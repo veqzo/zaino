@@ -2,10 +2,15 @@
 
 mod context_menu;
 pub(crate) mod daemons;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", debug_assertions)))]
+#[path = "../../tests/fixtures/screenshot_demo.rs"]
+pub(super) mod demo;
 mod lineups;
 mod packages;
 mod palette;
 mod quit;
+#[cfg(all(test, debug_assertions))]
+mod scale_layout;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod screenshots;
 mod ticket_pin;
@@ -33,6 +38,7 @@ use crate::daemon_launcher::{
     connect_or_launch,
 };
 use crate::model::packages::SkillPackagesViewModel;
+use crate::model::workspaces::Tab;
 use crate::model::{
     AgentConfigMode, ConnectionState, NavRoute, ShellState, SidebarItem, SyncAction, SyncBadge,
     SyncToast, SyncViewModel,
@@ -87,6 +93,10 @@ pub struct ZainoShell {
     effective_view: gpui::Entity<EffectiveConfigView>,
     root_focus: FocusHandle,
     focus_lost: Option<gpui::Subscription>,
+    /// Focus at the last render; a change scrolls the new control into view.
+    scrolled_focus: Option<gpui::WeakFocusHandle>,
+    #[cfg(test)]
+    renders: usize,
     sidebar_focus: SidebarFocus,
     packages_focus: SkillPackagesFocus,
     skill_packages: SkillPackagesViewModel,
@@ -194,6 +204,9 @@ impl ZainoShell {
             effective_view,
             root_focus: cx.focus_handle(),
             focus_lost: None,
+            scrolled_focus: None,
+            #[cfg(test)]
+            renders: 0,
             sidebar_focus: SidebarFocus::new(cx),
             packages_focus: SkillPackagesFocus::new(cx),
             skill_packages: SkillPackagesViewModel::new(),
@@ -871,13 +884,23 @@ impl ZainoShell {
                     self.close_pins(window, cx);
                 } else if self.sync.is_popover_open() {
                     self.dismiss_conflict(window, cx);
-                } else {
+                } else if window.focused(cx).is_some() && !self.root_focus.is_focused(window) {
                     window.blur(cx);
+                } else {
+                    return;
                 }
                 cx.notify();
             }
             _ => {}
         }
+    }
+
+    fn shows_session(&self) -> bool {
+        self.state.route == NavRoute::Workspace
+            && matches!(
+                self.workspace_shell.model.active(),
+                Some(crate::model::workspaces::Tab::Session(_))
+            )
     }
 
     fn render_main_panel(
@@ -984,6 +1007,9 @@ impl ZainoShell {
                     .children(usage_notice)
                     // Scroll scaled pages independently of the drawer and tabs.
                     .child(if window.rem_size() > px(crate::theme::BASE_REM) {
+                        // A Session reflows, so it needs less width than the other pages
+                        // and fits beside the sidebar without a horizontal scroll.
+                        let min_width = if self.shows_session() { 590. } else { 650. };
                         crate::ui::scrollbar::scrolled(
                             "scaled-page",
                             div()
@@ -993,8 +1019,9 @@ impl ZainoShell {
                                 .overflow_scroll()
                                 .child(
                                     div()
+                                        .debug_selector(|| "scaled-page-content".into())
                                         .size_full()
-                                        .min_w(unit(650.))
+                                        .min_w(unit(min_width))
                                         .min_h(unit(540.))
                                         .child(content),
                                 ),
@@ -1042,8 +1069,13 @@ impl ZainoShell {
                     .text_color(colors::TEXT.to_hsla())
                     .child("Sync stopped"),
             );
+        let mut file_list = div()
+            .id("sync-conflict-files")
+            .flex()
+            .flex_col()
+            .gap(unit(6.0));
         for file in files {
-            card = card.child(
+            file_list = file_list.child(
                 div()
                     .font_family(self.fonts.mono.clone())
                     .text_size(unit(11.0))
@@ -1051,6 +1083,10 @@ impl ZainoShell {
                     .child(file),
             );
         }
+        card = card.child(crate::ui::scrollbar::scrolled(
+            "sync-conflict-files",
+            file_list.max_h(unit(200.0)).overflow_y_scroll(),
+        ));
         card.child(
             div()
                 .flex()
@@ -1344,8 +1380,20 @@ impl Render for ZainoShell {
             });
         }
 
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         let scale = self.settings_page.read(cx).ui_scale();
-        if self.applied_scale != scale {
+        let scale_changed = self.applied_scale != scale;
+        // Only a moved focus, a new scale or a request from a text field or scroll area may
+        // scroll. Other renders keep the position that the user chose.
+        let focused = window.focused(cx).map(|focus| focus.downgrade());
+        let focus_moved = self.scrolled_focus != focused;
+        self.scrolled_focus = focused;
+        let requested = super::focus_scroll::take_request();
+        super::focus_scroll::begin_frame(focus_moved || scale_changed || requested);
+        if scale_changed {
             window.set_rem_size(scale.rem_size());
             self.remeasure_timelines();
             self.applied_scale = scale;
@@ -1395,6 +1443,13 @@ impl Render for ZainoShell {
         let sidebar_drag = title_bar.drag_area("title-drag-sidebar", window, cx);
         let workspace_rows = self.render_workspace_rows(window, cx, now);
         let usage_sidebar = self.render_usage_sidebar(window, cx, now);
+        let new_session_active = self.state.route == NavRoute::Workspace
+            && self.workspace_shell.model.active() == Some(&Tab::NewSession);
+        self.set_new_session_page_visible(new_session_active);
+        if self.state.route != NavRoute::Settings && self.settings_page.read(cx).has_notice() {
+            self.settings_page
+                .update(cx, |page, _| page.leave_settings());
+        }
         let sidebar = render_sidebar(
             &self.state,
             &self.sidebar_focus,
@@ -1403,6 +1458,7 @@ impl Render for ZainoShell {
             SidebarSlots {
                 workspace_rows,
                 usage: usage_sidebar,
+                new_session_active,
                 top_inset: title_bar.sidebar_inset,
                 drag_area: sidebar_drag,
             },

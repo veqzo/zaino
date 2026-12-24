@@ -94,6 +94,24 @@ enum OpenBlock {
     },
 }
 
+/// Wraps plain text (such as a TOML file) in one unfenced code block.
+///
+/// The text is not parsed as Markdown, so line breaks and indentation stay visible.
+#[must_use]
+pub fn parse_plain_text(text: &str) -> MarkdownDoc {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let code = normalized.trim_end_matches('\n').to_owned();
+    if code.is_empty() {
+        return MarkdownDoc::default();
+    }
+    MarkdownDoc {
+        blocks: vec![MarkdownBlock::CodeBlock {
+            language: None,
+            code,
+        }],
+    }
+}
+
 /// Parses Markdown into [`MarkdownDoc`].
 #[must_use]
 pub fn parse_markdown(markdown: &str) -> MarkdownDoc {

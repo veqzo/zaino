@@ -268,6 +268,16 @@ impl SettingsPage {
         self.model.reduce_motion()
     }
 
+    /// Returns whether a notice is currently displayed.
+    pub(crate) fn has_notice(&self) -> bool {
+        self.model.notice().is_some()
+    }
+
+    /// Clears a stale notice after the developer leaves the Settings page.
+    pub(crate) fn leave_settings(&mut self) {
+        self.model.clear_notice();
+    }
+
     /// Whether the initial local Client settings load has completed.
     #[cfg(test)]
     pub(crate) fn client_settings_loaded(&self) -> bool {
@@ -329,12 +339,14 @@ impl SettingsPage {
     }
 
     fn request_rtk_install(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
         self.rtk = RtkView::Confirm;
         cx.notify();
     }
 
     fn confirm_rtk_install(&mut self, cx: &mut Context<Self>) {
         if matches!(self.rtk, RtkView::Confirm) {
+            self.model.clear_status();
             self.run_rtk(RtkAction::InstallConfirmed, cx);
         }
     }
@@ -343,6 +355,7 @@ impl SettingsPage {
         let Some(client) = self.client.clone() else {
             return;
         };
+        self.model.clear_status();
         let target = client.clone();
         let task = self.rt.spawn(async move { target.approve(ids).await });
         cx.spawn(async move |this, cx| {
@@ -379,6 +392,7 @@ impl SettingsPage {
         let Some(client) = self.client.clone() else {
             return;
         };
+        self.model.clear_status();
         self.rtk = RtkView::Pending(match action {
             RtkAction::Status => "Checking RTK…",
             RtkAction::InstallConfirmed => "Installing RTK…",
@@ -581,6 +595,7 @@ impl SettingsPage {
     }
 
     fn choose_preset(&mut self, preset: EditorPreset, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.clear_status();
         self.model.set_editor_preset(preset);
         self.persist_client_settings(cx);
         if preset == EditorPreset::Custom {
@@ -597,6 +612,7 @@ impl SettingsPage {
         if self.ui_scale() == scale {
             return;
         }
+        self.model.clear_status();
         let mut settings = self.model.client_settings().clone();
         settings.ui_scale = scale;
         self.model.set_client_settings(settings);
@@ -606,6 +622,7 @@ impl SettingsPage {
     }
 
     fn toggle_reduce_motion(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
         let reduce = !self.model.reduce_motion();
         self.model.set_reduce_motion(reduce);
         cx.set_reduce_motion(reduce);
@@ -614,21 +631,22 @@ impl SettingsPage {
     }
 
     fn toggle_show_session_progress_in_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
         let show = !self.model.show_session_progress_in_sidebar();
         self.set_show_session_progress_in_sidebar(show, cx);
         self.persist_client_settings(cx);
     }
 
     fn add_root(&mut self, cx: &mut Context<Self>) {
-        if self.model.add_new_root() {
-            cx.notify();
-        }
+        self.model.clear_status();
+        self.model.add_new_root();
+        cx.notify();
     }
 
     fn remove_root(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.model.remove_search_root(index) {
-            cx.notify();
-        }
+        self.model.clear_status();
+        self.model.remove_search_root(index);
+        cx.notify();
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -682,6 +700,7 @@ impl SettingsPage {
         if self.busy {
             return;
         }
+        self.model.clear_status();
         if !self.model.daemon_fields_dirty() {
             self.model.set_notice("No changes to save");
             cx.notify();
@@ -698,6 +717,7 @@ impl SettingsPage {
         if self.busy {
             return;
         }
+        self.model.clear_status();
         self.send_update(
             zaino_protocol::SettingsUpdateParams {
                 show_github_tickets: Some(!self.show_github_tickets()),
@@ -717,6 +737,7 @@ impl SettingsPage {
         let Some(client) = self.client.clone() else {
             return;
         };
+        self.model.clear_status();
         self.busy = true;
         let sent = self.model.draft();
         let (tx, rx) = oneshot::channel();
@@ -766,6 +787,7 @@ impl SettingsPage {
         if self.busy {
             return;
         }
+        self.model.clear_status();
         self.busy = true;
         let (tx, rx) = oneshot::channel();
         self.rt.spawn(async move {
@@ -813,6 +835,7 @@ impl SettingsPage {
     }
 
     pub fn open_store_in_editor(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
         let Some(store) = self.model.store_path().map(str::to_owned) else {
             self.model.set_error("Store path is unavailable");
             return;
@@ -890,6 +913,7 @@ impl SettingsPage {
     }
 
     fn set_text(&mut self, field: SettingsField, text: String, cx: &mut Context<Self>) {
+        self.model.clear_status();
         self.model.set_text(field, text);
         if field == SettingsField::WorkspacePath {
             self.workspace_confirm = None;
@@ -905,8 +929,10 @@ impl SettingsPage {
     }
 
     fn add_workspace(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
         let path = self.model.workspace_path().trim().to_owned();
         if path.is_empty() {
+            cx.notify();
             return;
         }
         self.send_workspace_add(path, None, cx);
@@ -925,6 +951,7 @@ impl SettingsPage {
     }
 
     fn cancel_workspace_confirm(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
         self.workspace_confirm = None;
         self.workspace_add_busy = false;
         self.workspace_add_seq = self.workspace_add_seq.wrapping_add(1);
@@ -952,7 +979,7 @@ impl SettingsPage {
         self.workspace_add_seq = self.workspace_add_seq.wrapping_add(1);
         let seq = self.workspace_add_seq;
         let daemon = self.daemon.clone();
-        self.model.clear_error();
+        self.model.clear_status();
         cx.notify();
 
         let target = client.clone();
@@ -1050,6 +1077,7 @@ fn workspace_add_confirmation(
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::test_frames::DrawnBounds as _;
     use std::time::{Duration, Instant};
 
     use gpui::{AppContext as _, TestAppContext};
@@ -1076,7 +1104,7 @@ mod tests {
             while !ready(app) {
                 assert!(Instant::now() < deadline);
                 rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
-                app.run_until_parked();
+                app.run_until_parked_with_frame();
             }
         };
         wait(app, &|app| {
@@ -1127,7 +1155,7 @@ mod tests {
             while !ready(app) {
                 assert!(Instant::now() < deadline);
                 rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
-                app.run_until_parked();
+                app.run_until_parked_with_frame();
             }
         };
         wait(app, &|app| {
@@ -1170,7 +1198,7 @@ mod tests {
         remote_page.update(app, |page, cx| page.connect(remote.clone(), cx));
         let drain = |app: &mut TestAppContext| {
             rt.block_on(tokio::task::yield_now());
-            app.run_until_parked();
+            app.run_until_parked_with_frame();
         };
         drain(app);
         remote_page.update(app, SettingsPage::request_rtk_install);
@@ -1211,7 +1239,7 @@ mod tests {
             page.request_rtk_install(cx);
             page.confirm_rtk_install(cx);
         });
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         app.update(|cx| {
             assert!(matches!(
                 page.read(cx).rtk,
@@ -1239,18 +1267,18 @@ mod tests {
         let installs = || mock.install_calls.load(std::sync::atomic::Ordering::SeqCst);
         page.update(app, SettingsPage::confirm_rtk_install);
         rt.block_on(tokio::task::yield_now());
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         assert_eq!(installs(), 0);
 
         page.update(app, SettingsPage::request_rtk_install);
         rt.block_on(tokio::task::yield_now());
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         app.update(|cx| assert!(matches!(page.read(cx).rtk, RtkView::Confirm)));
         assert_eq!(installs(), 0);
 
         page.update(app, SettingsPage::confirm_rtk_install);
         rt.block_on(tokio::task::yield_now());
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         assert_eq!(installs(), 1);
     }
 
@@ -1314,7 +1342,7 @@ mod tests {
             rt.block_on(async {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             });
-            app.run_until_parked();
+            app.run_until_parked_with_frame();
             if ClientSettings::load_from_path(&path)
                 .is_ok_and(|settings| settings.custom_local_template == "first-queued")
             {
@@ -1329,10 +1357,10 @@ mod tests {
 
     use gpui::{ClipboardItem, Entity, VisualTestContext};
 
-    fn focused_machine_field<'a>(
-        cx: &'a mut TestAppContext,
+    fn focused_machine_field(
+        cx: &mut TestAppContext,
         value: &str,
-    ) -> (Entity<SettingsPage>, &'a mut VisualTestContext) {
+    ) -> (Entity<SettingsPage>, VisualTestContext) {
         let rt = Arc::new(Runtime::new().expect("runtime"));
         cx.add_window_view(|window, cx| {
             let focus = SettingsFocus::new(cx);
@@ -1365,7 +1393,7 @@ mod tests {
 
     #[gpui::test]
     fn typing_follows_caret_movement(cx: &mut TestAppContext) {
-        let (page, cx) = focused_machine_field(cx, "abcd");
+        let (page, mut cx) = focused_machine_field(cx, "abcd");
 
         cx.simulate_keystrokes("left");
         cx.simulate_input("x");
@@ -1373,42 +1401,47 @@ mod tests {
         cx.simulate_input("y");
         cx.simulate_keystrokes("end");
         cx.simulate_input("z");
-        page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "aybcxdz"));
+        page.read_with(&cx, |page, _| assert_eq!(page.model.machine(), "aybcxdz"));
     }
 
     #[gpui::test]
     fn editing_preserves_line_breaks_in_a_loaded_value(cx: &mut TestAppContext) {
-        let (page, cx) = focused_machine_field(cx, "a\r\nb");
+        let (page, mut cx) = focused_machine_field(cx, "a\r\nb");
         cx.simulate_keystrokes("left");
         cx.simulate_input("x");
-        page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "a\r\nxb"));
+        page.read_with(&cx, |page, _| assert_eq!(page.model.machine(), "a\r\nxb"));
     }
 
     #[gpui::test]
     fn delete_removes_the_character_after_the_caret(cx: &mut TestAppContext) {
-        let (page, cx) = focused_machine_field(cx, "ae\u{301}b");
+        let (page, mut cx) = focused_machine_field(cx, "ae\u{301}b");
         cx.simulate_keystrokes("home right delete");
-        page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "ab"));
+        page.read_with(&cx, |page, _| assert_eq!(page.model.machine(), "ab"));
     }
 
     #[gpui::test]
     fn shift_arrows_extend_and_shrink_the_selection(cx: &mut TestAppContext) {
-        let (page, cx) = focused_machine_field(cx, "abcd");
+        let (page, mut cx) = focused_machine_field(cx, "abcd");
         cx.simulate_keystrokes("left shift-left shift-left shift-right");
         cx.simulate_input("x");
-        page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "abxd"));
+        page.read_with(&cx, |page, _| assert_eq!(page.model.machine(), "abxd"));
     }
 
     #[gpui::test]
     fn select_all_paste_and_backspace_edit_the_field(cx: &mut TestAppContext) {
-        let (page, cx) = focused_machine_field(cx, "abcd");
-        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("a\nb".to_owned())));
+        let (page, mut cx) = focused_machine_field(cx, "abcd");
+        cx.update(|_, cx| {
+            cx.write_clipboard(
+                gpui::ClipboardKind::Standard,
+                ClipboardItem::new_string("a\nb".to_owned()),
+            );
+        });
         cx.simulate_keystrokes(if cfg!(target_os = "macos") {
             "cmd-a cmd-v backspace"
         } else {
             "ctrl-a ctrl-v backspace"
         });
-        page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "a"));
+        page.read_with(&cx, |page, _| assert_eq!(page.model.machine(), "a"));
     }
 
     #[cfg(debug_assertions)]
@@ -1416,9 +1449,9 @@ mod tests {
     fn dragging_past_the_field_edge_keeps_the_selection(cx: &mut TestAppContext) {
         use gpui::{Modifiers, MouseButton, point, px};
 
-        let (page, cx) = focused_machine_field(cx, "abcd");
+        let (page, mut cx) = focused_machine_field(cx, "abcd");
         let bounds = cx
-            .debug_bounds("settings-machine")
+            .drawn_bounds("settings-machine")
             .expect("machine field bounds");
         let start = point(bounds.right() - px(3.0), bounds.center().y);
         let end = point(bounds.left() - px(5.0), bounds.center().y);
@@ -1427,7 +1460,7 @@ mod tests {
         cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
         cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
         cx.simulate_input("x");
-        page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "x"));
+        page.read_with(&cx, |page, _| assert_eq!(page.model.machine(), "x"));
     }
 
     #[gpui::test]
@@ -1448,11 +1481,12 @@ mod tests {
             "/tmp/repo-b/.git/worktrees/wt-unseen",
         );
 
-        let (page, view) = app.add_window_view(|_, cx| {
+        let (page, mut view) = app.add_window_view(|_, cx| {
             let mut page = SettingsPage::new(rt.clone(), None, cx);
             page.connect(client.clone(), cx);
             page
         });
+        let view = &mut view;
 
         page.update(view, |page, cx| {
             page.set_text(
@@ -1466,7 +1500,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             rt.block_on(tokio::task::yield_now());
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             if page.read_with(view, |page, _| page.workspace_confirm.is_some()) {
                 break;
             }
@@ -1484,7 +1518,7 @@ mod tests {
 
         // Cancel clears the card and registers nothing.
         page.update(view, SettingsPage::cancel_workspace_confirm);
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
         page.read_with(view, |page, _| assert!(page.workspace_confirm.is_none()));
         assert_eq!(client.workspace_add_calls().len(), 1);
         assert_eq!(
@@ -1500,7 +1534,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             rt.block_on(tokio::task::yield_now());
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             if page.read_with(view, |page, _| page.workspace_confirm.is_some()) {
                 break;
             }
@@ -1514,7 +1548,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             rt.block_on(tokio::task::yield_now());
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             if page.read_with(view, |page, _| {
                 page.workspace_confirm.is_none() && !page.workspace_add_busy
             }) {
@@ -1550,15 +1584,16 @@ mod tests {
         );
         let client = Arc::new(crate::daemon_client::MockDaemonClient::new());
         let response = client.hold_workspace_add();
-        let (page, view) = app.add_window_view(|_, cx| {
+        let (page, mut view) = app.add_window_view(|_, cx| {
             let mut page = SettingsPage::new(rt.clone(), None, cx);
             page.connect(client.clone(), cx);
             page
         });
+        let view = &mut view;
         let loaded = Instant::now() + Duration::from_secs(5);
         while page.read_with(view, |page, _| page.busy) {
             rt.block_on(tokio::task::yield_now());
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             assert!(Instant::now() < loaded, "Settings load timed out");
         }
         page.update(view, |page, cx| {
@@ -1578,7 +1613,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while page.read_with(view, |page, _| page.workspace_add_busy) {
             rt.block_on(tokio::task::yield_now());
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             assert!(Instant::now() < deadline, "Workspace add timed out");
         }
         page.read_with(view, |page, _| {
@@ -1606,11 +1641,12 @@ mod tests {
         let held_path = client_one.hold_workspace_add();
         let held_daemon = client_one.hold_workspace_add();
 
-        let (page, view) = app.add_window_view(|_, cx| {
+        let (page, mut view) = app.add_window_view(|_, cx| {
             let mut page = SettingsPage::new(rt.clone(), None, cx);
             page.connect(client_one.clone(), cx);
             page
         });
+        let view = &mut view;
 
         let stale_err = || DaemonClientError::Rpc {
             code: zaino_protocol::DOMAIN_ERROR,
@@ -1635,7 +1671,7 @@ mod tests {
         });
         drop(held_path.send(Err(stale_err())));
         rt.block_on(tokio::task::yield_now());
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
         page.read_with(view, |page, _| assert!(page.workspace_confirm.is_none()));
 
         // 2. Switching Daemon/client while a request is in flight invalidates the stale response.
@@ -1646,7 +1682,7 @@ mod tests {
         });
         drop(held_daemon.send(Err(stale_err())));
         rt.block_on(tokio::task::yield_now());
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
         page.read_with(view, |page, _| assert!(page.workspace_confirm.is_none()));
     }
 
@@ -1674,11 +1710,12 @@ mod tests {
             },
         );
 
-        let (page, view) = app.add_window_view(|_, cx| {
+        let (page, mut view) = app.add_window_view(|_, cx| {
             let mut page = SettingsPage::new(rt.clone(), None, cx);
             page.connect(client.clone(), cx);
             page
         });
+        let view = &mut view;
 
         page.update(view, |page, cx| {
             page.set_text(SettingsField::WorkspacePath, crafted_path.to_owned(), cx);
@@ -1688,7 +1725,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             rt.block_on(tokio::task::yield_now());
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             if page.read_with(view, |page, _| page.workspace_confirm.is_some()) {
                 break;
             }
@@ -1720,7 +1757,8 @@ mod tests {
                 .build()
                 .expect("runtime"),
         );
-        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let view = &mut view;
 
         let ascii_path = "/tmp/repo/zaino";
         let cyrillic_user_path = "/home/\u{0418}\u{0432}\u{0430}\u{043d}/repo";
@@ -1755,20 +1793,20 @@ mod tests {
             ]);
             cx.notify();
         });
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
 
         assert!(
-            view.debug_bounds("settings-script-path-/tmp/repo/zaino")
+            view.drawn_bounds("settings-script-path-/tmp/repo/zaino")
                 .is_some(),
             "ASCII store_path should render unchanged"
         );
         assert!(
-            view.debug_bounds("settings-script-path-/home/\u{0418}\u{0432}\u{0430}\u{043d}/repo")
+            view.drawn_bounds("settings-script-path-/home/\u{0418}\u{0432}\u{0430}\u{043d}/repo")
                 .is_some(),
             "fully Cyrillic segment store_path should render unchanged"
         );
         assert!(
-            view.debug_bounds("settings-script-path-/tmp/r\\u{435}po/zain\\u{43e}")
+            view.drawn_bounds("settings-script-path-/tmp/r\\u{435}po/zain\\u{43e}")
                 .is_some(),
             "mixed-script Cyrillic-lookalike store_path should render escaped"
         );
@@ -1782,7 +1820,8 @@ mod tests {
                 .build()
                 .expect("runtime"),
         );
-        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let view = &mut view;
 
         page.update(view, |page, cx| {
             page.scripts = Some(vec![
@@ -1807,15 +1846,15 @@ mod tests {
             ]);
             cx.notify();
         });
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
 
         assert!(
-            view.debug_bounds("settings-script-path-warning-0")
+            view.drawn_bounds("settings-script-path-warning-0")
                 .is_some(),
             "relative checkout path command should show a warning"
         );
         assert!(
-            view.debug_bounds("settings-script-path-warning-1")
+            view.drawn_bounds("settings-script-path-warning-1")
                 .is_none(),
             "nearest non-path command (`cargo test`) should not show a warning"
         );
@@ -1829,7 +1868,8 @@ mod tests {
                 .build()
                 .expect("runtime"),
         );
-        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let view = &mut view;
 
         page.update(view, |page, cx| {
             page.scripts = Some(vec![
@@ -1862,20 +1902,20 @@ mod tests {
             ]);
             cx.notify();
         });
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
 
         assert!(
-            view.debug_bounds("settings-script-path-warning-0")
+            view.drawn_bounds("settings-script-path-warning-0")
                 .is_some(),
             "`bash check.sh` runs a checkout-relative script and should show a warning"
         );
         assert!(
-            view.debug_bounds("settings-script-path-warning-1")
+            view.drawn_bounds("settings-script-path-warning-1")
                 .is_some(),
             "`python check.py` runs a checkout-relative script and should show a warning"
         );
         assert!(
-            view.debug_bounds("settings-script-path-warning-2")
+            view.drawn_bounds("settings-script-path-warning-2")
                 .is_none(),
             "`cargo test` names no script and should not show a warning"
         );
@@ -1889,7 +1929,8 @@ mod tests {
                 .build()
                 .expect("runtime"),
         );
-        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let view = &mut view;
 
         page.update(view, |page, cx| {
             page.scripts = Some(vec![
@@ -1923,20 +1964,20 @@ mod tests {
             ]);
             cx.notify();
         });
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
 
         assert!(
-            view.debug_bounds("settings-script-path-warning-0")
+            view.drawn_bounds("settings-script-path-warning-0")
                 .is_none(),
             r"`C:\tools\lint.exe` is outside the checkout and should not show a warning"
         );
         assert!(
-            view.debug_bounds("settings-script-path-warning-1")
+            view.drawn_bounds("settings-script-path-warning-1")
                 .is_none(),
             "`~/bin/x` is outside the checkout and should not show a warning"
         );
         assert!(
-            view.debug_bounds("settings-script-path-warning-2")
+            view.drawn_bounds("settings-script-path-warning-2")
                 .is_none(),
             "`bash /tmp/check.sh` runs a file outside the checkout and should not show a warning"
         );
@@ -1950,7 +1991,8 @@ mod tests {
                 .build()
                 .expect("runtime"),
         );
-        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let view = &mut view;
 
         page.update(view, |page, cx| {
             page.scripts = Some(vec![
@@ -1993,7 +2035,7 @@ mod tests {
             ]);
             cx.notify();
         });
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
 
         for (selector, command) in [
             ("settings-script-path-warning-0", r#"bash -c "echo hi""#),
@@ -2003,17 +2045,17 @@ mod tests {
             ),
         ] {
             assert!(
-                view.debug_bounds(selector).is_none(),
+                view.drawn_bounds(selector).is_none(),
                 "`{command}` uses inline code and should not show a warning"
             );
         }
         assert!(
-            view.debug_bounds("settings-script-path-warning-2")
+            view.drawn_bounds("settings-script-path-warning-2")
                 .is_none(),
             "`python -m http.server 8000` selects a module and should not show a warning"
         );
         assert!(
-            view.debug_bounds("settings-script-path-warning-3")
+            view.drawn_bounds("settings-script-path-warning-3")
                 .is_some(),
             "`bash check.sh` runs a checkout-relative script and should show a warning"
         );
@@ -2027,7 +2069,8 @@ mod tests {
                 .build()
                 .expect("runtime"),
         );
-        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let view = &mut view;
 
         page.update(view, |page, cx| {
             page.scripts = Some(vec![
@@ -2052,15 +2095,15 @@ mod tests {
             ]);
             cx.notify();
         });
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
 
         assert!(
-            view.debug_bounds("settings-script-command-echo \\u{202e}evil")
+            view.drawn_bounds("settings-script-command-echo \\u{202e}evil")
                 .is_some(),
             "bidi-override pending command should render escaped"
         );
         assert!(
-            view.debug_bounds("settings-script-command-cargo test")
+            view.drawn_bounds("settings-script-command-cargo test")
                 .is_some(),
             "ASCII pending command should render unchanged"
         );

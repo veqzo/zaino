@@ -1425,15 +1425,17 @@ impl ZainoShell {
                 let drawer = &mut shell.workspace_shell.drawer;
                 let key = key.as_ref().or(drawer.key.as_ref());
                 if let Some(pos) = key.and_then(|k| drawer.positions.get_mut(k)) {
-                    let delta = event.delta.pixel_delta(line_height);
+                    let viewport = pos.scroll.borrow().viewport_bounds().size;
+                    let delta = event.delta.pixel_delta(line_height, viewport);
                     let dx = if event.modifiers.shift && delta.x == px(0.0) {
                         delta.y
                     } else {
                         delta.x
                     };
-                    let viewport = pos.scroll.borrow().viewport_bounds().size.width;
-                    pos.x =
-                        (pos.x - dx).clamp(px(0.0), (width + gutter_width - viewport).max(px(0.0)));
+                    pos.x = (pos.x - dx).clamp(
+                        px(0.0),
+                        (width + gutter_width - viewport.width).max(px(0.0)),
+                    );
                     cx.notify();
                 }
             }))
@@ -1472,7 +1474,10 @@ impl ZainoShell {
             && let Some((a, b)) = drawer.selection
             && let Preview::Ready(_, patch) = &drawer.patch
         {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(patch.copy(a, b)));
+            cx.write_clipboard(
+                gpui::ClipboardKind::Standard,
+                gpui::ClipboardItem::new_string(patch.copy(a, b)),
+            );
             return true;
         }
         false

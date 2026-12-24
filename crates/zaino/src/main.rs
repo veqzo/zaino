@@ -1,5 +1,9 @@
 //! Zaino native GPUI desktop Client binary.
 
+// Release builds use the Windows GUI subsystem so the Client does not open a console.
+// Debug builds keep the console subsystem so tracing output stays visible in a terminal.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::sync::Arc;
 
 use gpui::{App, AppContext as _, Bounds, Size, WindowBounds, WindowOptions, px};

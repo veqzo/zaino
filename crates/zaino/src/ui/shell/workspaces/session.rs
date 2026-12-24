@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, AppContext as _, BoxShadow, Context, Div, Hsla,
-    InteractiveElement as _, IntoElement as _, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, WeakEntity, Window, div, list, px,
+    InteractiveElement as _, IntoElement as _, ParentElement as _, Role,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, list, px,
 };
 use zaino_protocol::{
     PermissionDecision, PermissionOptionDto, SessionArchiveParams, SessionDto,
@@ -24,7 +24,8 @@ use self::motion::{
     PLAN_COLOR_DURATION, TOOL_OUTPUT_DURATION,
 };
 use self::timeline::{
-    Content, Permission, PermissionStatus, PreparedEvent, StepStatus, Timeline, ToolStatus,
+    Content, Permission, PermissionStatus, PreparedEvent, ResultKind, StepStatus, Timeline, Tool,
+    ToolStatus,
 };
 use super::{Tab, ZainoShell};
 use crate::theme::{ColorToken, colors, layout, unit};
@@ -243,6 +244,15 @@ impl ZainoShell {
                     session.state = *state;
                     session.error.clone_from(error);
                     true
+                }
+                Some(SessionEventKind::TurnCompleted { stop_reason })
+                    if stop_reason.eq_ignore_ascii_case("cancelled")
+                        || stop_reason.eq_ignore_ascii_case("canceled") =>
+                {
+                    session
+                        .progress
+                        .as_mut()
+                        .is_some_and(|progress| progress.step.take().is_some())
                 }
                 Some(SessionEventKind::ModelModeChanged { model, mode }) => {
                     session.model.clone_from(model);
@@ -770,12 +780,16 @@ impl ZainoShell {
                 if output_active {
                     render.window.request_animation_frame();
                 }
+                let appearance = tool_appearance(&tool.status);
                 let mut tool_row = div()
                     .font_family(self.fonts.mono.clone())
                     .text_size(unit(12.0))
-                    .text_color(colors::TEXT_3.to_hsla());
+                    .text_color(appearance.row.to_hsla());
                 tool_row = tool_row.child(
                     toggle("tool")
+                        .role(Role::Button)
+                        .aria_label(tool_accessible_label(tool))
+                        .aria_expanded(tool.expanded)
                         .px(unit(4.0))
                         .py(unit(2.0))
                         .rounded(unit(7.0))
@@ -803,12 +817,12 @@ impl ZainoShell {
                                 div()
                                     .mt(unit(6.0))
                                     .border_l(unit(2.0))
-                                    .border_color(colors::TREE_LINE.to_hsla())
+                                    .border_color(appearance.rule.to_hsla())
                                     .pl(unit(12.0))
                                     .py(unit(4.0))
                                     .text_size(unit(11.5))
                                     .line_height(unit(17.0))
-                                    .text_color(colors::TEXT_2.to_hsla())
+                                    .text_color(appearance.output.to_hsla())
                                     .children(
                                         tool.output
                                             .iter()
@@ -1026,9 +1040,12 @@ impl ZainoShell {
             .bg(colors::PERMISSION_BG.to_hsla());
         let (title, expandable) = match row.status {
             PermissionStatus::Pending => ("Permission required".to_owned(), false),
-            PermissionStatus::Answered(decision) => {
-                answered_permission_title(decision, row.progress.as_deref(), row.result.as_deref())
-            }
+            PermissionStatus::Answered(decision) => answered_permission_title_for(
+                decision,
+                row.progress.as_deref(),
+                row.result.as_deref(),
+                row.result_kind,
+            ),
             PermissionStatus::Expired => ("Permission expired".to_owned(), false),
         };
         let selector_title = title.clone();
@@ -1083,6 +1100,7 @@ impl ZainoShell {
                 .map(AsRef::as_ref)
                 .collect::<Vec<_>>()
                 .join(", ");
+            let policy_selector = format!("session-permission-policy-{seq}-{policy_label}");
             title_row = title_row.child(
                 div()
                     .debug_selector(move || format!("session-permission-policy-{seq}"))
@@ -1090,7 +1108,11 @@ impl ZainoShell {
                     .text_size(unit(11.0))
                     .text_color(colors::TEXT_MUTED.to_hsla())
                     .font_family(self.fonts.mono.clone())
-                    .child(policy_label),
+                    .child(
+                        div()
+                            .debug_selector(move || policy_selector.clone())
+                            .child(policy_label),
+                    ),
             );
         }
         card = card.child(title_row).child(
@@ -1214,19 +1236,26 @@ fn permission_border(status: PermissionStatus, has_result: bool) -> ColorToken {
     }
 }
 
+#[cfg(test)]
 fn answered_permission_title(
     decision: PermissionDecision,
     progress: Option<&str>,
     result: Option<&str>,
 ) -> (String, bool) {
+    answered_permission_title_for(decision, progress, result, ResultKind::Success)
+}
+
+fn answered_permission_title_for(
+    decision: PermissionDecision,
+    progress: Option<&str>,
+    result: Option<&str>,
+    kind: ResultKind,
+) -> (String, bool) {
     match decision {
         PermissionDecision::Deny => ("Denied · skipped".to_owned(), false),
         PermissionDecision::Allow => {
             if let Some(result) = result {
-                let title = short_result(result).map_or_else(
-                    || "Allowed".to_owned(),
-                    |short| format!("Allowed · {short}"),
-                );
+                let title = permission_result_title(short_result(result), kind);
                 return (title, true);
             }
             match progress
@@ -1240,13 +1269,35 @@ fn answered_permission_title(
     }
 }
 
+fn permission_result_title(short: Option<String>, kind: ResultKind) -> String {
+    match kind {
+        ResultKind::Success => short.map_or_else(
+            || "Allowed".to_owned(),
+            |short| format!("Allowed · {short}"),
+        ),
+        ResultKind::Failed => match short {
+            Some(short)
+                if short == "failed" || short.to_ascii_lowercase().starts_with("failed:") =>
+            {
+                format!("Allowed · {short}")
+            }
+            Some(short) => format!("Allowed · failed: {short}"),
+            None => "Allowed · failed".to_owned(),
+        },
+        ResultKind::Cancelled => "Allowed · cancelled".to_owned(),
+    }
+}
+
 fn short_result(result: &str) -> Option<String> {
     let trimmed = result.trim();
+    if is_raw_json(trimmed) {
+        return None;
+    }
     let line = trimmed
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())?;
-    if line.starts_with('{') || line.starts_with('[') {
+        .rfind(|line| !line.is_empty())?;
+    if line.starts_with('{') || line.starts_with('[') || matches!(line, "}" | "]" | "{" | "[") {
         return None;
     }
     let count = line.chars().count();
@@ -1256,6 +1307,10 @@ fn short_result(result: &str) -> Option<String> {
     let mut short: String = line.chars().take(SHORT_RESULT_CHARS - 1).collect();
     short.push('…');
     Some(short)
+}
+
+fn is_raw_json(text: &str) -> bool {
+    (text.starts_with('{') && text.ends_with('}')) || (text.starts_with('[') && text.ends_with(']'))
 }
 
 fn marked(label: &'static str, seq: u64) -> gpui::Stateful<Div> {
@@ -1285,6 +1340,42 @@ fn step_text_color(status: StepStatus) -> ColorToken {
         StepStatus::Done => colors::TEXT_MUTED,
         StepStatus::Current | StepStatus::Pending => colors::TEXT_BODY,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ToolAppearance {
+    row: ColorToken,
+    output: ColorToken,
+    rule: ColorToken,
+}
+
+fn tool_appearance(status: &ToolStatus) -> ToolAppearance {
+    if status.is_failed() {
+        ToolAppearance {
+            row: colors::DANGER,
+            output: colors::DANGER,
+            rule: colors::DANGER,
+        }
+    } else {
+        ToolAppearance {
+            row: colors::TEXT_3,
+            output: colors::TEXT_2,
+            rule: colors::TREE_LINE,
+        }
+    }
+}
+
+fn tool_accessible_label(tool: &Tool) -> String {
+    let mut label = tool.title.to_string();
+    if tool.status.is_failed() {
+        label.push_str(" · failed");
+    }
+    if let Some(ms) = tool.duration {
+        label.push_str(" · ");
+        label.push_str(&ms.to_string());
+        label.push_str("ms");
+    }
+    label
 }
 
 fn subagent_state(status: &ToolStatus) -> (String, ColorToken) {
@@ -1322,6 +1413,7 @@ impl ZainoShell {
                     permission.status = PermissionStatus::Answered(PermissionDecision::Allow);
                     permission.progress = None;
                     permission.result = Some("1 passed".into());
+                    permission.result_kind = ResultKind::Success;
                     permission.result_expanded = true;
                     timeline.list.remeasure_items(index..index + 1);
                 }
@@ -1400,30 +1492,72 @@ fn thinking_frames_leave_parent_idle(app: &mut gpui::TestAppContext) {
             div().child(thinking(window, cx))
         }
     }
-    let (parent, view) = app.add_window_view(|_, _| Host);
+    let (parent, mut view) = app.add_window_view(|_, _| Host);
+    let view = &mut view;
     view.update(|window, _| window.activate_window());
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     let notified = std::rc::Rc::new(std::cell::Cell::new(false));
     let flag = notified.clone();
     let _observer = view.update(|_, cx| cx.observe(&parent, move |_, _| flag.set(true)));
-    assert!(view.update(Window::simulate_next_frame) > 0);
+    assert!(view.update(gpui::Window::run_next_frame_callbacks) > 0);
     assert!(!notified.get(), "thinking frames notified the parent");
     view.update(|window, cx| {
         cx.set_reduce_motion(true);
         window.refresh();
     });
-    view.run_until_parked();
-    view.update(Window::simulate_next_frame);
-    view.run_until_parked();
-    assert_eq!(view.update(Window::simulate_next_frame), 0);
+    view.run_until_parked_with_frame();
+    view.update(gpui::Window::run_next_frame_callbacks);
+    view.run_until_parked_with_frame();
+    assert_eq!(view.update(gpui::Window::run_next_frame_callbacks), 0);
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        PermissionStatus, answered_permission_title, colors, permission_border, short_result,
+        PermissionStatus, ResultKind, ToolAppearance, answered_permission_title,
+        answered_permission_title_for, colors, permission_border, short_result,
+        tool_accessible_label, tool_appearance,
     };
     use zaino_protocol::PermissionDecision;
+
+    #[test]
+    fn failed_tool_rows_use_danger_and_other_statuses_keep_todays_colors() {
+        assert_eq!(
+            tool_appearance(&super::ToolStatus::Failed),
+            ToolAppearance {
+                row: colors::DANGER,
+                output: colors::DANGER,
+                rule: colors::DANGER,
+            }
+        );
+        for status in [
+            super::ToolStatus::default(),
+            super::ToolStatus::Pending,
+            super::ToolStatus::InProgress,
+            super::ToolStatus::Completed,
+            super::ToolStatus::Other("cancelled".into()),
+        ] {
+            assert_eq!(
+                tool_appearance(&status),
+                ToolAppearance {
+                    row: colors::TEXT_3,
+                    output: colors::TEXT_2,
+                    rule: colors::TREE_LINE,
+                },
+                "{status:?}"
+            );
+        }
+
+        let mut failed = super::Tool::default();
+        failed.title = "cargo test".into();
+        failed.status = super::ToolStatus::Failed;
+        failed.duration = Some(42);
+        assert_eq!(tool_accessible_label(&failed), "cargo test · failed · 42ms");
+        let mut statusless = super::Tool::default();
+        statusless.title = "cargo test".into();
+        statusless.duration = Some(42);
+        assert_eq!(tool_accessible_label(&statusless), "cargo test · 42ms");
+    }
 
     #[test]
     fn permission_card_uses_its_surface_and_status_border_colours() {
@@ -1474,5 +1608,49 @@ mod tests {
         assert!(expandable);
         assert!(title.chars().count() <= 64);
         assert_eq!(short_result("[1,2,3]"), None);
+    }
+
+    #[test]
+    fn permission_result_titles_show_outcome_and_real_last_line() {
+        assert_eq!(
+            answered_permission_title_for(
+                PermissionDecision::Allow,
+                None,
+                Some("{\n  \"session\": \"sess-1\"\n}"),
+                ResultKind::Success,
+            ),
+            ("Allowed".to_owned(), true)
+        );
+        assert_eq!(
+            short_result("compiling\n1 passed"),
+            Some("1 passed".to_owned())
+        );
+        assert_eq!(
+            answered_permission_title_for(
+                PermissionDecision::Allow,
+                None,
+                Some("1 passed"),
+                ResultKind::Failed,
+            ),
+            ("Allowed · failed: 1 passed".to_owned(), true)
+        );
+        assert_eq!(
+            answered_permission_title_for(
+                PermissionDecision::Allow,
+                None,
+                Some("failed: exit 1"),
+                ResultKind::Failed,
+            ),
+            ("Allowed · failed: exit 1".to_owned(), true)
+        );
+        assert_eq!(
+            answered_permission_title_for(
+                PermissionDecision::Allow,
+                None,
+                Some("1 passed"),
+                ResultKind::Cancelled,
+            ),
+            ("Allowed · cancelled".to_owned(), true)
+        );
     }
 }

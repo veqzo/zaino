@@ -616,6 +616,7 @@ mod windows_job {
 
     pub(super) fn spawn(cmd: &mut Command) -> io::Result<(Child, Job)> {
         const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         let mut info = win32job::ExtendedLimitInfo::new();
         info.limit_kill_on_job_close();
@@ -626,7 +627,9 @@ mod windows_job {
             ))
         })?;
 
-        let mut child = cmd.creation_flags(CREATE_SUSPENDED).spawn()?;
+        let mut child = cmd
+            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
+            .spawn()?;
         let started = job
             .assign_process(child.as_raw_handle() as isize)
             .map_err(|err| {

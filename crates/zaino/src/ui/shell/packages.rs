@@ -312,9 +312,11 @@ impl ZainoShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_frames::DrawnBounds as _;
     use std::time::Duration;
     use std::time::Instant;
 
+    use gpui::TestBackgroundExecutorExt as _;
     use gpui::{AppContext, FocusHandle, Modifiers, TestAppContext, VisualTestContext, px};
     use zaino_protocol::{DiscoveredSkillDto, PackagesChangedNotification, PackagesDiscoverResult};
 
@@ -351,7 +353,7 @@ mod tests {
             })
             .expect("inspect sidebar focus");
         };
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         press(app, "tab", Some(SidebarItem::NewSession));
         press(app, "tab", Some(SidebarItem::Search));
         press(app, "tab", Some(SidebarItem::AgentConfig));
@@ -362,17 +364,6 @@ mod tests {
         press(app, "tab tab", Some(SidebarItem::Settings));
         press(app, "tab", None);
         app.simulate_keystrokes(window.into(), "enter");
-        app.update(|cx| {
-            gpui::AnyWindowHandle::from(window).update(cx, |_, window, cx| {
-                window.dispatch_event(
-                    gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
-                        keystroke: gpui::Keystroke::parse("enter").expect("Enter key"),
-                    }),
-                    cx,
-                );
-            })
-        })
-        .expect("release Enter");
         app.update(|cx| {
             window.update(cx, |shell, window, cx| {
                 assert!(shell.packages_focus.dialog_repo.is_focused(window));
@@ -385,7 +376,7 @@ mod tests {
             })
         })
         .expect("switch to offline screen");
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         // The title bar draws these buttons only where the platform needs them.
         // Read them from the rendered title bar so the test and the title bar
         // cannot disagree about whether they are tab stops.
@@ -393,7 +384,7 @@ mod tests {
             let mut view = VisualTestContext::from_window(window.into(), app);
             let mut buttons = Vec::new();
             for id in ["window-minimize", "window-maximize", "window-close"] {
-                let Some(bounds) = view.debug_bounds(id) else {
+                let Some(bounds) = view.drawn_bounds(id) else {
                     continue;
                 };
                 view.simulate_click(bounds.center(), Modifiers::default());
@@ -520,7 +511,7 @@ mod tests {
                 cx,
             );
         });
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         app.simulate_keystrokes(window.into(), "shift-tab");
         app.update(|cx| {
             window.update(cx, |shell, window, _| {
@@ -542,7 +533,7 @@ mod tests {
                 reason: "add".to_owned(),
             },
         ));
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         run_rpc_tasks(2);
         assert_state(app, true, true, "");
 
@@ -567,7 +558,7 @@ mod tests {
             }))
             .expect("release replacement discovery");
         run_rpc_tasks(2);
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         assert_state(app, false, true, "main");
         update(app, |shell, _, _| {
             assert!(matches!(
@@ -583,7 +574,7 @@ mod tests {
         }))
         .expect("release list");
         run_rpc_tasks(1);
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         assert_state(app, false, false, "main-final");
 
         old.send(Err(DaemonClientError::Transport {
@@ -591,7 +582,7 @@ mod tests {
         }))
         .expect("release stale discovery");
         run_rpc_tasks(0);
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         assert_state(app, false, false, "main-final");
         update(app, |shell, _, _| {
             assert!(
@@ -611,7 +602,7 @@ mod tests {
         Arc<tokio::runtime::Runtime>,
         Arc<MockDaemonClient>,
         gpui::Entity<ZainoShell>,
-        &mut gpui::VisualTestContext,
+        gpui::VisualTestContext,
     ) {
         use zaino_protocol::{
             ConfigCategoryKind, PackageListItemDto, PackageSkillPatchDto, PackagesListResult,
@@ -671,18 +662,19 @@ mod tests {
             ],
         }));
         let init = client.initialize().await.expect("mock initialization");
-        let (shell, view) = app.add_window_view(|_, cx| {
+        let (shell, mut view) = app.add_window_view(|_, cx| {
             let fonts = FontFamilies {
                 ui: ".SystemUIFont".into(),
                 mono: ".SystemUIFont".into(),
             };
             ZainoShell::new_with_client(runtime.clone(), fonts, client.clone(), init, cx)
         });
+        let view = &mut view;
         let nav = wait_for_bounds(&runtime, view, "nav-skill-packages");
         view.simulate_click(nav.center(), gpui::Modifiers::default());
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             if shell.read_with(view, |shell, _| {
                 !shell.skill_packages.is_loading() && !shell.skill_packages.packages.is_empty()
             }) {
@@ -691,7 +683,7 @@ mod tests {
             assert!(Instant::now() < deadline, "Skill packages did not load");
             runtime.block_on(async { tokio::task::yield_now().await });
         }
-        (runtime, client, shell, view)
+        (runtime, client, shell, view.clone())
     }
 
     #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
@@ -702,8 +694,8 @@ mod tests {
     ) -> gpui::Bounds<gpui::Pixels> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            view.run_until_parked();
-            if let Some(bounds) = view.debug_bounds(selector) {
+            view.run_until_parked_with_frame();
+            if let Some(bounds) = view.drawn_bounds(selector) {
                 return bounds;
             }
             assert!(Instant::now() < deadline, "Missing {selector}");
@@ -712,16 +704,17 @@ mod tests {
     }
 
     fn drain_frame(view: &mut gpui::VisualTestContext) -> usize {
-        let count = view.update(gpui::Window::simulate_next_frame);
-        view.run_until_parked();
+        let count = view.update(gpui::Window::run_next_frame_callbacks);
+        view.run_until_parked_with_frame();
         count
     }
 
     #[gpui::test]
     async fn skill_packages_fits_window_sizes_and_scales_with_rem(app: &mut TestAppContext) {
-        let (runtime, _client, shell, view) = open_skill_packages(app).await;
+        let (runtime, _client, shell, mut view) = open_skill_packages(app).await;
+        let view = &mut view;
         view.update(|window, _| window.activate_window());
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
         let _ = wait_for_bounds(&runtime, view, "packages-card-0");
 
         for (width, height, base, wide_fixed) in [
@@ -736,7 +729,7 @@ mod tests {
                 window.refresh();
             });
             shell.update(view, |_, cx| cx.notify());
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             let page = wait_for_bounds(&runtime, view, "packages-page");
             let column = wait_for_bounds(&runtime, view, "packages-column");
             let card = wait_for_bounds(&runtime, view, "packages-card-0");
@@ -765,15 +758,16 @@ mod tests {
             let repo = wait_for_bounds(&runtime, view, "add-package-repo");
             assert_eq!(repo.size.height, px(32.0 * base / 16.0));
             view.simulate_keystrokes("escape");
-            view.run_until_parked();
-            assert!(view.debug_bounds("add-package-repo").is_none());
+            view.run_until_parked_with_frame();
+            assert!(view.drawn_bounds("add-package-repo").is_none());
         }
     }
 
     #[gpui::test]
     #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     async fn package_card_conflict_actions_and_empty_state(app: &mut TestAppContext) {
-        let (runtime, _client, shell, view) = open_skill_packages(app).await;
+        let (runtime, _client, shell, mut view) = open_skill_packages(app).await;
+        let view = &mut view;
         shell.update(view, |shell, cx| {
             if let Some(card) = shell.skill_packages.packages.first_mut() {
                 card.conflict = Some(crate::model::packages::ConflictState {
@@ -783,7 +777,7 @@ mod tests {
             }
             cx.notify();
         });
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
         let card = wait_for_bounds(&runtime, view, "packages-card-0");
         let conflict = wait_for_bounds(&runtime, view, "packages-conflict-0");
         assert!(conflict.left() >= card.left() && conflict.right() <= card.right());
@@ -791,14 +785,14 @@ mod tests {
         let _ = wait_for_bounds(&runtime, view, "packages-conflict-markers-0");
         let dismiss = wait_for_bounds(&runtime, view, "packages-conflict-dismiss-0");
         view.simulate_click(dismiss.center(), gpui::Modifiers::default());
-        view.run_until_parked();
-        assert!(view.debug_bounds("packages-conflict-0").is_none());
+        view.run_until_parked_with_frame();
+        assert!(view.drawn_bounds("packages-conflict-0").is_none());
 
         let remove = wait_for_bounds(&runtime, view, "packages-remove-0");
         view.simulate_click(remove.center(), gpui::Modifiers::default());
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             if shell.read_with(view, |shell, _| shell.skill_packages.is_empty()) {
                 break;
             }
@@ -812,15 +806,16 @@ mod tests {
     #[gpui::test]
     #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     async fn add_package_dialog_honors_reduce_motion_and_keyboard(app: &mut TestAppContext) {
-        let (runtime, client, shell, view) = open_skill_packages(app).await;
-        view.run_until_parked();
+        let (runtime, client, shell, mut view) = open_skill_packages(app).await;
+        let view = &mut view;
+        view.run_until_parked_with_frame();
         let add = wait_for_bounds(&runtime, view, "packages-add");
         view.simulate_click(add.center(), gpui::Modifiers::default());
         let first = wait_for_bounds(&runtime, view, "add-package-repo");
-        view.background_executor
+        view.background_executor()
             .advance_clock(Duration::from_millis(220));
         view.update(|window, _| window.refresh());
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
         let settled = wait_for_bounds(&runtime, view, "add-package-repo");
         assert_eq!(first.origin.y - settled.origin.y, px(8.0));
         for _ in 0..4 {
@@ -829,11 +824,11 @@ mod tests {
         assert_eq!(drain_frame(view), 0, "a settled dialog requests no frames");
 
         view.simulate_keystrokes("escape");
-        view.run_until_parked();
-        assert!(view.debug_bounds("add-package-repo").is_none());
+        view.run_until_parked_with_frame();
+        assert!(view.drawn_bounds("add-package-repo").is_none());
 
         view.update(|_, cx| cx.set_reduce_motion(true));
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
         let add = wait_for_bounds(&runtime, view, "packages-add");
         view.simulate_click(add.center(), gpui::Modifiers::default());
         let reduced = wait_for_bounds(&runtime, view, "add-package-repo");
@@ -852,17 +847,9 @@ mod tests {
             );
         });
         view.simulate_keystrokes("enter");
-        view.update(|window, cx| {
-            window.dispatch_event(
-                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
-                    keystroke: gpui::Keystroke::parse("enter").expect("Enter key"),
-                }),
-                cx,
-            );
-        });
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
         assert!(
-            view.debug_bounds("add-package-repo").is_none(),
+            view.drawn_bounds("add-package-repo").is_none(),
             "Enter on Cancel must close the dialog"
         );
 
@@ -873,7 +860,7 @@ mod tests {
         view.simulate_keystrokes("enter");
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             if shell.read_with(view, |shell, _| {
                 matches!(
                     shell
@@ -890,24 +877,16 @@ mod tests {
             runtime.block_on(async { tokio::task::yield_now().await });
         }
         let _ = wait_for_bounds(&runtime, view, "add-package-skill-0");
-        assert!(view.debug_bounds("add-package-add-disabled").is_some());
+        assert!(view.drawn_bounds("add-package-add-disabled").is_some());
         view.simulate_keystrokes("tab tab");
         view.simulate_keystrokes("space");
-        view.update(|window, cx| {
-            window.dispatch_event(
-                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
-                    keystroke: gpui::Keystroke::parse("space").expect("Space key"),
-                }),
-                cx,
-            );
-        });
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
         assert!(shell.read_with(view, |shell, _| { shell.skill_packages.can_install() }));
         let _ = wait_for_bounds(&runtime, view, "add-package-add");
-        assert!(view.debug_bounds("add-package-add-disabled").is_none());
+        assert!(view.drawn_bounds("add-package-add-disabled").is_none());
 
         view.simulate_keystrokes("escape");
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
         client.set_discover_result(Err("repository not reachable".into()));
         let add = wait_for_bounds(&runtime, view, "packages-add");
         view.simulate_click(add.center(), gpui::Modifiers::default());
@@ -916,8 +895,8 @@ mod tests {
         view.simulate_keystrokes("enter");
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            view.run_until_parked();
-            if view.debug_bounds("add-package-error").is_some() {
+            view.run_until_parked_with_frame();
+            if view.drawn_bounds("add-package-error").is_some() {
                 break;
             }
             assert!(Instant::now() < deadline, "error line did not appear");

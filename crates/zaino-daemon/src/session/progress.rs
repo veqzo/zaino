@@ -4,18 +4,28 @@ use serde_json::Value;
 use zaino_protocol::{SessionEventKind, SessionProgress, SessionStep, StepEntry, StepStatus};
 
 pub(super) fn reduce(progress: &mut Option<SessionProgress>, event: &SessionEventKind) -> bool {
-    let SessionEventKind::AgentUpdate { update } = event else {
-        return false;
-    };
-    let Some(entries) = zaino_protocol::main_plan_entries(update) else {
-        return false;
-    };
-    let step = current_step(entries);
-    if progress.as_ref().and_then(|p| p.step.as_ref()) == step.as_ref() {
-        return false;
+    match event {
+        SessionEventKind::AgentUpdate { update } => {
+            let Some(entries) = zaino_protocol::main_plan_entries(update) else {
+                return false;
+            };
+            let step = current_step(entries);
+            if progress.as_ref().and_then(|p| p.step.as_ref()) == step.as_ref() {
+                return false;
+            }
+            progress.get_or_insert_with(SessionProgress::default).step = step;
+            true
+        }
+        // A completed turn keeps its last Step; a cancelled turn falls back to Idle.
+        SessionEventKind::TurnCompleted { stop_reason } if is_cancelled(stop_reason) => progress
+            .as_mut()
+            .is_some_and(|progress| progress.step.take().is_some()),
+        _ => false,
     }
-    progress.get_or_insert_with(SessionProgress::default).step = step;
-    true
+}
+
+fn is_cancelled(stop_reason: &str) -> bool {
+    stop_reason.eq_ignore_ascii_case("cancelled") || stop_reason.eq_ignore_ascii_case("canceled")
 }
 
 /// Resolve a start signal using the registered Workspace repository for bare numbers.

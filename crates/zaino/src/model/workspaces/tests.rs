@@ -156,3 +156,47 @@ async fn workspace_tabs_remember_selection_and_archive_removes_foreign_tabs() {
     assert!(shell.select_workspace(beta));
     assert_eq!(shell.tabs(), []);
 }
+
+#[test]
+fn session_ids_compare_by_number_with_stable_non_numeric_order() {
+    let mut ids = ["sess-10", "zeta", "sess-2", "alpha", "sess-1"];
+    ids.sort_by(|a, b| compare_session_ids(a, b));
+    assert_eq!(ids, ["alpha", "zeta", "sess-1", "sess-2", "sess-10"]);
+}
+
+#[tokio::test]
+async fn sessions_in_orders_daemon_sessions_by_id_number() {
+    let daemon = MockDaemonClient::new();
+    let workspace = daemon
+        .workspace_add(WorkspaceAddParams {
+            path: "/work/numbered".into(),
+            confirmed_common_dir: None,
+        })
+        .await
+        .unwrap()
+        .workspace;
+    for _ in 0..10 {
+        daemon
+            .session_create(SessionCreateParams {
+                workspace_id: workspace.id.clone(),
+                harness: zaino_protocol::HarnessKind::DEFAULT.as_str().to_owned(),
+                role: None,
+                model: None,
+                title: None,
+            })
+            .await
+            .unwrap();
+    }
+    let mut model = Workspaces::default();
+    model.apply(
+        WorkspaceSnapshot::fetch(&daemon, &DaemonId::default())
+            .await
+            .unwrap(),
+    );
+    let ids: Vec<_> = model
+        .sessions_in(&workspace.id)
+        .map(|session| session.id.clone())
+        .collect();
+    let expected: Vec<_> = (1..=10).map(|n| format!("sess-{n}")).collect();
+    assert_eq!(ids, expected);
+}

@@ -1,5 +1,7 @@
+use crate::ui::test_frames::DrawnBounds as _;
 use std::time::{Duration, Instant};
 
+use gpui::TestBackgroundExecutorExt as _;
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, WindowVisibility, px};
 use tokio::runtime::Builder;
 use zaino_protocol::{
@@ -110,8 +112,8 @@ fn wait_for(
 ) -> gpui::Bounds<gpui::Pixels> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        view.run_until_parked();
-        if let Some(bounds) = view.debug_bounds(selector) {
+        view.run_until_parked_with_frame();
+        if let Some(bounds) = view.drawn_bounds(selector) {
             return bounds;
         }
         assert!(Instant::now() < deadline, "Missing {selector}");
@@ -119,11 +121,6 @@ fn wait_for(
     }
 }
 
-#[expect(
-    clippy::expect_used,
-    reason = "a missing runtime, mock response or UI element fails the test"
-)]
-#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn open_lineups(
     app: &mut TestAppContext,
     fixture: LineupListResult,
@@ -131,7 +128,25 @@ async fn open_lineups(
     Arc<tokio::runtime::Runtime>,
     Arc<MockDaemonClient>,
     Entity<ZainoShell>,
-    &mut VisualTestContext,
+    VisualTestContext,
+) {
+    open_lineups_with_usage(app, fixture, usage_fixture()).await
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "a missing runtime, mock response or UI element fails the test"
+)]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+async fn open_lineups_with_usage(
+    app: &mut TestAppContext,
+    fixture: LineupListResult,
+    usage: UsageGetResult,
+) -> (
+    Arc<tokio::runtime::Runtime>,
+    Arc<MockDaemonClient>,
+    Entity<ZainoShell>,
+    VisualTestContext,
 ) {
     let runtime = Arc::new(
         Builder::new_current_thread()
@@ -141,24 +156,25 @@ async fn open_lineups(
     );
     let client = Arc::new(MockDaemonClient::new());
     client.set_lineups(fixture, None);
-    client.set_usage(usage_fixture());
+    client.set_usage(usage);
     let mut init = client.initialize().await.expect("mock initialize");
     init.capabilities.usage = true;
-    let (shell, view) = app.add_window_view(|_, cx| {
+    let (shell, mut view) = app.add_window_view(|_, cx| {
         let fonts = FontFamilies {
             ui: ".SystemUIFont".into(),
             mono: ".SystemUIFont".into(),
         };
         ZainoShell::new_with_client(runtime.clone(), fonts, client.clone(), init, cx)
     });
+    let view = &mut view;
     let nav = view
-        .debug_bounds("nav-lineups")
+        .drawn_bounds("nav-lineups")
         .expect("Lineups navigation");
     view.simulate_click(nav.center(), Modifiers::default());
     wait_for(&runtime, view, "lineup-page");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
         if shell.read_with(view, |shell, _| {
             !shell.lineups.busy() && shell.lineups.first_status().is_some()
         }) {
@@ -167,7 +183,7 @@ async fn open_lineups(
         assert!(Instant::now() < deadline, "Lineups did not finish loading");
         runtime.block_on(tokio::task::yield_now());
     }
-    (runtime, client, shell, view)
+    (runtime, client, shell, view.clone())
 }
 
 #[test]
@@ -189,9 +205,10 @@ fn one_harness_lineup_gives_one_orb_color() {
 
 #[gpui::test]
 async fn lineup_switch_sweeps_the_new_colors(app: &mut TestAppContext) {
-    let (runtime, _client, shell, view) = open_lineups(app, orb_fixture()).await;
+    let (runtime, _client, shell, mut view) = open_lineups(app, orb_fixture()).await;
+    let view = &mut view;
     view.update(|window, _| window.activate_window());
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     wait_for(&runtime, view, "lineup-choice-two");
     assert!(!shell.read_with(view, |shell, cx| {
         shell.lineups.orb.read(cx).is_sweeping()
@@ -206,17 +223,18 @@ async fn lineup_switch_sweeps_the_new_colors(app: &mut TestAppContext) {
 
 #[gpui::test]
 async fn role_click_highlights_and_second_click_clears(app: &mut TestAppContext) {
-    let (runtime, _client, shell, view) = open_lineups(app, orb_fixture()).await;
+    let (runtime, _client, shell, mut view) = open_lineups(app, orb_fixture()).await;
+    let view = &mut view;
     let role = wait_for(&runtime, view, "lineup-role-planner");
     view.simulate_click(role.center(), Modifiers::default());
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     assert_eq!(
         shell.read_with(view, |shell, _| shell.lineups.role.clone()),
         Some("planner".into())
     );
     let role = wait_for(&runtime, view, "lineup-role-planner");
     view.simulate_click(role.center(), Modifiers::default());
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     assert_eq!(
         shell.read_with(view, |shell, _| shell.lineups.role.clone()),
         None
@@ -225,30 +243,24 @@ async fn role_click_highlights_and_second_click_clears(app: &mut TestAppContext)
 
 #[gpui::test]
 async fn lineup_controls_activate_from_the_keyboard(app: &mut TestAppContext) {
-    let (runtime, _client, shell, view) = open_lineups(app, orb_fixture()).await;
+    let (runtime, _client, shell, mut view) = open_lineups(app, orb_fixture()).await;
+    let view = &mut view;
     let role = wait_for(&runtime, view, "lineup-role-planner");
     view.simulate_click(role.center(), Modifiers::default());
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     assert_eq!(
         shell.read_with(view, |shell, _| shell.lineups.role.clone()),
         Some("planner".into())
     );
     let role = wait_for(&runtime, view, "lineup-role-planner");
     view.simulate_click(role.center(), Modifiers::default());
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     assert_eq!(
         shell.read_with(view, |shell, _| shell.lineups.role.clone()),
         None
     );
     view.simulate_keystrokes("enter");
-    let keystroke = gpui::Keystroke::parse("enter").unwrap();
-    view.update(|window, cx| {
-        window.dispatch_event(
-            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
-            cx,
-        );
-    });
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     assert_eq!(
         shell.read_with(view, |shell, _| shell.lineups.role.clone()),
         Some("planner".into()),
@@ -258,15 +270,16 @@ async fn lineup_controls_activate_from_the_keyboard(app: &mut TestAppContext) {
 
 #[gpui::test]
 async fn orb_stops_requesting_frames_when_hidden_and_for_reduce_motion(app: &mut TestAppContext) {
-    let (runtime, _client, shell, view) = open_lineups(app, orb_fixture()).await;
+    let (runtime, _client, shell, mut view) = open_lineups(app, orb_fixture()).await;
+    let view = &mut view;
     wait_for(&runtime, view, "lineup-orb");
     view.update(|window, _| window.activate_window());
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     assert!(view.update(|window, _| window.is_window_active()));
 
     let drain_frame = |view: &mut VisualTestContext| {
-        let count = view.update(gpui::Window::simulate_next_frame);
-        view.run_until_parked();
+        let count = view.update(gpui::Window::run_next_frame_callbacks);
+        view.run_until_parked_with_frame();
         count
     };
     assert!(
@@ -275,7 +288,7 @@ async fn orb_stops_requesting_frames_when_hidden_and_for_reduce_motion(app: &mut
     );
 
     view.simulate_visibility_change(WindowVisibility::Hidden);
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     let _ = drain_frame(view);
     assert_eq!(
         drain_frame(view),
@@ -284,10 +297,10 @@ async fn orb_stops_requesting_frames_when_hidden_and_for_reduce_motion(app: &mut
     );
 
     view.simulate_visibility_change(WindowVisibility::Visible);
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     view.update(|_, cx| cx.set_reduce_motion(true));
     shell.update(view, |_, cx| cx.notify());
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     let _ = drain_frame(view);
     assert_eq!(
         drain_frame(view),
@@ -297,13 +310,13 @@ async fn orb_stops_requesting_frames_when_hidden_and_for_reduce_motion(app: &mut
 
     view.update(|_, cx| cx.set_reduce_motion(false));
     shell.update(view, |_, cx| cx.notify());
-    view.run_until_parked();
-    let agent_config = view.debug_bounds("nav-agent-config");
+    view.run_until_parked_with_frame();
+    let agent_config = view.drawn_bounds("nav-agent-config");
     assert!(agent_config.is_some(), "Agent config navigation");
     if let Some(agent_config) = agent_config {
         view.simulate_click(agent_config.center(), Modifiers::default());
     }
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     let _ = drain_frame(view);
     assert_eq!(
         drain_frame(view),
@@ -314,7 +327,8 @@ async fn orb_stops_requesting_frames_when_hidden_and_for_reduce_motion(app: &mut
 
 #[gpui::test]
 async fn orb_scales_with_window_rem_size(app: &mut TestAppContext) {
-    let (runtime, _client, shell, view) = open_lineups(app, orb_fixture()).await;
+    let (runtime, _client, shell, mut view) = open_lineups(app, orb_fixture()).await;
+    let view = &mut view;
     let default = wait_for(&runtime, view, "lineup-orb");
     assert_eq!(default.size.width, px(310.0));
     assert_eq!(default.size.height, px(274.0));
@@ -323,7 +337,7 @@ async fn orb_scales_with_window_rem_size(app: &mut TestAppContext) {
 
     view.update(|window, _| window.set_rem_size(px(24.0)));
     shell.update(view, |_, cx| cx.notify());
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     let scaled = wait_for(&runtime, view, "lineup-orb");
     assert_eq!(scaled.size.width, px(465.0));
     assert_eq!(scaled.size.height, px(411.0));
@@ -377,7 +391,7 @@ async fn switch_lineup(
         other
     });
     let init = client.initialize().await.expect("mock initialize");
-    let (_, view) = app.add_window_view(|_, cx| {
+    let (_, mut view) = app.add_window_view(|_, cx| {
         let fonts = FontFamilies {
             ui: ".SystemUIFont".into(),
             mono: ".SystemUIFont".into(),
@@ -392,24 +406,25 @@ async fn switch_lineup(
         }
         shell
     });
+    let view = &mut view;
     let nav = view
-        .debug_bounds("nav-lineups")
+        .drawn_bounds("nav-lineups")
         .expect("Lineups navigation");
     view.simulate_click(nav.center(), Modifiers::default());
     let deadline = Instant::now() + Duration::from_secs(5);
     let button = loop {
-        view.run_until_parked();
-        if let Some(bounds) = view.debug_bounds("lineup-choice-two") {
+        view.run_until_parked_with_frame();
+        if let Some(bounds) = view.drawn_bounds("lineup-choice-two") {
             break bounds;
         }
         assert!(Instant::now() < deadline, "Lineup switch did not render");
         runtime.block_on(tokio::task::yield_now());
     };
-    assert!(view.debug_bounds("lineup-active-0-one").is_some());
+    assert!(view.drawn_bounds("lineup-active-0-one").is_some());
     view.simulate_click(button.center(), Modifiers::default());
     let deadline = Instant::now() + Duration::from_secs(5);
-    while view.debug_bounds(expected).is_none() {
-        view.run_until_parked();
+    while view.drawn_bounds(expected).is_none() {
+        view.run_until_parked_with_frame();
         assert!(Instant::now() < deadline, "Daemon result did not render");
         runtime.block_on(tokio::task::yield_now());
     }
@@ -419,13 +434,13 @@ async fn switch_lineup(
         } else {
             "lineup-daemon-1"
         };
-        let row = view.debug_bounds(row_selector).expect("Daemon row");
+        let row = view.drawn_bounds(row_selector).expect("Daemon row");
         let error_selector: &'static str = if index == 0 {
             "lineup-error-0"
         } else {
             "lineup-error-1"
         };
-        if let Some(error) = view.debug_bounds(error_selector) {
+        if let Some(error) = view.drawn_bounds(error_selector) {
             assert!(
                 error.top() >= row.top() && error.bottom() <= row.bottom() + px(0.5),
                 "{error_selector} is outside {row_selector}: {error:?} vs {row:?}"
@@ -433,8 +448,8 @@ async fn switch_lineup(
         }
     }
     if let Some(other) = second {
-        assert!(view.debug_bounds("lineup-active-0-two").is_some());
-        assert!(view.debug_bounds("lineup-active-1-one").is_some());
+        assert!(view.drawn_bounds("lineup-active-0-two").is_some());
+        assert!(view.drawn_bounds("lineup-active-1-one").is_some());
         assert_eq!(
             other
                 .lineup_list()
@@ -491,7 +506,8 @@ fn lineup_with_roles(id: &str, roles: &[&str]) -> LineupDto {
 
 #[gpui::test]
 async fn lineup_card_splits_roles_and_orb_with_aligned_columns(app: &mut TestAppContext) {
-    let (runtime, _client, _shell, view) = open_lineups(app, orb_fixture()).await;
+    let (runtime, _client, _shell, mut view) = open_lineups(app, orb_fixture()).await;
+    let view = &mut view;
     let card = wait_for(&runtime, view, "lineup-card");
     let left = wait_for(&runtime, view, "lineup-card-left");
     let right = wait_for(&runtime, view, "lineup-card-right");
@@ -579,7 +595,8 @@ async fn lineup_card_grows_with_more_than_four_roles(app: &mut TestAppContext) {
         active_id: Some("wide".into()),
         lineups: vec![lineup],
     };
-    let (runtime, _client, _shell, view) = open_lineups(app, fixture).await;
+    let (runtime, _client, _shell, mut view) = open_lineups(app, fixture).await;
+    let view = &mut view;
     let card = wait_for(&runtime, view, "lineup-card");
     let right = wait_for(&runtime, view, "lineup-card-right");
     let writer = wait_for(&runtime, view, "lineup-role-writer");
@@ -613,7 +630,8 @@ async fn lineup_switch_keeps_store_order(app: &mut TestAppContext) {
             lineup_with_roles("alpha", &roles),
         ],
     };
-    let (runtime, _client, _shell, view) = open_lineups(app, fixture).await;
+    let (runtime, _client, _shell, mut view) = open_lineups(app, fixture).await;
+    let view = &mut view;
     let first = wait_for(&runtime, view, "lineup-choice-zeta");
     let second = wait_for(&runtime, view, "lineup-choice-alpha");
     let highlight = wait_for(&runtime, view, "lineup-switch-highlight");
@@ -623,7 +641,8 @@ async fn lineup_switch_keeps_store_order(app: &mut TestAppContext) {
 
 #[gpui::test]
 async fn lineup_switch_matches_design_and_handles_many_lineups(app: &mut TestAppContext) {
-    let (runtime, _client, _shell, view) = open_lineups(app, many_lineup_fixture(8)).await;
+    let (runtime, _client, _shell, mut view) = open_lineups(app, many_lineup_fixture(8)).await;
+    let view = &mut view;
     let first = wait_for(&runtime, view, "lineup-choice-lineup-0");
     let second = wait_for(&runtime, view, "lineup-choice-lineup-1");
     let last = wait_for(&runtime, view, "lineup-choice-lineup-7");
@@ -642,10 +661,10 @@ async fn lineup_switch_matches_design_and_handles_many_lineups(app: &mut TestApp
     view.simulate_click(second.center(), Modifiers::default());
     let _ = wait_for(&runtime, view, "lineup-active-0-lineup-1");
     let second = wait_for(&runtime, view, "lineup-choice-lineup-1");
-    view.background_executor
+    view.background_executor()
         .advance_clock(Duration::from_millis(20));
     view.update(|window, _| window.refresh());
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     let mid = wait_for(&runtime, view, "lineup-switch-highlight");
     assert!(
         mid.left() > first.left() && mid.left() < second.left(),
@@ -654,51 +673,53 @@ async fn lineup_switch_matches_design_and_handles_many_lineups(app: &mut TestApp
         mid.left(),
         second.left()
     );
-    view.background_executor
+    view.background_executor()
         .advance_clock(Duration::from_millis(240));
     view.update(|window, _| window.refresh());
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     let settled = wait_for(&runtime, view, "lineup-switch-highlight");
     assert_eq!(settled.left(), second.left());
 }
 
 #[gpui::test]
 async fn usage_fill_continues_when_the_page_reopens_mid_flight(app: &mut TestAppContext) {
-    let (runtime, _client, _shell, view) = open_lineups(app, orb_fixture()).await;
+    let (runtime, _client, _shell, mut view) = open_lineups(app, orb_fixture()).await;
+    let view = &mut view;
     let fill0 = usage_selector("fill", "5h", "0%");
     let fill86 = usage_selector("fill", "5h", "86%");
     let _ = wait_for(&runtime, view, "lineup-choice-one");
     let _ = wait_for(&runtime, view, fill0);
-    view.background_executor
+    view.background_executor()
         .advance_clock(Duration::from_millis(300));
     view.update(|window, _| window.refresh());
-    view.run_until_parked();
-    let nav = view.debug_bounds("nav-agent-config").unwrap();
+    view.run_until_parked_with_frame();
+    let nav = view.drawn_bounds("nav-agent-config").unwrap();
     view.simulate_click(nav.center(), Modifiers::default());
-    view.run_until_parked();
-    let nav = view.debug_bounds("nav-lineups").unwrap();
+    view.run_until_parked_with_frame();
+    let nav = view.drawn_bounds("nav-lineups").unwrap();
     view.simulate_click(nav.center(), Modifiers::default());
     let _ = wait_for(&runtime, view, "lineup-choice-one");
     assert!(
-        view.debug_bounds(fill0).is_none(),
+        view.drawn_bounds(fill0).is_none(),
         "reopening mid-flight must continue from the current value"
     );
-    assert!(view.debug_bounds(fill86).is_none());
-    view.background_executor
+    assert!(view.drawn_bounds(fill86).is_none());
+    view.background_executor()
         .advance_clock(Duration::from_millis(300));
     view.update(|window, _| window.refresh());
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     let _ = wait_for(&runtime, view, fill86);
 }
 
 #[gpui::test]
 async fn lineups_page_fits_small_and_wide_windows(app: &mut TestAppContext) {
-    let (runtime, _client, _shell, view) = open_lineups(app, many_lineup_fixture(8)).await;
+    let (runtime, _client, _shell, mut view) = open_lineups(app, many_lineup_fixture(8)).await;
+    let view = &mut view;
     let _ = wait_for(&runtime, view, "lineup-choice-lineup-0");
     for (width, height) in [(1024.0, 700.0), (1920.0, 1080.0)] {
         view.simulate_resize(gpui::size(px(width), px(height)));
         view.update(|window, _| window.refresh());
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
         let page = wait_for(&runtime, view, "lineup-page");
         let card = wait_for(&runtime, view, "lineup-card");
         let usage = wait_for(&runtime, view, "usage-limits-card");
@@ -714,9 +735,133 @@ async fn lineups_page_fits_small_and_wide_windows(app: &mut TestAppContext) {
     }
 }
 
+fn tabular_glyph(face: &ttf_parser::Face<'_>, glyph: ttf_parser::GlyphId) -> ttf_parser::GlyphId {
+    let Some(gsub) = face.tables().gsub else {
+        return glyph;
+    };
+    for feature_index in 0..gsub.features.len() {
+        let Some(feature) = gsub.features.get(feature_index) else {
+            continue;
+        };
+        if feature.tag != ttf_parser::Tag::from_bytes(b"tnum") {
+            continue;
+        }
+        for lookup_index in 0..feature.lookup_indices.len() {
+            let Some(lookup_index) = feature.lookup_indices.get(lookup_index) else {
+                continue;
+            };
+            let Some(lookup) = gsub.lookups.get(lookup_index) else {
+                continue;
+            };
+            for subtable_index in 0..lookup.subtables.len() {
+                let Some(subtable) = lookup
+                    .subtables
+                    .get::<ttf_parser::gsub::SubstitutionSubtable>(subtable_index)
+                else {
+                    continue;
+                };
+                let ttf_parser::gsub::SubstitutionSubtable::Single(single) = subtable else {
+                    continue;
+                };
+                match single {
+                    ttf_parser::gsub::SingleSubstitution::Format1 { coverage, delta }
+                        if coverage.contains(glyph) =>
+                    {
+                        let mapped = i32::from(glyph.0) + i32::from(delta);
+                        if let Ok(mapped) = u16::try_from(mapped) {
+                            return ttf_parser::GlyphId(mapped);
+                        }
+                    }
+                    ttf_parser::gsub::SingleSubstitution::Format2 {
+                        coverage,
+                        substitutes,
+                    } => {
+                        if let Some(position) = coverage.get(glyph)
+                            && let Some(mapped) = substitutes.get(position)
+                        {
+                            return mapped;
+                        }
+                    }
+                    ttf_parser::gsub::SingleSubstitution::Format1 { .. } => {}
+                }
+            }
+        }
+    }
+    glyph
+}
+
+#[expect(
+    clippy::expect_used,
+    clippy::cast_precision_loss,
+    reason = "the bundled Figtree face and its Latin glyphs are part of the Client build"
+)]
+fn percent_advance(font_size: f32, text: &str) -> f32 {
+    let face = ttf_parser::Face::parse(
+        include_bytes!("../../../../assets/fonts/Figtree-Regular.ttf"),
+        0,
+    )
+    .expect("bundled Figtree face");
+    let units_per_em = f32::from(face.units_per_em());
+    let units: u32 = text
+        .chars()
+        .map(|character| {
+            let glyph = face.glyph_index(character).expect("Figtree glyph");
+            let glyph = tabular_glyph(&face, glyph);
+            u32::from(face.glyph_hor_advance(glyph).expect("Figtree advance"))
+        })
+        .sum();
+    units as f32 * font_size / units_per_em
+}
+
+#[gpui::test]
+async fn usage_table_keeps_100_percent_on_one_line(app: &mut TestAppContext) {
+    let mut usage = usage_fixture();
+    if let Some(snapshot) = usage.harnesses.get_mut(PRIMARY.as_str()) {
+        for window in &mut snapshot.windows {
+            if window.id == "5h" {
+                window.used_percent = Some(100.0);
+            }
+        }
+    }
+    let (runtime, _client, shell, mut view) =
+        open_lineups_with_usage(app, orb_fixture(), usage).await;
+    let view = &mut view;
+    let fill100 = usage_selector("fill", "5h", "100%");
+    let fill41 = usage_selector("fill", "week", "41%");
+    view.background_executor()
+        .advance_clock(Duration::from_millis(700));
+    view.update(|window, _| window.refresh());
+    view.run_until_parked_with_frame();
+
+    for rem in [16.0, 24.0] {
+        view.update(|window, _| window.set_rem_size(px(rem)));
+        shell.update(view, |_, cx| cx.notify());
+        view.run_until_parked_with_frame();
+        let scale = rem / 16.0;
+        let required = percent_advance(13.0 * scale, "100%");
+        for width in [1024.0, 1280.0, 1920.0] {
+            view.simulate_resize(gpui::size(px(width), px(800.0)));
+            view.update(|window, _| window.refresh());
+            view.run_until_parked_with_frame();
+            let value = wait_for(&runtime, view, fill100);
+            let single_line = wait_for(&runtime, view, fill41);
+            assert!(
+                f32::from(value.size.width) >= required,
+                "value column is {:?}, needs {required}px for 100% at {width}px and {rem}px rem",
+                value.size.width
+            );
+            assert!(
+                (value.size.height - single_line.size.height).abs() < px(0.5),
+                "100% wrapped at {width}px and {rem}px rem: {value:?} vs {single_line:?}"
+            );
+        }
+    }
+}
+
 #[gpui::test]
 async fn usage_table_is_one_card_and_fills_from_zero_on_open(app: &mut TestAppContext) {
-    let (runtime, _client, _shell, view) = open_lineups(app, orb_fixture()).await;
+    let (runtime, _client, _shell, mut view) = open_lineups(app, orb_fixture()).await;
+    let view = &mut view;
     let _ = wait_for(&runtime, view, "lineup-choice-one");
     let fill0 = usage_selector("fill", "5h", "0%");
     let fill86 = usage_selector("fill", "5h", "86%");
@@ -737,26 +882,26 @@ async fn usage_table_is_one_card_and_fills_from_zero_on_open(app: &mut TestAppCo
     }
     let _ = wait_for(&runtime, view, fill0);
     let _ = wait_for(&runtime, view, ticks0);
-    assert!(view.debug_bounds(fill86).is_none());
+    assert!(view.drawn_bounds(fill86).is_none());
 
-    view.background_executor
+    view.background_executor()
         .advance_clock(Duration::from_millis(300));
     view.update(|window, _| window.refresh());
-    view.run_until_parked();
-    assert!(view.debug_bounds(fill0).is_none());
-    assert!(view.debug_bounds(fill86).is_none());
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds(fill0).is_none());
+    assert!(view.drawn_bounds(fill86).is_none());
 
-    view.background_executor
+    view.background_executor()
         .advance_clock(Duration::from_millis(300));
     view.update(|window, _| window.refresh());
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     let _ = wait_for(&runtime, view, fill86);
     let _ = wait_for(&runtime, view, ticks21);
 
-    let nav = view.debug_bounds("nav-agent-config").unwrap();
+    let nav = view.drawn_bounds("nav-agent-config").unwrap();
     view.simulate_click(nav.center(), Modifiers::default());
-    view.run_until_parked();
-    let nav = view.debug_bounds("nav-lineups").unwrap();
+    view.run_until_parked_with_frame();
+    let nav = view.drawn_bounds("nav-lineups").unwrap();
     view.simulate_click(nav.center(), Modifiers::default());
     let _ = wait_for(&runtime, view, "lineup-choice-one");
     let _ = wait_for(&runtime, view, fill0);
@@ -765,24 +910,25 @@ async fn usage_table_is_one_card_and_fills_from_zero_on_open(app: &mut TestAppCo
 #[gpui::test]
 #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn lineups_animations_jump_under_reduce_motion_without_idle_frames(app: &mut TestAppContext) {
-    let (runtime, _client, shell, view) = open_lineups(app, orb_fixture()).await;
+    let (runtime, _client, shell, mut view) = open_lineups(app, orb_fixture()).await;
+    let view = &mut view;
     view.update(|window, _| window.activate_window());
-    view.run_until_parked();
-    let nav = view.debug_bounds("nav-agent-config").unwrap();
+    view.run_until_parked_with_frame();
+    let nav = view.drawn_bounds("nav-agent-config").unwrap();
     view.simulate_click(nav.center(), Modifiers::default());
     view.update(|_, cx| cx.set_reduce_motion(true));
     shell.update(view, |_, cx| cx.notify());
-    view.run_until_parked();
-    let nav = view.debug_bounds("nav-lineups").unwrap();
+    view.run_until_parked_with_frame();
+    let nav = view.drawn_bounds("nav-lineups").unwrap();
     view.simulate_click(nav.center(), Modifiers::default());
     let fill0 = usage_selector("fill", "5h", "0%");
     let fill86 = usage_selector("fill", "5h", "86%");
     let _ = wait_for(&runtime, view, "lineup-choice-one");
     let _ = wait_for(&runtime, view, fill86);
-    assert!(view.debug_bounds(fill0).is_none());
+    assert!(view.drawn_bounds(fill0).is_none());
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
         if !shell.read_with(view, |shell, _| shell.lineups.busy()) {
             break;
         }
@@ -798,8 +944,8 @@ async fn lineups_animations_jump_under_reduce_motion_without_idle_frames(app: &m
     assert_eq!(highlight.left(), second.left());
 
     let drain_frame = |view: &mut VisualTestContext| {
-        let count = view.update(gpui::Window::simulate_next_frame);
-        view.run_until_parked();
+        let count = view.update(gpui::Window::run_next_frame_callbacks);
+        view.run_until_parked_with_frame();
         count
     };
     let _ = drain_frame(view);
@@ -808,4 +954,62 @@ async fn lineups_animations_jump_under_reduce_motion_without_idle_frames(app: &m
         0,
         "Reduce motion must not leave Lineups animations requesting frames"
     );
+}
+
+/// Opens Lineups with a visible usage notice that offers a switch to "two".
+fn limited_fixtures() -> (LineupListResult, UsageGetResult) {
+    let mut fixture = orb_fixture();
+    if let Some(lineup) = fixture.lineups.first_mut() {
+        lineup.fallback = Some("two".into());
+    }
+    let mut usage = usage_fixture();
+    if let Some(snapshot) = usage.harnesses.get_mut(PRIMARY.as_str()) {
+        snapshot.status = UsageStatus::Limited;
+    }
+    (fixture, usage)
+}
+
+/// Presses the mouse on `selector`, lets one frame of the orb render, then releases.
+fn click_across_an_orb_frame(
+    runtime: &Arc<tokio::runtime::Runtime>,
+    view: &mut VisualTestContext,
+    selector: &'static str,
+) {
+    view.update(|window, _| window.activate_window());
+    view.run_until_parked_with_frame();
+    let _ = wait_for(runtime, view, selector);
+    view.background_executor()
+        .advance_clock(Duration::from_millis(700));
+    view.update(|window, _| window.refresh());
+    view.run_until_parked_with_frame();
+    let position = wait_for(runtime, view, selector).center();
+    view.simulate_mouse_move(position, None, Modifiers::default());
+    view.run_until_parked_with_frame();
+    view.simulate_mouse_down(position, gpui::MouseButton::Left, Modifiers::default());
+    view.run_until_parked_with_frame();
+    assert!(
+        view.update(gpui::Window::run_next_frame_callbacks) > 0,
+        "the orb must be animating"
+    );
+    view.run_until_parked_with_frame();
+    view.simulate_mouse_up(position, gpui::MouseButton::Left, Modifiers::default());
+    view.run_until_parked_with_frame();
+}
+
+#[gpui::test]
+async fn usage_dismiss_reacts_across_an_orb_frame(app: &mut TestAppContext) {
+    let (fixture, usage) = limited_fixtures();
+    let (runtime, _client, shell, mut view) = open_lineups_with_usage(app, fixture, usage).await;
+    let view = &mut view;
+    click_across_an_orb_frame(&runtime, view, "usage-dismiss");
+    assert!(!shell.read_with(view, |shell, _| shell.usage.has_notice(&shell.lineups)));
+}
+
+#[gpui::test]
+async fn usage_switch_reacts_across_an_orb_frame(app: &mut TestAppContext) {
+    let (fixture, usage) = limited_fixtures();
+    let (runtime, _client, _shell, mut view) = open_lineups_with_usage(app, fixture, usage).await;
+    let view = &mut view;
+    click_across_an_orb_frame(&runtime, view, "usage-switch");
+    let _ = wait_for(&runtime, view, "lineup-active-0-two");
 }

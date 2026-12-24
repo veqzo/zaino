@@ -3,6 +3,7 @@ mod pack;
 mod start;
 use crate::model::ConnectionState;
 use crate::theme::ColorToken;
+use crate::ui::components::icon;
 use crate::ui::text_input::text_field;
 use gpui::prelude::FluentBuilder as _;
 use zaino_protocol::{HarnessKind, LineupDto};
@@ -13,6 +14,7 @@ pub(super) struct Draft {
     prompt_focus: Option<gpui::FocusHandle>,
     starting: bool,
     outcome: Option<Result<(), String>>,
+    visible: bool,
     pack: pack::Preview,
     role: String,
     lineup: String,
@@ -24,6 +26,28 @@ pub(super) struct Draft {
     workspace_option_focus: std::collections::BTreeMap<String, gpui::FocusHandle>,
     lineup_option_focus: std::collections::BTreeMap<String, gpui::FocusHandle>,
     menu: Option<Menu>,
+}
+
+impl Draft {
+    /// Drops a successful start notice when the page opens again.
+    pub(super) fn dismiss_started_notice(&mut self) {
+        if matches!(self.outcome, Some(Ok(()))) {
+            self.outcome = None;
+        }
+    }
+
+    /// Drops old status text when the developer edits the form.
+    pub(super) fn clear_status(&mut self) {
+        self.outcome = None;
+    }
+
+    /// Tracks page visibility so returning to the page clears only the success notice.
+    pub(super) fn set_page_visible(&mut self, visible: bool) {
+        if visible && !self.visible {
+            self.dismiss_started_notice();
+        }
+        self.visible = visible;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,6 +103,17 @@ fn roles(lineup: &LineupDto) -> Vec<&str> {
     roles
 }
 
+fn role_icon(role: &str) -> crate::assets::IconName {
+    use crate::assets::IconName;
+    match role.to_ascii_lowercase().as_str() {
+        "planner" => IconName::Planner,
+        "implementer" => IconName::Implementer,
+        "explorer" => IconName::Explorer,
+        "reviewer" => IconName::Reviewer,
+        _ => IconName::Role,
+    }
+}
+
 fn lineup_subtitle(lineup: &LineupDto, role: &str) -> String {
     let assignment = lineup
         .roles
@@ -101,6 +136,11 @@ fn lineup_subtitle(lineup: &LineupDto, role: &str) -> String {
 impl ZainoShell {
     pub(in crate::ui::shell) fn creating_session(&self) -> bool {
         self.workspace_shell.model.active() == Some(&Tab::NewSession)
+    }
+
+    /// Tracks whether the New session page is visible in the current route.
+    pub(in crate::ui::shell) fn set_new_session_page_visible(&mut self, visible: bool) {
+        self.workspace_shell.new_session.set_page_visible(visible);
     }
 
     fn active_lineup(&self) -> Option<&LineupDto> {
@@ -399,27 +439,15 @@ impl ZainoShell {
                         (workspace.id.clone(), workspace.name.clone(), daemon)
                     })
                     .collect();
-                let mut popover = div()
-                    .id("new-workspace-popover")
-                    .debug_selector(|| "new-workspace-popover".into())
-                    .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
-                        if shell.workspace_shell.new_session.menu == Some(Menu::Workspace) {
-                            shell.workspace_shell.new_session.menu = None;
-                            cx.notify();
-                        }
-                    }))
-                    .absolute()
-                    .left(unit(0.))
-                    .top(unit(34.))
-                    .w(unit(240.))
-                    .p(unit(5.))
+                let mut options = div()
+                    .id("new-workspace-options")
                     .flex()
                     .flex_col()
                     .gap(unit(1.));
                 for (id, name, daemon) in workspaces {
                     let option_selector = format!("choose-{id}");
                     let option_focus = self.option_focus(Menu::Workspace, &id, cx);
-                    popover = popover.child(
+                    options = options.child(
                         div()
                             .id(option_selector.clone())
                             .debug_selector(move || option_selector.clone())
@@ -438,6 +466,7 @@ impl ZainoShell {
                             .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                             .on_click(cx.listener(move |shell, _, window, cx| {
                                 shell.workspace_shell.new_session.menu = None;
+                                shell.workspace_shell.new_session.clear_status();
                                 let id = id.clone();
                                 let focus =
                                     shell.workspace_shell.new_session.workspace_focus.clone();
@@ -458,6 +487,26 @@ impl ZainoShell {
                             ),
                     );
                 }
+                let popover = div()
+                    .id("new-workspace-popover")
+                    .debug_selector(|| "new-workspace-popover".into())
+                    .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
+                        if shell.workspace_shell.new_session.menu == Some(Menu::Workspace) {
+                            shell.workspace_shell.new_session.menu = None;
+                            cx.notify();
+                        }
+                    }))
+                    .absolute()
+                    .left(unit(0.))
+                    .top(unit(34.))
+                    .w(unit(240.))
+                    .p(unit(5.))
+                    .flex()
+                    .flex_col()
+                    .child(crate::ui::scrollbar::scrolled(
+                        "new-workspace-options",
+                        options.max_h(unit(220.)).overflow_y_scroll(),
+                    ));
                 gpui::deferred(crate::ui::components::Popover(
                     "new-workspace-entry",
                     popover,
@@ -502,27 +551,15 @@ impl ZainoShell {
             };
             let lineup_popover = (active_menu == Some(Menu::Lineup)).then(|| {
                 let options = lineup_options;
-                let mut popover = div()
-                    .id("new-lineup-popover")
-                    .debug_selector(|| "new-lineup-popover".into())
-                    .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
-                        if shell.workspace_shell.new_session.menu == Some(Menu::Lineup) {
-                            shell.workspace_shell.new_session.menu = None;
-                            cx.notify();
-                        }
-                    }))
-                    .absolute()
-                    .right(unit(0.))
-                    .top(unit(34.))
-                    .w(unit(260.))
-                    .p(unit(5.))
+                let mut list = div()
+                    .id("new-lineup-options")
                     .flex()
                     .flex_col()
                     .gap(unit(1.));
                 for (id, name, subtitle) in options {
                     let option_selector = format!("activate-{id}");
                     let option_focus = self.option_focus(Menu::Lineup, &id, cx);
-                    popover = popover.child(
+                    list = list.child(
                         div()
                             .id(option_selector.clone())
                             .debug_selector(move || option_selector.clone())
@@ -538,6 +575,7 @@ impl ZainoShell {
                             .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                             .on_click(cx.listener(move |shell, _, window, cx| {
                                 shell.workspace_shell.new_session.menu = None;
+                                shell.workspace_shell.new_session.clear_status();
                                 let id = id.clone();
                                 let focus = shell.workspace_shell.new_session.lineup_focus.clone();
                                 shell.update_lineups(Some(id), cx);
@@ -561,6 +599,26 @@ impl ZainoShell {
                             ),
                     );
                 }
+                let popover = div()
+                    .id("new-lineup-popover")
+                    .debug_selector(|| "new-lineup-popover".into())
+                    .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
+                        if shell.workspace_shell.new_session.menu == Some(Menu::Lineup) {
+                            shell.workspace_shell.new_session.menu = None;
+                            cx.notify();
+                        }
+                    }))
+                    .absolute()
+                    .right(unit(0.))
+                    .top(unit(34.))
+                    .w(unit(260.))
+                    .p(unit(5.))
+                    .flex()
+                    .flex_col()
+                    .child(crate::ui::scrollbar::scrolled(
+                        "new-lineup-options",
+                        list.max_h(unit(220.)).overflow_y_scroll(),
+                    ));
                 gpui::deferred(crate::ui::components::Popover("new-lineup-entry", popover))
             });
             let context = div()
@@ -633,13 +691,8 @@ impl ZainoShell {
             for role in &role_names {
                 let role = role.as_str();
                 let selected = active_role == role;
-                let role_icon = match role.to_ascii_lowercase().as_str() {
-                    "planner" => Some(IconName::Planner),
-                    "implementer" => Some(IconName::Implementer),
-                    "explorer" => Some(IconName::Explorer),
-                    "reviewer" => Some(IconName::Reviewer),
-                    _ => None,
-                };
+                let icon_name = role_icon(role);
+                let icon_selector = format!("role-icon-{role}");
                 let mut label = role.to_owned();
                 if let Some(first) = label.get_mut(..1) {
                     first.make_ascii_uppercase();
@@ -669,9 +722,11 @@ impl ZainoShell {
                         .when(!selected, |pill| {
                             pill.hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                         })
-                        .when_some(role_icon, |pill, name| {
-                            pill.child(icon(name, style.icon).size(unit(14.)))
-                        })
+                        .child(
+                            icon(icon_name, style.icon)
+                                .debug_selector(move || icon_selector.clone())
+                                .size(unit(14.)),
+                        )
                         .child(label)
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             let draft = &mut shell.workspace_shell.new_session;
@@ -679,6 +734,7 @@ impl ZainoShell {
                                 draft.role.clone_from(&role);
                                 draft.model.clear();
                                 draft.menu = None;
+                                draft.clear_status();
                                 shell.sync_new_session(cx);
                                 cx.notify();
                             }
@@ -751,7 +807,9 @@ impl ZainoShell {
                     cx,
                     move |text, _, cx| {
                         drop(shell.update(cx, |shell, cx| {
-                            text.clone_into(&mut shell.workspace_shell.new_session.model);
+                            let draft = &mut shell.workspace_shell.new_session;
+                            text.clone_into(&mut draft.model);
+                            draft.clear_status();
                             cx.notify();
                         }));
                     },
@@ -789,10 +847,17 @@ impl ZainoShell {
                     Ok(()) => div()
                         .debug_selector(|| "session-started".into())
                         .child("Session started"),
-                    Err(message) => div()
-                        .debug_selector(|| "session-start-failed".into())
-                        .text_color(colors::DANGER.to_hsla())
-                        .child(message.clone()),
+                    Err(message) => {
+                        let selector = format!("new-session-error-{message}");
+                        div()
+                            .debug_selector(|| "session-start-failed".into())
+                            .text_color(colors::DANGER.to_hsla())
+                            .child(
+                                div()
+                                    .debug_selector(move || selector.clone())
+                                    .child(message.clone()),
+                            )
+                    }
                 });
         let starting = self.workspace_shell.new_session.starting.then(|| {
             div()
@@ -822,7 +887,8 @@ impl ZainoShell {
 
 #[cfg(test)]
 mod tests {
-    use super::{RolePillStyle, daemon_status_color, role_pill_style};
+    use super::{RolePillStyle, daemon_status_color, role_icon, role_pill_style};
+    use crate::assets::IconName;
     use crate::model::ConnectionState;
     use crate::theme::colors;
     use zaino_protocol::{DaemonCapabilities, InitializeResult, ProtocolVersion};
@@ -839,6 +905,16 @@ mod tests {
             capabilities: DaemonCapabilities::default(),
         });
         state
+    }
+
+    #[test]
+    fn roles_with_a_design_icon_keep_it_and_others_use_the_neutral_icon() {
+        assert_eq!(role_icon("planner"), IconName::Planner);
+        assert_eq!(role_icon("Implementer"), IconName::Implementer);
+        assert_eq!(role_icon("EXPLORER"), IconName::Explorer);
+        assert_eq!(role_icon("reviewer"), IconName::Reviewer);
+        assert_eq!(role_icon("Default"), IconName::Role);
+        assert_eq!(role_icon("asker"), IconName::Role);
     }
 
     #[test]

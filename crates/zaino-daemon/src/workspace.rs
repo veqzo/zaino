@@ -20,6 +20,7 @@ use zaino_protocol::WorkspaceDto;
 
 use crate::generate::atomic_write::write_bytes_atomic_nofollow;
 use crate::git::{GitError, WorkspaceGitAccess, run_workspace_git_raw};
+use crate::paths::{display_path, paths_lexically_equal};
 use crate::programs::ProgramTable;
 
 const WORKSPACE_GIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -399,7 +400,7 @@ impl WorkspaceManager {
             .lock()
             .map_err(|_| WorkspaceError::LockPoisoned)?;
 
-        if let Some(existing_id) = guard.by_path.get(&canonical).cloned()
+        if let Some(existing_id) = workspace_id_for_path(&guard, &canonical)
             && let Some(existing) = guard.by_id.get(&existing_id).cloned()
         {
             let mut updated = guard.clone();
@@ -430,7 +431,7 @@ impl WorkspaceManager {
                 self.persist(&updated)?;
                 *guard = updated;
             }
-            return Ok(existing);
+            return Ok(display_workspace(existing));
         }
 
         ensure_linked_worktree_confirmed(&guard, &verified, &canonical_str, confirmed_common_dir)?;
@@ -453,7 +454,7 @@ impl WorkspaceManager {
         updated.by_id.insert(id, dto.clone());
         self.persist(&updated)?;
         *guard = updated;
-        Ok(dto)
+        Ok(display_workspace(dto))
     }
 
     fn persist(&self, registry: &WorkspaceRegistry) -> Result<(), WorkspaceError> {
@@ -475,7 +476,12 @@ impl WorkspaceManager {
             .inner
             .lock()
             .map_err(|_| WorkspaceError::LockPoisoned)?;
-        Ok(guard.by_id.values().cloned().collect())
+        Ok(guard
+            .by_id
+            .values()
+            .cloned()
+            .map(display_workspace)
+            .collect())
     }
 
     /// Looks up a registered Workspace by ID.
@@ -488,6 +494,7 @@ impl WorkspaceManager {
             .by_id
             .get(id)
             .cloned()
+            .map(display_workspace)
             .ok_or_else(|| WorkspaceError::NotFound { id: id.to_owned() })
     }
 
@@ -548,7 +555,22 @@ fn matching_workspace_ref(
         })?;
     Some(zaino_protocol::MatchingWorkspaceRef {
         id: ws.id.clone(),
-        path: ws.path.clone(),
+        path: display_path(Path::new(&ws.path)),
+    })
+}
+
+/// Returns a copy of `workspace` whose path uses the shortened display form when valid.
+fn display_workspace(mut workspace: WorkspaceDto) -> WorkspaceDto {
+    workspace.path = display_path(Path::new(&workspace.path));
+    workspace
+}
+
+fn workspace_id_for_path(registry: &WorkspaceRegistry, path: &Path) -> Option<String> {
+    registry.by_path.get(path).cloned().or_else(|| {
+        registry
+            .by_path
+            .iter()
+            .find_map(|(stored, id)| paths_lexically_equal(stored, path).then(|| id.clone()))
     })
 }
 
@@ -591,6 +613,46 @@ fn now_epoch_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_workspace_shortens_only_the_visible_path() {
+        let dto = WorkspaceDto {
+            id: "ws-1".to_owned(),
+            path: r"\\?\C:\Users\ana\repo".to_owned(),
+            name: "repo".to_owned(),
+            branch: Some("main".to_owned()),
+            created_at_ms: 0,
+        };
+        let shown = display_workspace(dto.clone());
+        assert_eq!(shown.path, r"C:\Users\ana\repo");
+        assert_eq!(dto.path, r"\\?\C:\Users\ana\repo");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn finds_a_workspace_stored_with_the_verbatim_prefix() {
+        let stored = PathBuf::from(r"\\?\C:\Users\ana\repo");
+        let mut registry = WorkspaceRegistry::default();
+        registry.by_path.insert(stored.clone(), "ws-1".to_owned());
+        registry.by_id.insert(
+            "ws-1".to_owned(),
+            WorkspaceDto {
+                id: "ws-1".to_owned(),
+                path: stored.to_string_lossy().into_owned(),
+                name: "repo".to_owned(),
+                branch: None,
+                created_at_ms: 0,
+            },
+        );
+        assert_eq!(
+            workspace_id_for_path(&registry, Path::new(r"C:\Users\ana\repo")).as_deref(),
+            Some("ws-1")
+        );
+        assert_eq!(
+            registry.by_id["ws-1"].path,
+            stored.to_string_lossy().into_owned()
+        );
+    }
 
     #[test]
     fn resolve_reference_rejects_git_lexical_bypasses() -> std::io::Result<()> {

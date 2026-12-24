@@ -1,6 +1,4 @@
-#[path = "../../../tests/fixtures/screenshot_demo.rs"]
-mod demo;
-use super::{AgentConfigMode, NavRoute, SidebarItem, ZainoShell};
+use super::{AgentConfigMode, NavRoute, SidebarItem, ZainoShell, demo};
 use crate::model::settings::UiScale;
 use crate::ui::title_bar::TitleBarOs;
 use crate::{
@@ -13,7 +11,7 @@ use crate::{
     ui::views::skill_packages::DialogField,
 };
 use anyhow::Context as _;
-use gpui::{AppContext as _, HeadlessAppContext, px, size};
+use gpui::{AppContext as _, TestAppContext, TestBackgroundExecutorExt as _, px, size};
 use std::{
     path::Path,
     sync::Arc,
@@ -54,18 +52,20 @@ fn capture_client_views() -> anyhow::Result<()> {
     init.capabilities.usage = true;
     init.capabilities.supported_harnesses = zaino_protocol::HarnessKind::ALL.into();
     init.machine = Some("local".into());
-    let mut app = HeadlessAppContext::with_platform(
-        Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Figtree")),
-        Arc::new(ZainoAssets),
-        || {
+    let mut app = TestAppContext::builder()
+        .with_text_system(Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new(
+            "Figtree",
+        )))
+        .with_assets(Arc::new(ZainoAssets))
+        .with_renderer_factory(|| {
             gpui_platform::current_headless_renderer().context(if cfg!(target_os = "linux") {
                 "Headless capture requires a Vulkan driver (Mesa lavapipe or hardware)"
             } else {
                 "Headless capture requires Metal"
             })
-        },
-    );
-    app.allow_parking();
+        })
+        .build();
+    app.background_executor().allow_parking();
     // The headless window has system decorations. Draw the buttons as on Windows.
     app.update(|cx| cx.set_global(TitleBarOs::Windows));
     let fonts = register_bundled_fonts(app.text_system(), BundledFonts::embedded())?;
@@ -92,7 +92,7 @@ fn capture_client_views() -> anyhow::Result<()> {
     let remote_session_id = remote_session.session.id.clone();
     let remote_init = runtime.block_on(remote_client.initialize())?;
     let remote_fonts = fonts.clone();
-    let window = app.open_window(size(px(1280.), px(800.)), |_, cx| {
+    let window = app.open_headless_window(size(px(1280.), px(800.)), |_, cx| {
         cx.new(|cx| {
             let mut shell =
                 ZainoShell::new_with_client(runtime.clone(), fonts.clone(), client, init, cx);
@@ -109,10 +109,13 @@ fn capture_client_views() -> anyhow::Result<()> {
             shell
         })
     })?;
-    app.simulate_window_scale_factor_change(window.into(), 1.);
+    app.platform()
+        .window(window.into())
+        .context("the screenshot window is closed")?
+        .simulate_scale_factor_change(1.);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         if window.update(&mut app, |shell, _, _| {
             shell.workspace_shell.model.session(&session).is_some()
         })? {
@@ -129,11 +132,12 @@ fn capture_client_views() -> anyhow::Result<()> {
         // Tokio resolves mock RPCs outside GPUI's simulated clock.
         let until = Instant::now() + Duration::from_millis(300);
         while Instant::now() < until {
-            app.run_until_parked();
+            app.run_until_parked_with_frame();
             runtime.block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
         }
-        app.run_until_parked();
-        app.advance_clock(Duration::from_millis(220));
+        app.run_until_parked_with_frame();
+        app.background_executor()
+            .advance_clock(Duration::from_millis(220));
         window.update(&mut app, |shell, window, cx| {
             if shell.state.route == NavRoute::Lineups {
                 shell.ui_toast = None;
@@ -149,10 +153,21 @@ fn capture_client_views() -> anyhow::Result<()> {
             window.refresh();
             cx.notify();
         })?;
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         let image = app
             .capture_screenshot(window.into())
             .context("cannot render Client")?;
+        let size = image.size();
+        let mut pixels = image.into_bytes();
+        // GPUI returns BGRA. PNG stores RGBA.
+        pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|pixel| pixel.swap(0, 2));
+        let image =
+            image::RgbaImage::from_raw(size.width.0.try_into()?, size.height.0.try_into()?, pixels)
+                .context("the screenshot buffer does not match its size")?;
         assert_eq!(image.dimensions(), (1280, 800));
         image.save(output.join(format!("{name}.png")))?;
         Ok(())

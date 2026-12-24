@@ -1,3 +1,4 @@
+use crate::ui::test_frames::DrawnBounds as _;
 use std::sync::Arc;
 
 use gpui::{
@@ -22,7 +23,7 @@ async fn open(
     app: &mut TestAppContext,
     os: TitleBarOs,
     decorations: Decorations,
-) -> anyhow::Result<(AnyWindowHandle, &mut VisualTestContext)> {
+) -> anyhow::Result<(AnyWindowHandle, VisualTestContext)> {
     let runtime = Arc::new(
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -31,23 +32,27 @@ async fn open(
     let client = Arc::new(MockDaemonClient::new());
     let init = client.initialize().await?;
     app.update(|cx| cx.set_global(os));
-    let (_, view) = app.add_window_view(|_, cx| {
+    let (_, mut view) = app.add_window_view(|_, cx| {
         let fonts = FontFamilies {
             ui: ".SystemUIFont".into(),
             mono: ".SystemUIFont".into(),
         };
         ZainoShell::new_with_client(runtime, fonts, client, init, cx)
     });
+    let view = &mut view;
     let window = view.update(|window, _| window.window_handle());
     view.cx
-        .simulate_window_decorations_change(window, decorations);
+        .platform()
+        .window(window)
+        .ok_or_else(|| anyhow::anyhow!("the test window is closed"))?
+        .simulate_decorations_change(decorations);
     view.update(|window, _| window.refresh());
-    view.run_until_parked();
-    Ok((window, view))
+    view.run_until_parked_with_frame();
+    Ok((window, view.clone()))
 }
 
 fn bounds(view: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
-    let found = view.debug_bounds(selector);
+    let found = view.drawn_bounds(selector);
     assert!(found.is_some(), "missing {selector}");
     found.unwrap_or_default()
 }
@@ -58,9 +63,10 @@ fn width(view: &mut VisualTestContext) -> Pixels {
 
 #[gpui::test]
 async fn linux_client_decorations_put_window_buttons_at_the_top_right(app: &mut TestAppContext) {
-    let (_, view) = open(app, TitleBarOs::Linux, client_decorations())
+    let (_, mut view) = open(app, TitleBarOs::Linux, client_decorations())
         .await
         .unwrap();
+    let view = &mut view;
     let [minimize, maximize, close] = BUTTONS.map(|button| bounds(view, button));
     assert_eq!(close.top(), px(0.0));
     assert_eq!(close.right(), width(view));
@@ -72,22 +78,24 @@ async fn linux_client_decorations_put_window_buttons_at_the_top_right(app: &mut 
 
 #[gpui::test]
 async fn a_desktop_that_forces_its_own_bar_gets_no_second_bar(app: &mut TestAppContext) {
-    let (_, view) = open(app, TitleBarOs::Linux, Decorations::Server)
+    let (_, mut view) = open(app, TitleBarOs::Linux, Decorations::Server)
         .await
         .unwrap();
+    let view = &mut view;
     for button in BUTTONS {
-        assert!(view.debug_bounds(button).is_none(), "{button}");
+        assert!(view.drawn_bounds(button).is_none(), "{button}");
     }
     assert_eq!(bounds(view, "main-panel").top(), px(8.0));
 }
 
 #[gpui::test]
 async fn macos_keeps_traffic_lights_clear_of_content(app: &mut TestAppContext) {
-    let (_, view) = open(app, TitleBarOs::Macos, Decorations::Server)
+    let (_, mut view) = open(app, TitleBarOs::Macos, Decorations::Server)
         .await
         .unwrap();
+    let view = &mut view;
     for button in BUTTONS {
-        assert!(view.debug_bounds(button).is_none(), "{button}");
+        assert!(view.drawn_bounds(button).is_none(), "{button}");
     }
     assert!(bounds(view, "sidebar-brand").top() >= px(40.0));
     assert_eq!(bounds(view, "main-panel").top(), px(8.0));
@@ -95,14 +103,15 @@ async fn macos_keeps_traffic_lights_clear_of_content(app: &mut TestAppContext) {
 
 #[gpui::test]
 async fn window_buttons_follow_the_ui_scale(app: &mut TestAppContext) {
-    let (_, view) = open(app, TitleBarOs::Windows, Decorations::Server)
+    let (_, mut view) = open(app, TitleBarOs::Windows, Decorations::Server)
         .await
         .unwrap();
+    let view = &mut view;
     view.update(|window, _| {
         window.set_rem_size(px(24.0));
         window.refresh();
     });
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     assert_eq!(
         bounds(view, "window-close").size,
         gpui::size(px(69.0), px(48.0))
@@ -114,18 +123,13 @@ const DRAG_AREAS: [&str; 3] = ["title-drag-strip", "title-drag-sidebar", "title-
 fn click(view: &mut VisualTestContext, selector: &'static str) {
     let center = bounds(view, selector).center();
     view.simulate_click(center, Modifiers::default());
+    // The click can close the window.
+    view.cx.run_until_parked_with_frame();
 }
 
 fn press_enter(view: &mut VisualTestContext) {
     view.simulate_keystrokes("enter");
-    view.update(|window, cx| {
-        let keystroke = gpui::Keystroke::parse("enter").unwrap_or_default();
-        window.dispatch_event(
-            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
-            cx,
-        );
-    });
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
 }
 
 fn open_windows(view: &mut VisualTestContext) -> usize {
@@ -154,13 +158,14 @@ fn drag(view: &mut VisualTestContext, selector: &'static str) {
 
 #[gpui::test]
 async fn close_button_closes_the_window_and_starts_the_quit_flow(app: &mut TestAppContext) {
-    let (window, view) = open(app, TitleBarOs::Linux, client_decorations())
+    let (window, mut view) = open(app, TitleBarOs::Linux, client_decorations())
         .await
         .unwrap();
+    let view = &mut view;
     let shell = window.downcast::<ZainoShell>().unwrap().root(view).unwrap();
     view.cx.update(|cx| ZainoShell::register_quit(&shell, cx));
     click(view, "window-close");
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     assert_eq!(open_windows(view), 0);
     assert!(view.cx.update(|cx| shell.read(cx).quitting));
 }
@@ -169,11 +174,12 @@ async fn close_button_closes_the_window_and_starts_the_quit_flow(app: &mut TestA
 async fn windows_leaves_the_mouse_to_the_platform_and_serves_the_keyboard(
     app: &mut TestAppContext,
 ) {
-    let (_, view) = open(app, TitleBarOs::Windows, Decorations::Server)
+    let (_, mut view) = open(app, TitleBarOs::Windows, Decorations::Server)
         .await
         .unwrap();
+    let view = &mut view;
     click(view, "window-close");
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     assert_eq!(open_windows(view), 1);
 
     // The click focused the close button. Leave it and come back with the keyboard.
@@ -184,9 +190,10 @@ async fn windows_leaves_the_mouse_to_the_platform_and_serves_the_keyboard(
 
 #[gpui::test]
 async fn drag_areas_cover_only_free_space(app: &mut TestAppContext) {
-    let (_, view) = open(app, TitleBarOs::Linux, client_decorations())
+    let (_, mut view) = open(app, TitleBarOs::Linux, client_decorations())
         .await
         .unwrap();
+    let view = &mut view;
     let [strip, sidebar, tabs] = DRAG_AREAS.map(|area| bounds(view, area));
     assert_eq!(strip.top(), px(0.0));
     assert_eq!(strip.right(), bounds(view, "window-minimize").left());
@@ -197,49 +204,65 @@ async fn drag_areas_cover_only_free_space(app: &mut TestAppContext) {
 
 #[gpui::test]
 async fn system_decorations_get_no_drag_area(app: &mut TestAppContext) {
-    let (_, view) = open(app, TitleBarOs::Linux, Decorations::Server)
+    let (_, mut view) = open(app, TitleBarOs::Linux, Decorations::Server)
         .await
         .unwrap();
+    let view = &mut view;
     for area in DRAG_AREAS {
-        assert!(view.debug_bounds(area).is_none(), "{area}");
+        assert!(view.drawn_bounds(area).is_none(), "{area}");
     }
 }
 
 #[gpui::test]
 async fn windows_moves_and_maximizes_without_client_requests(app: &mut TestAppContext) {
-    let (_, view) = open(app, TitleBarOs::Windows, Decorations::Server)
+    let (_, mut view) = open(app, TitleBarOs::Windows, Decorations::Server)
         .await
         .unwrap();
+    let view = &mut view;
     drag(view, "title-drag-strip");
     double_click(view, "title-drag-strip");
+    assert_eq!(moves(view), 0);
+    assert!(!maximized(view));
 }
 
-// The test window implements neither request, so its panic proves the Client made it.
+/// Window moves the Client asked the platform for.
+fn moves(view: &mut VisualTestContext) -> usize {
+    view.platform_window().window_move_count()
+}
+
+fn maximized(view: &mut VisualTestContext) -> bool {
+    view.update(|window, _| window.is_maximized())
+}
+
 #[gpui::test]
-#[should_panic(expected = "not implemented")]
 async fn dragging_a_free_area_moves_the_window_on_linux(app: &mut TestAppContext) {
-    let (_, view) = open(app, TitleBarOs::Linux, client_decorations())
+    let (_, mut view) = open(app, TitleBarOs::Linux, client_decorations())
         .await
         .unwrap();
+    let view = &mut view;
     drag(view, "title-drag-sidebar");
+    assert_eq!(moves(view), 1);
 }
 
 #[gpui::test]
-#[should_panic(expected = "not implemented")]
 async fn double_click_on_a_free_area_maximizes_on_linux(app: &mut TestAppContext) {
-    let (_, view) = open(app, TitleBarOs::Linux, client_decorations())
+    let (_, mut view) = open(app, TitleBarOs::Linux, client_decorations())
         .await
         .unwrap();
+    let view = &mut view;
+    assert!(!maximized(view));
     double_click(view, "title-drag-tabs");
+    assert!(maximized(view));
 }
 
 #[gpui::test]
-#[should_panic(expected = "not implemented")]
 async fn dragging_a_free_area_moves_the_window_on_macos(app: &mut TestAppContext) {
-    let (_, view) = open(app, TitleBarOs::Macos, Decorations::Server)
+    let (_, mut view) = open(app, TitleBarOs::Macos, Decorations::Server)
         .await
         .unwrap();
+    let view = &mut view;
     drag(view, "title-drag-tabs");
+    assert_eq!(moves(view), 1);
 }
 
 const RESIZE_EDGES: [&str; 8] = [
@@ -255,9 +278,10 @@ const RESIZE_EDGES: [&str; 8] = [
 
 #[gpui::test]
 async fn linux_client_decorations_can_be_resized_at_every_edge(app: &mut TestAppContext) {
-    let (_, view) = open(app, TitleBarOs::Linux, client_decorations())
+    let (_, mut view) = open(app, TitleBarOs::Linux, client_decorations())
         .await
         .unwrap();
+    let view = &mut view;
     let [top, bottom, left, right, ..] = RESIZE_EDGES.map(|edge| bounds(view, edge));
     let viewport = view.update(|window, _| window.viewport_size());
     assert_eq!(top.top(), px(0.0));
@@ -271,11 +295,12 @@ async fn linux_client_decorations_can_be_resized_at_every_edge(app: &mut TestApp
 
 #[gpui::test]
 async fn native_borders_get_no_client_resize_edges(app: &mut TestAppContext) {
-    let (_, view) = open(app, TitleBarOs::Windows, Decorations::Server)
+    let (_, mut view) = open(app, TitleBarOs::Windows, Decorations::Server)
         .await
         .unwrap();
+    let view = &mut view;
     for edge in RESIZE_EDGES {
-        assert!(view.debug_bounds(edge).is_none(), "{edge}");
+        assert!(view.drawn_bounds(edge).is_none(), "{edge}");
     }
 }
 
@@ -319,13 +344,14 @@ fn the_native_window_hands_its_title_bar_to_the_client() {
 
 #[gpui::test]
 async fn full_screen_drops_the_bar_and_the_traffic_light_inset(app: &mut TestAppContext) {
-    let (_, view) = open(app, TitleBarOs::Macos, Decorations::Server)
+    let (_, mut view) = open(app, TitleBarOs::Macos, Decorations::Server)
         .await
         .unwrap();
+    let view = &mut view;
     view.update(|window, _| window.toggle_fullscreen());
     view.update(|window, _| window.refresh());
-    view.run_until_parked();
-    assert!(view.debug_bounds("title-drag-sidebar").is_none());
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds("title-drag-sidebar").is_none());
     assert!(bounds(view, "sidebar-brand").top() < px(28.0));
 }
 
@@ -339,24 +365,26 @@ fn the_window_button_icons_are_served() {
 
 #[gpui::test]
 async fn window_buttons_stay_usable_above_an_overlay(app: &mut TestAppContext) {
-    let (_, view) = open(app, TitleBarOs::Linux, client_decorations())
+    let (_, mut view) = open(app, TitleBarOs::Linux, client_decorations())
         .await
         .unwrap();
+    let view = &mut view;
     click(view, "nav-skill-packages");
     click(view, "packages-add");
     bounds(view, "add-package-title");
     click(view, "window-close");
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     assert_eq!(open_windows(view), 0);
 }
 
 #[gpui::test]
-#[should_panic(expected = "not implemented")]
 async fn the_strip_still_moves_the_window_above_a_dialog(app: &mut TestAppContext) {
-    let (_, view) = open(app, TitleBarOs::Linux, client_decorations())
+    let (_, mut view) = open(app, TitleBarOs::Linux, client_decorations())
         .await
         .unwrap();
+    let view = &mut view;
     click(view, "nav-skill-packages");
     click(view, "packages-add");
     drag(view, "title-drag-strip");
+    assert_eq!(moves(view), 1);
 }

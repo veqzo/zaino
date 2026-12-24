@@ -58,6 +58,7 @@ impl ScrollSource {
 pub(crate) struct Scrollbars {
     name: SharedString,
     content: Content,
+    right_gutter: bool,
 }
 
 enum Content {
@@ -70,6 +71,7 @@ pub(crate) fn scrolled(name: impl Into<SharedString>, area: Stateful<gpui::Div>)
     Scrollbars {
         name: name.into(),
         content: Content::Own(area),
+        right_gutter: false,
     }
 }
 
@@ -82,6 +84,17 @@ pub(crate) fn scrollbars_for(
     Scrollbars {
         name: name.into(),
         content: Content::Tracked(source, area.into_any_element()),
+        right_gutter: false,
+    }
+}
+
+impl Scrollbars {
+    /// Draws the vertical thumb just outside the right edge, clear of the content.
+    ///
+    /// Use it on a centred column whose cards reach both edges of the scroll viewport.
+    pub(crate) fn in_right_gutter(mut self) -> Self {
+        self.right_gutter = true;
+        self
     }
 }
 
@@ -103,6 +116,7 @@ impl RenderOnce for Scrollbars {
             name: self.name,
             source,
             child,
+            right_gutter: self.right_gutter,
         }
     }
 }
@@ -111,6 +125,7 @@ struct Overlay {
     name: SharedString,
     source: ScrollSource,
     child: AnyElement,
+    right_gutter: bool,
 }
 
 impl Overlay {
@@ -143,6 +158,11 @@ impl Overlay {
                     point(view.left() + along, view.bottom() - across),
                     size(px(long), px(width)),
                 )
+            } else if self.right_gutter {
+                (
+                    point(view.right() + px(inset), view.top() + along),
+                    size(px(width), px(long)),
+                )
             } else {
                 (
                     point(view.right() - across, view.top() + along),
@@ -166,6 +186,18 @@ impl Overlay {
             thumbs.push(element);
         }
         thumbs
+    }
+}
+
+impl Overlay {
+    fn scroll_to_focused(&self, window: &Window) -> bool {
+        let ScrollSource::Handle(handle) = &self.source else {
+            return false;
+        };
+        let Some(bounds) = super::focus_scroll::focused_bounds(&self.name) else {
+            return false;
+        };
+        scroll_into_view(handle, bounds, window.rem_size())
     }
 }
 
@@ -200,8 +232,16 @@ impl Element for Overlay {
         window: &mut Window,
         cx: &mut App,
     ) -> Vec<AnyElement> {
+        super::focus_scroll::push_scroll(self.name.clone());
         // The child measures its content first, so the thumbs match this frame.
         self.child.prepaint(window, cx);
+        super::focus_scroll::pop_scroll();
+        // A focused keyboard control moves the scroll offset for the next frame so its
+        // hitboxes and painted bounds keep using the same offset.
+        if self.scroll_to_focused(window) {
+            super::focus_scroll::request_scroll();
+            window.defer(cx, |window, _| window.refresh());
+        }
         self.thumbs(window, cx)
     }
 
@@ -220,6 +260,38 @@ impl Element for Overlay {
             thumb.paint(window, cx);
         }
     }
+}
+
+fn scroll_into_view(handle: &ScrollHandle, requested: Bounds<Pixels>, rem: Pixels) -> bool {
+    let view = handle.bounds();
+    let offset = handle.offset();
+    let max = handle.max_offset();
+    let margin = unit(8.0).to_pixels(rem);
+    let mut target = offset;
+    // A control that is nearly as large as the view gets a smaller margin, so all of it shows.
+    let room = |free: Pixels| margin.min((free / 2.0).max(px(0.0)));
+    let margin_y = room(view.size.height - requested.size.height);
+    if requested.top() < view.top() + margin_y {
+        target.y += view.top() + margin_y - requested.top();
+    } else if requested.size.height <= view.size.height
+        && requested.bottom() > view.bottom() - margin_y
+    {
+        target.y -= requested.bottom() - (view.bottom() - margin_y);
+    }
+    let margin_x = room(view.size.width - requested.size.width);
+    if requested.left() < view.left() + margin_x {
+        target.x += view.left() + margin_x - requested.left();
+    } else if requested.size.width <= view.size.width && requested.right() > view.right() - margin_x
+    {
+        target.x -= requested.right() - (view.right() - margin_x);
+    }
+    target.x = target.x.clamp(-max.x, px(0.0));
+    target.y = target.y.clamp(-max.y, px(0.0));
+    if target == offset {
+        return false;
+    }
+    handle.set_offset(target);
+    true
 }
 
 /// The vertical thumb of a view that scrolls itself and paints it by hand.

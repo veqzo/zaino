@@ -739,6 +739,7 @@ impl SessionManager {
             }
             out.push(guard.presented());
         }
+        out.sort_by(|a, b| compare_session_ids(&a.id, &b.id));
         Ok(out)
     }
 
@@ -896,11 +897,17 @@ impl SessionManager {
                         let seq = guard.dto.latest_seq + 1;
                         guard.pending_results.push_back(seq);
                     }
-                    record_and_emit(
-                        &mut guard,
-                        &notifications,
-                        SessionEventKind::TurnCompleted { stop_reason },
-                    );
+                    let completed = SessionEventKind::TurnCompleted { stop_reason };
+                    let progress_changed = progress::reduce(&mut guard.dto.progress, &completed);
+                    record_and_emit(&mut guard, &notifications, completed);
+                    if progress_changed {
+                        let progress = guard.dto.progress.clone().unwrap_or_default();
+                        record_and_emit(
+                            &mut guard,
+                            &notifications,
+                            SessionEventKind::ProgressChanged { progress },
+                        );
+                    }
                     set_state(
                         &mut guard,
                         &notifications,
@@ -2094,6 +2101,23 @@ fn set_state(
     );
 }
 
+fn compare_session_ids(a: &str, b: &str) -> std::cmp::Ordering {
+    session_id_number(a)
+        .cmp(&session_id_number(b))
+        .then_with(|| a.cmp(b))
+}
+
+/// Returns the trailing decimal number of a Session ID, if it has one.
+fn session_id_number(id: &str) -> Option<u64> {
+    let start = id
+        .rfind(|ch: char| !ch.is_ascii_digit())
+        .map_or(0, |i| i + 1);
+    if start == id.len() {
+        return None;
+    }
+    id[start..].parse().ok()
+}
+
 fn record_and_emit(record: &mut SessionRecord, notifications: &Notifier, event: SessionEventKind) {
     record.dto.latest_seq += 1;
     let now = now_epoch_ms();
@@ -2139,4 +2163,16 @@ fn warn_session(record: &mut SessionRecord, notifications: &Notifier, message: &
             update: serde_json::json!({"sessionUpdate":"warning","message":message}),
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_ids_compare_by_number_with_stable_non_numeric_order() {
+        let mut ids = ["sess-10", "zeta", "sess-2", "alpha", "sess-1"];
+        ids.sort_by(|a, b| compare_session_ids(a, b));
+        assert_eq!(ids, ["alpha", "zeta", "sess-1", "sess-2", "sess-10"]);
+    }
 }

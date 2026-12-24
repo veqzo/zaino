@@ -2,6 +2,55 @@ use super::*;
 use crate::ui::text_input::composer_field_with_placeholder;
 use zaino_protocol::{SessionCreateParams, SessionPromptParams};
 
+/// Label used when an older Daemon does not report the resolved policy.
+fn fallback_policy_id(role: &str) -> &'static str {
+    match role.to_ascii_lowercase().as_str() {
+        "reviewer" | "explorer" => "readonly-audit",
+        _ => "standard-dev",
+    }
+}
+
+fn model_from_error(error: &str) -> Option<&str> {
+    let marker = "model `";
+    let start = error.find(marker)? + marker.len();
+    let rest = &error[start..];
+    let end = rest.find('`')?;
+    (!rest[..end].is_empty()).then(|| &rest[..end])
+}
+
+/// True only when the Harness rejected the model. A timeout or a crash during the same
+/// call says nothing about the model.
+fn is_unavailable_model_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    // The quoted method and `failed` are the Daemon's form of an RPC rejection.
+    lower.contains("did not advertise model")
+        || lower.contains("did not select model")
+        || lower.contains("`session/set_model` failed (")
+        || lower.contains("`session/set_config_option` failed (")
+}
+
+/// Explains an unavailable model with the model name and the developer's next step.
+fn explain_start_error(error: String, model: Option<&str>, overridden: bool) -> String {
+    if error.starts_with("Session created. First message failed.")
+        || !is_unavailable_model_error(&error)
+    {
+        return error;
+    }
+    let model = model_from_error(&error)
+        .or(model)
+        .unwrap_or("the selected model")
+        .to_owned();
+    if overridden {
+        format!(
+            "Model `{model}` is not available. Choose another model, or clear the model field to use the Lineup default."
+        )
+    } else {
+        format!(
+            "Model `{model}` is not available. Choose another model or update the active Lineup."
+        )
+    }
+}
+
 impl ZainoShell {
     pub(super) fn new_composer(
         &self,
@@ -32,7 +81,7 @@ impl ZainoShell {
                 drop(change.update(cx, |shell, cx| {
                     let draft = &mut shell.workspace_shell.new_session;
                     text.clone_into(&mut draft.prompt);
-                    draft.outcome = None;
+                    draft.clear_status();
                     cx.notify();
                 }));
             },
@@ -40,9 +89,10 @@ impl ZainoShell {
                 drop(submit.update(cx, Self::start_session));
             },
         );
-        let policy = match draft.role.to_ascii_lowercase().as_str() {
-            "reviewer" | "explorer" => "readonly-audit",
-            _ => "standard-dev",
+        let policy = match draft.pack.policy_id() {
+            Some(policy) => policy.to_owned(),
+            None if draft.pack.is_loading() => "…".to_owned(),
+            None => fallback_policy_id(&draft.role).to_owned(),
         };
         let enabled = !draft.prompt.trim().is_empty() && !draft.starting && !self.lineups.busy();
         let pixels = |n: f32| unit(n).to_pixels(window.rem_size());
@@ -69,6 +119,7 @@ impl ZainoShell {
             .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
             .on_click(cx.listener(|shell, _, window, cx| {
                 let draft = &mut shell.workspace_shell.new_session;
+                draft.clear_status();
                 if !draft.prompt.is_empty() {
                     draft.prompt.push(' ');
                 }
@@ -139,7 +190,14 @@ impl ZainoShell {
                             .px(unit(6.))
                             .text_size(unit(12.))
                             .text_color(colors::TEXT_MUTED.to_hsla())
-                            .child(policy),
+                            .child(
+                                div()
+                                    .debug_selector({
+                                        let selector = format!("new-policy-{policy}");
+                                        move || selector.clone()
+                                    })
+                                    .child(policy),
+                            ),
                     )
                     .child(div().flex_1())
                     .child(start),
@@ -160,11 +218,15 @@ impl ZainoShell {
         let Some(assignment) = self.active_lineup().and_then(|l| l.roles.get(&draft.role)) else {
             return;
         };
+        let overridden = !draft.model.trim().is_empty();
+        let model = overridden
+            .then(|| draft.model.trim().to_owned())
+            .or_else(|| assignment.model.clone());
         let params = SessionCreateParams {
             workspace_id: workspace.to_owned(),
             role: Some(draft.role.clone()),
             harness: assignment.harness.clone(),
-            model: (!draft.model.trim().is_empty()).then(|| draft.model.trim().to_owned()),
+            model: overridden.then(|| draft.model.trim().to_owned()),
             title: None,
         };
         let text = draft.prompt.clone();
@@ -193,15 +255,52 @@ impl ZainoShell {
             drop(this.update(cx, |shell, cx| {
                 let draft = &mut shell.workspace_shell.new_session;
                 draft.starting = false;
-                draft.outcome = Some(result.map(|sent| {
-                    if draft.prompt == sent {
-                        draft.prompt.clear();
-                        draft.model.clear();
-                    }
-                }));
+                draft.outcome = Some(
+                    result
+                        .map(|sent| {
+                            if draft.prompt == sent {
+                                draft.prompt.clear();
+                                draft.model.clear();
+                            }
+                        })
+                        .map_err(|error| {
+                            tracing::warn!(error = %error, "failed to start Session");
+                            explain_start_error(error, model.as_deref(), overridden)
+                        }),
+                );
                 cx.notify();
             }));
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::explain_start_error;
+
+    #[test]
+    fn only_a_rejected_model_is_explained() {
+        let explain = |error: &str| explain_start_error(error.to_owned(), Some("large"), false);
+        for rejected in [
+            "invalid ACP `session/new` response: Harness did not advertise model `large`",
+            "invalid ACP `session/set_model` response: Harness did not select model `large`",
+            "ACP `session/set_model` failed (-32602): invalid params",
+            "ACP `session/set_config_option` failed (-32603): no such value",
+        ] {
+            assert!(
+                explain(rejected).starts_with("Model `large` is not available."),
+                "{rejected}"
+            );
+        }
+        for other in [
+            "ACP `session/set_model` timed out after 30s",
+            "ACP agent closed before responding to `session/set_model`",
+            "ACP `session/set_config_option` timed out after 30s",
+            "ACP agent closed before responding to `session/set_config_option`",
+            "failed to spawn ACP agent `model-server`: program not available",
+        ] {
+            assert_eq!(explain(other), other);
+        }
     }
 }

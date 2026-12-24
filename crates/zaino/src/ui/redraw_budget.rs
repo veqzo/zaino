@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-use gpui::{VisualTestContext, Window};
+use gpui::{TestBackgroundExecutorExt as _, VisualTestContext};
 
 /// A Client area whose renders are counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -158,7 +158,7 @@ impl fmt::Display for Measurement {
 /// Measures renders per view and requested frames for `duration` on the test clock.
 ///
 /// Each step advances the test clock by one [`FRAME`], delivers the queued
-/// frame callbacks, and runs pending foreground work. When `runtime` is given,
+/// frame callbacks, runs pending foreground work and draws at most one frame. When `runtime` is given,
 /// it is yielded once per step so async Daemon work can reach the shell the
 /// way it does while the Client runs.
 pub(crate) fn measure(
@@ -181,14 +181,16 @@ pub(crate) fn measure_with(
     let mut frame_requests = 0;
     let steps = duration.as_nanos().div_ceil(FRAME.as_nanos());
     for _ in 0..steps {
-        view.background_executor.advance_clock(FRAME);
+        view.background_executor().advance_clock(FRAME);
         on_step(view);
-        frame_requests += view.update(Window::simulate_next_frame);
+        frame_requests += view.update(gpui::Window::run_next_frame_callbacks);
         view.run_until_parked();
         if let Some(runtime) = runtime {
             runtime.block_on(async { tokio::task::yield_now().await });
             view.run_until_parked();
         }
+        // One display frame per step, as on a screen.
+        view.run_frame();
     }
     Measurement {
         renders: snapshot(),

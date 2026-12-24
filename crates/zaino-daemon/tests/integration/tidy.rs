@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,25 @@ const DEPENDENCY_DIRECTIONS: [(&str, &[&str]); 5] = [
     (
         "zaino-daemon",
         &["zaino-protocol", "zaino-config", "zaino-harness"],
+    ),
+];
+
+// GPUI comes from the official repository at one commit, not from crates.io.
+// Reason: the Client needs frames on demand on Windows (upstream #757) and frame
+// records for nested cached views (upstream #648). No release has both.
+// Way back: when a crates.io release has both, pin that exact version, then delete
+// this rule's Git constants and the `[sources]` entries in deny.toml.
+const GPUI_REPOSITORY: &str = "https://github.com/zed-industries/gpui";
+const GPUI_REVISION: &str = "c267f389bcaee615f712d2dfcd9c6154471852d7";
+// The Git dependencies of that commit which reach Cargo.lock. Each is pinned upstream.
+const GPUI_GIT_DEPENDENCIES: [(&str, &str); 2] = [
+    (
+        "https://github.com/Veykril/async-task",
+        "e91a66cfe9fbdbebe189d86a30d7957cececdc71",
+    ),
+    (
+        "https://github.com/zed-industries/font-kit",
+        "94b0f28166665e8fd2f53ff6d268a14955c82269",
     ),
 ];
 
@@ -163,7 +183,7 @@ fn workspace_manifests_respect_architecture() -> anyhow::Result<()> {
 
 fn external_dependency_allowed(name: &str, kind: &str, package: &str) -> bool {
     match package {
-        "gpui" | "gpui_platform" => name == "zaino",
+        "gpui" | "gpui_platform" | "gpui_renderer_wgpu" => name == "zaino",
         "tokio" | "tokio-util" | "tokio-tungstenite" if kind == "dependencies" => {
             matches!(name, "zaino" | "zaino-daemon")
         }
@@ -173,7 +193,7 @@ fn external_dependency_allowed(name: &str, kind: &str, package: &str) -> bool {
 
 #[test]
 fn desktop_and_runtime_dependencies_stay_at_the_edges() {
-    for package in ["gpui", "gpui_platform"] {
+    for package in ["gpui", "gpui_platform", "gpui_renderer_wgpu"] {
         assert!(external_dependency_allowed(
             "zaino",
             "dependencies",
@@ -198,6 +218,67 @@ fn desktop_and_runtime_dependencies_stay_at_the_edges() {
             ));
         }
     }
+}
+
+#[test]
+fn gpui_comes_from_one_commit_of_the_official_repository() -> anyhow::Result<()> {
+    let root = workspace_root();
+    let workspace = read_manifest(root)?;
+    let client = read_manifest(&root.join("crates/zaino"))?;
+    let mut declarations = vec![
+        &workspace["workspace"]["dependencies"]["gpui"],
+        &workspace["workspace"]["dependencies"]["gpui_platform"],
+    ];
+    let targets = client["target"].as_table().context("Client targets")?;
+    declarations.extend(
+        targets
+            .values()
+            .filter_map(|target| target.get("dev-dependencies")?.get("gpui_renderer_wgpu")),
+    );
+    assert_eq!(declarations.len(), 3, "declare each GPUI crate once");
+    for declaration in declarations {
+        assert_eq!(
+            declaration.get("git").and_then(Value::as_str),
+            Some(GPUI_REPOSITORY)
+        );
+        assert_eq!(
+            declaration.get("rev").and_then(Value::as_str),
+            Some(GPUI_REVISION)
+        );
+    }
+
+    let expected = std::iter::once((GPUI_REPOSITORY, GPUI_REVISION))
+        .chain(GPUI_GIT_DEPENDENCIES)
+        .map(|(url, rev)| format!("git+{url}?rev={rev}#{rev}"))
+        .collect::<BTreeSet<_>>();
+    let lock: Value = toml::from_str(&fs::read_to_string(root.join("Cargo.lock"))?)?;
+    let locked = lock["package"]
+        .as_array()
+        .context("locked packages")?
+        .iter()
+        .filter_map(|package| package.get("source")?.as_str())
+        .filter(|source| source.starts_with("git+"))
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(locked, expected, "Cargo.lock Git sources");
+
+    let deny: Value = toml::from_str(&fs::read_to_string(root.join("deny.toml"))?)?;
+    let sources = &deny["sources"];
+    assert_eq!(sources["unknown-git"].as_str(), Some("deny"));
+    assert_eq!(sources["unknown-registry"].as_str(), Some("deny"));
+    assert_eq!(sources["required-git-spec"].as_str(), Some("rev"));
+    assert!(sources.get("allow-org").is_none());
+    let allowed = sources["allow-git"]
+        .as_array()
+        .context("allowed Git sources")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<BTreeSet<_>>();
+    let repositories = std::iter::once(GPUI_REPOSITORY)
+        .chain(GPUI_GIT_DEPENDENCIES.map(|(url, _)| url))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(allowed, repositories, "deny.toml Git sources");
+    Ok(())
 }
 
 fn check_source(path: &Path, src: &str, violations: &mut Vec<String>) {

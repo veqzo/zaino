@@ -562,6 +562,70 @@ fn claude_project_discovery_resolves_at_imports_and_flags_home_leak() {
 }
 
 #[test]
+fn effective_project_paths_have_no_windows_verbatim_prefix() {
+    let tmp = TempDir::new().expect("temp dir");
+    let paths = test_paths(&tmp);
+    init_store(paths.store_root()).expect("init store");
+    let machine = MachineName::new("workstation").expect("machine");
+
+    let project = tmp.path().join("project");
+    let skill_dir = project.join(".claude").join("skills").join("demo");
+    fs::create_dir_all(&skill_dir).expect("create project skill");
+    fs::write(project.join("CLAUDE.md"), "Project rules.\n").expect("write CLAUDE.md");
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill.\n---\nSkill body.\n",
+    )
+    .expect("write skill");
+
+    let prober = FakeMcpProber::new(BTreeMap::new());
+    let report = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &project,
+            harness: Harness::Claude,
+            role: None,
+            machine_role: None,
+            probe_project_mcp: false,
+        },
+        &prober,
+    )
+    .expect("evaluate project");
+
+    let rows: Vec<_> = report
+        .at_start_rows
+        .iter()
+        .chain(report.on_demand_rows.iter())
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|row| row.name == "CLAUDE.md" && matches!(row.source, ItemSource::Project)),
+        "missing project rules row: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.name == "demo" && matches!(row.source, ItemSource::Project)),
+        "missing project skill row: {rows:?}"
+    );
+    for row in rows {
+        assert!(
+            !row.path.starts_with(r"\\?\"),
+            "row path kept the Windows verbatim prefix: {}",
+            row.path
+        );
+    }
+
+    let mut out = Vec::new();
+    format_effective_config(&report, &mut out).expect("format report");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(
+        !text.contains(r"\\?\"),
+        "CLI output kept the Windows verbatim prefix: {text}"
+    );
+}
+
+#[test]
 fn claude_home_leak_excludes_manifest_managed_files() {
     let tmp = TempDir::new().expect("temp dir");
     let paths = test_paths(&tmp);
@@ -678,6 +742,79 @@ fn unknown_policy_reports_error_naming_policy() {
         matches!(err, StatusError::UnknownPolicy { ref policy } if policy == "missing-policy"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn effective_policy_id_matches_role_and_default_for_each_harness() {
+    let tmp = TempDir::new().expect("temp dir");
+    let paths = test_paths(&tmp);
+    let store_root = paths.store_root();
+    init_store(store_root).expect("init store");
+    let machine = MachineName::new("workstation").expect("machine");
+
+    fs::write(
+        store_root.as_path().join("roles").join("asker.toml"),
+        "name = \"Asker\"\npolicy = \"ask-writes\"\n",
+    )
+    .expect("write asker role");
+    fs::write(
+        store_root
+            .as_path()
+            .join("policies")
+            .join("ask-writes.toml"),
+        "mode = \"plan\"\n",
+    )
+    .expect("write ask-writes policy");
+    fs::write(
+        store_root
+            .as_path()
+            .join("policies")
+            .join("default-writes.toml"),
+        "mode = \"accept_edits\"\n",
+    )
+    .expect("write default-writes policy");
+    fs::write(
+        store_root.as_path().join("settings.toml"),
+        "default_policy = \"default-writes\"\n",
+    )
+    .expect("write settings");
+
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&work_dir).expect("create work dir");
+    let prober = FakeMcpProber::new(BTreeMap::new());
+    for harness in [Harness::Claude, Harness::Agy] {
+        for (role, expected) in [
+            (Some("asker"), "ask-writes"),
+            (None, "default-writes"),
+            (Some("Default"), "default-writes"),
+        ] {
+            let report = evaluate_effective_config(
+                &paths,
+                &machine,
+                &EffectiveConfigRequest {
+                    dir: &work_dir,
+                    harness,
+                    role,
+                    machine_role: None,
+                    probe_project_mcp: false,
+                },
+                &prober,
+            )
+            .expect("evaluate effective config");
+            assert_eq!(
+                report.policy_id, expected,
+                "{harness:?} role {role:?} policy"
+            );
+            assert_eq!(
+                report
+                    .at_start_rows
+                    .iter()
+                    .any(|row| row.name == format!("policy:{expected}")),
+                harness == Harness::Claude,
+                "{harness:?} policy row"
+            );
+        }
+    }
 }
 
 #[test]

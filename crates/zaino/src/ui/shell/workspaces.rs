@@ -1,11 +1,14 @@
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Div, FocusHandle, InteractiveElement as _,
-    IntoElement as _, KeyDownEvent, MouseButton, ParentElement as _, ScrollHandle,
+    AnyElement, AppContext as _, Bounds, Context, Div, Element, ElementId, FocusHandle,
+    GlobalElementId, InspectorElementId, InteractiveElement as _, IntoElement as _, KeyDownEvent,
+    LayoutId, MouseButton, ParentElement as _, Pixels, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use zaino_protocol::{
@@ -44,6 +47,8 @@ pub(super) struct WorkspaceShell {
     group_motion: BTreeMap<String, Tween>,
     tab_scroll: ScrollHandle,
     scroll_target: Option<(String, usize)>,
+    tab_viewport_width: Rc<Cell<Option<Pixels>>>,
+    tab_active: Rc<Cell<Option<usize>>>,
     underline: Option<Tween>,
     underline_position: Option<Tween>,
     pub(super) path: Option<PathBuf>,
@@ -52,7 +57,9 @@ pub(super) struct WorkspaceShell {
     pub(super) save: Option<tokio::task::JoinHandle<()>>,
     selection_menu: Option<(String, SelectionControl)>,
     selection_index: usize,
+    selection_scroll: ScrollHandle,
     pub(super) session_focus: BTreeMap<String, FocusHandle>,
+    session_bounds: Rc<RefCell<BTreeMap<String, Bounds<gpui::Pixels>>>>,
     pub(super) sessions: session::Sessions,
 }
 
@@ -71,7 +78,81 @@ impl SelectionControl {
     }
 }
 
+/// Tells `scroll` to reveal `active` when the tab strip changes width.
+///
+/// It wraps the scrolling strip so prepaint reads the viewport width from the layout
+/// before the strip applies scroll offsets. The `active` cell changes only during render,
+/// so a strip that the developer scrolled by hand stays put while the width stays the same.
+struct TabViewport {
+    scroll: ScrollHandle,
+    active: Rc<Cell<Option<usize>>>,
+    width: Rc<Cell<Option<Pixels>>>,
+    child: AnyElement,
+}
+
+impl Element for TabViewport {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        (): &mut (),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        let width = bounds.size.width;
+        if self.width.replace(Some(width)) != Some(width)
+            && let Some(index) = self.active.get()
+        {
+            self.scroll.scroll_to_item(index);
+        }
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut (),
+        (): &mut (),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
 impl ZainoShell {
+    pub(super) fn session_row_bounds(&self, session_id: &str) -> Option<Bounds<gpui::Pixels>> {
+        self.workspace_shell
+            .session_bounds
+            .borrow()
+            .get(session_id)
+            .copied()
+    }
+
     pub(super) fn watch_workspaces(
         &mut self,
         client: Arc<dyn DaemonClient>,
@@ -201,6 +282,9 @@ impl ZainoShell {
     ) {
         let previous = self.workspace_shell.model.layout.clone();
         if change(&mut self.workspace_shell.model) {
+            if self.workspace_shell.model.active() == Some(&Tab::NewSession) {
+                self.workspace_shell.new_session.dismiss_started_notice();
+            }
             self.state.navigate(NavRoute::Workspace);
             self.watch_selected_session(cx);
             if previous != self.workspace_shell.model.layout {
@@ -379,8 +463,10 @@ impl ZainoShell {
                     .pl(unit(7.0))
                     .border_l_1()
                     .border_color(colors::TREE_LINE.to_hsla());
+                let mut row_ids = Vec::new();
                 for session in model.sessions_in(&workspace.id) {
                     let id = session.id.clone();
+                    row_ids.push(id.clone());
                     let click_id = id.clone();
                     let details_id = id.clone();
                     let middle_id = id.clone();
@@ -550,13 +636,25 @@ impl ZainoShell {
                                         && !modifiers.platform
                                         && !modifiers.alt;
                                     if shift_f10 || menu_key {
-                                        shell.open_context_menu(&key_id, None, window, cx);
+                                        let position = shell
+                                            .session_row_bounds(&key_id)
+                                            .map(|bounds| bounds.origin);
+                                        shell.open_context_menu(
+                                            &key_id, position, window, cx,
+                                        );
                                         cx.stop_propagation();
                                     }
                                 },
                             )),
                     );
                 }
+                let session_bounds = self.workspace_shell.session_bounds.clone();
+                sessions = sessions.on_children_prepainted(move |bounds, _, _| {
+                    let mut map = session_bounds.borrow_mut();
+                    for (id, bounds) in row_ids.iter().zip(bounds) {
+                        map.insert(id.clone(), bounds);
+                    }
+                });
                 let full_height = if content_height > 0.0 {
                     content_height + 2.0
                 } else {
@@ -653,9 +751,13 @@ impl ZainoShell {
             }
             workspace.scroll_target = target;
         }
+        workspace
+            .tab_active
+            .set(workspace.scroll_target.as_ref().map(|(_, index)| *index));
 
         let mut strip = div()
             .id("workspace-tabs")
+            .debug_selector(|| "workspace-tabs".into())
             .h(unit(46.0))
             .flex_shrink_0()
             .flex()
@@ -732,6 +834,7 @@ impl ZainoShell {
             }
             strip = strip.child(
                 div()
+                    .debug_selector(move || format!("tab-{index}"))
                     .relative()
                     .flex()
                     .items_center()
@@ -786,7 +889,12 @@ impl ZainoShell {
             .child(crate::ui::scrollbar::scrollbars_for(
                 "workspace-tabs",
                 crate::ui::scrollbar::ScrollSource::Handle(workspace.tab_scroll.clone()),
-                strip.flex_1().min_w_0(),
+                TabViewport {
+                    scroll: workspace.tab_scroll.clone(),
+                    active: workspace.tab_active.clone(),
+                    width: workspace.tab_viewport_width.clone(),
+                    child: strip.flex_1().min_w_0().into_any_element(),
+                },
             ))
             .child(self.panel_button(window, cx))
     }
@@ -868,6 +976,7 @@ impl ZainoShell {
             .on_click(cx.listener(move |shell, _, _, cx| {
                 shell.workspace_shell.selection_menu = (!open).then(|| menu.clone());
                 shell.workspace_shell.selection_index = 0;
+                shell.workspace_shell.selection_scroll = ScrollHandle::new();
                 cx.notify();
             }));
         let option_ids: Vec<String> = selection
@@ -894,14 +1003,20 @@ impl ZainoShell {
                         window.prevent_default();
                     }
                     "down" if option_count > 0 => {
-                        shell.workspace_shell.selection_index = (highlighted + 1) % option_count;
+                        let next = (highlighted + 1) % option_count;
+                        shell.workspace_shell.selection_index = next;
+                        shell.workspace_shell.selection_scroll.scroll_to_item(next);
                         cx.notify();
                         cx.stop_propagation();
                         window.prevent_default();
                     }
                     "up" if option_count > 0 => {
-                        shell.workspace_shell.selection_index =
-                            (highlighted + option_count - 1) % option_count;
+                        let previous = (highlighted + option_count - 1) % option_count;
+                        shell.workspace_shell.selection_index = previous;
+                        shell
+                            .workspace_shell
+                            .selection_scroll
+                            .scroll_to_item(previous);
                         cx.notify();
                         cx.stop_propagation();
                         window.prevent_default();
@@ -925,21 +1040,9 @@ impl ZainoShell {
             },
         ));
         if open {
-            let mut popover = div()
-                .id(gpui::SharedString::from(format!(
-                    "session-selection-{label}"
-                )))
-                .debug_selector(move || format!("session-selection-{label}"))
-                .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
-                    if shell.workspace_shell.selection_menu.take().is_some() {
-                        cx.notify();
-                    }
-                }))
-                .absolute()
-                .left(unit(0.0))
-                .bottom(unit(34.0))
-                .w(unit(220.0))
-                .p(unit(5.0))
+            let list_name = format!("session-selection-options-{label}");
+            let mut list = div()
+                .id(gpui::SharedString::from(list_name.clone()))
                 .flex()
                 .flex_col()
                 .gap(unit(1.0));
@@ -949,7 +1052,7 @@ impl ZainoShell {
                 let current = option.id == selection.current_id;
                 let selector = format!("session-option-{label}-{id}");
                 let session_id = session_id.to_owned();
-                popover = popover.child(
+                list = list.child(
                     div()
                         .id(gpui::ElementId::named_usize(
                             match control {
@@ -978,6 +1081,32 @@ impl ZainoShell {
                         })),
                 );
             }
+            let popover = div()
+                .id(gpui::SharedString::from(format!(
+                    "session-selection-{label}"
+                )))
+                .debug_selector(move || format!("session-selection-{label}"))
+                .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
+                    if shell.workspace_shell.selection_menu.take().is_some() {
+                        cx.notify();
+                    }
+                }))
+                .absolute()
+                .left(unit(0.0))
+                .bottom(unit(34.0))
+                .w(unit(220.0))
+                .p(unit(5.0))
+                .flex()
+                .flex_col()
+                .child(crate::ui::scrollbar::scrollbars_for(
+                    list_name,
+                    crate::ui::scrollbar::ScrollSource::Handle(
+                        self.workspace_shell.selection_scroll.clone(),
+                    ),
+                    list.max_h(unit(220.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.workspace_shell.selection_scroll),
+                ));
             anchor = anchor.child(gpui::deferred(crate::ui::components::Popover(
                 match control {
                     SelectionControl::Model => "model-entry",
@@ -1248,7 +1377,7 @@ fn workspace_color(id: &str) -> gpui::Hsla {
     palette[hash % palette.len()].to_hsla()
 }
 
-fn session_title(session: &zaino_protocol::SessionDto) -> String {
+pub(super) fn session_title(session: &zaino_protocol::SessionDto) -> String {
     session.title.clone().unwrap_or_else(|| session.id.clone())
 }
 

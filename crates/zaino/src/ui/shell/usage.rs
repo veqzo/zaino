@@ -14,7 +14,7 @@ use zaino_protocol::{
 
 use crate::assets::IconName;
 use crate::motion::Tween;
-use crate::theme::{ColorToken, colors, unit};
+use crate::theme::{ColorToken, colors, tabular_figures, unit};
 use crate::ui::KeyboardControl as _;
 use crate::ui::components::{
     Button, button as shared_button, icon, section_label as shared_section_label, surface,
@@ -27,6 +27,8 @@ use super::lineups::Lineups;
 mod suggestions;
 use suggestions::{LastSwitch, Notice, NoticeKey, Suggestion};
 const WARNING_PERCENT: f64 = 80.0;
+/// Fits `100%` in Figtree with tabular figures at every supported UI scale.
+const PERCENT_COLUMN_WIDTH: f32 = 36.0;
 const PERIOD_WIDTHS: [f32; 2] = [42.0; 2];
 const USAGE_BAR_DURATION: Duration = Duration::from_millis(320);
 const FILL_DURATION: Duration = Duration::from_millis(600);
@@ -673,7 +675,8 @@ impl ZainoShell {
                         .child(
                             div()
                                 .flex_none()
-                                .w(unit(34.0))
+                                .w(unit(PERCENT_COLUMN_WIDTH))
+                                .whitespace_nowrap()
                                 .text_right()
                                 .text_color(colors::TEXT.to_hsla())
                                 .font_features(tabular_figures())
@@ -886,17 +889,14 @@ fn tick_bar(
                     div()
                         .debug_selector(move || fill_selector.clone())
                         .flex_none()
-                        .w(unit(34.0))
+                        .w(unit(PERCENT_COLUMN_WIDTH))
+                        .whitespace_nowrap()
                         .text_right()
                         .text_color(value_color)
                         .font_features(tabular_figures())
                         .child(displayed),
                 ),
         )
-}
-
-fn tabular_figures() -> gpui::FontFeatures {
-    gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
 }
 
 fn table_tick_color(harness: HarnessKind, value: Option<f64>) -> gpui::Hsla {
@@ -1006,7 +1006,7 @@ mod tests {
         });
         // Complete the startup request before injecting an RPC failure.
         runtime.block_on(tokio::task::yield_now());
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         app.update(|cx| {
             assert!(shell.read(cx).usage.task.is_none());
             assert_eq!(
@@ -1021,7 +1021,7 @@ mod tests {
         client.set_usage_failure(true);
         shell.update(app, |shell, cx| shell.load_usage(refresh, cx));
         runtime.block_on(tokio::task::yield_now());
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         app.update(|cx| {
             let usage = &shell.read(cx).usage;
             assert!(usage.task.is_none());

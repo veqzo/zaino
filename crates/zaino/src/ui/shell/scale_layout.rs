@@ -1,0 +1,788 @@
+//! Shell bounds and keyboard focus checks for the Client UI scale.
+
+use super::demo;
+use crate::ui::test_frames::DrawnBounds as _;
+use gpui::TestBackgroundExecutorExt as _;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{AppContext as _, Bounds, Entity, TestAppContext, VisualTestContext, point, px, size};
+use zaino_protocol::HarnessKind;
+
+use super::ZainoShell;
+use crate::assets::FontFamilies;
+use crate::daemon_client::{DaemonClient as _, MockDaemonClient};
+use crate::model::AgentConfigMode;
+use crate::model::NavRoute;
+use crate::model::settings::UiScale;
+use crate::model::workspaces::Tab;
+use crate::ui::title_bar::TitleBarOs;
+
+const WINDOW_WIDTH: f32 = 1280.0;
+const WINDOW_HEIGHT: f32 = 800.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Session,
+    NewSession,
+    Lineups,
+    AgentConfig,
+    Effective,
+    Settings,
+    Packages,
+    Diff,
+}
+
+impl Page {
+    const ALL: [Self; 8] = [
+        Self::Session,
+        Self::NewSession,
+        Self::Lineups,
+        Self::AgentConfig,
+        Self::Effective,
+        Self::Settings,
+        Self::Packages,
+        Self::Diff,
+    ];
+
+    const fn controls(self) -> &'static [&'static str] {
+        match self {
+            Self::Session => &[
+                "session-archive",
+                "composer-branch-chip",
+                "session-progress-pill",
+                "session-select-Model",
+                "session-select-Mode",
+                "session-role",
+                "session-composer-box",
+                "session-cancel",
+            ],
+            Self::NewSession => &[
+                "new-session-title",
+                "new-workspace",
+                "new-lineup",
+                "new-prompt",
+                "start-session",
+            ],
+            Self::Lineups => &["lineup-title", "lineup-switch", "lineup-card"],
+            Self::AgentConfig => &[
+                "file-row-skills/auth-oauth-pkce/SKILL.md",
+                "open-in-editor",
+                "drift-card",
+                "drift-regenerate",
+                "drift-adopt",
+                "drift-adopt-into-source",
+            ],
+            Self::Effective => &[
+                "effective-controls",
+                "effective-directory",
+                "effective-role",
+                "effective-summary",
+            ],
+            Self::Settings => &[
+                "settings-machine",
+                "ui-scale-100",
+                "ui-scale-125",
+                "ui-scale-150",
+            ],
+            Self::Packages => &[
+                "packages-title",
+                "packages-add",
+                "packages-card-0",
+                "packages-skill-0-0",
+                "packages-remove-0",
+            ],
+            Self::Diff => &["diff-header", "diff-badge", "diff-basename", "diff-editor"],
+        }
+    }
+}
+
+struct Fixture {
+    runtime: Arc<tokio::runtime::Runtime>,
+    client: Arc<MockDaemonClient>,
+    shell: Entity<ZainoShell>,
+    view: VisualTestContext,
+    session: String,
+}
+
+impl Fixture {
+    fn new(app: &mut TestAppContext) -> anyhow::Result<Self> {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?,
+        );
+        let client = Arc::new(MockDaemonClient::new());
+        let (session, _) = runtime.block_on(demo::populate(&client))?;
+        client.set_suggestions(zaino_protocol::DirectoriesSuggestResult {
+            directories: vec![zaino_protocol::SuggestedDirectory {
+                path: "/demo/zaino".into(),
+                name: "zaino".into(),
+                origin: zaino_protocol::DirectoryOrigin::Recent,
+            }],
+        });
+        let mut init = runtime.block_on(client.initialize())?;
+        init.capabilities.usage = true;
+        init.capabilities.supported_harnesses = HarnessKind::ALL.into();
+        init.machine = Some("local".into());
+        app.update(|cx| cx.set_global(TitleBarOs::Windows));
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        let runtime_for_view = Arc::clone(&runtime);
+        let client_for_view = Arc::clone(&client);
+        let (shell, view) = app.add_window_view(|_, cx| {
+            ZainoShell::new_with_client(runtime_for_view, fonts, client_for_view, init, cx)
+        });
+        view.simulate_resize(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT))); // fixed-px: test window size
+        let mut fixture = Self {
+            runtime,
+            client,
+            shell,
+            view,
+            session,
+        };
+        fixture.wait_until("demo session", |fixture| {
+            fixture.shell.read_with(&fixture.view, |shell, _| {
+                shell.connection.is_connected()
+                    && shell
+                        .workspace_shell
+                        .model
+                        .session(&fixture.session)
+                        .is_some()
+            })
+        });
+        fixture.set_scale(UiScale::Largest);
+        Ok(fixture)
+    }
+
+    fn settle(&mut self) {
+        self.view.run_until_parked_with_frame();
+        self.runtime
+            .block_on(async { tokio::time::sleep(Duration::from_millis(12)).await });
+        self.view.run_until_parked_with_frame();
+        self.view
+            .background_executor()
+            .advance_clock(Duration::from_millis(320));
+        self.view.run_until_parked_with_frame();
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+    fn wait_until(&mut self, label: &str, mut ready: impl FnMut(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.view.run_until_parked_with_frame();
+            if ready(self) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "Timed out waiting for {label}");
+            self.runtime
+                .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        }
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+    fn wait(&mut self, selector: &'static str) -> Bounds<gpui::Pixels> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.view.run_until_parked_with_frame();
+            if let Some(bounds) = self.view.drawn_bounds(selector) {
+                return bounds;
+            }
+            assert!(Instant::now() < deadline, "Missing {selector}");
+            self.runtime
+                .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        }
+    }
+
+    fn set_scale(&mut self, scale: UiScale) {
+        self.shell.update(&mut self.view, |shell, cx| {
+            shell
+                .settings_page
+                .update(cx, |page, cx| page.set_ui_scale(scale, cx));
+            cx.notify();
+        });
+        self.settle();
+    }
+
+    fn show(&mut self, page: Page) {
+        match page {
+            Page::Session => {
+                let session = self.session.clone();
+                self.shell.update(&mut self.view, |shell, cx| {
+                    shell.state.navigate(NavRoute::Workspace);
+                    shell.change_workspace_tabs(cx, |model| model.open_session(&session, false));
+                    cx.notify();
+                });
+                self.wait("session-composer-box");
+            }
+            Page::NewSession => {
+                self.shell.update(&mut self.view, |shell, cx| {
+                    shell.state.navigate(NavRoute::Workspace);
+                    shell.change_workspace_tabs(cx, |model| model.open(Tab::NewSession));
+                    shell.sync_new_session(cx);
+                    cx.notify();
+                });
+                self.wait("new-session-column");
+            }
+            Page::Lineups => {
+                self.shell.update(&mut self.view, |shell, cx| {
+                    shell.state.navigate(NavRoute::Lineups);
+                    shell.update_lineups(None, cx);
+                    cx.notify();
+                });
+                self.wait("lineup-card");
+            }
+            Page::AgentConfig => {
+                self.shell.update(&mut self.view, |shell, cx| {
+                    shell
+                        .state
+                        .navigate(NavRoute::AgentConfig(AgentConfigMode::Files));
+                    shell.open_store_file("skills/auth-oauth-pkce/SKILL.md", cx);
+                    cx.notify();
+                });
+                self.wait("drift-card");
+                self.wait("open-in-editor");
+            }
+            Page::Effective => {
+                self.shell.update(&mut self.view, |shell, cx| {
+                    shell
+                        .state
+                        .navigate(NavRoute::AgentConfig(AgentConfigMode::Effective));
+                    shell
+                        .effective_view
+                        .update(cx, crate::ui::views::EffectiveConfigView::refresh);
+                    cx.notify();
+                });
+                self.wait("effective-summary");
+            }
+            Page::Settings => {
+                self.shell.update(&mut self.view, |shell, cx| {
+                    shell.state.navigate(NavRoute::Settings);
+                    cx.notify();
+                });
+                self.wait("settings-panel");
+            }
+            Page::Packages => {
+                self.shell.update(&mut self.view, |shell, cx| {
+                    shell.state.navigate(NavRoute::SkillPackages);
+                    shell.reload_skill_packages(cx);
+                    cx.notify();
+                });
+                self.wait("packages-card-0");
+            }
+            Page::Diff => {
+                let session = self.session.clone();
+                let path = demo::FILE.to_owned();
+                self.shell.update(&mut self.view, |shell, cx| {
+                    shell.state.navigate(NavRoute::Workspace);
+                    shell.change_workspace_tabs(cx, |model| {
+                        model.open_session(&session, false);
+                        model.open(Tab::Diff { session, path })
+                    });
+                    cx.notify();
+                });
+                self.wait("diff-header");
+            }
+        }
+        self.settle();
+    }
+
+    fn focus_root(&mut self) {
+        self.view.update(|window, cx| {
+            self.shell.update(cx, |shell, cx| {
+                window.focus(&shell.root_focus, cx);
+            });
+        });
+        self.view.run_until_parked_with_frame();
+    }
+
+    fn check_focus_cycle(&mut self, page: Page) {
+        self.show(page);
+        self.focus_root();
+        let mut first_focus = None;
+        let mut focused_controls = 0;
+        for _ in 0..300 {
+            self.view.simulate_keystrokes("tab");
+            self.view.run_until_parked_with_frame();
+            let focused = self.view.update(|window, cx| window.focused(cx));
+            if focused.as_ref().is_some_and(|focused| {
+                first_focus
+                    .as_ref()
+                    .is_some_and(|first: &gpui::FocusHandle| first == focused)
+            }) {
+                break;
+            }
+            if first_focus.is_none() {
+                first_focus = focused;
+            }
+            if let Some(bounds) = crate::ui::focus_scroll::any_bounds() {
+                let clip = crate::ui::focus_scroll::clip();
+                assert!(
+                    clip.is_some_and(|clip| inside(bounds, clip))
+                        && inside(bounds, window_bounds()),
+                    "{page:?} focused control is cut off: {bounds:?} in {clip:?}"
+                );
+                focused_controls += 1;
+            }
+        }
+        assert!(
+            focused_controls > 3,
+            "{page:?} did not cycle through its controls"
+        );
+    }
+}
+
+fn inside(inner: Bounds<gpui::Pixels>, outer: Bounds<gpui::Pixels>) -> bool {
+    let tolerance = px(1.0);
+    inner.left() >= outer.left() - tolerance
+        && inner.right() <= outer.right() + tolerance
+        && inner.top() >= outer.top() - tolerance
+        && inner.bottom() <= outer.bottom() + tolerance
+}
+
+fn window_bounds() -> Bounds<gpui::Pixels> {
+    Bounds::new(
+        point(px(0.0), px(0.0)),
+        size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), // fixed-px: test window size
+    )
+}
+
+#[gpui::test]
+fn scaled_main_controls_fit_page_content(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).unwrap();
+    for scale in [UiScale::Large, UiScale::Largest] {
+        fixture.set_scale(scale);
+        for selector in [
+            "new-session-tab",
+            "nav-search",
+            "nav-agent-config",
+            "nav-skill-packages",
+            "nav-lineups",
+            "nav-sync-row",
+            "nav-settings",
+        ] {
+            let bounds = fixture.wait(selector);
+            assert!(
+                inside(bounds, window_bounds()),
+                "{} at {}%: {bounds:?}",
+                selector,
+                scale as u8
+            );
+        }
+        for page in Page::ALL {
+            fixture.show(page);
+            let content = if page == Page::Settings {
+                fixture.wait("settings-content")
+            } else {
+                fixture.wait("scaled-page-content")
+            };
+            for selector in page.controls() {
+                let bounds = fixture.wait(selector);
+                assert!(
+                    inside(bounds, content),
+                    "{page:?} control {selector} at {}% is outside the scaled page: {bounds:?} not in {content:?}",
+                    scale as u8
+                );
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn lineup_rows_keep_the_harness_name_readable_at_150_percent(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).unwrap();
+    fixture.show(Page::Lineups);
+    let harness = fixture.wait("lineup-role-harness-planner");
+    let name = fixture.wait("lineup-role-name-planner");
+    assert!(
+        harness.size.width >= name.size.width * 0.5,
+        "Harness name is cut to {:?}",
+        harness.size.width
+    );
+}
+
+#[gpui::test]
+fn keyboard_focus_scrolls_controls_into_view_at_150_percent(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).unwrap();
+    fixture.set_scale(UiScale::Largest);
+    for page in Page::ALL {
+        fixture.check_focus_cycle(page);
+    }
+    fixture.set_scale(UiScale::Large);
+    fixture.check_focus_cycle(Page::Settings);
+}
+
+#[gpui::test]
+fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).unwrap();
+    fixture.set_scale(UiScale::Largest);
+
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.usage.pins_open = true;
+        cx.notify();
+    });
+    fixture.settle();
+    for harness in HarnessKind::ALL {
+        let selector = harness.as_str();
+        assert!(inside(fixture.wait(selector), window_bounds()));
+    }
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.usage.pins_open = false;
+        cx.notify();
+    });
+
+    let session = fixture.session.clone();
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.state.navigate(NavRoute::Workspace);
+        shell.change_workspace_tabs(cx, |model| model.open_session(&session, false));
+        if let Some(current) = shell.workspace_shell.model.session(&session) {
+            let mut dto = (**current).clone();
+            dto.progress = Some(zaino_protocol::SessionProgress {
+                binding: Some(zaino_protocol::TicketBinding {
+                    repo: "octo/zaino".into(),
+                    number: 42,
+                    source: zaino_protocol::BindingSource::Branch,
+                }),
+                pinned: true,
+                ..Default::default()
+            });
+            shell.workspace_shell.model.refresh_session(dto);
+        }
+        cx.notify();
+    });
+    fixture.settle();
+
+    fixture.view.update(|window, cx| {
+        fixture.shell.update(cx, |shell, cx| {
+            shell.open_context_menu(&session, Some(point(px(160.), px(190.))), window, cx); // fixed-px: pointer position
+        });
+    });
+    fixture.settle();
+    for selector in [
+        "session-context-menu",
+        "context-menu-open",
+        "context-menu-refresh",
+        "context-menu-archive",
+    ] {
+        assert!(
+            inside(fixture.wait(selector), window_bounds()),
+            "{selector}"
+        );
+    }
+    fixture.view.update(|window, cx| {
+        fixture.shell.update(cx, |shell, cx| {
+            shell.context_menu.close(window, cx);
+            shell.open_ticket_details(
+                &session,
+                crate::ui::views::ticket_details::TicketDetailsAnchor::Pill,
+                point(px(720.), px(640.)), // fixed-px: pointer position
+                window,
+                cx,
+            );
+        });
+    });
+    fixture.settle();
+    for selector in ["ticket-details", "ticket-details-open-github"] {
+        assert!(
+            inside(fixture.wait(selector), window_bounds()),
+            "{selector}"
+        );
+    }
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.ticket_details.close();
+        cx.notify();
+    });
+
+    fixture.view.update(|window, cx| {
+        fixture
+            .shell
+            .update(cx, |shell, cx| shell.toggle_palette(window, cx));
+    });
+    fixture.settle();
+    for selector in ["palette-item-0", "palette-item-6"] {
+        assert!(
+            inside(fixture.wait(selector), window_bounds()),
+            "{selector}"
+        );
+    }
+    fixture.view.update(|window, cx| {
+        fixture.shell.update(cx, |shell, cx| {
+            let root = shell.root_focus.clone();
+            shell.palette.close(window, &root, cx);
+        });
+    });
+
+    fixture.view.update(|window, cx| {
+        fixture
+            .shell
+            .update(cx, |shell, cx| shell.open_pin(&session, window, cx));
+    });
+    fixture.settle();
+    assert!(inside(fixture.wait("ticket-pin-input"), window_bounds()));
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.pin_dialog = None;
+        cx.notify();
+    });
+
+    let fonts = fixture
+        .shell
+        .read_with(&fixture.view, |shell, _| shell.fonts.clone());
+    let dialog = fixture.view.update(|_, cx| {
+        cx.new(|cx| {
+            crate::ui::hold_delete::HoldDeleteDialog::new(
+                crate::ui::hold_delete::HoldDeleteProps {
+                    title: "Delete worktree".into(),
+                    explanation:
+                        "This removes zaino-wt-login and its 2 sessions. It can’t be undone."
+                            .into(),
+                    item_name: "zaino-wt-login".into(),
+                    branch: "feat/pkce-login".into(),
+                },
+                fonts,
+                |_, _| {},
+                cx,
+            )
+        })
+    });
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.hold_delete_dialog = Some(dialog);
+        cx.notify();
+    });
+    fixture.settle();
+    for selector in [
+        "hold-delete-dialog",
+        "hold-delete-button",
+        "hold-delete-hint",
+    ] {
+        assert!(
+            inside(fixture.wait(selector), window_bounds()),
+            "{selector}"
+        );
+    }
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.hold_delete_dialog = None;
+        cx.notify();
+    });
+
+    fixture
+        .client
+        .set_discover_result(Ok(zaino_protocol::PackagesDiscoverResult {
+            repo: "https://github.com/acme/plugins.git".into(),
+            commit: "abcdef1234567890".into(),
+            skills: (0..12)
+                .map(|index| zaino_protocol::DiscoveredSkillDto {
+                    name: format!("skill-{index:02}"),
+                    rel_path: format!("skills/skill-{index:02}"),
+                    license: Some("MIT".into()),
+                })
+                .collect(),
+        }));
+    fixture.show(Page::Packages);
+    fixture.view.update(|window, cx| {
+        fixture
+            .shell
+            .update(cx, |shell, cx| shell.packages_open_dialog(window, cx));
+    });
+    fixture.settle();
+    for selector in [
+        "add-package-repo",
+        "add-package-ref",
+        "add-package-find",
+        "add-package-cancel",
+    ] {
+        assert!(
+            inside(fixture.wait(selector), window_bounds()),
+            "{selector}"
+        );
+    }
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.packages_set_text(
+            crate::ui::views::skill_packages::DialogField::Repo,
+            "https://github.com/acme/plugins.git".to_owned(),
+            cx,
+        );
+        shell.packages_discover(cx);
+    });
+    fixture.wait_until("add package discovery", |fixture| {
+        matches!(
+            fixture.shell.read_with(&fixture.view, |shell, _| shell
+                .skill_packages
+                .add_dialog
+                .as_ref()
+                .map(|dialog| dialog.phase.clone())),
+            Some(crate::model::AddDialogPhase::Discovered { .. })
+        )
+    });
+    fixture.settle();
+    assert!(inside(fixture.wait("add-package-repo"), window_bounds()));
+    assert!(inside(fixture.wait("add-package-skill-0"), window_bounds()));
+    assert!(fixture.view.drawn_bounds("add-package-skill-11").is_some());
+    let inside_dialog = fixture.wait("add-package-skill-0");
+    fixture.view.update(|window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: inside_dialog.center(),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-2000.))), // fixed-px: wheel delta
+                ..Default::default()
+            }),
+            cx,
+        );
+    });
+    fixture.settle();
+    for selector in ["add-package-cancel", "add-package-add-disabled"] {
+        assert!(
+            inside(fixture.wait(selector), window_bounds()),
+            "{selector}"
+        );
+    }
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell.packages_close_dialog(cx);
+        cx.notify();
+    });
+
+    fixture.show(Page::NewSession);
+    let content = fixture.wait("scaled-page-content");
+    let workspace_trigger = fixture.wait("new-workspace");
+    fixture
+        .view
+        .simulate_click(workspace_trigger.center(), gpui::Modifiers::default());
+    fixture.settle();
+    assert!(inside(fixture.wait("new-workspace-popover"), content));
+    let id = fixture.shell.read_with(&fixture.view, |shell, _| {
+        shell.workspace_shell.model.workspaces()[0].id.clone()
+    });
+    let option: &'static str = format!("choose-{id}").leak();
+    assert!(inside(fixture.wait(option), content), "{option}");
+    fixture.view.simulate_keystrokes("escape");
+    fixture.settle();
+    assert!(fixture.view.drawn_bounds("new-workspace-popover").is_none());
+
+    let lineup_trigger = fixture.wait("new-lineup");
+    fixture
+        .view
+        .simulate_click(lineup_trigger.center(), gpui::Modifiers::default());
+    fixture.settle();
+    assert!(inside(fixture.wait("new-lineup-popover"), content));
+    let lineup_option: &'static str = format!("activate-{}", demo::FIRST_LINEUP).leak();
+    assert!(inside(fixture.wait(lineup_option), content));
+    fixture.view.simulate_keystrokes("escape");
+    fixture.settle();
+
+    let model_selector: &'static str =
+        format!("new-model-{}-Opus 4.1", HarnessKind::DEFAULT.as_str()).leak();
+    let model_trigger = fixture.wait(model_selector);
+    fixture
+        .view
+        .simulate_click(model_trigger.center(), gpui::Modifiers::default());
+    fixture.settle();
+    assert!(inside(fixture.wait("model-override"), content));
+    fixture.view.simulate_keystrokes("escape");
+    fixture.settle();
+
+    fixture.show(Page::Effective);
+    let content = fixture.wait("scaled-page-content");
+    let role_trigger = fixture.wait("effective-role");
+    fixture
+        .view
+        .simulate_click(role_trigger.center(), gpui::Modifiers::default());
+    fixture.settle();
+    assert!(inside(
+        fixture.wait("effective-role-option-Default"),
+        content
+    ));
+    fixture.view.simulate_keystrokes("escape");
+    fixture.settle();
+    let directory = fixture.wait("effective-directory");
+    fixture
+        .view
+        .simulate_click(directory.center(), gpui::Modifiers::default());
+    fixture.settle();
+    assert!(inside(fixture.wait("effective-suggestions"), content));
+}
+
+impl Fixture {
+    /// Shell renders caused by `key`.
+    fn renders_after(&mut self, key: &str) -> usize {
+        let renders = |fixture: &Self| {
+            fixture
+                .shell
+                .read_with(&fixture.view, |shell, _| shell.renders)
+        };
+        let before = renders(self);
+        self.view.simulate_keystrokes(key);
+        self.view.run_until_parked();
+        renders(self) - before
+    }
+}
+
+#[gpui::test]
+fn a_key_that_changes_nothing_renders_nothing(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).unwrap();
+    // At 100 % the composer is inside the window, so the pointer can reach it.
+    fixture.set_scale(UiScale::default());
+    fixture.show(Page::Session);
+    fixture.focus_root();
+    // The first key after the pointer switches GPUI to keyboard input, which redraws.
+    fixture.view.simulate_keystrokes("f5");
+    fixture.settle();
+    assert_eq!(fixture.renders_after("f5"), 0, "on the shell");
+    assert_eq!(fixture.renders_after("escape"), 0, "escape on the shell");
+
+    fixture.view.simulate_keystrokes("tab");
+    fixture.settle();
+    assert_eq!(fixture.renders_after("f5"), 0, "on a button");
+
+    let composer = fixture.wait("session-composer");
+    fixture
+        .view
+        .simulate_click(composer.center(), gpui::Modifiers::default());
+    fixture.view.simulate_input("text");
+    fixture.view.simulate_keystrokes("end");
+    fixture.settle();
+    for key in ["f5", "right", "end", "delete"] {
+        assert_eq!(fixture.renders_after(key), 0, "{key} in the composer");
+    }
+    assert!(fixture.renders_after("left") > 0, "the caret moved");
+}
+
+#[gpui::test]
+fn only_typing_or_a_moved_focus_scrolls_back(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).unwrap();
+    fixture.show(Page::Settings);
+    let below = fixture.wait("settings-new-workspace");
+    let wheel = |fixture: &mut Fixture, delta: gpui::Pixels| {
+        fixture.view.simulate_event(gpui::ScrollEvent {
+            position: point(px(800.0), px(400.0)), // fixed-px: pointer position
+            delta: gpui::ScrollDelta::Pixels(point(gpui::Pixels::ZERO, delta)),
+            ..Default::default()
+        });
+        fixture.settle();
+    };
+    // fixed-px: move the field to the middle of the test window
+    wheel(&mut fixture, px(400.0) - below.top()); // fixed-px: pointer position
+    let field = fixture.wait("settings-new-workspace");
+    fixture
+        .view
+        .simulate_click(field.center(), gpui::Modifiers::default());
+    fixture.view.simulate_input("/work");
+    fixture.settle();
+    let shown = fixture.wait("settings-new-workspace");
+    wheel(&mut fixture, px(2000.0)); // fixed-px: back to the top of the page
+    let away = fixture.wait("settings-new-workspace");
+    assert_ne!(away, shown, "the wheel did not scroll the field away");
+
+    fixture.view.simulate_keystrokes("f5");
+    fixture.settle();
+    assert_eq!(fixture.wait("settings-new-workspace"), away);
+
+    fixture.view.simulate_input("x");
+    fixture.settle();
+    let back = fixture.wait("settings-new-workspace");
+    assert!(
+        inside(back, window_bounds()),
+        "typing did not show the field: {back:?}"
+    );
+}

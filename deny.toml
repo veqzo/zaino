@@ -8,3 +8,15 @@ exceptions = [
     { name = "dwrote", allow = ["MPL-2.0"] },
     { name = "option-ext", allow = ["MPL-2.0"] },
 ]
+
+# Only crates.io, the pinned GPUI commit and its own Git dependencies.
+# Tidy checks the commits. See ARCHITECTURE.md for the reason and the way back.
+[sources]
+unknown-git = "deny"
+unknown-registry = "deny"
+required-git-spec = "rev"
+allow-git = [
+    "https://github.com/zed-industries/gpui",
+    "https://github.com/Veykril/async-task",
+    "https://github.com/zed-industries/font-kit",
+]

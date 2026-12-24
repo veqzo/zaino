@@ -323,10 +323,7 @@ pub(crate) fn typography(role: TextRole) -> gpui::Div {
         TextRole::Body => element
             .text_size(unit(13.))
             .line_height(gpui::relative(1.5))
-            .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![(
-                "tnum".into(),
-                1,
-            )]))),
+            .font_features(tabular_figures()),
         TextRole::Section => element.text_size(unit(10.5)),
         TextRole::NewSession => element
             .text_size(unit(26.))
@@ -335,6 +332,12 @@ pub(crate) fn typography(role: TextRole) -> gpui::Div {
             .text_size(unit(34.))
             .font_weight(gpui::FontWeight::MEDIUM),
     }
+}
+
+/// Gives every digit the same width, so counters do not move.
+pub(crate) fn tabular_figures() -> gpui::FontFeatures {
+    const TNUM: gpui::FontFeatureTag = gpui::FontFeatureTag::expect_valid(*b"tnum");
+    gpui::FontFeatures::new([(TNUM, 1)])
 }
 
 #[cfg(test)]
@@ -364,7 +367,7 @@ mod tests {
                 .as_ref()
                 .expect("digit features")
                 .tag_value_list(),
-            &[("tnum".to_owned(), 1)]
+            &[(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)]
         );
     }
     #[test]

@@ -2,6 +2,8 @@ mod palette_and_context_menu;
 mod redraw_budget;
 mod session_view;
 mod sidebar;
+mod status_and_errors;
+use crate::ui::test_frames::DrawnBounds as _;
 use gpui::{Modifiers, TestAppContext};
 use tokio::runtime::Builder;
 use zaino_protocol::{SessionCreateParams, WorkspaceAddParams};
@@ -36,18 +38,19 @@ async fn session_tabs_stay_visible_on_pages_and_return_to_workspace(app: &mut Te
         .session;
     let init = client.initialize().await.unwrap();
 
-    let (shell, view) = app.add_window_view(|_, cx| {
+    let (shell, mut view) = app.add_window_view(|_, cx| {
         let fonts = FontFamilies {
             ui: ".SystemUIFont".into(),
             mono: ".SystemUIFont".into(),
         };
         ZainoShell::new_with_client(runtime.clone(), fonts, client, init, cx)
     });
+    let view = &mut view;
     let selector: &'static str = format!("session-{}", session.id).leak();
     let deadline = Instant::now() + Duration::from_secs(5);
     let row = loop {
-        view.run_until_parked();
-        if let Some(bounds) = view.debug_bounds(selector) {
+        view.run_until_parked_with_frame();
+        if let Some(bounds) = view.drawn_bounds(selector) {
             break bounds;
         }
         assert!(
@@ -56,26 +59,27 @@ async fn session_tabs_stay_visible_on_pages_and_return_to_workspace(app: &mut Te
         );
         runtime.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
     };
-    assert!(view.debug_bounds("tab-label-0").is_none());
+    assert!(view.drawn_bounds("tab-label-0").is_none());
     view.simulate_click(row.center(), Modifiers::default());
-    let tab = view.debug_bounds("tab-label-0").expect("Session tab");
+    view.run_until_parked_with_frame();
+    let tab = view.drawn_bounds("tab-label-0").expect("Session tab");
     shell.read_with(view, |shell, _| {
         assert_eq!(shell.state.route, NavRoute::Workspace);
     });
 
-    let lineups = view.debug_bounds("nav-lineups").expect("Lineups row");
+    let lineups = view.drawn_bounds("nav-lineups").expect("Lineups row");
     view.simulate_click(lineups.center(), Modifiers::default());
     shell.read_with(view, |shell, _| {
         assert_eq!(shell.state.route, NavRoute::Lineups);
     });
-    assert!(view.debug_bounds("tab-label-0").is_some());
-    assert!(view.debug_bounds("tab-label-1").is_none());
+    assert!(view.drawn_bounds("tab-label-0").is_some());
+    assert!(view.drawn_bounds("tab-label-1").is_none());
 
     view.simulate_click(tab.center(), Modifiers::default());
     shell.read_with(view, |shell, _| {
         assert_eq!(shell.state.route, NavRoute::Workspace);
     });
-    let close = view.debug_bounds("close-tab-0").expect("Close button");
+    let close = view.drawn_bounds("close-tab-0").expect("Close button");
     view.simulate_click(close.center(), Modifiers::default());
-    assert!(view.debug_bounds("tab-label-0").is_none());
+    assert!(view.drawn_bounds("tab-label-0").is_none());
 }

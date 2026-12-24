@@ -291,6 +291,11 @@ impl UsageManager {
         }
         // HOME and USERPROFILE stay inherited. Usage is account-level, and the login lives under the
         // OS home. A sandboxed ZAINO_HOME would hide it and stall the read.
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         let mut child = command
             .args(args)
             .current_dir(self.paths.home_dir())

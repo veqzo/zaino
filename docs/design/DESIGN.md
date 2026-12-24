@@ -303,7 +303,7 @@ Lineup switch: **colour sweep** top to bottom over 700ms (`(1-y)/2 < sweep` uses
 
 ## 6. GPUI implementation notes
 
-**Check the pinned GPUI first.** The Client uses the official `gpui` and `gpui_platform` crates 0.3.0 from crates.io, pinned to exactly `=0.3.0`. The project follows upstream [`zed-industries/gpui`](https://github.com/zed-industries/gpui) (tag `v0.3.0`), not a community snapshot. Upstream Zed `gpui`, the crates.io release and `gpui-ce` differ (gpui-ce also has style transitions and springs). Read the examples shipped with the exact version before writing code. The sketches below are **not compiled**.
+**Check the pinned GPUI first.** The Client uses the official `gpui` and `gpui_platform` crates from [`zed-industries/gpui`](https://github.com/zed-industries/gpui), pinned to commit `c267f389bcaee615f712d2dfcd9c6154471852d7`. Release 0.3.0 wakes each window on Windows at every display refresh, and no release has both fixes: frames on demand (upstream #757) and frame records for nested cached views (#648). Go back to crates.io with the next release that contains both ([ARCHITECTURE.md](../../ARCHITECTURE.md#gpui-source)). The project follows the official repository, not a community snapshot. Upstream Zed `gpui`, this commit and `gpui-ce` differ (gpui-ce also has style transitions and springs). Read the examples shipped with the exact version before writing code. The sketches below are **not compiled**.
 
 ### 6.1 Retargetable tween (covers almost all of 5.2)
 `with_animation` is ideal for one-shot enters and loops. For state changes that can be interrupted, keep a tween in view state:

@@ -711,6 +711,112 @@ async fn policy_rules_unenforced_wire_flag_reflects_harness_and_rules() -> anyho
 }
 
 #[tokio::test]
+async fn effective_policy_matches_started_session_for_each_harness_and_role() -> anyhow::Result<()>
+{
+    if rerun_without_claude_login(
+        "sessions::guards::effective_policy_matches_started_session_for_each_harness_and_role",
+    )? {
+        return Ok(());
+    }
+    let program = env!("CARGO_BIN_EXE_fake-acp-agent");
+    let (harness, ws, base_params) = agy_fixture(program).await?;
+    drop(ws);
+    let home = harness.tmp.path();
+    agy_test_login(home)?;
+    std::fs::write(
+        home.join("config/.env"),
+        "CLAUDE_CODE_OAUTH_TOKEN=synthetic-fixture\n", // secret-scan:allow
+    )?;
+    let settings = home.join("config/daemon.toml");
+    let existing = std::fs::read_to_string(&settings)?;
+    let program = toml::Value::String(program.to_owned());
+    std::fs::write(
+        &settings,
+        format!("{existing}\n[programs.claude-agent-acp]\ncommand = {program}\n"),
+    )?;
+    let store = home.join(".zaino");
+    std::fs::write(
+        store.join("roles/asker.toml"),
+        "name = 'Asker'\npolicy = 'ask-writes'\n",
+    )?;
+    std::fs::write(store.join("policies/ask-writes.toml"), "mode = 'plan'\n")?;
+    std::fs::write(
+        store.join("policies/default-writes.toml"),
+        "mode = 'accept_edits'\n",
+    )?;
+    std::fs::write(
+        store.join("settings.toml"),
+        "default_policy = 'default-writes'\n",
+    )?;
+
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    super::initialize_v3(&mut ws, 1).await?;
+    let repo = harness.tmp.path().join("repo");
+    let mut id = 2;
+    for (harness_name, role, policy_id, claude_mode, agy_mode) in [
+        ("claude", Some("asker"), "ask-writes", "plan", "plan"),
+        (
+            "claude",
+            None,
+            "default-writes",
+            "acceptEdits",
+            "accept-edits",
+        ),
+        ("agy", Some("asker"), "ask-writes", "plan", "plan"),
+        ("agy", None, "default-writes", "acceptEdits", "accept-edits"),
+    ] {
+        let effective = send_rpc(
+            &mut ws,
+            id,
+            zaino_protocol::METHOD_EFFECTIVE_COMPUTE,
+            Some(json!({
+                "dir": repo.display().to_string(),
+                "harness": harness_name,
+                "role": role,
+            })),
+        )
+        .await?;
+        id += 1;
+        assert!(effective["error"].is_null(), "{effective}");
+        assert_eq!(effective["result"]["policy_id"], policy_id, "{effective}");
+
+        let mut params = base_params.clone();
+        params["harness"] = json!(harness_name);
+        if let Some(role) = role {
+            params["role"] = json!(role);
+        } else {
+            params
+                .as_object_mut()
+                .context("Session create params")?
+                .remove("role");
+        }
+        let created = send_rpc(&mut ws, id, METHOD_SESSION_CREATE, Some(params)).await?;
+        id += 1;
+        assert!(created["error"].is_null(), "{created}");
+        let config = private_dir(harness.tmp.path(), &created)?;
+        let mode = if harness_name == "claude" {
+            let native: Value =
+                serde_json::from_slice(&std::fs::read(config.join("settings.json"))?)?;
+            native["permissions"]["defaultMode"].clone()
+        } else {
+            let native: Value = serde_json::from_slice(&std::fs::read(
+                config.join("antigravity-cli/settings.json"),
+            )?)?;
+            native["agentMode"].clone()
+        };
+        let expected = if harness_name == "claude" {
+            claude_mode
+        } else {
+            agy_mode
+        };
+        assert_eq!(mode, json!(expected), "{harness_name} {role:?}");
+    }
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn approval_limits_replaces_stale_hook() -> anyhow::Result<()> {
     let (harness, mut ws, params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
     let home = harness.tmp.path();

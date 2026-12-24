@@ -820,6 +820,33 @@ mod tests {
     }
 
     #[test]
+    fn step_view_stays_for_running_and_finished_turns() {
+        let progress = step(
+            2,
+            vec![
+                entry("Read spec", StepStatus::Done),
+                entry("Add a GPUI test", StepStatus::Current),
+            ],
+        );
+        for state in [SessionStateKind::Running, SessionStateKind::Idle] {
+            let view = ProgressView::from_session(Some(&progress), state);
+            assert!(
+                matches!(&view, ProgressView::Step(step) if step.text == "Add a GPUI test"),
+                "{state:?} kept its Step"
+            );
+        }
+        let finished = SessionProgressView::from_session(
+            Some(&progress),
+            SessionStateKind::Idle,
+            "Review changes",
+            NOW_MS,
+            true,
+        );
+        assert_eq!(finished.sidebar_line().position.as_deref(), Some("2/2"));
+        assert_eq!(finished.sidebar_line().text, "Add a GPUI test");
+    }
+
+    #[test]
     fn plan_with_more_than_twelve_entries_uses_one_bar() {
         let twelve: Vec<_> = (0..MAX_PLAN_SEGMENTS)
             .map(|index| entry(&format!("Step {index}"), StepStatus::Rest))

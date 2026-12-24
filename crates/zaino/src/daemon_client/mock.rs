@@ -127,6 +127,7 @@ pub struct MockDaemonClient {
     pub(crate) diff_calls: AtomicUsize,
     pub(crate) patch_calls: AtomicUsize,
     sessions: Mutex<Vec<SessionDto>>,
+    session_create_error: Mutex<Option<MockRpcError>>,
     session_configs: Mutex<HashMap<String, zaino_protocol::SessionEffectiveConfig>>,
     session_events: Mutex<Vec<zaino_protocol::SessionEventEnvelope>>,
     progress_refresh_calls: Mutex<Vec<SessionGetParams>>,
@@ -194,6 +195,7 @@ impl MockDaemonClient {
                 machine: "mock-machine".to_owned(),
                 role_id: None,
                 role_name: None,
+                policy_id: None,
                 harness_installed: true,
                 directory_issue: None,
                 rows: Vec::new(),
@@ -278,6 +280,7 @@ impl MockDaemonClient {
             diff_calls: AtomicUsize::new(0),
             patch_calls: AtomicUsize::new(0),
             sessions: Mutex::new(Vec::new()),
+            session_create_error: Mutex::new(None),
             session_configs: Mutex::default(),
             session_events: Mutex::new(Vec::new()),
             progress_refresh_calls: Mutex::new(Vec::new()),
@@ -518,6 +521,21 @@ impl MockDaemonClient {
     /// Returns how many times `daemon.shutdown` was called.
     pub fn shutdown_count(&self) -> usize {
         self.shutdown_calls.load(Ordering::SeqCst)
+    }
+
+    /// Makes the next and later `session.create` calls fail with `message`.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_session_create_error(&self, message: impl Into<String>) {
+        *self.session_create_error.lock().expect("mock lock") = Some(MockRpcError {
+            message: message.into(),
+            data: None,
+        });
+    }
+
+    /// Clears a configured `session.create` failure.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn clear_session_create_error(&self) {
+        *self.session_create_error.lock().expect("mock lock") = None;
     }
 
     /// Supplies Store Lineups and optional login refusal for a headless test.
@@ -1513,6 +1531,20 @@ impl DaemonClient for MockDaemonClient {
             if let Some(controlled) = self.session_create_responses.next().await {
                 return controlled;
             }
+            let failure = self
+                .session_create_error
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .clone();
+            if let Some(error) = failure {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: error.message,
+                    data: error.data,
+                });
+            }
             let mut guard = self
                 .sessions
                 .lock()
@@ -1670,6 +1702,10 @@ impl DaemonClient for MockDaemonClient {
                     data: None,
                 })?;
             session.state = SessionStateKind::Idle;
+            session.latest_seq += 1;
+            if let Some(progress) = &mut session.progress {
+                progress.step = None;
+            }
             Ok(SessionCancelResult {
                 session: session.clone(),
             })

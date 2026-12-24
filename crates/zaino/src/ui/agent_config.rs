@@ -16,7 +16,7 @@ use zaino_protocol::{ConfigCategoryKind, ConfigListParams, ConfigReadParams};
 use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, DaemonNotification};
 use crate::editor;
-use crate::model::agent_config::cache::{content_hash, parse_file};
+use crate::model::agent_config::cache::{parse_file_for_path, preview_hash};
 use crate::model::agent_config::frontmatter::FrontmatterView;
 use crate::model::agent_config::markdown::{InlineSpan, ListMarker, MarkdownBlock, MarkdownDoc};
 use crate::model::agent_config::{FileRow, FilesAction, FilesModel, LoadStatus};
@@ -227,21 +227,22 @@ impl AgentConfigFiles {
         self.load_seq = self.load_seq.wrapping_add(1);
         let seq = self.load_seq;
         let selected = path.to_owned();
+        let read_path = selected.clone();
 
         let task = self.runtime.spawn(async move {
             let read = client
-                .config_read(ConfigReadParams { path: selected })
+                .config_read(ConfigReadParams { path: read_path })
                 .await;
             match read {
                 Ok(result) => {
                     let content = result.content;
                     match tokio::task::spawn_blocking(move || {
-                        let hash = content_hash(&content);
-                        (content, hash)
+                        let hash = preview_hash(&selected, &content);
+                        (selected, content, hash)
                     })
                     .await
                     {
-                        Ok(pair) => Ok(pair),
+                        Ok(parsed) => Ok(parsed),
                         Err(err) => Err(format!("Failed to read Store file: {err}")),
                     }
                 }
@@ -252,7 +253,7 @@ impl AgentConfigFiles {
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             drop(this.update(cx, |view, cx| match outcome {
-                Ok(Ok((content, hash))) => {
+                Ok(Ok((selected, content, hash))) => {
                     if view.load_seq != seq {
                         return;
                     }
@@ -261,7 +262,7 @@ impl AgentConfigFiles {
                         cx.notify();
                         return;
                     }
-                    view.parse_offthread(content, hash, seq, cx);
+                    view.parse_offthread(selected, content, hash, seq, cx);
                 }
                 Ok(Err(reason)) => {
                     if view.load_seq == seq {
@@ -282,9 +283,19 @@ impl AgentConfigFiles {
         .detach();
     }
 
-    fn parse_offthread(&self, content: String, hash: String, seq: u64, cx: &mut Context<Self>) {
+    fn parse_offthread(
+        &self,
+        path: String,
+        content: String,
+        hash: String,
+        seq: u64,
+        cx: &mut Context<Self>,
+    ) {
         let task = self.runtime.spawn(async move {
-            tokio::task::spawn_blocking(move || (hash, Arc::new(parse_file(&content)))).await
+            tokio::task::spawn_blocking(move || {
+                (hash, Arc::new(parse_file_for_path(&path, &content)))
+            })
+            .await
         });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;

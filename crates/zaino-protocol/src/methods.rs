@@ -494,6 +494,11 @@ pub struct EffectiveComputeResult {
     pub role_id: Option<String>,
     /// Previewed Role display name, if any.
     pub role_name: Option<String>,
+    /// Resolved policy identifier for this Harness and Role.
+    ///
+    /// Absent from older Daemons that do not report the resolved policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<String>,
     /// Whether the Harness executable is installed on `PATH`.
     pub harness_installed: bool,
     /// Non-fatal issue when the target directory is missing or unreadable.
@@ -780,7 +785,7 @@ pub struct SyncStatusResult {
     pub ahead: u32,
     /// Commits behind upstream, if known.
     pub behind: u32,
-    /// High-level sync state label (`"idle"`, `"dirty"`, `"ahead"`, `"behind"`, `"diverged"`, `"no_remote"`, `"uninitialized"`).
+    /// High-level sync state label (`"idle"`, `"dirty"`, `"ahead"`, `"behind"`, `"diverged"`, `"unknown"`, `"no_remote"`, `"uninitialized"`).
     pub state: String,
 }
 
@@ -1342,7 +1347,26 @@ pub struct SessionSubscribeResult {
 
 #[cfg(test)]
 mod tests {
-    use super::SettingsUpdateParams;
+    use super::{EffectiveComputeResult, SettingsUpdateParams};
+
+    #[test]
+    fn effective_compute_result_accepts_old_payload_without_policy_id() {
+        let old = serde_json::json!({
+            "dir": "/work",
+            "harness": crate::HarnessKind::DEFAULT.as_str(),
+            "machine": "local",
+            "role_id": null,
+            "role_name": null,
+            "harness_installed": true,
+            "rows": [],
+            "total_at_start_tokens": 0,
+            "warnings": [],
+        });
+        let parsed: EffectiveComputeResult = serde_json::from_value(old).expect("old result");
+        assert_eq!(parsed.policy_id, None);
+        let serialized = serde_json::to_value(&parsed).expect("serialize");
+        assert!(serialized.get("policy_id").is_none());
+    }
 
     #[test]
     fn settings_update_remote_distinguishes_absent_clear_and_set() {

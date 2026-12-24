@@ -14,6 +14,7 @@ use std::process::{Child, Command};
 use win32job::{Job, JobError};
 
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Creates a Job Object whose last handle close terminates every process in the job.
 pub(crate) fn create_kill_on_close() -> io::Result<Job> {
@@ -46,7 +47,7 @@ pub(crate) fn spawn_with_flags(
     // The child can launch descendants on its first instruction. Windows
     // must assign the suspended process before any of its code can run.
     let mut child = cmd
-        .creation_flags(CREATE_SUSPENDED | extra_creation_flags)
+        .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW | extra_creation_flags)
         .spawn()?;
     let started = assign(&job, &child)
         .map_err(|err| {

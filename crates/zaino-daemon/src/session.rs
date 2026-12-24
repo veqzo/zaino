@@ -639,7 +639,7 @@ impl SessionManager {
             if !parent_live {
                 drop(sessions);
                 drop(tree);
-                acp.kill_and_reap().await;
+                abandon_start(&acp, record.relay.take()).await;
                 return Err(SessionError::Archived { id: pid.clone() });
             }
         }
@@ -1677,7 +1677,6 @@ impl SessionManager {
     }
 }
 
-// Retain the last known ID when a live connection stops advertising a choice.
 /// Stops the Harness of a Session that was never published.
 async fn abandon_start(acp: &AcpClient, relay: Option<CredentialRelay>) {
     acp.kill_and_reap().await;
@@ -1686,6 +1685,7 @@ async fn abandon_start(acp: &AcpClient, relay: Option<CredentialRelay>) {
     }
 }
 
+// Retain the last known ID when a live connection stops advertising a choice.
 fn apply_advertisement(record: &mut SessionRecord, result: &Value) -> bool {
     let mut changed = false;
     record.config_options.clear();

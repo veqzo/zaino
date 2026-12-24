@@ -31,8 +31,11 @@ fn main() -> anyhow::Result<()> {
         "starting zaino client"
     );
 
+    // The Client only waits for the Daemon, SSH and files, so two workers do,
+    // as in the Daemon. The default is one for each processor.
     let tokio_rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .build()?,
     );

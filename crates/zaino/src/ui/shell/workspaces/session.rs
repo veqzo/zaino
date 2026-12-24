@@ -320,6 +320,18 @@ impl ZainoShell {
                 model.refresh_session(session);
             }
         }
+        let background = !model.has_session_tab(&id);
+        if background && let Some(session) = model.session(&id) {
+            let message = match envelope.wire() {
+                Some(SessionEventKind::PermissionRequested { .. }) => Some("needs you"),
+                Some(SessionEventKind::TurnCompleted { .. }) => Some("finished"),
+                _ => None,
+            };
+            if let Some(message) = message {
+                let title = super::session_title(session);
+                self.show_toast(format!("{title} {message}"), false, cx);
+            }
+        }
         if matches!(
             envelope.wire(),
             Some(SessionEventKind::PermissionRequested { .. })
@@ -328,7 +340,15 @@ impl ZainoShell {
                 .sessions
                 .timelines
                 .entry(id.clone())
-                .or_default();
+                .or_insert_with(|| {
+                    let mut timeline = Timeline::default();
+                    if background {
+                        // A live request is actionable without fetching the closed tab's history.
+                        timeline.background = true;
+                        timeline.seq = envelope.seq.saturating_sub(1);
+                    }
+                    timeline
+                });
         }
         let (moment, needs_replay) = {
             let Some(timeline) = self.workspace_shell.sessions.timelines.get_mut(&id) else {
@@ -396,6 +416,16 @@ impl ZainoShell {
             _ => None,
         };
         let sessions = &mut self.workspace_shell.sessions;
+        sessions.timelines.retain(|id, timeline| {
+            if model.has_session_tab(id) {
+                timeline.reopen();
+                return true;
+            }
+            if !timeline.background {
+                timeline.release_history();
+            }
+            timeline.replaying || timeline.pending_permissions().next().is_some()
+        });
         for (id, draft) in &mut sessions.drafts {
             if active.is_none_or(|s| s.id != *id) {
                 draft.stop_completion();
@@ -458,12 +488,14 @@ impl ZainoShell {
             .timelines
             .entry(id.to_owned())
             .or_default();
+        timeline.background = !self.workspace_shell.model.has_session_tab(id);
         if timeline.replaying
             || (timeline.subscribed && timeline.waiting.is_empty() && timeline.seq >= latest_seq)
         {
             return;
         }
         timeline.replaying = true;
+        let generation = timeline.generation.clone();
         let initial = !timeline.subscribed && timeline.seq == 0;
         let params = SessionSubscribeParams {
             session_id: id.to_owned(),
@@ -503,6 +535,9 @@ impl ZainoShell {
                             else {
                                 return false;
                             };
+                            if !Arc::ptr_eq(&generation, &timeline.generation) {
+                                return false;
+                            }
                             for event in batch {
                                 let _moment = timeline.ingest(event);
                             }
@@ -542,6 +577,9 @@ impl ZainoShell {
                 let Some(timeline) = shell.workspace_shell.sessions.timelines.get_mut(&id) else {
                     return;
                 };
+                if !Arc::ptr_eq(&generation, &timeline.generation) {
+                    return;
+                }
                 timeline.replaying = false;
                 let mut newly_subscribed = false;
                 match result {

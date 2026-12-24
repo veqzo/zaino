@@ -102,6 +102,8 @@ struct ToolUpdate {
 pub(in crate::ui::shell) struct Timeline {
     pub(super) seq: u64,
     pub(super) waiting: BTreeMap<u64, PreparedEvent>,
+    pub(super) generation: std::sync::Arc<()>,
+    pub(super) background: bool,
     pub(super) replaying: bool,
     pub(in crate::ui::shell::workspaces) subscribed: bool,
     pub(in crate::ui::shell::workspaces) usage: Option<ContextUsage>,
@@ -132,6 +134,8 @@ impl Default for Timeline {
         Self {
             seq: 0,
             waiting: BTreeMap::new(),
+            generation: std::sync::Arc::default(),
+            background: false,
             replaying: false,
             subscribed: false,
             usage: None,
@@ -294,6 +298,41 @@ pub(super) struct Diff {
 }
 
 impl Timeline {
+    // Only the island needs unanswered requests after the last tab closes.
+    pub(super) fn release_history(&mut self) {
+        let old = std::mem::replace(
+            self,
+            Self {
+                background: true,
+                ..Self::default()
+            },
+        );
+        self.seq = old.seq;
+        self.subscribed = old.subscribed;
+        for row in old.rows {
+            if let Content::Permission(permission) = &row.content
+                && matches!(permission.status, PermissionStatus::Pending)
+            {
+                self.permissions
+                    .insert(permission.request_id.clone(), self.rows.len());
+                self.rows.push(row);
+            }
+        }
+        self.list.reset(self.rows.len());
+    }
+
+    pub(super) fn reopen(&mut self) {
+        if self.background {
+            // A contiguous prefix of pending requests is already complete.
+            if self.seq == self.rows.len() as u64 && !self.replaying {
+                self.background = false;
+                self.subscribed = false;
+            } else {
+                *self = Self::default();
+            }
+        }
+    }
+
     pub(super) fn pending_permissions(&self) -> impl Iterator<Item = &Row> {
         self.permissions.values().map(|&index| &self.rows[index])
     }
@@ -353,6 +392,19 @@ impl Timeline {
     }
 
     fn apply(&mut self, envelope: PreparedEvent) -> Option<WaveMoment> {
+        if self.background
+            && !matches!(
+                envelope.wire(),
+                Some(
+                    SessionEventKind::PermissionRequested { .. }
+                        | SessionEventKind::PermissionResolved { .. }
+                        | SessionEventKind::TurnCompleted { .. }
+                        | SessionEventKind::StateChanged { .. }
+                )
+            )
+        {
+            return None;
+        }
         let live = envelope.live;
         let event = match envelope.kind {
             PreparedKind::Wire(event) => event,
@@ -475,6 +527,20 @@ impl Timeline {
     }
 
     pub(super) fn resolve(&mut self, request_id: &str, decision: PermissionDecision) {
+        if self.background {
+            if let Some(index) = self.permissions.remove(request_id) {
+                self.rows.swap_remove(index);
+                if let Some(Row {
+                    content: Content::Permission(moved),
+                    ..
+                }) = self.rows.get(index)
+                {
+                    self.permissions.insert(moved.request_id.clone(), index);
+                }
+                self.list.reset(self.rows.len());
+            }
+            return;
+        }
         if let Some(index) = self.permissions.remove(request_id)
             && let Content::Permission(permission) = &mut self.rows[index].content
         {
@@ -484,6 +550,12 @@ impl Timeline {
     }
 
     fn expire_permissions(&mut self) {
+        if self.background {
+            self.permissions.clear();
+            self.rows.clear();
+            self.list.reset(0);
+            return;
+        }
         for (_, index) in std::mem::take(&mut self.permissions) {
             if let Content::Permission(permission) = &mut self.rows[index].content {
                 permission.status = PermissionStatus::Expired;

@@ -381,6 +381,13 @@ impl Workspaces {
         self.layout.sets.get(self.current()?)
     }
 
+    pub(crate) fn has_session_tab(&self, id: &str) -> bool {
+        self.layout
+            .sets
+            .values()
+            .any(|set| set.tabs.iter().any(|tab| tab.session_id() == Some(id)))
+    }
+
     pub(crate) fn tabs(&self) -> &[Tab] {
         self.set().map_or(&[], |set| set.tabs.as_slice())
     }

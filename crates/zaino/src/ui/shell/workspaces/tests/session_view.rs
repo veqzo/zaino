@@ -2746,6 +2746,88 @@ async fn cancelled_turn_expires_pending_permission_without_tool_output(app: &mut
 }
 
 #[gpui::test]
+async fn closed_tab_releases_history_and_reloads_with_draft(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 1,
+        timestamp_ms: 0,
+        event: SessionEventKind::PromptSubmitted {
+            text: "Review".into(),
+        },
+    });
+    fixture.open_session();
+    fixture.wait("session-user-1");
+    fixture.click("session-composer");
+    fixture.view.simulate_input("Keep this draft");
+    fixture.click("close-tab-0");
+    let result = SessionEventKind::AgentMessageChunk {
+        text: "Done".into(),
+    };
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 2,
+        timestamp_ms: 0,
+        event: result.clone(),
+    });
+    fixture.emit(2, result);
+    fixture.emit(
+        3,
+        SessionEventKind::TurnCompleted {
+            stop_reason: "end_turn".into(),
+        },
+    );
+    fixture.wait_until("completion toast", |f| {
+        f.root_shell.read_with(&f.view, |shell, _| {
+            shell
+                .ui_toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.ends_with("finished"))
+        })
+    });
+    fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        assert!(
+            !shell
+                .workspace_shell
+                .sessions
+                .timelines
+                .contains_key(&fixture.session_id)
+        );
+    });
+    fixture.open_session();
+    fixture.wait("session-user-1");
+    fixture.wait("session-agent-2");
+    fixture.click("session-composer");
+    fixture.view.simulate_keystrokes("enter");
+    fixture.wait("session-user-3");
+    let history = fixture
+        .client
+        .session_subscribe(zaino_protocol::SessionSubscribeParams {
+            session_id: fixture.session_id.clone(),
+            after_seq: Some(2),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        history.events[0].event,
+        SessionEventKind::PromptSubmitted {
+            text: "Keep this draft".into()
+        }
+    );
+    fixture.click("close-tab-0");
+    fixture.permission(4);
+    fixture.wait("session-island");
+    fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        assert!(
+            shell
+                .ui_toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.ends_with("needs you"))
+        );
+    });
+}
+
+#[gpui::test]
 async fn history_joins_the_live_timeline_and_renders_acp_updates(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     for (seq, event) in [

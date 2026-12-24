@@ -239,7 +239,7 @@ impl Element for Overlay {
         // A focused keyboard control moves the scroll offset for the next frame so its
         // hitboxes and painted bounds keep using the same offset.
         if self.scroll_to_focused(window) {
-            super::focus_scroll::request_retry();
+            super::focus_scroll::request_scroll();
             window.defer(cx, |window, _| window.refresh());
         }
         self.thumbs(window, cx)
@@ -268,17 +268,22 @@ fn scroll_into_view(handle: &ScrollHandle, requested: Bounds<Pixels>, rem: Pixel
     let max = handle.max_offset();
     let margin = unit(8.0).to_pixels(rem);
     let mut target = offset;
-    let fits_height = requested.size.height <= view.size.height - margin * 2.0;
-    if requested.top() < view.top() + margin {
-        target.y += view.top() + margin - requested.top();
-    } else if fits_height && requested.bottom() > view.bottom() - margin {
-        target.y -= requested.bottom() - (view.bottom() - margin);
+    // A control that is nearly as large as the view gets a smaller margin, so all of it shows.
+    let room = |free: Pixels| margin.min((free / 2.0).max(px(0.0)));
+    let margin_y = room(view.size.height - requested.size.height);
+    if requested.top() < view.top() + margin_y {
+        target.y += view.top() + margin_y - requested.top();
+    } else if requested.size.height <= view.size.height
+        && requested.bottom() > view.bottom() - margin_y
+    {
+        target.y -= requested.bottom() - (view.bottom() - margin_y);
     }
-    let fits_width = requested.size.width <= view.size.width - margin * 2.0;
-    if requested.left() < view.left() + margin {
-        target.x += view.left() + margin - requested.left();
-    } else if fits_width && requested.right() > view.right() - margin {
-        target.x -= requested.right() - (view.right() - margin);
+    let margin_x = room(view.size.width - requested.size.width);
+    if requested.left() < view.left() + margin_x {
+        target.x += view.left() + margin_x - requested.left();
+    } else if requested.size.width <= view.size.width && requested.right() > view.right() - margin_x
+    {
+        target.x -= requested.right() - (view.right() - margin_x);
     }
     target.x = target.x.clamp(-max.x, px(0.0));
     target.y = target.y.clamp(-max.y, px(0.0));

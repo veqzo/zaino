@@ -5350,6 +5350,45 @@ async fn composer_selection_popover_works_with_the_keyboard(app: &mut TestAppCon
 }
 
 #[gpui::test]
+async fn composer_selection_popover_scrolls_the_highlighted_option_into_view(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    let ids: Vec<String> = (0..12).map(|index| format!("model-{index}")).collect();
+    let options: Vec<(&str, &str)> = ids.iter().map(|id| (id.as_str(), id.as_str())).collect();
+    set_live_selections(
+        &fixture,
+        live_selection("model-0", &options),
+        live_selection("build", &[("plan", "Plan"), ("build", "Build")]),
+    );
+    fixture.wait("session-current-Model-model-0");
+    fixture.click("session-select-Model");
+    fixture.wait("session-option-Model-model-0");
+
+    let assert_shown = |fixture: &mut Fixture<'_>, index: usize| {
+        let option = fixture.wait(format!("session-option-Model-model-{index}").leak());
+        let popover = fixture.wait("session-selection-Model");
+        assert!(
+            option.top() >= popover.top() && option.bottom() <= popover.bottom(),
+            "option {index} is hidden: {option:?} not in {popover:?}"
+        );
+    };
+    // Up from the first option wraps to the last one, which starts below the list.
+    fixture.view.simulate_keystrokes("up");
+    assert_shown(&mut fixture, 11);
+    fixture.view.simulate_keystrokes("down");
+    assert_shown(&mut fixture, 0);
+    for index in 1..10 {
+        fixture.view.simulate_keystrokes("down");
+        assert_shown(&mut fixture, index);
+    }
+    press_key(fixture.view, "enter");
+    fixture.wait("session-current-Model-model-9");
+}
+
+#[gpui::test]
 async fn composer_role_button_opens_the_effective_config_panel(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();

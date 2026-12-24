@@ -58,10 +58,6 @@ gpui::actions!(zaino, [FocusNext, FocusPrev]);
 const MODE_SWITCH_WIDTHS: [f32; 2] = [80.0, 80.0];
 
 /// Root GPUI view owning shell state, daemon connection, and keyboard focus.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the shell tracks independent quitting, retry, restart and focus-scroll flags"
-)]
 pub struct ZainoShell {
     tokio_rt: Arc<Runtime>,
     fonts: FontFamilies,
@@ -87,7 +83,10 @@ pub struct ZainoShell {
     effective_view: gpui::Entity<EffectiveConfigView>,
     root_focus: FocusHandle,
     focus_lost: Option<gpui::Subscription>,
-    focus_scroll_pending: bool,
+    /// Focus at the last render; a change scrolls the new control into view.
+    scrolled_focus: Option<gpui::WeakFocusHandle>,
+    #[cfg(test)]
+    renders: usize,
     sidebar_focus: SidebarFocus,
     packages_focus: SkillPackagesFocus,
     skill_packages: SkillPackagesViewModel,
@@ -195,7 +194,9 @@ impl ZainoShell {
             effective_view,
             root_focus: cx.focus_handle(),
             focus_lost: None,
-            focus_scroll_pending: false,
+            scrolled_focus: None,
+            #[cfg(test)]
+            renders: 0,
             sidebar_focus: SidebarFocus::new(cx),
             packages_focus: SkillPackagesFocus::new(cx),
             skill_packages: SkillPackagesViewModel::new(),
@@ -751,10 +752,6 @@ impl ZainoShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focus_scroll_pending {
-            self.focus_scroll_pending = true;
-            cx.notify();
-        }
         if self.pin_dialog.is_some() {
             self.pin_key(&event.keystroke.key, cx);
             return;
@@ -850,13 +847,23 @@ impl ZainoShell {
                     self.close_pins(window, cx);
                 } else if self.sync.is_popover_open() {
                     self.dismiss_conflict(window, cx);
-                } else {
+                } else if window.focused(cx).is_some() && !self.root_focus.is_focused(window) {
                     window.blur(cx);
+                } else {
+                    return;
                 }
                 cx.notify();
             }
             _ => {}
         }
+    }
+
+    fn shows_session(&self) -> bool {
+        self.state.route == NavRoute::Workspace
+            && matches!(
+                self.workspace_shell.model.active(),
+                Some(crate::model::workspaces::Tab::Session(_))
+            )
     }
 
     fn render_main_panel(
@@ -963,6 +970,9 @@ impl ZainoShell {
                     .children(usage_notice)
                     // Scroll scaled pages independently of the drawer and tabs.
                     .child(if window.rem_size() > px(crate::theme::BASE_REM) {
+                        // A Session reflows, so it needs less width than the other pages
+                        // and fits beside the sidebar without a horizontal scroll.
+                        let min_width = if self.shows_session() { 590. } else { 650. };
                         crate::ui::scrollbar::scrolled(
                             "scaled-page",
                             div()
@@ -974,7 +984,7 @@ impl ZainoShell {
                                     div()
                                         .debug_selector(|| "scaled-page-content".into())
                                         .size_full()
-                                        .min_w(unit(650.))
+                                        .min_w(unit(min_width))
                                         .min_h(unit(540.))
                                         .child(content),
                                 ),
@@ -1332,11 +1342,20 @@ impl Render for ZainoShell {
             });
         }
 
-        let scroll_pending =
-            std::mem::take(&mut self.focus_scroll_pending) || super::focus_scroll::take_retry();
-        super::focus_scroll::begin_frame(scroll_pending);
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         let scale = self.settings_page.read(cx).ui_scale();
-        if self.applied_scale != scale {
+        let scale_changed = self.applied_scale != scale;
+        // Only a moved focus, a new scale or a request from a text field or scroll area may
+        // scroll. Other renders keep the position that the user chose.
+        let focused = window.focused(cx).map(|focus| focus.downgrade());
+        let focus_moved = self.scrolled_focus != focused;
+        self.scrolled_focus = focused;
+        let requested = super::focus_scroll::take_request();
+        super::focus_scroll::begin_frame(focus_moved || scale_changed || requested);
+        if scale_changed {
             window.set_rem_size(scale.rem_size());
             self.remeasure_timelines();
             self.applied_scale = scale;
@@ -1455,8 +1474,6 @@ impl Render for ZainoShell {
             .flex()
             .flex_row()
             .on_action(cx.listener(|shell, _: &FocusNext, window, cx| {
-                shell.focus_scroll_pending = true;
-                cx.notify();
                 if shell.pin_dialog.is_some() || shell.hold_delete_dialog.is_some() {
                     return;
                 }
@@ -1469,8 +1486,6 @@ impl Render for ZainoShell {
                 }
             }))
             .on_action(cx.listener(|shell, _: &FocusPrev, window, cx| {
-                shell.focus_scroll_pending = true;
-                cx.notify();
                 if shell.pin_dialog.is_some() || shell.hold_delete_dialog.is_some() {
                     return;
                 }
@@ -1483,10 +1498,6 @@ impl Render for ZainoShell {
                 }
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if !this.focus_scroll_pending {
-                    this.focus_scroll_pending = true;
-                    cx.notify();
-                }
                 let key = &event.keystroke;
                 let modifiers = key.modifiers;
                 if !(modifiers.control || modifiers.platform) || modifiers.alt || modifiers.function

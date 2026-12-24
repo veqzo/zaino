@@ -57,6 +57,7 @@ pub(super) struct WorkspaceShell {
     pub(super) save: Option<tokio::task::JoinHandle<()>>,
     selection_menu: Option<(String, SelectionControl)>,
     selection_index: usize,
+    selection_scroll: ScrollHandle,
     pub(super) session_focus: BTreeMap<String, FocusHandle>,
     session_bounds: Rc<RefCell<BTreeMap<String, Bounds<gpui::Pixels>>>>,
     pub(super) sessions: session::Sessions,
@@ -979,6 +980,7 @@ impl ZainoShell {
             .on_click(cx.listener(move |shell, _, _, cx| {
                 shell.workspace_shell.selection_menu = (!open).then(|| menu.clone());
                 shell.workspace_shell.selection_index = 0;
+                shell.workspace_shell.selection_scroll = ScrollHandle::new();
                 cx.notify();
             }));
         let option_ids: Vec<String> = selection
@@ -1005,14 +1007,20 @@ impl ZainoShell {
                         window.prevent_default();
                     }
                     "down" if option_count > 0 => {
-                        shell.workspace_shell.selection_index = (highlighted + 1) % option_count;
+                        let next = (highlighted + 1) % option_count;
+                        shell.workspace_shell.selection_index = next;
+                        shell.workspace_shell.selection_scroll.scroll_to_item(next);
                         cx.notify();
                         cx.stop_propagation();
                         window.prevent_default();
                     }
                     "up" if option_count > 0 => {
-                        shell.workspace_shell.selection_index =
-                            (highlighted + option_count - 1) % option_count;
+                        let previous = (highlighted + option_count - 1) % option_count;
+                        shell.workspace_shell.selection_index = previous;
+                        shell
+                            .workspace_shell
+                            .selection_scroll
+                            .scroll_to_item(previous);
                         cx.notify();
                         cx.stop_propagation();
                         window.prevent_default();
@@ -1094,9 +1102,14 @@ impl ZainoShell {
                 .p(unit(5.0))
                 .flex()
                 .flex_col()
-                .child(crate::ui::scrollbar::scrolled(
+                .child(crate::ui::scrollbar::scrollbars_for(
                     list_name,
-                    list.max_h(unit(220.0)).overflow_y_scroll(),
+                    crate::ui::scrollbar::ScrollSource::Handle(
+                        self.workspace_shell.selection_scroll.clone(),
+                    ),
+                    list.max_h(unit(220.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.workspace_shell.selection_scroll),
                 ));
             anchor = anchor.child(gpui::deferred(crate::ui::components::Popover(
                 match control {

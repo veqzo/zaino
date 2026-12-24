@@ -565,23 +565,33 @@ impl ZainoShell {
                     }))
                     .child(tile)
                     .child(
+                        // A narrow card moves the Harness under the Role instead of cutting it.
                         div()
-                            .debug_selector(move || name_selector.clone())
-                            .w(unit(110.0))
-                            .flex_none()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(colors::TEXT.to_hsla())
-                            .truncate()
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(move || harness_selector.clone())
                             .flex_1()
                             .min_w(unit(0.0))
-                            .truncate()
-                            .text_color(colors::TEXT.to_hsla())
-                            .child(name),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x(unit(12.0))
+                            .child(
+                                div()
+                                    .debug_selector(move || name_selector.clone())
+                                    .w(unit(110.0))
+                                    .flex_none()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(colors::TEXT.to_hsla())
+                                    .truncate()
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(move || harness_selector.clone())
+                                    .flex_1()
+                                    .min_w(unit(80.0))
+                                    .truncate()
+                                    .text_color(colors::TEXT.to_hsla())
+                                    .child(name),
+                            ),
                     )
                     .child(
                         div()

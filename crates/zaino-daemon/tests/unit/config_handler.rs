@@ -391,3 +391,22 @@ fn preview_preserves_claude_config_dir_when_equal_to_home_dot_claude() -> anyhow
     );
     Ok(())
 }
+
+#[test]
+fn regenerate_result_shows_paths_without_the_verbatim_prefix() -> anyhow::Result<()> {
+    let verbatim = |name: &str| std::path::PathBuf::from(format!(r"\\?\C:\Users\ana\{name}"));
+    let result = super::regenerate_result(crate::generate::GenerateReport {
+        machine: zaino_config::MachineName::new("laptop")?,
+        written_files: vec![verbatim("written")],
+        removed_files: vec![verbatim("removed")],
+        skipped_drifted: vec![verbatim("drifted")],
+        skipped_unmanaged: Vec::new(),
+        warnings: Vec::new(),
+        entry_errors: Vec::new(),
+        pending_approvals: Vec::new(),
+    });
+    assert_eq!(result.written_files, [r"C:\Users\ana\written"]);
+    assert_eq!(result.removed_files, [r"C:\Users\ana\removed"]);
+    assert_eq!(result.skipped_drifted, [r"C:\Users\ana\drifted"]);
+    Ok(())
+}

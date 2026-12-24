@@ -45,7 +45,7 @@ mod focus_scroll {
     thread_local! {
         static ACTIVE: Cell<bool> = const { Cell::new(false) };
         static BOUNDS: Cell<Option<Bounds<Pixels>>> = const { Cell::new(None) };
-        static RETRY: Cell<bool> = const { Cell::new(false) };
+        static REQUESTED: Cell<bool> = const { Cell::new(false) };
         static STACK: RefCell<Vec<SharedString>> = const { RefCell::new(Vec::new()) };
         static OWNERS: RefCell<Vec<SharedString>> = const { RefCell::new(Vec::new()) };
     }
@@ -93,12 +93,29 @@ mod focus_scroll {
         BOUNDS.with(Cell::get)
     }
 
-    pub(super) fn request_retry() {
-        RETRY.with(|value| value.set(true));
+    #[cfg(test)]
+    thread_local! {
+        static CLIP: Cell<Option<Bounds<Pixels>>> = const { Cell::new(None) };
     }
 
-    pub(super) fn take_retry() -> bool {
-        RETRY.with(|value| value.replace(false))
+    /// The area that the enclosing elements leave visible around the focused control.
+    #[cfg(test)]
+    pub(super) fn set_clip(clip: Bounds<Pixels>) {
+        CLIP.with(|value| value.set(Some(clip)));
+    }
+
+    #[cfg(test)]
+    pub(super) fn clip() -> Option<Bounds<Pixels>> {
+        CLIP.with(Cell::get)
+    }
+
+    /// Lets the next render scroll the focused control into view.
+    pub(super) fn request_scroll() {
+        REQUESTED.with(|value| value.set(true));
+    }
+
+    pub(super) fn take_request() -> bool {
+        REQUESTED.with(|value| value.replace(false))
     }
 
     pub(super) fn marker() -> Hsla {
@@ -142,6 +159,8 @@ impl KeyboardControl for gpui::Stateful<gpui::Div> {
                                 && focus_scroll::is_marker(&window.text_style())
                             {
                                 focus_scroll::set_bounds(bounds);
+                                #[cfg(test)]
+                                focus_scroll::set_clip(window.content_mask().bounds);
                                 window.request_autoscroll(bounds);
                             }
                         },

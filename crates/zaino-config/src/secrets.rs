@@ -144,6 +144,15 @@ impl SecretMap {
             .any(|value| !value.is_empty() && text.contains(value))
     }
 
+    /// Checks one diagnostic line, including fragments of multiline credentials.
+    pub fn contains_value_line_in(&self, text: &str) -> bool {
+        self.env_vars
+            .values()
+            .chain(self.dotenv_vars.values())
+            .flat_map(|value| value.lines())
+            .any(|line| !line.is_empty() && text.contains(line))
+    }
+
     /// Returns the number of distinct addressable variables across process env and `.env`.
     pub fn len(&self) -> usize {
         let dotenv_only = self

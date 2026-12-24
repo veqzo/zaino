@@ -1596,7 +1596,7 @@ impl SessionManager {
                         }
                     }
                     AcpIncoming::Exited => {
-                        let status = acp.wait_exit().await;
+                        let (status, stderr) = acp.wait_exit().await;
                         let mut guard = entry.record.lock().await;
                         if guard.archiving || guard.dto.archived {
                             break;
@@ -1606,7 +1606,7 @@ impl SessionManager {
                         let relay = guard.relay.take();
                         clear_live_selections(&mut guard, &manager.notifications);
                         let exit_detail = match status {
-                            Some(st) => format!("agent exited with status {st}"),
+                            Some(st) => format!("agent exited with status {st}{stderr}"),
                             None => "agent exited unexpectedly".to_owned(),
                         };
                         set_state(

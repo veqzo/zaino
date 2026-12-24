@@ -52,6 +52,12 @@ impl AnimationSlot {
         self
     }
 
+    /// Starts a new layout pass of the view that holds the placeholder. Only that
+    /// view calls this, so a reused cached view keeps its measured bounds.
+    pub(crate) fn age(&self) {
+        self.generation.set(self.generation.get() + 1);
+    }
+
     pub(crate) fn bounds(&self) -> Option<SlotBounds> {
         let state = self.state.take();
         let current = if state.seen == self.generation.get() {

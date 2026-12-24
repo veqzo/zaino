@@ -49,6 +49,8 @@ pub struct HoldDeleteProps {
 pub enum HoldDeleteEvent {
     /// The 900 ms completion display ended and the host can drop the dialog.
     Closed,
+    /// The developer closed the dialog without deleting.
+    Dismissed,
 }
 
 impl EventEmitter<HoldDeleteEvent> for HoldDeleteDialog {}
@@ -64,9 +66,11 @@ type CompletionAction = Box<dyn FnOnce(&mut Window, &mut App)>;
 /// Dialog that runs its completion action only after a full 1.6 s hold.
 ///
 /// Holding the mouse button, Space or Enter fills the pixel bar in 1600 ms. Releasing
-/// drains it in 350 ms. Escape, pointer exit and loss of window focus count as a release
+/// drains it in 350 ms. Escape during a hold, pointer exit and loss of window focus count as a release
 /// (`DESIGN.md` §4.12, §5.4 B). The completion action runs once on completion, and the
 /// dialog emits [`HoldDeleteEvent::Closed`] after the 900 ms completion display.
+/// Escape without an active hold, and a press on the scrim, emit
+/// [`HoldDeleteEvent::Dismissed`] and drop the completion action.
 pub struct HoldDeleteDialog {
     props: HoldDeleteProps,
     fonts: FontFamilies,
@@ -77,6 +81,7 @@ pub struct HoldDeleteDialog {
     completion: Option<CompletionAction>,
     observers: Option<Vec<Subscription>>,
     initial_focus_done: bool,
+    previous_focus: Option<FocusHandle>,
     frozen: Option<(f32, bool)>,
 }
 
@@ -98,6 +103,7 @@ impl HoldDeleteDialog {
             completion: Some(Box::new(on_complete)),
             observers: None,
             initial_focus_done: false,
+            previous_focus: None,
             frozen: None,
         }
     }
@@ -191,6 +197,27 @@ impl HoldDeleteDialog {
         }
     }
 
+    /// Handles Escape: releases an active hold, or else closes the dialog.
+    pub(crate) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input.is_some() {
+            self.release_hold(window, cx);
+        } else {
+            self.dismiss(window, cx);
+        }
+    }
+
+    /// Closes the dialog without deleting. A completed hold cannot be undone.
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.is_complete() || self.completion.take().is_none() {
+            return;
+        }
+        self.input = None;
+        if let Some(previous) = self.previous_focus.take() {
+            window.focus(&previous, cx);
+        }
+        cx.emit(HoldDeleteEvent::Dismissed);
+    }
+
     fn release_input(&mut self, input: HoldInput, window: &mut Window, cx: &mut Context<Self>) {
         if self.input == Some(input) {
             self.release_hold(window, cx);
@@ -233,6 +260,7 @@ impl Render for HoldDeleteDialog {
         self.ensure_observers(window, cx);
         if !self.initial_focus_done {
             self.initial_focus_done = true;
+            self.previous_focus = window.focused(cx);
             window.focus(&self.focus, cx);
         }
         let now = cx.background_executor().now();
@@ -352,7 +380,7 @@ impl Render for HoldDeleteDialog {
                     }
                     "escape" => {
                         cx.stop_propagation();
-                        dialog.release_hold(window, cx);
+                        dialog.escape(window, cx);
                     }
                     _ => {}
                 }
@@ -482,6 +510,7 @@ impl Render for HoldDeleteDialog {
 
         let body = div()
             .debug_selector(|| "hold-delete-dialog".into())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .w_full()
             .flex()
             .flex_col()
@@ -494,6 +523,9 @@ impl Render for HoldDeleteDialog {
             id: "hold-delete",
             width: DIALOG_WIDTH,
             body,
+            on_scrim: Some(Box::new(cx.listener(|dialog, _, window, cx| {
+                dialog.dismiss(window, cx);
+            }))),
         }
         .into_any_element()
     }

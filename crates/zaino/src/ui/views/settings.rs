@@ -82,6 +82,7 @@ use crate::model::{
     SettingsViewModel,
 };
 use crate::theme::{colors, layout};
+use zaino_protocol::escape_terminal_text;
 
 mod render;
 
@@ -116,7 +117,10 @@ struct ScriptFinished {
     error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Finished script runs kept on the page. Running ones are always kept.
+const FINISHED_SCRIPT_RUNS: usize = 5;
+
+#[derive(Debug, Clone)]
 struct ScriptRunView {
     operation_id: String,
     workspace_id: String,
@@ -125,6 +129,8 @@ struct ScriptRunView {
     finished: Option<ScriptFinished>,
     cancel_requested: bool,
     cancel_error: Option<String>,
+    /// Scroll position of the output box.
+    scroll: gpui::ScrollHandle,
 }
 
 /// Events sent from the Settings page to the shell.
@@ -230,8 +236,8 @@ pub(crate) struct SettingsPage {
     archive_busy: bool,
     archive_seq: u64,
     archive_feedback: Option<ArchiveFeedback>,
-    script_run: Option<ScriptRunView>,
-    script_cancel_seq: u64,
+    /// One entry per script operation, oldest first.
+    script_runs: Vec<ScriptRunView>,
     approval_refresh: ApprovalRefresh,
     scripts: Option<Vec<zaino_protocol::PendingApproval>>,
     rtk: RtkView,
@@ -334,8 +340,7 @@ impl SettingsPage {
             archive_busy: false,
             archive_seq: 0,
             archive_feedback: None,
-            script_run: None,
-            script_cancel_seq: 0,
+            script_runs: Vec::new(),
             rtk: RtkView::Pending("Disconnected"),
             approval_refresh: ApprovalRefresh::default(),
             scripts: None,
@@ -405,8 +410,7 @@ impl SettingsPage {
         self.archive_busy = false;
         self.archive_seq = self.archive_seq.wrapping_add(1);
         self.archive_feedback = None;
-        self.script_run = None;
-        self.script_cancel_seq = self.script_cancel_seq.wrapping_add(1);
+        self.script_runs.clear();
         self.client = Some(client);
         self.run_rtk(RtkAction::Status, cx);
         self.reload(cx);
@@ -1065,13 +1069,20 @@ impl SettingsPage {
         let request = HoldDeleteRequest {
             title: "Delete worktree".to_owned(),
             explanation: delete_explanation(&flow.name, &flow.branch),
-            item_name: flow.name.clone(),
-            branch,
+            item_name: escape_terminal_text(&flow.name),
+            branch: escape_terminal_text(&branch),
         };
         self.archive = Some(flow);
         self.archive_feedback = None;
         cx.emit(SettingsEvent::HoldDelete(request));
         cx.notify();
+    }
+
+    /// Forgets the pending archive after the developer closed the dialog.
+    pub(crate) fn cancel_archive(&mut self, cx: &mut Context<Self>) {
+        if !self.archive_busy && self.archive.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// Starts the Daemon archive after a completed hold-to-delete action.
@@ -1088,7 +1099,8 @@ impl SettingsPage {
                 workspace_id: flow.workspace_id.clone(),
                 text: format!(
                     "Daemon is not connected. The worktree {} and its sessions stay on disk. The branch {} stays.",
-                    flow.path, flow.branch
+                    escape_terminal_text(&flow.path),
+                    escape_terminal_text(&flow.branch)
                 ),
             });
             cx.emit(SettingsEvent::CloseHoldDelete);
@@ -1144,8 +1156,8 @@ impl SettingsPage {
                             let request = HoldDeleteRequest {
                                 title: "Delete worktree".to_owned(),
                                 explanation: confirmation_explanation(&message, &flow.branch),
-                                item_name: flow.name,
-                                branch: flow.branch.clone(),
+                                item_name: escape_terminal_text(&flow.name),
+                                branch: escape_terminal_text(&flow.branch),
                             };
                             page.archive_feedback = Some(ArchiveFeedback {
                                 workspace_id: flow.workspace_id,
@@ -1246,82 +1258,114 @@ impl SettingsPage {
     /// Returns the exit code of the latest finished Workspace script.
     #[cfg(test)]
     pub(crate) fn script_finished_exit_code(&self) -> Option<i32> {
-        self.script_run.as_ref()?.finished.as_ref()?.exit_code
+        self.script_runs
+            .iter()
+            .rev()
+            .find_map(|run| run.finished.as_ref()?.exit_code)
     }
 
-    /// Applies one `script.output` notification to the running script card.
+    /// Applies one `script.output` notification to the card of its operation.
     pub(crate) fn apply_script_output(
         &mut self,
         notification: zaino_protocol::ScriptOutputNotification,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .script_run
-            .as_ref()
-            .is_none_or(|view| view.operation_id != notification.operation_id)
-        {
-            self.script_run = Some(ScriptRunView {
-                operation_id: notification.operation_id.clone(),
-                workspace_id: notification.workspace_id.clone(),
-                script: notification.script,
-                output: String::new(),
-                finished: None,
-                cancel_requested: false,
-                cancel_error: None,
+        let index = self
+            .script_runs
+            .iter()
+            .position(|run| run.operation_id == notification.operation_id)
+            .unwrap_or_else(|| {
+                self.script_runs.push(ScriptRunView {
+                    operation_id: notification.operation_id.clone(),
+                    workspace_id: notification.workspace_id.clone(),
+                    script: notification.script,
+                    output: String::new(),
+                    finished: None,
+                    cancel_requested: false,
+                    cancel_error: None,
+                    scroll: gpui::ScrollHandle::new(),
+                });
+                self.script_runs.len() - 1
             });
-        }
-        let Some(view) = self.script_run.as_mut() else {
+        let Some(view) = self.script_runs.get_mut(index) else {
             return;
         };
         view.workspace_id.clone_from(&notification.workspace_id);
         view.script = notification.script;
         match notification.event {
+            zaino_protocol::ScriptOutputEvent::Started => {}
             zaino_protocol::ScriptOutputEvent::Stdout { text }
             | zaino_protocol::ScriptOutputEvent::Stderr { text } => {
+                // Follow the end unless the developer scrolled up.
+                let at_end = view.scroll.offset().y <= gpui::px(1.0) - view.scroll.max_offset().y;
                 append_script_output(&mut view.output, &text);
+                if at_end {
+                    view.scroll.scroll_to_bottom();
+                }
             }
             zaino_protocol::ScriptOutputEvent::Finished { exit_code, error } => {
                 view.finished = Some(ScriptFinished { exit_code, error });
                 view.cancel_requested = false;
+                self.drop_old_script_runs();
             }
         }
         cx.notify();
     }
 
-    /// Requests cancellation of the displayed Workspace script.
-    pub(crate) fn cancel_script(&mut self, cx: &mut Context<Self>) {
-        let Some(run) = self.script_run.as_mut() else {
+    fn drop_old_script_runs(&mut self) {
+        let finished = self
+            .script_runs
+            .iter()
+            .filter(|run| run.finished.is_some())
+            .count();
+        let mut excess = finished.saturating_sub(FINISHED_SCRIPT_RUNS);
+        self.script_runs.retain(|run| {
+            let drop_run = excess > 0 && run.finished.is_some();
+            if drop_run {
+                excess -= 1;
+            }
+            !drop_run
+        });
+    }
+
+    fn script_run_mut(&mut self, operation_id: &str) -> Option<&mut ScriptRunView> {
+        self.script_runs
+            .iter_mut()
+            .find(|run| run.operation_id == operation_id)
+    }
+
+    /// Requests cancellation of one Workspace script operation.
+    pub(crate) fn cancel_script(&mut self, operation_id: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(run) = self.script_run_mut(operation_id) else {
             return;
         };
         if run.finished.is_some() || run.cancel_requested {
             return;
         }
-        let Some(client) = self.client.clone() else {
-            return;
-        };
         run.cancel_requested = true;
         run.cancel_error = None;
         let operation_id = run.operation_id.clone();
-        self.script_cancel_seq = self.script_cancel_seq.wrapping_add(1);
-        let seq = self.script_cancel_seq;
         let target = client.clone();
-        let task = self.rt.spawn(async move {
-            target
-                .workspace_cancel_operation(zaino_protocol::WorkspaceOperation { operation_id })
-                .await
-        });
+        let params = zaino_protocol::WorkspaceOperation {
+            operation_id: operation_id.clone(),
+        };
+        let task = self
+            .rt
+            .spawn(async move { target.workspace_cancel_operation(params).await });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             drop(this.update(cx, |page, cx| {
-                if page.script_cancel_seq != seq
-                    || !page
-                        .client
-                        .as_ref()
-                        .is_some_and(|active| Arc::ptr_eq(active, &client))
+                if !page
+                    .client
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &client))
                 {
                     return;
                 }
-                if let Some(run) = page.script_run.as_mut() {
+                if let Some(run) = page.script_run_mut(&operation_id) {
                     match result {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => {
@@ -1445,31 +1489,36 @@ fn append_script_output(output: &mut String, text: &str) {
 }
 
 fn delete_explanation(name: &str, branch: &str) -> String {
+    let (name, branch) = (escape_terminal_text(name), escape_terminal_text(branch));
     format!(
-        "This removes {name} and archives its sessions. It can’t be undone. The branch {branch} stays."
+        "This removes {name} and archives its sessions. Ignored files in the worktree are deleted too. It can’t be undone. The branch {branch} stays."
     )
 }
 
 fn confirmation_explanation(message: &str, branch: &str) -> String {
-    if message.contains("submodule") {
-        format!(
-            "This worktree contains submodules. Holding deletes it and its submodules. It can’t be undone. The branch {branch} stays."
-        )
-    } else if message.contains("uncommitted changes") {
-        format!(
-            "This worktree has uncommitted changes. Holding discards those changes. It can’t be undone. The branch {branch} stays."
-        )
-    } else {
-        format!(
-            "The Daemon asked for confirmation: {message}. It can’t be undone. The branch {branch} stays."
-        )
-    }
+    let branch = escape_terminal_text(branch);
+    let submodules = message.contains("submodule");
+    let uncommitted = message.contains("uncommitted changes");
+    let reason = match (submodules, uncommitted) {
+        (true, true) => "This worktree contains submodules and has uncommitted changes. Holding discards those changes and deletes it and its submodules.".to_owned(),
+        (true, false) => "This worktree contains submodules. Holding deletes it and its submodules, with any uncommitted changes inside them.".to_owned(),
+        (false, true) => "This worktree has uncommitted changes. Holding discards those changes.".to_owned(),
+        (false, false) => format!(
+            "The Daemon asked for confirmation: {}.",
+            escape_terminal_text(message)
+        ),
+    };
+    format!(
+        "{reason} Ignored files are deleted too. It can’t be undone. The branch {branch} stays."
+    )
 }
 
 fn archive_failure_text(message: &str, path: &str, branch: &str) -> String {
+    let (path, branch) = (escape_terminal_text(path), escape_terminal_text(branch));
+    let shown = escape_terminal_text(message);
     if message.starts_with("Sessions archived, worktree archive incomplete") {
         format!(
-            "Sessions are archived and keep their history. The worktree archive is incomplete for {path}: {message}. The branch {branch} stays. Use Delete… again to retry cleanup."
+            "Sessions are archived and keep their history. The worktree archive is incomplete for {path}: {shown}. The branch {branch} stays. Use Delete… again to retry cleanup."
         )
     } else if message.contains("archive cancelled") {
         format!(
@@ -1477,11 +1526,11 @@ fn archive_failure_text(message: &str, path: &str, branch: &str) -> String {
         )
     } else if message.contains("confirmation required") {
         format!(
-            "Archive refused: {message}. The worktree {path} and its sessions stay on disk. The branch {branch} stays."
+            "Archive refused: {shown}. The worktree {path} and its sessions stay on disk. The branch {branch} stays."
         )
     } else {
         format!(
-            "Archive failed: {message}. The Client removed no files. Check {path}; the branch {branch} stays."
+            "Archive failed: {shown}. The Client removed no files. Check {path}; the branch {branch} stays."
         )
     }
 }
@@ -1813,8 +1862,7 @@ mod tests {
                 archive_busy: false,
                 archive_seq: 0,
                 archive_feedback: None,
-                script_run: None,
-                script_cancel_seq: 0,
+                script_runs: Vec::new(),
                 rtk: RtkView::Pending("Disconnected"),
                 approval_refresh: ApprovalRefresh::default(),
                 scripts: None,
@@ -1892,8 +1940,7 @@ mod tests {
                 archive_busy: false,
                 archive_seq: 0,
                 archive_feedback: None,
-                script_run: None,
-                script_cancel_seq: 0,
+                script_runs: Vec::new(),
                 rtk: RtkView::Pending("Disconnected"),
                 approval_refresh: ApprovalRefresh::default(),
                 scripts: None,
@@ -2805,6 +2852,15 @@ mod tests {
         let delete = delete_explanation("wt-demo", "feat/demo");
         assert!(delete.contains("wt-demo"));
         assert!(delete.contains("The branch feat/demo stays."));
+        assert!(delete.contains("Ignored files in the worktree are deleted too."));
+        let hostile = delete_explanation("wt\u{202e}x", "feat/\u{1b}[2J");
+        assert!(!hostile.contains(['\u{202e}', '\u{1b}']), "{hostile}");
+        let both = confirmation_explanation(
+            "worktree contains submodules and has uncommitted changes; confirmation required",
+            "feat/demo",
+        );
+        assert!(both.contains("submodules"), "{both}");
+        assert!(both.contains("uncommitted changes"), "{both}");
 
         let dirty = confirmation_explanation(
             "worktree has uncommitted changes; confirmation required",
@@ -3002,6 +3058,103 @@ mod tests {
         }
     }
 
+    fn script_event(
+        operation: &str,
+        event: zaino_protocol::ScriptOutputEvent,
+    ) -> zaino_protocol::ScriptOutputNotification {
+        zaino_protocol::ScriptOutputNotification {
+            operation_id: operation.to_owned(),
+            workspace_id: "ws\u{202e}".to_owned(),
+            script: zaino_protocol::WorkspaceScript::Check,
+            event,
+        }
+    }
+
+    #[gpui::test]
+    fn parallel_and_silent_scripts_keep_their_own_card_and_cancel(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let client = Arc::new(crate::daemon_client::MockDaemonClient::new());
+        let (page, view) = app.add_window_view(|_, cx| {
+            let mut page = SettingsPage::new(rt.clone(), None, cx);
+            page.connect(client.clone(), cx);
+            page
+        });
+        view.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(4000.0)));
+        page.update(view, |page, cx| {
+            use zaino_protocol::ScriptOutputEvent::{Started, Stdout};
+            page.apply_script_output(script_event("op-silent", Started), cx);
+            page.apply_script_output(script_event("op-loud", Started), cx);
+            for text in ["one\n", "two\u{1b}[2J\r\n"] {
+                let event = Stdout {
+                    text: text.to_owned(),
+                };
+                page.apply_script_output(script_event("op-loud", event), cx);
+            }
+        });
+        view.run_until_parked();
+        assert!(view.debug_bounds("settings-script-run-op-silent").is_some());
+        assert!(view.debug_bounds("settings-script-run-op-loud").is_some());
+        let cancel = view
+            .debug_bounds("settings-script-cancel-op-silent")
+            .expect("cancel silent script");
+        view.simulate_click(cancel.center(), gpui::Modifiers::default());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.workspace_cancel_calls().is_empty() {
+            rt.block_on(tokio::task::yield_now());
+            view.run_until_parked();
+            assert!(Instant::now() < deadline, "cancel request did not run");
+        }
+        assert_eq!(client.workspace_cancel_calls()[0].operation_id, "op-silent");
+        page.read_with(view, |page, _| {
+            let outputs: Vec<_> = page
+                .script_runs
+                .iter()
+                .map(|run| (run.output.as_str(), run.cancel_requested))
+                .collect();
+            assert_eq!(outputs, [("", true), ("one\ntwo\u{1b}[2J\r\n", false)]);
+        });
+    }
+
+    #[gpui::test]
+    fn script_output_scrolls_and_follows_the_last_line(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        view.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(4000.0)));
+        for chunk in 0..3 {
+            page.update(view, |page, cx| {
+                let text = (0..40).fold(String::new(), |text, line| {
+                    format!("{text}{chunk}:{line}\n")
+                });
+                let event = zaino_protocol::ScriptOutputEvent::Stdout { text };
+                page.apply_script_output(script_event("op", event), cx);
+            });
+            view.run_until_parked();
+            view.update(|window, _| window.refresh());
+            view.run_until_parked();
+            let output = view
+                .debug_bounds("settings-script-output")
+                .expect("output box");
+            let last = view
+                .debug_bounds("settings-script-output-end-op")
+                .expect("last line");
+            assert!(output.size.height <= gpui::px(200.0));
+            assert!(
+                last.top() >= output.top() && last.bottom() <= output.bottom(),
+                "last line {last:?} is outside {output:?}"
+            );
+        }
+    }
+
     #[gpui::test]
     fn running_workspace_script_shows_output_exit_code_and_cancel(app: &mut TestAppContext) {
         let rt = Arc::new(
@@ -3057,11 +3210,11 @@ mod tests {
             "workspace-op-1"
         );
         page.read_with(view, |page, _| {
-            let run = page.script_run.as_ref().expect("script run");
+            let run = page.script_runs.first().expect("script run");
             assert_eq!(run.output, "check-started\n");
             assert!(
-                page.script_run
-                    .as_ref()
+                page.script_runs
+                    .first()
                     .is_some_and(|run| run.cancel_requested)
             );
         });
@@ -3082,7 +3235,7 @@ mod tests {
         });
         view.run_until_parked();
         page.read_with(view, |page, _| {
-            let run = page.script_run.as_ref().expect("script run");
+            let run = page.script_runs.first().expect("script run");
             let finished = run.finished.as_ref().expect("finished");
             assert_eq!(finished.exit_code, Some(7));
             assert!(!run.cancel_requested);

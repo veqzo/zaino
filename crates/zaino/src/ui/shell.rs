@@ -644,12 +644,14 @@ impl ZainoShell {
         let subscription = cx.subscribe(
             &dialog,
             |shell, closed, event: &crate::ui::hold_delete::HoldDeleteEvent, cx| {
-                if matches!(event, crate::ui::hold_delete::HoldDeleteEvent::Closed)
-                    && shell.hold_delete_dialog.as_ref() == Some(&closed)
-                {
-                    shell.hold_delete_dialog = None;
-                    cx.notify();
+                if shell.hold_delete_dialog.as_ref() != Some(&closed) {
+                    return;
                 }
+                shell.hold_delete_dialog = None;
+                if matches!(event, crate::ui::hold_delete::HoldDeleteEvent::Dismissed) {
+                    shell.settings_page.update(cx, SettingsPage::cancel_archive);
+                }
+                cx.notify();
             },
         );
         self.hold_delete_dialog = Some(dialog);
@@ -828,6 +830,15 @@ impl ZainoShell {
     ) {
         if self.pin_dialog.is_some() {
             self.pin_key(&event.keystroke.key, cx);
+            return;
+        }
+        // Focus can leave the hold button, so Escape also arrives here.
+        if event.keystroke.key == "escape"
+            && !self.palette.is_open()
+            && let Some(dialog) = self.hold_delete_dialog.clone()
+        {
+            dialog.update(cx, |dialog, cx| dialog.escape(window, cx));
+            cx.stop_propagation();
             return;
         }
         if self.skill_packages.add_dialog.is_some() {

@@ -126,6 +126,7 @@ command = "echo C: synthetic-value        end\u202e\n\u001b"
     let preview = stderr_text(&output);
     assert!(output.status.success(), "{preview}");
     assert!(preview.contains("echo C: [redacted]"), "{preview}");
+    assert!(preview.contains("Incomplete preview"), "{preview}");
     assert!(preview.contains("end") && !preview.contains("        "));
     let record = fs::read_to_string(tmp.path().join("data/command-approvals.json"))?;
     assert!(!record.contains("synthetic-value"));
@@ -135,6 +136,32 @@ command = "echo C: synthetic-value        end\u202e\n\u001b"
     let command = pending["new"].as_str().unwrap_or_default();
     assert!(!command.contains(['\n', '\u{202e}', '\x1b']));
     assert!(command.contains(r"\u{202e}") && command.contains(r"\x20"));
+    Ok(())
+}
+
+#[test]
+fn hook_preview_shows_event_and_matcher() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    write_file(
+        &tmp.path().join(".zaino"),
+        "hooks/check.toml",
+        b"harnesses = ['claude']\nevent = 'PreToolUse'\nmatcher = 'Bash'\ncommand = 'echo ok'\n",
+    )?;
+    let output = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .arg("generate")
+        .output()?;
+    let preview = stderr_text(&output);
+    assert!(output.status.success(), "{preview}");
+    assert!(!preview.contains("Incomplete preview"), "{preview}");
+    let record = fs::read_to_string(tmp.path().join("data/command-approvals.json"))?;
+    let mut record: Value = serde_json::from_str(&record)?;
+    let entry: zaino_protocol::PendingApproval =
+        serde_json::from_value(record["pending"][0].take())?;
+    let shown: Value = serde_json::from_str(&entry.new)?;
+    assert_eq!(shown["event"], "PreToolUse");
+    assert_eq!(shown["matcher"], "Bash");
+    assert!(entry.has_complete_preview());
     Ok(())
 }
 

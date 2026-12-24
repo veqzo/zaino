@@ -89,10 +89,15 @@ pub(crate) struct Dialog {
     pub(crate) id: &'static str,
     pub(crate) width: f32,
     pub(crate) body: Div,
+    /// Runs on a press on the scrim. The body must stop its own presses.
+    pub(crate) on_scrim: Option<ScrimAction>,
 }
+
+pub(crate) type ScrimAction = Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut App)>;
 
 impl gpui::RenderOnce for Dialog {
     fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
+        use gpui::prelude::FluentBuilder as _;
         let progress = entrance(self.id, 200, window, cx);
         let scrim = entrance("dialog-scrim", 140, window, cx);
         div()
@@ -103,6 +108,9 @@ impl gpui::RenderOnce for Dialog {
             .items_center()
             .justify_center()
             .occlude()
+            .when_some(self.on_scrim, |scrim, action| {
+                scrim.on_mouse_down(gpui::MouseButton::Left, action)
+            })
             .bg(gpui::black().opacity(0.74 * scrim))
             .child(
                 self.body

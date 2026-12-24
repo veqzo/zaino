@@ -50,6 +50,9 @@ check = "echo check-started; sleep 60; touch too-late"
     let workspace = &changed["workspace"];
     let mut stdout = String::new();
     let mut stderr = String::new();
+    let first = notification(&mut ws, "script.output").await?;
+    assert_eq!(first["kind"], "started");
+    assert_eq!(first["operation_id"], created["result"]["operation_id"]);
     loop {
         let event = notification(&mut ws, "script.output").await?;
         assert_eq!(event["operation_id"], created["result"]["operation_id"]);
@@ -76,6 +79,10 @@ check = "echo check-started; sleep 60; touch too-late"
     )
     .await?;
     assert!(check["error"].is_null(), "{check}");
+    assert_eq!(
+        notification(&mut ws, "script.output").await?["kind"],
+        "started"
+    );
     let started = notification(&mut ws, "script.output").await?;
     assert_eq!(started["text"], "check-started\n");
     // Archive waits for the running check. Disconnect before it acquires the lock.
@@ -2556,6 +2563,111 @@ async fn workspace_registry_loads_legacy_and_preserves_foreign_fields() -> anyho
         "{after}"
     );
 
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn silent_script_announces_itself_and_can_be_cancelled() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    std::fs::write(repo.join("zaino.toml"), "[scripts]\ncheck = 'sleep 30'\n")?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo})),
+    )
+    .await?;
+    let run = send_rpc(
+        &mut ws,
+        3,
+        "workspace.run_script",
+        Some(json!({"workspace_id": added["result"]["workspace"]["id"]})),
+    )
+    .await?;
+    let started = notification(&mut ws, "script.output").await?;
+    assert_eq!(started["kind"], "started");
+    assert_eq!(started["operation_id"], run["result"]["operation_id"]);
+    let cancelled = send_rpc(
+        &mut ws,
+        4,
+        "workspace.cancel_operation",
+        Some(run["result"].clone()),
+    )
+    .await?;
+    assert!(cancelled["error"].is_null(), "{cancelled}");
+    let finished = notification(&mut ws, "script.output").await?;
+    assert_eq!(finished["error"], "Workspace script cancelled");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_refusal_names_submodules_and_uncommitted_changes() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    // A gitlink without a checkout is enough for the submodule check.
+    git(
+        &repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000,1111111111111111111111111111111111111111,libs/sub",
+        ],
+    )?;
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "gitlink",
+        ],
+    )?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo})),
+    )
+    .await?;
+    send_rpc(
+        &mut ws,
+        3,
+        "workspace.create_worktree",
+        Some(json!({
+            "workspace_id": added["result"]["workspace"]["id"],
+            "branch": "with-gitlink", "new_branch": true,
+        })),
+    )
+    .await?;
+    let changed = notification(&mut ws, "workspace.changed").await?;
+    let workspace = &changed["workspace"];
+    let path = Path::new(workspace["path"].as_str().context("worktree path")?);
+    let params = json!({"workspace_id": workspace["id"]});
+    let clean = send_rpc(&mut ws, 4, "workspace.archive", Some(params.clone())).await?;
+    let message = clean["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("submodules"), "{clean}");
+    assert!(!message.contains("uncommitted changes"), "{clean}");
+    std::fs::write(path.join("pending"), "preserve this edit")?;
+    let dirty = send_rpc(&mut ws, 5, "workspace.archive", Some(params)).await?;
+    let message = dirty["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("submodules"), "{dirty}");
+    assert!(message.contains("uncommitted changes"), "{dirty}");
+    assert!(message.contains("confirmation required"), "{dirty}");
+    assert!(path.join("pending").is_file());
     harness.handle.shutdown().await;
     Ok(())
 }

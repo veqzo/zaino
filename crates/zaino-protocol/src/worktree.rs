@@ -80,6 +80,9 @@ pub enum WorkspaceScript {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ScriptOutputEvent {
+    /// The script process started. Sent before any output, so that a silent
+    /// script can be shown and cancelled. Older Daemons do not send it.
+    Started,
     /// Standard output chunk.
     Stdout {
         /// UTF-8 output, with replacement characters for invalid bytes.

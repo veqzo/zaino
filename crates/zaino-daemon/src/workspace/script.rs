@@ -123,7 +123,7 @@ pub(crate) fn run_script(
             "Workspace script timed out after 600 seconds"
         );
         let delay = if open_pipes == 0 {
-            if let Some(status) = child.child_mut().try_wait()? {
+            if let Some(status) = child.try_wait()? {
                 if let Some(code) = status.code() {
                     return Ok(Some(code));
                 }

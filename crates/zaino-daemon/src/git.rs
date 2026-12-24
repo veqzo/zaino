@@ -184,6 +184,18 @@ impl ChildGuard {
         &mut self.child
     }
 
+    /// Polls the child and disarms the guard once it has been reaped.
+    ///
+    /// After reaping, the child's PID and process group may be reused, so a
+    /// later drop must not signal them.
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let result = self.child.try_wait();
+        if !matches!(result, Ok(None)) {
+            self.disarm();
+        }
+        result
+    }
+
     fn disarm(&mut self) {
         self.armed = false;
     }
@@ -463,17 +475,18 @@ fn spawn_and_capture(
     let mut backoff = ExitBackoff::default();
     let status = loop {
         check_output()?;
-        match guard.child_mut().try_wait() {
-            Ok(Some(status)) if open_pipes == 0 => {
-                guard.disarm();
-                break status;
-            }
-            Ok(_) => {}
-            Err(source) => {
-                return Err(GitError::Wait {
-                    args: args_display,
-                    source,
-                });
+        // Wait for the pipes before reaping the leader. An unreaped leader
+        // keeps its PID and process group reserved until the group is killed.
+        if open_pipes == 0 {
+            match guard.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(source) => {
+                    return Err(GitError::Wait {
+                        args: args_display,
+                        source,
+                    });
+                }
             }
         }
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -1068,6 +1081,27 @@ mod tests {
         assert!(
             redacted.contains("***@example.test:org/repo.git"),
             "SCP userinfo was not redacted: {redacted}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "child guard test deadline")]
+    fn child_guard_disarms_after_reap() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut guard = ChildGuard::spawn(&mut cmd).expect("spawn child");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while guard.try_wait().expect("try_wait child").is_none() {
+            assert!(Instant::now() < deadline, "child did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !guard.armed,
+            "guard stayed armed after the child was reaped"
         );
     }
 

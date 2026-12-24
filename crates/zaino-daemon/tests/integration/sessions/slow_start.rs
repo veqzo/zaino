@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-use zaino_protocol::{METHOD_REQUEST_CANCEL, METHOD_WORKSPACE_ARCHIVE, METHOD_WORKSPACE_DIFF};
+use zaino_protocol::{
+    METHOD_REQUEST_CANCEL, METHOD_WORKSPACE_ARCHIVE, METHOD_WORKSPACE_DIFF, METHOD_WORKSPACE_LIST,
+};
 
 use super::*;
 
@@ -226,6 +228,54 @@ async fn failed_start_reports_the_error_and_leaves_nothing() -> anyhow::Result<(
         "{response}"
     );
     let pid = test.agent_pid().await?;
+    test.assert_nothing_left(pid).await?;
+    test.harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_queued_change_does_not_run_and_keeps_the_order() -> anyhow::Result<()> {
+    let mut test = SlowStart::new(HANGS_MS, &[]).await?;
+    let other = test.harness.tmp.path().join("other");
+    init_git_repo(&other)?;
+    test.create(10).await?;
+    let pid = test.agent_pid().await?;
+    // A waits for the start, B waits for A, C waits for both.
+    let workspace = json!({"workspace_id": test.workspace_id});
+    send(&mut test.ws, Some(11), METHOD_WORKSPACE_ARCHIVE, workspace).await?;
+    let add = json!({"path": other});
+    send(&mut test.ws, Some(12), METHOD_WORKSPACE_ADD, add).await?;
+    send(&mut test.ws, None, METHOD_REQUEST_CANCEL, json!({"id": 12})).await?;
+    send(&mut test.ws, Some(13), METHOD_WORKSPACE_LIST, json!({})).await?;
+    let early = tokio::time::timeout(Duration::from_millis(500), next_response(&mut test.ws)).await;
+    assert!(
+        early.is_err(),
+        "answered before the archive ended: {early:?}"
+    );
+
+    send(&mut test.ws, None, METHOD_REQUEST_CANCEL, json!({"id": 10})).await?;
+    let mut responses = std::collections::BTreeMap::new();
+    let mut order = Vec::new();
+    for _ in 0..4 {
+        let response = next_response(&mut test.ws).await?;
+        let id = response["id"].as_i64().context("id")?;
+        order.push(id);
+        responses.insert(id, response);
+    }
+    let position = |wanted| order.iter().position(|id| *id == wanted);
+    assert!(position(11) < position(13), "{order:?}");
+    assert_eq!(
+        responses[&12]["error"]["message"], "request cancelled",
+        "{responses:?}"
+    );
+    // The main checkout cannot be archived. The archive still ran after the start.
+    assert_eq!(
+        responses[&11]["error"]["message"], "workspace is not a Daemon-managed worktree",
+        "{responses:?}"
+    );
+    assert!(responses[&13]["error"].is_null(), "{responses:?}");
+    let listed = responses[&13]["result"].to_string();
+    assert!(!listed.contains("other"), "{listed}");
     test.assert_nothing_left(pid).await?;
     test.harness.handle.shutdown().await;
     Ok(())

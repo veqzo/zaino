@@ -69,9 +69,9 @@ impl PreparedEvent {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ContextUsage {
-    pub(super) used: u64,
-    pub(super) size: u64,
+pub(in crate::ui::shell::workspaces) struct ContextUsage {
+    pub(in crate::ui::shell::workspaces) used: u64,
+    pub(in crate::ui::shell::workspaces) size: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,13 +99,14 @@ struct ToolUpdate {
     diffs: Option<Vec<Diff>>,
 }
 
-pub(super) struct Timeline {
+pub(in crate::ui::shell) struct Timeline {
     pub(super) seq: u64,
     pub(super) waiting: BTreeMap<u64, PreparedEvent>,
     pub(super) replaying: bool,
-    pub(super) subscribed: bool,
-    pub(super) usage: Option<ContextUsage>,
-    pub(super) config: Option<zaino_protocol::SessionEffectiveConfig>,
+    pub(in crate::ui::shell::workspaces) subscribed: bool,
+    pub(in crate::ui::shell::workspaces) usage: Option<ContextUsage>,
+    pub(in crate::ui::shell::workspaces) config: Option<zaino_protocol::SessionEffectiveConfig>,
+    pub(in crate::ui::shell::workspaces) config_revision: u64,
     pub(super) commands: Vec<HarnessCommand>,
     pub(super) list: ListState,
     pub(super) rows: Vec<Row>,
@@ -135,6 +136,7 @@ impl Default for Timeline {
             subscribed: false,
             usage: None,
             config: None,
+            config_revision: 0,
             commands: Vec::new(),
             list,
             rows: Vec::new(),

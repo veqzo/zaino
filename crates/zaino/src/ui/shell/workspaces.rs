@@ -33,6 +33,7 @@ use crate::ui::title_bar::TitleBar;
 mod diff;
 mod new_session;
 mod session;
+pub(super) use diff::RightPanel;
 
 const TAB_WIDTH: f32 = 160.0;
 const TAB_INSET: f32 = 16.0;

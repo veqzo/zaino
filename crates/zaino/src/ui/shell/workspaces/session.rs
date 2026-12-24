@@ -14,7 +14,6 @@ use zaino_protocol::{
 };
 
 mod composer;
-mod effective;
 mod island;
 mod motion;
 mod timeline;
@@ -86,7 +85,7 @@ pub(super) fn motion_enabled(window: &gpui::Window, cx: &gpui::App) -> bool {
 
 #[derive(Default)]
 pub(in crate::ui::shell) struct Sessions {
-    timelines: HashMap<String, Timeline>,
+    pub(in crate::ui::shell) timelines: HashMap<String, Timeline>,
     answering: HashSet<(String, String)>,
     drafts: HashMap<String, composer::Draft>,
     pub(super) progress_pill: crate::ui::progress_pill::ProgressPillState,
@@ -495,7 +494,10 @@ impl ZainoShell {
                 let mut newly_subscribed = false;
                 match result {
                     Ok((session, config)) => {
-                        timeline.config = config;
+                        if timeline.config != config {
+                            timeline.config = config;
+                            timeline.config_revision = timeline.config_revision.wrapping_add(1);
+                        }
                         if initial {
                             // Give offscreen rows an estimate until the virtual list measures them.
                             timeline.list.reset_with_uniform_height(

@@ -246,6 +246,11 @@ impl WsDaemonClient {
         {
             return Err(error("invalid SSH destination".into()));
         }
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            ssh.creation_flags(CREATE_NO_WINDOW);
+        }
         let mut child = ssh
             .args(["-oBatchMode=yes", destination, "zaino-daemon", "bridge"])
             .stdin(Stdio::piped())

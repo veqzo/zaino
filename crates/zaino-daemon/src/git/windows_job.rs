@@ -11,10 +11,13 @@ pub(super) fn spawn(
     assign: impl FnOnce(&Job, &Child) -> Result<(), JobError>,
 ) -> io::Result<(Child, Job)> {
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     // The probe can launch descendants on its first instruction. Windows
     // must assign the suspended process before any of its code can run.
-    let mut child = cmd.creation_flags(CREATE_SUSPENDED).spawn()?;
+    let mut child = cmd
+        .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
+        .spawn()?;
     let started = assign(&job, &child)
         .map_err(|err| {
             io::Error::other(format!(

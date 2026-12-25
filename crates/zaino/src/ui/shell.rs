@@ -18,6 +18,7 @@ mod ticket_pin;
 mod ticket_popover;
 mod toast;
 mod usage;
+mod window_actions;
 mod workspaces;
 pub(crate) use packages::SkillPackagesPage;
 pub(crate) use workspaces::{session_status, session_title, workspace_color};

@@ -17,7 +17,7 @@ use super::{
 };
 
 fn dir(daemon: &SessionTestHarness, id: &str) -> PathBuf {
-    daemon.tmp.path().join("data/sessions").join(id)
+    daemon.tmp.path().join("data").join("sessions").join(id)
 }
 
 /// Runs one turn in each new Session and returns the Session IDs.
@@ -1030,7 +1030,7 @@ async fn oversized_session_dto_get_and_list_fit_frame_limit() -> anyhow::Result<
 async fn session_list_many_records_with_large_titles_fits_frame_limit() -> anyhow::Result<()> {
     let (daemon, ids) = finished_sessions(1).await?;
     let base_id = ids[0].clone();
-    let sessions_root = daemon.tmp.path().join("data/sessions");
+    let sessions_root = daemon.tmp.path().join("data").join("sessions");
     let template_meta_bytes = fs::read_to_string(sessions_root.join(&base_id).join("meta.json"))?;
     let tmp = daemon.tmp;
     daemon.handle.shutdown().await;

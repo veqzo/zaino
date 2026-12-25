@@ -548,6 +548,10 @@ fn restrict_permissions(path: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Matches the Unix helper's Result signature; Windows has no Unix mode bits"
+)]
 fn restrict_permissions(_path: &Path) -> anyhow::Result<()> {
     Ok(())
 }

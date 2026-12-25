@@ -3156,6 +3156,14 @@ async fn a_renamed_folder_is_missing_until_it_is_back() -> anyhow::Result<()> {
     let registry = harness.tmp.path().join("data/workspaces.json");
     let registered = std::fs::read(&registry)?;
 
+    // End the fake agent through Daemon shutdown so no process holds the folder as its
+    // working directory: Windows refuses to rename a folder that is an open process CWD.
+    drop(ws);
+    let harness = harness.restart().await?;
+    register_fake_harness(&harness.handle, "slow_reply", None, vec![]);
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
     std::fs::rename(&repo, &moved)?;
     wait_for_missing(&mut ws, true).await?;
 

@@ -261,8 +261,6 @@ async fn tool_output_copies_as_shown_and_a_drag_does_not_toggle_the_row(app: &mu
 #[gpui::test]
 async fn permission_text_copies_escaped_and_shortened_as_shown(app: &mut TestAppContext) {
     let mut fixture = conversation(app).await.unwrap();
-    let id = fixture.session_id.clone();
-    fixture.wait_for_permission(&id);
     fixture.emit(
         5,
         SessionEventKind::PermissionRequested {

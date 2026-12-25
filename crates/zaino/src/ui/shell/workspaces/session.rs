@@ -382,10 +382,12 @@ impl ZainoShell {
             envelope.wire(),
             Some(SessionEventKind::PermissionRequested { .. })
         );
-        let stale_request = request
-            && model
-                .session(&id)
-                .is_some_and(|session| !waits_for_permission(session.state));
+        let session_state = model
+            .session(&id)
+            .map(|session| (session.state, session.latest_seq));
+        let waits = session_state.is_some_and(|(state, _)| waits_for_permission(state));
+        let state_seq = session_state.map(|(_, seq)| seq);
+        let stale_request = request && state_seq.is_some_and(|seq| !waits && seq >= envelope.seq);
         let background = !model.has_session_tab(&id);
         if background && let Some(session) = model.session(&id) {
             // A request blocks its Session, so each one counts. A result counts only
@@ -424,8 +426,8 @@ impl ZainoShell {
                 return;
             };
             let moment = timeline.ingest(envelope);
-            if stale_request {
-                timeline.expire_permissions();
+            if let Some(state_seq) = state_seq.filter(|_| !waits) {
+                timeline.expire_permissions_through(state_seq);
             }
             (moment, !timeline.waiting.is_empty())
         };
@@ -541,11 +543,10 @@ impl ZainoShell {
         let model = &self.workspace_shell.model;
         let mut expired = false;
         for (id, timeline) in &mut self.workspace_shell.sessions.timelines {
-            if model
-                .session(id)
-                .is_some_and(|session| !waits_for_permission(session.state))
+            if let Some(session) = model.session(id)
+                && !waits_for_permission(session.state)
             {
-                expired |= timeline.expire_permissions();
+                expired |= timeline.expire_permissions_through(session.latest_seq);
             }
         }
         if expired {
@@ -709,7 +710,7 @@ impl ZainoShell {
                 match result {
                     Ok((session, config)) => {
                         if !waits_for_permission(session.state) {
-                            timeline.expire_permissions();
+                            timeline.expire_permissions_through(session.latest_seq);
                         }
                         if timeline.config != config {
                             timeline.config = config;

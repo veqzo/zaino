@@ -37,37 +37,32 @@ pub(super) struct PreparedLaunch {
 
 impl PreparedLaunch {
     pub(super) fn keep_config(&mut self) {
-        if let Some(dir) = self.new_dir.take() {
-            dir.keep();
+        if let Some(mut dir) = self.new_dir.take() {
+            dir.0 = None;
         }
     }
 }
 
-#[derive(Default)]
-struct NewConfigDir {
-    config_dir: Option<PathBuf>,
-    created_dirs: Vec<PathBuf>,
-}
-
-impl NewConfigDir {
-    fn keep(mut self) {
-        self.config_dir = None;
-        self.created_dirs.clear();
-    }
-}
+struct NewConfigDir(Option<PathBuf>);
 
 impl Drop for NewConfigDir {
     fn drop(&mut self) {
-        if let Some(config) = self.config_dir.take()
-            && let Err(error) = remove_config(&config)
-        {
-            tracing::warn!(%error, path = %config.display(), "failed to remove Session config after start failure");
+        let Some(path) = self.0.take() else {
+            return;
+        };
+        if let Err(error) = remove_config(&path) {
+            tracing::warn!(%error, path = %path.display(), "failed to remove Session config after start failure");
             return;
         }
-        for dir in self.created_dirs.drain(..).rev() {
-            if let Err(error) = remove_created_dir(&dir) {
-                tracing::warn!(%error, path = %dir.display(), "failed to remove Session directory after start failure");
-            }
+        // `sess-N` goes too, but only when nothing else is in it.
+        if let Some(session) = path.parent()
+            && let Err(error) = std::fs::remove_dir(session)
+            && !matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+            )
+        {
+            tracing::warn!(%error, path = %session.display(), "failed to remove Session directory after start failure");
         }
     }
 }
@@ -190,9 +185,10 @@ pub(super) fn prepare(
             )?);
             launch.applied_policies = Some(files.applied_policies);
             launch.policy_rules_unenforced = Some(files.policy_rules_unenforced);
-            let mut new_dir = NewConfigDir::default();
-            create_session_location(paths, root, &mut new_dir)?;
-            launch.new_dir = Some(new_dir);
+            let parent = root.parent().context("missing Session config parent")?;
+            create_private_dir_all(parent)?;
+            create_config_dir(root)?;
+            launch.new_dir = Some(NewConfigDir(Some(root.to_owned())));
             for link in harness.session_credential_links(paths.home_dir(), root) {
                 launch
                     .credential_links
@@ -409,45 +405,6 @@ fn validate_location(paths: &DaemonPaths, root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn create_session_location(
-    paths: &DaemonPaths,
-    root: &Path,
-    guard: &mut NewConfigDir,
-) -> std::io::Result<()> {
-    let mut parent = paths.data_dir().canonicalize()?;
-    let relative = root
-        .strip_prefix(paths.data_dir())
-        .map_err(|_| std::io::Error::other("Session config outside data directory"))?;
-    for component in relative
-        .parent()
-        .ok_or_else(|| std::io::Error::other("missing Session config parent"))?
-        .components()
-    {
-        let Component::Normal(name) = component else {
-            return Err(std::io::Error::other("invalid Session config parent"));
-        };
-        parent.push(name);
-        match std::fs::symlink_metadata(&parent) {
-            Ok(meta) => {
-                if !(meta.is_dir()
-                    && !meta.file_type().is_symlink()
-                    && paths_lexically_equal(&parent.canonicalize()?, &parent))
-                {
-                    return Err(std::io::Error::other("invalid Session config parent"));
-                }
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                create_config_dir(&parent)?;
-                guard.created_dirs.push(parent.clone());
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    create_config_dir(root)?;
-    guard.config_dir = Some(root.to_owned());
-    Ok(())
-}
-
 fn create_config_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -457,35 +414,6 @@ fn create_config_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(not(unix))]
     {
         std::fs::create_dir(path)
-    }
-}
-
-/// Removes an empty directory that this start created, never a Session store directory.
-fn remove_created_dir(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
-        Ok(_) => return Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    }
-    for name in ["meta.json", "events.jsonl"] {
-        match std::fs::symlink_metadata(path.join(name)) {
-            Ok(_) => return Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    match std::fs::remove_dir(path) {
-        Ok(()) => Ok(()),
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
-            ) =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error),
     }
 }
 
@@ -501,32 +429,7 @@ pub(super) fn archive(paths: &DaemonPaths, root: &Path) -> anyhow::Result<()> {
 }
 
 fn remove_config(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => remove_dir_nofollow(path),
-        Ok(_) => Err(std::io::Error::other(
-            "refusing to remove a non-directory Session config path",
-        )),
-    }
-}
-
-fn remove_dir_nofollow(path: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let child = entry.path();
-        let meta = std::fs::symlink_metadata(&child)?;
-        if meta.is_dir() && !meta.file_type().is_symlink() {
-            remove_dir_nofollow(&child)?;
-        } else {
-            match std::fs::remove_file(&child) {
-                Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    match std::fs::remove_dir(path) {
+    match std::fs::remove_dir_all(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),

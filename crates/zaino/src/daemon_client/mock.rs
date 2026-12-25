@@ -2043,6 +2043,7 @@ impl DaemonClient for MockDaemonClient {
                 session,
                 events,
                 latest_seq,
+                has_more: false,
             })
         })
     }

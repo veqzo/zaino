@@ -22,9 +22,9 @@ use tokio::sync::{Semaphore, broadcast};
 use tokio::task::{Id, JoinSet};
 use tokio::time::Instant;
 use tokio_tungstenite::accept_hdr_async_with_config;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 use tokio_util::sync::CancellationToken;
 use zaino_protocol::{
     BindAddrError, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES,
@@ -832,7 +832,7 @@ async fn handle_connection(
             () = shutdown.cancelled() => break,
             () = &mut read_deadline => break,
             _ = heartbeat.tick() => {
-                if !send_frame(&mut ws_tx, Message::Ping(Vec::new().into())).await {
+                if !send_frame(&mut ws_tx, OutboundFrame::ping(Vec::new().into())).await {
                     break;
                 }
             }
@@ -850,8 +850,8 @@ async fn handle_connection(
                 match msg {
                     Message::Text(text) => match requests.receive(text.as_ref()).await {
                         Received::Started => {}
-                        Received::Answer(resp) => {
-                            if !send_response(&mut ws_tx, &resp).await {
+                        Received::Answer(method, resp) => {
+                            if !send_response(&mut ws_tx, method.as_deref(), &resp).await {
                                 break;
                             }
                         }
@@ -865,12 +865,12 @@ async fn handle_connection(
                             None,
                             JsonRpcError::invalid_request("binary WebSocket frames are not supported"),
                         );
-                        if !send_response(&mut ws_tx, &resp).await {
+                        if !send_response(&mut ws_tx, None, &resp).await {
                             break;
                         }
                     }
                     Message::Ping(payload) => {
-                        if !send_frame(&mut ws_tx, Message::Pong(payload)).await {
+                        if !send_frame(&mut ws_tx, OutboundFrame::pong(payload)).await {
                             break;
                         }
                     }
@@ -879,9 +879,9 @@ async fn handle_connection(
                 }
             }
             Some(finished) = requests.tasks.join_next_with_id(), if !requests.tasks.is_empty() => {
-                let Some((resp, stop)) = requests.finish(finished) else { break };
+                let Some((method, resp, stop)) = requests.finish(finished) else { break };
                 if let Some(resp) = resp {
-                    let sent = send_response(&mut ws_tx, &resp).await;
+                    let sent = send_response(&mut ws_tx, method.as_deref(), &resp).await;
                     // Flush the acknowledgment before cancellation closes this socket.
                     if stop {
                         state.shutdown.cancel();
@@ -942,9 +942,22 @@ async fn send_notifications<S: Sink<Message> + Unpin>(
     while let Some(notif) = held.pop_front() {
         if (lists || notif.method != NOTIFY_LISTS_CHANGED)
             && let Some(encoded) = notif.frame(adapt)
-            && !send_frame(socket, Message::Text(encoded)).await
         {
-            return false;
+            match OutboundFrame::text(encoded) {
+                Ok(frame) => {
+                    if !send_frame(socket, frame).await {
+                        return false;
+                    }
+                }
+                Err(size) => {
+                    tracing::warn!(
+                        method = notif.method,
+                        size,
+                        limit = MAX_FRAME_SIZE_BYTES,
+                        "dropped oversized notification"
+                    );
+                }
+            }
         }
     }
     true
@@ -954,7 +967,7 @@ type Outcome = Option<(JsonRpcResponse, bool)>;
 
 enum Received {
     Started,
-    Answer(Box<JsonRpcResponse>),
+    Answer(Option<String>, Box<JsonRpcResponse>),
     Overload,
 }
 
@@ -962,6 +975,7 @@ struct OpenRequest {
     number: u64,
     bytes: usize,
     id: Option<RequestId>,
+    method: String,
     cancel: CancellationToken,
     /// Cancelled when the request can emit notifications of its own.
     emitting: CancellationToken,
@@ -1009,7 +1023,7 @@ impl Requests {
     async fn receive(&mut self, raw: &str) -> Received {
         let request = match parse_request(raw) {
             Ok(request) => request,
-            Err(resp) => return Received::Answer(resp),
+            Err(resp) => return Received::Answer(None, resp),
         };
         if request.id.is_none() {
             self.notification(request);
@@ -1018,6 +1032,7 @@ impl Requests {
         let cancel = self.connection.child_token();
         // Later requests need the capabilities, so `initialize` runs in place.
         if request.method == zaino_protocol::METHOD_INITIALIZE {
+            let method = request.method.clone();
             let outcome = dispatch_request(
                 &self.state,
                 &self.visibility,
@@ -1028,7 +1043,7 @@ impl Requests {
             )
             .await;
             return outcome.map_or(Received::Started, |(resp, _)| {
-                Received::Answer(Box::new(resp))
+                Received::Answer(Some(method), Box::new(resp))
             });
         }
         // The oldest open request does not count against the byte limit.
@@ -1051,6 +1066,7 @@ impl Requests {
         }
         let turn = self.order.enter(&request.method, request.params.as_ref());
         let id = request.id.clone();
+        let method = request.method.clone();
         let (state, visibility) = (self.state.clone(), self.visibility.clone());
         let mut client = self.client.clone();
         let (connection, token) = (self.connection.clone(), cancel.clone());
@@ -1089,6 +1105,7 @@ impl Requests {
                 number: self.next_number,
                 bytes: raw.len(),
                 id,
+                method,
                 cancel,
                 emitting,
             },
@@ -1118,13 +1135,13 @@ impl Requests {
     fn finish(
         &mut self,
         finished: Result<(Id, Outcome), tokio::task::JoinError>,
-    ) -> Option<(Option<JsonRpcResponse>, bool)> {
+    ) -> Option<(Option<String>, Option<JsonRpcResponse>, bool)> {
         match finished {
             Ok((id, outcome)) => {
-                self.open.remove(&id);
+                let method = self.open.remove(&id).map(|open| open.method);
                 Some(match outcome {
-                    Some((resp, stop)) => (Some(resp), stop),
-                    None => (None, false),
+                    Some((resp, stop)) => (method, Some(resp), stop),
+                    None => (method, None, false),
                 })
             }
             Err(err) => {
@@ -1135,18 +1152,73 @@ impl Requests {
     }
 }
 
-async fn send_response<S: Sink<Message> + Unpin>(socket: &mut S, resp: &JsonRpcResponse) -> bool {
-    match serde_json::to_string(resp) {
-        Ok(encoded) => send_frame(socket, Message::Text(encoded.into())).await,
-        Err(err) => {
-            tracing::error!(%err, "failed to encode JSON-RPC response");
-            true
+/// A WebSocket frame that fits within [`MAX_FRAME_SIZE_BYTES`].
+///
+/// Only [`OutboundFrame::text`], [`OutboundFrame::ping`], and [`OutboundFrame::pong`]
+/// create a value, so every text frame passed to [`send_frame`] has passed the
+/// encoded JSON size check.
+struct OutboundFrame(Message);
+
+impl OutboundFrame {
+    fn text(payload: Utf8Bytes) -> Result<Self, usize> {
+        if payload.len() > MAX_FRAME_SIZE_BYTES {
+            return Err(payload.len());
         }
+        Ok(Self(Message::Text(payload)))
+    }
+
+    fn ping(payload: tokio_tungstenite::tungstenite::Bytes) -> Self {
+        Self(Message::Ping(payload))
+    }
+
+    fn pong(payload: tokio_tungstenite::tungstenite::Bytes) -> Self {
+        Self(Message::Pong(payload))
+    }
+
+    fn into_message(self) -> Message {
+        self.0
     }
 }
 
-async fn send_frame<S: Sink<Message> + Unpin>(socket: &mut S, message: Message) -> bool {
-    tokio::time::timeout(WRITE_TIMEOUT, socket.send(message))
+async fn send_response<S: Sink<Message> + Unpin>(
+    socket: &mut S,
+    method: Option<&str>,
+    resp: &JsonRpcResponse,
+) -> bool {
+    let frame = match serde_json::to_string(resp) {
+        Ok(encoded) => match OutboundFrame::text(encoded.into()) {
+            Ok(frame) => frame,
+            Err(size) => {
+                let name = method.unwrap_or("response");
+                tracing::warn!(
+                    method = name,
+                    size,
+                    limit = MAX_FRAME_SIZE_BYTES,
+                    "refused oversized JSON-RPC response"
+                );
+                let error = JsonRpcError::domain_error(format!(
+                    "response for {name} exceeds maximum frame size ({size} > {MAX_FRAME_SIZE_BYTES} bytes)"
+                ));
+                let fallback = JsonRpcResponse::err(resp.id.clone(), error);
+                let Ok(encoded) = serde_json::to_string(&fallback) else {
+                    return true;
+                };
+                let Ok(frame) = OutboundFrame::text(encoded.into()) else {
+                    return true;
+                };
+                frame
+            }
+        },
+        Err(err) => {
+            tracing::error!(%err, "failed to encode JSON-RPC response");
+            return true;
+        }
+    };
+    send_frame(socket, frame).await
+}
+
+async fn send_frame<S: Sink<Message> + Unpin>(socket: &mut S, frame: OutboundFrame) -> bool {
+    tokio::time::timeout(WRITE_TIMEOUT, socket.send(frame.into_message()))
         .await
         .is_ok_and(|result| result.is_ok())
 }
@@ -1333,4 +1405,55 @@ async fn test_client(
         .await
         .ok_or_else(|| anyhow::anyhow!("closed"))??;
     Ok(socket)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn send_response_refuses_oversized_frame_with_method_and_size() -> anyhow::Result<()> {
+    struct Capture(Vec<Message>);
+    impl Sink<Message> for Capture {
+        type Error = std::convert::Infallible;
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn start_send(
+            mut self: std::pin::Pin<&mut Self>,
+            item: Message,
+        ) -> Result<(), Self::Error> {
+            self.0.push(item);
+            Ok(())
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    let mut sink = Capture(Vec::new());
+    let huge = "A".repeat(MAX_FRAME_SIZE_BYTES + 100);
+    let resp = JsonRpcResponse::ok(RequestId::Number(7), serde_json::json!({ "blob": huge }));
+    let expected_size = serde_json::to_string(&resp)?.len();
+
+    assert!(send_response(&mut sink, Some("session.list"), &resp).await);
+    assert_eq!(sink.0.len(), 1);
+    let text = sink.0[0].to_text()?;
+    assert!(text.len() <= MAX_FRAME_SIZE_BYTES);
+    let parsed: serde_json::Value = serde_json::from_str(text)?;
+    let message = parsed["error"]["message"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing error message: {parsed}"))?;
+    assert!(message.contains("session.list"), "{message}");
+    assert!(message.contains(&expected_size.to_string()), "{message}");
+    Ok(())
 }

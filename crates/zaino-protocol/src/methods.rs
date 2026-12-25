@@ -1399,6 +1399,9 @@ pub struct SessionSubscribeResult {
     pub events: Vec<SessionEventEnvelope>,
     /// Highest sequence number included in this snapshot.
     pub latest_seq: u64,
+    /// True when more events after the last returned event remain for the next page.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_more: bool,
 }
 
 #[cfg(test)]

@@ -24,9 +24,10 @@ use subtle::ConstantTimeEq as _;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use zaino_protocol::{
-    JsonRpcNotification, NOTIFY_SESSION_EVENT, PermissionDecision, PermissionOptionDto,
-    SessionCreateParams, SessionDto, SessionEventEnvelope, SessionEventKind, SessionListParams,
-    SessionPermissionParams, SessionSelection, SessionStateKind, SessionSubscribeResult,
+    JsonRpcNotification, MAX_FRAME_SIZE_BYTES, NOTIFY_SESSION_EVENT, PermissionDecision,
+    PermissionOptionDto, SessionCreateParams, SessionDto, SessionEventEnvelope, SessionEventKind,
+    SessionListParams, SessionPermissionParams, SessionSelection, SessionStateKind,
+    SessionSubscribeResult,
 };
 
 use crate::notify::Notifier;
@@ -1633,7 +1634,8 @@ impl SessionManager {
         Ok(guard.presented())
     }
 
-    /// Returns Session metadata and all events strictly after `after_seq`.
+    /// Returns Session metadata and one page of events strictly after `after_seq`
+    /// that fits within [`MAX_FRAME_SIZE_BYTES`].
     pub(crate) async fn subscribe(
         &self,
         session_id: &str,
@@ -1648,25 +1650,59 @@ impl SessionManager {
             Err(SessionError::DamagedHistory { .. }) => Vec::new(),
             read => read?,
         };
-        let events = events
-            .into_iter()
-            .filter(|ev| ev.seq > min_seq)
-            .map(|mut envelope| {
-                // Old persisted updates may predate adapter normalization. Normalize
-                // replay copies without rewriting the stored event log.
-                if let Some(harness) = harness
-                    && let SessionEventKind::AgentUpdate { update } = &mut envelope.event
-                {
-                    harness.normalize_acp_update(update);
+        let session = guard.presented();
+        let latest_seq = guard.dto.latest_seq;
+        let effective_config = guard.effective_config.clone();
+        // Reserve headroom for the JSON-RPC response wrapper and legacy event adaptation.
+        let base = SessionSubscribeResult {
+            effective_config: effective_config.clone(),
+            session: session.clone(),
+            events: Vec::new(),
+            latest_seq,
+            has_more: true,
+        };
+        let base_bytes = serde_json::to_vec(&base).map_or(0, |b| b.len());
+        let budget = MAX_FRAME_SIZE_BYTES
+            .saturating_sub(FRAME_ENVELOPE_MARGIN)
+            .saturating_sub(base_bytes);
+
+        let mut page = Vec::new();
+        let mut used_bytes: usize = 0;
+        let mut has_more = false;
+        let mut iter = events.into_iter().filter(|ev| ev.seq > min_seq);
+        while let Some(mut envelope) = iter.next() {
+            // Old persisted updates may predate adapter normalization. Normalize
+            // replay copies without rewriting the stored event log.
+            if let Some(harness) = harness
+                && let SessionEventKind::AgentUpdate { update } = &mut envelope.event
+            {
+                harness.normalize_acp_update(update);
+            }
+            let event_bytes = serde_json::to_vec(&envelope).map_or(0, |b| b.len());
+            if event_bytes > budget {
+                if !page.is_empty() {
+                    has_more = true;
+                    break;
                 }
-                envelope
-            })
-            .collect();
+                truncate_event_for_wire(&mut envelope, budget);
+                page.push(envelope);
+                has_more = iter.next().is_some();
+                break;
+            }
+            let separator = usize::from(!page.is_empty());
+            if used_bytes + separator + event_bytes > budget {
+                has_more = true;
+                break;
+            }
+            used_bytes += separator + event_bytes;
+            page.push(envelope);
+        }
         Ok(SessionSubscribeResult {
-            effective_config: guard.effective_config.clone(),
-            session: guard.presented(),
-            events,
-            latest_seq: guard.dto.latest_seq,
+            effective_config,
+            session,
+            events: page,
+            latest_seq,
+            has_more,
         })
     }
 
@@ -2499,6 +2535,112 @@ fn session_id_number(id: &str) -> Option<u64> {
     id[start..].parse().ok()
 }
 
+const FRAME_ENVELOPE_MARGIN: usize = 4 * 1024;
+const WIRE_TRUNCATED_MARKER: &str = " [truncated]";
+
+fn wire_session_event_notification(envelope: &SessionEventEnvelope) -> Option<JsonRpcNotification> {
+    let payload = serde_json::to_value(envelope).ok()?;
+    let notification = JsonRpcNotification::new(NOTIFY_SESSION_EVENT, payload);
+    if serde_json::to_vec(&notification).is_ok_and(|b| b.len() <= MAX_FRAME_SIZE_BYTES) {
+        return Some(notification);
+    }
+    let mut shortened = envelope.clone();
+    let max_bytes = MAX_FRAME_SIZE_BYTES.saturating_sub(FRAME_ENVELOPE_MARGIN);
+    truncate_event_for_wire(&mut shortened, max_bytes);
+    let payload = serde_json::to_value(&shortened).ok()?;
+    Some(JsonRpcNotification::new(NOTIFY_SESSION_EVENT, payload))
+}
+
+fn truncate_string_to_json_budget(s: &mut String, max_json_bytes: usize) {
+    if serde_json::to_vec(s).is_ok_and(|b| b.len() <= max_json_bytes) {
+        return;
+    }
+    let mut target = max_json_bytes.saturating_sub(WIRE_TRUNCATED_MARKER.len() + 2);
+    loop {
+        let cut = s.floor_char_boundary(target);
+        s.truncate(cut);
+        s.push_str(WIRE_TRUNCATED_MARKER);
+        if target == 0 || serde_json::to_vec(s).is_ok_and(|b| b.len() <= max_json_bytes) {
+            return;
+        }
+        s.truncate(cut);
+        target /= 2;
+    }
+}
+
+fn truncate_value_strings(value: &mut serde_json::Value, max_str_json_bytes: usize) {
+    match value {
+        serde_json::Value::String(s) => truncate_string_to_json_budget(s, max_str_json_bytes),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                truncate_value_strings(item, max_str_json_bytes);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values_mut() {
+                truncate_value_strings(val, max_str_json_bytes);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn truncate_event_for_wire(envelope: &mut SessionEventEnvelope, max_bytes: usize) {
+    let fits =
+        |env: &SessionEventEnvelope| serde_json::to_vec(env).is_ok_and(|b| b.len() <= max_bytes);
+    if fits(envelope) {
+        return;
+    }
+    let text_budget = max_bytes.saturating_sub(1024);
+    match &mut envelope.event {
+        SessionEventKind::PromptSubmitted { text }
+        | SessionEventKind::ChildResultSubmitted { text, .. }
+        | SessionEventKind::AgentMessageChunk { text }
+        | SessionEventKind::PermissionRequested { title: text, .. }
+        | SessionEventKind::TurnCompleted { stop_reason: text } => {
+            truncate_string_to_json_budget(text, text_budget);
+        }
+        SessionEventKind::StateChanged { reason, error, .. } => {
+            let half = text_budget / 2;
+            if let Some(reason) = reason {
+                truncate_string_to_json_budget(reason, half);
+            }
+            if let Some(error) = error {
+                truncate_string_to_json_budget(error, half);
+            }
+        }
+        SessionEventKind::AgentUpdate { update } => {
+            let mut cap = max_bytes / 2;
+            while cap >= 64 {
+                truncate_value_strings(update, cap);
+                if serde_json::to_vec(update).is_ok_and(|b| b.len() <= text_budget) {
+                    return;
+                }
+                cap /= 2;
+            }
+            // Fallback for updates with huge structure (e.g. many tiny items).
+            let mut minimal = serde_json::Map::new();
+            if let Some(obj) = update.as_object() {
+                for key in ["sessionUpdate", "toolCallId", "title", "status"] {
+                    if let Some(val) = obj.get(key) {
+                        let mut kept = val.clone();
+                        truncate_value_strings(&mut kept, 256);
+                        minimal.insert(key.to_owned(), kept);
+                    }
+                }
+            }
+            minimal.insert(
+                "rawOutput".to_owned(),
+                serde_json::Value::String(WIRE_TRUNCATED_MARKER.trim_start().to_owned()),
+            );
+            *update = serde_json::Value::Object(minimal);
+        }
+        SessionEventKind::ProgressChanged { .. }
+        | SessionEventKind::PermissionResolved { .. }
+        | SessionEventKind::ModelModeChanged { .. } => {}
+    }
+}
+
 fn record_and_emit(record: &mut SessionRecord, notifications: &Notifier, event: SessionEventKind) {
     record.dto.latest_seq += 1;
     let now = now_epoch_ms();
@@ -2509,11 +2651,8 @@ fn record_and_emit(record: &mut SessionRecord, notifications: &Notifier, event: 
         timestamp_ms: now,
         event,
     };
-    if let Ok(payload) = serde_json::to_value(&envelope) {
-        record
-            .writes
-            .outbox
-            .push(JsonRpcNotification::new(NOTIFY_SESSION_EVENT, payload));
+    if let Some(notification) = wire_session_event_notification(&envelope) {
+        record.writes.outbox.push(notification);
     }
     record.stage(envelope);
     if !record.writes.holding {
@@ -2597,5 +2736,30 @@ mod tests {
         assert!(turn.request_cancel());
         assert!(!turn.request_cancel());
         assert!(!turn.request_cancel());
+    }
+
+    #[test]
+    fn oversized_live_event_is_shortened_for_wire_without_mutating_envelope() {
+        let huge = "Q".repeat(1_800_000);
+        let envelope = SessionEventEnvelope {
+            session_id: "sess-1".into(),
+            seq: 42,
+            timestamp_ms: 1_700_000_000_000,
+            event: SessionEventKind::AgentUpdate {
+                update: serde_json::json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-1",
+                    "status": "completed",
+                    "rawOutput": huge,
+                }),
+            },
+        };
+        let notification = wire_session_event_notification(&envelope).expect("notification");
+        let encoded = serde_json::to_string(&notification).expect("encode");
+        assert!(encoded.len() <= MAX_FRAME_SIZE_BYTES);
+        assert!(encoded.contains("[truncated]"));
+        assert!(
+            matches!(&envelope.event, SessionEventKind::AgentUpdate { update } if update["rawOutput"].as_str().map(str::len) == Some(1_800_000))
+        );
     }
 }

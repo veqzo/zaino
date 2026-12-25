@@ -559,78 +559,90 @@ impl ZainoShell {
         let generation = Arc::new(());
         timeline.replay = Some(generation.clone());
         let initial = !timeline.subscribed && timeline.seq == 0;
-        let params = SessionSubscribeParams {
-            session_id: id.to_owned(),
-            after_seq: Some(timeline.seq),
-        };
+        let mut after_seq = Some(timeline.seq);
         let source = client.clone();
-        let request = self
-            .tokio_rt
-            .spawn(async move { client.session_subscribe(params).await });
         let id = id.to_owned();
         let runtime = self.tokio_rt.clone();
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let result = match request.await {
-                Ok(Ok(reply)) => {
-                    let mut events = reply.events.into_iter().peekable();
-                    while events.peek().is_some() {
-                        let batch: Vec<_> = events.by_ref().take(REPLAY_BATCH).collect();
-                        let batch = executor
-                            .spawn(async move {
-                                batch
-                                    .into_iter()
-                                    .map(PreparedEvent::replayed)
-                                    .collect::<Vec<_>>()
+            let result = loop {
+                let params = SessionSubscribeParams {
+                    session_id: id.clone(),
+                    after_seq,
+                };
+                let page_client = client.clone();
+                let request =
+                    runtime.spawn(async move { page_client.session_subscribe(params).await });
+                let reply = match request.await {
+                    Ok(Ok(reply)) => reply,
+                    Ok(Err(err)) => break Err(err.to_string()),
+                    Err(err) => break Err(err.to_string()),
+                };
+                let has_more = reply.has_more;
+                let last_seq = reply.events.last().map(|ev| ev.seq);
+                let mut events = reply.events.into_iter().peekable();
+                while events.peek().is_some() {
+                    let batch: Vec<_> = events.by_ref().take(REPLAY_BATCH).collect();
+                    let batch = executor
+                        .spawn(async move {
+                            batch
+                                .into_iter()
+                                .map(PreparedEvent::replayed)
+                                .collect::<Vec<_>>()
+                        })
+                        .await;
+                    let updated = this.update(cx, |shell, cx| {
+                        if !shell
+                            .client
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &source))
+                        {
+                            return false;
+                        }
+                        let Some(timeline) = shell.workspace_shell.sessions.timelines.get_mut(&id)
+                        else {
+                            return false;
+                        };
+                        if timeline
+                            .replay
+                            .as_ref()
+                            .is_none_or(|current| !Arc::ptr_eq(&generation, current))
+                        {
+                            return false;
+                        }
+                        for event in batch {
+                            let _moment = timeline.ingest(event);
+                        }
+                        shell.notify_island(cx);
+                        cx.notify();
+                        true
+                    });
+                    if !matches!(updated, Ok(true)) {
+                        return;
+                    }
+                    if events.peek().is_some() || has_more {
+                        // Let GPUI handle input between batches and pages of a long replay.
+                        if runtime
+                            .spawn(async {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
                             })
-                            .await;
-                        let updated = this.update(cx, |shell, cx| {
-                            if !shell
-                                .client
-                                .as_ref()
-                                .is_some_and(|current| Arc::ptr_eq(current, &source))
-                            {
-                                return false;
-                            }
-                            let Some(timeline) =
-                                shell.workspace_shell.sessions.timelines.get_mut(&id)
-                            else {
-                                return false;
-                            };
-                            if timeline
-                                .replay
-                                .as_ref()
-                                .is_none_or(|current| !Arc::ptr_eq(&generation, current))
-                            {
-                                return false;
-                            }
-                            for event in batch {
-                                let _moment = timeline.ingest(event);
-                            }
-                            shell.notify_island(cx);
-                            cx.notify();
-                            true
-                        });
-                        if !matches!(updated, Ok(true)) {
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
-                        if events.peek().is_some() {
-                            // Let GPUI handle input between batches of a long replay.
-                            if runtime
-                                .spawn(async {
-                                    tokio::time::sleep(Duration::from_millis(1)).await;
-                                })
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
                     }
-                    Ok((reply.session, reply.effective_config))
                 }
-                Ok(Err(err)) => Err(err.to_string()),
-                Err(err) => Err(err.to_string()),
+                if !has_more {
+                    break Ok((reply.session, reply.effective_config));
+                }
+                let Some(next_seq) = last_seq else {
+                    break Ok((reply.session, reply.effective_config));
+                };
+                if after_seq.is_some_and(|prev| next_seq <= prev) {
+                    break Ok((reply.session, reply.effective_config));
+                }
+                after_seq = Some(next_seq);
             };
             drop(this.update(cx, |shell, cx| {
                 if !shell

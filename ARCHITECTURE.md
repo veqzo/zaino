@@ -156,7 +156,14 @@ for the load, so no list is incomplete and a new Session number cannot repeat
 a loaded one. The load opens each `meta.json` directly and reads a bounded
 number of files at the same time. Each operation that needs the history reads `events.jsonl` again:
 `session.subscribe`, a prompt without a Ticket binding, result delivery to a
-parent and the MCP Session snapshot.
+parent and the MCP Session snapshot. `session.subscribe` returns events in
+pages that each fit within `MAX_FRAME_SIZE_BYTES`, setting `has_more` when more
+events follow; the Client reads pages in order using `after_seq`. A single event
+larger than the frame limit is shortened for the wire with a visible
+`[truncated]` mark while `events.jsonl` keeps the full event. Every outbound
+WebSocket frame in both the Daemon and the Client passes through an
+`OutboundFrame` size check. An oversized reply for any other method returns a
+JSON-RPC error naming the method and size and keeps the connection open.
 
 The first read of a log brings the metadata up to date: the latest sequence,
 the Step and a selection that a crash left out. Startup reads a log at once

@@ -114,6 +114,14 @@ impl SelectionKind {
         id_key: &str,
     ) -> Option<SessionSelection> {
         let current_id = selection.get(current_key)?.as_str()?.to_owned();
+        if current_id.len() > crate::session::MAX_HARNESS_ID_BYTES {
+            tracing::warn!(
+                bytes = current_id.len(),
+                limit = crate::session::MAX_HARNESS_ID_BYTES,
+                "ignoring selection with oversized current_id from Harness"
+            );
+            return None;
+        }
         let available = selection
             .get(available_key)
             .and_then(Value::as_array)
@@ -126,8 +134,17 @@ impl SelectionKind {
                 },
             )
             .filter_map(|entry| {
+                let id = entry.get(id_key)?.as_str()?;
+                if id.len() > crate::session::MAX_HARNESS_ID_BYTES {
+                    tracing::warn!(
+                        bytes = id.len(),
+                        limit = crate::session::MAX_HARNESS_ID_BYTES,
+                        "ignoring selection option with oversized id from Harness"
+                    );
+                    return None;
+                }
                 Some(SessionSelectionOption {
-                    id: entry.get(id_key)?.as_str()?.to_owned(),
+                    id: id.to_owned(),
                     name: entry.get("name")?.as_str()?.to_owned(),
                     description: entry
                         .get("description")

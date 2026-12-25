@@ -168,6 +168,16 @@ pub enum DaemonClientError {
         /// Method name.
         method: String,
     },
+    /// The encoded JSON request is larger than the WebSocket frame limit.
+    #[error("request `{method}` is too large: {size} bytes exceeds the {limit} byte frame limit")]
+    RequestTooLarge {
+        /// RPC method name.
+        method: String,
+        /// Encoded JSON request size in bytes.
+        size: usize,
+        /// Maximum WebSocket frame size in bytes.
+        limit: usize,
+    },
 }
 
 /// Async transport boundary between Zaino Client view models and `zaino-daemon`.

@@ -4338,6 +4338,50 @@ async fn composer_accepts_a_workspace_path(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn composer_keeps_draft_and_reports_a_too_large_message(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.click("session-composer");
+    fixture.view.simulate_input("keep this draft");
+    let release = fixture.client.hold_session_prompt();
+    fixture.click("session-send");
+    release
+        .send(Err(
+            crate::daemon_client::DaemonClientError::RequestTooLarge {
+                method: zaino_protocol::METHOD_SESSION_PROMPT.to_owned(),
+                size: zaino_protocol::MAX_FRAME_SIZE_BYTES + 64,
+                limit: zaino_protocol::MAX_FRAME_SIZE_BYTES,
+            },
+        ))
+        .unwrap();
+    fixture.wait_until("too large toast", |f| {
+        f.root_shell.read_with(&f.view, |shell, cx| {
+            shell
+                .toast_view
+                .read(cx)
+                .text()
+                .is_some_and(|text| text.contains("message is too large"))
+        })
+    });
+    fixture.click("session-send");
+    fixture.wait("session-user-1");
+    let history = fixture
+        .client
+        .session_subscribe(zaino_protocol::SessionSubscribeParams {
+            session_id: fixture.session_id.clone(),
+            after_seq: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        history.events[0].event,
+        SessionEventKind::PromptSubmitted {
+            text: "keep this draft".into()
+        }
+    );
+}
+
+#[gpui::test]
 async fn composer_replaces_harness_commands_on_update_and_clears_on_session_change(
     app: &mut TestAppContext,
 ) {

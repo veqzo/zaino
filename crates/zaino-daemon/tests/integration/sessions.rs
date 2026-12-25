@@ -1231,6 +1231,72 @@ async fn permission_after_prompt_response_survives_turn_completion() -> anyhow::
 }
 
 #[tokio::test]
+async fn permission_refuses_unknown_option_id_and_stays_pending() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("permission_allow_deny").await?;
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let id = &session["id"];
+    let prompt = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "run"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    let (request, _) = wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == *id && ev["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    let request_id = request["event"]["request_id"]
+        .as_str()
+        .expect("request_id")
+        .to_owned();
+
+    let bad = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_PERMISSION,
+        Some(json!({
+            "session_id": id,
+            "request_id": request_id,
+            "decision": "allow",
+            "option_id": "not-offered-option"
+        })),
+    )
+    .await?;
+    assert!(
+        bad["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("no matching permission option")),
+        "{bad}"
+    );
+
+    let good = send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_PERMISSION,
+        Some(json!({
+            "session_id": id,
+            "request_id": request_id,
+            "decision": "allow",
+            "option_id": "allow_once"
+        })),
+    )
+    .await?;
+    assert!(good["error"].is_null(), "{good}");
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == *id
+            && ev["event"]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("permission:allow_once"))
+    })
+    .await?;
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn session_starts_program_shim_from_path_with_exact_arguments() -> anyhow::Result<()> {
     let harness = SessionTestHarness::start().await?;
     let shim_dir = harness.tmp.path().join("npm bin with spaces");

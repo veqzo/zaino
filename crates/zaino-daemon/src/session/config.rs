@@ -55,15 +55,20 @@ impl Drop for NewConfigDir {
             return;
         }
         // `sess-N` goes too, but only when nothing else is in it.
-        if let Some(session) = path.parent()
-            && let Err(error) = std::fs::remove_dir(session)
-            && !matches!(
-                error.kind(),
-                ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
-            )
-        {
-            tracing::warn!(%error, path = %session.display(), "failed to remove Session directory after start failure");
+        if let Some(session) = path.parent() {
+            remove_empty_session_dir(session);
         }
+    }
+}
+
+fn remove_empty_session_dir(session: &Path) {
+    if let Err(error) = std::fs::remove_dir(session)
+        && !matches!(
+            error.kind(),
+            ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+        )
+    {
+        tracing::warn!(%error, path = %session.display(), "failed to remove Session directory after start failure");
     }
 }
 
@@ -186,8 +191,7 @@ pub(super) fn prepare(
             launch.applied_policies = Some(files.applied_policies);
             launch.policy_rules_unenforced = Some(files.policy_rules_unenforced);
             let parent = root.parent().context("missing Session config parent")?;
-            create_private_dir_all(parent)?;
-            create_config_dir(root)?;
+            create_config_with_parent(parent, root, create_config_dir)?;
             launch.new_dir = Some(NewConfigDir(Some(root.to_owned())));
             for link in harness.session_credential_links(paths.home_dir(), root) {
                 launch
@@ -405,6 +409,26 @@ fn validate_location(paths: &DaemonPaths, root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn create_config_with_parent(
+    parent: &Path,
+    root: &Path,
+    create_config: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let parent_existed = match std::fs::symlink_metadata(parent) {
+        Ok(_) => true,
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    create_private_dir_all(parent)?;
+    if let Err(error) = create_config(root) {
+        if !parent_existed {
+            remove_empty_session_dir(parent);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn create_config_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -433,5 +457,60 @@ fn remove_config(path: &Path) -> std::io::Result<()> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::create_config_with_parent;
+    use std::io;
+
+    #[test]
+    fn failed_create_config_dir_removes_new_empty_parent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = dir.path().join("sess-1");
+        let root = parent.join("config");
+
+        let err = create_config_with_parent(&parent, &root, |_| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+        })
+        .expect_err("expected failure");
+
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!parent.exists(), "new empty sess-1 directory stayed behind");
+    }
+
+    #[test]
+    fn failed_create_config_dir_keeps_existing_parent_with_content() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = dir.path().join("sess-1");
+        let root = parent.join("config");
+        let keep = parent.join("events.jsonl");
+        std::fs::create_dir(&parent).expect("create parent");
+        std::fs::write(&keep, b"existing").expect("write keep");
+
+        let err = create_config_with_parent(&parent, &root, |_| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+        })
+        .expect_err("expected failure");
+
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&keep).expect("read keep"), b"existing");
+    }
+
+    #[test]
+    fn failed_create_config_dir_keeps_existing_empty_parent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = dir.path().join("sess-1");
+        let root = parent.join("config");
+        std::fs::create_dir(&parent).expect("create parent");
+
+        let err = create_config_with_parent(&parent, &root, |_| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+        })
+        .expect_err("expected failure");
+
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(parent.exists(), "existing empty parent was removed");
     }
 }

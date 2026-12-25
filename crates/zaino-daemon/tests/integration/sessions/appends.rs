@@ -16,8 +16,8 @@ use notify::{RecursiveMode, Watcher as _};
 use serde_json::{Value, json};
 use zaino_daemon::{ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME};
 use zaino_protocol::{
-    METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_PROMPT, METHOD_SESSION_SUBSCRIBE,
-    METHOD_WORKSPACE_ADD,
+    METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_PERMISSION, METHOD_SESSION_PROMPT,
+    METHOD_SESSION_SUBSCRIBE, METHOD_WORKSPACE_ADD,
 };
 
 use super::{
@@ -301,6 +301,7 @@ async fn restart_closes_an_interrupted_turn_once() -> anyhow::Result<()> {
         tmp,
         token: running.context("the Daemon did not start")?,
         handle: spare.handle,
+        head_intervals: None,
     };
     let mut ws = remote
         .connect_to((Ipv4Addr::LOCALHOST, port).into())
@@ -314,10 +315,14 @@ async fn restart_closes_an_interrupted_turn_once() -> anyhow::Result<()> {
         Some(json!({"session_id":id,"text":"run"})),
     )
     .await?;
-    wait_for_event(&mut ws, |event| {
+    let (old_request, _) = wait_for_event(&mut ws, |event| {
         event["session_id"] == id && event["event"]["kind"] == "permission_requested"
     })
     .await?;
+    let old_request_id = old_request["event"]["request_id"]
+        .as_str()
+        .context("old request_id")?
+        .to_owned();
     wait_for_event(&mut ws, |event| {
         event["session_id"] == id
             && event["event"]["kind"] == "state_changed"
@@ -380,6 +385,62 @@ async fn restart_closes_an_interrupted_turn_once() -> anyhow::Result<()> {
         after_first,
         "a second restart added events"
     );
+
+    // After restart, a new prompt gets a distinct request ID, and the old ID
+    // is refused without answering the new pending request.
+    let prompt = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "run again"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    let (new_request, _) = wait_for_event(&mut ws, |event| {
+        event["session_id"] == id && event["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    let new_request_id = new_request["event"]["request_id"]
+        .as_str()
+        .context("new request_id")?
+        .to_owned();
+    assert_ne!(
+        new_request_id, old_request_id,
+        "permission request ID repeated after restart"
+    );
+    let stale = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PERMISSION,
+        Some(json!({
+            "session_id": id,
+            "request_id": old_request_id,
+            "decision": "allow"
+        })),
+    )
+    .await?;
+    assert!(
+        stale["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("not pending")),
+        "{stale}"
+    );
+    let answer = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_PERMISSION,
+        Some(json!({
+            "session_id": id,
+            "request_id": new_request_id,
+            "decision": "allow"
+        })),
+    )
+    .await?;
+    assert!(answer["error"].is_null(), "{answer}");
+    wait_for_event(&mut ws, |event| {
+        event["session_id"] == id && event["event"]["text"] == "permission:allow_once"
+    })
+    .await?;
     daemon.handle.shutdown().await;
     Ok(())
 }

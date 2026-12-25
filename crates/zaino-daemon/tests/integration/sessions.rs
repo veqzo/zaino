@@ -670,6 +670,10 @@ async fn agy_session_refuses_missing_linux_login_without_leaving_config() -> any
             .join("data/sessions/sess-1/config")
             .exists()
     );
+    assert!(
+        !harness.tmp.path().join("data/sessions/sess-1").exists(),
+        "refused start left a Session directory"
+    );
     harness.handle.shutdown().await;
     Ok(())
 }
@@ -690,6 +694,10 @@ async fn agy_session_spawn_failure_removes_config_and_preserves_login() -> anyho
             .join("data/sessions/sess-1/config")
             .exists()
     );
+    assert!(
+        !harness.tmp.path().join("data/sessions/sess-1").exists(),
+        "failed spawn left a Session directory"
+    );
     assert_eq!(std::fs::read(token)?, b"synthetic fixture");
     harness.handle.shutdown().await;
     Ok(())
@@ -705,15 +713,33 @@ async fn agy_session_refuses_unapproved_commands_before_launch() -> anyhow::Resu
     let original = "command = 'fixture-command'\nharnesses = ['agy']\n";
     std::fs::write(&mcp_path, original)?;
 
-    let reply = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    let reply = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params.clone())).await?;
     let error = reply["error"]["message"]
         .as_str()
         .context("expected an approval error")?;
     assert!(error.contains("Machine approval"), "{error}");
     assert!(error.contains("mcp/example.toml"), "{error}");
     assert!(!home.join("repo/launch-record.json").exists());
-    assert_eq!(std::fs::read_to_string(mcp_path)?, original);
+    assert_eq!(std::fs::read_to_string(&mcp_path)?, original);
     assert!(!home.join("data/sessions/sess-1/config").exists());
+    assert!(
+        !home.join("data/sessions/sess-1").exists(),
+        "refused start left a Session directory"
+    );
+
+    std::fs::remove_file(&mcp_path)?;
+    let next = send_rpc(&mut ws, 4, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert!(next["error"].is_null(), "next start failed: {next}");
+    let next_id = next["result"]["session"]["id"]
+        .as_str()
+        .context("next Session ID")?;
+    assert_ne!(next_id, "sess-1");
+    assert!(
+        home.join("data/sessions")
+            .join(next_id)
+            .join("meta.json")
+            .is_file()
+    );
     harness.handle.shutdown().await;
     Ok(())
 }
@@ -753,6 +779,7 @@ async fn claude_session_reports_missing_login_before_launch() -> anyhow::Result<
             .join("data/sessions/sess-1/config")
             .exists()
     );
+    assert!(!harness.tmp.path().join("data/sessions/sess-1").exists());
     harness.handle.shutdown().await;
     Ok(())
 }

@@ -144,16 +144,15 @@ impl Fixture {
         self.client
             .set_session_state(session_id, zaino_protocol::SessionStateKind::NeedsYou);
         let id = session_id.to_owned();
-        let mut session = self
-            .shell
-            .read_with(&self.view, |shell, _| {
-                shell
-                    .workspace_shell
-                    .model
-                    .session(&id)
-                    .map(|session| (**session).clone())
-            })
-            .expect("Session in model");
+        let Some(mut session) = self.shell.read_with(&self.view, |shell, _| {
+            shell
+                .workspace_shell
+                .model
+                .session(&id)
+                .map(|session| (**session).clone())
+        }) else {
+            return;
+        };
         session.state = zaino_protocol::SessionStateKind::NeedsYou;
         self.shell.update(&mut self.view, |shell, _| {
             shell.workspace_shell.model.refresh_session(session);

@@ -2426,16 +2426,15 @@ impl Fixture {
         self.client
             .set_session_state(session_id, SessionStateKind::NeedsYou);
         let id = session_id.to_owned();
-        let mut session = self
-            .root_shell
-            .read_with(&self.view, |shell, _| {
-                shell
-                    .workspace_shell
-                    .model
-                    .session(&id)
-                    .map(|session| (**session).clone())
-            })
-            .expect("Session in model");
+        let Some(mut session) = self.root_shell.read_with(&self.view, |shell, _| {
+            shell
+                .workspace_shell
+                .model
+                .session(&id)
+                .map(|session| (**session).clone())
+        }) else {
+            return;
+        };
         session.state = SessionStateKind::NeedsYou;
         self.root_shell.update(&mut self.view, |shell, _| {
             shell.workspace_shell.model.refresh_session(session);

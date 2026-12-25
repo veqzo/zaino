@@ -39,6 +39,7 @@ async fn new_session_fixture(app: &mut TestAppContext) -> anyhow::Result<Fixture
 }
 
 mod feedback;
+mod window_keys;
 
 #[gpui::test]
 async fn new_session_role_pills_show_design_icons_and_neutral_fallback(app: &mut TestAppContext) {

@@ -364,7 +364,7 @@ Orb dots are quads with corner radius = half their size. Put the math in pure fu
 - **Text input / textarea:** use the version's input example or a component crate such as `gpui-component`. Decide this early.
 - **Popovers and menus:** `deferred(anchored()...)`, close on outside click and Esc.
 - **Focus:** `FocusHandle` per interactive element, 2px `accent` focus ring, full keyboard operation.
-- **Shortcuts:** actions + keymap; ⌘ on macOS, Ctrl on Windows/Linux for N, K, B.
+- **Shortcuts:** actions + keymap; ⌘ on macOS, Ctrl on Windows/Linux for N, K, B. macOS only: ⌘M minimizes and ⌃⌘F switches full screen; the menu bar has "Zaino" (Quit Zaino) and "Window" (Minimize, Zoom, Enter Full Screen). Windows and Linux get no window keys from the Client and no menu.
 
 ---
 

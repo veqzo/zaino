@@ -176,6 +176,7 @@ impl ZainoShell {
                             }
                             Err(err) => tracing::warn!(%err, "Workspace tab reader stopped"),
                         }
+                        workspace.sessions.clear_deferred();
                         workspace.loaded = true;
                         workspace.model.publish(cx);
                     })
@@ -252,6 +253,7 @@ impl ZainoShell {
                         }
                     }
                     shell.watch_selected_session(cx);
+                    shell.flush_deferred_session_events(cx);
                     shell.report_shown_sessions();
                     true
                 });

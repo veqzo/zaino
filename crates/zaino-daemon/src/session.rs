@@ -460,9 +460,19 @@ impl SessionManager {
         })
     }
 
-    /// Loads persisted Session metadata and publishes it.
+    /// Loads persisted Session metadata on the blocking pool and publishes it.
     pub(crate) async fn load_persisted(&self) -> Result<(), std::io::Error> {
-        let loaded = load_persisted_sessions(&self.store, &self.paths, &self.harnesses);
+        let store = self.store.clone();
+        let paths = self.paths.clone();
+        let harnesses = Arc::clone(&self.harnesses);
+        let loaded = match tokio::task::spawn_blocking(move || {
+            load_persisted_sessions(&store, &paths, &harnesses)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => Err(std::io::Error::other(error)),
+        };
         let loaded = match loaded {
             Ok(loaded) => loaded,
             Err(error) => {

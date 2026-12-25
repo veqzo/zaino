@@ -234,6 +234,86 @@ async fn initialize_replies_before_each_session_load_and_list_waits() -> anyhow:
 }
 
 #[tokio::test]
+async fn one_worker_runtime_answers_initialize_while_the_load_gate_is_held() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let paths = paths_for(&tmp)?;
+    let data = paths.data_dir().to_path_buf();
+    write_persisted_meta(&data, "sess-7")?;
+    fs::write(data.join("session-load-gate"), b"")?;
+    let release = Release(data.join("session-load-release"));
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.local_addr()?.port()
+    };
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let server_shutdown = shutdown.clone();
+    let config = ServeConfig {
+        paths: paths.clone(),
+        bind_addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        env_role: None,
+        shutdown: shutdown.clone(),
+    };
+    let bin = tmp.path().join("bin");
+    let server = std::thread::spawn(move || -> anyhow::Result<()> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async move {
+            let handle = zaino_daemon::start_server_for_github_test(config, bin, None).await?;
+            server_shutdown.cancelled().await;
+            handle.shutdown().await;
+            Ok(())
+        })
+    });
+
+    let probe = async {
+        let token_path = paths.auth_token_path();
+        let entered = data.join("session-load-entered");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !token_path.exists() || !entered.exists() {
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "Daemon did not begin the Session load"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let token = fs::read_to_string(&token_path)?;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let mut ws = tokio::time::timeout(Duration::from_secs(2), connect_to(addr, &token))
+            .await
+            .context("connect waited for the Session load")??;
+        let initialize = tokio::time::timeout(
+            Duration::from_secs(2),
+            send_rpc(
+                &mut ws,
+                1,
+                METHOD_INITIALIZE,
+                Some(json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "nonce": ([42_u8; 32]),
+                    "client_name": "zaino-load-test",
+                    "client_version": "0.1.0",
+                    "capabilities": { "live_notifications": true, "session_progress": true }
+                })),
+            ),
+        )
+        .await
+        .context("initialize waited for the Session load")??;
+        assert!(initialize["error"].is_null(), "{initialize}");
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+
+    drop(release);
+    shutdown.cancel();
+    server
+        .join()
+        .map_err(|_| anyhow::anyhow!("server thread panicked"))??;
+    probe
+}
+
+#[tokio::test]
 async fn new_session_number_follows_a_parallel_load() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let data = tmp.path().join("data");

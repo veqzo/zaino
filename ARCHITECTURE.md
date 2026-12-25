@@ -170,6 +170,14 @@ next open reads the file again, so a repaired log needs no restart. A result
 for or from that Session stays pending. A torn last line is not damage. The
 next append cuts it off.
 
+Damaged Session metadata (`meta.json`) also affects only its Session. The
+Daemon starts, keeps the other Sessions, and shows the damaged Session with
+the state `error` and the path of its file. It does not change or delete the
+file, and the Session ID stays reserved so a new Session does not reuse it.
+A read error has the same result as a parse error. A damaged `workspaces.json`
+still stops the start, with an error that names the file and the next step,
+because an empty list would lose the user's data.
+
 On Linux with glibc, `serve` runs its own program again with
 `MALLOC_ARENA_MAX=1`, so the memory of a long history goes back to the OS
 ([arena.rs](crates/zaino-daemon/src/arena.rs)). Harnesses and Workspace

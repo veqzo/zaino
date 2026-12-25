@@ -60,6 +60,8 @@ pub(super) struct History {
     prompted: bool,
     /// Why the log cannot be read. Cleared by the next successful read.
     damage: Option<String>,
+    /// Why `meta.json` cannot be read. The metadata is never written then.
+    meta_damage: Option<String>,
     /// Events that are not in the log: staged, or their append failed.
     /// A replay must not have a gap.
     unsaved: Vec<SessionEventEnvelope>,
@@ -78,12 +80,27 @@ impl History {
         }
     }
 
+    /// A Session whose `meta.json` is damaged. The event log is not read,
+    /// and the metadata is never written.
+    pub(super) fn damaged_meta(detail: String) -> Self {
+        Self {
+            applied: true,
+            damage: Some(detail.clone()),
+            meta_damage: Some(detail),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn prompted(&self) -> bool {
         self.prompted
     }
 
     pub(super) fn damage(&self) -> Option<&str> {
         self.damage.as_deref()
+    }
+
+    pub(super) fn meta_damage(&self) -> Option<&str> {
+        self.meta_damage.as_deref()
     }
 
     fn stage(&mut self, envelope: SessionEventEnvelope) {
@@ -198,6 +215,10 @@ impl SessionRecord {
 
     /// Writes `meta.json`. A failed write is tried again by the next commit.
     pub(super) fn save_meta(&mut self, failure: &str) {
+        if self.history.meta_damage.is_some() {
+            self.writes.meta_stale = false;
+            return;
+        }
         match self.store.save_meta(&self.metadata()) {
             Ok(()) => {
                 self.writes.saved_meta = self.meta_fingerprint();
@@ -333,6 +354,12 @@ impl SessionManager {
         &self,
         record: &mut SessionRecord,
     ) -> Result<Vec<SessionEventEnvelope>, SessionError> {
+        if let Some(detail) = record.history.meta_damage() {
+            return Err(SessionError::DamagedHistory {
+                id: record.dto.id.clone(),
+                detail: detail.to_owned(),
+            });
+        }
         let store = Arc::new(record.store.clone());
         let id = record.dto.id.clone();
         let read = tokio::task::spawn_blocking(move || store.read_events(&id))

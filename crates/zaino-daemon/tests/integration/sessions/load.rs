@@ -363,12 +363,13 @@ async fn new_session_number_follows_a_parallel_load() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn damaged_meta_fails_daemon_start_as_before() -> anyhow::Result<()> {
+async fn damaged_workspaces_json_stops_start_and_names_file_and_next_step() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let paths = paths_for(&tmp)?;
-    let dir = paths.data_dir().join("sessions/sess-1");
-    fs::create_dir_all(&dir)?;
-    fs::write(dir.join("meta.json"), b"{not json")?;
+    let file = paths.data_dir().join("workspaces.json");
+    fs::create_dir_all(paths.data_dir())?;
+    let broken = b"{not json".to_vec();
+    fs::write(&file, &broken)?;
     let config = ServeConfig {
         paths,
         bind_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -379,15 +380,20 @@ async fn damaged_meta_fails_daemon_start_as_before() -> anyhow::Result<()> {
     let error = match zaino_daemon::start_server_for_github_test(config, bin, None).await {
         Ok(handle) => {
             handle.shutdown().await;
-            anyhow::bail!("damaged meta.json must fail Daemon start");
+            anyhow::bail!("damaged workspaces.json must fail Daemon start");
         }
         Err(error) => error,
     };
     assert!(matches!(error, ServerError::StateLoad(_)), "{error}");
     let message = error.to_string();
     assert!(
-        message.contains("failed to load persisted Daemon state"),
-        "{message}"
+        message.contains(&file.display().to_string()),
+        "message must name the file: {message}"
     );
+    assert!(
+        message.contains("start the Daemon again"),
+        "message must name the next step: {message}"
+    );
+    assert_eq!(fs::read(&file)?, broken);
     Ok(())
 }

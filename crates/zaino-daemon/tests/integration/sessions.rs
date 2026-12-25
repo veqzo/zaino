@@ -1,4 +1,5 @@
 mod appends;
+mod bad_behavior;
 mod completion;
 #[cfg(unix)]
 mod github;

@@ -1,0 +1,553 @@
+//! Every Harness adapter survives the same table of bad fake-agent behavior.
+
+#[path = "../../../src/bin/fake_acp_agent/bad_behavior.rs"]
+mod cases;
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use cases::BadBehavior;
+use serde_json::{Value, json};
+use zaino_harness::Harness;
+use zaino_protocol::{
+    DOMAIN_ERROR, METHOD_SESSION_ARCHIVE, METHOD_SESSION_CANCEL, METHOD_SESSION_CREATE,
+    METHOD_SESSION_GET, METHOD_SESSION_PROMPT, METHOD_WORKSPACE_ADD,
+};
+
+use super::{
+    SessionTestHarness, WsClient, advance_past_cancel_grace, init_git_repo, initialize_v3,
+    next_session_event, process_alive, send_rpc, wait_agent_pid,
+};
+
+#[tokio::test]
+async fn every_harness_survives_every_bad_behavior() -> anyhow::Result<()> {
+    for behavior in BadBehavior::ALL {
+        assert_eq!(BadBehavior::from_id(behavior.id()), Some(behavior));
+        for harness in Harness::ALL {
+            run_case(harness, behavior)
+                .await
+                .with_context(|| format!("{harness} {behavior:?}"))?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_case(harness: Harness, behavior: BadBehavior) -> anyhow::Result<()> {
+    let mut test = SessionTestHarness::start().await?;
+    let home = test.tmp.path().to_path_buf();
+    let pid_path = home.join("agent.pid");
+    let once_marker = home.join("once.marker");
+    configure_login(harness, &home)?;
+    configure_program(&home, harness, behavior, &pid_path, &once_marker)?;
+    test = test.restart().await?;
+
+    let repo = home.join("repo");
+    init_git_repo(&repo)?;
+    let mut ws = test.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let mut next_id = 2_i64;
+    let added = rpc(
+        &mut ws,
+        &mut next_id,
+        METHOD_WORKSPACE_ADD,
+        json!({"path": repo}),
+    )
+    .await?;
+    assert!(added["error"].is_null(), "workspace add failed: {added}");
+    let workspace_id = added["result"]["workspace"]["id"]
+        .as_str()
+        .context("workspace id")?
+        .to_owned();
+    let created = rpc(
+        &mut ws,
+        &mut next_id,
+        METHOD_SESSION_CREATE,
+        json!({"workspace_id": workspace_id, "harness": harness.as_str()}),
+    )
+    .await?;
+    assert!(
+        created["error"].is_null(),
+        "Session create failed: {created}"
+    );
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .context("session id")?
+        .to_owned();
+    let mut recorded_pids = vec![wait_agent_pid(&pid_path).await?];
+
+    match behavior {
+        BadBehavior::IgnoresCancel => {
+            let prompted = rpc(
+                &mut ws,
+                &mut next_id,
+                METHOD_SESSION_PROMPT,
+                json!({"session_id": session_id, "text": "first"}),
+            )
+            .await?;
+            assert!(prompted["error"].is_null(), "{prompted}");
+            let events = wait_event(&mut ws, |seen| chunk_event(seen, "holding open")).await?;
+            assert!(chunk_event(&events, "holding open"), "{events:?}");
+            let cancel = rpc(
+                &mut ws,
+                &mut next_id,
+                METHOD_SESSION_CANCEL,
+                json!({"session_id": session_id}),
+            )
+            .await?;
+            assert!(cancel["error"].is_null(), "{cancel}");
+            advance_past_cancel_grace().await;
+            let events =
+                wait_event(&mut ws, |seen| state_event(seen, "idle", "turn_cancelled")).await?;
+            assert!(turn_completed(&events, "cancelled"), "{events:?}");
+            assert!(
+                !events.iter().any(|event| {
+                    event["event"]["kind"] == "state_changed" && event["event"]["state"] == "error"
+                }),
+                "{events:?}"
+            );
+            assert!(
+                !process_alive(recorded_pids[0])?,
+                "ignored-cancel process {} survived",
+                recorded_pids[0]
+            );
+        }
+        BadBehavior::WaitsForPermissionAfterCancel => {
+            let prompted = rpc(
+                &mut ws,
+                &mut next_id,
+                METHOD_SESSION_PROMPT,
+                json!({"session_id": session_id, "text": "run"}),
+            )
+            .await?;
+            assert!(prompted["error"].is_null(), "{prompted}");
+            let events = wait_event(&mut ws, |seen| {
+                seen.iter()
+                    .any(|event| event["event"]["kind"] == "permission_requested")
+                    && state_event(seen, "needs_you", "permission_requested")
+            })
+            .await?;
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event["event"]["kind"] == "permission_requested"),
+                "{events:?}"
+            );
+            let cancel = rpc(
+                &mut ws,
+                &mut next_id,
+                METHOD_SESSION_CANCEL,
+                json!({"session_id": session_id}),
+            )
+            .await?;
+            assert!(cancel["error"].is_null(), "{cancel}");
+            let events = wait_event(&mut ws, |seen| {
+                chunk_event(seen, "permission:cancelled")
+                    && state_event(seen, "idle", "turn_completed")
+            })
+            .await?;
+            assert!(turn_completed(&events, "cancelled"), "{events:?}");
+            let current = session_get(&mut ws, &mut next_id, &session_id).await?;
+            assert_eq!(session_state(&current)?, "idle", "{current}");
+        }
+        BadBehavior::SendsUnknownRequest => {
+            prompt_once(&mut ws, &mut next_id, &session_id).await?;
+            let events = wait_event(&mut ws, |seen| {
+                chunk_event(seen, "acp-check:ok") && state_event(seen, "idle", "turn_completed")
+            })
+            .await?;
+            assert!(turn_completed(&events, "end_turn"), "{events:?}");
+        }
+        BadBehavior::SendsInvalidUtf8Line => {
+            prompt_once(&mut ws, &mut next_id, &session_id).await?;
+            let events = wait_event(&mut ws, |seen| {
+                chunk_event(seen, "echo:check") && state_event(seen, "idle", "turn_completed")
+            })
+            .await?;
+            assert!(turn_completed(&events, "end_turn"), "{events:?}");
+        }
+        BadBehavior::SendsLineAboveLimit => {
+            prompt_once(&mut ws, &mut next_id, &session_id).await?;
+            let events = wait_event(&mut ws, |seen| {
+                chunk_event(seen, "oversized-reply:-32600")
+                    && state_event(seen, "idle", "turn_completed")
+            })
+            .await?;
+            assert!(turn_completed(&events, "end_turn"), "{events:?}");
+        }
+        BadBehavior::ClosesStdoutAndLives => {
+            prompt_once(&mut ws, &mut next_id, &session_id).await?;
+            let events =
+                wait_event(&mut ws, |seen| state_event(seen, "error", "agent_exited")).await?;
+            let message = error_message(&events, "agent_exited");
+            assert!(message.contains("agent exited"), "{message}");
+            assert!(
+                !process_alive(recorded_pids[0])?,
+                "closed-stdout process {} survived",
+                recorded_pids[0]
+            );
+        }
+        BadBehavior::ExitsDuringTurn => {
+            prompt_once(&mut ws, &mut next_id, &session_id).await?;
+            let events =
+                wait_event(&mut ws, |seen| state_event(seen, "error", "agent_exited")).await?;
+            let message = error_message(&events, "agent_exited");
+            assert!(message.contains("agent exited"), "{message}");
+            assert!(message.contains("17"), "{message}");
+            assert!(
+                !process_alive(recorded_pids[0])?,
+                "exited-turn process {} survived",
+                recorded_pids[0]
+            );
+        }
+        BadBehavior::ExitsDuringLoad => {
+            drop(ws);
+            test = test.restart().await?;
+            ws = test.connect().await?;
+            initialize_v3(&mut ws, 1).await?;
+            next_id = 2;
+            let failed = rpc(
+                &mut ws,
+                &mut next_id,
+                METHOD_SESSION_PROMPT,
+                json!({"session_id": session_id, "text": "first"}),
+            )
+            .await?;
+            assert_eq!(failed["error"]["code"], DOMAIN_ERROR, "{failed}");
+            let message = failed["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains("session/load") || message.contains("closed"),
+                "{failed}"
+            );
+            let load_pid = wait_agent_pid(&pid_path).await?;
+            recorded_pids.push(load_pid);
+            assert!(
+                !process_alive(load_pid)?,
+                "failed-load process {load_pid} survived"
+            );
+        }
+        BadBehavior::SendsUpdateAfterTurnEnd => {
+            prompt_once(&mut ws, &mut next_id, &session_id).await?;
+            let events = wait_event(&mut ws, |seen| {
+                chunk_event(seen, "after end") && state_event(seen, "idle", "turn_completed")
+            })
+            .await?;
+            assert!(turn_completed(&events, "end_turn"), "{events:?}");
+            assert!(chunk_event(&events, "before end"), "{events:?}");
+        }
+        BadBehavior::IgnoresStdinEof => {
+            let old_pid = recorded_pids[0];
+            prompt_once(&mut ws, &mut next_id, &session_id).await?;
+            let events = wait_event(&mut ws, |seen| {
+                chunk_event(seen, "echo:check") && state_event(seen, "idle", "turn_completed")
+            })
+            .await?;
+            assert!(turn_completed(&events, "end_turn"), "{events:?}");
+            assert!(process_alive(old_pid)?);
+            let archived = rpc(
+                &mut ws,
+                &mut next_id,
+                METHOD_SESSION_ARCHIVE,
+                json!({"session_id": session_id}),
+            )
+            .await?;
+            assert!(archived["error"].is_null(), "{archived}");
+            assert_eq!(archived["result"]["session"]["archived"], true);
+            assert!(
+                !process_alive(old_pid)?,
+                "stdin-eof-ignoring process {old_pid} survived archive"
+            );
+        }
+    }
+
+    finish_case(
+        test,
+        &mut ws,
+        &session_id,
+        &pid_path,
+        &mut recorded_pids,
+        &mut next_id,
+    )
+    .await
+}
+
+async fn finish_case(
+    test: SessionTestHarness,
+    ws: &mut WsClient,
+    session_id: &str,
+    pid_path: &Path,
+    recorded_pids: &mut Vec<u32>,
+    next_id: &mut i64,
+) -> anyhow::Result<()> {
+    let current = session_get(ws, next_id, session_id).await?;
+    assert!(current["error"].is_null(), "session.get failed: {current}");
+    let state = session_state(&current)?;
+    assert!(
+        !matches!(state, "running" | "waiting_for_reply" | "needs_you"),
+        "Session is still busy: {current}"
+    );
+    let was_archived = current["result"]["session"]["archived"]
+        .as_bool()
+        .unwrap_or(false);
+
+    let next = rpc(
+        ws,
+        next_id,
+        METHOD_SESSION_PROMPT,
+        json!({"session_id": session_id, "text": "next"}),
+    )
+    .await?;
+    if next["error"].is_null() {
+        let events = wait_event(ws, |seen| state_event(seen, "idle", "turn_completed")).await?;
+        assert!(
+            turn_completed(&events, "end_turn"),
+            "next prompt did not end cleanly: {events:?}"
+        );
+        assert!(chunk_event(&events, "echo:next"), "{events:?}");
+    } else {
+        assert_eq!(
+            next["error"]["code"], DOMAIN_ERROR,
+            "next prompt failed unexpectedly: {next}"
+        );
+        let message = next["error"]["message"].as_str().unwrap_or("");
+        assert!(!message.is_empty(), "{next}");
+        assert!(
+            !message.to_ascii_lowercase().contains("busy"),
+            "next prompt refused as busy: {next}"
+        );
+    }
+
+    let after_prompt = session_get(ws, next_id, session_id).await?;
+    assert!(
+        after_prompt["error"].is_null(),
+        "session.get failed: {after_prompt}"
+    );
+    let state = session_state(&after_prompt)?;
+    assert!(
+        !matches!(state, "running" | "waiting_for_reply" | "needs_you"),
+        "Session stayed busy after the next prompt: {after_prompt}"
+    );
+
+    let cancel = rpc(
+        ws,
+        next_id,
+        METHOD_SESSION_CANCEL,
+        json!({"session_id": session_id}),
+    )
+    .await?;
+    assert!(
+        !cancel["error"].is_null(),
+        "cancel left a waiting call: {cancel}"
+    );
+    assert_eq!(cancel["error"]["code"], DOMAIN_ERROR, "{cancel}");
+    let cancel_message = cancel["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        cancel_message.contains("no active turn") || cancel_message.contains("archived"),
+        "{cancel}"
+    );
+
+    if !was_archived {
+        let archived = rpc(
+            ws,
+            next_id,
+            METHOD_SESSION_ARCHIVE,
+            json!({"session_id": session_id}),
+        )
+        .await?;
+        assert!(archived["error"].is_null(), "{archived}");
+        assert_eq!(archived["result"]["session"]["archived"], true);
+    }
+
+    let last_pid = wait_agent_pid(pid_path).await?;
+    recorded_pids.push(last_pid);
+    for &pid in recorded_pids.iter() {
+        wait_for_process_gone(pid).await?;
+    }
+    test.handle.shutdown().await;
+    Ok(())
+}
+
+async fn prompt_once(
+    ws: &mut WsClient,
+    next_id: &mut i64,
+    session_id: &str,
+) -> anyhow::Result<Value> {
+    let prompted = rpc(
+        ws,
+        next_id,
+        METHOD_SESSION_PROMPT,
+        json!({"session_id": session_id, "text": "check"}),
+    )
+    .await?;
+    assert!(prompted["error"].is_null(), "{prompted}");
+    Ok(prompted)
+}
+
+async fn session_get(
+    ws: &mut WsClient,
+    next_id: &mut i64,
+    session_id: &str,
+) -> anyhow::Result<Value> {
+    rpc(
+        ws,
+        next_id,
+        METHOD_SESSION_GET,
+        json!({"session_id": session_id}),
+    )
+    .await
+}
+
+async fn rpc(
+    ws: &mut WsClient,
+    next_id: &mut i64,
+    method: &str,
+    params: Value,
+) -> anyhow::Result<Value> {
+    let id = *next_id;
+    *next_id += 1;
+    send_rpc(ws, id, method, Some(params)).await
+}
+
+async fn wait_event<F>(ws: &mut WsClient, mut done: F) -> anyhow::Result<Vec<Value>>
+where
+    F: FnMut(&[Value]) -> bool,
+{
+    let mut seen = Vec::new();
+    loop {
+        let event = next_session_event(ws).await?;
+        seen.push(event);
+        if done(&seen) {
+            return Ok(seen);
+        }
+    }
+}
+
+fn state_event(seen: &[Value], state: &str, reason: &str) -> bool {
+    seen.iter().any(|event| {
+        event["event"]["kind"] == "state_changed"
+            && event["event"]["state"] == state
+            && (reason.is_empty() || event["event"]["reason"] == reason)
+    })
+}
+
+fn chunk_event(seen: &[Value], text: &str) -> bool {
+    seen.iter().any(|event| {
+        event["event"]["kind"] == "agent_message_chunk" && event["event"]["text"] == text
+    })
+}
+
+fn turn_completed(seen: &[Value], stop_reason: &str) -> bool {
+    seen.iter().any(|event| {
+        event["event"]["kind"] == "turn_completed" && event["event"]["stop_reason"] == stop_reason
+    })
+}
+
+fn session_state(reply: &Value) -> anyhow::Result<&str> {
+    reply["result"]["session"]["state"]
+        .as_str()
+        .context("Session state")
+}
+
+fn error_message(seen: &[Value], reason: &str) -> String {
+    seen.iter()
+        .find(|event| {
+            event["event"]["kind"] == "state_changed"
+                && event["event"]["state"] == "error"
+                && event["event"]["reason"] == reason
+        })
+        .and_then(|event| event["event"]["error"].as_str())
+        .unwrap_or("")
+        .to_owned()
+}
+
+async fn wait_for_process_gone(pid: u32) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while process_alive(pid)? {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "process {pid} was left running"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+fn configure_program(
+    home: &Path,
+    harness: Harness,
+    behavior: BadBehavior,
+    pid_path: &Path,
+    once_marker: &Path,
+) -> anyhow::Result<()> {
+    let program = harness
+        .acp_launch_spec()
+        .program
+        .to_str()
+        .context("Harness ACP program is not UTF-8")?
+        .to_owned();
+    let mut args = vec![
+        "--scenario".to_owned(),
+        behavior.id().to_owned(),
+        "--pid-file".to_owned(),
+        pid_path.display().to_string(),
+    ];
+    if behavior == BadBehavior::ExitsDuringLoad {
+        args.push("--once-marker".to_owned());
+        args.push(once_marker.display().to_string());
+    }
+    let mut program_entry = toml::map::Map::new();
+    program_entry.insert(
+        "command".to_owned(),
+        toml::Value::String(env!("CARGO_BIN_EXE_fake-acp-agent").to_owned()),
+    );
+    program_entry.insert(
+        "args".to_owned(),
+        toml::Value::Array(args.into_iter().map(toml::Value::String).collect()),
+    );
+    let mut programs = toml::map::Map::new();
+    programs.insert(program, toml::Value::Table(program_entry));
+    let mut extra = toml::map::Map::new();
+    extra.insert("programs".to_owned(), toml::Value::Table(programs));
+    let extra = toml::to_string(&toml::Value::Table(extra))?;
+    let settings_path = home.join("config/daemon.toml");
+    let existing = std::fs::read_to_string(&settings_path)?;
+    std::fs::write(&settings_path, format!("{existing}\n{extra}"))?;
+    Ok(())
+}
+
+fn configure_login(harness: Harness, home: &Path) -> anyhow::Result<()> {
+    if let Some(var) = harness.session_login_var() {
+        let path = home.join("config/.env");
+        let existing = match std::fs::read_to_string(&path) {
+            Ok(existing) => existing,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error.into()),
+        };
+        let prefix = format!("{var}=");
+        if !existing.lines().any(|line| line.starts_with(&prefix)) {
+            let line = format!("{var}=synthetic-fixture\n"); // secret-scan:allow
+            std::fs::write(&path, format!("{existing}{line}"))?;
+            restrict_permissions(&path)?;
+        }
+    }
+    if let Some(file) = harness.session_login_file(home) {
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&file, br#"{"token":"synthetic-fixture"}"#)?;
+        restrict_permissions(&file)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_permissions(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict_permissions(_path: &Path) -> anyhow::Result<()> {
+    Ok(())
+}

@@ -355,7 +355,7 @@ impl WorkspaceManager {
             let listed = list_worktrees(programs, &common).map(|entries| {
                 entries
                     .iter()
-                    .any(|entry| paths_lexically_equal(&entry.path, &path))
+                    .any(|entry| is_listed_checkout(&entry.path, &path, &staged))
             });
             if !matches!(listed, Ok(false)) {
                 if !is_missing(&staged) && is_missing(&path) {
@@ -419,7 +419,7 @@ impl WorkspaceManager {
         );
         let listed = list_worktrees(programs, common)?
             .iter()
-            .any(|entry| paths_lexically_equal(&entry.path, path));
+            .any(|entry| is_listed_checkout(&entry.path, path, &staged));
         if listed {
             ensure!(
                 is_missing(path),
@@ -548,6 +548,21 @@ fn list_worktrees(programs: &ProgramTable, common: &Path) -> Result<Vec<ListedWo
 fn is_same_folder(listed: &Path, checkout: &Path) -> bool {
     paths_lexically_equal(listed, checkout)
         || same_file::is_same_file(listed, checkout).unwrap_or(false)
+}
+
+fn is_listed_checkout(listed: &Path, checkout: &Path, staged: &Path) -> bool {
+    is_same_folder(listed, checkout)
+        || is_same_folder(listed, staged)
+        || listed
+            .file_name()
+            .zip(checkout.file_name())
+            .is_some_and(|(a, b)| {
+                a.eq_ignore_ascii_case(b)
+                    && listed
+                        .parent()
+                        .zip(checkout.parent())
+                        .is_some_and(|(lp, cp)| is_same_folder(lp, cp))
+            })
 }
 
 pub(super) struct VerifiedGitCheckout {
@@ -1476,6 +1491,92 @@ mod tests {
             .expect_err("foreign workspace must fail");
         assert!(!git_log.exists(), "foreign workspace must not spawn git");
         assert_eq!(unknown_err.to_string(), foreign_err.to_string());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_worktree_and_restore_match_git_entry_by_folder_identity() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let programs = ProgramTable::default();
+        let repo = tmp.path().join("repo");
+        init_repo(&programs, &repo)?;
+
+        let manager = WorkspaceManager::load_or_new(tmp.path())?;
+        let source = manager.add(&programs, repo.to_str().context("repo utf8")?, None)?;
+        let trees = tmp.path().join("trees");
+        let ws = manager.create_worktree(
+            &trees,
+            &programs,
+            &source.id,
+            "aliased-wt",
+            true,
+            &CancellationToken::new(),
+        )?;
+        let path = PathBuf::from(&ws.path);
+        let staged = path.with_file_name(REMOVING_DIR);
+        let keep = path.join("keep.txt");
+        fs::write(&keep, "do not delete")?;
+
+        // Point Git's worktree admin entry at a symlink alias of `trees`.
+        let alias = tmp.path().join("trees-alias");
+        std::os::unix::fs::symlink(&trees, &alias)?;
+        let slot_name = path
+            .parent()
+            .and_then(Path::file_name)
+            .context("slot name")?;
+        let aliased_checkout = alias.join(slot_name).join(CHECKOUT_DIR);
+        let worktrees_dir = repo.join(".git/worktrees");
+        let mut updated_admin = false;
+        for entry in fs::read_dir(&worktrees_dir)? {
+            let entry_path = entry?.path();
+            let gitdir_file = entry_path.join("gitdir");
+            if gitdir_file.is_file() {
+                fs::write(
+                    &gitdir_file,
+                    format!("{}/.git\n", aliased_checkout.display()),
+                )?;
+                updated_admin = true;
+            }
+        }
+        assert!(updated_admin, "expected a worktree admin entry");
+        let common = common_dir(&programs, &repo)?;
+        assert_eq!(list_worktrees(&programs, &common)?.len(), 2);
+
+        // Wrapper that fails `git worktree remove` while leaving the entry in Git.
+        let wrapper = tmp.path().join("git-fail-remove.sh");
+        fs::write(
+            &wrapper,
+            "#!/bin/sh\ncase \" $* \" in\n  *\" worktree remove \"*)\n    echo 'simulated remove failure' >&2\n    exit 1\n    ;;\nesac\nexec git \"$@\"\n",
+        )?;
+        let mut perms = fs::metadata(&wrapper)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&wrapper, perms)?;
+        let daemon_toml = tmp.path().join("daemon.toml");
+        fs::write(
+            &daemon_toml,
+            format!("[programs.git]\ncommand = '{}'\n", wrapper.display()),
+        )?;
+        let failing_programs = ProgramTable::from_settings_file(&daemon_toml)?;
+
+        // Case 1: remove_worktree fails `git worktree remove` (alias spelling) and must not delete.
+        let err = manager
+            .remove_worktree(&failing_programs, &ws.id, true)
+            .expect_err("must not delete while Git still lists the worktree");
+        assert!(err.to_string().contains("Nothing was deleted"), "{err:#}");
+        assert!(keep.is_file(), "checkout files must stay on disk");
+        assert!(is_missing(&staged), "staged folder must be moved back");
+        assert_eq!(list_worktrees(&programs, &common)?.len(), 2);
+
+        // Case 2: interrupted removal (renamed to `removing`) must restore the checkout.
+        manager.record_removal(&ws.id, true)?;
+        fs::rename(&path, &staged)?;
+        manager.check_archive(&programs, &ws.id, true)?;
+        assert!(keep.is_file(), "restored checkout files must stay on disk");
+        assert!(is_missing(&staged), "staged folder must be moved back");
+        assert_eq!(list_worktrees(&programs, &common)?.len(), 2);
         Ok(())
     }
 }

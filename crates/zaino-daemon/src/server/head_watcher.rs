@@ -3,6 +3,11 @@
 //! On Linux and macOS each registered checkout has a watch on the directory of
 //! its `HEAD`. Git replaces that file on each switch. On Windows a timer reads
 //! the files.
+//!
+//! While a Client is connected, a timer also checks that each folder is still
+//! there. A watch cannot do that: it follows the Git directory when the folder
+//! or one of its parents is renamed, and reports nothing. Without a Client no
+//! check runs.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,12 +21,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::notify::Notifier;
 use crate::programs::ProgramTable;
-use crate::workspace::{Checkout, WorkspaceManager};
+use crate::workspace::{Checkout, Stamp, WorkspaceManager};
 
 /// Windows does not rename a folder while a file or folder inside it is open,
 /// and a watch keeps its directory open. A timer holds nothing between two
 /// passes. The interval is that of the list poll that the watch replaced.
 const HEAD_INTERVAL: Duration = Duration::from_secs(2);
+
+/// A Client sees a missing folder within 5 s.
+const FOLDER_INTERVAL: Duration = Duration::from_secs(4);
 
 /// How the Daemon learns of a new `HEAD`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,7 +53,16 @@ struct Watches {
 }
 
 impl Watches {
-    /// Watches new checkouts and drops removed ones. The watch starts before the
+    fn unwatch(&mut self, id: &str) {
+        if let Some((dir, _)) = self.watched.remove(id) {
+            // Git removes the directory of an archived worktree itself.
+            if let Err(err) = self.watcher.unwatch(&dir) {
+                tracing::debug!(%err, path = %dir.display(), "failed to remove HEAD watch");
+            }
+        }
+    }
+
+    /// Watches new checkouts and drops removed or missing ones. The watch starts before the
     /// first read, so no switch gets lost.
     fn sync(&mut self, workspaces: &WorkspaceManager, programs: &ProgramTable) {
         let Ok(checkouts) = workspaces.checkouts() else {
@@ -54,19 +71,18 @@ impl Watches {
         let removed: Vec<String> = self
             .watched
             .keys()
-            .filter(|id| !checkouts.iter().any(|checkout| &checkout.id == *id))
+            .filter(|id| {
+                !checkouts
+                    .iter()
+                    .any(|checkout| &checkout.id == *id && !checkout.missing)
+            })
             .cloned()
             .collect();
         for id in removed {
-            if let Some((dir, _)) = self.watched.remove(&id) {
-                // Git removes the directory of an archived worktree itself.
-                if let Err(err) = self.watcher.unwatch(&dir) {
-                    tracing::debug!(%err, path = %dir.display(), "failed to remove HEAD watch");
-                }
-            }
+            self.unwatch(&id);
         }
         for checkout in checkouts {
-            if self.watched.contains_key(&checkout.id) {
+            if checkout.missing || self.watched.contains_key(&checkout.id) {
                 continue;
             }
             let Some(dir) = checkout.git_dir(programs) else {
@@ -112,8 +128,13 @@ fn read_heads(
     let Ok(checkouts) = workspaces.checkouts() else {
         return;
     };
-    dirs.retain(|id, _| checkouts.iter().any(|checkout| &checkout.id == id));
-    for checkout in checkouts {
+    dirs.retain(|id, _| {
+        checkouts
+            .iter()
+            .any(|checkout| &checkout.id == id && !checkout.missing)
+    });
+    // The HEAD at a missing path belongs to no registered checkout.
+    for checkout in checkouts.into_iter().filter(|checkout| !checkout.missing) {
         let dir = dirs
             .entry(checkout.id.clone())
             .or_insert_with(|| checkout.git_dir(programs));
@@ -121,6 +142,41 @@ fn read_heads(
             refresh(workspaces, programs, dir, &checkout);
         }
     }
+}
+
+/// Records which folders are missing. It starts Git only for a new or changed
+/// stamp and for a missing folder. Returns the IDs where another folder took the
+/// place of the last one, so their `HEAD` watch is old.
+fn check_folders(
+    seen: &mut BTreeMap<String, Stamp>,
+    workspaces: &WorkspaceManager,
+    programs: &ProgramTable,
+) -> Vec<String> {
+    let Ok(checkouts) = workspaces.checkouts() else {
+        return Vec::new();
+    };
+    seen.retain(|id, _| checkouts.iter().any(|checkout| &checkout.id == id));
+    let mut replaced = Vec::new();
+    for checkout in checkouts {
+        let stamp = checkout.stamp();
+        let same = seen.get(&checkout.id).map(|last| *last == stamp);
+        if !checkout.missing && same == Some(true) {
+            continue;
+        }
+        workspaces.set_missing(&checkout.id, checkout.check_folder(programs).is_err());
+        if same == Some(false) {
+            replaced.push(checkout.id.clone());
+        }
+        seen.insert(checkout.id, stamp);
+    }
+    replaced
+}
+
+/// What woke the task.
+enum Wake {
+    Registry,
+    Tick,
+    Head(Option<PathBuf>),
 }
 
 /// Waits for the next pass, or for ever without a timer.
@@ -134,9 +190,13 @@ async fn tick(timer: &mut Option<Interval>) {
 }
 
 /// The first tick of a new timer is immediate.
-fn timer_for(clients: usize) -> Option<Interval> {
+fn timer_for(clients: usize, source: HeadSource) -> Option<Interval> {
+    let period = match source {
+        HeadSource::Watch => FOLDER_INTERVAL,
+        HeadSource::Timer => HEAD_INTERVAL,
+    };
     (clients > 0).then(|| {
-        let mut timer = tokio::time::interval(HEAD_INTERVAL);
+        let mut timer = tokio::time::interval(period);
         timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
         timer
     })
@@ -213,10 +273,10 @@ pub(super) fn spawn(
     };
     tokio::spawn(async move {
         let mut heads = heads;
+        let mut seen = BTreeMap::new();
         let mut timer = None;
         loop {
-            // `None` is a change of the registry or a pass of the timer.
-            let changed = tokio::select! {
+            let wake = tokio::select! {
                 () = shutdown.cancelled() => break,
                 changed = registry.changed() => {
                     if changed.is_err() {
@@ -228,37 +288,55 @@ pub(super) fn spawn(
                         dirs.retain(|_, dir| dir.is_some());
                         continue;
                     }
-                    None
+                    Wake::Registry
                 }
-                Ok(()) = clients.changed(), if source == HeadSource::Timer => {
-                    // A new timer also gives a new Client the branches at once.
-                    timer = timer_for(*clients.borrow_and_update());
+                Ok(()) = clients.changed() => {
+                    // The first tick of a new timer serves a new Client at once.
+                    timer = timer_for(*clients.borrow_and_update(), source);
                     if let Some(Heads::Timer(dirs)) = &mut heads {
                         dirs.retain(|_, dir| dir.is_some());
                     }
                     continue;
                 }
-                () = tick(&mut timer) => None,
-                Some(changed) = heads_changed.recv() => Some(changed),
+                () = tick(&mut timer) => Wake::Tick,
+                Some(dir) = heads_changed.recv() => Wake::Head(dir),
             };
-            let Some(mut current) = heads.take() else {
-                continue;
-            };
+            let mut current = heads.take();
+            let mut stamps = std::mem::take(&mut seen);
             let workspaces = Arc::clone(&workspaces);
             let programs = programs.clone();
             let done = tokio::task::spawn_blocking(move || {
-                match (&mut current, changed) {
-                    (Heads::Watch(watches), Some(dir)) => {
+                // A registry change also records the stamp of a new Workspace.
+                let replaced = match wake {
+                    Wake::Tick | Wake::Registry => {
+                        check_folders(&mut stamps, &workspaces, &programs)
+                    }
+                    Wake::Head(_) => Vec::new(),
+                };
+                match (&mut current, wake) {
+                    (Some(Heads::Watch(watches)), Wake::Head(dir)) => {
                         watches.head_changed(&workspaces, &programs, dir.as_deref());
                     }
-                    (Heads::Watch(watches), None) => watches.sync(&workspaces, &programs),
-                    (Heads::Timer(dirs), _) => read_heads(dirs, &workspaces, &programs),
+                    (Some(Heads::Watch(watches)), wake) => {
+                        for id in &replaced {
+                            watches.unwatch(id);
+                        }
+                        // A tick without a replaced folder leaves the watches alone.
+                        if matches!(wake, Wake::Registry) || !replaced.is_empty() {
+                            watches.sync(&workspaces, &programs);
+                        }
+                    }
+                    (Some(Heads::Timer(dirs)), _) => {
+                        dirs.retain(|id, _| !replaced.contains(id));
+                        read_heads(dirs, &workspaces, &programs);
+                    }
+                    (None, _) => {}
                 }
-                current
+                (current, stamps)
             })
             .await;
             match done {
-                Ok(current) => heads = Some(current),
+                Ok((current, stamps)) => (heads, seen) = (current, stamps),
                 Err(err) => tracing::warn!(%err, "Git HEAD watcher task failed"),
             }
         }

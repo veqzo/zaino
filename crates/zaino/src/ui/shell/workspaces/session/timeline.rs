@@ -6,7 +6,7 @@ use gpui::{FollowMode, ListAlignment, ListState, SharedString, px};
 use serde_json::Value;
 use zaino_protocol::{
     PermissionDecision, PermissionOptionDto, SessionEventEnvelope, SessionEventKind,
-    SessionStateKind,
+    SessionStateKind, permission_text,
 };
 
 use super::motion::{CollapseState, ColorTransition, RiseState};
@@ -468,9 +468,19 @@ impl Timeline {
                 self.push(
                     Content::Permission(Permission {
                         request_id,
-                        title: title.into(),
-                        policy_files: policy_files.into_iter().map(Into::into).collect(),
-                        options,
+                        title: permission_text(&title).into(),
+                        policy_files: policy_files
+                            .iter()
+                            .map(|file| permission_text(file).into())
+                            .collect(),
+                        // Only the shown name changes. The answer uses the ID and the kind.
+                        options: options
+                            .into_iter()
+                            .map(|option| PermissionOptionDto {
+                                name: permission_text(&option.name),
+                                ..option
+                            })
+                            .collect(),
                         status: PermissionStatus::Pending,
                         progress: None,
                         result: None,
@@ -753,7 +763,10 @@ impl Tool {
             .map(str::trim)
             .filter(|command| !command.is_empty())
         {
-            return Some(command.lines().next().unwrap_or(command).to_owned().into());
+            let mut lines = command.lines();
+            let first = permission_text(lines.next().unwrap_or(command));
+            let cut = if lines.next().is_some() { " …" } else { "" };
+            return Some(format!("{first}{cut}").into());
         }
         if let Some(path) = self.diffs.first() {
             return Some(path.path.clone());
@@ -778,9 +791,9 @@ impl Tool {
             .collect::<Vec<_>>()
             .join("\n");
         let text: SharedString = if output.trim().is_empty() {
-            self.status.to_string().into()
+            permission_text(&self.status.to_string()).into()
         } else {
-            output.into()
+            permission_text(&output).into()
         };
         let kind = if self.status.is_failed() {
             ResultKind::Failed
@@ -903,7 +916,7 @@ impl ToolUpdate {
         }
         Some(Self {
             id,
-            title: field(update, "title").map(SharedString::from),
+            title: field(update, "title").map(|title| permission_text(title).into()),
             status: field(update, "status").map(ToolStatus::parse),
             sub_agent: field(update, "kind") == Some("subagent")
                 || update["_meta"]["subagent"] == true,
@@ -1180,6 +1193,74 @@ mod tests {
             })
             .collect();
         assert_eq!(text, parts.concat());
+    }
+
+    #[test]
+    fn permission_rows_show_hidden_characters_and_keep_the_wire_answer() {
+        let hostile = format!("a \u{202e}\u{1b}\u{200b}\nb{}c", " ".repeat(200));
+        let shown = "a \\u{202e}\\u{1b}\\u{200b}\nb\\x20{200}c";
+        let mut timeline = super::Timeline::default();
+        let mut ingest = |seq, event| {
+            timeline.ingest(super::PreparedEvent::from_wire(
+                super::SessionEventEnvelope {
+                    session_id: "s".into(),
+                    seq,
+                    timestamp_ms: 0,
+                    event,
+                },
+            ))
+        };
+        ingest(
+            1,
+            super::SessionEventKind::PermissionRequested {
+                request_id: "r".into(),
+                tool_call_id: Some("t".into()),
+                title: hostile.clone(),
+                policy_files: vec![hostile.clone()],
+                options: vec![super::PermissionOptionDto {
+                    option_id: "once\u{200b}".into(),
+                    name: hostile.clone(),
+                    kind: "allow_once".into(),
+                }],
+            },
+        );
+        ingest(
+            2,
+            super::SessionEventKind::AgentUpdate {
+                update: serde_json::json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "t",
+                    "title": hostile,
+                    "status": "completed",
+                    "rawOutput": hostile,
+                }),
+            },
+        );
+        let card = match &timeline.rows[0].content {
+            super::Content::Permission(card) => Some(card),
+            _ => None,
+        }
+        .unwrap();
+        let tool = match &timeline.rows[1].content {
+            super::Content::Tool(tool) => Some(tool),
+            _ => None,
+        }
+        .unwrap();
+        assert_eq!(card.title.as_ref(), shown);
+        assert_eq!(card.policy_files[0].as_ref(), shown);
+        assert_eq!(card.options[0].name, shown);
+        assert_eq!(card.options[0].option_id, "once\u{200b}");
+        assert_eq!(card.result.as_deref(), Some(shown));
+        assert_eq!(tool.title.as_ref(), shown);
+    }
+
+    #[test]
+    fn sub_agent_subtitle_escapes_the_command_and_marks_a_cut() {
+        let tool = Tool {
+            command: Some("ls \u{202e}x\nrm y".into()),
+            ..Tool::default()
+        };
+        assert_eq!(tool.subtitle().unwrap().as_ref(), "ls \\u{202e}x …");
     }
 
     #[test]

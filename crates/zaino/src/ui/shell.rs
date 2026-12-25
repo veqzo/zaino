@@ -18,12 +18,14 @@ mod ticket_pin;
 mod ticket_popover;
 mod toast;
 mod usage;
+mod window_actions;
 mod workspaces;
 pub(crate) use packages::SkillPackagesPage;
 pub(crate) use workspaces::{session_status, session_title, workspace_color};
 
 use crate::ui::KeyboardControl as _;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -66,6 +68,10 @@ use crate::ui::views::settings::SettingsEvent;
 gpui::actions!(zaino, [FocusNext, FocusPrev]);
 
 const MODE_SWITCH_WIDTHS: [f32; 2] = [80.0, 80.0];
+/// Minimum width of the scaled Settings page content in design units.
+///
+/// It fits a 1280×800 window at 150 % with the sidebar and no right panel.
+const SETTINGS_SCALED_MIN_WIDTH: f32 = 580.0;
 
 /// Why a connection starts.
 enum Launch {
@@ -200,6 +206,8 @@ pub struct ZainoShell {
     clock: gpui::Entity<super::relative_clock::RelativeClock>,
     sync_pulse: gpui::Entity<PulseRing>,
     applied_scale: crate::model::settings::UiScale,
+    /// Scroll position of each scaled page, keyed by route and open tab.
+    scaled_page_scrolls: HashMap<String, gpui::ScrollHandle>,
     fit_window_to_work_area: bool,
     window_fit_observer: Option<gpui::Subscription>,
     window_scale_factor: Option<f32>,
@@ -440,6 +448,7 @@ impl ZainoShell {
             clock,
             sync_pulse,
             applied_scale: crate::model::settings::UiScale::default(),
+            scaled_page_scrolls: HashMap::new(),
             fit_window_to_work_area: false,
             window_fit_observer: None,
             window_scale_factor: None,
@@ -1433,6 +1442,25 @@ impl ZainoShell {
             )
     }
 
+    /// Identifies the current scaled page so each page keeps its own scroll position.
+    fn scaled_page_key(&self) -> String {
+        match self.state.route {
+            NavRoute::AgentConfig(AgentConfigMode::Files) => "agent-config-files".to_owned(),
+            NavRoute::AgentConfig(AgentConfigMode::Effective) => {
+                "agent-config-effective".to_owned()
+            }
+            NavRoute::Settings => "settings".to_owned(),
+            NavRoute::Lineups => "lineups".to_owned(),
+            NavRoute::SkillPackages => "packages".to_owned(),
+            NavRoute::Workspace => match self.workspace_shell.model.active() {
+                Some(Tab::Session(session)) => format!("session-{session}"),
+                Some(Tab::NewSession) => "new-session".to_owned(),
+                Some(Tab::Diff { session, path }) => format!("diff-{session}-{path}"),
+                None => "workspace".to_owned(),
+            },
+        }
+    }
+
     fn render_main_panel(
         &mut self,
         window: &mut Window,
@@ -1534,11 +1562,23 @@ impl ZainoShell {
                     .child(if window.rem_size() > px(crate::theme::BASE_REM) {
                         // A Session reflows, so it needs less width than the other pages
                         // and fits beside the sidebar without a horizontal scroll.
-                        let min_width = if self.shows_session() { 590. } else { 650. };
-                        crate::ui::scrollbar::scrolled(
-                            "scaled-page",
+                        let min_width = match self.state.route {
+                            NavRoute::Settings => SETTINGS_SCALED_MIN_WIDTH,
+                            _ if self.shows_session() => 590.,
+                            _ => 650.,
+                        };
+                        let page_key = self.scaled_page_key();
+                        let scroll = self
+                            .scaled_page_scrolls
+                            .entry(page_key.clone())
+                            .or_default()
+                            .clone();
+                        let scroll_name = format!("scaled-page-{page_key}");
+                        crate::ui::scrollbar::scrolled_with(
+                            scroll_name.clone(),
+                            scroll,
                             div()
-                                .id("scaled-page")
+                                .id(gpui::SharedString::from(scroll_name))
                                 .flex_1()
                                 .min_h(unit(0.))
                                 .overflow_scroll()

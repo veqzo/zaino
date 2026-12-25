@@ -374,7 +374,10 @@ mod tests {
             (1024., 700., 16., 600.),
             (1280., 800., 16., 600.),
             (1920., 1080., 20., 750.),
-            (1024., 700., 24., 900.),
+            // Below the design width at 150 %, Settings keeps its 580-unit
+            // scrollable minimum (798 = 580 * 1.5 - 2 * 24 * 1.5 padding).
+            (1024., 700., 24., 798.),
+            (1280., 800., 24., 828.),
         ] {
             view.simulate_resize(gpui::size(px(width), px(height)));
             view.update(|window, _| {

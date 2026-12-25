@@ -430,8 +430,9 @@ fn run_approve_all(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), DaemonError> {
-    let mut listed = approve_with_details(paths, &[])?.result.pending_approvals;
-    listed.retain(|entry| !is_workspace_script(entry));
+    let outcome = approve_with_details(paths, &[])?;
+    let mut listed = outcome.result.pending_approvals;
+    listed.retain(|entry| !is_workspace_script(entry) && !outcome.blocked.contains(&entry.id));
     // The list and the question share one stream, so a redirect cannot hide only the list.
     for entry in &listed {
         write_pending_approval(err, entry)?;

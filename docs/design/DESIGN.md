@@ -105,7 +105,7 @@ Session status dot: needs permission `accent`, running `success` (+ pulse ring),
 
 ## 3. Window layout
 
-Design size 1280×800. Must resize: sidebar and drawer are fixed width, main flexes, content columns are centred with a max width, views scroll.
+Design size 1280×800. Design minimum 1024×700. Native minimum 640×480 logical pixels; GPUI multiplies it by the display scale, so a 1920×1080 screen at 150 % display scale still fits. Must resize: sidebar and drawer are fixed width, main flexes, content columns are centred with a max width, below the design minimum views still work and pages scroll.
 
 ```
 ┌ sidebar 244 ┬ main (flex, margin 8 8 8 0, radius 16, 1px) ┬ drawer 0 | 272 ┐
@@ -134,6 +134,7 @@ Scrollbars: thin, overlay, thumb `#2c2c31`, no track. (The white scrollbar in so
 - **Nav rows** 32px, radius 9: New session (⌘N), Search (⌘K), Agent config (hint "1 drift"), Skill packages (§15.1), Lineups. Each row starts with a 16px icon in the text colour (gap 8). The mockup has no icons here; this file applies.
 - **"WORKSPACES · 2 DAEMONS"** label above a top divider.
 - **Workspace header** 36px: 22px icon tile (radius 7, letter 11/600) · name 13/600 with branch under it (mono 10) · tag ("vps", or session count when collapsed) · 12px chevron. Click toggles.
+- **Missing folder** (the folder was renamed, moved or deleted outside Zaino, or another repository is at the path): the name uses `text_muted`, and the note "Folder not found" (10px, `text_muted`) replaces the branch. Tooltip: the full path. The Sessions stay as they are. Nothing is archived or removed. A new Session or prompt fails with an error that names the path.
 - **Sessions** under it: container with left margin 18, 1px `tree_line` left border, padding-left 7. Rows 28px, 12.5px, `#a9a9b0`; 6px status dot, title with ellipsis, right tag ("Allow?", "Reply", "Error", "now"). 8px gap between workspace groups. Phase 2 adds a second line for Session Progress (§16.2).
 - **Usage block** (top divider): label "USAGE", segmented `5h | Week` (two 42×20 cells, sliding highlight), `+` button opening a pin popover with check marks. One row per pinned harness: 11px harness icon, name, percentage, then a 4px bar. ≥80% turns bar and number `warning`. Unknown limit shows "unknown" with an empty bar. Click a row → Lineups.
 - **Settings & daemons** row 30px, with the vps status dot on the right.
@@ -201,7 +202,7 @@ The UI scale setting (§3) is on this page (§15.4).
 Card 460px, radius 22, padding 26, on a 74% scrim. Red icon tile, title, explanation, item row (name + branch), 406×60 hold button, hint "Release to cancel". Use Figtree and the tokens above (the mockup file still uses Geist).
 
 ### 4.13 Session island
-Floating black pill, 56px from the top of main, centred, border `#34343c`. Shown when a permission is pending in a session you are **not** looking at. Collapsed 264×40 ("<session> needs you"); expanded 394×136 with command and "Allow once". Collapses on navigation. On a diff tab it sits 8px below the diff header instead.
+Floating black pill, 56px from the top of main, centred, border `#34343c`. Shown when a permission is pending in a session you are **not** looking at. Collapsed 264×40 ("<session> needs you"); expanded 394×136 with command and "Allow once". The expanded island grows to the height of the command. For a command of more than 8 lines or 400 characters it shows the start with "…" and offers "Read in Session" in place of "Allow once". Hidden characters show as escapes here and on the permission card. Collapses on navigation. On a diff tab it sits 8px below the diff header instead.
 
 ### 4.14 Toast
 Bottom right of main, 16px inset, radius 11, auto-hide after 2.2s. A new toast replaces the current one.
@@ -364,7 +365,7 @@ Orb dots are quads with corner radius = half their size. Put the math in pure fu
 - **Text input / textarea:** use the version's input example or a component crate such as `gpui-component`. Decide this early.
 - **Popovers and menus:** `deferred(anchored()...)`, close on outside click and Esc.
 - **Focus:** `FocusHandle` per interactive element, 2px `accent` focus ring, full keyboard operation.
-- **Shortcuts:** actions + keymap; ⌘ on macOS, Ctrl on Windows/Linux for N, K, B.
+- **Shortcuts:** actions + keymap; ⌘ on macOS, Ctrl on Windows/Linux for N, K, B. macOS only: ⌘M minimizes and ⌃⌘F switches full screen; the menu bar has "Zaino" (Quit Zaino) and "Window" (Minimize, Zoom, Enter Full Screen). Windows and Linux get no window keys from the Client and no menu.
 
 ---
 
@@ -390,7 +391,7 @@ crates/zaino/
 
 ## 8. Done means
 - Each UI ticket includes a Client screenshot at 1280×800 with the mockup's demo data, next to the reference image. The user approves the look of each view. GPUI's headless renderer makes the screenshots on Linux with a software Vulkan driver. Check the title bar and the feel of the motion in a real window.
-- Every view matches its screenshot (`01`–`12` and §13) at 1280×800 and still works at 1024×700 and maximised.
+- Every view matches its screenshot (`01`–`12` and §13) at 1280×800 and still works at the 1024×700 design minimum and maximised.
 - Every interaction in section 4 works with mouse and keyboard.
 - Every row of 5.2–5.4 is implemented, interruptible, and off under Reduce motion.
 - Idle CPU is near zero (no stray frame requests).

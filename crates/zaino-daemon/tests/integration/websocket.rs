@@ -2994,6 +2994,15 @@ async fn config_approve_lists_and_records_the_exact_reviewed_mcp_url() -> anyhow
     let pending = send_rpc(&mut ws, 3, zaino_protocol::METHOD_CONFIG_APPROVE, None).await?;
     assert_eq!(pending["result"]["pending_approvals"][0], *entry);
     write("second")?;
+    let stale = send_rpc(
+        &mut ws,
+        8,
+        zaino_protocol::METHOD_CONFIG_APPROVE,
+        Some(json!({"ids": [id]})),
+    )
+    .await?;
+    assert!(stale.to_string().contains("changed or is gone"), "{stale}");
+    write("first")?;
     let approved = send_rpc(
         &mut ws,
         4,
@@ -3002,6 +3011,7 @@ async fn config_approve_lists_and_records_the_exact_reviewed_mcp_url() -> anyhow
     )
     .await?;
     assert_eq!(approved["result"]["approved"], 1);
+    write("second")?;
     let second = send_rpc(&mut ws, 5, METHOD_CONFIG_REGENERATE, None).await?;
     let next_id = second["result"]["pending_approvals"][0]["id"]
         .as_str()
@@ -3020,6 +3030,64 @@ async fn config_approve_lists_and_records_the_exact_reviewed_mcp_url() -> anyhow
     let applied = send_rpc(&mut ws, 7, METHOD_CONFIG_REGENERATE, None).await?;
     assert_eq!(applied["result"]["pending_approvals"], json!([]));
     assert!(std::fs::read_to_string(native)?.contains("/second"));
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn config_approve_lists_only_entries_that_exist_in_the_store() -> anyhow::Result<()> {
+    let harness = TestHarness::start().await?;
+    let store = harness.paths.store_root().as_path();
+    let source = store.join("mcp/listed.toml");
+    let write = |command| {
+        std::fs::write(
+            &source,
+            format!("harnesses = [\"claude\"]\ncommand = \"{command}\"\n"),
+        )
+    };
+    write("first")?;
+    let mut ws = harness.connect().await?;
+    assert!(initialize_client(&mut ws, 1).await?.get("result").is_some());
+    let first = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None).await?;
+    let entry = first["result"]["pending_approvals"][0].clone();
+    let approve = zaino_protocol::METHOD_CONFIG_APPROVE;
+    let ids = json!({"ids": [entry["id"]]});
+
+    std::fs::write(&source, "harnesses = [")?;
+    let broken = send_rpc(&mut ws, 3, approve, None).await?;
+    let shown = &broken["result"]["pending_approvals"][0];
+    assert_eq!(shown["id"], entry["id"]);
+    assert_eq!(shown["redacted"], true);
+    assert!(
+        shown["new"]
+            .as_str()
+            .expect("error")
+            .contains("Cannot read Store file")
+    );
+    let refused = send_rpc(&mut ws, 4, approve, Some(ids.clone())).await?;
+    assert!(
+        refused.to_string().contains("cannot be approved"),
+        "{refused}"
+    );
+
+    write("first")?;
+    let restored = send_rpc(&mut ws, 5, approve, None).await?;
+    assert_eq!(restored["result"]["pending_approvals"], json!([entry]));
+
+    for (rpc_id, change) in [(6, Some("second")), (8, None)] {
+        match change {
+            Some(command) => write(command)?,
+            None => std::fs::remove_file(&source)?,
+        }
+        let list = send_rpc(&mut ws, rpc_id, approve, None).await?;
+        assert_eq!(list["result"]["pending_approvals"], json!([]));
+        let refused = send_rpc(&mut ws, rpc_id + 1, approve, Some(ids.clone())).await?;
+        assert!(
+            refused.to_string().contains("changed or is gone"),
+            "{refused}"
+        );
+    }
+    assert!(!harness.tmp.path().join(".claude.json").exists());
     harness.handle.shutdown().await;
     Ok(())
 }

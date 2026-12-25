@@ -123,6 +123,7 @@ pub struct MockDaemonClient {
     workspace_confirmations: Mutex<HashMap<String, MockWorkspaceConfirmation>>,
     workspace_add_responses: ControlledResponses<WorkspaceAddResult>,
     session_create_responses: ControlledResponses<SessionCreateResult>,
+    session_list_responses: ControlledResponses<SessionListResult>,
     workspace_archive_calls: Mutex<Vec<WorkspaceArchiveParams>>,
     workspace_archive_confirmations: Mutex<HashMap<String, String>>,
     workspace_archive_responses: ControlledResponses<()>,
@@ -283,6 +284,7 @@ impl MockDaemonClient {
             workspace_confirmations: Mutex::new(HashMap::new()),
             workspace_add_responses: ControlledResponses::new(),
             session_create_responses: ControlledResponses::new(),
+            session_list_responses: ControlledResponses::new(),
             workspace_archive_calls: Mutex::new(Vec::new()),
             workspace_archive_confirmations: Mutex::new(HashMap::new()),
             workspace_archive_responses: ControlledResponses::new(),
@@ -325,6 +327,16 @@ impl MockDaemonClient {
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn set_workspace_paths(&self, paths: Vec<String>) {
         *self.workspace_paths.lock().expect("mock lock") = paths;
+    }
+
+    /// Marks the folder of a Workspace as gone or back.
+    #[cfg(test)]
+    pub fn set_workspace_missing(&self, id: &str, missing: bool) {
+        for workspace in self.workspaces.lock().expect("mock lock").iter_mut() {
+            if workspace.id == id {
+                workspace.missing = missing;
+            }
+        }
     }
 
     /// Supplies one changed file and its patch, replacing any others.
@@ -592,6 +604,13 @@ impl MockDaemonClient {
     /// Number of `workspace.list` and `session.list` requests so far.
     pub fn list_calls(&self) -> usize {
         self.list_calls.load(Ordering::SeqCst)
+    }
+
+    /// Holds the next `session.list` response until the test sends one.
+    pub fn hold_session_list(
+        &self,
+    ) -> oneshot::Sender<Result<SessionListResult, DaemonClientError>> {
+        self.session_list_responses.hold()
     }
 
     /// Supplies the recorded launch config for a Session.
@@ -927,6 +946,7 @@ impl MockDaemonClient {
             branch: Some(branch.into()),
             created_at_ms: 0,
             managed_worktree: true,
+            missing: false,
         };
         guard.push(workspace.clone());
         workspace
@@ -1465,6 +1485,7 @@ impl DaemonClient for MockDaemonClient {
                 branch: Some("main".to_owned()),
                 created_at_ms: 0,
                 managed_worktree: false,
+                missing: false,
             };
             guard.push(ws.clone());
             Ok(WorkspaceAddResult { workspace: ws })
@@ -1761,6 +1782,9 @@ impl DaemonClient for MockDaemonClient {
     fn session_list(&self, params: SessionListParams) -> ClientFuture<'_, SessionListResult> {
         Box::pin(async move {
             self.list_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(controlled) = self.session_list_responses.next().await {
+                return controlled;
+            }
             let guard = self
                 .sessions
                 .lock()

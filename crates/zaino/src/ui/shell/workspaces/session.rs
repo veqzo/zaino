@@ -11,6 +11,7 @@ use gpui::{
 use zaino_protocol::{
     PermissionDecision, PermissionOptionDto, SessionArchiveParams, SessionDto,
     SessionEventEnvelope, SessionEventKind, SessionPermissionParams, SessionSubscribeParams,
+    permission_text,
 };
 
 mod composer;
@@ -80,6 +81,11 @@ pub(super) fn permission_params(
     })
 }
 
+/// Shows agent text in a place that has one line.
+pub(super) fn one_line(text: &str) -> String {
+    permission_text(text).replace('\n', "\\n")
+}
+
 pub(super) fn motion_enabled(window: &gpui::Window, cx: &gpui::App) -> bool {
     !cx.reduce_motion() && window.is_window_active() && window.is_visible()
 }
@@ -88,6 +94,8 @@ pub(super) fn motion_enabled(window: &gpui::Window, cx: &gpui::App) -> bool {
 pub(in crate::ui::shell) struct Sessions {
     views: views::Views,
     pending: Vec<PreparedEvent>,
+    /// Live events that arrived before both Daemon lists applied.
+    deferred: Vec<PreparedEvent>,
     pub(in crate::ui::shell) timelines: HashMap<String, Timeline>,
     answering: HashSet<(String, String)>,
     drafts: HashMap<String, composer::Draft>,
@@ -234,6 +242,10 @@ impl ZainoShell {
         event: PreparedEvent,
         cx: &mut Context<Self>,
     ) {
+        if !self.workspace_shell.model.lists_loaded() {
+            self.workspace_shell.sessions.deferred.push(event);
+            return;
+        }
         let visible = self.visible_session_id() == Some(&event.session_id);
         let sessions = &mut self.workspace_shell.sessions;
         if visible
@@ -277,6 +289,23 @@ impl ZainoShell {
         for event in pending {
             self.session_event(event, cx);
         }
+    }
+
+    /// Applies live events that arrived before the Daemon lists.
+    pub(super) fn flush_deferred_session_events(&mut self, cx: &mut Context<Self>) {
+        if !self.workspace_shell.model.lists_loaded() {
+            return;
+        }
+        let deferred = std::mem::take(&mut self.workspace_shell.sessions.deferred);
+        if deferred.is_empty() {
+            return;
+        }
+        for event in deferred {
+            self.session_event(event, cx);
+        }
+        self.notify_island(cx);
+        self.publish_ticket_details(cx);
+        cx.notify();
     }
 
     fn session_event(&mut self, envelope: PreparedEvent, cx: &mut Context<Self>) {
@@ -330,7 +359,7 @@ impl ZainoShell {
                 _ => None,
             };
             if let Some(message) = message {
-                let title = super::session_title(session);
+                let title = one_line(&super::session_title(session));
                 self.show_toast(format!("{title} {message}"), false, cx);
             }
         }
@@ -396,6 +425,7 @@ impl ZainoShell {
 
     pub(in crate::ui::shell) fn reset_session_streams(&mut self) {
         self.workspace_shell.sessions.completion_workspace = None;
+        self.workspace_shell.sessions.deferred.clear();
         self.workspace_shell
             .sessions
             .degraded_completion_workspaces
@@ -1101,7 +1131,7 @@ impl ZainoShell {
                                     div()
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .truncate()
-                                        .child(tool.title.clone()),
+                                        .child(tool.title.replace('\n', "\\n")),
                                 )
                                 .when_some(subtitle, |el, subtitle| {
                                     el.child(

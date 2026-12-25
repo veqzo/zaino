@@ -143,7 +143,7 @@ pub(crate) fn run_script(
     }
 }
 
-fn load_scripts(cwd: &Path) -> Result<WorkspaceScripts> {
+pub(crate) fn load_scripts(cwd: &Path) -> Result<WorkspaceScripts> {
     let path = cwd.join("zaino.toml");
     match fs::symlink_metadata(&path) {
         Ok(metadata) => ensure!(metadata.is_file(), "zaino.toml must be a regular file"),

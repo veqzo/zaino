@@ -30,7 +30,7 @@ pub(crate) enum TitleBarOs {
 impl gpui::Global for TitleBarOs {}
 
 impl TitleBarOs {
-    fn current(cx: &App) -> Self {
+    pub(crate) fn current(cx: &App) -> Self {
         cx.try_global::<Self>()
             .copied()
             .unwrap_or(if cfg!(target_os = "macos") {
@@ -267,6 +267,7 @@ impl TitleBar {
             .debug_selector(move || id.into())
             .group(id)
             .w(unit(layout::WINDOW_BUTTON_WIDTH))
+            .flex_shrink_0()
             .h_full()
             .flex()
             .items_center()

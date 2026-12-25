@@ -39,6 +39,7 @@ async fn new_session_fixture(app: &mut TestAppContext) -> anyhow::Result<Fixture
 }
 
 mod feedback;
+mod window_keys;
 
 #[gpui::test]
 async fn new_session_role_pills_show_design_icons_and_neutral_fallback(app: &mut TestAppContext) {
@@ -2833,6 +2834,74 @@ async fn closed_tab_releases_history_and_reloads_with_draft(app: &mut TestAppCon
     });
 }
 
+fn permission_titled(title: &str) -> SessionEventKind {
+    let mut event = permission_request();
+    if let SessionEventKind::PermissionRequested {
+        title: shown,
+        options,
+        ..
+    } = &mut event
+    {
+        title.clone_into(shown);
+        options.push(PermissionOptionDto {
+            option_id: "reject".into(),
+            name: "Deny".into(),
+            kind: "reject_once".into(),
+        });
+    }
+    event
+}
+
+#[gpui::test]
+async fn needs_you_pill_and_toast_escape_the_session_title(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let row: &'static str = format!("session-{}", fixture.session_id).leak();
+    fixture.wait(row);
+    let mut session = fixture
+        .client
+        .session_get(SessionGetParams {
+            session_id: fixture.session_id.clone(),
+        })
+        .await
+        .unwrap()
+        .session;
+    session.title = Some(format!("a\u{202e}\u{1b}\u{200b}\nb{}c", " ".repeat(200)));
+    fixture.root_shell.update(&mut fixture.view, |shell, _| {
+        shell.workspace_shell.model.refresh_session(session);
+    });
+    fixture.emit(1, permission_request());
+    // Both places are one line, so they show the line break as an escape.
+    let shown = "a\\u{202e}\\u{1b}\\u{200b}\\nb\\x20{200}c needs you";
+    fixture.wait(format!("session-island-label-{shown}").leak());
+    fixture.root_shell.read_with(&fixture.view, |shell, cx| {
+        assert_eq!(shell.toast_view.read(cx).text(), Some(shown));
+    });
+}
+
+#[gpui::test]
+async fn island_shows_the_whole_escaped_command(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait(format!("session-{}", fixture.session_id).leak());
+    let command = format!("RED \u{202e} gnp.exe\u{1b}\u{200b}\nls{}x", " ".repeat(200));
+    fixture.emit(1, permission_titled(&command));
+    fixture.click("session-island");
+    fixture.wait("session-island-command-RED \\u{202e} gnp.exe\\u{1b}\\u{200b}\nls\\x20{200}x");
+    fixture.wait("session-island-allow");
+}
+
+#[gpui::test]
+async fn island_offers_no_allow_for_a_command_it_has_to_cut(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait(format!("session-{}", fixture.session_id).leak());
+    fixture.emit(1, permission_titled(&"echo safe\n".repeat(20)));
+    fixture.click("session-island");
+    fixture.wait("session-island-review");
+    assert!(fixture.view.drawn_bounds("session-island-allow").is_none());
+    assert!(fixture.view.drawn_bounds("session-island-deny").is_some());
+    fixture.click("session-island-review");
+    fixture.wait("session-allow-1");
+}
+
 const LONG_HISTORY: u64 = 130;
 
 /// History with a permission request in the first replay batch and its answer in the second.
@@ -3062,6 +3131,154 @@ async fn restored_tab_closed_without_viewing_shows_the_result_toast(app: &mut Te
             stop_reason: "end_turn".into(),
         },
     );
+    fixture.wait_until("result toast", |f| toast_ends_with(f, "finished"));
+}
+
+#[gpui::test]
+async fn restored_tab_closed_before_lists_apply_shows_the_result_toast(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait(format!("session-{}", fixture.session_id).leak());
+    let workspace_id = fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        let model = &shell.workspace_shell.model;
+        model.current().unwrap().to_owned()
+    });
+    let viewed = fixture
+        .client
+        .session_create(SessionCreateParams {
+            workspace_id: workspace_id.clone(),
+            title: Some("Other work".into()),
+            harness: zaino_protocol::HarnessKind::DEFAULT.as_str().into(),
+            role: None,
+            model: None,
+        })
+        .await
+        .unwrap()
+        .session
+        .id;
+    let tab = |id: &str| serde_json::json!({"kind": "session", "value": id});
+    let layout = serde_json::json!({
+        "current": workspace_id,
+        "sets": { workspace_id.clone(): {
+            "tabs": [tab(&viewed), tab(&fixture.session_id)],
+            "active": tab(&viewed),
+        }},
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace-tabs.json");
+    let saved = path.clone();
+    fixture
+        .runtime
+        .block_on(async {
+            tokio::task::spawn_blocking(move || std::fs::write(saved, layout.to_string())).await
+        })
+        .unwrap()
+        .unwrap();
+    fixture.view.background_executor().allow_parking();
+    let sessions = fixture
+        .client
+        .session_list(zaino_protocol::SessionListParams::default())
+        .await
+        .unwrap();
+    let held = fixture.client.hold_session_list();
+    let init = fixture.client.initialize().await.unwrap();
+    let client = fixture.client.clone();
+    fixture.root_shell.update(&mut fixture.view, |shell, cx| {
+        shell.workspace_shell.path = Some(path);
+        shell.workspace_shell.loaded = false;
+        shell.attach_daemon(client, init, None, cx);
+    });
+    fixture.wait("close-tab-1");
+    assert!(fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        shell
+            .workspace_shell
+            .model
+            .session(&fixture.session_id)
+            .is_none()
+    }));
+    fixture.click("close-tab-1");
+    fixture.emit(
+        1,
+        SessionEventKind::TurnCompleted {
+            stop_reason: "end_turn".into(),
+        },
+    );
+    // The event reaches the Client before the lists.
+    fixture.view.run_until_parked_with_frame();
+    assert!(!toast_ends_with(&fixture, "finished"));
+    held.send(Ok(sessions)).unwrap();
+    fixture.wait_until("result toast", |f| toast_ends_with(f, "finished"));
+}
+
+#[gpui::test]
+async fn event_before_saved_tabs_load_shows_the_result_toast(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait(format!("session-{}", fixture.session_id).leak());
+    let workspace_id = fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        let model = &shell.workspace_shell.model;
+        model.current().unwrap().to_owned()
+    });
+    let viewed = fixture
+        .client
+        .session_create(SessionCreateParams {
+            workspace_id: workspace_id.clone(),
+            title: Some("Other work".into()),
+            harness: zaino_protocol::HarnessKind::DEFAULT.as_str().into(),
+            role: None,
+            model: None,
+        })
+        .await
+        .unwrap()
+        .session
+        .id;
+    let tab = |id: &str| serde_json::json!({"kind": "session", "value": id});
+    let layout = serde_json::json!({
+        "current": workspace_id,
+        "sets": { workspace_id.clone(): {
+            "tabs": [tab(&viewed), tab(&fixture.session_id)],
+            "active": tab(&viewed),
+        }},
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace-tabs.json");
+    let saved = path.clone();
+    fixture
+        .runtime
+        .block_on(async {
+            tokio::task::spawn_blocking(move || std::fs::write(saved, layout.to_string())).await
+        })
+        .unwrap()
+        .unwrap();
+    fixture.view.background_executor().allow_parking();
+    let sessions = fixture
+        .client
+        .session_list(zaino_protocol::SessionListParams::default())
+        .await
+        .unwrap();
+    let held_lists = fixture.client.hold_session_list();
+    let (release_layout, held_layout) = tokio::sync::oneshot::channel();
+    let init = fixture.client.initialize().await.unwrap();
+    let client = fixture.client.clone();
+    fixture.root_shell.update(&mut fixture.view, |shell, cx| {
+        shell
+            .workspace_shell
+            .model
+            .replace(crate::model::workspaces::Workspaces::default());
+        shell.workspace_shell.path = Some(path);
+        shell.workspace_shell.loaded = false;
+        shell.workspace_shell.layout_load = Some(held_layout);
+        shell.attach_daemon(client, init, None, cx);
+    });
+    fixture.emit(
+        1,
+        SessionEventKind::TurnCompleted {
+            stop_reason: "end_turn".into(),
+        },
+    );
+    fixture.view.run_until_parked_with_frame();
+    release_layout.send(()).unwrap();
+    fixture.wait("close-tab-1");
+    fixture.click("close-tab-1");
+    held_lists.send(Ok(sessions)).unwrap();
     fixture.wait_until("result toast", |f| toast_ends_with(f, "finished"));
 }
 

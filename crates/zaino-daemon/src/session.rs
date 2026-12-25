@@ -625,6 +625,7 @@ impl SessionManager {
             loaded = self.wait_loaded() => loaded?,
         }
         let workspace = self.workspaces.get(&params.workspace_id)?;
+        self.require_folder(&workspace.id).await?;
         let remote = self.workspaces.github_remote(&workspace.id)?;
         let binding = workspace.branch.as_deref().and_then(|branch| {
             progress::ticket_binding(
@@ -869,6 +870,17 @@ impl SessionManager {
         self.submit(session_id, text, PromptSource::Parent).await
     }
 
+    /// Refuses work in a Workspace whose folder is gone or holds another repository.
+    async fn require_folder(&self, workspace_id: &str) -> Result<(), SessionError> {
+        let workspaces = Arc::clone(&self.workspaces);
+        let programs = self.paths.programs().clone();
+        let id = workspace_id.to_owned();
+        tokio::task::spawn_blocking(move || workspaces.check_folder(&programs, &id))
+            .await
+            .map_err(|error| SessionError::Config(error.into()))??;
+        Ok(())
+    }
+
     async fn submit(
         self: &Arc<Self>,
         session_id: &str,
@@ -876,8 +888,9 @@ impl SessionManager {
         source: PromptSource,
     ) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
-        // A damaged log refuses the prompt before a Harness starts.
-        drop(self.loaded(&entry).await?);
+        // A damaged log or a missing folder refuses the prompt before a Harness starts.
+        let workspace_id = self.loaded(&entry).await?.dto.workspace_id.clone();
+        self.require_folder(&workspace_id).await?;
         let (acp, agent_session_id) = self.ensure_live_agent(session_id, &entry).await?;
 
         let forward = matches!(source, PromptSource::Parent);

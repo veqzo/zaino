@@ -618,3 +618,242 @@ command = "echo native-action"
     );
     Ok(())
 }
+
+/// Runs `approve` without the Machine or secret variables that `generate` had.
+fn approve_cli(tmp: &TempDir, args: &[&str]) -> anyhow::Result<std::process::Output> {
+    Ok(daemon_cmd(tmp).arg("approve").args(args).output()?)
+}
+
+fn listed(tmp: &TempDir) -> anyhow::Result<String> {
+    let output = approve_cli(tmp, &[])?;
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// IDs of the recorded entries whose Store path ends with `store_path`.
+fn recorded_ids(tmp: &TempDir, store_path: &str) -> anyhow::Result<Vec<String>> {
+    let record: Value =
+        serde_json::from_slice(&fs::read(tmp.path().join("data/command-approvals.json"))?)?;
+    let ids: Vec<_> = record["pending"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry["store_path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with(store_path))
+        })
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(!ids.is_empty(), "no entry for {store_path}: {record}");
+    Ok(ids)
+}
+
+fn assert_listed(list: &str, ids: &[String], expected: bool) {
+    for id in ids {
+        assert_eq!(list.contains(id), expected, "{id}: {list}");
+    }
+}
+
+fn assert_refused(tmp: &TempDir, id: &str, message: &str) -> anyhow::Result<()> {
+    let record = tmp.path().join("data/command-approvals.json");
+    let before = fs::read(&record)?;
+    let output = approve_cli(tmp, &[id])?;
+    assert!(!output.status.success(), "{id}");
+    assert!(
+        stderr_text(&output).contains(message),
+        "{}",
+        stderr_text(&output)
+    );
+    assert_eq!(fs::read(record)?, before);
+    Ok(())
+}
+
+fn generate_for_list(tmp: &TempDir) -> anyhow::Result<()> {
+    let output = daemon_cmd(tmp)
+        .env(ENV_MACHINE, "office")
+        .env("LIST_FIXTURE", "synthetic-list-value")
+        .arg("generate")
+        .output()?;
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    Ok(())
+}
+
+fn script_hook_toml(script: &str) -> String {
+    format!("harnesses = ['claude']\nevent = 'SessionStart'\n[command]\nscript = '{script}'\n")
+}
+
+#[test]
+fn approval_list_drops_entries_that_left_the_store() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = tmp.path().join(".zaino");
+    let hook = |command: &str| {
+        format!("harnesses = ['claude', 'agy']\nevent = 'SessionStart'\ncommand = '{command}'\n")
+    };
+    write_file(&store, "hooks/inline.toml", hook("echo first").as_bytes())?;
+    write_file(
+        &store,
+        "hooks/edited.toml",
+        script_hook_toml("edited.sh").as_bytes(),
+    )?;
+    write_file(&store, "hooks/scripts/edited.sh", b"printf first")?;
+    write_file(
+        &store,
+        "mcp/gone.toml",
+        b"harnesses = ['claude', 'agy']\ncommand = 'fixture'\n",
+    )?;
+    write_file(
+        &store,
+        "settings.toml",
+        b"default_policy = 'team'\n[claude]\nstatusLine = { type = 'command', command = 'echo status' }\n",
+    )?;
+    write_file(
+        &store,
+        "policies/team.toml",
+        b"name = 'Team'\nmode = 'accept_edits'\nallow = ['Bash(ls)']\n",
+    )?;
+    // Entries that exist stay, even when this process would not render them.
+    write_file(
+        &store,
+        "mcp/kept.toml",
+        b"harnesses = ['claude']\nmachines = ['office']\ncommand = 'kept'\nargs = ['${LIST_FIXTURE}']\n",
+    )?;
+    generate_for_list(&tmp)?;
+    let inline = recorded_ids(&tmp, "hooks/inline.toml")?;
+    let edited = recorded_ids(&tmp, "hooks/edited.toml")?;
+    let gone = recorded_ids(&tmp, "mcp/gone.toml")?;
+    let status = recorded_ids(&tmp, "settings.toml")?;
+    let kept = recorded_ids(&tmp, "mcp/kept.toml")?;
+    let list = listed(&tmp)?;
+    for ids in [&inline, &edited, &gone, &status, &kept] {
+        assert_listed(&list, ids, true);
+    }
+
+    fs::remove_file(store.join("mcp/gone.toml"))?;
+    fs::remove_file(store.join("settings.toml"))?;
+    write_file(&store, "hooks/inline.toml", hook("echo second").as_bytes())?;
+    write_file(&store, "hooks/scripts/edited.sh", b"printf second")?;
+    let record = fs::read(tmp.path().join("data/command-approvals.json"))?;
+    let settings = fs::read(tmp.path().join(".claude/settings.json"))?;
+    let list = listed(&tmp)?;
+    for ids in [&inline, &edited, &gone, &status] {
+        assert_listed(&list, ids, false);
+        assert_refused(&tmp, &ids[0], "changed or is gone")?;
+    }
+    assert_listed(&list, &kept, true);
+    assert_eq!(
+        fs::read(tmp.path().join("data/command-approvals.json"))?,
+        record
+    );
+    assert!(!tmp.path().join(".claude.json").exists());
+    assert_eq!(
+        fs::read(tmp.path().join(".claude/settings.json"))?,
+        settings
+    );
+    assert!(!tmp.path().join("data/approved-hook-scripts").exists());
+
+    // The new text appears as today and needs its own approval.
+    generate_for_list(&tmp)?;
+    let changed = recorded_ids(&tmp, "hooks/inline.toml")?;
+    assert_ne!(changed, inline);
+    assert_listed(&listed(&tmp)?, &changed, true);
+    fs::remove_file(store.join("hooks/scripts/edited.sh"))?;
+    let edited = recorded_ids_or_empty(&tmp, "hooks/edited.toml")?;
+    assert_listed(&listed(&tmp)?, &edited, false);
+
+    fs::remove_file(store.join("hooks/inline.toml"))?;
+    let all = approve_cli(&tmp, &["--all", "--yes"])?;
+    assert!(all.status.success(), "{}", stderr_text(&all));
+    let approved: Value =
+        serde_json::from_slice(&fs::read(tmp.path().join("data/command-approvals.json"))?)?;
+    assert_eq!(approved["approved"], json!(kept));
+    Ok(())
+}
+
+fn recorded_ids_or_empty(tmp: &TempDir, store_path: &str) -> anyhow::Result<Vec<String>> {
+    let record: Value =
+        serde_json::from_slice(&fs::read(tmp.path().join("data/command-approvals.json"))?)?;
+    Ok(record["pending"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["store_path"] == store_path)
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect())
+}
+
+#[test]
+fn approval_list_keeps_unreadable_entries_and_refuses_them() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = tmp.path().join(".zaino");
+    for name in ["broken", "good"] {
+        write_file(
+            &store,
+            &format!("mcp/{name}.toml"),
+            format!("harnesses = ['claude']\ncommand = '{name}'\n").as_bytes(),
+        )?;
+    }
+    generate_for_list(&tmp)?;
+    let broken = recorded_ids(&tmp, "mcp/broken.toml")?;
+    let good = recorded_ids(&tmp, "mcp/good.toml")?;
+    write_file(
+        &store,
+        "mcp/broken.toml",
+        b"command = synthetic-literal-789",
+    )?;
+
+    let list = listed(&tmp)?;
+    assert_listed(&list, &broken, true);
+    assert_listed(&list, &good, true);
+    assert!(list.contains("Cannot read Store file"), "{list}");
+    assert!(!list.contains("synthetic-literal-789"), "{list}");
+    assert_refused(&tmp, &broken[0], "cannot be approved")?;
+
+    let all = approve_cli(&tmp, &["--all", "--yes"])?;
+    assert!(all.status.success(), "{}", stderr_text(&all));
+    let record: Value =
+        serde_json::from_slice(&fs::read(tmp.path().join("data/command-approvals.json"))?)?;
+    assert_eq!(record["approved"], json!(good));
+    assert_eq!(record["pending"][0]["id"], json!(broken[0]));
+    Ok(())
+}
+
+#[test]
+fn approval_list_follows_workspace_scripts() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let repo = tmp.path().join("repo");
+    let cwd = repo.to_str().ok_or_else(|| anyhow::anyhow!("repo path"))?;
+    // The identity that the Daemon records for a proposed Workspace script.
+    let id = zaino_config::sha256_hex(
+        json!(["workspace-script-v1", cwd, "check", "echo check"])
+            .to_string()
+            .as_bytes(),
+    );
+    let record = json!({"approved": [], "pending": [{
+        "id": id, "harness": "workspace", "kind": "workspace_script", "redacted": false,
+        "store_path": format!("{cwd}/zaino.toml [scripts].check"),
+        "old": null, "new": "\"echo check\""
+    }]});
+    write_file(
+        tmp.path(),
+        "data/command-approvals.json",
+        &serde_json::to_vec(&record)?,
+    )?;
+    let ids = [id.clone()];
+    write_file(&repo, "zaino.toml", b"[scripts]\ncheck = 'echo check'\n")?;
+    assert_listed(&listed(&tmp)?, &ids, true);
+
+    write_file(&repo, "zaino.toml", b"[scripts\n")?;
+    let list = listed(&tmp)?;
+    assert_listed(&list, &ids, true);
+    assert!(list.contains("Cannot read"), "{list}");
+    assert_refused(&tmp, &id, "cannot be approved")?;
+
+    write_file(&repo, "zaino.toml", b"[scripts]\ncheck = 'echo other'\n")?;
+    assert_listed(&listed(&tmp)?, &ids, false);
+    assert_refused(&tmp, &id, "changed or is gone")?;
+
+    fs::remove_file(repo.join("zaino.toml"))?;
+    assert_listed(&listed(&tmp)?, &ids, false);
+    Ok(())
+}

@@ -7,7 +7,7 @@ mod worktree;
 
 pub(crate) use remote::{GitHubRemote, is_github_host, is_valid_component as is_github_component};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -140,6 +140,20 @@ pub enum WorkspaceError {
         /// Requested workspace ID.
         id: String,
     },
+    /// The registered folder was renamed, moved or deleted.
+    #[error("Folder not found: {path}")]
+    FolderNotFound {
+        /// Registered path.
+        path: String,
+    },
+    /// Another directory or repository is now at the registered path.
+    #[error("The folder `{path}` is not the registered Git repository: {reason}")]
+    NotRegisteredRepository {
+        /// Registered path.
+        path: String,
+        /// What the check of the pinned Git directory reported.
+        reason: String,
+    },
     /// Internal state lock was poisoned.
     #[error("workspace registry lock poisoned")]
     LockPoisoned,
@@ -176,8 +190,11 @@ pub(crate) struct WorkspaceManager {
     persist_path: Option<PathBuf>,
     pub(crate) lifecycle: Arc<tokio::sync::RwLock<()>>,
     pub(crate) diff_cache: diff::Cache,
-    /// Signals each change of the registry.
+    /// Signals each change of the Workspace list.
     changes: tokio::sync::watch::Sender<()>,
+    /// IDs of the Workspaces whose folder is gone. Not persisted: the next
+    /// check finds them again.
+    missing: Mutex<BTreeSet<String>>,
 }
 
 /// A registered checkout, for the watch on its `HEAD`.
@@ -186,9 +203,74 @@ pub(crate) struct Checkout {
     path: PathBuf,
     /// The Git common directory that registration pinned.
     pin: Option<PathBuf>,
+    /// The result of the last folder check.
+    pub(crate) missing: bool,
+}
+
+/// What a folder check reads without Git. An equal stamp means that the same
+/// folder and `.git` entry are still at the path.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Stamp {
+    folder: Option<FileIdentity>,
+    git: Option<FileIdentity>,
+    git_file: Option<Vec<u8>>,
+    common_dir_file: bool,
+    pin: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct FileIdentity {
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64),
+}
+
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    Some(FileIdentity {
+        created: metadata.created().ok(),
+        #[cfg(unix)]
+        inode: {
+            use std::os::unix::fs::MetadataExt as _;
+            (metadata.dev(), metadata.ino())
+        },
+    })
 }
 
 impl Checkout {
+    /// Reads the stamp. It keeps no file open.
+    pub(crate) fn stamp(&self) -> Stamp {
+        let git = self.path.join(".git");
+        Stamp {
+            folder: file_identity(&self.path),
+            git: file_identity(&git),
+            git_file: git.is_file().then(|| fs::read(&git).ok()).flatten(),
+            common_dir_file: git.join("commondir").exists(),
+            pin: self.pin.as_ref().is_some_and(|pin| pin.is_dir()),
+        }
+    }
+
+    /// Checks that the registered repository is still at the path. A legacy
+    /// Workspace without a pin only needs its folder.
+    pub(crate) fn check_folder(&self, programs: &ProgramTable) -> Result<(), WorkspaceError> {
+        let path = || display_path(&self.path);
+        if !self.path.is_dir() {
+            return Err(WorkspaceError::FolderNotFound { path: path() });
+        }
+        let Some(pin) = &self.pin else {
+            return Ok(());
+        };
+        let reason = match worktree::verify_and_resolve_common_dir(programs, &self.path) {
+            Ok(verified) if *pin == verified.common_dir => return Ok(()),
+            Ok(_) => WorkspaceError::CommonDirChanged.to_string(),
+            Err(err) => err.to_string(),
+        };
+        Err(WorkspaceError::NotRegisteredRepository {
+            path: path(),
+            reason,
+        })
+    }
+
     /// The Git directory that holds `HEAD`, while the checkout is still the registered one.
     pub(crate) fn git_dir(&self, programs: &ProgramTable) -> Option<PathBuf> {
         let verified = worktree::verify_and_resolve_common_dir(programs, &self.path).ok()?;
@@ -239,6 +321,7 @@ const REGISTRY_KEYS: &[&str] = &[
     "managed_worktrees",
     "common_dirs",
     "github_remotes",
+    "removing_worktrees",
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -253,6 +336,9 @@ struct WorkspaceRegistry {
     common_dirs: BTreeMap<String, PathBuf>,
     /// GitHub host and repository read from each Workspace's Git remote at registration.
     github_remotes: BTreeMap<String, GitHubRemote>,
+    /// Managed Workspaces whose archive passed every check and started to remove
+    /// the checkout. A later archive can then finish it.
+    removing_worktrees: BTreeSet<String>,
     /// Unknown top-level fields from `workspaces.json`, preserved across rewrites.
     foreign: BTreeMap<String, serde_json::Value>,
     /// Unknown fields inside Workspace entries, keyed by Workspace ID.
@@ -270,6 +356,8 @@ struct WorkspaceRegistryWire {
     common_dirs: BTreeMap<String, PathBuf>,
     #[serde(default)]
     github_remotes: BTreeMap<String, GitHubRemote>,
+    #[serde(default)]
+    removing_worktrees: BTreeSet<String>,
     #[serde(flatten)]
     foreign: BTreeMap<String, serde_json::Value>,
 }
@@ -298,6 +386,7 @@ impl<'de> Deserialize<'de> for WorkspaceRegistry {
             managed_worktrees: wire.managed_worktrees,
             common_dirs: wire.common_dirs,
             github_remotes: wire.github_remotes,
+            removing_worktrees: wire.removing_worktrees,
             foreign: wire.foreign,
             workspace_foreign,
         })
@@ -335,6 +424,9 @@ impl Serialize for WorkspaceRegistry {
         map.serialize_entry("common_dirs", &self.common_dirs)?;
         if !self.github_remotes.is_empty() {
             map.serialize_entry("github_remotes", &self.github_remotes)?;
+        }
+        if !self.removing_worktrees.is_empty() {
+            map.serialize_entry("removing_worktrees", &self.removing_worktrees)?;
         }
         for (key, value) in &self.foreign {
             if !REGISTRY_KEYS.contains(&key.as_str()) {
@@ -489,7 +581,7 @@ impl WorkspaceManager {
                 self.persist(&updated)?;
                 *guard = updated;
             }
-            return Ok(display_workspace(guard.with_managed_flag(existing)));
+            return Ok(self.shown(&guard, existing));
         }
 
         ensure_linked_worktree_confirmed(&guard, &verified, &canonical_str, confirmed_common_dir)?;
@@ -504,6 +596,7 @@ impl WorkspaceManager {
             branch,
             created_at_ms: now_epoch_ms(),
             managed_worktree: false,
+            missing: false,
         };
         updated.by_path.insert(canonical, id.clone());
         updated.common_dirs.insert(id.clone(), verified.common_dir);
@@ -549,8 +642,52 @@ impl WorkspaceManager {
                 id: ws.id.clone(),
                 path: PathBuf::from(&ws.path),
                 pin: guard.pin(&ws.id).cloned(),
+                missing: self.is_missing(&ws.id),
             })
             .collect())
+    }
+
+    fn missing(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.missing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn is_missing(&self, id: &str) -> bool {
+        self.missing().contains(id)
+    }
+
+    /// Records the result of a folder check and announces a new one.
+    pub(crate) fn set_missing(&self, id: &str, missing: bool) {
+        let changed = if missing {
+            self.missing().insert(id.to_owned())
+        } else {
+            self.missing().remove(id)
+        };
+        if changed {
+            self.changes.send_replace(());
+        }
+    }
+
+    /// Checks the folder of a Workspace before work starts in it. An unknown ID
+    /// passes: the lookup of the caller reports it.
+    pub(crate) fn check_folder(
+        &self,
+        programs: &ProgramTable,
+        id: &str,
+    ) -> Result<(), WorkspaceError> {
+        let Some(checkout) = self.checkouts()?.into_iter().find(|c| c.id == id) else {
+            return Ok(());
+        };
+        let result = checkout.check_folder(programs);
+        self.set_missing(id, result.is_err());
+        result
+    }
+
+    /// The Workspace as a Client sees it.
+    fn shown(&self, registry: &WorkspaceRegistry, mut dto: WorkspaceDto) -> WorkspaceDto {
+        dto.missing = self.is_missing(&dto.id);
+        display_workspace(registry.with_managed_flag(dto))
     }
 
     /// Records the branch of a Workspace after it changed outside the Daemon.
@@ -585,7 +722,7 @@ impl WorkspaceManager {
             .by_id
             .values()
             .cloned()
-            .map(|dto| display_workspace(guard.with_managed_flag(dto)))
+            .map(|dto| self.shown(&guard, dto))
             .collect())
     }
 
@@ -599,7 +736,7 @@ impl WorkspaceManager {
             .by_id
             .get(id)
             .cloned()
-            .map(|dto| display_workspace(guard.with_managed_flag(dto)))
+            .map(|dto| self.shown(&guard, dto))
             .ok_or_else(|| WorkspaceError::NotFound { id: id.to_owned() })
     }
 
@@ -728,6 +865,7 @@ mod tests {
             branch: Some("main".to_owned()),
             created_at_ms: 0,
             managed_worktree: false,
+            missing: false,
         };
         let shown = display_workspace(dto.clone());
         assert_eq!(shown.path, r"C:\Users\ana\repo");
@@ -749,6 +887,7 @@ mod tests {
                 branch: None,
                 created_at_ms: 0,
                 managed_worktree: false,
+                missing: false,
             },
         );
         assert_eq!(

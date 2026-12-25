@@ -77,7 +77,7 @@ pub use methods::{
     SyncStatusChangedNotification, SyncStatusResult, TokenEstimateDto, UpstreamStatusDto,
     WorkspaceAddParams, WorkspaceAddResult, WorkspaceDto, WorkspaceListResult,
 };
-pub use text::{escape_terminal_text, progress_text};
+pub use text::{escape_terminal_text, permission_text, progress_text};
 
 /// Current integer wire protocol version negotiated during `initialize`.
 pub const PROTOCOL_VERSION: u32 = 3;

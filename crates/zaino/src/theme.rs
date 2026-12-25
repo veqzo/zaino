@@ -265,10 +265,16 @@ pub mod layout {
     pub const WINDOW_DEFAULT_WIDTH: f32 = 1280.0;
     /// Default window height (`DESIGN.md` §3).
     pub const WINDOW_DEFAULT_HEIGHT: f32 = 800.0;
-    /// Minimum supported window width (`DESIGN.md` §8).
-    pub const WINDOW_MIN_WIDTH: f32 = 1024.0;
-    /// Minimum supported window height (`DESIGN.md` §8).
-    pub const WINDOW_MIN_HEIGHT: f32 = 700.0;
+    /// Native minimum window width in logical pixels (`DESIGN.md` §3).
+    /// GPUI multiplies it by the display scale.
+    pub const WINDOW_MIN_WIDTH: f32 = 640.0;
+    /// Native minimum window height in logical pixels (`DESIGN.md` §3).
+    /// GPUI multiplies it by the display scale.
+    pub const WINDOW_MIN_HEIGHT: f32 = 480.0;
+    /// Design minimum window width (`DESIGN.md` §3, §8). Below it pages scroll.
+    pub const WINDOW_DESIGN_MIN_WIDTH: f32 = 1024.0;
+    /// Design minimum window height (`DESIGN.md` §3, §8). Below it pages scroll.
+    pub const WINDOW_DESIGN_MIN_HEIGHT: f32 = 700.0;
 
     /// Main panel outer margin (top, right, bottom = 8px; left = 0px).
     pub const MAIN_PANEL_MARGIN: f32 = 8.0;
@@ -439,8 +445,10 @@ mod tests {
         assert!((layout::SIDEBAR_WIDTH - 244.0).abs() < f32::EPSILON);
         assert!((layout::WINDOW_DEFAULT_WIDTH - 1280.0).abs() < f32::EPSILON);
         assert!((layout::WINDOW_DEFAULT_HEIGHT - 800.0).abs() < f32::EPSILON);
-        assert!((layout::WINDOW_MIN_WIDTH - 1024.0).abs() < f32::EPSILON);
-        assert!((layout::WINDOW_MIN_HEIGHT - 700.0).abs() < f32::EPSILON);
+        assert!((layout::WINDOW_MIN_WIDTH - 640.0).abs() < f32::EPSILON);
+        assert!((layout::WINDOW_MIN_HEIGHT - 480.0).abs() < f32::EPSILON);
+        assert!((layout::WINDOW_DESIGN_MIN_WIDTH - 1024.0).abs() < f32::EPSILON);
+        assert!((layout::WINDOW_DESIGN_MIN_HEIGHT - 700.0).abs() < f32::EPSILON);
         assert!((layout::FOCUS_RING_WIDTH - 2.0).abs() < f32::EPSILON);
         assert!(!ColorToken::opaque(0x12_34_56).has_alpha);
     }

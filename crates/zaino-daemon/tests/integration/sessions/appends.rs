@@ -301,6 +301,7 @@ async fn restart_closes_an_interrupted_turn_once() -> anyhow::Result<()> {
         tmp,
         token: running.context("the Daemon did not start")?,
         handle: spare.handle,
+        head_intervals: None,
     };
     let mut ws = remote
         .connect_to((Ipv4Addr::LOCALHOST, port).into())

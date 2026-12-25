@@ -25,6 +25,10 @@ pub(crate) struct ReaderConfig {
     // Only the test startup path can set these.
     pub(crate) bin: Option<PathBuf>,
     pub(crate) api: Option<SocketAddr>,
+    #[cfg(feature = "test-support")]
+    pub(crate) merge_ms: Option<u64>,
+    #[cfg(feature = "test-support")]
+    pub(crate) timer_ms: Option<u64>,
 }
 
 pub(super) struct Reader {

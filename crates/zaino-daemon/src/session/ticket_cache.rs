@@ -23,6 +23,32 @@ struct PinRequest {
 const MERGE_MS: u64 = 5000;
 const TIMER_MS: u64 = 60_000;
 
+#[derive(Clone, Copy)]
+struct Timers {
+    merge_ms: u64,
+    timer_ms: u64,
+}
+
+impl Timers {
+    fn from_config(config: &ReaderConfig) -> Self {
+        #[cfg(feature = "test-support")]
+        {
+            Self {
+                merge_ms: config.merge_ms.unwrap_or(MERGE_MS),
+                timer_ms: config.timer_ms.unwrap_or(TIMER_MS),
+            }
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            let _ = config;
+            Self {
+                merge_ms: MERGE_MS,
+                timer_ms: TIMER_MS,
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Shown {
     pub(crate) subscribed: HashSet<String>,
@@ -68,10 +94,10 @@ impl Entry {
         self.resource.as_ref()?.parent.as_ref()
     }
 
-    fn due(&self, visible: bool, limits: Option<&Limits>) -> Option<u64> {
+    fn due(&self, visible: bool, limits: Option<&Limits>, timers: Timers) -> Option<u64> {
         let mut due = match self.pending {
             Some(_) => self.allowed_ms,
-            None if visible => self.allowed_ms.max(self.last_ms + TIMER_MS),
+            None if visible => self.allowed_ms.max(self.last_ms + timers.timer_ms),
             None => return None,
         };
         if let Some(limits) = limits {
@@ -83,7 +109,7 @@ impl Entry {
         Some(due)
     }
 
-    async fn refresh(&mut self, reader: Option<&mut Reader>, key: &Key) {
+    async fn refresh(&mut self, reader: Option<&mut Reader>, key: &Key, timers: Timers) {
         let mut conditional = Conditional {
             tag: self.resource.as_ref().and_then(|r| r.etag.clone()),
             poll_ms: 0,
@@ -95,7 +121,7 @@ impl Entry {
             Err(TicketError::Network)
         };
         self.last_ms = now_epoch_ms();
-        self.allowed_ms = conditional.poll_ms.max(self.last_ms + MERGE_MS);
+        self.allowed_ms = conditional.poll_ms.max(self.last_ms + timers.merge_ms);
         match result {
             Ok(data) => {
                 if let Some(data) = data {
@@ -112,7 +138,7 @@ impl Entry {
                 }
                 self.allowed_ms = self
                     .allowed_ms
-                    .max(now_epoch_ms() + (MERGE_MS << self.failures.min(6)));
+                    .max(now_epoch_ms() + (timers.merge_ms << self.failures.min(6)));
                 self.failures = self.failures.saturating_add(1);
             }
         }
@@ -363,6 +389,7 @@ impl SessionManager {
         if self.wait_loaded().await.is_err() {
             return;
         }
+        let timers = Timers::from_config(&config);
         let mut reader = Reader::new(config, shutdown.clone()).ok();
         let mut cache: HashMap<Key, Entry> = HashMap::new();
         let mut waiters = Vec::new();
@@ -396,7 +423,7 @@ impl SessionManager {
                 }
                 tokio::select! {
                 ()=pin.reply.closed()=>continue,
-                ()=fresh.refresh(reader.as_mut(), &pin.key)=>{}
+                ()=fresh.refresh(reader.as_mut(), &pin.key, timers)=>{}
                 }
                 if pin.reply.is_closed() || shutdown.is_cancelled() {
                     continue;
@@ -495,7 +522,7 @@ impl SessionManager {
                     continue;
                 }
                 let limits = reader.as_ref().and_then(|r| r.limits.get(&key.host));
-                let Some(due) = entry.due(visible.contains(key), limits) else {
+                let Some(due) = entry.due(visible.contains(key), limits, timers) else {
                     continue;
                 };
                 if due > now_epoch_ms() {
@@ -507,7 +534,7 @@ impl SessionManager {
                 }
                 let old_parent = entry.parent().cloned();
                 let trigger = entry.pending.unwrap_or(Trigger::Write);
-                entry.refresh(reader.as_mut(), key).await;
+                entry.refresh(reader.as_mut(), key, timers).await;
                 if shutdown.is_cancelled() {
                     return;
                 }
@@ -584,5 +611,20 @@ impl SessionManager {
                 () = tokio::time::sleep(Duration::from_millis(next.saturating_sub(now_epoch_ms()))), if next != u64::MAX => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MERGE_MS, TIMER_MS, Timers};
+    use crate::session::github::ReaderConfig;
+
+    #[test]
+    fn default_timer_constants_match_production_values() {
+        assert_eq!(MERGE_MS, 5_000);
+        assert_eq!(TIMER_MS, 60_000);
+        let timers = Timers::from_config(&ReaderConfig::default());
+        assert_eq!(timers.merge_ms, 5_000);
+        assert_eq!(timers.timer_ms, 60_000);
     }
 }

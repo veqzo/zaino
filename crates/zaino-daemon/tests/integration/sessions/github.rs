@@ -15,11 +15,20 @@ struct Fixture {
 }
 
 impl Fixture {
+    async fn new(script: Option<&str>, replies: Vec<(u16, Value)>) -> anyhow::Result<Self> {
+        Self::new_with_timers(script, replies, None, None).await
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "Integration test HTTP fixture and timing"
     )]
-    async fn new(script: Option<&str>, replies: Vec<(u16, Value)>) -> anyhow::Result<Self> {
+    async fn new_with_timers(
+        script: Option<&str>,
+        replies: Vec<(u16, Value)>,
+        merge_ms: Option<u64>,
+        timer_ms: Option<u64>,
+    ) -> anyhow::Result<Self> {
         let tmp = TempDir::new()?;
         let bin = tmp.path().join("bin");
         std::fs::create_dir(&bin)?;
@@ -69,7 +78,7 @@ impl Fixture {
                 let reset = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)?
                     .as_secs()
-                    + 9;
+                    + 3;
                 let headers = body
                     .get("_headers")
                     .and_then(Value::as_str)
@@ -93,7 +102,9 @@ impl Fixture {
             }
             Ok(requests)
         });
-        let daemon = SessionTestHarness::start_with_github(tmp, true, Some(api)).await?;
+        let daemon =
+            SessionTestHarness::start_with_github_timers(tmp, true, Some(api), merge_ms, timer_ms)
+                .await?;
         register_fake_harness(&daemon.handle, "echo", None, vec![]);
         let repo = daemon.tmp.path().join("repo");
         init_git_repo(&repo)?;
@@ -328,9 +339,11 @@ fn spec() -> Value {
 
 #[tokio::test]
 async fn shared_binding_keeps_stale_spec_then_clears_on_not_found() -> anyhow::Result<()> {
-    let mut f = Fixture::new(
+    let mut f = Fixture::new_with_timers(
         Some(&token()),
         vec![(200, spec()), (502, json!(SECRET)), (404, json!({}))],
+        Some(200),
+        None,
     )
     .await?;
     let first = f.bind().await?;
@@ -358,14 +371,22 @@ async fn shared_binding_keeps_stale_spec_then_clears_on_not_found() -> anyhow::R
 
 #[tokio::test]
 async fn restart_refreshes_shared_binding_once() -> anyhow::Result<()> {
-    let mut f = Fixture::new(Some(&token()), vec![(200, spec()); 3]).await?;
+    let mut f =
+        Fixture::new_with_timers(Some(&token()), vec![(200, spec()); 3], Some(200), None).await?;
     let first = f.bind().await?;
     f.progress(&first, "ticket").await?;
     let second = f.bind().await?;
     f.progress(&second, "ticket").await?;
     drop(f.ws);
     f.daemon.handle.shutdown().await;
-    f.daemon = SessionTestHarness::start_with_github(f.daemon.tmp, false, Some(f.api)).await?;
+    f.daemon = SessionTestHarness::start_with_github_timers(
+        f.daemon.tmp,
+        false,
+        Some(f.api),
+        Some(200),
+        None,
+    )
+    .await?;
     f.ws = f.daemon.connect().await?;
     initialize_v3(&mut f.ws, 1).await?;
     for id in [first, second] {
@@ -484,7 +505,13 @@ async fn manual_refresh_uses_cached_etag_below_budget_floor() -> anyhow::Result<
     let mut initial = spec();
     initial["_headers"] =
         json!("ETag: \"v1\"\r\nx-ratelimit-remaining: 1\r\nx-ratelimit-reset: 4102444800\r\n");
-    let mut f = Fixture::new(Some(&token()), vec![(200, initial), (304, json!(null))]).await?;
+    let mut f = Fixture::new_with_timers(
+        Some(&token()),
+        vec![(200, initial), (304, json!(null))],
+        Some(200),
+        None,
+    )
+    .await?;
     let id = f.bind().await?;
     let old = f.progress(&id, "ticket").await?;
     let result = send_rpc(
@@ -540,10 +567,12 @@ fn script_writes(f: &Fixture, command: &str) -> anyhow::Result<()> {
 async fn writes_to_shared_parent_refresh_only_the_spec() -> anyhow::Result<()> {
     let issue =
         json!({"title":"Reader","state":"open","parent_issue_url":"API_BASE/repos/a/b/issues/1"});
-    let updated = json!({"title":"Updated","state":"closed","_after_ms":4900});
-    let mut f = Fixture::new(
+    let updated = json!({"title":"Updated","state":"closed","_after_ms":150});
+    let mut f = Fixture::new_with_timers(
         Some(&token()),
         vec![(200, issue), (200, spec()), (200, updated)],
+        Some(200),
+        None,
     )
     .await?;
     script_writes(
@@ -553,20 +582,20 @@ async fn writes_to_shared_parent_refresh_only_the_spec() -> anyhow::Result<()> {
     let id = f.bind().await?;
     f.progress(&id, "ticket").await?;
     prompt_writes(&mut f, &id).await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let p = f.progress(&id, "ticket").await?;
             assert_eq!(p["binding"]["number"], 42);
             if p["ticket"]["spec"]["title"] == "Updated" {
                 break Ok::<_, anyhow::Error>(());
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await??;
     // The fake server closed after the merged read. A queued duplicate would
-    // produce a network error at the next five-second boundary.
-    tokio::time::sleep(Duration::from_millis(5200)).await;
+    // produce a network error at the next merge boundary (5x 200 ms).
+    tokio::time::sleep(Duration::from_millis(1000)).await;
     assert!(f.progress(&id, "ticket").await?["error_reason"].is_null());
     assert_eq!(f.finish().await?[2], "GET /repos/a/b/issues/1 HTTP/1.1");
     Ok(())
@@ -576,27 +605,29 @@ async fn writes_to_shared_parent_refresh_only_the_spec() -> anyhow::Result<()> {
 async fn writes_wait_until_the_host_budget_resets() -> anyhow::Result<()> {
     let mut initial = spec();
     initial["_headers"] = "x-ratelimit-remaining: 499\r\nx-ratelimit-reset: RESET\r\n".into();
-    let mut f = Fixture::new(
+    let mut f = Fixture::new_with_timers(
         Some(&token()),
         vec![
             (200, initial),
             (
                 200,
-                json!({"title":"Updated","state":"closed","_after_ms":7500}),
+                json!({"title":"Updated","state":"closed","_after_ms":1800}),
             ),
         ],
+        Some(200),
+        None,
     )
     .await?;
     script_writes(&f, "gh issue edit 42 --add-label done")?;
     let id = f.bind().await?;
     f.progress(&id, "ticket").await?;
     prompt_writes(&mut f, &id).await?;
-    tokio::time::timeout(Duration::from_secs(12), async {
+    tokio::time::timeout(Duration::from_secs(6), async {
         loop {
             if f.progress(&id, "ticket").await?["ticket"]["title"] == "Updated" {
                 break Ok::<_, anyhow::Error>(());
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await??;
@@ -606,13 +637,15 @@ async fn writes_wait_until_the_host_budget_resets() -> anyhow::Result<()> {
 
 async fn header_delays_manual(header: &str) -> anyhow::Result<()> {
     let mut first = spec();
-    first["_headers"] = format!("{header}: 7\r\n").into();
-    let mut f = Fixture::new(
+    first["_headers"] = format!("{header}: 2\r\n").into();
+    let mut f = Fixture::new_with_timers(
         Some(&token()),
         vec![
             (200, first),
-            (200, json!({"title":"New","state":"open","_after_ms":6900})),
+            (200, json!({"title":"New","state":"open","_after_ms":1800})),
         ],
+        Some(200),
+        None,
     )
     .await?;
     let id = f.bind().await?;
@@ -641,12 +674,14 @@ async fn poll_interval_delays_refresh() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn hidden_ticket_skips_timer_then_refreshes_when_shown() -> anyhow::Result<()> {
-    let mut f = Fixture::new(
+    let mut f = Fixture::new_with_timers(
         Some(&token()),
         vec![
             (200, spec()),
             (200, json!({"title":"Visible","state":"open"})),
         ],
+        Some(20),
+        Some(200),
     )
     .await?;
     let id = f.bind().await?;
@@ -672,7 +707,8 @@ async fn hidden_ticket_skips_timer_then_refreshes_when_shown() -> anyhow::Result
         .await?;
         assert!(reply["error"].is_null());
     }
-    tokio::time::sleep(Duration::from_secs(61)).await;
+    // 5x the 200 ms refresh timer: a hidden Ticket must stay stale.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
     assert_eq!(
         f.progress(&id, "ticket").await?["ticket"]["title"],
         "Roadmap"
@@ -700,15 +736,17 @@ async fn hidden_ticket_skips_timer_then_refreshes_when_shown() -> anyhow::Result
 
 #[tokio::test]
 async fn subscription_refreshes_after_sixty_seconds() -> anyhow::Result<()> {
-    let mut f = Fixture::new(
+    let mut f = Fixture::new_with_timers(
         Some(&token()),
         vec![
             (200, spec()),
             (
                 200,
-                json!({"title":"Timer","state":"closed","_after_ms":59_900}),
+                json!({"title":"Timer","state":"closed","_after_ms":250}),
             ),
         ],
+        Some(20),
+        Some(300),
     )
     .await?;
     let id = f.bind().await?;
@@ -721,8 +759,15 @@ async fn subscription_refreshes_after_sixty_seconds() -> anyhow::Result<()> {
     )
     .await?;
     assert!(reply["error"].is_null());
-    tokio::time::sleep(Duration::from_secs(61)).await;
-    assert_eq!(f.progress(&id, "ticket").await?["ticket"]["title"], "Timer");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if f.progress(&id, "ticket").await?["ticket"]["title"] == "Timer" {
+                break Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await??;
     f.finish().await?;
     Ok(())
 }

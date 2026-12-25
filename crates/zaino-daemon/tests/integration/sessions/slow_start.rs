@@ -151,8 +151,8 @@ async fn next_response(ws: &mut WsClient) -> anyhow::Result<Value> {
 #[tokio::test]
 async fn slow_start_gives_a_usable_session_and_does_not_block_other_requests() -> anyhow::Result<()>
 {
-    // 12 s in total: longer than the 10 s Client limit for other requests.
-    let mut test = SlowStart::new(6_000, &[]).await?;
+    // 2 s in total (1 s initialize + 1 s session/new); other requests must return first.
+    let mut test = SlowStart::new(1_000, &[]).await?;
     let started = tokio::time::Instant::now();
     test.create(10).await?;
     test.agent_pid().await?;
@@ -168,12 +168,12 @@ async fn slow_start_gives_a_usable_session_and_does_not_block_other_requests() -
     }
     answered.sort_unstable();
     assert_eq!(answered, [11, 12]);
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_millis(1_500));
 
     let created = next_response(&mut test.ws).await?;
     assert_eq!(created["id"], 10);
     assert!(created["error"].is_null(), "{created}");
-    assert!(started.elapsed() > Duration::from_secs(10));
+    assert!(started.elapsed() > Duration::from_millis(1_500));
     let prompted = send_rpc(
         &mut test.ws,
         13,

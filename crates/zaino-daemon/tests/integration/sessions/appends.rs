@@ -303,6 +303,7 @@ async fn a_killed_daemon_keeps_each_event_that_a_client_received() -> anyhow::Re
         tmp,
         token: running.context("the Daemon did not start")?,
         handle: spare.handle,
+        head_intervals: None,
     };
     let mut ws = remote
         .connect_to((Ipv4Addr::LOCALHOST, port).into())

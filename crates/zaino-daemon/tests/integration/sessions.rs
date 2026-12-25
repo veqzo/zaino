@@ -50,6 +50,7 @@ struct SessionTestHarness {
     tmp: TempDir,
     handle: ServeHandle,
     token: String,
+    head_intervals: Option<(Duration, Duration)>,
 }
 
 impl SessionTestHarness {
@@ -58,10 +59,27 @@ impl SessionTestHarness {
         Self::start_in(tmp, true).await
     }
 
+    async fn start_with_head_intervals(
+        head_interval: Duration,
+        folder_interval: Duration,
+    ) -> anyhow::Result<Self> {
+        let tmp = TempDir::new()?;
+        Self::start_with_options(
+            tmp,
+            true,
+            None,
+            None,
+            None,
+            Some((head_interval, folder_interval)),
+        )
+        .await
+    }
+
     async fn restart(self) -> anyhow::Result<Self> {
         let tmp = self.tmp;
+        let head_intervals = self.head_intervals;
         self.handle.shutdown().await;
-        Self::start_in(tmp, false).await
+        Self::start_with_options(tmp, false, None, None, None, head_intervals).await
     }
 
     async fn start_in(tmp: TempDir, init: bool) -> anyhow::Result<Self> {
@@ -72,6 +90,27 @@ impl SessionTestHarness {
         tmp: TempDir,
         init: bool,
         api: Option<SocketAddr>,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_options(tmp, init, api, None, None, None).await
+    }
+
+    async fn start_with_github_timers(
+        tmp: TempDir,
+        init: bool,
+        api: Option<SocketAddr>,
+        merge_ms: Option<u64>,
+        timer_ms: Option<u64>,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_options(tmp, init, api, merge_ms, timer_ms, None).await
+    }
+
+    async fn start_with_options(
+        tmp: TempDir,
+        init: bool,
+        api: Option<SocketAddr>,
+        merge_ms: Option<u64>,
+        timer_ms: Option<u64>,
+        head_intervals: Option<(Duration, Duration)>,
     ) -> anyhow::Result<Self> {
         let overrides = PathOverrides {
             home_dir: Some(tmp.path().to_path_buf()),
@@ -93,20 +132,32 @@ impl SessionTestHarness {
             )?;
         }
 
-        let handle = zaino_daemon::start_server_for_github_test(
-            ServeConfig {
-                paths,
-                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-                env_role: None,
-                shutdown: CancellationToken::new(),
-            },
-            tmp.path().join("bin"),
-            api,
-        )
-        .await?;
+        let serve_config = ServeConfig {
+            paths,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            env_role: None,
+            shutdown: CancellationToken::new(),
+        };
+        let handle = if let Some((head, folder)) = head_intervals {
+            zaino_daemon::start_server_with_head_intervals(serve_config, head, folder).await?
+        } else {
+            zaino_daemon::start_server_for_github_test_with_timers(
+                serve_config,
+                tmp.path().join("bin"),
+                api,
+                merge_ms,
+                timer_ms,
+            )
+            .await?
+        };
 
         let token = std::fs::read_to_string(&handle.token_path)?;
-        Ok(Self { tmp, handle, token })
+        Ok(Self {
+            tmp,
+            handle,
+            token,
+            head_intervals,
+        })
     }
 
     async fn connect(&self) -> anyhow::Result<WsClient> {

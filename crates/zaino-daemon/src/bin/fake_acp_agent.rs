@@ -628,6 +628,26 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                             "end_turn"
                         }
                     }
+                    "permission_after_cancel" => {
+                        send_update(&mut stdout, &session_id, "holding open")?;
+                        while let Ok(Some(next_msg)) = rx.recv() {
+                            if next_msg.get("method").and_then(Value::as_str)
+                                == Some("session/cancel")
+                            {
+                                break;
+                            }
+                        }
+                        send_permission_request(
+                            &mut stdout,
+                            &session_id,
+                            9001,
+                            "tc-1",
+                            "Run shell command",
+                        )?;
+                        let decision = wait_for_permission_reply(&rx, 9001);
+                        send_update(&mut stdout, &session_id, &format!("permission:{decision}"))?;
+                        "cancelled"
+                    }
                     "permission_then_end_turn" | "permission_then_fail_turn" => {
                         send_update(&mut stdout, &session_id, "requesting permission")?;
                         send_permission_request(

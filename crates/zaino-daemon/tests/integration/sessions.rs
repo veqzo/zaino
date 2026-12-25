@@ -1379,6 +1379,61 @@ async fn cancel_answers_open_permissions() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn permission_after_cancel_during_grace_is_answered_cancelled() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("permission_after_cancel").await?;
+    let id = session["id"].clone();
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "run"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "agent_message_chunk"
+            && ev["event"]["text"] == "holding open"
+    })
+    .await?;
+
+    tokio::time::pause();
+    let hold = AutoAdvanceHold::new();
+    let cancel = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_CANCEL,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert!(cancel["error"].is_null(), "{cancel}");
+
+    let (event, events) = wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && (ev["event"]["kind"] == "permission_requested"
+                || (ev["event"]["kind"] == "agent_message_chunk"
+                    && ev["event"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("permission:"))))
+    })
+    .await?;
+    drop(hold);
+    tokio::time::resume();
+    assert_eq!(event["event"]["kind"], "agent_message_chunk", "{events:?}");
+    assert_eq!(event["event"]["text"], "permission:cancelled", "{events:?}");
+    assert!(
+        !events.iter().any(|ev| {
+            ev["event"]["kind"] == "permission_requested" || ev["event"]["state"] == "needs_you"
+        }),
+        "{events:?}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn completed_turn_answers_open_permission() -> anyhow::Result<()> {
     let (harness, mut ws, session) = start_switch_session("permission_then_end_turn").await?;
     let id = session["id"].clone();

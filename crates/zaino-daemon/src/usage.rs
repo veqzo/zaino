@@ -52,11 +52,15 @@ enum Fetch<T> {
 #[derive(Default)]
 struct Backoff {
     strikes: usize,
+    pass: Option<u64>,
 }
 
 impl Backoff {
-    fn record(&mut self, retry_after: Option<Duration>, now: Instant) -> Instant {
-        self.strikes = self.strikes.saturating_add(1).min(RATE_LIMIT_WAITS.len());
+    fn record(&mut self, pass: u64, retry_after: Option<Duration>, now: Instant) -> Instant {
+        if self.pass != Some(pass) {
+            self.strikes = self.strikes.saturating_add(1).min(RATE_LIMIT_WAITS.len());
+            self.pass = Some(pass);
+        }
         let wait = retry_after.map_or(RATE_LIMIT_WAITS[self.strikes - 1], |wait| {
             wait.min(MAX_RATE_LIMIT_WAIT)
         });
@@ -65,10 +69,12 @@ impl Backoff {
 
     fn reset(&mut self) {
         self.strikes = 0;
+        self.pass = None;
     }
 }
 
 fn apply_account_outcome(
+    pass: u64,
     outcome: &Fetch<()>,
     backoff: &mut Backoff,
     rate_limited_until: &mut Option<Instant>,
@@ -76,7 +82,7 @@ fn apply_account_outcome(
 ) {
     match outcome {
         Fetch::RateLimited(retry_after) => {
-            let deadline = backoff.record(*retry_after, Instant::now());
+            let deadline = backoff.record(pass, *retry_after, Instant::now());
             *rate_limited_until =
                 Some(rate_limited_until.map_or(deadline, |current| current.max(deadline)));
             *next_read = *rate_limited_until;
@@ -185,11 +191,12 @@ impl UsageManager {
                     .unwrap_or(reader.base_url);
                 let interval = Duration::from_secs(seconds);
                 let mut account_tasks = JoinSet::new();
-                let (account_tx, mut account_rx) = mpsc::unbounded_channel::<Fetch<()>>();
+                let (account_tx, mut account_rx) = mpsc::unbounded_channel::<(u64, Fetch<()>)>();
                 let mut demand = usage.demand.subscribe();
                 let mut next_read: Option<Instant> = None;
                 let mut rate_limited_until: Option<Instant> = None;
                 let mut backoff = Backoff::default();
+                let mut pass_seq: u64 = 0;
                 let mut refused: Option<([u8; 32], u32)> = None;
                 loop {
                     // Without a Client or a running turn there is no timer and no read.
@@ -197,8 +204,9 @@ impl UsageManager {
                         () = shutdown.cancelled() => break,
                         () = demanded(&mut demand, true) => {}
                     }
-                    while let Ok(outcome) = account_rx.try_recv() {
+                    while let Ok((pass, outcome)) = account_rx.try_recv() {
                         apply_account_outcome(
+                            pass,
                             &outcome,
                             &mut backoff,
                             &mut rate_limited_until,
@@ -210,8 +218,9 @@ impl UsageManager {
                             biased;
                             () = shutdown.cancelled() => break,
                             outcome = account_rx.recv() => {
-                                if let Some(outcome) = outcome {
+                                if let Some((pass, outcome)) = outcome {
                                     apply_account_outcome(
+                                        pass,
                                         &outcome,
                                         &mut backoff,
                                         &mut rate_limited_until,
@@ -223,8 +232,9 @@ impl UsageManager {
                             () = demanded(&mut demand, false) => continue,
                             () = tokio::time::sleep_until(at) => {}
                         }
-                        while let Ok(outcome) = account_rx.try_recv() {
+                        while let Ok((pass, outcome)) = account_rx.try_recv() {
                             apply_account_outcome(
+                                pass,
                                 &outcome,
                                 &mut backoff,
                                 &mut rate_limited_until,
@@ -264,6 +274,8 @@ impl UsageManager {
                         next_read = Some(Instant::now() + interval);
                         continue;
                     }
+                    pass_seq = pass_seq.wrapping_add(1);
+                    let pass = pass_seq;
 
                     if let Some(account_reader) = harness.account_reader() {
                         account_tasks.abort_all();
@@ -295,7 +307,7 @@ impl UsageManager {
                                 Fetch::Refused => Fetch::Refused,
                                 Fetch::Failed => Fetch::Failed,
                             };
-                            drop(account_outcome.send(result));
+                            drop(account_outcome.send((pass, result)));
                         });
                     }
 
@@ -312,7 +324,9 @@ impl UsageManager {
                             (windows, now + interval)
                         }
                         Fetch::RateLimited(retry_after) => {
-                            let deadline = backoff.record(retry_after, now);
+                            let deadline = backoff.record(pass, retry_after, now);
+                            let deadline = rate_limited_until
+                                .map_or(deadline, |current| current.max(deadline));
                             rate_limited_until = Some(deadline);
                             (Vec::new(), deadline)
                         }

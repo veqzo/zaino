@@ -2039,6 +2039,19 @@ impl SessionManager {
                             }
                             continue;
                         }
+                        if guard
+                            .active_turn
+                            .as_ref()
+                            .is_some_and(|turn| turn.cancel_requested)
+                        {
+                            if let Err(err) = reply.cancel() {
+                                tracing::debug!(
+                                    ?err,
+                                    "failed to cancel permission after turn cancel"
+                                );
+                            }
+                            continue;
+                        }
                         // A request sent just after the prompt response can beat the
                         // task that publishes Idle. Publish it after the turn boundary.
                         let request = PermissionRequest {

@@ -62,18 +62,34 @@ pub fn escape_terminal_text(value: &str) -> String {
 
 /// Makes agent text of a permission request safe to show.
 ///
-/// Applies [`escape_terminal_text`] to each line, keeps real line breaks, and marks a
-/// run of eight or more spaces so that it cannot move text out of view.
+/// Applies [`escape_terminal_text`] to each line, keeps real line breaks, marks a
+/// run of eight or more spaces, and collapses a run of three or more blank or
+/// whitespace-only lines so that padding cannot move text out of view.
 #[must_use]
 pub fn permission_text(value: &str) -> String {
-    value
-        .split('\n')
-        .map(|line| {
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            mark_space_runs(&escape_terminal_text(line))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    const LONG_BLANK_RUN: usize = 3;
+    let mut out = Vec::new();
+    let mut pending_blanks = Vec::new();
+    let flush_blanks = |out: &mut Vec<String>, pending_blanks: &mut Vec<String>| {
+        if pending_blanks.len() >= LONG_BLANK_RUN {
+            out.push(format!(r"\n{{{}}}", pending_blanks.len()));
+            pending_blanks.clear();
+        } else {
+            out.append(pending_blanks);
+        }
+    };
+    for raw_line in value.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let escaped = mark_space_runs(&escape_terminal_text(line));
+        if line.chars().all(char::is_whitespace) {
+            pending_blanks.push(escaped);
+        } else {
+            flush_blanks(&mut out, &mut pending_blanks);
+            out.push(escaped);
+        }
+    }
+    flush_blanks(&mut out, &mut pending_blanks);
+    out.join("\n")
 }
 
 fn mark_space_runs(line: &str) -> String {
@@ -335,6 +351,20 @@ mod tests {
         let safe =
             "if true; then\n    echo Gr\u{f6}\u{df}e \u{65e5}\u{672c} \u{645}\u{631} \u{1f600}\nfi";
         assert_eq!(permission_text(safe), safe);
+    }
+
+    #[test]
+    fn permission_text_collapses_long_runs_of_blank_lines() {
+        assert_eq!(
+            permission_text(&format!("ls{}rm", "\n".repeat(200))),
+            "ls\n\\n{199}\nrm"
+        );
+        assert_eq!(
+            permission_text("cmd1\n   \n\t\n  \ncmd2"),
+            "cmd1\n\\n{3}\ncmd2"
+        );
+        assert_eq!(permission_text("cmd1\n\n\ncmd2"), "cmd1\n\n\ncmd2");
+        assert_eq!(permission_text("\n\n\ncmd1\n\n\n"), "\\n{3}\ncmd1\n\\n{3}");
     }
 
     #[test]

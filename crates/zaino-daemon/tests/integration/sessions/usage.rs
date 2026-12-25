@@ -172,6 +172,76 @@ async fn timer_reads_both_windows_and_clears_failed_reads() -> anyhow::Result<()
     Ok(())
 }
 
+#[tokio::test]
+async fn rate_limited_read_clears_windows_and_pauses_both_endpoints() -> anyhow::Result<()> {
+    let http = TcpListener::bind("127.0.0.1:0").await?;
+    let tmp = usage_home(&format!(
+        "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n",
+        http.local_addr()?
+    ))?;
+    write_synthetic_token(tmp.path())?;
+    let daemon = SessionTestHarness::start_in(tmp, true).await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    serve_usage_and_profile(
+        &http,
+        TOKEN,
+        (
+            "200 OK",
+            r#"{"five_hour":{"utilization":83.5},"seven_day":{"utilization":0}}"#,
+        ),
+        Some(("200 OK", r#"{"account":{"email":"synthetic@example.com"}}"#)),
+    )
+    .await?;
+    let usage = wait_for_usage(&mut ws, "claude", |entry| {
+        entry["status"] == "available" && entry["account"] == "synthetic@example.com"
+    })
+    .await?;
+    assert_eq!(usage["windows"][0]["used_percent"], 83.5);
+
+    let private = format!("private reply body {TOKEN}");
+    serve_usage_and_profile_with(
+        &http,
+        TOKEN,
+        (
+            "429 Too Many Requests",
+            private.as_str(),
+            &[("Retry-After", "2")],
+        ),
+        Some(("429 Too Many Requests", private.as_str(), &[])),
+    )
+    .await?;
+    let usage = wait_for_usage(&mut ws, "claude", |entry| entry["status"] == "unknown").await?;
+    assert_eq!(usage["windows"], json!([]));
+    let text = usage.to_string();
+    assert!(!text.contains(TOKEN), "leaked token: {text}");
+    assert!(!text.contains("private reply body"));
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1200), http.accept())
+            .await
+            .is_err(),
+        "usage or account read before Retry-After ended"
+    );
+
+    serve_usage_and_profile(
+        &http,
+        TOKEN,
+        ("200 OK", r#"{"five_hour":{"utilization":42.0}}"#),
+        Some(("200 OK", r#"{"account":{"email":"synthetic@example.com"}}"#)),
+    )
+    .await
+    .context("usage did not resume after Retry-After")?;
+    let usage = wait_for_usage(&mut ws, "claude", |entry| {
+        entry["status"] == "available" && entry["windows"][0]["used_percent"] == 42.0
+    })
+    .await?;
+    assert_eq!(usage["account"], "synthetic@example.com");
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
 pub(super) fn write_synthetic_token(home: &Path) -> anyhow::Result<()> {
     let env = home.join("config/.env");
     std::fs::write(&env, format!("CLAUDE_CODE_OAUTH_TOKEN={TOKEN}\n"))?; // secret-scan:allow
@@ -547,11 +617,45 @@ async fn lineup_list_exposes_usage_threshold_and_fallback() -> anyhow::Result<()
     Ok(())
 }
 
+fn http_reply(status: &str, headers: &[(&str, &str)], body: &str) -> String {
+    let mut reply = String::from("HTTP/1.1 ");
+    reply.push_str(status);
+    reply.push_str("\r\n");
+    for (name, value) in headers {
+        reply.push_str(name);
+        reply.push_str(": ");
+        reply.push_str(value);
+        reply.push_str("\r\n");
+    }
+    reply.push_str("Content-Length: ");
+    reply.push_str(&body.len().to_string());
+    reply.push_str("\r\nConnection: close\r\n\r\n");
+    reply.push_str(body);
+    reply
+}
+
+type ReplySpec<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
 async fn serve_usage_and_profile(
     server: &TcpListener,
     expected_token: &str,
     usage_reply: (&str, &str),
     profile_reply: Option<(&str, &str)>,
+) -> anyhow::Result<Option<tokio::net::TcpStream>> {
+    serve_usage_and_profile_with(
+        server,
+        expected_token,
+        (usage_reply.0, usage_reply.1, &[]),
+        profile_reply.map(|(status, body)| (status, body, &[][..])),
+    )
+    .await
+}
+
+async fn serve_usage_and_profile_with(
+    server: &TcpListener,
+    expected_token: &str,
+    usage_reply: ReplySpec<'_>,
+    profile_reply: Option<ReplySpec<'_>>,
 ) -> anyhow::Result<Option<tokio::net::TcpStream>> {
     let mut saw_usage = false;
     let mut saw_profile = false;
@@ -586,20 +690,16 @@ async fn serve_usage_and_profile(
         assert!(beta_ok, "expected anthropic-beta: oauth-2025-04-20");
 
         if request_line.starts_with("GET /api/oauth/usage HTTP/1.1") {
-            let (status, body) = usage_reply;
-            let reply = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(reply.as_bytes()).await?;
+            let (status, body, headers) = usage_reply;
+            stream
+                .write_all(http_reply(status, headers, body).as_bytes())
+                .await?;
             saw_usage = true;
         } else if request_line.starts_with("GET /api/oauth/profile HTTP/1.1") {
-            if let Some((status, body)) = profile_reply {
-                let reply = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(reply.as_bytes()).await?;
+            if let Some((status, body, headers)) = profile_reply {
+                stream
+                    .write_all(http_reply(status, headers, body).as_bytes())
+                    .await?;
             } else {
                 held_profile = Some(stream.into_inner());
             }

@@ -6,7 +6,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use reqwest::header::{AUTHORIZATION, HeaderValue};
+use reqwest::StatusCode;
+use reqwest::header::{AUTHORIZATION, HeaderValue, RETRY_AFTER};
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
@@ -28,6 +29,25 @@ use crate::paths::DaemonPaths;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(18);
 const MAX_REPLY_BYTES: usize = 1024 * 1024;
+/// Longest wait after a 429, for both `Retry-After` and the no-header backoff.
+const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_hours(1);
+/// Waits after consecutive 429 responses without `Retry-After`.
+const RATE_LIMIT_WAITS: [Duration; 4] = [
+    Duration::from_mins(5),
+    Duration::from_mins(15),
+    Duration::from_mins(30),
+    Duration::from_hours(1),
+];
+/// Consecutive 401 or 403 responses for one token that stop automatic reads.
+const REFUSAL_LIMIT: u32 = 2;
+
+#[derive(Debug)]
+enum Fetch<T> {
+    Read(T),
+    RateLimited(Option<Duration>),
+    Refused,
+    Failed,
+}
 
 pub(crate) struct UsageManager {
     paths: DaemonPaths,
@@ -130,18 +150,20 @@ impl UsageManager {
                 let interval = Duration::from_secs(seconds);
                 let mut account_tasks = JoinSet::new();
                 let mut demand = usage.demand.subscribe();
-                let mut read_at: Option<Instant> = None;
+                let mut next_read: Option<Instant> = None;
+                let mut strikes: usize = 0;
+                let mut refused: Option<([u8; 32], u32)> = None;
                 loop {
                     // Without a Client or a running turn there is no timer and no read.
                     tokio::select! {
                         () = shutdown.cancelled() => break,
                         () = demanded(&mut demand, true) => {}
                     }
-                    if let Some(at) = read_at {
+                    if let Some(at) = next_read {
                         tokio::select! {
                             () = shutdown.cancelled() => break,
                             () = demanded(&mut demand, false) => continue,
-                            () = tokio::time::sleep_until(at + interval) => {}
+                            () = tokio::time::sleep_until(at) => {}
                         }
                     }
                     let revision = usage.revision(harness).await;
@@ -157,9 +179,20 @@ impl UsageManager {
                                 .publish_windows(harness, Vec::new(), None, revision)
                                 .await;
                         }
-                        read_at = Some(Instant::now());
+                        next_read = Some(Instant::now() + interval);
                         continue;
                     };
+                    if let Some((digest, _)) = refused
+                        && digest != token_digest
+                    {
+                        refused = None;
+                    }
+                    if refused.is_some_and(|(_, count)| count >= REFUSAL_LIMIT) {
+                        account_tasks.abort_all();
+                        // Any 401 or 403 stop ends only after the token changes.
+                        next_read = Some(Instant::now() + interval);
+                        continue;
+                    }
 
                     if let Some(account_reader) = harness.account_reader() {
                         account_tasks.abort_all();
@@ -179,7 +212,7 @@ impl UsageManager {
                                     account_auth,
                                 ) => account,
                             };
-                            if let Some(account) = account {
+                            if let Fetch::Read(account) = account {
                                 account_usage
                                     .publish_account(harness, account, token_digest, revision)
                                     .await;
@@ -187,19 +220,40 @@ impl UsageManager {
                         });
                     }
 
-                    let windows = tokio::select! {
+                    let result = tokio::select! {
                         () = shutdown.cancelled() => break,
-                        windows = usage.read_http_with_auth(reader, base_url, auth) => windows,
+                        result = usage.read_http_with_auth(reader, base_url, auth) => result,
+                    };
+                    let now = Instant::now();
+                    let (windows, delay) = match result {
+                        Fetch::Read(windows) => {
+                            strikes = 0;
+                            refused = None;
+                            (windows, interval)
+                        }
+                        Fetch::RateLimited(retry_after) => {
+                            strikes = strikes.saturating_add(1).min(RATE_LIMIT_WAITS.len());
+                            let delay = retry_after.map_or(RATE_LIMIT_WAITS[strikes - 1], |wait| {
+                                wait.min(MAX_RATE_LIMIT_WAIT)
+                            });
+                            (Vec::new(), delay)
+                        }
+                        Fetch::Refused => {
+                            let count = match refused {
+                                Some((digest, count)) if digest == token_digest => {
+                                    count.saturating_add(1)
+                                }
+                                _ => 1,
+                            };
+                            refused = Some((token_digest, count));
+                            (Vec::new(), interval)
+                        }
+                        Fetch::Failed => (Vec::new(), interval),
                     };
                     usage
-                        .publish_windows(
-                            harness,
-                            windows.unwrap_or_default(),
-                            Some(token_digest),
-                            revision,
-                        )
+                        .publish_windows(harness, windows, Some(token_digest), revision)
                         .await;
-                    read_at = Some(Instant::now());
+                    next_read = Some(now + delay);
                 }
             });
         }
@@ -451,26 +505,43 @@ impl UsageManager {
         url: reqwest::Url,
         auth: HeaderValue,
         headers: &[(&str, &str)],
-    ) -> Option<serde_json::Value> {
-        let client = self.http.as_ref()?;
+    ) -> Fetch<serde_json::Value> {
+        let Some(client) = self.http.as_ref() else {
+            return Fetch::Failed;
+        };
         // An upstream error body or an HTTP error may contain request data.
         // Publish only normalized data, and keep transport details in this function.
         let mut request = client.get(url).header(AUTHORIZATION, auth);
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        let mut response = request.send().await.ok()?;
-        if !response.status().is_success() {
-            return None;
+        let Ok(mut response) = request.send().await else {
+            return Fetch::Failed;
+        };
+        match response.status() {
+            StatusCode::TOO_MANY_REQUESTS => {
+                return Fetch::RateLimited(retry_after(&response));
+            }
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Fetch::Refused,
+            status if !status.is_success() => return Fetch::Failed,
+            _ => {}
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.ok()? {
+        loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(_) => return Fetch::Failed,
+            };
             if body.len() + chunk.len() > MAX_REPLY_BYTES {
-                return None;
+                return Fetch::Failed;
             }
             body.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&body).ok()
+        match serde_json::from_slice(&body) {
+            Ok(value) => Fetch::Read(value),
+            Err(_) => Fetch::Failed,
+        }
     }
 
     #[cfg(test)]
@@ -480,7 +551,10 @@ impl UsageManager {
         base_url: &str,
     ) -> Option<Vec<UsageWindow>> {
         let (auth, _) = self.load_bearer_token(reader.token_var).await?;
-        self.read_http_with_auth(reader, base_url, auth).await
+        match self.read_http_with_auth(reader, base_url, auth).await {
+            Fetch::Read(windows) => Some(windows),
+            _ => None,
+        }
     }
 
     async fn read_http_with_auth(
@@ -488,10 +562,16 @@ impl UsageManager {
         reader: &HttpUsageReader,
         base_url: &str,
         auth: HeaderValue,
-    ) -> Option<Vec<UsageWindow>> {
-        let url = Self::validated_url(base_url, reader.path)?;
-        let body = self.fetch_json(url, auth, reader.headers).await?;
-        Some((reader.parse)(&body))
+    ) -> Fetch<Vec<UsageWindow>> {
+        let Some(url) = Self::validated_url(base_url, reader.path) else {
+            return Fetch::Failed;
+        };
+        match self.fetch_json(url, auth, reader.headers).await {
+            Fetch::Read(body) => Fetch::Read((reader.parse)(&body)),
+            Fetch::RateLimited(wait) => Fetch::RateLimited(wait),
+            Fetch::Refused => Fetch::Refused,
+            Fetch::Failed => Fetch::Failed,
+        }
     }
 
     async fn read_account_with_auth(
@@ -499,11 +579,40 @@ impl UsageManager {
         reader: &AccountReader,
         base_url: &str,
         auth: HeaderValue,
-    ) -> Option<String> {
-        let url = Self::validated_url(base_url, reader.path)?;
-        let body = self.fetch_json(url, auth, reader.headers).await?;
-        (reader.parse)(&body)
+    ) -> Fetch<String> {
+        let Some(url) = Self::validated_url(base_url, reader.path) else {
+            return Fetch::Failed;
+        };
+        match self.fetch_json(url, auth, reader.headers).await {
+            Fetch::Read(body) => match (reader.parse)(&body) {
+                Some(account) => Fetch::Read(account),
+                None => Fetch::Failed,
+            },
+            Fetch::RateLimited(wait) => Fetch::RateLimited(wait),
+            Fetch::Refused => Fetch::Refused,
+            Fetch::Failed => Fetch::Failed,
+        }
     }
+}
+
+/// Parses `Retry-After` as delta-seconds or an HTTP date, capped at one hour.
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    let value = response.headers().get(RETRY_AFTER)?.to_str().ok()?;
+    parse_retry_after(value, SystemTime::now())
+}
+
+fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    let wait = if let Ok(seconds) = value.parse::<u64>() {
+        Duration::from_secs(seconds)
+    } else {
+        let at = httpdate::parse_http_date(value).ok()?;
+        at.duration_since(now).ok()?
+    };
+    if wait.is_zero() {
+        return None;
+    }
+    Some(wait.min(MAX_RATE_LIMIT_WAIT))
 }
 
 /// Waits until there is demand (`wanted`), or until there is none.

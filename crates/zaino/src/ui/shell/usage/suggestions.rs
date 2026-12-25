@@ -11,15 +11,47 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div,
 };
 
-#[derive(Clone, PartialEq, Eq)]
+/// A Usage window reset time in Unix epoch seconds.
+///
+/// A limit signal can report a relative delay that rounds differently each time,
+/// so reset times within one minute describe the same window.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::ui::shell) struct ResetTime(u64);
+
+impl ResetTime {
+    const SAME_WINDOW_TOLERANCE_SECONDS: u64 = 60;
+
+    fn same_window(self, other: Self) -> bool {
+        self.0.abs_diff(other.0) <= Self::SAME_WINDOW_TOLERANCE_SECONDS
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(in crate::ui::shell) struct NoticeKey {
     lineup: String,
     harness: HarnessKind,
     window: Option<String>,
-    reset: Option<u64>,
+    reset: Option<ResetTime>,
     limited: bool,
     returning: bool,
 }
+
+impl PartialEq for NoticeKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.lineup == other.lineup
+            && self.harness == other.harness
+            && self.window == other.window
+            && match (self.reset, other.reset) {
+                (Some(left), Some(right)) => left.same_window(right),
+                (None, None) => true,
+                _ => false,
+            }
+            && self.limited == other.limited
+            && self.returning == other.returning
+    }
+}
+
+impl Eq for NoticeKey {}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Notice {
@@ -242,7 +274,8 @@ impl UsageView {
                 window: window.map(|window| window.id.clone()),
                 reset: entry
                     .resets_at_epoch_seconds
-                    .or_else(|| window.and_then(|window| window.resets_at_epoch_seconds)),
+                    .or_else(|| window.and_then(|window| window.resets_at_epoch_seconds))
+                    .map(ResetTime),
                 limited,
                 returning: false,
             };
@@ -267,7 +300,7 @@ impl UsageView {
         let entry = self.snapshot(last.from.harness)?;
         let observed = entry.observed_at_epoch_ms?;
         let reset = last.from.reset?;
-        if observed / 1000 < reset || entry.status != UsageStatus::Available {
+        if observed / 1000 < reset.0 || entry.status != UsageStatus::Available {
             return None;
         }
         if let Some(window) = &last.from.window {
@@ -418,5 +451,30 @@ impl ZainoShell {
             target,
             sequence,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(reset: u64, returning: bool) -> NoticeKey {
+        NoticeKey {
+            lineup: "day".into(),
+            harness: HarnessKind::DEFAULT,
+            window: Some("five_hour".into()),
+            reset: Some(ResetTime(reset)),
+            limited: false,
+            returning,
+        }
+    }
+
+    #[test]
+    fn reset_window_tolerance_is_sixty_seconds_and_shared_by_return_offers() {
+        assert!(ResetTime(100).same_window(ResetTime(160)));
+        assert!(!ResetTime(100).same_window(ResetTime(161)));
+        assert_eq!(key(100, false), key(160, false));
+        assert_eq!(key(100, true), key(160, true));
+        assert_ne!(key(100, false), key(100, true));
     }
 }

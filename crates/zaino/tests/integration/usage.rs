@@ -115,6 +115,16 @@ fn fixture(harness: HarnessKind, five_hour: f64, week: f64, observed: u64) -> Us
     }
 }
 
+fn with_reset(mut usage: UsageGetResult, reset: u64) -> UsageGetResult {
+    for snapshot in usage.harnesses.values_mut() {
+        snapshot.resets_at_epoch_seconds = Some(reset);
+        for window in &mut snapshot.windows {
+            window.resets_at_epoch_seconds = Some(reset);
+        }
+    }
+    usage
+}
+
 #[gpui::test]
 async fn unknown_usage_appears_in_sidebar_and_opens_lineups(app: &mut TestAppContext) {
     let rt = runtime();
@@ -281,6 +291,70 @@ async fn threshold_toast_waits_for_confirmation(app: &mut TestAppContext) {
             .as_deref(),
         Some("day")
     );
+}
+
+#[gpui::test]
+async fn dismissed_notice_ignores_small_reset_changes(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = switching_client();
+    client.set_usage(fixture(HarnessKind::Claude, 75.0, 1.0, RESET - 100));
+    let mut view = start(app, &rt, &client).await;
+    let view = &mut view;
+    wait_for(view, &rt, "missing threshold toast", |view| {
+        view.drawn_bounds("suggestion-dismiss").is_some()
+    });
+    click(view, "suggestion-dismiss");
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds("suggestion-switch").is_none());
+
+    client.set_usage(with_reset(
+        fixture(HarnessKind::Claude, 76.0, 1.0, RESET - 100),
+        RESET + 5,
+    ));
+    wait_for(view, &rt, "shifted reset reading did not load", |view| {
+        view.drawn_bounds("usage-sidebar-claude-76%").is_some()
+    });
+    assert!(view.drawn_bounds("suggestion-switch").is_none());
+
+    client.set_usage(with_reset(
+        fixture(HarnessKind::Claude, 77.0, 1.0, RESET - 100),
+        RESET + 3600,
+    ));
+    wait_for(view, &rt, "missing later-window toast", |view| {
+        view.drawn_bounds("suggestion-switch").is_some()
+    });
+}
+
+#[gpui::test]
+async fn dismissed_notice_tolerance_does_not_accumulate(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = switching_client();
+    client.set_usage(fixture(HarnessKind::Claude, 75.0, 1.0, RESET - 100));
+    let mut view = start(app, &rt, &client).await;
+    let view = &mut view;
+    wait_for(view, &rt, "missing threshold toast", |view| {
+        view.drawn_bounds("suggestion-dismiss").is_some()
+    });
+    click(view, "suggestion-dismiss");
+    view.run_until_parked_with_frame();
+    for (used, reset) in [(76.0, RESET + 5), (77.0, RESET + 50)] {
+        client.set_usage(with_reset(
+            fixture(HarnessKind::Claude, used, 1.0, RESET - 100),
+            reset,
+        ));
+        let selector: &'static str = format!("usage-sidebar-claude-{used:.0}%").leak();
+        wait_for(view, &rt, "shifted reset reading did not load", |view| {
+            view.drawn_bounds(selector).is_some()
+        });
+        assert!(view.drawn_bounds("suggestion-switch").is_none());
+    }
+    client.set_usage(with_reset(
+        fixture(HarnessKind::Claude, 78.0, 1.0, RESET - 100),
+        RESET + 61,
+    ));
+    wait_for(view, &rt, "missing later-window toast", |view| {
+        view.drawn_bounds("suggestion-switch").is_some()
+    });
 }
 
 #[gpui::test]

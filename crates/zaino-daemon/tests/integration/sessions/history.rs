@@ -7,8 +7,8 @@ use anyhow::Context as _;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zaino_protocol::{
-    METHOD_SESSION_ARCHIVE, METHOD_SESSION_CREATE, METHOD_SESSION_LIST, METHOD_SESSION_PROMPT,
-    METHOD_SESSION_SUBSCRIBE, METHOD_WORKSPACE_ADD,
+    METHOD_SESSION_ARCHIVE, METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST,
+    METHOD_SESSION_PROMPT, METHOD_SESSION_SUBSCRIBE, METHOD_WORKSPACE_ADD,
 };
 
 use super::{
@@ -921,6 +921,152 @@ async fn oversized_stored_identifier_returns_error_without_mutating_id() -> anyh
         "unexpected error: {message}"
     );
     assert_eq!(fs::read_to_string(&log_path)?, log);
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_session_dto_get_and_list_fit_frame_limit() -> anyhow::Result<()> {
+    let (daemon, ids) = finished_sessions(2).await?;
+    let (big_id, normal_id) = (ids[0].clone(), ids[1].clone());
+    let big_meta_path = dir(&daemon, &big_id).join("meta.json");
+    let big_log_path = dir(&daemon, &big_id).join("events.jsonl");
+    let normal_meta_path = dir(&daemon, &normal_id).join("meta.json");
+    let tmp = daemon.tmp;
+    daemon.handle.shutdown().await;
+
+    let mut big_meta: Value = serde_json::from_str(&fs::read_to_string(&big_meta_path)?)?;
+    let expected_ws = big_meta["dto"]["workspace_id"].clone();
+    let expected_harness = big_meta["dto"]["harness"].clone();
+    let expected_role = big_meta["dto"]["role"].clone();
+    let expected_lineup = big_meta["dto"]["lineup_id"].clone();
+    big_meta["dto"]["title"] = json!("T".repeat(1_100_000));
+    big_meta["dto"]["error"] = json!("E".repeat(10_000));
+    big_meta["dto"]["read_only_reason"] = json!("R".repeat(10_000));
+    big_meta["dto"]["model"] = json!({
+        "current_id": "model-keep",
+        "available": (0..100).map(|i| json!({
+            "id": if i == 99 { "model-keep".to_owned() } else { format!("model-{i}") },
+            "name": "N".repeat(200),
+            "description": "D".repeat(200),
+        })).collect::<Vec<_>>(),
+    });
+    big_meta["dto"]["mode"] = json!({
+        "current_id": "mode-keep",
+        "available": (0..50).map(|i| json!({
+            "id": if i == 49 { "mode-keep".to_owned() } else { format!("mode-{i}") },
+            "name": "M".repeat(200),
+        })).collect::<Vec<_>>(),
+    });
+    let big_meta_bytes = serde_json::to_vec(&big_meta)?;
+    fs::write(&big_meta_path, &big_meta_bytes)?;
+    let big_log_bytes = fs::read(&big_log_path)?;
+
+    let mut normal_meta: Value = serde_json::from_str(&fs::read_to_string(&normal_meta_path)?)?;
+    normal_meta["dto"]["title"] = json!("normal session title");
+    fs::write(&normal_meta_path, serde_json::to_vec(&normal_meta)?)?;
+
+    let (daemon, mut ws) = restarted(tmp).await?;
+    let got = send_rpc(
+        &mut ws,
+        10,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": big_id})),
+    )
+    .await?;
+    assert!(got["error"].is_null(), "session.get failed: {got}");
+    let got_session = &got["result"]["session"];
+    assert_eq!(got_session["id"], big_id);
+    assert_eq!(got_session["workspace_id"], expected_ws);
+    assert_eq!(got_session["harness"], expected_harness);
+    assert_eq!(got_session["role"], expected_role);
+    assert_eq!(got_session["lineup_id"], expected_lineup);
+    assert_eq!(got_session["model"]["current_id"], "model-keep");
+    assert_eq!(got_session["mode"]["current_id"], "mode-keep");
+    assert!(
+        got_session["title"]
+            .as_str()
+            .is_some_and(|t| t.contains("[truncated]")),
+        "expected truncated title in session.get: {got_session}"
+    );
+    assert!(serde_json::to_vec(&got)?.len() <= zaino_protocol::MAX_FRAME_SIZE_BYTES);
+
+    let listed = send_rpc(&mut ws, 11, METHOD_SESSION_LIST, Some(json!({}))).await?;
+    assert!(listed["error"].is_null(), "session.list failed: {listed}");
+    assert!(serde_json::to_vec(&listed)?.len() <= zaino_protocol::MAX_FRAME_SIZE_BYTES);
+    let sessions = listed["result"]["sessions"]
+        .as_array()
+        .context("sessions")?;
+    assert_eq!(sessions.len(), 2);
+    let big_wire = sessions
+        .iter()
+        .find(|s| s["id"] == big_id.as_str())
+        .context("missing big session")?;
+    let normal_wire = sessions
+        .iter()
+        .find(|s| s["id"] == normal_id.as_str())
+        .context("missing normal session")?;
+    assert_eq!(big_wire["workspace_id"], expected_ws);
+    assert_eq!(big_wire["harness"], expected_harness);
+    assert_eq!(big_wire["role"], expected_role);
+    assert_eq!(big_wire["lineup_id"], expected_lineup);
+    assert_eq!(big_wire["model"]["current_id"], "model-keep");
+    assert_eq!(big_wire["mode"]["current_id"], "mode-keep");
+    assert!(
+        big_wire["title"]
+            .as_str()
+            .is_some_and(|t| t.contains("[truncated]"))
+    );
+    assert_eq!(normal_wire["title"], "normal session title");
+
+    // On-disk metadata and history remain unchanged.
+    assert_eq!(fs::read(&big_meta_path)?, big_meta_bytes);
+    assert_eq!(fs::read(&big_log_path)?, big_log_bytes);
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_list_many_records_with_large_titles_fits_frame_limit() -> anyhow::Result<()> {
+    let (daemon, ids) = finished_sessions(1).await?;
+    let base_id = ids[0].clone();
+    let sessions_root = daemon.tmp.path().join("data/sessions");
+    let template_meta_bytes = fs::read_to_string(sessions_root.join(&base_id).join("meta.json"))?;
+    let tmp = daemon.tmp;
+    daemon.handle.shutdown().await;
+
+    let count = 1_200_usize;
+    let template: Value = serde_json::from_str(&template_meta_bytes)?;
+    let big_title = "T".repeat(1_100);
+    let mut updated_base = template.clone();
+    updated_base["dto"]["title"] = json!(big_title);
+    fs::write(
+        sessions_root.join(&base_id).join("meta.json"),
+        serde_json::to_vec(&updated_base)?,
+    )?;
+    for i in 2..=count {
+        let id = format!("sess-{i}");
+        let sdir = sessions_root.join(&id);
+        fs::create_dir_all(&sdir)?;
+        let mut meta = template.clone();
+        meta["dto"]["id"] = json!(id);
+        meta["dto"]["title"] = json!(big_title);
+        fs::write(sdir.join("meta.json"), serde_json::to_vec(&meta)?)?;
+    }
+
+    let (daemon, mut ws) = restarted(tmp).await?;
+    let listed = send_rpc(&mut ws, 20, METHOD_SESSION_LIST, Some(json!({}))).await?;
+    assert!(listed["error"].is_null(), "session.list failed: {listed}");
+    assert!(serde_json::to_vec(&listed)?.len() <= zaino_protocol::MAX_FRAME_SIZE_BYTES);
+    let sessions = listed["result"]["sessions"]
+        .as_array()
+        .context("sessions")?;
+    assert_eq!(sessions.len(), count);
+    assert!(
+        sessions
+            .iter()
+            .all(|s| { s["id"].as_str().is_some_and(|id| id.starts_with("sess-")) })
+    );
     daemon.handle.shutdown().await;
     Ok(())
 }

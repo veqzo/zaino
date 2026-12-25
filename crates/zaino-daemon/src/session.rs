@@ -2843,6 +2843,102 @@ fn truncate_selection_for_wire(selection: &mut zaino_protocol::SessionSelection,
     }
 }
 
+pub(crate) const SESSION_WIRE_BUDGET: usize =
+    MAX_FRAME_SIZE_BYTES.saturating_sub(FRAME_ENVELOPE_MARGIN);
+
+/// Shortens display fields of a [`SessionDto`] copy so it fits within `max_bytes`.
+///
+/// Identifiers and values the Client sends back (`id`, `workspace_id`, `harness`,
+/// `lineup_id`, `role`, `state`, `read_only`, `archived`, `policy_rules_unenforced`,
+/// `latest_seq`, timestamps, selection `current_id` and option `id`) are never modified.
+pub(crate) fn bound_session_for_wire(session: &mut SessionDto, max_bytes: usize) {
+    let fits = |s: &SessionDto| encoded_len(s).is_some_and(|n| n <= max_bytes);
+    if fits(session) {
+        return;
+    }
+    let field_cap = (max_bytes / 8).clamp(32, 256);
+    if let Some(err) = session.error.as_mut() {
+        truncate_string_to_json_budget(err, field_cap);
+    }
+    if let Some(reason) = session.read_only_reason.as_mut() {
+        truncate_string_to_json_budget(reason, field_cap);
+    }
+    if let Some(title) = session.title.as_mut() {
+        truncate_string_to_json_budget(title, field_cap);
+    }
+    if let Some(progress) = session.progress.as_mut() {
+        truncate_progress_for_wire(progress, field_cap * 4);
+    }
+    if let Some(model) = session.model.as_mut() {
+        truncate_selection_for_wire(model, field_cap * 4);
+    }
+    if let Some(mode) = session.mode.as_mut() {
+        truncate_selection_for_wire(mode, field_cap * 4);
+    }
+    if fits(session) {
+        return;
+    }
+    session.progress = None;
+    session.model = None;
+    session.mode = None;
+    if fits(session) {
+        return;
+    }
+    let marker = WIRE_TRUNCATED_MARKER.trim_start();
+    for field in [
+        session.error.as_mut(),
+        session.read_only_reason.as_mut(),
+        session.title.as_mut(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if field.len() > marker.len() {
+            marker.clone_into(field);
+        }
+    }
+    if fits(session) {
+        return;
+    }
+    session.error = None;
+    session.read_only_reason = None;
+    session.title = None;
+}
+
+/// Bounds a list of [`SessionDto`] wire copies to fit within `max_bytes`.
+///
+/// Records smaller than their fair share are left untouched unless the total
+/// still exceeds `max_bytes`. Session entries are never dropped.
+pub(crate) fn bound_sessions_for_wire(sessions: &mut [SessionDto], max_bytes: usize) {
+    let total_bytes = |items: &[SessionDto]| -> usize {
+        if items.is_empty() {
+            return 2;
+        }
+        let body: usize = items
+            .iter()
+            .map(|s| encoded_len(s).unwrap_or(usize::MAX / 4))
+            .fold(0usize, usize::saturating_add);
+        body.saturating_add(2)
+            .saturating_add(items.len().saturating_sub(1))
+    };
+    if total_bytes(sessions) <= max_bytes {
+        return;
+    }
+    let overhead = 2usize.saturating_add(sessions.len().saturating_sub(1));
+    let per_session = max_bytes.saturating_sub(overhead) / sessions.len().max(1);
+    for session in sessions.iter_mut() {
+        if encoded_len(session).is_none_or(|n| n > per_session) {
+            bound_session_for_wire(session, per_session);
+        }
+    }
+    if total_bytes(sessions) <= max_bytes {
+        return;
+    }
+    for session in sessions.iter_mut() {
+        bound_session_for_wire(session, per_session);
+    }
+}
+
 fn bound_subscribe_base(
     session: &mut SessionDto,
     effective_config: &mut Option<zaino_protocol::SessionEffectiveConfig>,
@@ -2874,31 +2970,16 @@ fn bound_subscribe_base(
     if fits(session, effective_config) {
         return;
     }
-    let field_cap = 256;
-    if let Some(err) = session.error.as_mut() {
-        truncate_string_to_json_budget(err, field_cap);
-    }
-    if let Some(reason) = session.read_only_reason.as_mut() {
-        truncate_string_to_json_budget(reason, field_cap);
-    }
-    if let Some(title) = session.title.as_mut() {
-        truncate_string_to_json_budget(title, field_cap);
-    }
-    if let Some(progress) = session.progress.as_mut() {
-        truncate_progress_for_wire(progress, field_cap * 4);
-    }
-    if let Some(model) = session.model.as_mut() {
-        truncate_selection_for_wire(model, field_cap * 4);
-    }
-    if let Some(mode) = session.mode.as_mut() {
-        truncate_selection_for_wire(mode, field_cap * 4);
-    }
-    if fits(session, effective_config) {
-        return;
-    }
-    session.progress = None;
-    session.model = None;
-    session.mode = None;
+    let wrapper_bytes = encoded_len(&SessionSubscribeResult {
+        effective_config: effective_config.clone(),
+        session: session.clone(),
+        events: Vec::new(),
+        latest_seq,
+        has_more: true,
+    })
+    .unwrap_or(0)
+    .saturating_sub(encoded_len(session).unwrap_or(0));
+    bound_session_for_wire(session, max_base_bytes.saturating_sub(wrapper_bytes));
 }
 
 fn truncate_event_for_wire(envelope: &mut SessionEventEnvelope, max_bytes: usize) {

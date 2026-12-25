@@ -1887,7 +1887,10 @@ impl DaemonClient for MockDaemonClient {
                 session_id: session.id.clone(),
                 seq: session.latest_seq,
                 timestamp_ms: 0,
-                event: zaino_protocol::SessionEventKind::PromptSubmitted { text: params.text },
+                event: zaino_protocol::SessionEventKind::PromptSubmitted {
+                    text: params.text,
+                    prompt_id: params.prompt_id,
+                },
             };
             let session = session.clone();
             drop(guard);

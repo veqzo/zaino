@@ -241,6 +241,7 @@ impl ZainoShell {
                     session_id: created.session.id,
                     text: text.clone(),
                     paths: Vec::new(),
+                    prompt_id: None,
                 })
                 .await
                 .map_err(|e| format!("Session created. First message failed. {e}"))?;

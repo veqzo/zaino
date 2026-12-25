@@ -625,6 +625,7 @@ async fn one_streamed_chunk(app: &mut TestAppContext) {
         1,
         SessionEventKind::PromptSubmitted {
             text: "Hello".into(),
+            prompt_id: None,
         },
     );
     fixture.record(
@@ -1138,6 +1139,7 @@ async fn open_right_panel_skips_unrelated_stream_frames(app: &mut TestAppContext
         1,
         SessionEventKind::PromptSubmitted {
             text: "Hello".into(),
+            prompt_id: None,
         },
     );
     fixture.record(
@@ -2018,6 +2020,7 @@ async fn a_selection_drag_redraws_only_the_session_and_idles_without_frames(
             seq,
             SessionEventKind::PromptSubmitted {
                 text: format!("message {seq}"),
+                prompt_id: None,
             },
         );
     }

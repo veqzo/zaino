@@ -331,6 +331,16 @@ pub struct CancelRequestParams {
 /// Longest time the Daemon spends on one `session.create`. A Client waits longer.
 pub const SESSION_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Longest time the Daemon spends on one ACP handshake request (`initialize`,
+/// `session/new`, `session/load`, or restoring a stored selection).
+pub const ACP_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Worst-case ACP handshake time for a full Session resume (`initialize`,
+/// `session/load`, and restoring both model and mode). A Client waiting on
+/// `session.prompt` adds headroom above this limit.
+pub const SESSION_RESUME_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(ACP_HANDSHAKE_TIMEOUT.as_secs() * 4);
+
 /// Interval between Daemon WebSocket heartbeat pings.
 pub const WS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 

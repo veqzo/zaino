@@ -31,12 +31,13 @@ pub use completion::*;
 pub use diff::*;
 pub use harness_kind::HarnessKind;
 pub use jsonrpc::{
-    CancelRequestParams, DOMAIN_ERROR, INCOMPATIBLE_VERSION, INTERNAL_ERROR, INVALID_PARAMS,
-    INVALID_REQUEST, ImportFileErrorData, JSONRPC_VERSION, JsonRpcError, JsonRpcNotification,
-    JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES, METHOD_NOT_FOUND, METHOD_REQUEST_CANCEL,
-    MatchingWorkspaceRef, NOT_INITIALIZED, PARSE_ERROR, RequestId, SESSION_START_TIMEOUT,
-    SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE, SyncConflictErrorData, SyncRemoteUnreachableErrorData,
-    WS_PING_INTERVAL, WS_READ_TIMEOUT, WorkspaceAddErrorData,
+    ACP_HANDSHAKE_TIMEOUT, CancelRequestParams, DOMAIN_ERROR, INCOMPATIBLE_VERSION, INTERNAL_ERROR,
+    INVALID_PARAMS, INVALID_REQUEST, ImportFileErrorData, JSONRPC_VERSION, JsonRpcError,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES, METHOD_NOT_FOUND,
+    METHOD_REQUEST_CANCEL, MatchingWorkspaceRef, NOT_INITIALIZED, PARSE_ERROR, RequestId,
+    SESSION_RESUME_TIMEOUT, SESSION_START_TIMEOUT, SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE,
+    SyncConflictErrorData, SyncRemoteUnreachableErrorData, WS_PING_INTERVAL, WS_READ_TIMEOUT,
+    WorkspaceAddErrorData,
 };
 pub use lineup::{
     LineupActivateParams, LineupAssignmentDto, LineupDto, LineupListResult, METHOD_LINEUP_ACTIVATE,
@@ -66,7 +67,7 @@ pub use methods::{
     PackagesAddResult, PackagesChangedNotification, PackagesCheckUpdatesResult,
     PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams,
     PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult, PendingApproval,
-    PermissionDecision, PermissionOptionDto, SessionArchiveParams, SessionArchiveResult,
+    PermissionDecision, PermissionOptionDto, PromptId, SessionArchiveParams, SessionArchiveResult,
     SessionCancelParams, SessionCancelResult, SessionCreateParams, SessionCreateResult, SessionDto,
     SessionEffectiveConfig, SessionEventEnvelope, SessionEventKind, SessionGetParams,
     SessionGetResult, SessionListParams, SessionListResult, SessionPermissionParams,

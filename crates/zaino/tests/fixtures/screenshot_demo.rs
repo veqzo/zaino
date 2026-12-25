@@ -73,6 +73,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
             0,
             SessionEventKind::PromptSubmitted {
                 text: PROMPT.into(),
+                prompt_id: None,
             },
         ),
         (
@@ -157,6 +158,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
     for (seq, event) in (1..).zip([
         SessionEventKind::PromptSubmitted {
             text: "Prevent duplicate OAuth refreshes when the token expires.".into(),
+            prompt_id: None,
         },
         SessionEventKind::AgentMessageChunk {
             text: "I added a single-flight mutex and started sub-agents to check the callers."

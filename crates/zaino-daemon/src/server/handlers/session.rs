@@ -76,6 +76,13 @@ pub(super) async fn handle_session_prompt(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SessionPromptParams = parse_required_params(params)?;
+    if parsed
+        .prompt_id
+        .as_ref()
+        .is_some_and(|id| id.as_str().trim().is_empty())
+    {
+        return Err(JsonRpcError::invalid_params("prompt_id must not be empty"));
+    }
     let mut end = 0;
     for selected in &parsed.paths {
         if selected.start < end
@@ -127,7 +134,7 @@ pub(super) async fn handle_session_prompt(
     };
     let session = state
         .sessions
-        .prompt(&parsed.session_id, parsed.text, resources)
+        .prompt(&parsed.session_id, parsed.text, resources, parsed.prompt_id)
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
     to_json(&SessionPromptResult { session })

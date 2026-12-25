@@ -468,6 +468,7 @@ fn lineups(client: &MockDaemonClient) {
 fn model_mode_event() -> SessionEventKind {
     let selection = |current: &str, options: &[&str]| SessionSelection {
         current_id: current.into(),
+        current_name: Some(current.into()),
         available: options
             .iter()
             .map(|name| SessionSelectionOption {

@@ -347,6 +347,13 @@ impl SessionRecord {
                     .into_iter()
                     .flatten()
                 {
+                    if selection.current_name.is_none() {
+                        selection.current_name = selection
+                            .available
+                            .iter()
+                            .find(|option| option.id == selection.current_id)
+                            .map(|option| option.name.clone());
+                    }
                     selection.available.clear();
                 }
                 break;

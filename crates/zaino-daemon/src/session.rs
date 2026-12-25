@@ -2350,9 +2350,15 @@ fn update_selection(
     }
     if let Some(selection) = selection {
         id.clone_into(&mut selection.current_id);
+        selection.current_name = selection
+            .available
+            .iter()
+            .find(|option| option.id == id)
+            .map(|option| option.name.clone());
     } else {
         *selection = Some(SessionSelection {
             current_id: id.to_owned(),
+            current_name: None,
             available: Vec::new(),
         });
     }
@@ -2802,6 +2808,9 @@ fn truncate_selection_for_wire(selection: &mut zaino_protocol::SessionSelection,
     if encoded_len(selection).is_some_and(|n| n <= max_bytes) {
         return;
     }
+    if let Some(name) = selection.current_name.as_mut() {
+        truncate_string_to_json_budget(name, field_cap);
+    }
     for opt in &mut selection.available {
         opt.description = None;
         truncate_string_to_json_budget(&mut opt.name, field_cap);
@@ -2831,6 +2840,9 @@ fn truncate_selection_for_wire(selection: &mut zaino_protocol::SessionSelection,
                 selection.available.clear();
             }
         }
+    }
+    if selection.available.is_empty() && encoded_len(selection).is_none_or(|n| n > max_bytes) {
+        selection.current_name = None;
     }
     if let Some(last) = selection.available.last_mut() {
         let prev = last.description.take();
@@ -3282,6 +3294,7 @@ mod tests {
     fn selection_truncation_keeps_ids_and_respects_budget() {
         let mut selection = zaino_protocol::SessionSelection {
             current_id: "model-99".to_owned(),
+            current_name: Some("Model 99".to_owned()),
             available: (0..100)
                 .map(|i| zaino_protocol::SessionSelectionOption {
                     id: format!("model-{i}"),
@@ -3296,6 +3309,62 @@ mod tests {
         assert_eq!(selection.current_id, "model-99");
         assert!(selection.available.iter().any(|opt| opt.id == "model-99"));
         assert!(selection.available.iter().all(|opt| !opt.id.is_empty()));
+    }
+
+    #[test]
+    fn selection_truncation_bounds_oversized_current_name_without_options() {
+        let mut selection = zaino_protocol::SessionSelection {
+            current_id: "haiku".to_owned(),
+            current_name: Some("H".repeat(2000)),
+            available: Vec::new(),
+        };
+        let max_bytes = 120;
+        truncate_selection_for_wire(&mut selection, max_bytes);
+        assert!(encoded_len(&selection).expect("encode") <= max_bytes);
+        assert_eq!(selection.current_id, "haiku");
+        assert!(
+            selection
+                .current_name
+                .as_deref()
+                .is_some_and(|name| name.len() < 120 && name.contains("[truncated]"))
+        );
+
+        let tight_bytes = 42;
+        truncate_selection_for_wire(&mut selection, tight_bytes);
+        assert!(encoded_len(&selection).expect("encode") <= tight_bytes);
+        assert_eq!(selection.current_id, "haiku");
+        assert_eq!(selection.current_name, None);
+    }
+
+    #[test]
+    fn update_selection_drops_stale_current_name_when_new_id_has_no_name() {
+        let (mut record, notifications, _tmp) = test_session_record();
+        record.dto.model = Some(zaino_protocol::SessionSelection {
+            current_id: "haiku".to_owned(),
+            current_name: Some("Haiku 5.5".to_owned()),
+            available: vec![
+                zaino_protocol::SessionSelectionOption {
+                    id: "haiku".to_owned(),
+                    name: "Haiku 5.5".to_owned(),
+                    description: None,
+                },
+                zaino_protocol::SessionSelectionOption {
+                    id: "sonnet".to_owned(),
+                    name: "Sonnet 4.5".to_owned(),
+                    description: None,
+                },
+            ],
+        });
+
+        update_selection(&mut record, &notifications, SelectionKind::Model, "sonnet");
+        let model = record.dto.model.as_ref().expect("model");
+        assert_eq!(model.current_id, "sonnet");
+        assert_eq!(model.current_name.as_deref(), Some("Sonnet 4.5"));
+
+        update_selection(&mut record, &notifications, SelectionKind::Model, "unknown");
+        let model = record.dto.model.as_ref().expect("model");
+        assert_eq!(model.current_id, "unknown");
+        assert_eq!(model.current_name, None);
     }
 
     #[test]
@@ -3523,6 +3592,7 @@ mod tests {
     ) -> zaino_protocol::SessionSelection {
         zaino_protocol::SessionSelection {
             current_id: current_id.to_owned(),
+            current_name: (count > 0).then(|| format!("Option 0 {}", "N".repeat(20))),
             available: (0..count)
                 .map(|i| {
                     let id = if i == 0 {
@@ -3570,6 +3640,7 @@ mod tests {
         base.progress = None;
         base.model = Some(zaino_protocol::SessionSelection {
             current_id: "model-keep".to_owned(),
+            current_name: Some("Option 0".to_owned()),
             available: vec![zaino_protocol::SessionSelectionOption {
                 id: "model-keep".to_owned(),
                 name: "Option 0".to_owned(),
@@ -3578,6 +3649,7 @@ mod tests {
         });
         base.mode = Some(zaino_protocol::SessionSelection {
             current_id: "mode-keep".to_owned(),
+            current_name: Some("Option 0".to_owned()),
             available: vec![zaino_protocol::SessionSelectionOption {
                 id: "mode-keep".to_owned(),
                 name: "Option 0".to_owned(),
@@ -3605,6 +3677,7 @@ mod tests {
         let mut empty_model = test_session_dto("sess-1");
         empty_model.model = Some(zaino_protocol::SessionSelection {
             current_id: "model-only".to_owned(),
+            current_name: None,
             available: Vec::new(),
         });
         let tight_max = encoded_len(&empty_model).expect("encode") + 4;

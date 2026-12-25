@@ -667,12 +667,22 @@ impl ZainoShell {
         .detach();
     }
 
+    fn selection_display_name(selection: &SessionSelection) -> &str {
+        selection
+            .available
+            .iter()
+            .find(|option| option.id == selection.current_id)
+            .map(|option| option.name.as_str())
+            .or_else(|| selection.current_name.as_deref().filter(|n| !n.is_empty()))
+            .unwrap_or(selection.current_id.as_str())
+    }
+
     fn render_stored_selection(
         control: SelectionControl,
         selection: &SessionSelection,
     ) -> gpui::Stateful<Div> {
         let label = control.label();
-        let text = format!("{} ▾", selection.current_id);
+        let text = format!("{} ▾", Self::selection_display_name(selection));
         let arrow = (text.len() - "▾".len())..text.len();
         let highlight = gpui::HighlightStyle {
             color: Some(colors::TRANSPARENT.to_hsla()),
@@ -710,11 +720,7 @@ impl ZainoShell {
         let menu = (session_id.to_owned(), control);
         let open = self.workspace_shell.selection_menu.as_ref() == Some(&menu);
         let label = control.label();
-        let current = selection
-            .available
-            .iter()
-            .find(|option| option.id == selection.current_id)
-            .map_or(selection.current_id.as_str(), |option| option.name.as_str());
+        let current = Self::selection_display_name(selection);
         let current_selector = format!("session-current-{label}-{}", selection.current_id);
         let trigger = shared_button(label, Button::Quiet, true, window, cx)
             .debug_selector(move || format!("session-select-{label}"))

@@ -1059,6 +1059,9 @@ pub struct SessionSelectionOption {
 pub struct SessionSelection {
     /// Current Harness-assigned choice identifier.
     pub current_id: String,
+    /// Display name of `current_id`, retained when `available` is cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_name: Option<String>,
     /// An empty list means the Client should hide the switch control.
     pub available: Vec<SessionSelectionOption>,
 }

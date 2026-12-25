@@ -1785,6 +1785,7 @@ impl DaemonClient for MockDaemonClient {
                     .model
                     .map(|current_id| zaino_protocol::SessionSelection {
                         current_id,
+                        current_name: None,
                         available: Vec::new(),
                     }),
                 role: params.role,

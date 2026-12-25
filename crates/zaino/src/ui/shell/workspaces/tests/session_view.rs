@@ -3647,6 +3647,7 @@ async fn composer_switches_live_advertised_model_and_mode(app: &mut TestAppConte
     fn choices(current: &str, other: &str) -> SessionSelection {
         SessionSelection {
             current_id: current.into(),
+            current_name: Some(current.into()),
             available: [current, other]
                 .into_iter()
                 .map(|id| SessionSelectionOption {
@@ -3706,16 +3707,41 @@ async fn composer_shows_stored_model_and_mode_until_the_harness_list_arrives(
     assert!(fixture.view.drawn_bounds("session-stored-Model").is_none());
     assert!(fixture.view.drawn_bounds("session-stored-Mode").is_none());
 
-    // A restarted Daemon has the stored values but an empty list.
+    // A restarted Daemon has the stored values and names, with an empty list.
+    let model_selection = zaino_protocol::SessionSelection {
+        current_id: "fast".into(),
+        current_name: Some("Fast 5.5".into()),
+        available: Vec::new(),
+    };
+    let mode_entry = zaino_protocol::SessionSelection {
+        current_id: "plan".into(),
+        current_name: Some("Plan mode".into()),
+        available: Vec::new(),
+    };
+    assert_eq!(
+        ZainoShell::selection_display_name(&model_selection),
+        "Fast 5.5"
+    );
+    assert_eq!(ZainoShell::selection_display_name(&mode_entry), "Plan mode");
+    assert_eq!(
+        ZainoShell::selection_display_name(&zaino_protocol::SessionSelection {
+            current_id: "haiku".into(),
+            current_name: None,
+            available: Vec::new(),
+        }),
+        "haiku"
+    );
+    assert_eq!(
+        ZainoShell::selection_display_name(&zaino_protocol::SessionSelection {
+            current_id: "haiku".into(),
+            current_name: Some(String::new()),
+            available: Vec::new(),
+        }),
+        "haiku"
+    );
     let stored = SessionEventKind::ModelModeChanged {
-        model: Some(zaino_protocol::SessionSelection {
-            current_id: "fast".into(),
-            available: Vec::new(),
-        }),
-        mode: Some(zaino_protocol::SessionSelection {
-            current_id: "plan".into(),
-            available: Vec::new(),
-        }),
+        model: Some(model_selection),
+        mode: Some(mode_entry),
     };
     fixture.client.record_session_event(SessionEventEnvelope {
         session_id: fixture.session_id.clone(),
@@ -3763,11 +3789,11 @@ async fn composer_shows_stored_model_and_mode_until_the_harness_list_arrives(
     let live = SessionEventKind::ModelModeChanged {
         model: Some(live_selection(
             "fast",
-            &[("fast", "fast"), ("balanced", "balanced")],
+            &[("fast", "Fast 5.5"), ("balanced", "balanced")],
         )),
         mode: Some(live_selection(
             "plan",
-            &[("plan", "plan"), ("build", "build")],
+            &[("plan", "Plan mode"), ("build", "build")],
         )),
     };
     fixture.client.record_session_event(SessionEventEnvelope {
@@ -6105,6 +6131,10 @@ async fn pixel_wave_runs_one_pass_for_1_1_seconds(app: &mut TestAppContext) {
 fn live_selection(current: &str, options: &[(&str, &str)]) -> zaino_protocol::SessionSelection {
     zaino_protocol::SessionSelection {
         current_id: current.into(),
+        current_name: options
+            .iter()
+            .find(|(id, _)| *id == current)
+            .map(|(_, name)| (*name).into()),
         available: options
             .iter()
             .map(|(id, name)| zaino_protocol::SessionSelectionOption {

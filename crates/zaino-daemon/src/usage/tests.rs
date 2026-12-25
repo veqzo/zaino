@@ -968,3 +968,52 @@ fn retry_after_parses_seconds_dates_and_caps() {
     let past = now - Duration::from_secs(30);
     assert_eq!(parse_retry_after(&httpdate::fmt_http_date(past), now), None);
 }
+
+#[tokio::test]
+async fn late_rate_limit_from_older_pass_does_not_change_backoff() {
+    tokio::time::pause();
+    let now = Instant::now();
+    let mut backoff = Backoff::default();
+    let mut rate_limited_until = None;
+    let mut next_read = None;
+
+    // Pass 1 hits a 429; pass 2 succeeds and resets the backoff.
+    assert!(backoff.record(1, None, now).is_some());
+    backoff.reset(2);
+
+    // A late account 429 from pass 1 must not start a new backoff.
+    apply_account_outcome(
+        1,
+        &Fetch::RateLimited(Some(Duration::from_secs(30))),
+        &mut backoff,
+        &mut rate_limited_until,
+        &mut next_read,
+    );
+    assert_eq!(backoff.strikes, 0);
+    assert!(rate_limited_until.is_none());
+    assert!(next_read.is_none());
+
+    // A current account-only 429 from pass 2 still counts as strike 1 (#358).
+    apply_account_outcome(
+        2,
+        &Fetch::RateLimited(None),
+        &mut backoff,
+        &mut rate_limited_until,
+        &mut next_read,
+    );
+    assert_eq!(backoff.strikes, 1);
+    assert_eq!(rate_limited_until, Some(now + Duration::from_mins(5)));
+    assert_eq!(next_read, Some(now + Duration::from_mins(5)));
+
+    // A late account 429 from pass 1 arriving after pass 2's strike must not bump strikes.
+    apply_account_outcome(
+        1,
+        &Fetch::RateLimited(Some(Duration::from_mins(30))),
+        &mut backoff,
+        &mut rate_limited_until,
+        &mut next_read,
+    );
+    assert_eq!(backoff.strikes, 1);
+    assert_eq!(rate_limited_until, Some(now + Duration::from_mins(5)));
+    assert_eq!(next_read, Some(now + Duration::from_mins(5)));
+}

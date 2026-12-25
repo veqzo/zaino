@@ -224,20 +224,45 @@ async fn lineups_manual_refresh_displays_agy_windows(app: &mut TestAppContext) {
 }
 
 fn lineup(id: &str, harness: HarnessKind) -> LineupDto {
+    lineup_with_roles(id, &[("Default", harness)], None)
+}
+
+fn lineup_with_roles(id: &str, roles: &[(&str, HarnessKind)], fallback: Option<&str>) -> LineupDto {
     LineupDto {
         id: id.into(),
         name: id.into(),
         description: String::new(),
-        roles: BTreeMap::from([(
-            "Default".into(),
-            LineupAssignmentDto {
-                harness: harness.as_str().into(),
-                model: None,
-            },
-        )]),
-        fallback: None,
+        fallback: fallback.map(str::to_owned),
         thresholds: BTreeMap::new(),
+        roles: roles
+            .iter()
+            .map(|(role, harness)| {
+                (
+                    (*role).into(),
+                    LineupAssignmentDto {
+                        harness: (*harness).as_str().into(),
+                        model: None,
+                    },
+                )
+            })
+            .collect(),
     }
+}
+
+fn multi_usage(entries: Vec<(HarnessKind, UsageSnapshot)>) -> UsageGetResult {
+    UsageGetResult {
+        harnesses: entries
+            .into_iter()
+            .map(|(harness, snapshot)| (harness.as_str().to_owned(), snapshot))
+            .collect(),
+    }
+}
+
+fn snapshot(status: UsageStatus, used: f64) -> UsageSnapshot {
+    let mut usage = fixture(HarnessKind::Claude, used, 1.0, RESET - 100);
+    let mut snapshot = usage.harnesses.remove("claude").expect("fake usage");
+    snapshot.status = status;
+    snapshot
 }
 
 fn switching_client() -> Arc<MockDaemonClient> {
@@ -521,6 +546,244 @@ fn notice_open(view: &mut VisualTestContext) -> bool {
 fn notice_closed(view: &mut VisualTestContext) -> bool {
     settle_notice(view);
     view.drawn_bounds("usage-notice").is_none()
+}
+
+async fn assert_notice_without_switch(
+    app: &mut TestAppContext,
+    lineups: LineupListResult,
+    usage: UsageGetResult,
+    active: &'static str,
+) {
+    let rt = runtime();
+    let client = Arc::new(MockDaemonClient::new());
+    client.set_lineups(lineups, None);
+    client.set_usage(usage);
+    let mut view = start(app, &rt, &client).await;
+    let view = &mut view;
+    wait_for(view, &rt, "usage notice did not appear", |view| {
+        settle_notice(view);
+        view.drawn_bounds("usage-dismiss").is_some()
+    });
+    assert!(view.drawn_bounds("usage-notice").is_some());
+    assert!(view.drawn_bounds("usage-switch").is_none());
+    assert!(view.drawn_bounds("suggestion-switch").is_none());
+    assert_eq!(
+        client
+            .lineup_list()
+            .await
+            .expect("Lineups")
+            .active_id
+            .as_deref(),
+        Some(active)
+    );
+}
+
+#[gpui::test]
+async fn fallback_with_same_limited_harness_keeps_notice_without_switch(app: &mut TestAppContext) {
+    let mut day = lineup("day", HarnessKind::Claude);
+    day.fallback = Some("alternate".into());
+    day.thresholds =
+        BTreeMap::from([("claude".into(), BTreeMap::from([("five_hour".into(), 70)]))]);
+    let mut alternate = lineup("alternate", HarnessKind::Claude);
+    alternate.thresholds =
+        BTreeMap::from([("claude".into(), BTreeMap::from([("five_hour".into(), 95)]))]);
+    assert_notice_without_switch(
+        app,
+        LineupListResult {
+            active_id: Some("day".into()),
+            machine: None,
+            lineups: vec![day, alternate],
+        },
+        multi_usage(vec![(
+            HarnessKind::Claude,
+            snapshot(UsageStatus::Available, 75.0),
+        )]),
+        "day",
+    )
+    .await;
+}
+
+#[gpui::test]
+async fn fallback_on_a_limited_harness_keeps_notice_without_switch(app: &mut TestAppContext) {
+    let mut day = lineup("day", HarnessKind::Claude);
+    day.fallback = Some("alternate".into());
+    let alternate = lineup("alternate", HarnessKind::Agy);
+    assert_notice_without_switch(
+        app,
+        LineupListResult {
+            active_id: Some("day".into()),
+            machine: None,
+            lineups: vec![day, alternate],
+        },
+        multi_usage(vec![
+            (HarnessKind::Claude, snapshot(UsageStatus::Limited, 75.0)),
+            (HarnessKind::Agy, snapshot(UsageStatus::Limited, 75.0)),
+        ]),
+        "day",
+    )
+    .await;
+}
+
+#[gpui::test]
+async fn fallback_above_its_threshold_keeps_notice_without_switch(app: &mut TestAppContext) {
+    let mut day = lineup("day", HarnessKind::Claude);
+    day.fallback = Some("alternate".into());
+    let mut alternate = lineup("alternate", HarnessKind::Agy);
+    alternate.thresholds =
+        BTreeMap::from([("agy".into(), BTreeMap::from([("five_hour".into(), 80)]))]);
+    assert_notice_without_switch(
+        app,
+        LineupListResult {
+            active_id: Some("day".into()),
+            machine: None,
+            lineups: vec![day, alternate],
+        },
+        multi_usage(vec![
+            (HarnessKind::Claude, snapshot(UsageStatus::Limited, 75.0)),
+            (HarnessKind::Agy, snapshot(UsageStatus::Available, 85.0)),
+        ]),
+        "day",
+    )
+    .await;
+}
+
+#[gpui::test]
+async fn fallback_without_each_active_role_keeps_notice_without_switch(app: &mut TestAppContext) {
+    let day = lineup_with_roles(
+        "day",
+        &[
+            ("Default", HarnessKind::Claude),
+            ("Reviewer", HarnessKind::Claude),
+        ],
+        Some("alternate"),
+    );
+    let alternate = lineup("alternate", HarnessKind::Agy);
+    assert_notice_without_switch(
+        app,
+        LineupListResult {
+            active_id: Some("day".into()),
+            machine: None,
+            lineups: vec![day, alternate],
+        },
+        multi_usage(vec![(
+            HarnessKind::Claude,
+            snapshot(UsageStatus::Limited, 75.0),
+        )]),
+        "day",
+    )
+    .await;
+}
+
+#[gpui::test]
+async fn fallback_with_unknown_status_still_offers_switch(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = Arc::new(MockDaemonClient::new());
+    let day = lineup_with_roles(
+        "day",
+        &[("Default", HarnessKind::Claude)],
+        Some("alternate"),
+    );
+    let alternate = lineup("alternate", HarnessKind::Agy);
+    client.set_lineups(
+        LineupListResult {
+            active_id: Some("day".into()),
+            machine: None,
+            lineups: vec![day, alternate],
+        },
+        None,
+    );
+    let mut unknown = snapshot(UsageStatus::Unknown, 100.0);
+    unknown.default_thresholds = BTreeMap::from([("five_hour".into(), 80)]);
+    client.set_usage(multi_usage(vec![
+        (HarnessKind::Claude, snapshot(UsageStatus::Limited, 75.0)),
+        (HarnessKind::Agy, unknown),
+    ]));
+    let mut view = start(app, &rt, &client).await;
+    let view = &mut view;
+    wait_for(view, &rt, "notice did not offer the switch", notice_open);
+    click(view, "usage-switch");
+    wait_for(
+        view,
+        &rt,
+        "notice did not close after switch",
+        notice_closed,
+    );
+    assert_eq!(
+        client
+            .lineup_list()
+            .await
+            .expect("Lineups")
+            .active_id
+            .as_deref(),
+        Some("alternate")
+    );
+}
+
+#[gpui::test]
+async fn return_offer_follows_the_same_takeover_rule(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = Arc::new(MockDaemonClient::new());
+    let day = lineup_with_roles(
+        "day",
+        &[("Default", HarnessKind::Claude)],
+        Some("alternate"),
+    );
+    let alternate = lineup_with_roles(
+        "alternate",
+        &[
+            ("Default", HarnessKind::Agy),
+            ("Reviewer", HarnessKind::Agy),
+        ],
+        None,
+    );
+    client.set_lineups(
+        LineupListResult {
+            active_id: Some("day".into()),
+            machine: None,
+            lineups: vec![day, alternate],
+        },
+        None,
+    );
+    let mut usage = fixture(HarnessKind::Claude, 75.0, 1.0, RESET - 100);
+    let claude = usage.harnesses.get_mut("claude").expect("fake usage");
+    claude.status = UsageStatus::Limited;
+    claude.windows.clear();
+    claude.resets_at_epoch_seconds = Some(RESET);
+    client.set_usage(usage);
+    let mut view = start(app, &rt, &client).await;
+    let view = &mut view;
+    wait_for(view, &rt, "notice did not offer the switch", notice_open);
+    click(view, "usage-switch");
+    wait_for(
+        view,
+        &rt,
+        "notice did not close after switch",
+        notice_closed,
+    );
+    assert_eq!(
+        client
+            .lineup_list()
+            .await
+            .expect("Lineups")
+            .active_id
+            .as_deref(),
+        Some("alternate")
+    );
+    client.set_usage(fixture(HarnessKind::Claude, 0.0, 1.0, RESET));
+    wait_for(view, &rt, "return notice did not appear", |view| {
+        settle_notice(view);
+        view.drawn_bounds("usage-dismiss").is_some()
+    });
+    assert!(view.drawn_bounds("usage-switch").is_none());
+    assert_eq!(
+        client
+            .lineup_list()
+            .await
+            .expect("Lineups")
+            .active_id
+            .as_deref(),
+        Some("alternate")
+    );
 }
 
 #[gpui::test]

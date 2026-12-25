@@ -19,10 +19,11 @@ pub(super) fn register(cx: &mut App) -> Menu {
     cx.on_action(|_: &Zoom, cx| on_active_window(cx, Window::zoom_window));
     cx.on_action(|_: &ToggleFullScreen, cx| on_active_window(cx, Window::toggle_fullscreen));
     // macOS treats the menu with this name as the application's window menu.
+    // AppKit adds its own "Enter Full Screen" entry, so the menu must not add a
+    // second one; the Ctrl+Cmd+F binding above still works without a menu entry.
     Menu::new("Window").items([
         MenuItem::action("Minimize", Minimize),
         MenuItem::action("Zoom", Zoom),
-        MenuItem::action("Enter Full Screen", ToggleFullScreen),
     ])
 }
 

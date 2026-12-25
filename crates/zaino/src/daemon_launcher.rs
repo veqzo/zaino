@@ -1,11 +1,9 @@
 //! On-demand local `zaino-daemon` launcher and lifecycle guard.
 
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -18,19 +16,17 @@ use thiserror::Error;
 use zaino_protocol::InitializeResult;
 
 use crate::daemon_client::{DaemonClient, DaemonClientError, WsDaemonClient};
+use crate::stderr_tail::StderrTail;
 
 /// Environment variable overriding the `zaino-daemon` executable path.
 pub const ENV_DAEMON_BIN: &str = "ZAINO_DAEMON_BIN";
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
-const STDERR_TAIL_LINES: usize = 40;
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const GRACEFUL_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
 /// Time limit for an old Daemon to stop after it accepted `daemon.restart`.
 pub const RESTART_STOP_TIMEOUT: Duration = GRACEFUL_SHUTDOWN_GRACE;
-
-type StderrTail = Arc<Mutex<VecDeque<String>>>;
 
 /// Configuration for connecting to or auto-starting the local `zaino-daemon`.
 #[derive(Debug, Clone)]
@@ -387,7 +383,7 @@ pub async fn connect_or_launch(
         .child
         .as_mut()
         .and_then(|child| child.stderr.take())
-        .map_or_else(StderrTail::default, capture_stderr_tail);
+        .map_or_else(StderrTail::default, StderrTail::capture_blocking);
 
     let deadline = Instant::now() + config.startup_timeout;
     let mut last_error = String::from("auth-token not created yet");
@@ -519,39 +515,8 @@ fn is_from_stopping_daemon(err: &DaemonClientError) -> bool {
     }
 }
 
-fn capture_stderr_tail(stderr: ChildStderr) -> StderrTail {
-    let tail: StderrTail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
-    let sink = Arc::clone(&tail);
-
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines() {
-            let Ok(line) = line else {
-                break;
-            };
-            let mut guard = sink
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.len() == STDERR_TAIL_LINES {
-                guard.pop_front();
-            }
-            guard.push_back(line);
-        }
-    });
-
-    tail
-}
-
 fn format_stderr_tail(tail: &StderrTail) -> String {
-    let guard = tail
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.is_empty() {
-        return String::new();
-    }
-    format!(
-        "\nDaemon stderr:\n{}",
-        guard.iter().cloned().collect::<Vec<_>>().join("\n")
-    )
+    tail.format("Daemon stderr")
 }
 
 fn resolve_daemon_binary(explicit: Option<&Path>) -> PathBuf {

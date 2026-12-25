@@ -650,7 +650,7 @@ impl ZainoShell {
                         shell.attach_daemon(client, launched.init, launched.process, cx);
                     }
                     Err(reason) => {
-                        tracing::warn!(%reason, "zaino-daemon unavailable; entering offline state");
+                        tracing::warn!("zaino-daemon unavailable; entering offline state");
                         shell.connection.mark_offline(reason);
                         shell.retry_focus_pending = true;
                     }

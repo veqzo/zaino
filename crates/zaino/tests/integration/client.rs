@@ -800,6 +800,117 @@ async fn ssh_bridge_reconnects_and_receives_store_events() -> anyhow::Result<()>
     Ok(())
 }
 
+#[cfg(unix)]
+fn write_failing_ssh(
+    dir: &Path,
+    name: &str,
+    stdout_line: Option<&str>,
+    stderr_line: Option<&str>,
+    exit_code: u8,
+) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fake = dir.join(name);
+    let mut script = String::from("#!/bin/sh\n");
+    if let Some(line) = stdout_line {
+        script.push_str("printf '%s\\n' '");
+        script.push_str(line);
+        script.push_str("'\n");
+    }
+    if let Some(line) = stderr_line {
+        script.push_str("printf '%s\\n' '");
+        script.push_str(line);
+        script.push_str("' >&2\n");
+    }
+    script.push_str("exit ");
+    script.push_str(&exit_code.to_string());
+    script.push('\n');
+    std::fs::write(&fake, script)?;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700))?;
+    Ok(fake)
+}
+
+#[cfg(windows)]
+fn write_failing_ssh(
+    dir: &Path,
+    name: &str,
+    stdout_line: Option<&str>,
+    stderr_line: Option<&str>,
+    exit_code: u8,
+) -> anyhow::Result<PathBuf> {
+    let fake = dir.join(format!("{name}.cmd"));
+    let mut script = String::from("@echo off\r\n");
+    if let Some(line) = stdout_line {
+        script.push_str("echo ");
+        script.push_str(line);
+        script.push_str("\r\n");
+    }
+    if let Some(line) = stderr_line {
+        script.push_str("echo ");
+        script.push_str(line);
+        script.push_str(" 1>&2\r\n");
+    }
+    script.push_str("exit /b ");
+    script.push_str(&exit_code.to_string());
+    script.push_str("\r\n");
+    std::fs::write(&fake, script)?;
+    Ok(fake)
+}
+
+#[tokio::test]
+async fn ssh_bridge_error_contains_last_stderr_lines() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let fake = write_failing_ssh(
+        tmp.path(),
+        "ssh-stderr",
+        None,
+        Some("Permission denied (publickey)."),
+        255,
+    )?;
+    let err = WsDaemonClient::connect_ssh(tokio::process::Command::new(fake), "user@remote")
+        .await
+        .err()
+        .context("unexpected SSH success")?;
+    let message = err.to_string();
+    assert!(
+        message.contains("Permission denied (publickey)."),
+        "{message}"
+    );
+    assert!(
+        message.contains("SSH authentication and the host key"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Interactive prompts are disabled"),
+        "{message}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ssh_bridge_error_names_stdout_text_before_the_first_frame() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let fake = write_failing_ssh(
+        tmp.path(),
+        "ssh-stdout",
+        Some("Welcome to remote shell"),
+        None,
+        255,
+    )?;
+    let err = WsDaemonClient::connect_ssh(tokio::process::Command::new(fake), "user@remote")
+        .await
+        .err()
+        .context("unexpected SSH success")?;
+    let message = err.to_string();
+    assert!(message.contains("stdout"), "{message}");
+    assert!(message.contains("Welcome to remote shell"), "{message}");
+    assert!(
+        message.contains("Interactive prompts are disabled"),
+        "{message}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn ssh_bridge_reports_login_checks_on_early_exit() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;

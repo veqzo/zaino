@@ -6,6 +6,7 @@ pub mod daemon_launcher;
 pub(crate) mod editor;
 pub mod model;
 pub mod motion;
+pub(crate) mod stderr_tail;
 #[cfg(test)]
 mod test_support;
 pub mod theme;

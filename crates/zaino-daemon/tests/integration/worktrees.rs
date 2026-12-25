@@ -2988,6 +2988,71 @@ async fn archive_refuses_a_folder_without_git_data_that_holds_another_worktree()
     Ok(())
 }
 
+#[tokio::test]
+async fn archive_refuses_a_checkout_that_holds_an_ignored_nested_worktree() -> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    std::fs::write(managed.checkout.join(".gitignore"), ".worktrees/\n")?;
+    git(&managed.checkout, &["add", ".gitignore"])?;
+    commit(&managed.checkout)?;
+
+    let inner = managed.checkout.join(".worktrees/b");
+    git(
+        &managed.checkout,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "nested-ignored",
+            inner.to_str().context("UTF-8")?,
+        ],
+    )?;
+    let draft = inner.join("draft.txt");
+    std::fs::write(&draft, "uncommitted nested work\n")?;
+
+    let status = std::process::Command::new("git")
+        .current_dir(&managed.checkout)
+        .args(["status", "--porcelain=v1", "--untracked-files=all"])
+        .output()?;
+    anyhow::ensure!(status.status.success(), "git status failed");
+    assert!(
+        status.stdout.is_empty(),
+        "outer checkout must be clean: {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+
+    for force in [false, true] {
+        let refused = managed.archive(force).await?;
+        assert!(
+            error_text(&refused).contains("Git lists another worktree"),
+            "force={force}: {refused}"
+        );
+        assert!(
+            error_text(&refused).contains("nothing was deleted"),
+            "force={force}: {refused}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&draft)?,
+            "uncommitted nested work\n",
+            "force={force}: nested draft must stay on disk"
+        );
+        assert!(
+            inner.join("tracked").is_file(),
+            "force={force}: nested checkout must stay on disk"
+        );
+        assert!(
+            managed.checkout.join("tracked").is_file(),
+            "force={force}: outer checkout must stay on disk"
+        );
+        assert!(
+            managed.git_lists_checkout()?,
+            "force={force}: Git must still list the outer checkout"
+        );
+    }
+
+    managed.harness.handle.shutdown().await;
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn archive_whose_delete_stops_part_way_names_the_rest_and_finishes_later()

@@ -7,6 +7,7 @@ exceptions = [
     { name = "cbindgen", allow = ["MPL-2.0"] },
     { name = "dwrote", allow = ["MPL-2.0"] },
     { name = "option-ext", allow = ["MPL-2.0"] },
+    { name = "xxhash-rust", allow = ["BSL-1.0"] },
 ]
 
 # Only crates.io, the pinned GPUI commit and its own Git dependencies.

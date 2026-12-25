@@ -607,19 +607,23 @@ impl Timeline {
         }
     }
 
-    fn expire_permissions(&mut self) {
+    pub(super) fn expire_permissions(&mut self) -> bool {
         if self.background {
+            let changed = !self.permissions.is_empty();
             self.permissions.clear();
             self.rows.clear();
             self.list.reset(0);
-            return;
+            return changed;
         }
+        let mut changed = false;
         for (_, index) in std::mem::take(&mut self.permissions) {
             if let Content::Permission(permission) = &mut self.rows[index].content {
                 permission.status = PermissionStatus::Expired;
+                changed = true;
                 self.list.remeasure_items(index..index + 1);
             }
         }
+        changed
     }
 
     pub(super) fn toggle(&mut self, index: usize) {

@@ -536,7 +536,7 @@ async fn start_session_and_compare_policy(
     fixture.click(row_selector);
     fixture.wait("session-composer");
     let policy_file = format!("{policy_id}.toml");
-    fixture.permission_with_policies_for(&session_id, 1, None, vec![policy_file.clone()]);
+    fixture.waiting_permission_with_policies_for(&session_id, 1, None, vec![policy_file.clone()]);
     let card_selector: &'static str = format!("session-permission-policy-1-{policy_file}").leak();
     fixture.wait(card_selector);
     fixture.click("new-session-tab");
@@ -2422,6 +2422,57 @@ impl Fixture {
         }
     }
 
+    fn wait_for_permission(&mut self, session_id: &str) {
+        self.client
+            .set_session_state(session_id, SessionStateKind::NeedsYou);
+        let id = session_id.to_owned();
+        let mut session = self
+            .root_shell
+            .read_with(&self.view, |shell, _| {
+                shell
+                    .workspace_shell
+                    .model
+                    .session(&id)
+                    .map(|session| (**session).clone())
+            })
+            .expect("Session in model");
+        session.state = SessionStateKind::NeedsYou;
+        self.root_shell.update(&mut self.view, |shell, _| {
+            shell.workspace_shell.model.refresh_session(session);
+        });
+    }
+
+    fn waiting_permission(&mut self, seq: u64) {
+        self.wait_for_permission(&self.session_id.clone());
+        self.permission(seq);
+    }
+
+    fn waiting_permission_for_tool(&mut self, seq: u64, tool_call_id: Option<&str>) {
+        self.wait_for_permission(&self.session_id.clone());
+        self.permission_for_tool(seq, tool_call_id);
+    }
+
+    fn waiting_permission_with_policies(
+        &mut self,
+        seq: u64,
+        tool_call_id: Option<&str>,
+        policy_files: Vec<String>,
+    ) {
+        self.wait_for_permission(&self.session_id.clone());
+        self.permission_with_policies(seq, tool_call_id, policy_files);
+    }
+
+    fn waiting_permission_with_policies_for(
+        &mut self,
+        session_id: &str,
+        seq: u64,
+        tool_call_id: Option<&str>,
+        policy_files: Vec<String>,
+    ) {
+        self.wait_for_permission(session_id);
+        self.permission_with_policies_for(session_id, seq, tool_call_id, policy_files);
+    }
+
     fn permission(&self, seq: u64) {
         self.permission_for_tool(seq, None);
     }
@@ -2474,7 +2525,7 @@ impl Fixture {
 async fn live_permission_can_be_answered_from_the_timeline(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
-    fixture.permission(1);
+    fixture.waiting_permission(1);
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
     assert!(fixture.view.drawn_bounds("session-allow-1").is_none());
@@ -2493,7 +2544,7 @@ async fn live_permission_can_be_answered_from_the_timeline(app: &mut TestAppCont
 async fn allowed_permission_title_shows_tool_progress_and_result(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
-    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.waiting_permission_for_tool(1, Some("tool-1"));
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
     fixture.wait("session-permission-title-1-Allowed");
@@ -2529,8 +2580,8 @@ async fn allowed_permission_title_shows_tool_progress_and_result(app: &mut TestA
 async fn every_permission_for_one_tool_call_receives_tool_updates(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
-    fixture.permission_for_tool(1, Some("tool-1"));
-    fixture.permission_for_tool(2, Some("tool-1"));
+    fixture.waiting_permission_for_tool(1, Some("tool-1"));
+    fixture.waiting_permission_for_tool(2, Some("tool-1"));
     fixture.click("session-allow-1");
     fixture.click("session-allow-2");
     fixture.wait("session-permission-answered-1");
@@ -2571,7 +2622,7 @@ async fn every_permission_for_one_tool_call_receives_tool_updates(app: &mut Test
 async fn failed_allowed_permission_title_says_it_failed(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
-    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.waiting_permission_for_tool(1, Some("tool-1"));
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
     fixture.wait("session-permission-title-1-Allowed");
@@ -2596,7 +2647,7 @@ async fn allowed_permission_result_ignores_a_trailing_code_fence(app: &mut TestA
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.activate();
     fixture.open_session();
-    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.waiting_permission_for_tool(1, Some("tool-1"));
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
     fixture.emit(
@@ -2635,7 +2686,7 @@ async fn allowed_permission_result_ignores_a_trailing_code_fence(app: &mut TestA
 async fn failed_permission_result_never_reads_like_a_success(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
-    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.waiting_permission_for_tool(1, Some("tool-1"));
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
     fixture.emit(
@@ -2665,7 +2716,7 @@ async fn failed_permission_result_never_reads_like_a_success(app: &mut TestAppCo
 async fn denied_permission_result_ignores_tool_output(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
-    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.waiting_permission_for_tool(1, Some("tool-1"));
     fixture.click("session-deny-1");
     fixture.wait("session-permission-answered-1");
     fixture.wait("session-permission-title-1-Denied · skipped");
@@ -2695,7 +2746,7 @@ async fn denied_permission_result_ignores_tool_output(app: &mut TestAppContext) 
 async fn cancelled_permission_result_never_reads_like_a_success(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
-    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.waiting_permission_for_tool(1, Some("tool-1"));
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
     fixture.emit(
@@ -2724,7 +2775,7 @@ async fn cancelled_permission_result_never_reads_like_a_success(app: &mut TestAp
 async fn cancelled_turn_expires_pending_permission_without_tool_output(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
-    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.waiting_permission_for_tool(1, Some("tool-1"));
     fixture.emit(
         2,
         SessionEventKind::AgentUpdate {
@@ -2819,7 +2870,7 @@ async fn closed_tab_releases_history_and_reloads_with_draft(app: &mut TestAppCon
         SessionEventKind::PromptSubmitted { text, .. } if text == "Keep this draft"
     ));
     fixture.click("close-tab-0");
-    fixture.permission(5);
+    fixture.waiting_permission(5);
     fixture.wait("session-island");
     fixture.root_shell.read_with(&fixture.view, |shell, cx| {
         assert!(
@@ -2867,6 +2918,8 @@ async fn needs_you_pill_and_toast_escape_the_session_title(app: &mut TestAppCont
     fixture.root_shell.update(&mut fixture.view, |shell, _| {
         shell.workspace_shell.model.refresh_session(session);
     });
+    let id = fixture.session_id.clone();
+    fixture.wait_for_permission(&id);
     fixture.emit(1, permission_request());
     // Both places are one line, so they show the line break as an escape.
     let shown = "a\\u{202e}\\u{1b}\\u{200b}\\nb\\x20{200}c needs you";
@@ -2881,6 +2934,8 @@ async fn island_shows_the_whole_escaped_command(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.wait(format!("session-{}", fixture.session_id).leak());
     let command = format!("RED \u{202e} gnp.exe\u{1b}\u{200b}\nls{}x", " ".repeat(200));
+    let id = fixture.session_id.clone();
+    fixture.wait_for_permission(&id);
     fixture.emit(1, permission_titled(&command));
     fixture.click("session-island");
     fixture.wait("session-island-command-RED \\u{202e} gnp.exe\\u{1b}\\u{200b}\nls\\x20{200}x");
@@ -2891,6 +2946,8 @@ async fn island_shows_the_whole_escaped_command(app: &mut TestAppContext) {
 async fn island_offers_no_allow_for_a_command_it_has_to_cut(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.wait(format!("session-{}", fixture.session_id).leak());
+    let id = fixture.session_id.clone();
+    fixture.wait_for_permission(&id);
     fixture.emit(1, permission_titled(&"echo safe\n".repeat(20)));
     fixture.click("session-island");
     fixture.wait("session-island-review");
@@ -3201,6 +3258,8 @@ async fn reopen_during_loading_shows_the_complete_history(app: &mut TestAppConte
 async fn reconnect_drops_a_closed_tab_request_answered_offline(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
+    let id = fixture.session_id.clone();
+    fixture.wait_for_permission(&id);
     fixture.emit(1, permission_request());
     fixture.wait_until("request", |f| timeline_state(f) == Some((1, 1, 1)));
     record(&fixture, 1, permission_request());
@@ -3227,6 +3286,48 @@ async fn reconnect_drops_a_closed_tab_request_answered_offline(app: &mut TestApp
 }
 
 #[gpui::test]
+async fn request_in_an_idle_session_has_no_active_buttons_or_toast(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait(format!("session-{}", fixture.session_id).leak());
+    fixture.emit(1, permission_request());
+    fixture.view.run_until_parked_with_frame();
+    assert!(!toast_ends_with(&fixture, "needs you"));
+    fixture.open_session();
+    fixture.wait("session-permission-expired-1");
+    assert!(
+        fixture.view.drawn_bounds("session-allow-1").is_none(),
+        "an idle Session must not offer Allow for an old request"
+    );
+    assert!(
+        fixture.view.drawn_bounds("session-deny-1").is_none(),
+        "an idle Session must not offer Deny for an old request"
+    );
+    assert!(!toast_ends_with(&fixture, "needs you"));
+}
+
+#[gpui::test]
+async fn replayed_request_in_an_idle_session_expires_without_a_toast(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    record(&fixture, 1, permission_request());
+    record(
+        &fixture,
+        2,
+        SessionEventKind::StateChanged {
+            state: SessionStateKind::NeedsYou,
+            reason: Some("permission_requested".into()),
+            error: None,
+        },
+    );
+    fixture
+        .client
+        .set_session_state(&fixture.session_id, SessionStateKind::Idle);
+    fixture.open_session();
+    fixture.wait("session-permission-expired-1");
+    assert!(fixture.view.drawn_bounds("session-allow-1").is_none());
+    assert!(!toast_ends_with(&fixture, "needs you"));
+}
+
+#[gpui::test]
 async fn never_opened_session_shows_a_toast_only_for_a_request(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.wait(format!("session-{}", fixture.session_id).leak());
@@ -3234,7 +3335,7 @@ async fn never_opened_session_shows_a_toast_only_for_a_request(app: &mut TestApp
         stop_reason: "end_turn".into(),
     };
     fixture.emit(1, finished.clone());
-    fixture.permission(2);
+    fixture.waiting_permission(2);
     fixture.wait_until("request toast", |f| toast_ends_with(f, "needs you"));
     fixture.emit(3, finished);
     // The answer follows the result in the stream, so the Client has read both.
@@ -3602,7 +3703,7 @@ async fn composer_sends_a_multiline_message_and_cancels_the_turn(app: &mut TestA
 async fn island_collapses_on_navigation_and_hides_when_session_is_open(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.wait(format!("session-{}", fixture.session_id).leak());
-    fixture.permission(1);
+    fixture.waiting_permission(1);
     fixture.click("session-island");
     fixture.wait("session-island-expanded");
     fixture.click("nav-lineups");
@@ -3886,7 +3987,7 @@ async fn reduce_motion_expands_the_island_immediately_in_an_active_window(
     fixture.view.run_until_parked_with_frame();
     assert!(fixture.view.update(|window, _| window.is_window_active()));
     fixture.wait(format!("session-{}", fixture.session_id).leak());
-    fixture.permission(1);
+    fixture.waiting_permission(1);
     let compact = fixture.wait("session-island");
     assert_eq!(compact.size.width, px(262.0));
     fixture.view.update(|_, cx| cx.set_reduce_motion(true));
@@ -3909,7 +4010,7 @@ async fn reduce_motion_expands_the_island_immediately_in_an_active_window(
 async fn permission_is_no_longer_actionable_when_the_harness_exits(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.wait(format!("session-{}", fixture.session_id).leak());
-    fixture.permission(1);
+    fixture.waiting_permission(1);
     fixture.wait("session-island");
     fixture.emit(
         2,
@@ -3962,7 +4063,7 @@ async fn notification_lag_replays_the_open_timeline(app: &mut TestAppContext) {
 async fn permission_card_shows_applied_policy_files_when_present(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
-    fixture.permission_with_policies(1, None, vec!["review.toml".into()]);
+    fixture.waiting_permission_with_policies(1, None, vec!["review.toml".into()]);
     fixture.wait("session-permission-policy-1");
 }
 
@@ -3970,7 +4071,7 @@ async fn permission_card_shows_applied_policy_files_when_present(app: &mut TestA
 async fn permission_card_hides_policy_label_when_none_applied(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
-    fixture.permission(1);
+    fixture.waiting_permission(1);
     fixture.wait("session-allow-1");
     assert!(
         fixture
@@ -3984,7 +4085,7 @@ async fn permission_card_hides_policy_label_when_none_applied(app: &mut TestAppC
 async fn permission_card_puts_policy_beside_the_short_title(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
-    fixture.permission_with_policies(1, None, vec!["standard-dev.toml".into()]);
+    fixture.waiting_permission_with_policies(1, None, vec!["standard-dev.toml".into()]);
     let title = fixture.wait("session-permission-title-1-Permission required");
     let policy = fixture.wait("session-permission-policy-1");
     let card = fixture.wait("session-permission-card-1");
@@ -4003,7 +4104,7 @@ async fn permission_card_puts_policy_beside_the_short_title(app: &mut TestAppCon
 async fn permission_title_hides_raw_json_and_result_opens_on_click(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
-    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.waiting_permission_for_tool(1, Some("tool-1"));
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
     fixture.emit(
@@ -4043,7 +4144,7 @@ async fn permission_title_hides_raw_json_and_result_opens_on_click(app: &mut Tes
 async fn long_permission_result_truncates_title_and_opens_full_result(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
-    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.waiting_permission_for_tool(1, Some("tool-1"));
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
     let long = "result-".to_owned() + &"x".repeat(240);
@@ -4273,7 +4374,7 @@ async fn timeline_motion_rises_live_messages_and_honors_reduce_motion(app: &mut 
     fixture.wait("session-sub-agent-7");
     assert!(!fixture.requests_frames());
 
-    fixture.permission(9);
+    fixture.waiting_permission(9);
     fixture.click("session-allow-9");
     fixture.wait("session-permission-answered-9");
     assert!(fixture.view.drawn_bounds("session-allow-9").is_none());
@@ -4352,7 +4453,7 @@ async fn tool_output_and_permission_buttons_animate_height(app: &mut TestAppCont
     assert!(fixture.view.drawn_bounds("session-tool-output-1").is_none());
     assert!(!fixture.requests_frames());
 
-    fixture.permission(2);
+    fixture.waiting_permission(2);
     let actions = fixture.wait("session-permission-actions-2");
     assert_eq!(actions.size.height, px(42.0));
     fixture.click("session-allow-2");
@@ -4835,7 +4936,7 @@ async fn session_view_and_permission_card_show_notice_when_policy_rules_unenforc
     };
     fixture.open_session();
     fixture.wait("session-policy-rules-notice");
-    fixture.permission(1);
+    fixture.waiting_permission(1);
     fixture.wait("session-permission-policy-notice-1");
 }
 
@@ -4845,7 +4946,7 @@ async fn session_view_and_permission_card_hide_notice_when_policy_rules_enforced
 ) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
-    fixture.permission(1);
+    fixture.waiting_permission(1);
     fixture.wait("session-allow-1");
     assert!(
         fixture
@@ -6350,7 +6451,7 @@ async fn island_sits_8px_below_diff_header_on_diff_tab(app: &mut TestAppContext)
     fixture.client.set_diff(small_diff());
     fixture.open_session();
     fixture.wait("session-composer");
-    fixture.permission(1);
+    fixture.waiting_permission(1);
     fixture.freeze_motion();
     fixture.wait("diff-pill");
     fixture.click("diff-pill");
@@ -6448,7 +6549,7 @@ async fn island_sits_8px_below_diff_header_with_usage_notice(app: &mut TestAppCo
     fixture.client.set_diff(small_diff());
     fixture.open_session();
     fixture.wait("session-composer");
-    fixture.permission(1);
+    fixture.waiting_permission(1);
     fixture.freeze_motion();
     fixture.wait("diff-pill");
     fixture.click("diff-pill");

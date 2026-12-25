@@ -271,6 +271,44 @@ impl SessionRecord {
         self.pending_permissions.cancel_all();
     }
 
+    /// Closes a turn that a Daemon crash left open so replay ends idle.
+    fn recover_interrupted_turn(&mut self, events: &[SessionEventEnvelope]) {
+        let notifier = Notifier::default();
+        match turn_tail(events) {
+            TurnTail::Closed => {}
+            TurnTail::Open => {
+                self.cancel_pending_permissions();
+                let completed = SessionEventKind::TurnCompleted {
+                    stop_reason: "cancelled".to_owned(),
+                };
+                let progress_changed = progress::reduce(&mut self.dto.progress, &completed);
+                record_and_emit(self, &notifier, completed);
+                if progress_changed {
+                    let progress = self.dto.progress.clone().unwrap_or_default();
+                    record_and_emit(
+                        self,
+                        &notifier,
+                        SessionEventKind::ProgressChanged { progress },
+                    );
+                }
+                set_state(
+                    self,
+                    &notifier,
+                    SessionStateKind::Idle,
+                    Some("turn_cancelled".to_owned()),
+                    None,
+                );
+            }
+            TurnTail::MissingIdle => set_state(
+                self,
+                &notifier,
+                SessionStateKind::Idle,
+                Some("recovered".to_owned()),
+                None,
+            ),
+        }
+    }
+
     fn metadata(&self) -> PersistedSessionMeta {
         let mut dto = self.dto.clone();
         // Keep the binding in metadata. The event log supplies the Step on recovery.
@@ -415,6 +453,48 @@ pub(crate) struct SessionManager {
     env_role: Option<String>,
 }
 
+enum TurnTail {
+    /// The log already ends with an idle, error or closed turn.
+    Closed,
+    /// A prompt or permission request has no end after it.
+    Open,
+    /// The turn ended or the log is empty, but its final state is not recorded.
+    MissingIdle,
+}
+
+fn turn_tail(events: &[SessionEventEnvelope]) -> TurnTail {
+    let mut open = false;
+    let mut state = None;
+    for envelope in events {
+        match &envelope.event {
+            SessionEventKind::PromptSubmitted { .. }
+            | SessionEventKind::ChildResultSubmitted { .. }
+            | SessionEventKind::PermissionRequested { .. } => open = true,
+            SessionEventKind::TurnCompleted { .. } => open = false,
+            SessionEventKind::StateChanged { state: next, .. } => {
+                state = Some(*next);
+                open = matches!(
+                    next,
+                    SessionStateKind::Running
+                        | SessionStateKind::WaitingForReply
+                        | SessionStateKind::NeedsYou
+                );
+            }
+            _ => {}
+        }
+    }
+    if open {
+        TurnTail::Open
+    } else if matches!(
+        state,
+        Some(SessionStateKind::Idle | SessionStateKind::Error)
+    ) {
+        TurnTail::Closed
+    } else {
+        TurnTail::MissingIdle
+    }
+}
+
 struct LoadedSessions {
     sessions: BTreeMap<String, Arc<SessionEntry>>,
     max_seq_num: u64,
@@ -503,7 +583,9 @@ fn load_persisted_sessions(
             record.dto.state = SessionStateKind::Idle;
             let read = store.read_events(&id);
             // A failed read is on the record or in the log. The next one tries again.
-            drop(record.apply_log(read, harness));
+            if let Ok(events) = record.apply_log(read, harness) {
+                record.recover_interrupted_turn(&events);
+            }
         }
         let entry = Arc::new(SessionEntry {
             calls: Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),

@@ -140,6 +140,26 @@ impl Fixture {
         self.view.run_until_parked_with_frame();
     }
 
+    fn wait_for_permission(&mut self, session_id: &str) {
+        self.client
+            .set_session_state(session_id, zaino_protocol::SessionStateKind::NeedsYou);
+        let id = session_id.to_owned();
+        let mut session = self
+            .shell
+            .read_with(&self.view, |shell, _| {
+                shell
+                    .workspace_shell
+                    .model
+                    .session(&id)
+                    .map(|session| (**session).clone())
+            })
+            .expect("Session in model");
+        session.state = zaino_protocol::SessionStateKind::NeedsYou;
+        self.shell.update(&mut self.view, |shell, _| {
+            shell.workspace_shell.model.refresh_session(session);
+        });
+    }
+
     fn record(&self, seq: u64, event: SessionEventKind) {
         self.client.record_session_event(SessionEventEnvelope {
             session_id: self.session_id.clone(),
@@ -1509,6 +1529,8 @@ async fn island_motion_renders_only_the_island(app: &mut TestAppContext) {
     fixture.activate();
     let row: &'static str = format!("session-{}", fixture.session_id).leak();
     fixture.wait(row);
+    let id = fixture.session_id.clone();
+    fixture.wait_for_permission(&id);
     permission(&fixture, 1);
     fixture.wait("session-island");
     // The closed Session also shows a toast. Its motion is not part of the island budget.

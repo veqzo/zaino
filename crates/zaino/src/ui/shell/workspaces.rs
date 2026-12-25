@@ -287,8 +287,12 @@ impl ZainoShell {
         cx: &mut Context<Self>,
     ) -> bool {
         let previous = self.workspace_shell.model.layout.clone();
+        let previous_workspace = self.workspace_shell.model.current().map(str::to_owned);
         if !self.workspace_shell.model.remove_workspace(workspace_id) {
             return false;
+        }
+        if previous_workspace.as_deref() != self.workspace_shell.model.current() {
+            self.workspace_shell.new_session.clear_status();
         }
         self.workspace_shell.collapsed.remove(workspace_id);
         let ids: BTreeSet<String> = self
@@ -346,7 +350,11 @@ impl ZainoShell {
         change: impl FnOnce(&mut Workspaces) -> bool,
     ) {
         let previous = self.workspace_shell.model.layout.clone();
+        let previous_workspace = self.workspace_shell.model.current().map(str::to_owned);
         if change(&mut self.workspace_shell.model) {
+            if previous_workspace.as_deref() != self.workspace_shell.model.current() {
+                self.workspace_shell.new_session.clear_status();
+            }
             if self.workspace_shell.model.active() == Some(&Tab::NewSession) {
                 self.workspace_shell.new_session.dismiss_started_notice();
             }

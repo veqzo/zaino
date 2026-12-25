@@ -79,7 +79,7 @@ impl ZainoShell {
                 drop(change.update(cx, |shell, cx| {
                     let draft = &mut shell.workspace_shell.new_session;
                     text.clone_into(&mut draft.prompt);
-                    draft.clear_status();
+                    draft.dismiss_started_notice();
                     cx.notify();
                 }));
             },
@@ -117,7 +117,7 @@ impl ZainoShell {
             .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
             .on_click(cx.listener(|shell, _, window, cx| {
                 let draft = &mut shell.workspace_shell.new_session;
-                draft.clear_status();
+                draft.dismiss_started_notice();
                 if !draft.prompt.is_empty() {
                     draft.prompt.push(' ');
                 }
@@ -210,27 +210,25 @@ impl ZainoShell {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let Some(workspace) = self.workspace_shell.model.current() else {
+        let Some(inputs) = self.current_start_inputs() else {
             return;
         };
-        let Some(assignment) = self.active_lineup().and_then(|l| l.roles.get(&draft.role)) else {
-            return;
-        };
-        let overridden = !draft.model.trim().is_empty();
+        let overridden = !inputs.model.trim().is_empty();
         let model = overridden
-            .then(|| draft.model.trim().to_owned())
-            .or_else(|| assignment.model.clone());
+            .then(|| inputs.model.trim().to_owned())
+            .or_else(|| inputs.default_model.clone());
         let params = SessionCreateParams {
-            workspace_id: workspace.to_owned(),
-            role: Some(draft.role.clone()),
-            harness: assignment.harness.clone(),
-            model: overridden.then(|| draft.model.trim().to_owned()),
+            workspace_id: inputs.workspace.clone(),
+            role: Some(inputs.role.clone()),
+            harness: inputs.harness.clone(),
+            model: overridden.then(|| inputs.model.trim().to_owned()),
             title: None,
         };
         let text = draft.prompt.clone();
         let draft = &mut self.workspace_shell.new_session;
         draft.starting = true;
         draft.outcome = None;
+        draft.error_inputs = None;
         draft.menu = None;
         cx.notify();
         let request = self.tokio_rt.spawn(async move {
@@ -251,21 +249,30 @@ impl ZainoShell {
         cx.spawn(async move |this, cx| {
             let result = request.await.map_err(|e| e.to_string()).and_then(|r| r);
             drop(this.update(cx, |shell, cx| {
+                let current = shell.current_start_inputs();
                 let draft = &mut shell.workspace_shell.new_session;
                 draft.starting = false;
-                draft.outcome = Some(
-                    result
-                        .map(|sent| {
-                            if draft.prompt == sent {
-                                draft.prompt.clear();
-                                draft.model.clear();
-                            }
-                        })
-                        .map_err(|error| {
-                            tracing::warn!(error = %error, "failed to start Session");
-                            explain_start_error(error, model.as_deref(), overridden)
-                        }),
-                );
+                match result {
+                    Ok(sent) => {
+                        draft.outcome = Some(Ok(()));
+                        draft.error_inputs = None;
+                        if draft.prompt == sent {
+                            draft.prompt.clear();
+                            draft.model.clear();
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "failed to start Session");
+                        let explained = explain_start_error(error, model.as_deref(), overridden);
+                        if current.as_ref() == Some(&inputs) {
+                            draft.outcome = Some(Err(explained));
+                            draft.error_inputs = Some(inputs);
+                        } else {
+                            draft.outcome = None;
+                            draft.error_inputs = None;
+                        }
+                    }
+                }
                 cx.notify();
             }));
         })

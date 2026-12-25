@@ -393,3 +393,256 @@ async fn prompt_after_a_torn_line_keeps_the_log_readable() -> anyhow::Result<()>
     daemon.handle.shutdown().await;
     Ok(())
 }
+
+async fn read_all_pages(ws: &mut WsClient, id: &str) -> anyhow::Result<(Vec<Value>, usize)> {
+    let mut all = Vec::new();
+    let mut after_seq: Option<u64> = None;
+    let mut pages = 0;
+    loop {
+        let mut params = json!({"session_id": id});
+        if let Some(seq) = after_seq {
+            params["after_seq"] = json!(seq);
+        }
+        let reply = send_rpc(
+            ws,
+            10 + i64::try_from(pages)?,
+            METHOD_SESSION_SUBSCRIBE,
+            Some(params),
+        )
+        .await?;
+        anyhow::ensure!(reply["error"].is_null(), "subscribe failed: {reply}");
+        let raw_len = serde_json::to_vec(&reply)?.len();
+        assert!(
+            raw_len <= zaino_protocol::MAX_FRAME_SIZE_BYTES,
+            "page {pages} exceeded frame limit: {raw_len}"
+        );
+        pages += 1;
+        let result = &reply["result"];
+        let events = result["events"].as_array().context("events")?;
+        all.extend(events.iter().cloned());
+        if result["has_more"].as_bool() != Some(true) {
+            break;
+        }
+        let last = events
+            .last()
+            .and_then(|e| e["seq"].as_u64())
+            .context("has_more without events")?;
+        after_seq = Some(last);
+        anyhow::ensure!(pages < 64, "too many pages");
+    }
+    Ok((all, pages))
+}
+
+#[tokio::test]
+async fn session_history_above_the_frame_limit_opens_through_client_and_bridge()
+-> anyhow::Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    use std::process::Stdio;
+    use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+
+    let (daemon, ids) = finished_sessions(1).await?;
+    let id = ids[0].clone();
+    let path = dir(&daemon, &id).join("events.jsonl");
+    let tmp = daemon.tmp;
+    daemon.handle.shutdown().await;
+
+    let mut log = fs::read_to_string(&path)?;
+    let mut seq = log.lines().count() as u64;
+    let payload = "x".repeat(20 * 1024);
+    for i in 0..60 {
+        seq += 1;
+        let envelope = json!({
+            "session_id": id,
+            "seq": seq,
+            "timestamp_ms": 1_700_000_000_000_u64 + seq,
+            "event": {
+                "kind": "agent_update",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": format!("tool-{i}"),
+                    "status": "completed",
+                    "rawOutput": payload,
+                }
+            }
+        });
+        log.push_str(&serde_json::to_string(&envelope)?);
+        log.push('\n');
+    }
+    fs::write(&path, &log)?;
+
+    let (daemon, mut ws) = restarted(tmp).await?;
+    let (direct_events, direct_pages) = read_all_pages(&mut ws, &id).await?;
+    assert!(
+        direct_pages >= 2,
+        "expected paged reply, got {direct_pages}"
+    );
+    let expected_seqs: Vec<u64> = (1..=seq).collect();
+    let got_seqs: Vec<u64> = direct_events
+        .iter()
+        .filter_map(|e| e["seq"].as_u64())
+        .collect();
+    assert_eq!(got_seqs, expected_seqs);
+
+    // Verify the same history opens cleanly through `zaino-daemon bridge`.
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+        .arg("bridge")
+        .env("ZAINO_DATA_DIR", daemon.tmp.path().join("data"))
+        .env("ZAINO_BIND", daemon.handle.local_addr.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let pipes = tokio::io::join(
+        child.stdout.take().context("stdout")?,
+        child.stdin.take().context("stdin")?,
+    );
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(zaino_protocol::MAX_FRAME_SIZE_BYTES))
+        .max_frame_size(Some(zaino_protocol::MAX_FRAME_SIZE_BYTES));
+    let mut bridge =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(pipes, Role::Client, Some(config))
+            .await;
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocol_version": zaino_protocol::PROTOCOL_VERSION,
+            "nonce": ([7_u8; 32]),
+            "client_name": "test",
+            "client_version": "1",
+            "capabilities": {"live_notifications": true}
+        }
+    });
+    bridge
+        .send(tokio_tungstenite::tungstenite::Message::text(
+            init.to_string(),
+        ))
+        .await?;
+    let init_reply = tokio::time::timeout(std::time::Duration::from_secs(5), bridge.next())
+        .await?
+        .context("bridge init")??;
+    assert_eq!(
+        serde_json::from_str::<Value>(init_reply.to_text()?)?["result"]["protocol_version"],
+        zaino_protocol::PROTOCOL_VERSION
+    );
+
+    let mut bridge_events = Vec::new();
+    let mut after_seq: Option<u64> = None;
+    let mut bridge_pages = 0;
+    loop {
+        let mut params = json!({"session_id": id});
+        if let Some(seq_cursor) = after_seq {
+            params["after_seq"] = json!(seq_cursor);
+        }
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 100 + bridge_pages,
+            "method": METHOD_SESSION_SUBSCRIBE,
+            "params": params,
+        });
+        bridge
+            .send(tokio_tungstenite::tungstenite::Message::text(
+                req.to_string(),
+            ))
+            .await?;
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), bridge.next())
+            .await?
+            .context("bridge subscribe")??;
+        let text = frame.to_text()?;
+        assert!(text.len() <= zaino_protocol::MAX_FRAME_SIZE_BYTES);
+        let reply: Value = serde_json::from_str(text)?;
+        anyhow::ensure!(reply["error"].is_null(), "bridge subscribe error: {reply}");
+        bridge_pages += 1;
+        let events = reply["result"]["events"].as_array().context("events")?;
+        bridge_events.extend(events.iter().cloned());
+        if reply["result"]["has_more"].as_bool() != Some(true) {
+            break;
+        }
+        after_seq = events.last().and_then(|e| e["seq"].as_u64());
+        anyhow::ensure!(bridge_pages < 64, "too many bridge pages");
+    }
+    assert!(bridge_pages >= 2);
+    let bridge_seqs: Vec<u64> = bridge_events
+        .iter()
+        .filter_map(|e| e["seq"].as_u64())
+        .collect();
+    assert_eq!(bridge_seqs, expected_seqs);
+
+    bridge.close(None).await?;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await??
+            .success()
+    );
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_event_above_the_frame_limit_keeps_the_connection() -> anyhow::Result<()> {
+    let (daemon, ids) = finished_sessions(1).await?;
+    let id = ids[0].clone();
+    let path = dir(&daemon, &id).join("events.jsonl");
+    let tmp = daemon.tmp;
+    daemon.handle.shutdown().await;
+
+    let mut log = fs::read_to_string(&path)?;
+    let big_seq = log.lines().count() as u64 + 1;
+    let after_seq = big_seq + 1;
+    let huge = "Z".repeat(1_800_000);
+    let big_event = json!({
+        "session_id": id,
+        "seq": big_seq,
+        "timestamp_ms": 1_700_000_001_000_u64,
+        "event": {
+            "kind": "agent_update",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "huge-tool",
+                "status": "completed",
+                "rawOutput": huge,
+            }
+        }
+    });
+    let trailing = json!({
+        "session_id": id,
+        "seq": after_seq,
+        "timestamp_ms": 1_700_000_002_000_u64,
+        "event": {
+            "kind": "agent_message_chunk",
+            "text": "after-huge"
+        }
+    });
+    log.push_str(&serde_json::to_string(&big_event)?);
+    log.push('\n');
+    log.push_str(&serde_json::to_string(&trailing)?);
+    log.push('\n');
+    fs::write(&path, &log)?;
+
+    let (daemon, mut ws) = restarted(tmp).await?;
+    let (events, pages) = read_all_pages(&mut ws, &id).await?;
+    assert!(pages >= 2, "expected multiple pages around oversized event");
+    let got_seqs: Vec<u64> = events.iter().filter_map(|e| e["seq"].as_u64()).collect();
+    assert_eq!(got_seqs, (1..=after_seq).collect::<Vec<_>>());
+    let big_wire = events
+        .iter()
+        .find(|e| e["seq"].as_u64() == Some(big_seq))
+        .context("missing big event")?;
+    let big_text = serde_json::to_string(big_wire)?;
+    assert!(
+        big_text.contains("[truncated]"),
+        "expected visible truncation mark in wire event"
+    );
+    assert!(big_text.len() < zaino_protocol::MAX_FRAME_SIZE_BYTES);
+
+    // `events.jsonl` must preserve the full event untouched.
+    let disk_log = fs::read_to_string(&path)?;
+    assert_eq!(disk_log, log);
+
+    // The connection must stay open and answer another RPC.
+    let listed = send_rpc(&mut ws, 99, METHOD_SESSION_LIST, Some(json!({}))).await?;
+    assert!(listed["error"].is_null(), "connection failed: {listed}");
+    daemon.handle.shutdown().await;
+    Ok(())
+}

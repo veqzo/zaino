@@ -55,7 +55,9 @@ fn manager_with_settings(home: &Path, settings: &str) -> anyhow::Result<UsageMan
         ..PathOverrides::default()
     })?;
     write_token(&paths, TOKEN)?;
-    Ok(UsageManager::new(paths, crate::notify::Notifier::default()))
+    let mut manager = UsageManager::new(paths, crate::notify::Notifier::default());
+    manager.use_process_env = false;
+    Ok(manager)
 }
 
 fn write_token(paths: &DaemonPaths, token: &str) -> anyhow::Result<()> {
@@ -114,17 +116,38 @@ impl Reply {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct RecordedRequest {
     path: String,
     token: Option<String>,
     at: Instant,
 }
 
+impl std::fmt::Debug for RecordedRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordedRequest")
+            .field("path", &self.path)
+            .field("token", &self.token.as_ref().map(|_| "[redacted]"))
+            .field("at", &self.at)
+            .finish()
+    }
+}
+
+fn assert_token_eq(actual: Option<&str>, expected: &str, label: &str) {
+    let matched = actual == Some(expected);
+    let state = if actual.is_some() {
+        "present (redacted)"
+    } else {
+        "missing"
+    };
+    assert!(matched, "{label} bearer token mismatch: {state}");
+}
+
 struct FakeServer {
     address: std::net::SocketAddr,
     queues: Arc<StdMutex<HashMap<String, VecDeque<Reply>>>>,
     fallback: Arc<StdMutex<HashMap<String, Reply>>>,
+    reply_delay: Arc<StdMutex<Duration>>,
     requests: mpsc::UnboundedReceiver<anyhow::Result<RecordedRequest>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -139,16 +162,21 @@ impl FakeServer {
         let address = socket.local_addr()?;
         let queues = Arc::new(StdMutex::new(HashMap::<String, VecDeque<Reply>>::new()));
         let fallback = Arc::new(StdMutex::new(HashMap::<String, Reply>::new()));
+        let reply_delay = Arc::new(StdMutex::new(Duration::ZERO));
         let (tx, requests) = mpsc::unbounded_channel();
         let queues_task = Arc::clone(&queues);
         let fallback_task = Arc::clone(&fallback);
+        let delay_task = Arc::clone(&reply_delay);
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = socket.accept().await {
                 let tx = tx.clone();
                 let queues = Arc::clone(&queues_task);
                 let fallback = Arc::clone(&fallback_task);
+                let reply_delay = Arc::clone(&delay_task);
                 tokio::spawn(async move {
-                    if let Err(err) = serve_fake_request(stream, &tx, &queues, &fallback).await {
+                    if let Err(err) =
+                        serve_fake_request(stream, &tx, &queues, &fallback, &reply_delay).await
+                    {
                         let _sent = tx.send(Err(err));
                     }
                 });
@@ -158,9 +186,14 @@ impl FakeServer {
             address,
             queues,
             fallback,
+            reply_delay,
             requests,
             task,
         })
+    }
+
+    fn delay_replies(&self, delay: Duration) {
+        *self.reply_delay.lock().unwrap() = delay;
     }
 
     fn base_url(&self) -> String {
@@ -194,6 +227,7 @@ async fn serve_fake_request(
     tx: &mpsc::UnboundedSender<anyhow::Result<RecordedRequest>>,
     queues: &Arc<StdMutex<HashMap<String, VecDeque<Reply>>>>,
     fallback: &Arc<StdMutex<HashMap<String, Reply>>>,
+    reply_delay: &Arc<StdMutex<Duration>>,
 ) -> anyhow::Result<()> {
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
@@ -234,26 +268,46 @@ async fn serve_fake_request(
         reply.body
     )
     .expect("write response body");
+    let _sent = tx.send(Ok(RecordedRequest { path, token, at }));
+    let delay = *reply_delay.lock().unwrap();
+    if !delay.is_zero() {
+        // Plain OS thread + oneshot so Tokio's paused clock stays free to auto-advance
+        // unless the caller guards its wait on real I/O.
+        let (delay_tx, delay_rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            let _done = delay_tx.send(());
+        });
+        let _waited = delay_rx.await;
+    }
     stream.write_all(response.as_bytes()).await?;
     stream.flush().await?;
-    let _sent = tx.send(Ok(RecordedRequest { path, token, at }));
     Ok(())
 }
 
-async fn expect_request(server: &mut FakeServer) -> anyhow::Result<RecordedRequest> {
+/// Awaits real I/O with a wall-clock guard so Tokio's paused clock cannot
+/// auto-advance into `READ_TIMEOUT` while a loopback reply is still in flight.
+async fn await_real_time<T>(
+    label: &str,
+    future: impl std::future::Future<Output = T>,
+) -> anyhow::Result<T> {
     let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
     let mut guard = tokio::task::spawn_blocking(move || {
         let _waited = cancel_rx.recv_timeout(Duration::from_secs(2));
     });
-    let request = tokio::select! {
-        request = server.requests.recv() => match request {
-            Some(request) => Some(request?),
-            None => anyhow::bail!("fake server closed"),
-        },
+    let output = tokio::select! {
+        output = future => Some(output),
         _ = &mut guard => None,
     };
     let _cancelled = cancel_tx.send(());
-    request.context("timed out waiting for a request")
+    output.with_context(|| format!("timed out waiting for {label}"))
+}
+
+async fn expect_request(server: &mut FakeServer) -> anyhow::Result<RecordedRequest> {
+    match await_real_time("a request", server.requests.recv()).await? {
+        Some(request) => request,
+        None => anyhow::bail!("fake server closed"),
+    }
 }
 
 async fn next_pass(server: &mut FakeServer) -> anyhow::Result<(RecordedRequest, RecordedRequest)> {
@@ -291,9 +345,8 @@ async fn assert_no_request(server: &mut FakeServer) -> anyhow::Result<()> {
 async fn wait_published(
     notifications: &mut tokio::sync::broadcast::Receiver<crate::notify::Outgoing>,
 ) -> anyhow::Result<()> {
-    notifications
-        .recv()
-        .await
+    await_real_time("usage change notification", notifications.recv())
+        .await?
         .context("missing usage change notification")?;
     Ok(())
 }
@@ -345,11 +398,26 @@ impl PollerFixture {
         self.demand = Some(self.manager.demand());
     }
 
+    async fn wait_account_settled(&self, pass: u64) -> anyhow::Result<()> {
+        let mut rx = self.manager.account_settled.subscribe();
+        await_real_time(
+            &format!("account read pass {pass}"),
+            rx.wait_for(|&settled| settled >= pass),
+        )
+        .await?
+        .context("account read channel closed")?;
+        Ok(())
+    }
+
     async fn finish(mut self, server: &FakeServer) {
         self.demand = None;
         self.shutdown.cancel();
-        while self.tasks.join_next().await.is_some() {}
+        let joined = await_real_time("poller shutdown", async {
+            while self.tasks.join_next().await.is_some() {}
+        })
+        .await;
         server.task.abort();
+        assert!(joined.is_ok(), "{joined:?}");
     }
 }
 
@@ -587,8 +655,8 @@ async fn rate_limit_retry_after_pauses_both_endpoints_until_deadline() -> anyhow
     let (usage, profile) = next_pass(&mut server).await.context("first pass")?;
     let started = usage.at;
     assert_eq!(profile.at, started);
-    assert_eq!(usage.token.as_deref(), Some(TOKEN));
-    assert_eq!(profile.token.as_deref(), Some(TOKEN));
+    assert_token_eq(usage.token.as_deref(), TOKEN, "usage");
+    assert_token_eq(profile.token.as_deref(), TOKEN, "profile");
     wait_published(&mut fixture.notifications).await?;
 
     let snapshot = fixture.manager.get().await;
@@ -601,7 +669,7 @@ async fn rate_limit_retry_after_pauses_both_endpoints_until_deadline() -> anyhow
     let snapshot_text = serde_json::to_string(&snapshot)?;
     assert!(
         !snapshot_text.contains(TOKEN),
-        "leaked token: {snapshot_text}"
+        "usage snapshot contained the bearer token"
     );
     assert!(!snapshot_text.contains("private reply body"));
 
@@ -615,8 +683,8 @@ async fn rate_limit_retry_after_pauses_both_endpoints_until_deadline() -> anyhow
     let (usage, profile) = next_pass(&mut server).await.context("after Retry-After")?;
     assert_waited(usage.at.duration_since(started), Duration::from_secs(7));
     assert_waited(profile.at.duration_since(started), Duration::from_secs(7));
-    assert_eq!(usage.token.as_deref(), Some(TOKEN_2));
-    assert_eq!(profile.token.as_deref(), Some(TOKEN_2));
+    assert_token_eq(usage.token.as_deref(), TOKEN_2, "usage");
+    assert_token_eq(profile.token.as_deref(), TOKEN_2, "profile");
     wait_published(&mut fixture.notifications).await?;
 
     fixture.finish(&server).await;
@@ -650,6 +718,7 @@ async fn account_rate_limit_pauses_both_endpoints_and_keeps_usage_windows() -> a
     let started = usage.at;
     assert_eq!(profile.at, started);
     wait_published(&mut fixture.notifications).await?;
+    fixture.wait_account_settled(1).await?;
 
     let snapshot = fixture.manager.get().await;
     let entry = snapshot
@@ -671,8 +740,8 @@ async fn account_rate_limit_pauses_both_endpoints_and_keeps_usage_windows() -> a
         .context("after account Retry-After")?;
     assert_waited(usage.at.duration_since(started), Duration::from_secs(7));
     assert_waited(profile.at.duration_since(started), Duration::from_secs(7));
-    assert_eq!(usage.token.as_deref(), Some(TOKEN_2));
-    assert_eq!(profile.token.as_deref(), Some(TOKEN_2));
+    assert_token_eq(usage.token.as_deref(), TOKEN_2, "usage");
+    assert_token_eq(profile.token.as_deref(), TOKEN_2, "profile");
     wait_published(&mut fixture.notifications).await?;
 
     fixture.finish(&server).await;
@@ -701,6 +770,7 @@ async fn account_rate_limit_without_header_backs_off() -> anyhow::Result<()> {
     let (usage, _) = next_pass(&mut server).await.context("first pass")?;
     let started = usage.at;
     wait_published(&mut fixture.notifications).await?;
+    fixture.wait_account_settled(1).await?;
 
     tokio::time::sleep(Duration::from_secs(299)).await;
     assert_no_request(&mut server).await?;
@@ -752,6 +822,7 @@ async fn both_endpoints_rate_limited_in_one_pass_count_one_strike_with_longest_w
     let started = usage.at;
     assert_eq!(profile.at, started);
     wait_published(&mut fixture.notifications).await?;
+    fixture.wait_account_settled(1).await?;
 
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_no_request(&mut server).await?;
@@ -763,6 +834,7 @@ async fn both_endpoints_rate_limited_in_one_pass_count_one_strike_with_longest_w
     assert_waited(profile.at.duration_since(started), Duration::from_secs(11));
     let second_started = usage.at;
     wait_published(&mut fixture.notifications).await?;
+    fixture.wait_account_settled(2).await?;
 
     tokio::time::sleep(Duration::from_secs(899)).await;
     assert_no_request(&mut server).await?;
@@ -927,8 +999,8 @@ async fn repeated_refusal_stops_polling_until_token_changes(
     write_token(&fixture.manager.paths, TOKEN_2)?;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let (usage, profile) = next_pass(&mut server).await.context("after token change")?;
-    assert_eq!(usage.token.as_deref(), Some(TOKEN_2));
-    assert_eq!(profile.token.as_deref(), Some(TOKEN_2));
+    assert_token_eq(usage.token.as_deref(), TOKEN_2, "usage");
+    assert_token_eq(profile.token.as_deref(), TOKEN_2, "profile");
     let elapsed = usage.at.duration_since(started);
     assert!(
         elapsed >= Duration::from_secs(7) && elapsed <= Duration::from_secs(9),
@@ -967,6 +1039,35 @@ fn retry_after_parses_seconds_dates_and_caps() {
     );
     let past = now - Duration::from_secs(30);
     assert_eq!(parse_retry_after(&httpdate::fmt_http_date(past), now), None);
+}
+
+#[tokio::test]
+async fn delayed_reply_does_not_advance_paused_clock_into_read_timeout() -> anyhow::Result<()> {
+    tokio::time::pause();
+    let mut server = FakeServer::start().await?;
+    server.delay_replies(Duration::from_millis(50));
+    server.reply("/api/oauth/profile", Reply::new("404 Not Found", &[], ""));
+    server.reply("/api/oauth/usage", Reply::ok_usage(10.0));
+    server.push(
+        "/api/oauth/usage",
+        Reply::new("429 Too Many Requests", &[("Retry-After", "7")], ""),
+    );
+    let mut fixture = PollerFixture::start(&server)?;
+
+    let (usage, _) = next_pass(&mut server).await.context("first pass")?;
+    let started = usage.at;
+    wait_published(&mut fixture.notifications).await?;
+
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_no_request(&mut server).await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (usage, profile) = next_pass(&mut server).await.context("after Retry-After")?;
+    assert_waited(usage.at.duration_since(started), Duration::from_secs(7));
+    assert_waited(profile.at.duration_since(started), Duration::from_secs(7));
+    wait_published(&mut fixture.notifications).await?;
+
+    fixture.finish(&server).await;
+    Ok(())
 }
 
 #[tokio::test]

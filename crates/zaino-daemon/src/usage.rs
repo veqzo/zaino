@@ -25,6 +25,8 @@ use zaino_protocol::{
 };
 
 use crate::generate::load_secrets;
+#[cfg(test)]
+use crate::generate::load_secrets_with_env;
 use crate::paths::DaemonPaths;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(18);
@@ -111,6 +113,11 @@ pub(crate) struct UsageManager {
     notifications: crate::notify::Notifier,
     /// Number of connected Clients and running turns.
     demand: watch::Sender<usize>,
+    #[cfg(test)]
+    use_process_env: bool,
+    /// Latest pass whose concurrent account read has been applied by the poller.
+    #[cfg(test)]
+    account_settled: watch::Sender<u64>,
 }
 
 /// Keeps the Usage limits fresh until it is dropped.
@@ -144,6 +151,10 @@ impl UsageManager {
             manual_read: Mutex::new(()),
             notifications,
             demand: watch::Sender::new(0),
+            #[cfg(test)]
+            use_process_env: true,
+            #[cfg(test)]
+            account_settled: watch::Sender::new(0),
             snapshots: RwLock::new(
                 Harness::ALL
                     .into_iter()
@@ -224,6 +235,10 @@ impl UsageManager {
                             &mut rate_limited_until,
                             &mut next_read,
                         );
+                        #[cfg(test)]
+                        usage.account_settled.send_modify(|settled| {
+                            *settled = (*settled).max(pass);
+                        });
                     }
                     if let Some(at) = next_read {
                         tokio::select! {
@@ -238,6 +253,10 @@ impl UsageManager {
                                         &mut rate_limited_until,
                                         &mut next_read,
                                     );
+                                    #[cfg(test)]
+                                    usage.account_settled.send_modify(|settled| {
+                                        *settled = (*settled).max(pass);
+                                    });
                                 }
                                 continue;
                             }
@@ -252,6 +271,10 @@ impl UsageManager {
                                 &mut rate_limited_until,
                                 &mut next_read,
                             );
+                            #[cfg(test)]
+                            usage.account_settled.send_modify(|settled| {
+                                *settled = (*settled).max(pass);
+                            });
                         }
                         if next_read.is_some_and(|at| Instant::now() < at) {
                             continue;
@@ -573,7 +596,16 @@ impl UsageManager {
     async fn load_bearer_token(&self, token_var: &str) -> Option<(HeaderValue, [u8; 32])> {
         let paths = self.paths.clone();
         let token_var = token_var.to_owned();
+        #[cfg(test)]
+        let use_process_env = self.use_process_env;
         tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            let (secrets, _) = if use_process_env {
+                load_secrets(&paths).ok()?
+            } else {
+                load_secrets_with_env(&paths, []).ok()?
+            };
+            #[cfg(not(test))]
             let (secrets, _) = load_secrets(&paths).ok()?;
             let token = secrets.get(&token_var)?.trim();
             if token.is_empty() {

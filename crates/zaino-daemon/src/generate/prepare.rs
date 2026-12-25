@@ -272,6 +272,13 @@ fn canonical_existing_targets<'a>(
 pub(crate) fn load_secrets(
     paths: &DaemonPaths,
 ) -> Result<(SecretMap, Vec<GenerateWarning>), GenerateError> {
+    load_secrets_with_env(paths, std::env::vars_os())
+}
+
+pub(crate) fn load_secrets_with_env(
+    paths: &DaemonPaths,
+    env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<(SecretMap, Vec<GenerateWarning>), GenerateError> {
     use std::io::Read as _;
 
     let mut secrets = SecretMap::new();
@@ -309,7 +316,7 @@ pub(crate) fn load_secrets(
     };
 
     // Daemon process environment variables take precedence over the optional local `.env` file.
-    for (key, val) in std::env::vars_os() {
+    for (key, val) in env {
         if let (Ok(k), Ok(v)) = (key.into_string(), val.into_string()) {
             secrets.insert_env(k, v);
         }

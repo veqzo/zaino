@@ -869,7 +869,10 @@ async fn jsonrpc_validation_and_initialize_handshake() {
     let unknown = send_rpc(&mut ws, 5, "no.such.method", None)
         .await
         .expect("rpc");
-    assert_eq!(unknown["error"]["code"], METHOD_NOT_FOUND);
+    assert_eq!(
+        unknown,
+        json!({"jsonrpc":"2.0","id":5,"error":{"code":METHOD_NOT_FOUND,"message":"method `no.such.method` not found"}})
+    );
 
     // Invalid params -> -32602
     let bad_params = send_rpc(&mut ws, 6, METHOD_CONFIG_READ, Some(json!({})))

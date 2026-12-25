@@ -6,7 +6,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
-use zaino_config::{SecretMap, is_secret_key_name, is_secret_value_pattern};
+use zaino_config::SecretMap;
+
+use super::is_secret_text;
 
 const BYTES: usize = 4096;
 const LINES: usize = 20;
@@ -124,11 +126,7 @@ fn sanitize(text: &str, known: &SecretMap, launch: &SecretMap) -> String {
     // Launch values come from the configuration, so their names do not matter.
     if known.contains_private_value_line_in(text)
         || launch.contains_value_line_in(text)
-        || is_secret_key_name(text)
-        || is_secret_value_pattern(text)
-        || text
-            .split_ascii_whitespace()
-            .any(|word| word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic"))
+        || is_secret_text(text)
     {
         return "\n[redacted]".to_owned();
     }

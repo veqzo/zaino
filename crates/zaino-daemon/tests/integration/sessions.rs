@@ -3955,3 +3955,102 @@ async fn repeated_prompt_id_submits_one_turn() -> anyhow::Result<()> {
     harness.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn prompt_id_must_fit_history_limit() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    register_fake_harness(&harness.handle, "echo", None, Vec::new());
+
+    let repo_dir = harness.tmp.path().join("prompt-id-length-repo");
+    init_git_repo(&repo_dir)?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let ws_added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({ "path": repo_dir })),
+    )
+    .await?;
+    let workspace_id = ws_added["result"]["workspace"]["id"]
+        .as_str()
+        .expect("ws id")
+        .to_owned();
+
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({ "workspace_id": workspace_id, "harness": "fake" })),
+    )
+    .await?;
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    let rejected_id = "r".repeat(129);
+    let rejected = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({
+            "session_id": session_id,
+            "text": "too long",
+            "prompt_id": rejected_id,
+        })),
+    )
+    .await?;
+    assert_eq!(
+        rejected["error"]["code"],
+        zaino_protocol::INVALID_PARAMS,
+        "129-byte prompt_id was not rejected: {rejected}"
+    );
+
+    let accepted_id = "a".repeat(128);
+    let accepted = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_PROMPT,
+        Some(json!({
+            "session_id": session_id,
+            "text": "fits",
+            "prompt_id": accepted_id,
+        })),
+    )
+    .await?;
+    assert!(
+        accepted.get("error").is_none(),
+        "128-byte prompt_id failed: {accepted}"
+    );
+    wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == session_id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+
+    let history = send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({ "session_id": session_id, "after_seq": 0 })),
+    )
+    .await?;
+    let prompts: Vec<_> = history["result"]["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|ev| ev["event"]["kind"] == "prompt_submitted")
+        .collect();
+    assert_eq!(
+        prompts.len(),
+        1,
+        "expected one prompt_submitted: {prompts:?}"
+    );
+    assert_eq!(prompts[0]["event"]["prompt_id"], accepted_id);
+
+    harness.handle.shutdown().await;
+    Ok(())
+}

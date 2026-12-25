@@ -266,12 +266,25 @@ impl AcpReply {
     }
 }
 
+/// Returns whether text has a secret key name, credential form, or auth scheme word.
+///
+/// Stderr lines and ACP error details share this check, so values outside a local
+/// secret map are still refused.
+fn is_secret_text(text: &str) -> bool {
+    zaino_config::is_secret_key_name(text)
+        || zaino_config::is_secret_value_pattern(text)
+        || text
+            .split_ascii_whitespace()
+            .any(|word| word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic"))
+}
+
 /// Builds the public text for a JSON-RPC error from its message and data.
 ///
 /// Text `data`, or text `data.details`, follows the message after `": "`. Control characters
 /// are removed and the detail is limited to [`MAX_ERROR_DETAIL_CHARS`] characters. The secret
 /// check runs on the raw message and the raw detail before cleaning or truncation, and on the
-/// final text, so a local configuration value in any part replaces the whole message.
+/// final text, so a local configuration value in any part replaces the whole message. A raw
+/// detail that matches [`is_secret_text`] is dropped, so the general message stays.
 fn public_error_message(
     message: &str,
     data: &Value,
@@ -287,7 +300,10 @@ fn public_error_message(
         return SECRET_ERROR_MESSAGE.to_owned();
     }
     let mut text = message.to_owned();
-    if let Some(detail) = detail.and_then(format_error_detail) {
+    if let Some(detail) = detail
+        .filter(|detail| !is_secret_text(detail))
+        .and_then(format_error_detail)
+    {
         text.push_str(": ");
         text.push_str(&detail);
     }
@@ -1525,6 +1541,22 @@ mod tests {
             ),
             "Internal error: Mode plan is not allowed"
         );
+    }
+
+    #[test]
+    fn error_detail_with_secret_pattern_is_dropped() {
+        let launch = zaino_config::SecretMap::new();
+        let bearer = "Authorization: Bearer synthetic-bearer-value-1234567890";
+        let long = format!("{} {bearer}", "a".repeat(MAX_ERROR_DETAIL_CHARS));
+        for detail in [bearer.to_owned(), long] {
+            for data in [json!(detail), json!({"details": detail})] {
+                assert_eq!(
+                    public_error_message("Internal error", &data, None, &launch),
+                    "Internal error",
+                    "{data}"
+                );
+            }
+        }
     }
 
     #[test]

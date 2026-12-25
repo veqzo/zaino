@@ -3023,3 +3023,139 @@ async fn archive_whose_delete_stops_part_way_names_the_rest_and_finishes_later()
     assert!(archived["error"].is_null(), "{archived}");
     managed.assert_archived().await
 }
+
+/// Reads the Workspace list until the entry has this `missing` state.
+async fn wait_for_missing(ws: &mut WsClient, missing: bool) -> anyhow::Result<()> {
+    // The ticket allows 5 s. The request ID is new for each read.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for request in 1000.. {
+            let listed = send_rpc(ws, request, METHOD_WORKSPACE_LIST, None).await?;
+            let entry = &listed["result"]["workspaces"][0];
+            if entry["missing"].as_bool().unwrap_or(false) == missing {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::bail!("out of request IDs")
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("missing = {missing} did not appear"))?
+}
+
+#[tokio::test]
+async fn a_renamed_folder_is_missing_until_it_is_back() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    register_fake_harness(&harness.handle, "slow_reply", None, vec![]);
+    let root = dunce::canonicalize(harness.tmp.path())?;
+    let repo = root.join("repo");
+    let moved = root.join("renamed");
+    init_git_repo(&repo)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo})),
+    )
+    .await?;
+    let id = added["result"]["workspace"]["id"].clone();
+    let create = json!({"workspace_id": id, "harness": "fake"});
+    let session = send_rpc(&mut ws, 3, "session.create", Some(create.clone())).await?;
+    let session_id = session["result"]["session"]["id"].clone();
+    assert!(session_id.is_string(), "{session}");
+    let registry = harness.tmp.path().join("data/workspaces.json");
+    let registered = std::fs::read(&registry)?;
+
+    std::fs::rename(&repo, &moved)?;
+    wait_for_missing(&mut ws, true).await?;
+
+    let refused = send_rpc(&mut ws, 4, "session.create", Some(create.clone())).await?;
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert_eq!(message, format!("Folder not found: {}", repo.display()));
+    let prompt = json!({"session_id": session_id, "text": "hello"});
+    let refused = send_rpc(&mut ws, 5, "session.prompt", Some(prompt)).await?;
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert_eq!(message, format!("Folder not found: {}", repo.display()));
+    let listed = send_rpc(&mut ws, 6, "session.list", Some(json!({}))).await?;
+    assert_eq!(listed["result"]["sessions"][0]["id"], session_id);
+    assert_eq!(listed["result"]["sessions"][0]["archived"], false);
+    assert_eq!(std::fs::read(&registry)?, registered, "nothing changes");
+    assert!(!repo.exists());
+
+    std::fs::rename(&moved, &repo)?;
+    wait_for_missing(&mut ws, false).await?;
+
+    // A new Client learns the state at once.
+    ws.close(None).await?;
+    while ws.next().await.is_some() {}
+    std::fs::rename(&repo, &moved)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    tokio::time::timeout(Duration::from_secs(1), wait_for_missing(&mut ws, true)).await??;
+    std::fs::rename(&moved, &repo)?;
+    wait_for_missing(&mut ws, false).await?;
+
+    // Another repository at the same path is not the registered one.
+    std::fs::rename(&repo, &moved)?;
+    init_git_repo(&repo)?;
+    std::fs::remove_dir_all(repo.join(".git"))?;
+    let elsewhere = root.join("elsewhere.git");
+    git(
+        &repo,
+        &[
+            "init",
+            "--quiet",
+            "--separate-git-dir",
+            &elsewhere.display().to_string(),
+        ],
+    )?;
+    wait_for_missing(&mut ws, true).await?;
+    let refused = send_rpc(&mut ws, 7, "session.create", Some(create)).await?;
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains(&repo.display().to_string()), "{refused}");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_replaced_git_directory_is_watched_again() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo = dunce::canonicalize(harness.tmp.path())?.join("repo");
+    init_git_repo(&repo)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo})),
+    )
+    .await?;
+    // The first folder check records the directory that is there now.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // The same repository in a new directory, for example from a backup.
+    let copied = Command::new("cp")
+        .current_dir(&repo)
+        .args(["-R", ".git", ".git.new"])
+        .status()?;
+    anyhow::ensure!(copied.success(), "cp failed");
+    std::fs::rename(repo.join(".git"), repo.join(".git.old"))?;
+    std::fs::rename(repo.join(".git.new"), repo.join(".git"))?;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    git(&repo, &["symbolic-ref", "HEAD", "refs/heads/other"])?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for request in 1000.. {
+            let listed = send_rpc(&mut ws, request, METHOD_WORKSPACE_LIST, None).await?;
+            if listed["result"]["workspaces"][0]["branch"] == "other" {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::bail!("out of request IDs")
+    })
+    .await?
+}

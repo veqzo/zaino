@@ -237,6 +237,7 @@ fn workspace_notifications(app: &mut gpui::TestAppContext) {
             branch: None,
             created_at_ms: 0,
             managed_worktree: false,
+            missing: false,
         },
     });
     assert!(changed.apply(snapshot));

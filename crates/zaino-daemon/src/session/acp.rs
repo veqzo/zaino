@@ -19,6 +19,9 @@ mod stderr;
 use super::program::resolve_program_in_env;
 
 const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum characters kept from an ACP error's `data` or `data.details` text.
+const MAX_ERROR_DETAIL_CHARS: usize = 200;
+const SECRET_ERROR_MESSAGE: &str = "ACP error contained a local configuration value";
 
 type PendingResponses = Arc<StdMutex<HashMap<i64, PendingResponse>>>;
 
@@ -240,6 +243,50 @@ impl AcpReply {
             "id": id,
             "result": {"outcome": outcome},
         }))
+    }
+}
+
+/// Builds the public text for a JSON-RPC error from its message and data.
+///
+/// Text `data`, or text `data.details`, follows the message after `": "`. Control characters
+/// are removed and the detail is limited to [`MAX_ERROR_DETAIL_CHARS`] characters. The secret
+/// check runs on the full text, so a local configuration value in either part replaces the
+/// whole message.
+fn public_error_message(
+    message: &str,
+    data: &Value,
+    secrets: Option<&zaino_config::SecretMap>,
+    launch: &zaino_config::SecretMap,
+) -> String {
+    let mut text = message.to_owned();
+    if let Some(detail) = error_detail(data) {
+        text.push_str(": ");
+        text.push_str(&detail);
+    }
+    if secrets.is_some_and(|vars| vars.contains_value_line_in(&text))
+        || launch.contains_value_line_in(&text)
+    {
+        return SECRET_ERROR_MESSAGE.to_owned();
+    }
+    text
+}
+
+fn error_detail(data: &Value) -> Option<String> {
+    let raw = match data {
+        Value::String(text) => text.as_str(),
+        Value::Object(object) => object.get("details")?.as_str()?,
+        _ => return None,
+    };
+    let detail: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_ERROR_DETAIL_CHARS)
+        .collect();
+    let detail = detail.trim();
+    if detail.is_empty() {
+        None
+    } else {
+        Some(detail.to_owned())
     }
 }
 
@@ -752,19 +799,15 @@ impl AcpClient {
                                     .get("code")
                                     .and_then(Value::as_i64)
                                     .unwrap_or(-32603);
-                                let message = err_obj
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("ACP error");
-                                let message = if secrets
-                                    .as_ref()
-                                    .is_some_and(|vars| vars.contains_value_line_in(message))
-                                    || launch.contains_value_line_in(message)
-                                {
-                                    "ACP error contained a local configuration value"
-                                } else {
-                                    message
-                                };
+                                let message = public_error_message(
+                                    err_obj
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("ACP error"),
+                                    &err_obj["data"],
+                                    secrets.as_ref(),
+                                    &launch,
+                                );
                                 let limit = harness
                                     .and_then(|harness| {
                                         harness.limit_signal(code, &err_obj["data"])
@@ -772,7 +815,7 @@ impl AcpClient {
                                     .map(Box::new);
                                 drop(reply.send(Err(RejectedRequest {
                                     code,
-                                    message: message.to_owned(),
+                                    message,
                                     limit,
                                 })));
                             } else {
@@ -1307,6 +1350,94 @@ mod tests {
     use std::io::{BufRead as _, BufReader};
     use std::os::unix::process::CommandExt as _;
     use std::time::Duration;
+
+    #[test]
+    fn error_text_data_follows_the_general_message() {
+        let launch = zaino_config::SecretMap::new();
+        assert_eq!(
+            public_error_message(
+                "Internal error",
+                &json!("Mode plan is not allowed"),
+                None,
+                &launch,
+            ),
+            "Internal error: Mode plan is not allowed"
+        );
+    }
+
+    #[test]
+    fn error_details_text_follows_the_general_message() {
+        let launch = zaino_config::SecretMap::new();
+        assert_eq!(
+            public_error_message(
+                "Internal error",
+                &json!({"details": "Mode plan is not allowed", "hidden": "not shown"}),
+                None,
+                &launch,
+            ),
+            "Internal error: Mode plan is not allowed"
+        );
+    }
+
+    #[test]
+    fn error_data_without_text_is_not_shown() {
+        let launch = zaino_config::SecretMap::new();
+        for data in [
+            json!({"details": {"text": "nested"}}),
+            json!({"details": 42}),
+            json!({"message": "wrong field"}),
+            json!({"details": "   "}),
+            json!("\u{1b}"),
+            json!(["details"]),
+            Value::Null,
+        ] {
+            assert_eq!(
+                public_error_message("Internal error", &data, None, &launch),
+                "Internal error",
+                "{data}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_details_secret_replaces_the_full_message() {
+        let mut secrets = zaino_config::SecretMap::new();
+        secrets.insert_env(
+            "SYNTHETIC_TOKEN".to_owned(),
+            "synthetic-secret-value".to_owned(),
+        );
+        let launch = zaino_config::SecretMap::new();
+        for (message, data) in [
+            (
+                "Internal error",
+                json!({"details": "denied for synthetic-secret-value"}),
+            ),
+            ("failed with synthetic-secret-value", Value::Null),
+        ] {
+            assert_eq!(
+                public_error_message(message, &data, Some(&secrets), &launch),
+                "ACP error contained a local configuration value"
+            );
+        }
+    }
+
+    #[test]
+    fn error_details_are_bounded_and_remove_control_characters() {
+        let launch = zaino_config::SecretMap::new();
+        let long = format!("start\u{1b}[2J\n{}", "é".repeat(300));
+        let expected_detail: String = format!("start[2J{}", "é".repeat(300))
+            .chars()
+            .take(MAX_ERROR_DETAIL_CHARS)
+            .collect();
+        let text = public_error_message("Internal error", &json!(long), None, &launch);
+        assert_eq!(text, format!("Internal error: {expected_detail}"));
+        assert!(!text.contains(char::is_control), "{text}");
+        assert_eq!(
+            text.strip_prefix("Internal error: ")
+                .map(|detail| detail.chars().count()),
+            Some(MAX_ERROR_DETAIL_CHARS)
+        );
+    }
 
     fn spawn_group_leader(script: &str) -> std::io::Result<Child> {
         Command::new("sh")

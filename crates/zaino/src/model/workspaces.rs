@@ -262,6 +262,8 @@ pub(crate) struct Workspaces {
     loaded: bool,
     /// Sessions that had a tab since this Client started. It is not saved.
     opened: BTreeSet<String>,
+    /// Next `apply` replaces every Session even if its `latest_seq` is lower.
+    replace_on_next_apply: bool,
 }
 
 impl Workspaces {
@@ -285,8 +287,24 @@ impl Workspaces {
         self.loaded
     }
 
+    /// Marks the start of a new Daemon connection so the next list wins.
+    pub(crate) fn mark_reconnected(&mut self) {
+        self.replace_on_next_apply = true;
+    }
+
     /// Reconcile persisted tabs only after both Daemon lists succeed.
-    pub(crate) fn apply(&mut self, snapshot: WorkspaceSnapshot) -> bool {
+    pub(crate) fn apply(&mut self, mut snapshot: WorkspaceSnapshot) -> bool {
+        if self.loaded && !self.replace_on_next_apply {
+            for (key, next) in &mut snapshot.sessions {
+                if let Some(current) = self.snapshot.sessions.get(key)
+                    && current.daemon == next.daemon
+                    && current.latest_seq > next.latest_seq
+                {
+                    *next = current.clone();
+                }
+            }
+        }
+        self.replace_on_next_apply = false;
         if self.loaded && *self.snapshot == snapshot {
             return false;
         }

@@ -166,6 +166,17 @@ pub enum WorkspaceError {
         #[source]
         source: std::io::Error,
     },
+    /// Failed to read or parse the persisted Workspace registry at startup.
+    #[error(
+        "failed to load workspace registry `{path}`: {source}. Repair or restore this file, then start the Daemon again."
+    )]
+    Load {
+        /// Registry file path.
+        path: PathBuf,
+        /// Underlying read or parse error.
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// Details for [`WorkspaceError::ConfirmCommonDir`].
@@ -461,16 +472,13 @@ impl WorkspaceManager {
     pub(crate) fn load_or_new(data_dir: &Path) -> Result<Self, WorkspaceError> {
         let persist_path = data_dir.join("workspaces.json");
         let registry = if persist_path.is_file() {
-            let raw =
-                fs::read_to_string(&persist_path).map_err(|source| WorkspaceError::Persist {
-                    path: persist_path.clone(),
-                    source,
-                })?;
-            serde_json::from_str::<WorkspaceRegistry>(&raw).map_err(|err| {
-                WorkspaceError::Persist {
-                    path: persist_path.clone(),
-                    source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
-                }
+            let raw = fs::read_to_string(&persist_path).map_err(|source| WorkspaceError::Load {
+                path: persist_path.clone(),
+                source,
+            })?;
+            serde_json::from_str::<WorkspaceRegistry>(&raw).map_err(|err| WorkspaceError::Load {
+                path: persist_path.clone(),
+                source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
             })?
         } else {
             WorkspaceRegistry::default()

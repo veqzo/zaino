@@ -146,6 +146,112 @@ async fn damaged_log_affects_only_its_session_and_stays_unchanged() -> anyhow::R
 }
 
 #[tokio::test]
+async fn damaged_meta_affects_only_its_session_and_stays_unchanged() -> anyhow::Result<()> {
+    let (daemon, ids) = finished_sessions(2).await?;
+    let (damaged, whole) = (ids[1].as_str(), ids[0].as_str());
+    let path = dir(&daemon, damaged).join("meta.json");
+    let tmp = daemon.tmp;
+    daemon.handle.shutdown().await;
+    let broken = b"{\"dto\":".to_vec();
+    fs::write(&path, &broken)?;
+
+    let (daemon, mut ws) = restarted(tmp).await?;
+    let listed = send_rpc(&mut ws, 2, METHOD_SESSION_LIST, Some(json!({}))).await?;
+    let sessions = listed["result"]["sessions"].as_array().context("list")?;
+    assert_eq!(sessions.len(), 2);
+    for session in sessions {
+        let state = if session["id"] == damaged {
+            "error"
+        } else {
+            "idle"
+        };
+        assert_eq!(session["state"], state, "{session}");
+    }
+    let listed_damaged = sessions
+        .iter()
+        .find(|session| session["id"] == damaged)
+        .context("damaged Session in list")?;
+    let error = listed_damaged["error"].as_str().context("error")?;
+    assert!(error.contains("meta.json"), "{error}");
+    assert!(error.contains(&path.display().to_string()), "{error}");
+    let opened = subscribe(&mut ws, damaged).await?;
+    assert_eq!(opened["events"], json!([]));
+    let opened_error = opened["session"]["error"].as_str().context("error")?;
+    assert!(opened_error.contains("meta.json"), "{opened_error}");
+    let refused = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id":damaged,"text":"again"})),
+    )
+    .await?;
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("damaged")),
+        "{refused}"
+    );
+    let other = subscribe(&mut ws, whole).await?;
+    assert_ne!(other["events"], json!([]));
+    let repo = daemon.tmp.path().join("history-repo");
+    let added = send_rpc(
+        &mut ws,
+        4,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo})),
+    )
+    .await?;
+    let workspace = added["result"]["workspace"]["id"].clone();
+    let created = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_CREATE,
+        Some(json!({"workspace_id":workspace,"harness":"fake"})),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "{created}");
+    let new_id = created["result"]["session"]["id"]
+        .as_str()
+        .context("new Session ID")?;
+    assert_ne!(new_id, damaged);
+    assert_eq!(new_id, "sess-3");
+    assert_eq!(fs::read(&path)?, broken);
+    daemon.handle.shutdown().await;
+    assert_eq!(fs::read(&path)?, broken);
+    Ok(())
+}
+
+#[tokio::test]
+async fn damaged_meta_read_error_has_the_same_result() -> anyhow::Result<()> {
+    let (daemon, ids) = finished_sessions(2).await?;
+    let (damaged, whole) = (ids[1].as_str(), ids[0].as_str());
+    let path = dir(&daemon, damaged).join("meta.json");
+    let aside = path.with_extension("aside");
+    let tmp = daemon.tmp;
+    daemon.handle.shutdown().await;
+    // A directory in place of the file: the read fails, but the bytes are not a parse error.
+    fs::rename(&path, &aside)?;
+    fs::create_dir(&path)?;
+
+    let (daemon, mut ws) = restarted(tmp).await?;
+    let listed = send_rpc(&mut ws, 2, METHOD_SESSION_LIST, Some(json!({}))).await?;
+    let sessions = listed["result"]["sessions"].as_array().context("list")?;
+    assert_eq!(sessions.len(), 2);
+    let listed_damaged = sessions
+        .iter()
+        .find(|session| session["id"] == damaged)
+        .context("damaged Session in list")?;
+    assert_eq!(listed_damaged["state"], "error", "{listed_damaged}");
+    let error = listed_damaged["error"].as_str().context("error")?;
+    assert!(error.contains("meta.json"), "{error}");
+    let other = subscribe(&mut ws, whole).await?;
+    assert_ne!(other["events"], json!([]));
+    daemon.handle.shutdown().await;
+    assert!(path.is_dir());
+    Ok(())
+}
+
+#[tokio::test]
 async fn damaged_last_line_with_a_newline_is_not_torn() -> anyhow::Result<()> {
     let (daemon, ids) = finished_sessions(1).await?;
     let id = ids[0].as_str();

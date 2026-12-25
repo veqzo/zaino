@@ -414,7 +414,20 @@ fn load_persisted_sessions(
     let mut sessions = BTreeMap::new();
     let mut max_seq_num = 0_u64;
 
-    for meta in loaded {
+    for loaded in loaded {
+        let (meta, damaged_detail) = match loaded {
+            Ok(meta) => (meta, None),
+            Err(damaged) => {
+                tracing::warn!(
+                    session_id = %damaged.id,
+                    path = %damaged.path.display(),
+                    error = %damaged.error,
+                    "cannot load Session metadata"
+                );
+                let detail = damaged.detail();
+                (damaged.synthetic_meta(), Some(detail))
+            }
+        };
         if let Some(num) = meta
             .dto
             .id
@@ -454,7 +467,8 @@ fn load_persisted_sessions(
             supports_load_session: meta.supports_load_session,
             effective_config: meta.effective_config,
             applied_policies: meta.applied_policies,
-            history: history::History::default(),
+            history: damaged_detail
+                .map_or_else(history::History::default, history::History::damaged_meta),
             writes: history::Writes::default(),
             active_turn: None,
             pending_permissions: PendingPermissions::default(),

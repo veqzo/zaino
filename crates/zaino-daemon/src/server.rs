@@ -40,6 +40,7 @@ use crate::workspace::WorkspaceManager;
 use auth::publish_token;
 use handlers::{ServerState, dispatch_request};
 use handshake::validate_upgrade_request;
+use head_watcher::HeadSource;
 use order::Order;
 use watcher::spawn_watcher;
 
@@ -234,6 +235,7 @@ pub(crate) async fn start_server_with_read_timeout(
         config,
         read_timeout,
         Some(crate::session::github::ReaderConfig::default()),
+        HeadSource::NATIVE,
     )
     .await
 }
@@ -249,13 +251,14 @@ pub async fn start_server_for_github_test(
         api: Some(addr),
         bin: Some(bin),
     });
-    start_with_github(config, READ_TIMEOUT, reader).await
+    start_with_github(config, READ_TIMEOUT, reader, HeadSource::NATIVE).await
 }
 
 async fn start_with_github(
     config: ServeConfig,
     read_timeout: Duration,
     reader: Option<crate::session::github::ReaderConfig>,
+    heads: HeadSource,
 ) -> Result<ServeHandle, ServerError> {
     let container_paths = container_paths()?.map(Arc::new);
     let listener = TcpListener::bind(config.bind_addr)
@@ -328,6 +331,7 @@ async fn start_with_github(
         config.paths.programs().clone(),
         notif_tx.clone(),
         config.shutdown.clone(),
+        heads,
     );
     let watcher_task = spawn_watcher(config.paths, notif_tx, config.shutdown.clone()).await;
     let shutdown = config.shutdown.clone();
@@ -483,17 +487,8 @@ async fn transient_token_lock_and_failed_mcp_task_still_allow_restart() -> anyho
 #[cfg(test)]
 #[tokio::test]
 async fn a_slow_client_is_told_to_read_the_lists_again() -> anyhow::Result<()> {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-
     let dir = tempfile::tempdir()?;
-    let paths = DaemonPaths::resolve(&crate::PathOverrides {
-        home_dir: Some(dir.path().to_owned()),
-        store_dir: Some(dir.path().join(".zaino")),
-        config_dir: Some(dir.path().join("config")),
-        data_dir: Some(dir.path().join("data")),
-        ..crate::PathOverrides::default()
-    })?;
-    zaino_config::init_store(paths.store_root())?;
+    let paths = test_paths(dir.path())?;
     let server = start_server(ServeConfig {
         paths,
         bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -501,25 +496,7 @@ async fn a_slow_client_is_told_to_read_the_lists_again() -> anyhow::Result<()> {
         shutdown: CancellationToken::new(),
     })
     .await?;
-    let token = std::fs::read_to_string(&server.token_path)?;
-    let mut request = format!("ws://{}", server.local_addr).into_client_request()?;
-    let key = request.headers()["sec-websocket-key"].as_bytes().to_vec();
-    let credential = zaino_protocol::DaemonAuth::new(token.trim()).upgrade_token(&key);
-    request
-        .headers_mut()
-        .insert("authorization", format!("Bearer {credential}").parse()?);
-    let (mut socket, _) = tokio_tungstenite::connect_async(request).await?;
-    let initialize = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"initialize",
-        "params":{"protocol_version":zaino_protocol::PROTOCOL_VERSION, "nonce":([42_u8; 32]),
-            "client_name":"slow", "client_version":"0.1.0",
-            "capabilities":{"list_notifications":true}}});
-    socket
-        .send(Message::Text(initialize.to_string().into()))
-        .await?;
-    socket
-        .next()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("closed"))??;
+    let mut socket = test_client(&server).await?;
 
     for _ in 0..10_000 {
         drop(
@@ -664,6 +641,7 @@ async fn handle_connection(
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let mut notif_rx = state.notifications.subscribe();
     let _usage_demand = state.usage.demand();
+    let _connected = state.notifications.connected_client();
     let visibility = state.sessions.client_visibility().await;
     let mut requests = Requests::new(&state, visibility, shutdown.child_token());
     let mut held = VecDeque::new();
@@ -1046,4 +1024,131 @@ fn parse_request(raw: &str) -> Result<JsonRpcRequest, Box<JsonRpcResponse>> {
             JsonRpcError::invalid_request(format!("invalid JSON-RPC 2.0 request: {err}")),
         )
     })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn the_head_timer_follows_a_branch_switch_only_for_a_connected_client() -> anyhow::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let paths = test_paths(dir.path())?;
+    let registry = paths.data_dir().join("workspaces.json");
+    let repo = dir.path().join("repo");
+    let git = |args: &[&str]| -> anyhow::Result<()> {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()?;
+        anyhow::ensure!(status.success(), "git {args:?} failed");
+        Ok(())
+    };
+    let switch = |branch: &str| git(&["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")]);
+    std::fs::create_dir(&repo)?;
+    git(&["init", "--quiet"])?;
+    switch("first")?;
+
+    let config = ServeConfig {
+        paths,
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        env_role: None,
+        shutdown: CancellationToken::new(),
+    };
+    let server = start_with_github(config, READ_TIMEOUT, None, HeadSource::Timer).await?;
+    let mut client = test_client(&server).await?;
+    let add = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"workspace.add",
+        "params":{"path":repo}});
+    client.send(Message::Text(add.to_string().into())).await?;
+    while !client
+        .next()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("closed"))??
+        .to_text()?
+        .contains("\"id\":2")
+    {}
+
+    switch("second")?;
+    wait_for_branch(&registry, "second", Duration::from_secs(4)).await?;
+
+    client.close(None).await?;
+    while client.next().await.is_some() {}
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    switch("third")?;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(recorded_branch(&registry)?, "second", "no Client, no timer");
+
+    let _client = test_client(&server).await?;
+    wait_for_branch(&registry, "third", Duration::from_secs(1)).await?;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[cfg(test)]
+fn recorded_branch(registry: &std::path::Path) -> anyhow::Result<String> {
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(registry)?)?;
+    value["by_id"]
+        .as_object()
+        .and_then(|all| all.values().next())
+        .and_then(|workspace| workspace["branch"].as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("no branch in {value}"))
+}
+
+#[cfg(test)]
+async fn wait_for_branch(
+    registry: &std::path::Path,
+    branch: &str,
+    limit: Duration,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(limit, async {
+        while recorded_branch(registry)? != branch {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("branch {branch} did not appear"))?
+}
+
+#[cfg(test)]
+fn test_paths(dir: &std::path::Path) -> anyhow::Result<DaemonPaths> {
+    let paths = DaemonPaths::resolve(&crate::PathOverrides {
+        home_dir: Some(dir.to_owned()),
+        store_dir: Some(dir.join(".zaino")),
+        config_dir: Some(dir.join("config")),
+        data_dir: Some(dir.join("data")),
+        ..crate::PathOverrides::default()
+    })?;
+    zaino_config::init_store(paths.store_root())?;
+    Ok(paths)
+}
+
+/// An initialized Client that asks for `lists.changed`.
+#[cfg(test)]
+async fn test_client(
+    server: &ServeHandle,
+) -> anyhow::Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>>
+{
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    let token = std::fs::read_to_string(&server.token_path)?;
+    let mut request = format!("ws://{}", server.local_addr).into_client_request()?;
+    let key = request.headers()["sec-websocket-key"].as_bytes().to_vec();
+    let credential = zaino_protocol::DaemonAuth::new(token.trim()).upgrade_token(&key);
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {credential}").parse()?);
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await?;
+    let initialize = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"initialize",
+        "params":{"protocol_version":zaino_protocol::PROTOCOL_VERSION, "nonce":([42_u8; 32]),
+            "client_name":"test", "client_version":"0.1.0",
+            "capabilities":{"list_notifications":true}}});
+    socket
+        .send(Message::Text(initialize.to_string().into()))
+        .await?;
+    socket
+        .next()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("closed"))??;
+    Ok(socket)
 }

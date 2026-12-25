@@ -48,10 +48,15 @@ The Client reads both lists after a connection, after an announcement and after
 it missed notifications itself. It asks an older Daemon every two seconds. The
 same tick keeps the diff of the shown Workspace current for both.
 
-A branch switch outside the Daemon arrives through a watch on the `HEAD` of
-each registered checkout
-([head_watcher.rs](crates/zaino-daemon/src/server/head_watcher.rs)). The Daemon
-then records the new branch in `workspaces.json`.
+A branch switch outside the Daemon arrives through
+[head_watcher.rs](crates/zaino-daemon/src/server/head_watcher.rs). On Linux and
+macOS it watches the `HEAD` of each registered checkout. The Daemon then records
+the new branch in `workspaces.json`.
+
+Windows does not rename a folder while a handle inside it is open. There the
+Daemon keeps no watch in a checkout. It reads each `HEAD` every two seconds
+while a Client is connected. Path completion also adds no watch there and
+rebuilds its index after two seconds.
 
 ## Crate Map and Dependency Direction
 

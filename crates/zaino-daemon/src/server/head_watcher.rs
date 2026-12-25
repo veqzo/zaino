@@ -1,27 +1,50 @@
 //! Announces changes of the Workspace list, also a branch switch outside the Daemon.
 //!
-//! Each registered checkout has a watch on the directory of its `HEAD`. Git
-//! replaces that file on each switch. There is no timer.
+//! On Linux and macOS each registered checkout has a watch on the directory of
+//! its `HEAD`. Git replaces that file on each switch. On Windows a timer reads
+//! the files.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
+use tokio::time::{Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::notify::Notifier;
 use crate::programs::ProgramTable;
 use crate::workspace::{Checkout, WorkspaceManager};
 
-struct Heads {
+/// Windows does not rename a folder while a file or folder inside it is open,
+/// and a watch keeps its directory open. A timer holds nothing between two
+/// passes. The interval is that of the list poll that the watch replaced.
+const HEAD_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How the Daemon learns of a new `HEAD`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeadSource {
+    Watch,
+    Timer,
+}
+
+impl HeadSource {
+    pub(super) const NATIVE: Self = if cfg!(windows) {
+        Self::Timer
+    } else {
+        Self::Watch
+    };
+}
+
+struct Watches {
     watcher: RecommendedWatcher,
     /// Git directory and checkout for each Workspace ID.
     watched: BTreeMap<String, (PathBuf, Checkout)>,
 }
 
-impl Heads {
+impl Watches {
     /// Watches new checkouts and drops removed ones. The watch starts before the
     /// first read, so no switch gets lost.
     fn sync(&mut self, workspaces: &WorkspaceManager, programs: &ProgramTable) {
@@ -73,6 +96,52 @@ impl Heads {
     }
 }
 
+enum Heads {
+    Watch(Watches),
+    /// Git directory for each Workspace ID, `None` when it has none. Git
+    /// resolves it only once.
+    Timer(BTreeMap<String, Option<PathBuf>>),
+}
+
+/// One timer pass. It reads the `HEAD` of each checkout and keeps no file open.
+fn read_heads(
+    dirs: &mut BTreeMap<String, Option<PathBuf>>,
+    workspaces: &WorkspaceManager,
+    programs: &ProgramTable,
+) {
+    let Ok(checkouts) = workspaces.checkouts() else {
+        return;
+    };
+    dirs.retain(|id, _| checkouts.iter().any(|checkout| &checkout.id == id));
+    for checkout in checkouts {
+        let dir = dirs
+            .entry(checkout.id.clone())
+            .or_insert_with(|| checkout.git_dir(programs));
+        if let Some(dir) = dir {
+            refresh(workspaces, programs, dir, &checkout);
+        }
+    }
+}
+
+/// Waits for the next pass, or for ever without a timer.
+async fn tick(timer: &mut Option<Interval>) {
+    match timer {
+        Some(timer) => {
+            timer.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// The first tick of a new timer is immediate.
+fn timer_for(clients: usize) -> Option<Interval> {
+    (clients > 0).then(|| {
+        let mut timer = tokio::time::interval(HEAD_INTERVAL);
+        timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        timer
+    })
+}
+
 fn refresh(
     workspaces: &WorkspaceManager,
     programs: &ProgramTable,
@@ -112,32 +181,41 @@ pub(super) fn spawn(
     programs: ProgramTable,
     notifications: Notifier,
     shutdown: CancellationToken,
+    source: HeadSource,
 ) -> tokio::task::JoinHandle<()> {
     // Subscribe here, so no change between this call and the task gets lost.
     let mut registry = workspaces.subscribe_changes();
+    let mut clients = notifications.clients();
     let (sender, mut heads_changed) = mpsc::unbounded_channel();
-    let watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-        let Ok(event) = event else {
-            return;
-        };
-        for dir in changed_heads(&event) {
-            // The receiver is gone only when the Daemon stops.
-            drop(sender.send(dir));
-        }
-    });
-    tokio::spawn(async move {
-        let mut heads = match watcher {
-            Ok(watcher) => Some(Heads {
-                watcher,
-                watched: BTreeMap::new(),
-            }),
-            Err(err) => {
+    let heads = match source {
+        HeadSource::Watch => {
+            notify::recommended_watcher(move |event: notify::Result<Event>| {
+                let Ok(event) = event else {
+                    return;
+                };
+                for dir in changed_heads(&event) {
+                    // The receiver is gone only when the Daemon stops.
+                    drop(sender.send(dir));
+                }
+            })
+            .inspect_err(|err| {
                 tracing::warn!(%err, "cannot watch Git HEAD; branch names can be old");
-                None
-            }
-        };
+            })
+            .ok()
+            .map(|watcher| {
+                Heads::Watch(Watches {
+                    watcher,
+                    watched: BTreeMap::new(),
+                })
+            })
+        }
+        HeadSource::Timer => Some(Heads::Timer(BTreeMap::new())),
+    };
+    tokio::spawn(async move {
+        let mut heads = heads;
+        let mut timer = None;
         loop {
-            // `None` is a change of the registry.
+            // `None` is a change of the registry or a pass of the timer.
             let changed = tokio::select! {
                 () = shutdown.cancelled() => break,
                 changed = registry.changed() => {
@@ -145,8 +223,22 @@ pub(super) fn spawn(
                         break;
                     }
                     notifications.lists_changed();
+                    // The timer picks up a new checkout with its next pass.
+                    if let Some(Heads::Timer(dirs)) = &mut heads {
+                        dirs.retain(|_, dir| dir.is_some());
+                        continue;
+                    }
                     None
                 }
+                Ok(()) = clients.changed(), if source == HeadSource::Timer => {
+                    // A new timer also gives a new Client the branches at once.
+                    timer = timer_for(*clients.borrow_and_update());
+                    if let Some(Heads::Timer(dirs)) = &mut heads {
+                        dirs.retain(|_, dir| dir.is_some());
+                    }
+                    continue;
+                }
+                () = tick(&mut timer) => None,
                 Some(changed) = heads_changed.recv() => Some(changed),
             };
             let Some(mut current) = heads.take() else {
@@ -155,9 +247,12 @@ pub(super) fn spawn(
             let workspaces = Arc::clone(&workspaces);
             let programs = programs.clone();
             let done = tokio::task::spawn_blocking(move || {
-                match changed {
-                    Some(dir) => current.head_changed(&workspaces, &programs, dir.as_deref()),
-                    None => current.sync(&workspaces, &programs),
+                match (&mut current, changed) {
+                    (Heads::Watch(watches), Some(dir)) => {
+                        watches.head_changed(&workspaces, &programs, dir.as_deref());
+                    }
+                    (Heads::Watch(watches), None) => watches.sync(&workspaces, &programs),
+                    (Heads::Timer(dirs), _) => read_heads(dirs, &workspaces, &programs),
                 }
                 current
             })

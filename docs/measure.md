@@ -12,8 +12,29 @@ on a desktop. The agy program override points to fake-acp-agent with a
 synthetic login. The turn stays open after one message. The second home
 contains 300 archived Sessions with 2,000 short events each. The command
 checks the count by RPC. On headless Linux it skips window-dependent
-scenarios. Linux window detection needs xdotool and X11. macOS window
-inspection needs System Events permission.
+scenarios. Linux window detection needs xdotool and X11.
+
+Windows starts one warm-up PowerShell before the measured processes start.
+The warm-up gets 60 s, so a cold first start does not count as a hang. Later
+queries use 15 s. Each query runs in its own PowerShell process and adds no
+CPU time to the measured process.
+
+Before a window scenario runs, the script checks that the Client window is
+shown or minimized as the scenario requires. If the window starts minimized,
+is not minimized for the minimized scenario, or cannot be found, the script
+prints the scenario key and the reason, records the client values as not
+measured, and does not take a wrong sample.
+
+macOS window inspection needs System Events permission. A missing permission
+prints one message with the setting to change: System Settings → Privacy &
+Security → Accessibility for assistive access, or Automation for Apple events.
+The first-window value is then not measured, but the scenarios that need no
+window count still run.
+
+The script prints the CPU resolution on start: Linux from `getconf CLK_TCK`
+(10 ms with 100 ticks per second), Windows 15.625 ms, and macOS 10 ms. An
+over-budget CPU value that is smaller than one resolution step is not a
+failure. Other limits keep the strict comparison.
 
 CPU is cumulative process time in milliseconds during the sample.
 RSS is the final resident size rounded up to MiB. Wakeups use a proxy.
@@ -26,10 +47,14 @@ First reply ends at authenticated initialize. First window ends at native
 window detection. Sizes are bytes on disk.
 
 Use `node scripts/measure.mjs --json` to print candidate measurements after
-the table. Record OS, architecture, display Hz, load and commit separately.
-Review values before adding them to scripts/budgets.json. Never raise an
-existing limit. Over-budget values return exit code 1. Missing counters
-and missing budgets cannot pass. Compare only like platforms.
+the table. The JSON object is keyed by the platform key, for example
+`linux-x64-headless`, `win32-x64-desktop` or `darwin-arm64-desktop`, also when a
+window value is not measured. Record OS, architecture, display Hz, load and
+commit separately. Review values before adding them to scripts/budgets.json.
+Never raise an existing limit. Over-budget values return exit code 1. Missing
+counters and missing budgets cannot pass. Compare only like platforms.
+
+Run `node --test scripts/measure.test.mjs` for the script's unit tests.
 
 ## Unchanged release baseline
 

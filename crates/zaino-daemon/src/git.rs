@@ -1106,10 +1106,17 @@ mod tests {
     }
 
     #[test]
+    fn default_git_timeout_matches_production_value() {
+        assert_eq!(DEFAULT_GIT_TIMEOUT, Duration::from_secs(60));
+    }
+
+    #[test]
     fn git_times_out_and_kills_helper_after_leader_exits() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let programs = ProgramTable::default();
         run_git(&programs, Some(tmp.path()), ["init"])?;
+        // Git for Windows can need seconds to start the helper on a busy machine.
+        let timeout = Duration::from_millis(if cfg!(windows) { 8_000 } else { 1_500 });
         let result = run_git_raw(
             &programs,
             Some(tmp.path()),
@@ -1118,7 +1125,7 @@ mod tests {
                 "alias.wait=!(: > helper-started; for i in $(seq 1 200); do if test -f helper-release; then : > helper-escaped; exit; fi; sleep 0.1; done) &",
                 "wait",
             ],
-            Duration::from_secs(8),
+            timeout,
         );
         assert!(
             matches!(result, Err(GitError::Timeout { .. })),
@@ -1126,7 +1133,7 @@ mod tests {
         );
         assert!(tmp.path().join("helper-started").exists());
         std::fs::write(tmp.path().join("helper-release"), b"")?;
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(500));
         assert!(
             !tmp.path().join("helper-escaped").exists(),
             "Git helper survived containment"

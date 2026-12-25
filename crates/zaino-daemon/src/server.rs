@@ -343,6 +343,7 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
         WS_READ_TIMEOUT,
         Some(crate::session::github::ReaderConfig::default()),
         HeadSource::NATIVE,
+        head_watcher::HeadIntervals::default(),
     )
     .await
 }
@@ -384,6 +385,28 @@ pub(crate) async fn start_server_with_read_timeout(
         read_timeout,
         Some(crate::session::github::ReaderConfig::default()),
         HeadSource::NATIVE,
+        head_watcher::HeadIntervals::default(),
+    )
+    .await
+}
+
+/// Starts a server with shortened `HEAD` and folder watch intervals for integration tests.
+#[cfg(feature = "test-support")]
+pub async fn start_server_with_head_intervals(
+    config: ServeConfig,
+    head_interval: Duration,
+    folder_interval: Duration,
+) -> Result<ServeHandle, ServerError> {
+    start_with_github(
+        config,
+        WS_PING_INTERVAL,
+        WS_READ_TIMEOUT,
+        None,
+        HeadSource::NATIVE,
+        head_watcher::HeadIntervals {
+            head: head_interval,
+            folder: folder_interval,
+        },
     )
     .await
 }
@@ -395,9 +418,23 @@ pub async fn start_server_for_github_test(
     bin: PathBuf,
     api: Option<SocketAddr>,
 ) -> Result<ServeHandle, ServerError> {
+    start_server_for_github_test_with_timers(config, bin, api, None, None).await
+}
+
+/// Runs Session tests with a private gh search path, loopback API, and timer overrides.
+#[cfg(feature = "test-support")]
+pub async fn start_server_for_github_test_with_timers(
+    config: ServeConfig,
+    bin: PathBuf,
+    api: Option<SocketAddr>,
+    merge_ms: Option<u64>,
+    timer_ms: Option<u64>,
+) -> Result<ServeHandle, ServerError> {
     let reader = api.map(|addr| crate::session::github::ReaderConfig {
         api: Some(addr),
         bin: Some(bin),
+        merge_ms,
+        timer_ms,
     });
     start_with_github(
         config,
@@ -405,6 +442,7 @@ pub async fn start_server_for_github_test(
         WS_READ_TIMEOUT,
         reader,
         HeadSource::NATIVE,
+        head_watcher::HeadIntervals::default(),
     )
     .await
 }
@@ -415,6 +453,7 @@ async fn start_with_github(
     read_timeout: Duration,
     reader: Option<crate::session::github::ReaderConfig>,
     heads: HeadSource,
+    head_intervals: head_watcher::HeadIntervals,
 ) -> Result<ServeHandle, ServerError> {
     let started = Instant::now();
     let container_paths = container_paths()?.map(Arc::new);
@@ -501,6 +540,7 @@ async fn start_with_github(
         notif_tx.clone(),
         run_shutdown.clone(),
         heads,
+        head_intervals,
     );
     let watcher_task = spawn_watcher(config.paths, notif_tx, run_shutdown.clone()).await;
     let shutdown = run_shutdown.clone();
@@ -1290,6 +1330,7 @@ async fn the_head_timer_follows_a_branch_switch_only_for_a_connected_client() ->
         WS_READ_TIMEOUT,
         None,
         HeadSource::Timer,
+        head_watcher::HeadIntervals::default(),
     )
     .await?;
     let mut client = test_client(&server).await?;

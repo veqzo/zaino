@@ -3133,7 +3133,11 @@ async fn wait_for_missing(ws: &mut WsClient, missing: bool) -> anyhow::Result<()
     reason = "Integration test renames the Workspace folder"
 )]
 async fn a_renamed_folder_is_missing_until_it_is_back() -> anyhow::Result<()> {
-    let harness = SessionTestHarness::start().await?;
+    let harness = SessionTestHarness::start_with_head_intervals(
+        Duration::from_millis(150),
+        Duration::from_millis(200),
+    )
+    .await?;
     register_fake_harness(&harness.handle, "slow_reply", None, vec![]);
     let root = dunce::canonicalize(harness.tmp.path())?;
     let repo = root.join("repo");
@@ -3222,7 +3226,11 @@ async fn a_renamed_folder_is_missing_until_it_is_back() -> anyhow::Result<()> {
     reason = "Integration test replaces the repository Git directory"
 )]
 async fn a_replaced_git_directory_is_watched_again() -> anyhow::Result<()> {
-    let harness = SessionTestHarness::start().await?;
+    let harness = SessionTestHarness::start_with_head_intervals(
+        Duration::from_millis(150),
+        Duration::from_millis(200),
+    )
+    .await?;
     let repo = dunce::canonicalize(harness.tmp.path())?.join("repo");
     init_git_repo(&repo)?;
     let mut ws = harness.connect().await?;
@@ -3235,7 +3243,7 @@ async fn a_replaced_git_directory_is_watched_again() -> anyhow::Result<()> {
     )
     .await?;
     // The first folder check records the directory that is there now.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
 
     // The same repository in a new directory, for example from a backup.
     let copied = Command::new("cp")
@@ -3245,7 +3253,8 @@ async fn a_replaced_git_directory_is_watched_again() -> anyhow::Result<()> {
     anyhow::ensure!(copied.success(), "cp failed");
     std::fs::rename(repo.join(".git"), repo.join(".git.old"))?;
     std::fs::rename(repo.join(".git.new"), repo.join(".git"))?;
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    // 5x the 200 ms folder check interval so the replaced .git directory is re-watched.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
 
     git(&repo, &["symbolic-ref", "HEAD", "refs/heads/other"])?;
     tokio::time::timeout(Duration::from_secs(5), async {

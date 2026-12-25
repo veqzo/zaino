@@ -55,10 +55,13 @@ pub use paths::{
     ENV_HOME, ENV_MACHINE, ENV_NATIVE_CONFIG_DIR, ENV_ROLE, ENV_STORE_DIR, ENV_WORKSPACE_ROOT,
     PathOverrides,
 };
-#[cfg(feature = "test-support")]
-pub use server::start_server_for_github_test;
 pub use server::{
     ServeConfig, ServeHandle, ServerError, resolve_bind_addr, run_serve, start_server,
+};
+#[cfg(feature = "test-support")]
+pub use server::{
+    start_server_for_github_test, start_server_for_github_test_with_timers,
+    start_server_with_head_intervals,
 };
 pub use status::{
     ConfigCategory, EffectiveConfigReport, EffectiveConfigRequest, EffectiveConfigRow, ItemSource,

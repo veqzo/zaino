@@ -31,6 +31,21 @@ const HEAD_INTERVAL: Duration = Duration::from_secs(2);
 /// A Client sees a missing folder within 5 s.
 const FOLDER_INTERVAL: Duration = Duration::from_secs(4);
 
+#[derive(Clone, Copy)]
+pub(super) struct HeadIntervals {
+    pub(super) head: Duration,
+    pub(super) folder: Duration,
+}
+
+impl Default for HeadIntervals {
+    fn default() -> Self {
+        Self {
+            head: HEAD_INTERVAL,
+            folder: FOLDER_INTERVAL,
+        }
+    }
+}
+
 /// How the Daemon learns of a new `HEAD`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HeadSource {
@@ -216,10 +231,10 @@ async fn tick(timer: &mut Option<Interval>) {
 }
 
 /// The first tick of a new timer is immediate.
-fn timer_for(clients: usize, source: HeadSource) -> Option<Interval> {
+fn timer_for(clients: usize, source: HeadSource, intervals: HeadIntervals) -> Option<Interval> {
     let period = match source {
-        HeadSource::Watch => FOLDER_INTERVAL,
-        HeadSource::Timer => HEAD_INTERVAL,
+        HeadSource::Watch => intervals.folder,
+        HeadSource::Timer => intervals.head,
     };
     (clients > 0).then(|| {
         let mut timer = tokio::time::interval(period);
@@ -283,6 +298,7 @@ pub(super) fn spawn(
     notifications: Notifier,
     shutdown: CancellationToken,
     source: HeadSource,
+    intervals: HeadIntervals,
 ) -> tokio::task::JoinHandle<()> {
     spawn_with(
         workspaces,
@@ -290,6 +306,7 @@ pub(super) fn spawn(
         notifications,
         shutdown,
         source,
+        intervals,
         create_watch,
     )
 }
@@ -300,6 +317,7 @@ fn spawn_with(
     notifications: Notifier,
     shutdown: CancellationToken,
     source: HeadSource,
+    intervals: HeadIntervals,
     create: HeadWatcherFactory,
 ) -> tokio::task::JoinHandle<()> {
     // Subscribe here, so no change between this call and the task gets lost.
@@ -328,7 +346,7 @@ fn spawn_with(
                 }
                 Ok(()) = clients.changed() => {
                     // The first tick of a new timer serves a new Client at once.
-                    timer = timer_for(*clients.borrow_and_update(), heads.source());
+                    timer = timer_for(*clients.borrow_and_update(), heads.source(), intervals);
                     if let Heads::Timer(dirs) = &mut heads {
                         dirs.retain(|_, dir| dir.is_some());
                     }
@@ -393,7 +411,10 @@ mod tests {
     use notify::{Event, EventKind, RecommendedWatcher};
     use tokio_util::sync::CancellationToken;
 
-    use super::{HeadEventSender, HeadSource, changed_heads, spawn_with};
+    use super::{
+        FOLDER_INTERVAL, HEAD_INTERVAL, HeadEventSender, HeadIntervals, HeadSource, changed_heads,
+        spawn_with,
+    };
     use crate::notify::Notifier;
     use crate::programs::ProgramTable;
     use crate::workspace::WorkspaceManager;
@@ -410,6 +431,15 @@ mod tests {
             .status()?;
         anyhow::ensure!(status.success(), "git {args:?} failed");
         Ok(())
+    }
+
+    #[test]
+    fn default_interval_constants_match_production_values() {
+        assert_eq!(HEAD_INTERVAL, Duration::from_secs(2));
+        assert_eq!(FOLDER_INTERVAL, Duration::from_secs(4));
+        let defaults = HeadIntervals::default();
+        assert_eq!(defaults.head, Duration::from_secs(2));
+        assert_eq!(defaults.folder, Duration::from_secs(4));
     }
 
     #[test]
@@ -442,6 +472,7 @@ mod tests {
             notifications.clone(),
             shutdown.clone(),
             HeadSource::Watch,
+            HeadIntervals::default(),
             failing_watcher,
         );
 

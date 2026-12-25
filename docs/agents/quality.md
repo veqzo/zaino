@@ -67,3 +67,21 @@ regression test results in the pull request.
       Dismiss stale approvals when the diff changes.
 - [ ] Require `Rust quality` from GitHub Actions and an up-to-date branch.
 - [ ] Activate the ruleset and verify that a failing check blocks merging.
+
+## Target and worktree hygiene
+
+Do not share one `CARGO_TARGET_DIR` across parallel worktrees. Cargo's
+`target/.cargo-lock` serializes concurrent builds and forces rebuilds when
+branches differ. Keep a separate `target/` per worktree and use a shared
+build cache such as `sccache` instead.
+
+In `scripts/check.mjs`, `cargo mutants` runs with
+`CARGO_TARGET_DIR=target/mutants` and `-o target/mutants` so its
+`CARGO_INCREMENTAL=1` artifacts do not pollute `target/debug/incremental`.
+
+Use `node scripts/clean-target.mjs` to inspect stale generated folders inside
+the current checkout's `target/` directory and report other worktree `target/`
+sizes. It is dry-run by default and never deletes worktrees or follows
+symlinks/junctions. Pass `--apply` to remove only the listed known generated
+folders (`target/mutants`, `target/llvm-cov-target`, `target/tmp`, and
+`target/debug/incremental` when `CARGO_INCREMENTAL=0`).

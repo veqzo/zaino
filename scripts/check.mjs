@@ -120,7 +120,7 @@ if (suite === undefined || suite === "lint") {
 
 if (suite === undefined || suite === "tests") {
   ensureNextest();
-  run({}, process.execPath, ["--test", "scripts/measure.test.mjs"]);
+  run({}, process.execPath, ["--test", "scripts/measure.test.mjs", "scripts/clean-target.test.mjs"]);
 
   // Pre-build workspace bins once so client integration tests reuse them
   // without feature-unification rebuilds or .cargo-lock contention.
@@ -160,9 +160,15 @@ if (mode === "--ci" && (suite === undefined || suite === "policy")) {
   // Linux floor. Other platforms may report other line counts.
   cargo("llvm-cov", "--locked", "-p", "zaino-protocol", "--summary-only", "--fail-under-lines", "82.96");
   // A mutation can leave parameters unused. Test the changed behavior anyway.
+  // Keep mutants artifacts out of the main target/debug/incremental directory.
+  const mutantsDir = path.join(targetDir, "mutants");
   run(
-    { CARGO_BUILD_WARNINGS: "warn", CARGO_INCREMENTAL: "1" },
+    {
+      CARGO_BUILD_WARNINGS: "warn",
+      CARGO_INCREMENTAL: "1",
+      CARGO_TARGET_DIR: mutantsDir,
+    },
     "cargo",
-    ["mutants", "-p", "zaino-protocol", "-f", "harness_kind.rs", "-f", "bind.rs", "-C=--locked", "-o", "target"],
+    ["mutants", "-p", "zaino-protocol", "-f", "harness_kind.rs", "-f", "bind.rs", "-C=--locked", "-o", mutantsDir],
   );
 }

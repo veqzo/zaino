@@ -157,18 +157,38 @@ async fn long_turn_replaces_the_metadata_only_for_state_changes() -> anyhow::Res
     let data = daemon.tmp.path().join("data");
     #[cfg(target_os = "macos")]
     let watched_meta = data.join("sessions").join(&id).join("meta.json");
+    #[cfg(target_os = "macos")]
+    let callback_meta = watched_meta.clone();
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let recorded = match event {
             Err(error) => Err(error),
             #[cfg(target_os = "macos")]
-            Ok(event) => record_event(event, &watched_meta),
+            Ok(event) => record_event(event, &callback_meta),
             #[cfg(not(target_os = "macos"))]
             Ok(event) => Ok(record_event(event)),
         };
         drop(tx.send(recorded));
     })?;
     watcher.watch(&data, RecursiveMode::Recursive)?;
+    // A create-time replacement can be delivered after the watch starts. The start
+    // marker orders earlier work before it, so wait for its event before counting.
+    fs::write(data.join("watch-start"), b"")?;
+    loop {
+        let received = rx.recv_timeout(Duration::from_secs(10))??;
+        if received
+            .event
+            .paths
+            .iter()
+            .any(|path| path.ends_with("watch-start"))
+        {
+            break;
+        }
+    }
+    // FSEvents reads the identity when it handles the event, so a stale event can
+    // still report the identity meta.json had before the prompt.
+    #[cfg(target_os = "macos")]
+    let before_prompt_identity = file_identity(&watched_meta)?;
 
     send_rpc(
         &mut ws,
@@ -198,7 +218,9 @@ async fn long_turn_replaces_the_metadata_only_for_state_changes() -> anyhow::Res
             break;
         }
         #[cfg(target_os = "macos")]
-        if let Some(identity) = received.identity {
+        if let Some(identity) = received.identity
+            && identity != before_prompt_identity
+        {
             replacements.record_identity(identity);
         }
         #[cfg(not(target_os = "macos"))]

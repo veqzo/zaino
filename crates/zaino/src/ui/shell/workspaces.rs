@@ -150,7 +150,6 @@ impl ZainoShell {
         cx: &mut Context<Self>,
     ) {
         let daemon = self.daemon.clone();
-        self.workspace_shell.model.mark_reconnected();
         let path = self.workspace_shell.path.clone();
         let load = !self.workspace_shell.loaded;
         let runtime = self.tokio_rt.clone();

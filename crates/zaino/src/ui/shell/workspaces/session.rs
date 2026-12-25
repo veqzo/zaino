@@ -17,6 +17,7 @@ use zaino_protocol::{
 mod composer;
 pub(super) mod island;
 mod motion;
+mod selecting;
 mod timeline;
 mod views;
 
@@ -32,6 +33,7 @@ use super::{Tab, ZainoShell};
 use crate::theme::{ColorToken, colors, layout, unit};
 use crate::ui::KeyboardControl as _;
 use crate::ui::pixel_wave::PixelWave;
+use crate::ui::selection::{Part, SelectableText, Selection};
 
 const REPLAY_BATCH: usize = 128;
 
@@ -39,6 +41,16 @@ struct RowRender<'a> {
     window: &'a mut Window,
     now: Instant,
     reduce: bool,
+    row: u64,
+    selection: Option<Selection>,
+    painted: crate::ui::selection::Painted,
+}
+
+impl RowRender<'_> {
+    /// The text at `part` of this row, as [`Content::parts`] lists it.
+    fn text(&self, part: usize, shown: Part) -> SelectableText {
+        SelectableText::new(self.row, part, shown, self.selection, self.painted.clone())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +116,7 @@ pub(in crate::ui::shell) struct Sessions {
     degraded_completion_workspaces: HashSet<String>,
     island: island::Island,
     archiving: HashSet<String>,
+    selecting: selecting::State,
 }
 
 impl Sessions {
@@ -442,6 +455,11 @@ impl ZainoShell {
 
     pub(in crate::ui::shell) fn watch_selected_session(&mut self, cx: &mut Context<Self>) {
         self.watch_diff(cx);
+        let shown = match self.workspace_shell.model.active() {
+            Some(Tab::Session(id)) => Some(id.as_str()),
+            _ => None,
+        };
+        self.workspace_shell.sessions.selecting.keep_only(shown);
         let model = &self.workspace_shell.model;
         let active = match model.active() {
             Some(Tab::Session(id)) => model.session(id),
@@ -747,6 +765,12 @@ impl ZainoShell {
                     .flex_1()
                     .min_h(unit(0.0))
                     .w_full()
+                    .relative()
+                    // Painted first: the rows of this frame record their texts anew.
+                    .child({
+                        let painted = self.workspace_shell.sessions.selecting.painted.clone();
+                        gpui::canvas(|_, _, _| {}, move |_, (), _, _| painted.clear()).absolute()
+                    })
                     .child(crate::ui::scrollbar::scrollbars_for(
                         "session-timeline",
                         crate::ui::scrollbar::ScrollSource::List(timeline.list.clone()),
@@ -757,7 +781,8 @@ impl ZainoShell {
                                 return div().into_any_element();
                             };
                             let shell = shell.read(cx);
-                            let row = &shell.workspace_shell.sessions.timelines[&id].rows[index];
+                            let sessions = &shell.workspace_shell.sessions;
+                            let row = &sessions.timelines[&id].rows[index];
                             shell.render_timeline_row(
                                 &id,
                                 index,
@@ -767,10 +792,18 @@ impl ZainoShell {
                                     window,
                                     now,
                                     reduce,
+                                    row: row.id,
+                                    selection: sessions.selecting.selection(&id),
+                                    painted: sessions.selecting.painted.clone(),
                                 },
                             )
                         })
                         .size_full(),
+                    ))
+                    .child(selecting::listener(
+                        session.id.clone(),
+                        timeline.list.clone(),
+                        cx.weak_entity(),
                     )),
             );
             if timeline.thinking {
@@ -824,8 +857,11 @@ impl ZainoShell {
                 .debug_selector(move || format!("session-{label}-{seq}"))
                 .keyboard_control()
                 .cursor_pointer()
-                .on_click(move |_, _, cx| {
+                .on_click(move |event, _, cx| {
                     drop(shell.update(cx, |shell, cx| {
+                        if shell.click_selected_text(event) {
+                            return;
+                        }
                         if let Some(timeline) =
                             shell.workspace_shell.sessions.timelines.get_mut(&id)
                         {
@@ -844,24 +880,24 @@ impl ZainoShell {
                     .px(unit(15.0))
                     .py(unit(10.0))
                     .line_height(gpui::relative(1.6))
-                    .child(text.clone()),
+                    .child(render.text(0, Part::new(text.clone()))),
             ),
             Content::ChildResult(text) => div().child(
                 marked("child-result", seq)
                     .line_height(gpui::relative(1.6))
                     .text_color(colors::TEXT_2.to_hsla())
-                    .child(text.clone()),
+                    .child(render.text(0, Part::new(text.clone()))),
             ),
             Content::Agent(text) => {
                 #[cfg(all(test, debug_assertions))]
                 crate::ui::redraw_budget::MESSAGE_BYTES
                     .with(|bytes| bytes.set(bytes.get() + text.len()));
-                let line = text.strip_suffix('\n').unwrap_or(text);
+                let line = timeline::agent_line(text);
                 div().child(
                     marked("agent", seq)
                         .line_height(gpui::relative(1.6))
                         .when(line.is_empty(), |row| row.h(unit(13.0 * 1.6)))
-                        .child(line.to_owned()),
+                        .child(render.text(0, Part::new(line.to_owned()))),
                 )
             }
             Content::Permission(permission) => {
@@ -976,15 +1012,11 @@ impl ZainoShell {
                         .py(unit(2.0))
                         .rounded(unit(7.0))
                         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                        .child(format!(
-                            "{} {}{}",
-                            if tool.expanded { "▾" } else { "▸" },
-                            tool.title,
-                            tool.duration
-                                .map_or_else(String::new, |ms| format!(" · {ms}ms"))
-                        )),
+                        .child(render.text(0, tool.title_part())),
                 );
                 if output > 0.0 && !tool.output.is_empty() {
+                    // The output parts follow the title part.
+                    let mut part = 0;
                     let lines: usize = tool
                         .output
                         .iter()
@@ -1005,16 +1037,23 @@ impl ZainoShell {
                                     .text_size(unit(11.5))
                                     .line_height(unit(17.0))
                                     .text_color(appearance.output.to_hsla())
-                                    .children(
-                                        tool.output
-                                            .iter()
-                                            .flat_map(|text| text.lines())
-                                            .map(|line| div().child(line.to_owned())),
-                                    ),
+                                    .children(tool.output_lines().map(|line| {
+                                        part += 1;
+                                        div().child(render.text(part, Part::new(line.to_owned())))
+                                    })),
                             ),
                     );
                 }
+                let mut part = if tool.expanded {
+                    tool.output_lines().count()
+                } else {
+                    0
+                };
                 for (index, diff) in tool.diffs.iter().enumerate() {
+                    let mut text = |shown: Part| {
+                        part += 1;
+                        render.text(part, shown)
+                    };
                     tool_row = tool_row.child(
                         div()
                             .id(("diff", index))
@@ -1034,7 +1073,7 @@ impl ZainoShell {
                                     .bg(colors::BG_INPUT.to_hsla())
                                     .flex()
                                     .justify_between()
-                                    .child(diff.path.clone())
+                                    .child(text(Part::new(diff.path.clone())))
                                     .child(format!("+{} −{}", diff.added, diff.removed)),
                             )
                             .when(diff.removed > 0, |el| {
@@ -1043,7 +1082,7 @@ impl ZainoShell {
                                         .px(unit(14.0))
                                         .py(unit(3.0))
                                         .bg(colors::DIFF_REMOVED.to_hsla())
-                                        .child(diff.before.clone()),
+                                        .child(text(Part::new(diff.before.clone()))),
                                 )
                             })
                             .when(diff.added > 0, |el| {
@@ -1052,7 +1091,7 @@ impl ZainoShell {
                                         .px(unit(14.0))
                                         .py(unit(3.0))
                                         .bg(colors::DIFF_ADDED.to_hsla())
-                                        .child(diff.after.clone()),
+                                        .child(text(Part::new(diff.after.clone()))),
                                 )
                             }),
                     );
@@ -1247,37 +1286,40 @@ impl ZainoShell {
             .min_w(unit(0.0))
             .child(title_text);
         let mut title_row = div().flex().items_center().justify_between().gap(unit(8.0));
-        title_row =
-            match row.status {
-                PermissionStatus::Answered(_) => {
-                    let mut answered = marked("permission-answered", seq)
-                        .flex()
-                        .flex_1()
-                        .min_w(unit(0.0))
-                        .child(title_line);
-                    if expandable {
-                        let id = id.to_owned();
-                        let shell = shell.clone();
-                        answered = answered.keyboard_control().cursor_pointer().on_click(
-                            move |_, _, cx| {
-                                drop(shell.update(cx, |shell, cx| {
-                                    if let Some(timeline) =
-                                        shell.workspace_shell.sessions.timelines.get_mut(&id)
-                                    {
-                                        timeline.toggle(index);
-                                        cx.notify();
-                                    }
-                                }));
-                            },
-                        );
-                    }
-                    title_row.child(answered)
+        title_row = match row.status {
+            PermissionStatus::Answered(_) => {
+                let mut answered = marked("permission-answered", seq)
+                    .flex()
+                    .flex_1()
+                    .min_w(unit(0.0))
+                    .child(title_line);
+                if expandable {
+                    // A drag over the title opens nothing.
+                    let id = id.to_owned();
+                    let shell = shell.clone();
+                    answered = answered.keyboard_control().cursor_pointer().on_click(
+                        move |event, _, cx| {
+                            drop(shell.update(cx, |shell, cx| {
+                                if shell.click_selected_text(event) {
+                                    return;
+                                }
+                                if let Some(timeline) =
+                                    shell.workspace_shell.sessions.timelines.get_mut(&id)
+                                {
+                                    timeline.toggle(index);
+                                    cx.notify();
+                                }
+                            }));
+                        },
+                    );
                 }
-                PermissionStatus::Expired => {
-                    title_row.child(marked("permission-expired", seq).child(title_line))
-                }
-                PermissionStatus::Pending => title_row.child(title_line),
-            };
+                title_row.child(answered)
+            }
+            PermissionStatus::Expired => {
+                title_row.child(marked("permission-expired", seq).child(title_line))
+            }
+            PermissionStatus::Pending => title_row.child(title_line),
+        };
         if !row.policy_files.is_empty() {
             let policy_label = row
                 .policy_files
@@ -1302,6 +1344,7 @@ impl ZainoShell {
         }
         card = card.child(title_row).child(
             div()
+                .debug_selector(move || format!("session-permission-command-{seq}"))
                 .mt(unit(8.0))
                 .px(unit(12.0))
                 .py(unit(9.0))
@@ -1310,7 +1353,7 @@ impl ZainoShell {
                 .font_family(self.fonts.mono.clone())
                 .text_size(unit(12.0))
                 .text_color(colors::TEXT.to_hsla())
-                .child(row.title.clone()),
+                .child(render.text(0, Part::new(row.title.clone()))),
         );
         if self
             .workspace_shell
@@ -1342,7 +1385,9 @@ impl ZainoShell {
                     .text_size(unit(11.5))
                     .line_height(unit(17.0))
                     .text_color(colors::TEXT_2.to_hsla())
-                    .children(result.lines().map(|line| div().child(line.to_owned()))),
+                    .children((1..).zip(result.lines()).map(|(part, line)| {
+                        div().child(render.text(part, Part::new(line.to_owned())))
+                    })),
             );
         }
         if pending && matches!(row.status, PermissionStatus::Pending) {

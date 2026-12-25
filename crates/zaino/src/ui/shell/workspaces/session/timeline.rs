@@ -10,6 +10,7 @@ use zaino_protocol::{
 };
 
 use super::motion::{CollapseState, ColorTransition, RiseState};
+use crate::ui::selection::Part;
 
 pub(in crate::ui::shell) struct PreparedEvent {
     pub(super) session_id: String,
@@ -112,6 +113,7 @@ pub(in crate::ui::shell) struct Timeline {
     pub(super) commands: Vec<HarnessCommand>,
     pub(super) list: ListState,
     pub(super) rows: Vec<Row>,
+    next_row: u64,
     permissions: BTreeMap<String, usize>,
     permission_tools: HashMap<String, Vec<usize>>,
     tools: HashMap<String, usize>,
@@ -143,6 +145,7 @@ impl Default for Timeline {
             commands: Vec::new(),
             list,
             rows: Vec::new(),
+            next_row: 0,
             permissions: BTreeMap::new(),
             permission_tools: HashMap::new(),
             tools: HashMap::new(),
@@ -155,6 +158,8 @@ impl Default for Timeline {
 }
 
 pub(super) struct Row {
+    /// Grows with the row order and never changes, so a selection stays on its text.
+    pub(super) id: u64,
     pub(super) seq: u64,
     pub(super) content: Content,
     pub(super) fresh: Cell<bool>,
@@ -169,6 +174,38 @@ pub(super) enum Content {
     Plan(Plan),
     Tool(Tool),
     Deck(Deck),
+}
+
+impl Content {
+    /// The selectable texts, in the order and form that the row shows.
+    pub(super) fn parts(&self) -> Vec<Part> {
+        match self {
+            Self::User(text) | Self::ChildResult(text) => vec![Part::new(text.clone())],
+            Self::Agent(text) => vec![Part::new(agent_line(text).to_owned())],
+            Self::Permission(permission) => {
+                let result = permission
+                    .result
+                    .as_ref()
+                    .filter(|_| permission.result_expanded);
+                std::iter::once(Part::new(permission.title.clone()))
+                    .chain(
+                        result
+                            .into_iter()
+                            .flat_map(|text| text.lines())
+                            .map(|line| Part::new(line.to_owned())),
+                    )
+                    .collect()
+            }
+            Self::Tool(tool) => tool.parts(),
+            // Status cards, not message or tool output text.
+            Self::Plan(_) | Self::Deck(_) => Vec::new(),
+        }
+    }
+}
+
+/// A hard line without the break that ends it.
+pub(super) fn agent_line(text: &str) -> &str {
+    text.strip_suffix('\n').unwrap_or(text)
 }
 
 pub(super) struct Permission {
@@ -307,6 +344,7 @@ impl Timeline {
             },
         );
         self.seq = old.seq;
+        self.next_row = old.next_row;
         // A cancelled replay leaves the rest of its history unread.
         self.subscribed = old.subscribed && old.replay.is_none();
         self.waiting = old.waiting;
@@ -534,7 +572,9 @@ impl Timeline {
 
     fn push(&mut self, content: Content, fresh: bool) -> usize {
         let index = self.rows.len();
+        self.next_row += 1;
         self.rows.push(Row {
+            id: self.next_row,
             seq: self.seq,
             content,
             fresh: Cell::new(fresh),
@@ -755,6 +795,40 @@ impl Timeline {
 }
 
 impl Tool {
+    /// The clickable title line. Its arrow is a marker.
+    pub(super) fn title_part(&self) -> Part {
+        let marker = if self.expanded { "▾ " } else { "▸ " };
+        let duration = self
+            .duration
+            .map_or_else(String::new, |ms| format!(" · {ms}ms"));
+        Part {
+            text: format!("{marker}{}{duration}", self.title).into(),
+            skip: marker.len(),
+        }
+    }
+
+    /// The output lines that an open row shows.
+    pub(super) fn output_lines(&self) -> impl Iterator<Item = &str> {
+        self.output.iter().flat_map(|text| text.lines())
+    }
+
+    fn parts(&self) -> Vec<Part> {
+        let mut parts = vec![self.title_part()];
+        if self.expanded {
+            parts.extend(self.output_lines().map(|line| Part::new(line.to_owned())));
+        }
+        for diff in &self.diffs {
+            parts.push(Part::new(diff.path.clone()));
+            if diff.removed > 0 {
+                parts.push(Part::new(diff.before.clone()));
+            }
+            if diff.added > 0 {
+                parts.push(Part::new(diff.after.clone()));
+            }
+        }
+        parts
+    }
+
     /// Secondary line shown on a Sub-agent card.
     pub(super) fn subtitle(&self) -> Option<SharedString> {
         if let Some(command) = self

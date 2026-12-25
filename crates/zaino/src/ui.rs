@@ -11,6 +11,7 @@ pub(crate) mod redraw_budget;
 pub(crate) mod relative_clock;
 mod scrollbar;
 pub(crate) mod segmented;
+pub(crate) mod selection;
 pub mod shell;
 pub mod sidebar;
 pub(crate) mod sync_row;

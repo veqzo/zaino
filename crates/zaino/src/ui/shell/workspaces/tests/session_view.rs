@@ -39,6 +39,7 @@ async fn new_session_fixture(app: &mut TestAppContext) -> anyhow::Result<Fixture
 }
 
 mod feedback;
+mod selection;
 mod window_keys;
 
 #[gpui::test]

@@ -1,5 +1,9 @@
 //! Scripted fake ACP agent binary used by `zaino-daemon` integration tests.
 
+#[path = "fake_acp_agent/bad_behavior.rs"]
+mod bad_behavior;
+
+use bad_behavior::BadBehavior;
 use std::collections::BTreeSet;
 use std::io::{BufRead as _, BufReader};
 use std::path::PathBuf;
@@ -269,7 +273,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         .nth(1)
         .or_else(|| std::env::var("ZAINO_FAKE_ACP_SCENARIO").ok())
         .unwrap_or_else(|| "echo".to_owned());
-    let ignore_stdin_eof = args.iter().any(|arg| arg == "--ignore-stdin-eof");
+    let bad_behavior = BadBehavior::from_id(&scenario);
+    let ignore_stdin_eof = bad_behavior == Some(BadBehavior::IgnoresStdinEof)
+        || args.iter().any(|arg| arg == "--ignore-stdin-eof");
     let ignore_cancel =
         scenario == "ignore_cancel" || args.iter().any(|arg| arg == "--ignore-cancel");
     let (tx, rx) = mpsc::channel::<Option<Value>>();
@@ -305,6 +311,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut current_model = "fast".to_owned();
     let mut current_mode = "default".to_owned();
     let mut loaded = false;
+    let mut bad_done = false;
 
     while let Ok(Some(msg)) = rx.recv() {
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
@@ -442,6 +449,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             }
             "session/load" => {
+                if bad_behavior == Some(BadBehavior::ExitsDuringLoad) && take_once_marker(&args) {
+                    return Ok(ExitCode::from(18));
+                }
                 loaded = true;
                 if let Some(req_id) = id {
                     if scenario == "no_load_session" {
@@ -512,6 +522,134 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let Some(req_id) = id else {
                     continue;
                 };
+                if let Some(behavior) = bad_behavior {
+                    let echo = format!("echo:{prompt_text}");
+                    let stop_reason = match behavior {
+                        BadBehavior::IgnoresCancel if !loaded => {
+                            send_update(&mut stdout, &session_id, "holding open")?;
+                            // Wait for the Daemon to stop this process. Cancels are ignored.
+                            while let Ok(Some(_message)) = rx.recv() {}
+                            return Ok(ExitCode::SUCCESS);
+                        }
+                        BadBehavior::WaitsForPermissionAfterCancel if !bad_done => {
+                            bad_done = true;
+                            send_update(&mut stdout, &session_id, "requesting permission")?;
+                            send_permission_request(
+                                &mut stdout,
+                                &session_id,
+                                9001,
+                                "tc-1",
+                                "Run shell command",
+                            )?;
+                            let decision = wait_for_permission_reply(&rx, 9001);
+                            send_update(
+                                &mut stdout,
+                                &session_id,
+                                &format!("permission:{decision}"),
+                            )?;
+                            if decision == "cancelled" {
+                                "cancelled"
+                            } else {
+                                "end_turn"
+                            }
+                        }
+                        BadBehavior::SendsUnknownRequest if !bad_done => {
+                            bad_done = true;
+                            let update = match check_acp_requests(
+                                &mut stdout,
+                                &rx,
+                                &session_id,
+                                "unknown_request",
+                            ) {
+                                Ok(()) => "acp-check:ok".to_owned(),
+                                Err(detail) => format!("acp-check:fail:{detail}"),
+                            };
+                            send_update(&mut stdout, &session_id, &update)?;
+                            "end_turn"
+                        }
+                        BadBehavior::SendsInvalidUtf8Line => {
+                            if !bad_done {
+                                bad_done = true;
+                                std::io::Write::write_all(
+                                    &mut stdout,
+                                    b"\xff\xfe invalid-utf8-line-marker\n",
+                                )?;
+                                std::io::Write::flush(&mut stdout)?;
+                            }
+                            send_update(&mut stdout, &session_id, &echo)?;
+                            "end_turn"
+                        }
+                        BadBehavior::SendsLineAboveLimit => {
+                            if bad_done {
+                                send_update(&mut stdout, &session_id, &echo)?;
+                            } else {
+                                bad_done = true;
+                                let prefix = format!(
+                                    r#"{{"jsonrpc":"2.0","id":7701,"method":"session/request_permission","params":{{"sessionId":"{session_id}","options":[{{"optionId":"allow_once","name":"Allow once"}}],"padding":""#
+                                );
+                                write_oversized_line(&mut stdout, &prefix, r#""}}"#)?;
+                                let reply = next_check_reply(&rx, Duration::from_secs(5)).and_then(
+                                    |reply| expect_error_reply(&reply, &json!(7701), -32600),
+                                );
+                                let update = match reply {
+                                    Ok(()) => "oversized-reply:-32600".to_owned(),
+                                    Err(detail) => format!("oversized-reply:fail:{detail}"),
+                                };
+                                send_update(&mut stdout, &session_id, &update)?;
+                            }
+                            "end_turn"
+                        }
+                        BadBehavior::ClosesStdoutAndLives => {
+                            if !bad_done && !loaded {
+                                close_stdout()?;
+                                loop {
+                                    std::thread::sleep(Duration::from_secs(60));
+                                }
+                            }
+                            send_update(&mut stdout, &session_id, &echo)?;
+                            "end_turn"
+                        }
+                        BadBehavior::ExitsDuringTurn => {
+                            if !bad_done && !loaded {
+                                return Ok(ExitCode::from(17));
+                            }
+                            send_update(&mut stdout, &session_id, &echo)?;
+                            "end_turn"
+                        }
+                        BadBehavior::SendsUpdateAfterTurnEnd if !bad_done => {
+                            bad_done = true;
+                            send_update(&mut stdout, &session_id, "before end")?;
+                            send_json(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": {"stopReason": "end_turn"}
+                                }),
+                            )?;
+                            send_update(&mut stdout, &session_id, "after end")?;
+                            continue;
+                        }
+                        BadBehavior::IgnoresCancel
+                        | BadBehavior::WaitsForPermissionAfterCancel
+                        | BadBehavior::SendsUnknownRequest
+                        | BadBehavior::ExitsDuringLoad
+                        | BadBehavior::SendsUpdateAfterTurnEnd
+                        | BadBehavior::IgnoresStdinEof => {
+                            send_update(&mut stdout, &session_id, &echo)?;
+                            "end_turn"
+                        }
+                    };
+                    send_json(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"stopReason": stop_reason}
+                        }),
+                    )?;
+                    continue;
+                }
                 match scenario.as_str() {
                     "invalid_utf8_line" => {
                         use std::io::Write as _;
@@ -1188,6 +1326,20 @@ fn wait_for_permission_reply(rx: &mpsc::Receiver<Option<Value>>, expected_id: i6
         }
     }
     "disconnected".to_owned()
+}
+
+fn take_once_marker(args: &[std::ffi::OsString]) -> bool {
+    let Some(path) = args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--once-marker").then_some(&pair[1]))
+    else {
+        return true;
+    };
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .is_ok()
 }
 
 fn main() -> ExitCode {

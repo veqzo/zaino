@@ -1,0 +1,5 @@
+[profile.default]
+test-threads = "num-cpus"
+
+[profile.worker]
+test-threads = 4

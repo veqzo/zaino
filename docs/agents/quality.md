@@ -2,9 +2,22 @@
 
 Install Node.js and cargo-nextest 0.9.154. Run the Paseo check or
 `node scripts/check.mjs` from the workspace root. It checks formatting,
-all targets and features with Clippy, library tests, protocol integration
-tests, tidy and doctests.
-The first build also compiles GPUI. A successful check prints nothing.
+all targets and features with Clippy, `scripts/measure.test.mjs`, the full
+workspace suite with `cargo nextest run --workspace --locked`, and doctests
+when `crates/` contains at least one doctest block (`/// ```` ` or `//! ```` `).
+The first build also compiles GPUI.
+
+Profiles live in `.config/nextest.toml`:
+- `default` uses `test-threads = "num-cpus"` for solo, post-merge, and CI runs.
+- `worker` uses `test-threads = 4` for concurrent worktree agents
+  (`node scripts/check.mjs --worker`).
+
+For inner-loop scoped runs without `-p` feature-unification rebuilds, run:
+`cargo nextest run --workspace --locked -E 'package(=<crate>)'`
+or `node scripts/check.mjs --fast` (library tests, `zaino-protocol`, and tidy).
+
+`scripts/check.mjs` respects `CARGO_BUILD_JOBS` when it is set. In `--ci`
+mode without `CARGO_BUILD_JOBS`, it defaults to `min(6, available CPUs)`.
 
 Run `node scripts/check.mjs --ci` for the full suite on this machine. It
 runs the `lint`, `tests` and `policy` suites. `policy` runs

@@ -1,22 +1,25 @@
 use gpui::{App, Entity, QuitMode, actions};
 
-use super::ZainoShell;
+use super::{ZainoShell, window_actions};
+use crate::ui::title_bar::TitleBarOs;
 
 actions!(zaino, [Quit]);
 
 impl ZainoShell {
     /// Routes application Quit and last-window close through owned Daemon cleanup.
+    /// On macOS it also sets the menu bar and the window keys.
     pub fn register_quit(shell: &Entity<Self>, cx: &mut App) {
         cx.set_quit_mode(QuitMode::Explicit);
-        #[cfg(target_os = "macos")]
-        {
+        if TitleBarOs::current(cx) == TitleBarOs::Macos {
             cx.bind_keys([gpui::KeyBinding::new("cmd-q", Quit, None)]);
+            let window_menu = window_actions::register(cx);
             cx.set_menus([
-                gpui::Menu::new("Zaino").items([gpui::MenuItem::action("Quit Zaino", Quit)])
+                gpui::Menu::new("Zaino").items([gpui::MenuItem::action("Quit Zaino", Quit)]),
+                window_menu,
             ]);
+        } else {
+            cx.bind_keys([gpui::KeyBinding::new("ctrl-q", Quit, None)]);
         }
-        #[cfg(not(target_os = "macos"))]
-        cx.bind_keys([gpui::KeyBinding::new("ctrl-q", Quit, None)]);
         let owner = shell.clone();
         cx.on_action(move |_: &Quit, cx| Self::quit(&owner, cx));
         let owner = shell.clone();

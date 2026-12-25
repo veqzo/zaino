@@ -5,8 +5,13 @@ use std::fmt;
 use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
+
+use tokio::io::AsyncReadExt as _;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -62,9 +67,14 @@ use zaino_protocol::{
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
+use crate::stderr_tail::{MAX_STDOUT_PREFIX_BYTES, StderrTail, stdout_text_before_frame};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for the SSH stderr reader to drain after initialization fails.
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long to wait for buffered SSH stdout when initialization fails.
+const STDOUT_READ_TIMEOUT: Duration = Duration::from_millis(100);
 /// The Daemon ends a start at its own limit and then answers.
 const SESSION_CREATE_TIMEOUT: Duration =
     zaino_protocol::SESSION_START_TIMEOUT.saturating_add(Duration::from_secs(15));
@@ -147,16 +157,89 @@ impl SshProcess {
     }
 }
 
-fn ssh_bridge_init_error(err: DaemonClientError) -> DaemonClientError {
+fn ssh_bridge_init_error(
+    err: DaemonClientError,
+    stderr: &StderrTail,
+    stdout: Option<&str>,
+) -> DaemonClientError {
     match err {
         DaemonClientError::Timeout { .. } => DaemonClientError::Transport {
-            detail: SSH_BRIDGE_HANDSHAKE_TIMEOUT.to_owned(),
+            detail: ssh_bridge_error_detail(SSH_BRIDGE_HANDSHAKE_TIMEOUT, stderr, stdout),
         },
         DaemonClientError::Transport { .. } => DaemonClientError::Transport {
-            detail: SSH_BRIDGE_INIT_FAILED.to_owned(),
+            detail: ssh_bridge_error_detail(SSH_BRIDGE_INIT_FAILED, stderr, stdout),
         },
         other => other,
     }
+}
+
+fn ssh_bridge_error_detail(base: &str, stderr: &StderrTail, stdout: Option<&str>) -> String {
+    let mut detail = base.to_owned();
+    if let Some(stdout) = stdout {
+        detail.push_str("\nThe remote shell wrote text to stdout before the Bridge started:\n");
+        detail.push_str(stdout);
+    }
+    let stderr = stderr.text();
+    if !stderr.is_empty() {
+        detail.push_str("\nSSH stderr:\n");
+        detail.push_str(&stderr);
+    }
+    detail
+}
+
+#[derive(Default)]
+struct StdoutProbe {
+    inner: Option<tokio::process::ChildStdout>,
+    prefix: Vec<u8>,
+}
+
+struct StdoutPrefix {
+    state: Arc<Mutex<StdoutProbe>>,
+}
+
+impl tokio::io::AsyncRead for StdoutPrefix {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let mut state = this.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let StdoutProbe { inner, prefix } = &mut *state;
+        let Some(inner) = inner.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        let filled = buf.filled().len();
+        let poll = Pin::new(inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll {
+            let room = MAX_STDOUT_PREFIX_BYTES.saturating_sub(prefix.len());
+            let new = &buf.filled()[filled..];
+            let take = room.min(new.len());
+            prefix.extend_from_slice(&new[..take]);
+        }
+        poll
+    }
+}
+
+async fn take_stdout_prefix(state: &Arc<Mutex<StdoutProbe>>) -> Option<String> {
+    let (inner, mut prefix) = {
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        (state.inner.take(), std::mem::take(&mut state.prefix))
+    };
+    if let Some(mut inner) = inner {
+        let mut buffer = [0_u8; 1024];
+        while prefix.len() < MAX_STDOUT_PREFIX_BYTES {
+            match tokio::time::timeout(STDOUT_READ_TIMEOUT, inner.read(&mut buffer)).await {
+                Ok(Ok(0) | Err(_)) | Err(_) => break,
+                Ok(Ok(read)) => {
+                    let room = MAX_STDOUT_PREFIX_BYTES.saturating_sub(prefix.len());
+                    let take = room.min(read);
+                    prefix.extend_from_slice(&buffer[..take]);
+                }
+            }
+        }
+    }
+    stdout_text_before_frame(&prefix)
 }
 
 /// Live WebSocket JSON-RPC 2.0 client connected to `zaino-daemon serve`.
@@ -296,15 +379,29 @@ impl WsDaemonClient {
             .args(["-oBatchMode=yes", destination, "zaino-daemon", "bridge"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|err| error(format!("ssh: {err}")))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| error("missing SSH stderr".into()))?;
+        let stderr_tail = StderrTail::new();
+        let stderr_task = tokio::spawn(stderr_tail.clone().capture_async(stderr));
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| error("missing SSH stdout".into()))?;
+        let probe = StdoutProbe {
+            inner: Some(stdout),
+            prefix: Vec::new(),
+        };
+        let stdout_state = Arc::new(Mutex::new(probe));
         let pipes = tokio::io::join(
-            child
-                .stdout
-                .take()
-                .ok_or_else(|| error("missing SSH stdout".into()))?,
+            StdoutPrefix {
+                state: Arc::clone(&stdout_state),
+            },
             child
                 .stdin
                 .take()
@@ -314,9 +411,23 @@ impl WsDaemonClient {
             .max_message_size(Some(MAX_FRAME_SIZE_BYTES))
             .max_frame_size(Some(MAX_FRAME_SIZE_BYTES));
         let stream = WebSocketStream::from_raw_socket(pipes, Role::Client, Some(config)).await;
-        Self::start(stream, destination.into(), None, Some(child))
-            .await
-            .map_err(ssh_bridge_init_error)
+        match Self::start(stream, destination.into(), None, Some(child)).await {
+            Ok(client) => {
+                // Keep reading stderr for the whole connection so a full pipe cannot block ssh.
+                drop(stderr_task);
+                Ok(client)
+            }
+            Err(err) => {
+                match tokio::time::timeout(STDERR_DRAIN_TIMEOUT, stderr_task).await {
+                    Ok(_) => {}
+                    Err(_) => {
+                        tracing::debug!("SSH stderr reader did not finish within the drain limit");
+                    }
+                }
+                let stdout = take_stdout_prefix(&stdout_state).await;
+                Err(ssh_bridge_init_error(err, &stderr_tail, stdout.as_deref()))
+            }
+        }
     }
 
     async fn start<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
@@ -1011,13 +1122,21 @@ mod tests {
         use super::ssh_bridge_init_error;
         use crate::daemon_client::DaemonClientError;
 
-        let timeout = ssh_bridge_init_error(DaemonClientError::Timeout {
-            operation: "initialize".to_owned(),
-        })
+        let timeout = ssh_bridge_init_error(
+            DaemonClientError::Timeout {
+                operation: "initialize".to_owned(),
+            },
+            &crate::stderr_tail::StderrTail::default(),
+            None,
+        )
         .to_string();
-        let refused = ssh_bridge_init_error(DaemonClientError::Transport {
-            detail: "connection closed".to_owned(),
-        })
+        let refused = ssh_bridge_init_error(
+            DaemonClientError::Transport {
+                detail: "connection closed".to_owned(),
+            },
+            &crate::stderr_tail::StderrTail::default(),
+            None,
+        )
         .to_string();
 
         assert_ne!(timeout, refused);

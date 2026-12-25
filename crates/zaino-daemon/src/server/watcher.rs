@@ -33,7 +33,7 @@ pub(crate) async fn spawn_watcher(
     tx: crate::notify::Notifier,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
-    let (ev_tx, mut ev_rx) = mpsc::channel::<PathBuf>(WATCHER_CHANNEL_CAPACITY);
+    let (ev_tx, mut ev_rx) = mpsc::channel::<Option<PathBuf>>(WATCHER_CHANNEL_CAPACITY);
     let overflowed = Arc::new(AtomicBool::new(false));
     let build_paths = paths.clone();
     let build_overflowed = Arc::clone(&overflowed);
@@ -70,7 +70,7 @@ pub(crate) async fn spawn_watcher(
                         () = shutdown.cancelled() => break,
                         maybe_path = ev_rx.recv() => {
                             let Some(path) = maybe_path else { break };
-                            pending_paths.insert(path);
+                            pending_paths.extend(path);
                             // Fixed deadline from the first event in a batch prevents starvation.
                             flush_deadline = Some(tokio::time::Instant::now() + DEBOUNCE_WINDOW);
                         }
@@ -81,7 +81,7 @@ pub(crate) async fn spawn_watcher(
                         () = shutdown.cancelled() => break,
                         maybe_path = ev_rx.recv() => {
                             let Some(path) = maybe_path else { break };
-                            pending_paths.insert(path);
+                            pending_paths.extend(path);
                         }
                         () = tokio::time::sleep_until(deadline) => {
                             let batch = std::mem::take(&mut pending_paths);
@@ -129,24 +129,37 @@ pub(crate) async fn spawn_watcher(
 }
 
 fn create_watcher(
-    ev_tx: mpsc::Sender<PathBuf>,
+    ev_tx: mpsc::Sender<Option<PathBuf>>,
     overflowed: Arc<AtomicBool>,
 ) -> notify::Result<RecommendedWatcher> {
-    notify::recommended_watcher(move |res: notify::Result<Event>| {
-        let Ok(event) = res else {
-            return;
-        };
-        if matches!(
-            event.kind,
-            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-        ) {
-            for path in event.paths {
-                if let Err(mpsc::error::TrySendError::Full(_)) = ev_tx.try_send(path) {
-                    overflowed.store(true, Ordering::Release);
-                }
+    notify::recommended_watcher(move |res| forward_event(res, &ev_tx, &overflowed))
+}
+
+/// Queues the changed paths of one event. Runs on the `notify` thread.
+/// `None` only starts a flush, for an event that has no path.
+fn forward_event(
+    res: notify::Result<Event>,
+    ev_tx: &mpsc::Sender<Option<PathBuf>>,
+    overflowed: &AtomicBool,
+) {
+    let Ok(event) = res else {
+        return;
+    };
+    // The backend dropped events, so anything can have changed.
+    if event.need_rescan() {
+        overflowed.store(true, Ordering::Release);
+        // A full channel already starts a flush.
+        ev_tx.try_send(None).ok();
+    } else if matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    ) {
+        for path in event.paths {
+            if let Err(mpsc::error::TrySendError::Full(_)) = ev_tx.try_send(Some(path)) {
+                overflowed.store(true, Ordering::Release);
             }
         }
-    })
+    }
 }
 
 /// Registers the current set of watch roots and returns whether any watch was added or upgraded.
@@ -387,5 +400,30 @@ async fn emit_notifications_for_batch(
             NOTIFY_SYNC_STATUS_CHANGED,
             payload,
         )));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use notify::event::Flag;
+    use notify::{Event, EventKind};
+    use tokio::sync::mpsc;
+
+    use super::forward_event;
+
+    #[test]
+    fn a_lost_event_queue_queues_a_full_refresh() {
+        let (sender, mut queued) = mpsc::channel(1);
+        let overflowed = AtomicBool::new(false);
+
+        forward_event(Ok(Event::new(EventKind::Other)), &sender, &overflowed);
+        assert!(queued.try_recv().is_err());
+
+        let lost = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        forward_event(Ok(lost), &sender, &overflowed);
+        assert!(queued.try_recv().is_ok(), "nothing wakes the flush");
+        assert!(overflowed.load(Ordering::Acquire));
     }
 }

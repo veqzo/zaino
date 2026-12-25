@@ -2878,9 +2878,28 @@ pub(crate) fn bound_session_for_wire(session: &mut SessionDto, max_bytes: usize)
     if fits(session) {
         return;
     }
+    // Shrink progress, model, and mode further step by step before dropping any.
+    let mut sub_cap = field_cap * 2;
+    loop {
+        if let Some(progress) = session.progress.as_mut() {
+            truncate_progress_for_wire(progress, sub_cap);
+        }
+        if let Some(model) = session.model.as_mut() {
+            truncate_selection_for_wire(model, sub_cap);
+        }
+        if let Some(mode) = session.mode.as_mut() {
+            truncate_selection_for_wire(mode, sub_cap);
+        }
+        if fits(session) {
+            return;
+        }
+        if sub_cap == 0 {
+            break;
+        }
+        sub_cap /= 2;
+    }
+    // Drop progress before selections so model/mode current_id survive when possible.
     session.progress = None;
-    session.model = None;
-    session.mode = None;
     if fits(session) {
         return;
     }
@@ -2900,6 +2919,14 @@ pub(crate) fn bound_session_for_wire(session: &mut SessionDto, max_bytes: usize)
     if fits(session) {
         return;
     }
+    session.mode = None;
+    if fits(session) {
+        return;
+    }
+    session.model = None;
+    if fits(session) {
+        return;
+    }
     session.error = None;
     session.read_only_reason = None;
     session.title = None;
@@ -2907,35 +2934,82 @@ pub(crate) fn bound_session_for_wire(session: &mut SessionDto, max_bytes: usize)
 
 /// Bounds a list of [`SessionDto`] wire copies to fit within `max_bytes`.
 ///
-/// Records smaller than their fair share are left untouched unless the total
-/// still exceeds `max_bytes`. Session entries are never dropped.
+/// Uses water-filling so records that fit under the cap stay untouched and
+/// their unused budget goes to larger records. Records that cannot shrink to
+/// the cap are accounted for at their actual size so the remaining records
+/// receive a smaller cap. Session entries are never dropped.
 pub(crate) fn bound_sessions_for_wire(sessions: &mut [SessionDto], max_bytes: usize) {
-    let total_bytes = |items: &[SessionDto]| -> usize {
-        if items.is_empty() {
-            return 2;
-        }
-        let body: usize = items
-            .iter()
-            .map(|s| encoded_len(s).unwrap_or(usize::MAX / 4))
-            .fold(0usize, usize::saturating_add);
-        body.saturating_add(2)
-            .saturating_add(items.len().saturating_sub(1))
-    };
-    if total_bytes(sessions) <= max_bytes {
+    if sessions.is_empty() {
         return;
     }
     let overhead = 2usize.saturating_add(sessions.len().saturating_sub(1));
-    let per_session = max_bytes.saturating_sub(overhead) / sessions.len().max(1);
-    for session in sessions.iter_mut() {
-        if encoded_len(session).is_none_or(|n| n > per_session) {
-            bound_session_for_wire(session, per_session);
-        }
-    }
-    if total_bytes(sessions) <= max_bytes {
+    let budget = max_bytes.saturating_sub(overhead);
+    let mut sizes: Vec<usize> = sessions
+        .iter()
+        .map(|s| encoded_len(s).unwrap_or(usize::MAX / 4))
+        .collect();
+    let total = |sizes: &[usize]| -> usize {
+        sizes
+            .iter()
+            .copied()
+            .fold(0usize, usize::saturating_add)
+            .saturating_add(overhead)
+    };
+    if total(&sizes) <= max_bytes {
         return;
     }
-    for session in sessions.iter_mut() {
-        bound_session_for_wire(session, per_session);
+    let mut fixed = vec![false; sessions.len()];
+    let mut sorted = Vec::with_capacity(sessions.len());
+    loop {
+        let mut remaining = budget;
+        sorted.clear();
+        for (i, &size) in sizes.iter().enumerate() {
+            if fixed[i] {
+                remaining = remaining.saturating_sub(size);
+            } else {
+                sorted.push(size);
+            }
+        }
+        if sorted.is_empty() {
+            break;
+        }
+        sorted.sort_unstable();
+        let mut left = sorted.len();
+        let mut cap = 0usize;
+        for &size in &sorted {
+            let share = remaining / left;
+            if size <= share {
+                remaining = remaining.saturating_sub(size);
+                left -= 1;
+            } else {
+                cap = share;
+                break;
+            }
+        }
+        if left == 0 {
+            break;
+        }
+        let mut changed = false;
+        let mut newly_fixed = false;
+        for (i, session) in sessions.iter_mut().enumerate() {
+            if fixed[i] || sizes[i] <= cap {
+                continue;
+            }
+            let prev = sizes[i];
+            bound_session_for_wire(session, cap);
+            let next = encoded_len(session).unwrap_or(usize::MAX / 4);
+            sizes[i] = next;
+            if next < prev {
+                changed = true;
+            }
+            if next > cap {
+                fixed[i] = true;
+                newly_fixed = true;
+            }
+        }
+        if total(&sizes) <= max_bytes || (!changed && !newly_fixed) {
+            break;
+        }
     }
 }
 
@@ -3417,5 +3491,221 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert!(!record.pending_permissions.is_empty());
         assert_eq!(record.dto.state, SessionStateKind::NeedsYou);
+    }
+
+    fn test_session_dto(id: &str) -> SessionDto {
+        SessionDto {
+            progress: None,
+            id: id.into(),
+            workspace_id: "ws-1".into(),
+            harness: "fake".into(),
+            lineup_id: None,
+            role: None,
+            title: None,
+            model: None,
+            mode: None,
+            state: SessionStateKind::Running,
+            error: None,
+            read_only: false,
+            read_only_reason: None,
+            archived: false,
+            policy_rules_unenforced: false,
+            latest_seq: 0,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+
+    fn test_selection(
+        current_id: &str,
+        count: usize,
+        desc_len: usize,
+    ) -> zaino_protocol::SessionSelection {
+        zaino_protocol::SessionSelection {
+            current_id: current_id.to_owned(),
+            available: (0..count)
+                .map(|i| {
+                    let id = if i == 0 {
+                        current_id.to_owned()
+                    } else {
+                        format!("{current_id}-opt-{i}")
+                    };
+                    zaino_protocol::SessionSelectionOption {
+                        id,
+                        name: format!("Option {i} {}", "N".repeat(20)),
+                        description: Some("D".repeat(desc_len)),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn bound_session_shrinks_model_mode_progress_before_dropping() {
+        let mut session = test_session_dto("sess-1");
+        session.progress = Some(zaino_protocol::SessionProgress {
+            github: zaino_protocol::TicketSnapshot {
+                ticket: Some(zaino_protocol::TicketData {
+                    title: "T".repeat(400),
+                    state: zaino_protocol::TicketState::Open,
+                    spec: None,
+                    counts: None,
+                }),
+                ..Default::default()
+            },
+            step: Some(zaino_protocol::SessionStep {
+                position: 1,
+                count: 2,
+                text: "S".repeat(400),
+                entries: Vec::new(),
+            }),
+            ..Default::default()
+        });
+        session.model = Some(test_selection("model-keep", 12, 80));
+        session.mode = Some(test_selection("mode-keep", 12, 80));
+
+        // Pick a budget large enough for base + minimal model/mode (with current_id)
+        // but smaller than base + progress/model/mode each at field_cap * 4.
+        let mut base = session.clone();
+        base.progress = None;
+        base.model = Some(zaino_protocol::SessionSelection {
+            current_id: "model-keep".to_owned(),
+            available: vec![zaino_protocol::SessionSelectionOption {
+                id: "model-keep".to_owned(),
+                name: "Option 0".to_owned(),
+                description: None,
+            }],
+        });
+        base.mode = Some(zaino_protocol::SessionSelection {
+            current_id: "mode-keep".to_owned(),
+            available: vec![zaino_protocol::SessionSelectionOption {
+                id: "mode-keep".to_owned(),
+                name: "Option 0".to_owned(),
+                description: None,
+            }],
+        });
+        let max_bytes = encoded_len(&base).expect("encode") + 60;
+
+        bound_session_for_wire(&mut session, max_bytes);
+
+        let actual = encoded_len(&session).expect("encode");
+        assert!(actual <= max_bytes, "expected <= {max_bytes}, got {actual}");
+        assert_eq!(
+            session.model.as_ref().map(|m| m.current_id.as_str()),
+            Some("model-keep"),
+            "model.current_id should survive when it fits"
+        );
+        assert_eq!(
+            session.mode.as_ref().map(|m| m.current_id.as_str()),
+            Some("mode-keep"),
+            "mode.current_id should survive when it fits"
+        );
+
+        // Also check the tightest case where only {current_id, available: []} fits.
+        let mut empty_model = test_session_dto("sess-1");
+        empty_model.model = Some(zaino_protocol::SessionSelection {
+            current_id: "model-only".to_owned(),
+            available: Vec::new(),
+        });
+        let tight_max = encoded_len(&empty_model).expect("encode") + 4;
+        let mut with_opts = test_session_dto("sess-1");
+        with_opts.model = Some(test_selection("model-only", 4, 80));
+
+        bound_session_for_wire(&mut with_opts, tight_max);
+
+        assert!(encoded_len(&with_opts).expect("encode") <= tight_max);
+        let model = with_opts
+            .model
+            .as_ref()
+            .expect("model should survive with available: []");
+        assert_eq!(model.current_id, "model-only");
+        assert_eq!(model.available, Vec::new());
+    }
+
+    #[test]
+    fn bound_sessions_uses_water_filling_for_large_record() {
+        let mut sessions: Vec<SessionDto> = (0..9)
+            .map(|i| {
+                let mut s = test_session_dto(&format!("sess-{i}"));
+                s.title = Some(format!("small-{i}"));
+                s
+            })
+            .collect();
+        let mut big = test_session_dto("sess-big");
+        big.title = Some("B".repeat(10_000));
+        big.model = Some(test_selection("model-keep", 30, 80));
+        big.mode = Some(test_selection("mode-keep", 30, 80));
+        sessions.push(big);
+
+        let max_bytes = 5_000;
+        let equal_share = max_bytes / sessions.len();
+
+        bound_sessions_for_wire(&mut sessions, max_bytes);
+
+        let total = 2 + sessions.len() - 1
+            + sessions
+                .iter()
+                .map(|s| encoded_len(s).expect("encode"))
+                .sum::<usize>();
+        assert!(
+            total <= max_bytes,
+            "expected total <= {max_bytes}, got {total}"
+        );
+        for (i, session) in sessions.iter().enumerate().take(9) {
+            assert_eq!(
+                session.title.as_deref(),
+                Some(format!("small-{i}").as_str()),
+                "small session {i} should stay untouched"
+            );
+        }
+        let big_size = encoded_len(&sessions[9]).expect("encode");
+        assert!(
+            big_size > equal_share,
+            "large session should get unused budget (size={big_size}, equal_share={equal_share})"
+        );
+        assert_eq!(
+            sessions[9].model.as_ref().map(|m| m.current_id.as_str()),
+            Some("model-keep")
+        );
+        assert_eq!(
+            sessions[9].mode.as_ref().map(|m| m.current_id.as_str()),
+            Some("mode-keep")
+        );
+    }
+
+    #[test]
+    fn bound_sessions_handles_unshrinkable_record() {
+        let make_shrinkable = |id: &str| {
+            let mut s = test_session_dto(id);
+            s.title = Some("T".repeat(1_000));
+            s.error = Some("E".repeat(1_000));
+            s.read_only_reason = Some("R".repeat(1_000));
+            s
+        };
+        let mut sessions = vec![
+            test_session_dto(&"x".repeat(900)),
+            make_shrinkable("sess-a"),
+            make_shrinkable("sess-b"),
+        ];
+        // Unshrinkable record is ~1_120 bytes. With max_bytes = 1_900, initial equal
+        // share is ~632 (which fits error/reason/title of sess-a and sess-b at ~440 bytes
+        // each -> 1_120 + 880 = 2_000 > 1_900), so water-filling must re-cap them below ~390.
+        let max_bytes = 1_900;
+
+        bound_sessions_for_wire(&mut sessions, max_bytes);
+
+        let total = 2 + sessions.len() - 1
+            + sessions
+                .iter()
+                .map(|s| encoded_len(s).expect("encode"))
+                .sum::<usize>();
+        assert!(
+            total <= max_bytes,
+            "expected total <= {max_bytes}, got {total}"
+        );
+        assert_eq!(sessions.len(), 3);
+        assert_eq!(sessions[0].id.len(), 900);
+        assert_eq!(sessions[1].id, "sess-a");
+        assert_eq!(sessions[2].id, "sess-b");
     }
 }

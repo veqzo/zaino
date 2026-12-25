@@ -100,6 +100,19 @@ function hasDoctests(rootDir) {
   return false;
 }
 
+function resolveTargetDir() {
+  const configured = baseEnv.CARGO_TARGET_DIR;
+  if (!configured) {
+    return path.join(process.cwd(), "target");
+  }
+  return path.isAbsolute(configured)
+    ? configured
+    : path.resolve(process.cwd(), configured);
+}
+
+const targetDir = resolveTargetDir();
+const exeExt = process.platform === "win32" ? ".exe" : "";
+
 if (suite === undefined || suite === "lint") {
   cargo("fmt", "--all", "--check");
   cargo("lint");
@@ -108,6 +121,18 @@ if (suite === undefined || suite === "lint") {
 if (suite === undefined || suite === "tests") {
   ensureNextest();
   run({}, process.execPath, ["--test", "scripts/measure.test.mjs"]);
+
+  // Pre-build workspace bins once so client integration tests reuse them
+  // without feature-unification rebuilds or .cargo-lock contention.
+  cargo("build", "--workspace", "--bins", "--locked");
+
+  const nextestEnv = {};
+  if (baseEnv.ZAINO_DAEMON_BIN === undefined) {
+    nextestEnv.ZAINO_DAEMON_BIN = path.join(targetDir, "debug", `zaino-daemon${exeExt}`);
+  }
+  if (baseEnv.ZAINO_FAKE_ACP_BIN === undefined) {
+    nextestEnv.ZAINO_FAKE_ACP_BIN = path.join(targetDir, "debug", `fake-acp-agent${exeExt}`);
+  }
 
   const nextestArgs = ["nextest", "run", "--workspace", "--locked"];
   if (profile) {
@@ -118,7 +143,7 @@ if (suite === undefined || suite === "tests") {
   } else {
     nextestArgs.push("--no-fail-fast");
   }
-  cargo(...nextestArgs);
+  run(nextestEnv, "cargo", nextestArgs);
 
   const cratesDir = path.join(process.cwd(), "crates");
   if (hasDoctests(cratesDir)) {

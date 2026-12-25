@@ -1004,11 +1004,15 @@ impl SessionManager {
         // A damaged log or a missing folder refuses the prompt before a Harness starts.
         let workspace_id = self.loaded(&entry).await?.dto.workspace_id.clone();
         self.require_folder(&workspace_id).await?;
-        let (acp, agent_session_id) = self.ensure_live_agent(session_id, &entry).await?;
-
         let forward = matches!(source, PromptSource::Parent);
         let mut paths = Vec::new();
-        let (dto_snapshot, turn_id) = {
+        let mut retried = false;
+        let (dto_snapshot, turn_id, acp, agent_session_id) = loop {
+            let (acp, agent_session_id) = self.ensure_live_agent(session_id, &entry).await?;
+            #[cfg(any(test, feature = "test-support"))]
+            if let Err(err) = wait_for_test_admission_gate(self.paths.data_dir()).await {
+                tracing::warn!(?err, "Session admission test gate failed");
+            }
             let mut guard = self.loaded(&entry).await?;
             if guard.dto.archived {
                 return Err(SessionError::Archived {
@@ -1035,6 +1039,22 @@ impl SessionManager {
                     id: session_id.to_owned(),
                     state: guard.dto.state,
                 });
+            }
+            if !guard
+                .acp
+                .as_ref()
+                .is_some_and(|live| Arc::ptr_eq(live, &acp))
+            {
+                // The checked Harness stopped before this lock. Never record a
+                // prompt that no live client can carry; restart it once.
+                drop(guard);
+                if retried {
+                    return Err(SessionError::NotRunning {
+                        id: session_id.to_owned(),
+                    });
+                }
+                retried = true;
+                continue;
             }
 
             let first_prompt = !matches!(source, PromptSource::Child { .. })
@@ -1107,7 +1127,7 @@ impl SessionManager {
                 Some("prompt_submitted".to_owned()),
                 None,
             );
-            (guard.dto.clone(), turn_id)
+            break (guard.dto.clone(), turn_id, acp, agent_session_id);
         };
 
         let notifications = self.notifications.clone();
@@ -2153,6 +2173,35 @@ async fn stop_harness_after_cancel_grace(
         None,
     );
     true
+}
+
+/// Pauses prompt admission between the live-agent check and the record lock
+/// until the test writes the release file.
+///
+/// A test marks its data directory with `session-admission-gate`; other
+/// directories do not wait.
+#[cfg(any(test, feature = "test-support"))]
+async fn wait_for_test_admission_gate(data_dir: &Path) -> std::io::Result<()> {
+    let gate = data_dir.join("session-admission-gate");
+    match std::fs::symlink_metadata(&gate) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    std::fs::write(data_dir.join("session-admission-entered"), b"")?;
+    let release = data_dir.join("session-admission-release");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match std::fs::symlink_metadata(&release) {
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// Stops the Harness of a Session that was never published.

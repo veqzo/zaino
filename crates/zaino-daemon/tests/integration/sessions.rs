@@ -1578,6 +1578,38 @@ fn process_alive(pid: u32) -> anyhow::Result<bool> {
     }
 }
 
+fn kill_process(pid: u32) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let raw = i32::try_from(pid)?;
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(raw),
+            nix::sys::signal::Signal::SIGKILL,
+        )?;
+    }
+    #[cfg(windows)]
+    {
+        let output = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .output()?;
+        anyhow::ensure!(output.status.success(), "taskkill failed");
+    }
+    Ok(())
+}
+
+async fn wait_for_file(path: &Path, limit: Duration) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + limit;
+    while !path.exists() {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
 async fn advance_past_cancel_grace() {
     tokio::time::pause();
     tokio::time::advance(TEST_CANCEL_GRACE_TIME + Duration::from_secs(1)).await;
@@ -1948,6 +1980,83 @@ async fn second_cancel_during_grace_keeps_the_first_timer() -> anyhow::Result<()
         })
         .count();
     assert_eq!(cancelled, 1, "{events:?}");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn harness_exit_during_admission_does_not_leave_the_session_busy() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let pid_path = tmp.path().join("agent.pid");
+    let (harness, mut ws, session) = start_fake_with_args(
+        "echo",
+        vec!["--pid-file".to_owned(), pid_path.display().to_string()],
+    )
+    .await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let old_pid = wait_agent_pid(&pid_path).await?;
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let mut prompt_ws = harness.connect().await?;
+    initialize_v3(&mut prompt_ws, 1).await?;
+    let data_dir = harness.tmp.path().join("data");
+    std::fs::write(data_dir.join("session-admission-gate"), b"")?;
+
+    let prompt_id = id.clone();
+    let prompt_task = tokio::spawn(async move {
+        send_rpc(
+            &mut prompt_ws,
+            4,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id": prompt_id, "text": "first"})),
+        )
+        .await
+    });
+    wait_for_file(
+        &data_dir.join("session-admission-entered"),
+        Duration::from_secs(10),
+    )
+    .await?;
+
+    kill_process(old_pid)?;
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "error"
+            && ev["event"]["reason"] == "agent_exited"
+    })
+    .await?;
+
+    std::fs::remove_file(data_dir.join("session-admission-gate"))?;
+    std::fs::write(data_dir.join("session-admission-release"), b"")?;
+
+    let prompt = tokio::time::timeout(Duration::from_secs(10), prompt_task)
+        .await
+        .context("prompt stayed blocked after admission release")???;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(&mut observer, |ev| {
+            ev["session_id"] == id
+                && ev["event"]["kind"] == "state_changed"
+                && ev["event"]["state"] == "idle"
+                && ev["event"]["reason"] == "turn_completed"
+        }),
+    )
+    .await
+    .context("harness exit during admission left the Session busy")??;
+
+    let new_pid = wait_agent_pid(&pid_path).await?;
+    assert_ne!(new_pid, old_pid, "expected a new harness process");
+    assert!(process_alive(new_pid)?);
+    let current = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(current["result"]["session"]["state"], "idle", "{current}");
     harness.handle.shutdown().await;
     Ok(())
 }

@@ -25,7 +25,25 @@ const SECRET_ERROR_MESSAGE: &str = "ACP error contained a local configuration va
 /// Time to wait for the Harness to exit after its stdout closes.
 const STDOUT_CLOSE_GRACE: Duration = Duration::from_secs(1);
 
-type PendingResponses = Arc<StdMutex<HashMap<i64, PendingResponse>>>;
+/// Open requests sent to the ACP agent, or `Closed` after its reader ends.
+///
+/// A closed map refuses an insert, so a request cannot wait for a reply that
+/// will never arrive.
+enum PendingResponses {
+    Open(HashMap<i64, PendingResponse>),
+    Closed,
+}
+
+impl PendingResponses {
+    fn any_method(&self, method: &str) -> bool {
+        match self {
+            Self::Open(requests) => requests.values().any(|request| request.method == method),
+            Self::Closed => false,
+        }
+    }
+}
+
+type SharedPendingResponses = Arc<StdMutex<PendingResponses>>;
 
 struct PendingResponse {
     method: &'static str,
@@ -690,7 +708,7 @@ fn reap(child: &mut Child, _state: &StdMutex<AcpProcessState>) -> std::io::Resul
 pub(crate) struct AcpClient {
     next_id: AtomicI64,
     outbound: mpsc::UnboundedSender<String>,
-    pending: PendingResponses,
+    pending: SharedPendingResponses,
     incoming: mpsc::UnboundedSender<AcpIncoming>,
     process: AcpProcess,
     stderr: stderr::Tail,
@@ -781,7 +799,8 @@ impl AcpClient {
             }
         });
 
-        let pending: PendingResponses = Arc::new(StdMutex::new(HashMap::new()));
+        let pending: SharedPendingResponses =
+            Arc::new(StdMutex::new(PendingResponses::Open(HashMap::new())));
         let (in_tx, in_rx) = mpsc::unbounded_channel::<AcpIncoming>();
         let incoming = in_tx.clone();
         let reader_pending = Arc::clone(&pending);
@@ -835,11 +854,9 @@ impl AcpClient {
                                     tracing::debug!(?err, "failed to reject invalid ACP request");
                                 }
                             } else {
-                                let in_turn = reader_pending.lock().is_ok_and(|pending| {
-                                    pending
-                                        .values()
-                                        .any(|request| request.method == "session/prompt")
-                                });
+                                let in_turn = reader_pending
+                                    .lock()
+                                    .is_ok_and(|pending| pending.any_method("session/prompt"));
                                 let message = AcpIncoming::PermissionRequest {
                                     reply,
                                     params,
@@ -877,11 +894,10 @@ impl AcpClient {
                                         | "tool_call_update"
                                         | "plan"
                                 )
-                            ) && reader_pending.lock().is_ok_and(|pending| {
-                                pending
-                                    .values()
-                                    .any(|request| request.method == "session/load")
-                            }) {
+                            ) && reader_pending
+                                .lock()
+                                .is_ok_and(|pending| pending.any_method("session/load"))
+                            {
                                 continue;
                             }
                             if let Some(harness) = harness
@@ -898,9 +914,10 @@ impl AcpClient {
                         let AcpResponse { id, payload } = response;
                         if let Some(resp_id) = id
                             && let Ok(mut guard) = reader_pending.lock()
+                            && let PendingResponses::Open(requests) = &mut *guard
                             && let Some(PendingResponse {
                                 reply, selection, ..
-                            }) = guard.remove(&resp_id)
+                            }) = requests.remove(&resp_id)
                         {
                             if let Some(err_obj) = payload.get("error") {
                                 let code = err_obj
@@ -951,8 +968,11 @@ impl AcpClient {
                 }
             }
 
-            if let Ok(mut guard) = reader_pending.lock() {
-                guard.clear();
+            {
+                let mut guard = reader_pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = PendingResponses::Closed;
             }
             drop(in_tx.send(AcpIncoming::Exited));
         });
@@ -982,6 +1002,16 @@ impl AcpClient {
             .await
     }
 
+    fn remove_pending(&self, id: i64) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let PendingResponses::Open(requests) = &mut *pending {
+            requests.remove(&id);
+        }
+    }
+
     async fn request_with_selection(
         &self,
         method: &'static str,
@@ -991,8 +1021,15 @@ impl AcpClient {
     ) -> Result<Value, AcpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        if let Ok(mut guard) = self.pending.lock() {
-            guard.insert(
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let PendingResponses::Open(requests) = &mut *pending else {
+                return Err(AcpError::Closed { method });
+            };
+            requests.insert(
                 id,
                 PendingResponse {
                     method,
@@ -1011,9 +1048,7 @@ impl AcpClient {
         .map_err(|err| AcpError::Write(err.to_string()))?;
 
         if self.outbound.send(payload).is_err() {
-            if let Ok(mut guard) = self.pending.lock() {
-                guard.remove(&id);
-            }
+            self.remove_pending(id);
             return Err(AcpError::Closed { method });
         }
 
@@ -1022,9 +1057,7 @@ impl AcpClient {
                 if let Ok(res) = tokio::time::timeout(dur, rx).await {
                     res
                 } else {
-                    if let Ok(mut guard) = self.pending.lock() {
-                        guard.remove(&id);
-                    }
+                    self.remove_pending(id);
                     return Err(AcpError::Timeout {
                         method,
                         secs: dur.as_secs(),
@@ -1472,6 +1505,7 @@ impl Drop for AcpClient {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
     use std::io::{BufRead as _, BufReader};
     use std::os::unix::process::CommandExt as _;
     use std::time::Duration;
@@ -1604,6 +1638,40 @@ mod tests {
             nix::unistd::Pid::from_raw(pid),
             nix::sys::signal::Signal::SIGKILL,
         );
+    }
+
+    /// A request after the reader ends must return `Closed` without waiting for a reply.
+    #[tokio::test]
+    async fn request_after_reader_end_returns_closed() -> anyhow::Result<()> {
+        let spec = AcpLaunchSpec {
+            program: "sh".into(),
+            args: vec!["-c".to_owned(), "exit 0".to_owned()],
+            env: std::collections::BTreeMap::new(),
+        };
+        let (client, mut incoming) = AcpClient::spawn(&spec, Path::new("."), None, None)?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let msg = tokio::time::timeout_at(deadline, incoming.recv())
+                .await
+                .context("reader did not end")?
+                .context("ACP incoming channel closed")?;
+            if matches!(msg, AcpIncoming::Exited) {
+                break;
+            }
+        }
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            client.request("session/prompt", json!({}), None),
+        )
+        .await
+        .context("request waited after the reader ended")?;
+        assert!(matches!(
+            result,
+            Err(AcpError::Closed {
+                method: "session/prompt"
+            })
+        ));
+        Ok(())
     }
 
     /// A reaped leader's PID may already belong to another process group.

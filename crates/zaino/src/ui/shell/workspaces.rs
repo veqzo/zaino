@@ -659,6 +659,38 @@ impl ZainoShell {
         .detach();
     }
 
+    fn render_stored_selection(
+        control: SelectionControl,
+        selection: &SessionSelection,
+    ) -> gpui::Stateful<Div> {
+        let label = control.label();
+        let text = format!("{} ▾", selection.current_id);
+        let arrow = (text.len() - "▾".len())..text.len();
+        let highlight = gpui::HighlightStyle {
+            color: Some(colors::TRANSPARENT.to_hsla()),
+            ..Default::default()
+        };
+        div()
+            .id(gpui::SharedString::from(format!("session-stored-{label}")))
+            .debug_selector(move || format!("session-stored-{label}"))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(unit(28.0))
+            .px(unit(11.0))
+            .rounded_full()
+            .text_size(unit(12.0))
+            .text_color(colors::TEXT_MUTED.to_hsla())
+            .child(
+                gpui::StyledText::new(gpui::SharedString::from(text))
+                    .with_highlights([(arrow, highlight)]),
+            )
+            .tooltip(sync_tooltip(
+                "You can change this after the next message starts the agent".into(),
+            ))
+    }
+
     fn render_selection_control(
         &self,
         session_id: &str,
@@ -951,7 +983,14 @@ impl ZainoShell {
             (SelectionControl::Model, &session.model),
             (SelectionControl::Mode, &session.mode),
         ] {
-            if let Some(selection) = selection.as_ref().filter(|s| !s.available.is_empty()) {
+            let Some(selection) = selection.as_ref() else {
+                continue;
+            };
+            if selection.available.is_empty() {
+                if !selection.current_id.is_empty() {
+                    controls = controls.child(Self::render_stored_selection(control, selection));
+                }
+            } else {
                 controls = controls.child(self.render_selection_control(
                     &session.id,
                     control,

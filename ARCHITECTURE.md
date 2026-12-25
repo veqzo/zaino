@@ -212,7 +212,13 @@ when the last one is older than the interval. `[usage.claude]` in the
 Daemon's `daemon.toml` can set `base_url` and `poll_interval_seconds`. The
 Daemon adds `/api/oauth/usage` to the base URL. Custom URLs require HTTPS or a
 literal loopback HTTP address. The reader does not follow redirects or use a
-proxy.
+proxy. After a 429 from either endpoint, neither the usage nor the account
+endpoint is called again before the wait ends. `Retry-After` is honored as seconds or an HTTP date and
+capped at one hour. Without the header, consecutive 429 waits grow from 5 to
+15, 30 and 60 minutes. A new Client connection or a refreshed token does not
+end this wait. After two consecutive 401 or 403 replies for one token,
+automatic reads stop until the token changes. A failed read clears the
+windows. Logs and errors do not contain the token or the reply body.
 
 Each Claude Code poll also reads the account email from
 `/api/oauth/profile`, with the same token, base URL and URL guard as the usage

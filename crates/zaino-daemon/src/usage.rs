@@ -53,10 +53,19 @@ enum Fetch<T> {
 struct Backoff {
     strikes: usize,
     pass: Option<u64>,
+    reset_at: Option<u64>,
 }
 
 impl Backoff {
-    fn record(&mut self, pass: u64, retry_after: Option<Duration>, now: Instant) -> Instant {
+    fn record(
+        &mut self,
+        pass: u64,
+        retry_after: Option<Duration>,
+        now: Instant,
+    ) -> Option<Instant> {
+        if self.reset_at.is_some_and(|reset_at| pass < reset_at) {
+            return None;
+        }
         if self.pass != Some(pass) {
             self.strikes = self.strikes.saturating_add(1).min(RATE_LIMIT_WAITS.len());
             self.pass = Some(pass);
@@ -64,12 +73,13 @@ impl Backoff {
         let wait = retry_after.map_or(RATE_LIMIT_WAITS[self.strikes - 1], |wait| {
             wait.min(MAX_RATE_LIMIT_WAIT)
         });
-        now + wait
+        Some(now + wait)
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self, pass: u64) {
         self.strikes = 0;
         self.pass = None;
+        self.reset_at = Some(self.reset_at.map_or(pass, |current| current.max(pass)));
     }
 }
 
@@ -82,7 +92,9 @@ fn apply_account_outcome(
 ) {
     match outcome {
         Fetch::RateLimited(retry_after) => {
-            let deadline = backoff.record(pass, *retry_after, Instant::now());
+            let Some(deadline) = backoff.record(pass, *retry_after, Instant::now()) else {
+                return;
+            };
             *rate_limited_until =
                 Some(rate_limited_until.map_or(deadline, |current| current.max(deadline)));
             *next_read = *rate_limited_until;
@@ -318,15 +330,19 @@ impl UsageManager {
                     let now = Instant::now();
                     let (windows, next) = match result {
                         Fetch::Read(windows) => {
-                            backoff.reset();
+                            backoff.reset(pass);
                             rate_limited_until = None;
                             refused = None;
                             (windows, now + interval)
                         }
                         Fetch::RateLimited(retry_after) => {
-                            let deadline = backoff.record(pass, retry_after, now);
-                            let deadline = rate_limited_until
-                                .map_or(deadline, |current| current.max(deadline));
+                            let deadline = backoff.record(pass, retry_after, now).map_or(
+                                now + interval,
+                                |deadline| {
+                                    rate_limited_until
+                                        .map_or(deadline, |current| current.max(deadline))
+                                },
+                            );
                             rate_limited_until = Some(deadline);
                             (Vec::new(), deadline)
                         }

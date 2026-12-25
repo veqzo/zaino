@@ -1395,6 +1395,70 @@ async fn session_permission_round_trip_allow_and_deny_covers_needs_you_state() -
     Ok(())
 }
 
+async fn run_acp_check(scenario: &str) -> anyhow::Result<SessionTestHarness> {
+    let (harness, mut ws, session) = start_switch_session(scenario).await?;
+    let prompted = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": session["id"], "text": "check"})),
+    )
+    .await?;
+    assert!(prompted["error"].is_null(), "{prompted}");
+    let (event, _) = wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == session["id"]
+            && ev["event"]["kind"] == "agent_message_chunk"
+            && ev["event"]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("acp-check:"))
+    })
+    .await?;
+    assert_eq!(event["event"]["text"], "acp-check:ok", "{event}");
+    Ok(harness)
+}
+
+#[tokio::test]
+async fn unknown_harness_request_gets_method_not_found() -> anyhow::Result<()> {
+    use std::io::{Read as _, Seek as _};
+
+    let mut capture = tempfile::tempfile()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(std::sync::Mutex::new(capture.try_clone()?))
+        .finish();
+    let _capture_guard = tracing::subscriber::set_default(subscriber);
+
+    let harness = run_acp_check("unknown_request").await?;
+    let mut log = String::new();
+    capture.rewind()?;
+    capture.read_to_string(&mut log)?;
+    assert!(
+        log.contains("fs/read_text_file"),
+        "missing method log: {log}"
+    );
+    assert!(log.contains("terminal/create"), "missing method log: {log}");
+    assert!(
+        !log.contains("do-not-log-params-marker"),
+        "logged parameters: {log}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_harness_notification_gets_no_reply() -> anyhow::Result<()> {
+    let harness = run_acp_check("unknown_notification").await?;
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_permission_request_gets_invalid_params() -> anyhow::Result<()> {
+    let harness = run_acp_check("invalid_permission").await?;
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn session_agent_crash_sets_error_state_with_exit_status() -> anyhow::Result<()> {
     check_agent_exit("crash").await

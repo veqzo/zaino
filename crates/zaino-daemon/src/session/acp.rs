@@ -163,6 +163,125 @@ fn unavailable_warning(kind: SelectionKind, stored: &str, current: &str) -> Stri
     format!("{label} `{stored}` is not available from the Harness; using `{current}`.")
 }
 
+/// One decoded JSON-RPC 2.0 frame from an ACP agent.
+enum AcpFrame {
+    Request(AcpRequest),
+    Notification(AcpNotification),
+    Response(AcpResponse),
+}
+
+struct AcpRequest {
+    method: String,
+    params: Value,
+    reply: AcpReply,
+}
+
+struct AcpNotification {
+    method: String,
+    params: Value,
+}
+
+struct AcpResponse {
+    id: Option<i64>,
+    payload: Value,
+}
+
+/// Reply handle for a request sent by the ACP agent.
+///
+/// Every request owns one handle. Rejecting it or forwarding it to the Session
+/// consumes the handle, so each reply is sent at most once.
+#[derive(Debug)]
+pub(crate) struct AcpReply {
+    id: Value,
+    outbound: mpsc::UnboundedSender<String>,
+}
+
+impl AcpReply {
+    fn send(self, payload: &Value) -> Result<(), AcpError> {
+        let text =
+            serde_json::to_string(payload).map_err(|err| AcpError::Write(err.to_string()))?;
+        self.outbound
+            .send(text)
+            .map_err(|_| AcpError::Write("ACP stdin channel closed".to_owned()))
+    }
+
+    fn error(self, code: i64, message: &str) -> Result<(), AcpError> {
+        let id = self.id.clone();
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": code, "message": message},
+        }))
+    }
+
+    /// Sends the Client's decision for `session/request_permission`.
+    pub(crate) fn permission_selected(self, option_id: Option<&str>) -> Result<(), AcpError> {
+        let id = self.id.clone();
+        let outcome = match option_id {
+            Some(option_id) => json!({"outcome": "selected", "optionId": option_id}),
+            None => json!({"outcome": "cancelled"}),
+        };
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {"outcome": outcome},
+        }))
+    }
+}
+
+fn parse_frame(msg: Value, outbound: &mpsc::UnboundedSender<String>) -> Option<AcpFrame> {
+    let object = msg.as_object()?;
+    if let Some(method) = object.get("method").and_then(Value::as_str) {
+        let method = method.to_owned();
+        let params = object.get("params").cloned().unwrap_or(Value::Null);
+        return Some(match object.get("id").cloned() {
+            Some(id) => AcpFrame::Request(AcpRequest {
+                method,
+                params,
+                reply: AcpReply {
+                    id,
+                    outbound: outbound.clone(),
+                },
+            }),
+            None => AcpFrame::Notification(AcpNotification { method, params }),
+        });
+    }
+    let id = object.get("id").and_then(Value::as_i64);
+    Some(AcpFrame::Response(AcpResponse { id, payload: msg }))
+}
+
+fn validate_permission_request(params: &Value) -> Result<(), &'static str> {
+    let Some(object) = params.as_object() else {
+        return Err("`params` must be an object");
+    };
+    if !object.get("sessionId").is_some_and(Value::is_string) {
+        return Err("`params.sessionId` must be a string");
+    }
+    let Some(options) = object.get("options").and_then(Value::as_array) else {
+        return Err("`params.options` must be an array");
+    };
+    if options.is_empty() {
+        return Err("`params.options` must not be empty");
+    }
+    let valid_options = options.iter().all(|option| {
+        option
+            .as_object()
+            .is_some_and(|option| option.get("optionId").is_some_and(Value::is_string))
+    });
+    if !valid_options {
+        return Err("each option needs a string `optionId`");
+    }
+    if let Some(tool_call) = object.get("toolCall") {
+        let Some(tool_call) = tool_call.as_object() else {
+            return Err("`params.toolCall` must be an object");
+        };
+        if !tool_call.get("toolCallId").is_some_and(Value::is_string) {
+            return Err("`params.toolCall.toolCallId` must be a string");
+        }
+    }
+    Ok(())
+}
+
 /// Incoming asynchronous messages from an ACP subprocess.
 #[derive(Debug)]
 pub(crate) enum AcpIncoming {
@@ -173,8 +292,8 @@ pub(crate) enum AcpIncoming {
     /// Agent sent `session/request_permission`.
     PermissionRequest {
         in_turn: bool,
-        /// Raw JSON-RPC request ID to echo in the response.
-        id: Value,
+        /// Reply handle to answer the permission request.
+        reply: AcpReply,
         /// Raw JSON-RPC params object.
         params: Value,
     },
@@ -512,6 +631,7 @@ impl AcpClient {
         let reader_pending = Arc::clone(&pending);
         let launch = zaino_config::SecretMap::from_map(spec.env.clone());
 
+        let reply_outbound = out_tx.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -523,101 +643,145 @@ impl AcpClient {
                     tracing::debug!("ignoring non-JSON line from ACP agent");
                     continue;
                 };
-
-                if let Some(method) = msg.get("method").and_then(Value::as_str) {
-                    let mut params = msg.get("params").cloned().unwrap_or(Value::Null);
-                    if let Some(req_id) = msg.get("id").cloned() {
-                        if method == "session/request_permission" {
-                            let in_turn = reader_pending.lock().is_ok_and(|pending| {
-                                pending
-                                    .values()
-                                    .any(|request| request.method == "session/prompt")
-                            });
-                            drop(in_tx.send(AcpIncoming::PermissionRequest {
-                                id: req_id,
-                                params,
-                                in_turn,
-                            }));
-                        }
-                    } else if method == "session/update" {
-                        // The Daemon already replays history from its event log. Bound
-                        // ACP replay by the response on this same ordered stdout stream.
-                        if matches!(
-                            params["update"]["sessionUpdate"].as_str(),
-                            Some(
-                                "user_message_chunk"
-                                    | "agent_message_chunk"
-                                    | "agent_thought_chunk"
-                                    | "tool_call"
-                                    | "tool_call_update"
-                                    | "plan"
-                            )
-                        ) && reader_pending.lock().is_ok_and(|pending| {
-                            pending
-                                .values()
-                                .any(|request| request.method == "session/load")
-                        }) {
-                            continue;
-                        }
-                        if let Some(harness) = harness
-                            && let Some(update) = params.get_mut("update")
-                        {
-                            harness.normalize_acp_update(update);
-                        }
-                        drop(in_tx.send(AcpIncoming::Update(params)));
-                    }
+                let Some(frame) = parse_frame(msg, &reply_outbound) else {
+                    tracing::debug!("ignoring non-object JSON-RPC message from ACP agent");
                     continue;
-                }
+                };
 
-                if let Some(resp_id) = msg.get("id").and_then(Value::as_i64)
-                    && let Ok(mut guard) = reader_pending.lock()
-                    && let Some(PendingResponse {
-                        reply, selection, ..
-                    }) = guard.remove(&resp_id)
-                {
-                    if let Some(err_obj) = msg.get("error") {
-                        let code = err_obj
-                            .get("code")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(-32603);
-                        let message = err_obj
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("ACP error");
-                        let message = if secrets
-                            .as_ref()
-                            .is_some_and(|vars| vars.contains_value_line_in(message))
-                            || launch.contains_value_line_in(message)
-                        {
-                            "ACP error contained a local configuration value"
-                        } else {
-                            message
-                        };
-                        let limit = harness
-                            .and_then(|harness| harness.limit_signal(code, &err_obj["data"]))
-                            .map(Box::new);
-                        drop(reply.send(Err(RejectedRequest {
-                            code,
-                            message: message.to_owned(),
-                            limit,
-                        })));
-                    } else {
-                        let result = msg.get("result").cloned().unwrap_or(Value::Null);
-                        if let Some(mut selection) = selection {
-                            if let SelectionUpdate::ConfigOptions(options) = &mut selection.update {
-                                *options = result["configOptions"].clone();
-                                if !options.is_array() {
-                                    drop(reply.send(Err(RejectedRequest {
-                                        code: -32603,
-                                        message: "missing ACP configOptions".into(),
-                                        limit: None,
-                                    })));
-                                    continue;
+                match frame {
+                    AcpFrame::Request(request) => {
+                        let AcpRequest {
+                            method,
+                            params,
+                            reply,
+                        } = request;
+                        if method == "session/request_permission" {
+                            if let Err(detail) = validate_permission_request(&params) {
+                                tracing::debug!(
+                                    method = %method,
+                                    detail,
+                                    "rejecting invalid ACP request"
+                                );
+                                if let Err(err) = reply.error(-32602, "Invalid params") {
+                                    tracing::debug!(?err, "failed to reject invalid ACP request");
+                                }
+                            } else {
+                                let in_turn = reader_pending.lock().is_ok_and(|pending| {
+                                    pending
+                                        .values()
+                                        .any(|request| request.method == "session/prompt")
+                                });
+                                let message = AcpIncoming::PermissionRequest {
+                                    reply,
+                                    params,
+                                    in_turn,
+                                };
+                                if let Err(err) = in_tx.send(message)
+                                    && let AcpIncoming::PermissionRequest { reply, .. } = err.0
+                                    && let Err(err) = reply.error(-32603, "Internal error")
+                                {
+                                    tracing::debug!(
+                                        ?err,
+                                        "failed to answer undelivered ACP request"
+                                    );
                                 }
                             }
-                            drop(in_tx.send(AcpIncoming::SelectionChanged(selection)));
+                        } else {
+                            tracing::debug!(method = %method, "rejecting unknown ACP request");
+                            if let Err(err) = reply.error(-32601, "Method not found") {
+                                tracing::debug!(?err, "failed to reject unknown ACP request");
+                            }
                         }
-                        drop(reply.send(Ok(result)));
+                    }
+                    AcpFrame::Notification(notification) => {
+                        let AcpNotification { method, mut params } = notification;
+                        if method == "session/update" {
+                            // The Daemon already replays history from its event log. Bound
+                            // ACP replay by the response on this same ordered stdout stream.
+                            if matches!(
+                                params["update"]["sessionUpdate"].as_str(),
+                                Some(
+                                    "user_message_chunk"
+                                        | "agent_message_chunk"
+                                        | "agent_thought_chunk"
+                                        | "tool_call"
+                                        | "tool_call_update"
+                                        | "plan"
+                                )
+                            ) && reader_pending.lock().is_ok_and(|pending| {
+                                pending
+                                    .values()
+                                    .any(|request| request.method == "session/load")
+                            }) {
+                                continue;
+                            }
+                            if let Some(harness) = harness
+                                && let Some(update) = params.get_mut("update")
+                            {
+                                harness.normalize_acp_update(update);
+                            }
+                            drop(in_tx.send(AcpIncoming::Update(params)));
+                        } else {
+                            tracing::debug!(method = %method, "ignoring unknown ACP notification");
+                        }
+                    }
+                    AcpFrame::Response(response) => {
+                        let AcpResponse { id, payload } = response;
+                        if let Some(resp_id) = id
+                            && let Ok(mut guard) = reader_pending.lock()
+                            && let Some(PendingResponse {
+                                reply, selection, ..
+                            }) = guard.remove(&resp_id)
+                        {
+                            if let Some(err_obj) = payload.get("error") {
+                                let code = err_obj
+                                    .get("code")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(-32603);
+                                let message = err_obj
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("ACP error");
+                                let message = if secrets
+                                    .as_ref()
+                                    .is_some_and(|vars| vars.contains_value_line_in(message))
+                                    || launch.contains_value_line_in(message)
+                                {
+                                    "ACP error contained a local configuration value"
+                                } else {
+                                    message
+                                };
+                                let limit = harness
+                                    .and_then(|harness| {
+                                        harness.limit_signal(code, &err_obj["data"])
+                                    })
+                                    .map(Box::new);
+                                drop(reply.send(Err(RejectedRequest {
+                                    code,
+                                    message: message.to_owned(),
+                                    limit,
+                                })));
+                            } else {
+                                let result = payload.get("result").cloned().unwrap_or(Value::Null);
+                                if let Some(mut selection) = selection {
+                                    if let SelectionUpdate::ConfigOptions(options) =
+                                        &mut selection.update
+                                    {
+                                        *options = result["configOptions"].clone();
+                                        if !options.is_array() {
+                                            drop(reply.send(Err(RejectedRequest {
+                                                code: -32603,
+                                                message: "missing ACP configOptions".into(),
+                                                limit: None,
+                                            })));
+                                            continue;
+                                        }
+                                    }
+                                    drop(in_tx.send(AcpIncoming::SelectionChanged(selection)));
+                                }
+                                drop(reply.send(Ok(result)));
+                            }
+                        }
                     }
                 }
             }
@@ -1043,29 +1207,6 @@ impl AcpClient {
                 "sessionId": agent_session_id
             }),
         )
-    }
-
-    /// Sends a JSON-RPC response to `session/request_permission`.
-    pub(crate) fn respond_permission(
-        &self,
-        acp_request_id: &Value,
-        option_id: Option<&str>,
-    ) -> Result<(), AcpError> {
-        let outcome = match option_id {
-            Some(opt) => json!({ "outcome": "selected", "optionId": opt }),
-            None => json!({ "outcome": "cancelled" }),
-        };
-        let payload = serde_json::to_string(&json!({
-            "jsonrpc": "2.0",
-            "id": acp_request_id,
-            "result": {
-                "outcome": outcome
-            }
-        }))
-        .map_err(|err| AcpError::Write(err.to_string()))?;
-        self.outbound
-            .send(payload)
-            .map_err(|_| AcpError::Write("ACP stdin channel closed".to_owned()))
     }
 
     /// Closes the Windows Job Object, terminating every process the Session started.

@@ -33,7 +33,7 @@ use crate::notify::Notifier;
 use crate::paths::DaemonPaths;
 use crate::workspace::{WorkspaceError, WorkspaceManager};
 
-use acp::{AcpClient, AcpError, AcpIncoming, SelectionKind, SelectionUpdate};
+use acp::{AcpClient, AcpError, AcpIncoming, AcpReply, SelectionKind, SelectionUpdate};
 use adapter::{HarnessRegistry, SessionHarnessAdapter};
 use config::PreparedLaunch;
 use credential_relay::{CredentialRelay, RELAY_RETRY};
@@ -143,7 +143,7 @@ pub(crate) enum SessionError {
 
 struct PermissionRequest {
     request_id: String,
-    acp_id: Value,
+    reply: AcpReply,
     params: Value,
 }
 
@@ -155,7 +155,7 @@ struct ActiveTurn {
 }
 
 struct PendingPermission {
-    acp_request_id: Value,
+    reply: AcpReply,
     options: Vec<PermissionOptionDto>,
 }
 
@@ -1368,14 +1368,14 @@ impl SessionManager {
             });
         };
 
-        let Some(acp) = guard.acp.clone() else {
+        if guard.acp.is_none() {
             return Err(SessionError::ReadOnly {
                 id: params.session_id,
                 reason: "no live agent process".to_owned(),
             });
-        };
+        }
 
-        acp.respond_permission(&pending.acp_request_id, Some(&option_id))?;
+        pending.reply.permission_selected(Some(&option_id))?;
 
         record_and_emit(
             &mut guard,
@@ -1858,7 +1858,7 @@ impl SessionManager {
                         }
                     }
                     AcpIncoming::PermissionRequest {
-                        id,
+                        reply,
                         params,
                         in_turn,
                     } => {
@@ -1872,7 +1872,7 @@ impl SessionManager {
                         // task that publishes Idle. Publish it after the turn boundary.
                         let request = PermissionRequest {
                             request_id,
-                            acp_id: id,
+                            reply,
                             params,
                         };
                         if !in_turn && let Some(turn) = &mut guard.active_turn {
@@ -2132,14 +2132,14 @@ fn request_permission(
 ) {
     let PermissionRequest {
         request_id,
-        acp_id,
+        reply,
         params,
     } = request;
     let (tool_call_id, title, options) = parse_permission_request(&params);
     guard.pending_permissions.insert(
         request_id.clone(),
         PendingPermission {
-            acp_request_id: acp_id,
+            reply,
             options: options.clone(),
         },
     );

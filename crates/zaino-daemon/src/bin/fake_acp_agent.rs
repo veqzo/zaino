@@ -624,6 +624,17 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         }
                         "end_turn"
                     }
+                    scenario @ ("unknown_request"
+                    | "unknown_notification"
+                    | "invalid_permission") => {
+                        let update =
+                            match check_acp_requests(&mut stdout, &rx, &session_id, scenario) {
+                                Ok(()) => "acp-check:ok".to_owned(),
+                                Err(detail) => format!("acp-check:fail:{detail}"),
+                            };
+                        send_update(&mut stdout, &session_id, &update)?;
+                        "end_turn"
+                    }
                     "multi_chunk" => {
                         for idx in 1..=5 {
                             send_update(&mut stdout, &session_id, &format!("chunk-{idx}"))?;
@@ -764,6 +775,132 @@ fn fake_account_command(
     let payload = std::fs::read(path)?;
     std::io::stdout().write_all(&payload)?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn send_check(stdout: &mut impl std::io::Write, value: &Value) -> Result<(), String> {
+    send_json(stdout, value).map_err(|err| err.to_string())
+}
+
+#[expect(clippy::disallowed_methods, reason = "Fake agent process timing")]
+fn next_check_reply(
+    rx: &mpsc::Receiver<Option<Value>>,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("timed out waiting for daemon reply".to_owned());
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(Some(msg)) if msg.get("method").is_none() => return Ok(msg),
+            Ok(Some(_)) => {}
+            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("connection closed before reply".to_owned());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err("timed out waiting for daemon reply".to_owned());
+            }
+        }
+    }
+}
+
+fn expect_error_reply(
+    reply: &Value,
+    expected_id: &Value,
+    expected_code: i64,
+) -> Result<(), String> {
+    if reply.get("id") != Some(expected_id) {
+        return Err(format!("expected reply id {expected_id}, got {reply}"));
+    }
+    let code = reply.pointer("/error/code").and_then(Value::as_i64);
+    if code != Some(expected_code) {
+        return Err(format!("expected error code {expected_code}, got {reply}"));
+    }
+    Ok(())
+}
+
+fn check_acp_requests(
+    stdout: &mut impl std::io::Write,
+    rx: &mpsc::Receiver<Option<Value>>,
+    session_id: &str,
+    scenario: &str,
+) -> Result<(), String> {
+    let timeout = Duration::from_secs(5);
+    match scenario {
+        "unknown_request" => {
+            send_check(
+                stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 7001,
+                    "method": "fs/read_text_file",
+                    "params": {
+                        "sessionId": session_id,
+                        "path": "/do-not-log-params-marker"
+                    }
+                }),
+            )?;
+            let reply = next_check_reply(rx, timeout)?;
+            expect_error_reply(&reply, &json!(7001), -32601)?;
+
+            send_check(
+                stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "string-request-id",
+                    "method": "terminal/create",
+                    "params": {"sessionId": session_id}
+                }),
+            )?;
+            let reply = next_check_reply(rx, timeout)?;
+            expect_error_reply(&reply, &json!("string-request-id"), -32601)?;
+        }
+        "unknown_notification" => {
+            send_check(
+                stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "fs/did_change",
+                    "params": {
+                        "sessionId": session_id,
+                        "marker": "notification-param"
+                    }
+                }),
+            )?;
+            send_check(
+                stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 7101,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": session_id,
+                        "options": "not-an-array"
+                    }
+                }),
+            )?;
+            let reply = next_check_reply(rx, timeout)?;
+            expect_error_reply(&reply, &json!(7101), -32602)?;
+        }
+        "invalid_permission" => {
+            send_check(
+                stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 7201,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": session_id,
+                        "options": "not-an-array"
+                    }
+                }),
+            )?;
+            let reply = next_check_reply(rx, timeout)?;
+            expect_error_reply(&reply, &json!(7201), -32602)?;
+        }
+        other => return Err(format!("unknown ACP check scenario: {other}")),
+    }
+    Ok(())
 }
 
 #[expect(clippy::disallowed_methods, reason = "Fake agent process timing")]

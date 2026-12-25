@@ -52,6 +52,140 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 /// One request that runs and 64 more.
 const MAX_OPEN_REQUESTS: usize = 65;
+/// Wait after a failed accept so a resource error cannot spin at full CPU.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Accepts the next connection, or returns `None` when `shutdown` is cancelled.
+///
+/// A failed accept waits [`ACCEPT_RETRY_DELAY`] before it tries again. This
+/// stops a resource error such as `EMFILE` from spinning at full CPU and
+/// filling the log. Shutdown ends the wait at once.
+async fn accept_with_retry(
+    listener: &TcpListener,
+    shutdown: &CancellationToken,
+) -> Option<(TcpStream, SocketAddr)> {
+    retry_accept(shutdown, || listener.accept()).await
+}
+
+async fn retry_accept<T, F: Future<Output = std::io::Result<T>>>(
+    shutdown: &CancellationToken,
+    mut accept: impl FnMut() -> F,
+) -> Option<T> {
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return None,
+            accepted = accept() => match accepted {
+                Ok(connection) => return Some(connection),
+                Err(err) => {
+                    tracing::warn!(?err, "Listener accept failed");
+                    tokio::select! {
+                        biased;
+                        () = shutdown.cancelled() => return None,
+                        () = tokio::time::sleep(ACCEPT_RETRY_DELAY) => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn accept_with_retry_waits_after_failed_accept() {
+    let mut attempts = 0;
+    let shutdown = CancellationToken::new();
+    let started = Instant::now();
+    let accepted = retry_accept(&shutdown, || {
+        attempts += 1;
+        std::future::ready(if attempts == 1 {
+            Err(std::io::ErrorKind::ConnectionAborted.into())
+        } else {
+            Ok(42)
+        })
+    })
+    .await;
+    assert_eq!(accepted, Some(42));
+    assert_eq!(attempts, 2);
+    assert!(
+        started.elapsed() >= ACCEPT_RETRY_DELAY.saturating_sub(Duration::from_millis(10)),
+        "failed accept retried after {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn accept_with_retry_accepts_again_after_more_errors() {
+    let mut attempts = 0;
+    let shutdown = CancellationToken::new();
+    let accepted = retry_accept(&shutdown, || {
+        attempts += 1;
+        std::future::ready(if attempts < 3 {
+            Err(std::io::ErrorKind::ConnectionReset.into())
+        } else {
+            Ok(7)
+        })
+    })
+    .await;
+    assert_eq!(accepted, Some(7));
+    assert_eq!(attempts, 3);
+}
+
+#[tokio::test]
+async fn accept_with_retry_stops_at_once_when_shutdown_cancels_the_wait() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let shutdown = CancellationToken::new();
+    let cancel = shutdown.clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let polls = Arc::clone(&attempts);
+    let waiter = tokio::spawn(async move {
+        retry_accept::<(), _>(&shutdown, || {
+            polls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Err(std::io::ErrorKind::PermissionDenied.into()))
+        })
+        .await
+    });
+    while attempts.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_millis(50), waiter)
+        .await
+        .expect("shutdown must end the retry wait")
+        .expect("retry task");
+    assert_eq!(result, None);
+}
+
+#[tokio::test]
+async fn accept_with_retry_returns_none_when_already_cancelled() {
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+    let accepted = retry_accept::<(), _>(&shutdown, || std::future::ready(Ok(()))).await;
+    assert_eq!(accepted, None);
+}
+
+#[tokio::test]
+async fn accept_with_retry_accepts_an_open_listener_and_stops_on_shutdown() {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let shutdown = CancellationToken::new();
+    let client = tokio::spawn(async move { TcpStream::connect(addr).await.expect("connect") });
+    let accepted = accept_with_retry(&listener, &shutdown).await;
+    assert!(accepted.is_some());
+    client.await.expect("client");
+
+    let cancel = shutdown.clone();
+    let waiter = tokio::spawn(async move { accept_with_retry(&listener, &cancel).await });
+    tokio::task::yield_now().await;
+    shutdown.cancel();
+    let result = tokio::time::timeout(Duration::from_millis(50), waiter)
+        .await
+        .expect("shutdown must end the accept wait")
+        .expect("retry task");
+    assert!(result.is_none());
+}
 
 /// Errors produced when starting or running the Daemon WebSocket server.
 #[derive(Debug, Error)]
@@ -376,38 +510,20 @@ async fn start_with_github(
                 }
             };
 
-            tokio::select! {
-                () = shutdown.cancelled() => {
-                    drop(permit);
-                    break;
-                }
-                accepted = listener.accept() => {
-                    match accepted {
-                        Ok((stream, _peer)) => {
-                            let conn_state = ServerState {
-                                completions: state.completions.connection(),
-                                ..state.clone()
-                            };
-                            let conn_shutdown = shutdown.child_token();
-                            conn_tasks.spawn(async move {
-                                let _permit = permit;
-                                handle_connection(
-                                    stream,
-                                    local_addr,
-                                    conn_state,
-                                    conn_shutdown,
-                                    read_timeout,
-                                )
-                                .await;
-                            });
-                        }
-                        Err(err) => {
-                            drop(permit);
-                            tracing::warn!(?err, "WebSocket TCP accept failed");
-                        }
-                    }
-                }
-            }
+            let Some((stream, _peer)) = accept_with_retry(&listener, &shutdown).await else {
+                drop(permit);
+                break;
+            };
+            let conn_state = ServerState {
+                completions: state.completions.connection(),
+                ..state.clone()
+            };
+            let conn_shutdown = shutdown.child_token();
+            conn_tasks.spawn(async move {
+                let _permit = permit;
+                handle_connection(stream, local_addr, conn_state, conn_shutdown, read_timeout)
+                    .await;
+            });
         }
 
         // Wait for connection tasks, active ACP sessions, and watcher to finish cleanly.

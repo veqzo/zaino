@@ -137,10 +137,14 @@ async fn menu_bar_has_the_zaino_and_window_menus(app: &mut TestAppContext) {
             .update(|cx| cx.dispatch_action(action.as_ref()));
         fixture.view.run_until_parked_with_frame();
         let after = window_state(&mut fixture);
-        let expected = match name.as_str() {
-            "Minimize" => (before.0 + 1, before.1, before.2),
-            "Zoom" => (before.0, before.1, !before.2),
-            other => panic!("unexpected Window menu entry: {other}"),
+        assert!(
+            name == "Minimize" || name == "Zoom",
+            "unexpected Window menu entry: {name}"
+        );
+        let expected = if name == "Minimize" {
+            (before.0 + 1, before.1, before.2)
+        } else {
+            (before.0, before.1, !before.2)
         };
         assert_eq!(after, expected, "{name}");
     }

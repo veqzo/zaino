@@ -377,6 +377,113 @@ impl Fixture {
     }
 }
 
+fn footer_selectors() -> [&'static str; 2] {
+    ["nav-sync-row", "nav-settings"]
+}
+
+#[gpui::test]
+fn sidebar_sections_fit_and_scroll_at_minimum_window_size(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).unwrap();
+    fixture.view.simulate_resize(size(px(640.0), px(480.0))); // fixed-px: minimum window size
+    fixture.wait("usage-sidebar");
+    fixture.wait("workspaces-daemon-count-1 DAEMON");
+    let workspaces: Vec<String> = fixture.shell.read_with(&fixture.view, |shell, _| {
+        shell
+            .workspace_shell
+            .model
+            .workspaces()
+            .iter()
+            .map(|workspace| workspace.id.clone())
+            .collect()
+    });
+    assert!(workspaces.len() > 1, "the fixture has several Workspaces");
+    let last: &'static str = format!("workspace-{}", workspaces[workspaces.len() - 1]).leak();
+    let window = Bounds::new(
+        point(px(0.0), px(0.0)),
+        size(px(640.0), px(480.0)), // fixed-px: minimum window size
+    );
+    let sections = [
+        "sidebar-brand",
+        "new-session-tab",
+        "nav-search",
+        "nav-agent-config",
+        "nav-skill-packages",
+        "nav-lineups",
+        "workspaces-header",
+        "usage-sidebar",
+        "nav-sync-row",
+        "nav-settings",
+    ];
+    for scale in [
+        UiScale::Normal,
+        UiScale::Medium,
+        UiScale::Large,
+        UiScale::Largest,
+    ] {
+        fixture.set_scale(scale);
+        fixture.settle();
+        fixture.wait("usage-sidebar");
+        let bounds: Vec<_> = sections
+            .iter()
+            .filter(|selector| !footer_selectors().contains(selector))
+            .map(|selector| (*selector, fixture.wait(selector)))
+            .collect();
+        for (index, (name, a)) in bounds.iter().enumerate() {
+            for (other, b) in &bounds[index + 1..] {
+                assert!(
+                    !overlaps(*a, *b),
+                    "{name} overlaps {other} at {}%: {a:?} / {b:?}",
+                    scale as u8
+                );
+            }
+        }
+        let sync = fixture.wait("nav-sync-row");
+        let settings = fixture.wait("nav-settings");
+        assert!(
+            !overlaps(sync, settings),
+            "the footer rows overlap at {}%: {sync:?} / {settings:?}",
+            scale as u8
+        );
+        for selector in footer_selectors() {
+            let footer = fixture.wait(selector);
+            assert!(
+                inside(footer, window),
+                "{selector} is cut off at {}%: {footer:?}",
+                scale as u8
+            );
+        }
+        let footer_top = fixture.wait("nav-sync-row").top();
+        let mut visible = false;
+        for _ in 0..100 {
+            if let Some(row) = fixture.view.debug_bounds(last)
+                && row.top() >= px(0.0)
+                && row.bottom() <= footer_top - px(1.0)
+            {
+                visible = true;
+                break;
+            }
+            fixture.scroll(
+                point(px(120.0), px(200.0)), // fixed-px: sidebar centre at minimum size
+                point(px(0.0), px(-80.0)),   // fixed-px: wheel step
+            );
+        }
+        assert!(
+            visible,
+            "the last Workspace is not reachable by scroll at {}%: {:?}",
+            scale as u8,
+            fixture.view.debug_bounds(last)
+        );
+    }
+}
+
+fn overlaps(a: Bounds<gpui::Pixels>, b: Bounds<gpui::Pixels>) -> bool {
+    let tolerance = px(1.0);
+    a.left() < b.right() - tolerance
+        && b.left() < a.right() - tolerance
+        && a.top() < b.bottom() - tolerance
+        && b.top() < a.bottom() - tolerance
+}
+
 fn inside(inner: Bounds<gpui::Pixels>, outer: Bounds<gpui::Pixels>) -> bool {
     let tolerance = px(1.0);
     inner.left() >= outer.left() - tolerance

@@ -305,8 +305,13 @@ impl Sidebar {
         frame_time: Instant,
         state: &SidebarModel,
         model: &Workspaces,
+        scroll_tree: bool,
     ) -> Div {
-        let content = div().flex_1().min_h(unit(0.0)).flex().flex_col();
+        let content = if scroll_tree {
+            div().flex_1().min_h(unit(0.0)).flex().flex_col()
+        } else {
+            div().w_full().flex_shrink_0().flex().flex_col()
+        };
         if !state.connected {
             return content;
         }
@@ -318,11 +323,15 @@ impl Sidebar {
         let now = cx.background_executor().now();
         let reduce_motion = cx.reduce_motion();
 
-        let mut tree = div()
-            .id("workspace-tree")
-            .flex_1()
-            .min_h(unit(0.0))
-            .overflow_y_scroll();
+        let mut tree = if scroll_tree {
+            div()
+                .id("workspace-tree")
+                .flex_1()
+                .min_h(unit(0.0))
+                .overflow_y_scroll()
+        } else {
+            div().id("workspace-tree-list").w_full().flex().flex_col()
+        };
         for workspace in model.workspaces() {
             let id = workspace.id.clone();
             let collapsed = state.collapsed.contains(&id);
@@ -704,27 +713,66 @@ impl Sidebar {
         }
         let daemon_label = daemon_count_label(daemon_count);
         let count_selector = format!("workspaces-daemon-count-{daemon_label}");
-        content
-            .child(
-                crate::theme::typography(crate::theme::TextRole::Section)
-                    .px(unit(10.0))
-                    .py(unit(6.0))
-                    .mt(unit(10.0))
-                    .border_t_1()
-                    .border_color(colors::BORDER_FAINT.to_hsla())
-                    .text_color(colors::TEXT_MUTED.to_hsla())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child("WORKSPACES")
-                    .child(
-                        div()
-                            .debug_selector(move || count_selector.clone())
-                            .child(daemon_label),
-                    ),
-            )
-            .child(crate::ui::scrollbar::scrolled("workspace-tree", tree))
+        let content = content.child(
+            crate::theme::typography(crate::theme::TextRole::Section)
+                .debug_selector(|| "workspaces-header".into())
+                .px(unit(10.0))
+                .py(unit(6.0))
+                .mt(unit(10.0))
+                .border_t_1()
+                .border_color(colors::BORDER_FAINT.to_hsla())
+                .text_color(colors::TEXT_MUTED.to_hsla())
+                .flex()
+                .items_center()
+                .justify_between()
+                .child("WORKSPACES")
+                .child(
+                    div()
+                        .debug_selector(move || count_selector.clone())
+                        .child(daemon_label),
+                ),
+        );
+        if scroll_tree {
+            content.child(crate::ui::scrollbar::scrolled("workspace-tree", tree))
+        } else {
+            content.child(tree)
+        }
     }
+}
+
+/// Workspace list height at the design scale that the fixed Sidebar sections need
+/// before they no longer fit and the sections above the footer scroll together.
+const MIN_WORKSPACE_LIST_DESIGN_HEIGHT: f32 = 80.0;
+/// Sidebar brand height: 18px line at the default 1.5 line height plus 12px bottom padding.
+const SIDEBAR_BRAND_DESIGN_HEIGHT: f32 = 39.0;
+/// Workspaces section header: 10.5px line, 6px vertical padding, 1px top border, 10px top margin.
+const WORKSPACES_HEADER_DESIGN_HEIGHT: f32 = 28.5;
+
+/// True when the footer and the fixed sections above the Workspace list leave fewer
+/// than [`MIN_WORKSPACE_LIST_DESIGN_HEIGHT`] for the Workspace list.
+fn needs_shared_scroll(window: &Window, state: &SidebarModel, top_inset: f32) -> bool {
+    let scale = f32::from(window.rem_size()) / crate::theme::BASE_REM;
+    if scale <= 0.0 {
+        return false;
+    }
+    let design_height = f32::from(window.viewport_size().height) / scale;
+    let usage_height = state.usage_height.unwrap_or(0.0);
+    let gaps = if state.usage_height.is_some() {
+        9.0
+    } else {
+        8.0
+    } * 2.0;
+    let fixed = 12.0
+        + top_inset
+        + 10.0
+        + SIDEBAR_BRAND_DESIGN_HEIGHT
+        + 5.0 * layout::NAV_ROW_HEIGHT
+        + 10.0
+        + WORKSPACES_HEADER_DESIGN_HEIGHT
+        + usage_height
+        + 2.0 * layout::FOOTER_ROW_HEIGHT
+        + gaps;
+    design_height - fixed < MIN_WORKSPACE_LIST_DESIGN_HEIGHT
 }
 
 impl Render for Sidebar {
@@ -743,8 +791,10 @@ impl Render for Sidebar {
         let title_bar = TitleBar::new(window, cx);
         let top_inset = title_bar.sidebar_inset;
         let drag_area = title_bar.drag_area("title-drag-sidebar", window, cx);
+        let shared_scroll = needs_shared_scroll(window, &state, top_inset);
         let now = cx.background_executor().now();
-        let workspace_rows = self.render_workspace_rows(window, cx, now, &state, &workspaces);
+        let workspace_rows =
+            self.render_workspace_rows(window, cx, now, &state, &workspaces, !shared_scroll);
         let usage = state
             .usage_height
             .zip(self.usage_view.clone())
@@ -758,6 +808,7 @@ impl Render for Sidebar {
 
         let brand = div()
             .debug_selector(|| "sidebar-brand".into())
+            .flex_shrink_0()
             .px(unit(8.0))
             .pb(unit(12.0))
             .text_size(unit(18.0))
@@ -835,6 +886,7 @@ impl Render for Sidebar {
             .id("nav-settings")
             .debug_selector(|| "nav-settings".into())
             .track_focus(self.focus.handle(SidebarItem::Settings))
+            .flex_shrink_0()
             .h(unit(layout::FOOTER_ROW_HEIGHT))
             .px(unit(10.0))
             .rounded(unit(layout::ROW_RADIUS))
@@ -861,7 +913,7 @@ impl Render for Sidebar {
             .child("Settings & daemons")
             .child(div().size(unit(6.0)).rounded_full().bg(daemon_dot_color));
 
-        div()
+        let mut sidebar = div()
             .relative()
             .w(unit(layout::SIDEBAR_WIDTH))
             .h_full()
@@ -879,17 +931,44 @@ impl Render for Sidebar {
                     .left_0()
                     .right_0()
                     .h(unit(38.0 + top_inset))
-            }))
-            .child(brand)
-            .child(new_session_row)
-            .child(search_row)
-            .child(agent_row)
-            .child(packages_row)
-            .child(lineups_row)
-            .child(workspace_rows)
-            .children(usage)
-            .child(sync_row)
-            .child(settings_row)
+            }));
+        if shared_scroll {
+            let body = div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(unit(2.0))
+                .child(brand)
+                .child(new_session_row)
+                .child(search_row)
+                .child(agent_row)
+                .child(packages_row)
+                .child(lineups_row)
+                .child(workspace_rows)
+                .children(usage);
+            let scroll = div()
+                .id("workspace-tree")
+                .w_full()
+                .flex_1()
+                .min_h(unit(0.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .child(body);
+            sidebar = sidebar.child(crate::ui::scrollbar::scrolled("workspace-tree", scroll));
+        } else {
+            sidebar = sidebar
+                .child(brand)
+                .child(new_session_row)
+                .child(search_row)
+                .child(agent_row)
+                .child(packages_row)
+                .child(lineups_row)
+                .child(workspace_rows)
+                .children(usage);
+        }
+        sidebar.child(sync_row).child(settings_row)
     }
 }
 
@@ -909,6 +988,7 @@ fn render_nav_row(
         .id(id)
         .debug_selector(|| id.to_owned())
         .track_focus(focus_handle)
+        .flex_shrink_0()
         .h(unit(layout::NAV_ROW_HEIGHT))
         .px(unit(10.0))
         .rounded(unit(layout::ROW_RADIUS))
@@ -1000,6 +1080,7 @@ fn render_sync_row(
         .id("nav-sync-row")
         .debug_selector(|| "nav-sync-row".into())
         .track_focus(focus_handle)
+        .flex_shrink_0()
         .h(unit(layout::FOOTER_ROW_HEIGHT))
         .px(unit(10.0))
         .rounded(unit(layout::ROW_RADIUS))

@@ -654,3 +654,183 @@ async fn one_event_above_the_frame_limit_keeps_the_connection() -> anyhow::Resul
     daemon.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn large_session_record_and_large_event_subscribe_within_frame_limit() -> anyhow::Result<()> {
+    let (daemon, ids) = finished_sessions(1).await?;
+    let id = ids[0].clone();
+    let session_dir = dir(&daemon, &id);
+    let meta_path = session_dir.join("meta.json");
+    let log_path = session_dir.join("events.jsonl");
+    let tmp = daemon.tmp;
+    daemon.handle.shutdown().await;
+
+    let mut meta: Value = serde_json::from_str(&fs::read_to_string(&meta_path)?)?;
+    meta["dto"]["title"] = json!("T".repeat(1_046_000));
+    meta["effective_config"] = json!({
+        "rows": (0..200).map(|i| json!({
+            "name": format!("rule-{i}"),
+            "path": format!("/tmp/store/rules/{}.md", "r".repeat(200)),
+            "category": "rules",
+            "timing": "at_start",
+            "source": {"kind": "zaino", "store_path": format!("rules/rule-{i}.md"), "drifted": false, "overridden_by_project": false},
+            "tokens": {"kind": "exact", "tokens": 10}
+        })).collect::<Vec<_>>(),
+        "total_at_start_tokens": 2000
+    });
+    let meta_bytes = serde_json::to_vec_pretty(&meta)?;
+    fs::write(&meta_path, &meta_bytes)?;
+
+    let mut log = fs::read_to_string(&log_path)?;
+    let big_seq = log.lines().count() as u64 + 1;
+    let after_seq = big_seq + 1;
+    let big_event = json!({
+        "session_id": id,
+        "seq": big_seq,
+        "timestamp_ms": 1_700_000_001_000_u64,
+        "event": {
+            "kind": "agent_message_chunk",
+            "text": "M".repeat(1_200_000),
+        }
+    });
+    let trailing = json!({
+        "session_id": id,
+        "seq": after_seq,
+        "timestamp_ms": 1_700_000_002_000_u64,
+        "event": {
+            "kind": "agent_message_chunk",
+            "text": "after-large-record",
+        }
+    });
+    log.push_str(&serde_json::to_string(&big_event)?);
+    log.push('\n');
+    log.push_str(&serde_json::to_string(&trailing)?);
+    log.push('\n');
+    fs::write(&log_path, &log)?;
+
+    let (daemon, mut ws) = restarted(tmp).await?;
+    let (events, pages) = read_all_pages(&mut ws, &id).await?;
+    assert!(pages >= 2, "expected paged reply, got {pages}");
+    let got_seqs: Vec<u64> = events.iter().filter_map(|e| e["seq"].as_u64()).collect();
+    assert_eq!(got_seqs, (1..=after_seq).collect::<Vec<_>>());
+    let big_wire = events
+        .iter()
+        .find(|e| e["seq"].as_u64() == Some(big_seq))
+        .context("missing big event")?;
+    assert!(
+        serde_json::to_string(big_wire)?.contains("[truncated]"),
+        "expected visible truncation mark in big wire event"
+    );
+
+    // On-disk history and metadata stay unchanged.
+    assert_eq!(fs::read_to_string(&log_path)?, log);
+    assert_eq!(fs::read(&meta_path)?, meta_bytes);
+
+    let ping = send_rpc(&mut ws, 99, METHOD_SESSION_LIST, Some(json!({}))).await?;
+    // session.list may return an oversized-frame error if SessionDto exceeds the limit,
+    // which still keeps the connection open.
+    assert!(
+        !ping["result"].is_null() || ping["error"]["message"].as_str().is_some(),
+        "connection did not return a JSON-RPC response: {ping}"
+    );
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_non_text_event_variants_subscribe_within_frame_limit() -> anyhow::Result<()> {
+    let (daemon, ids) = finished_sessions(1).await?;
+    let id = ids[0].clone();
+    let log_path = dir(&daemon, &id).join("events.jsonl");
+    let tmp = daemon.tmp;
+    daemon.handle.shutdown().await;
+
+    let mut log = fs::read_to_string(&log_path)?;
+    let mut seq = log.lines().count() as u64;
+    let first_big = seq + 1;
+
+    let many_keys: serde_json::Map<String, Value> =
+        (0..100_000).map(|i| (format!("k{i}"), json!(i))).collect();
+    let variants = vec![
+        json!({
+            "kind": "progress_changed",
+            "progress": {
+                "pinned": false,
+                "step": {
+                    "position": 1,
+                    "count": 1,
+                    "text": "P".repeat(1_200_000),
+                    "entries": [{"text": "step", "status": "current"}],
+                }
+            }
+        }),
+        json!({
+            "kind": "permission_resolved",
+            "request_id": "R".repeat(1_200_000),
+            "decision": "allow",
+        }),
+        json!({
+            "kind": "model_mode_changed",
+            "model": {
+                "current_id": "m1",
+                "available": (0..10_000).map(|i| json!({
+                    "id": format!("model-{i}"),
+                    "name": "N".repeat(120),
+                })).collect::<Vec<_>>(),
+            }
+        }),
+        json!({
+            "kind": "agent_update",
+            "update": many_keys,
+        }),
+    ];
+
+    let mut big_seqs = Vec::new();
+    for event in variants {
+        seq += 1;
+        big_seqs.push(seq);
+        let envelope = json!({
+            "session_id": id,
+            "seq": seq,
+            "timestamp_ms": 1_700_000_001_000_u64 + seq,
+            "event": event,
+        });
+        log.push_str(&serde_json::to_string(&envelope)?);
+        log.push('\n');
+    }
+    seq += 1;
+    let trailing = json!({
+        "session_id": id,
+        "seq": seq,
+        "timestamp_ms": 1_700_000_010_000_u64,
+        "event": {
+            "kind": "agent_message_chunk",
+            "text": "after-variants",
+        }
+    });
+    log.push_str(&serde_json::to_string(&trailing)?);
+    log.push('\n');
+    fs::write(&log_path, &log)?;
+
+    let (daemon, mut ws) = restarted(tmp).await?;
+    let (events, pages) = read_all_pages(&mut ws, &id).await?;
+    assert!(
+        pages >= big_seqs.len(),
+        "expected at least one page per oversized event, got {pages}"
+    );
+    let got_seqs: Vec<u64> = events.iter().filter_map(|e| e["seq"].as_u64()).collect();
+    assert_eq!(got_seqs, (1..=seq).collect::<Vec<_>>());
+    for big_seq in first_big..seq {
+        let wire = events
+            .iter()
+            .find(|e| e["seq"].as_u64() == Some(big_seq))
+            .context("missing oversized variant event")?;
+        assert!(
+            serde_json::to_string(wire)?.contains("[truncated]"),
+            "expected [truncated] mark for event seq {big_seq}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&log_path)?, log);
+    daemon.handle.shutdown().await;
+    Ok(())
+}

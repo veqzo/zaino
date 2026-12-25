@@ -1699,10 +1699,19 @@ impl SessionManager {
             Err(SessionError::DamagedHistory { .. }) => Vec::new(),
             read => read?,
         };
-        let session = guard.presented();
+        let mut session = guard.presented();
         let latest_seq = guard.dto.latest_seq;
-        let effective_config = guard.effective_config.clone();
-        // Reserve headroom for the JSON-RPC response wrapper and legacy event adaptation.
+        let mut effective_config = guard.effective_config.clone();
+        // Reserve headroom for the JSON-RPC response wrapper, legacy event
+        // adaptation, and at least one (possibly truncated) event per page.
+        let wire_budget = MAX_FRAME_SIZE_BYTES.saturating_sub(FRAME_ENVELOPE_MARGIN);
+        let max_base_bytes = wire_budget.saturating_sub(MIN_EVENT_BUDGET);
+        bound_subscribe_base(
+            &mut session,
+            &mut effective_config,
+            latest_seq,
+            max_base_bytes,
+        );
         let base = SessionSubscribeResult {
             effective_config: effective_config.clone(),
             session: session.clone(),
@@ -1710,10 +1719,8 @@ impl SessionManager {
             latest_seq,
             has_more: true,
         };
-        let base_bytes = serde_json::to_vec(&base).map_or(0, |b| b.len());
-        let budget = MAX_FRAME_SIZE_BYTES
-            .saturating_sub(FRAME_ENVELOPE_MARGIN)
-            .saturating_sub(base_bytes);
+        let base_bytes = encoded_len(&base).unwrap_or(0);
+        let budget = wire_budget.saturating_sub(base_bytes);
 
         let mut page = Vec::new();
         let mut used_bytes: usize = 0;
@@ -1727,7 +1734,7 @@ impl SessionManager {
             {
                 harness.normalize_acp_update(update);
             }
-            let event_bytes = serde_json::to_vec(&envelope).map_or(0, |b| b.len());
+            let event_bytes = encoded_len(&envelope).unwrap_or(0);
             if event_bytes > budget {
                 if !page.is_empty() {
                     has_more = true;
@@ -1746,13 +1753,18 @@ impl SessionManager {
             used_bytes += separator + event_bytes;
             page.push(envelope);
         }
-        Ok(SessionSubscribeResult {
+        let mut result = SessionSubscribeResult {
             effective_config,
             session,
             events: page,
             latest_seq,
             has_more,
-        })
+        };
+        while result.events.len() > 1 && encoded_len(&result).is_none_or(|n| n > wire_budget) {
+            result.events.pop();
+            result.has_more = true;
+        }
+        Ok(result)
     }
 
     /// Kills and reaps all running ACP subprocesses (used on Daemon shutdown).
@@ -2627,7 +2639,12 @@ fn session_id_number(id: &str) -> Option<u64> {
 }
 
 const FRAME_ENVELOPE_MARGIN: usize = 4 * 1024;
+const MIN_EVENT_BUDGET: usize = 16 * 1024;
 const WIRE_TRUNCATED_MARKER: &str = " [truncated]";
+
+fn encoded_len<T: serde::Serialize>(value: &T) -> Option<usize> {
+    serde_json::to_vec(value).ok().map(|b| b.len())
+}
 
 fn wire_session_event_notification(envelope: &SessionEventEnvelope) -> Option<JsonRpcNotification> {
     let payload = serde_json::to_value(envelope).ok()?;
@@ -2643,15 +2660,33 @@ fn wire_session_event_notification(envelope: &SessionEventEnvelope) -> Option<Js
 }
 
 fn truncate_string_to_json_budget(s: &mut String, max_json_bytes: usize) {
-    if serde_json::to_vec(s).is_ok_and(|b| b.len() <= max_json_bytes) {
+    if encoded_len(s).is_some_and(|n| n <= max_json_bytes) {
         return;
     }
-    let mut target = max_json_bytes.saturating_sub(WIRE_TRUNCATED_MARKER.len() + 2);
+    let marker = WIRE_TRUNCATED_MARKER;
+    if max_json_bytes < marker.len() + 2 {
+        let trimmed = marker.trim_start();
+        if max_json_bytes >= trimmed.len() + 2 {
+            s.clear();
+            s.push_str(trimmed);
+            return;
+        }
+        let mut target = max_json_bytes.saturating_sub(2);
+        loop {
+            let cut = s.floor_char_boundary(target);
+            s.truncate(cut);
+            if target == 0 || encoded_len(s).is_some_and(|n| n <= max_json_bytes) {
+                return;
+            }
+            target /= 2;
+        }
+    }
+    let mut target = max_json_bytes.saturating_sub(marker.len() + 2);
     loop {
         let cut = s.floor_char_boundary(target);
         s.truncate(cut);
-        s.push_str(WIRE_TRUNCATED_MARKER);
-        if target == 0 || serde_json::to_vec(s).is_ok_and(|b| b.len() <= max_json_bytes) {
+        s.push_str(marker);
+        if target == 0 || encoded_len(s).is_some_and(|n| n <= max_json_bytes) {
             return;
         }
         s.truncate(cut);
@@ -2676,9 +2711,157 @@ fn truncate_value_strings(value: &mut serde_json::Value, max_str_json_bytes: usi
     }
 }
 
+fn truncate_progress_for_wire(progress: &mut zaino_protocol::SessionProgress, max_bytes: usize) {
+    if encoded_len(progress).is_some_and(|n| n <= max_bytes) {
+        return;
+    }
+    let field_cap = (max_bytes / 4).clamp(64, 512);
+    if let Some(binding) = progress.binding.as_mut() {
+        truncate_string_to_json_budget(&mut binding.repo, field_cap);
+    }
+    if let Some(ticket) = progress.github.ticket.as_mut() {
+        truncate_string_to_json_budget(&mut ticket.title, field_cap);
+        if let Some(spec) = ticket.spec.as_mut() {
+            truncate_string_to_json_budget(&mut spec.title, field_cap);
+        }
+    }
+    if let Some(step) = progress.step.as_mut() {
+        truncate_string_to_json_budget(&mut step.text, field_cap);
+        for entry in &mut step.entries {
+            truncate_string_to_json_budget(&mut entry.text, field_cap);
+        }
+    }
+    while encoded_len(progress).is_none_or(|n| n > max_bytes) {
+        let Some(step) = progress.step.as_mut() else {
+            break;
+        };
+        if step.entries.is_empty() {
+            WIRE_TRUNCATED_MARKER
+                .trim_start()
+                .clone_into(&mut step.text);
+            break;
+        }
+        step.entries.truncate(step.entries.len() / 2);
+    }
+    if encoded_len(progress).is_none_or(|n| n > max_bytes) {
+        progress.github.ticket = None;
+        progress.binding = None;
+    }
+    if encoded_len(progress).is_none_or(|n| n > max_bytes) {
+        progress.step = None;
+    }
+}
+
+fn truncate_selection_for_wire(
+    selection: &mut zaino_protocol::SessionSelection,
+    max_bytes: usize,
+) -> bool {
+    if encoded_len(selection).is_some_and(|n| n <= max_bytes) {
+        return false;
+    }
+    let field_cap = (max_bytes / 4).clamp(32, 256);
+    for opt in &mut selection.available {
+        if let Some(desc) = opt.description.as_mut() {
+            truncate_string_to_json_budget(desc, field_cap);
+        }
+    }
+    if encoded_len(selection).is_some_and(|n| n <= max_bytes) {
+        return true;
+    }
+    for opt in &mut selection.available {
+        opt.description = None;
+        truncate_string_to_json_budget(&mut opt.name, field_cap);
+        truncate_string_to_json_budget(&mut opt.id, field_cap);
+    }
+    let mut dropped = false;
+    while !selection.available.is_empty() && encoded_len(selection).is_none_or(|n| n > max_bytes) {
+        selection.available.truncate(selection.available.len() / 2);
+        dropped = true;
+    }
+    if dropped && let Some(last) = selection.available.last_mut() {
+        last.description = Some(WIRE_TRUNCATED_MARKER.trim_start().to_owned());
+    }
+    if encoded_len(selection).is_none_or(|n| n > max_bytes) {
+        truncate_string_to_json_budget(&mut selection.current_id, max_bytes.saturating_sub(64));
+    }
+    true
+}
+
+fn bound_subscribe_base(
+    session: &mut SessionDto,
+    effective_config: &mut Option<zaino_protocol::SessionEffectiveConfig>,
+    latest_seq: u64,
+    max_base_bytes: usize,
+) {
+    let fits = |session: &SessionDto,
+                effective_config: &Option<zaino_protocol::SessionEffectiveConfig>| {
+        let base = SessionSubscribeResult {
+            effective_config: effective_config.clone(),
+            session: session.clone(),
+            events: Vec::new(),
+            latest_seq,
+            has_more: true,
+        };
+        encoded_len(&base).is_some_and(|n| n <= max_base_bytes)
+    };
+    if fits(session, effective_config) {
+        return;
+    }
+    if let Some(cfg) = effective_config.as_mut() {
+        while !cfg.rows.is_empty() && !fits(session, &Some(cfg.clone())) {
+            cfg.rows.truncate(cfg.rows.len() / 2);
+        }
+        if !fits(session, &Some(cfg.clone())) {
+            *effective_config = None;
+        }
+    }
+    if fits(session, effective_config) {
+        return;
+    }
+    let field_cap = 256;
+    if let Some(err) = session.error.as_mut() {
+        truncate_string_to_json_budget(err, field_cap);
+    }
+    if let Some(reason) = session.read_only_reason.as_mut() {
+        truncate_string_to_json_budget(reason, field_cap);
+    }
+    if let Some(title) = session.title.as_mut() {
+        truncate_string_to_json_budget(title, field_cap);
+    }
+    if let Some(progress) = session.progress.as_mut() {
+        truncate_progress_for_wire(progress, field_cap * 4);
+    }
+    if let Some(model) = session.model.as_mut() {
+        truncate_selection_for_wire(model, field_cap * 4);
+    }
+    if let Some(mode) = session.mode.as_mut() {
+        truncate_selection_for_wire(mode, field_cap * 4);
+    }
+    if fits(session, effective_config) {
+        return;
+    }
+    session.progress = None;
+    session.model = None;
+    session.mode = None;
+    if fits(session, effective_config) {
+        return;
+    }
+    if let Some(lineup_id) = session.lineup_id.as_mut() {
+        truncate_string_to_json_budget(lineup_id, field_cap);
+    }
+    if let Some(role) = session.role.as_mut() {
+        truncate_string_to_json_budget(role, field_cap);
+    }
+    if fits(session, effective_config) {
+        return;
+    }
+    truncate_string_to_json_budget(&mut session.workspace_id, field_cap);
+    truncate_string_to_json_budget(&mut session.harness, field_cap);
+    truncate_string_to_json_budget(&mut session.id, field_cap);
+}
+
 fn truncate_event_for_wire(envelope: &mut SessionEventEnvelope, max_bytes: usize) {
-    let fits =
-        |env: &SessionEventEnvelope| serde_json::to_vec(env).is_ok_and(|b| b.len() <= max_bytes);
+    let fits = |env: &SessionEventEnvelope| encoded_len(env).is_some_and(|n| n <= max_bytes);
     if fits(envelope) {
         return;
     }
@@ -2687,9 +2870,12 @@ fn truncate_event_for_wire(envelope: &mut SessionEventEnvelope, max_bytes: usize
         SessionEventKind::PromptSubmitted { text, .. }
         | SessionEventKind::ChildResultSubmitted { text, .. }
         | SessionEventKind::AgentMessageChunk { text }
-        | SessionEventKind::PermissionRequested { title: text, .. }
-        | SessionEventKind::TurnCompleted { stop_reason: text } => {
+        | SessionEventKind::TurnCompleted { stop_reason: text }
+        | SessionEventKind::PermissionRequested { title: text, .. } => {
             truncate_string_to_json_budget(text, text_budget);
+        }
+        SessionEventKind::PermissionResolved { request_id, .. } => {
+            truncate_string_to_json_budget(request_id, text_budget);
         }
         SessionEventKind::StateChanged { reason, error, .. } => {
             let half = text_budget / 2;
@@ -2700,22 +2886,48 @@ fn truncate_event_for_wire(envelope: &mut SessionEventEnvelope, max_bytes: usize
                 truncate_string_to_json_budget(error, half);
             }
         }
+        SessionEventKind::ProgressChanged { progress } => {
+            truncate_progress_for_wire(progress, text_budget);
+            if progress.step.is_none() {
+                progress.step = Some(zaino_protocol::SessionStep {
+                    position: 0,
+                    count: 0,
+                    text: WIRE_TRUNCATED_MARKER.trim_start().to_owned(),
+                    entries: Vec::new(),
+                });
+            }
+        }
+        SessionEventKind::ModelModeChanged { model, mode } => {
+            let half = text_budget / 2;
+            for selection in [model.as_mut(), mode.as_mut()].into_iter().flatten() {
+                if truncate_selection_for_wire(selection, half) && selection.available.is_empty() {
+                    selection
+                        .available
+                        .push(zaino_protocol::SessionSelectionOption {
+                            id: String::new(),
+                            name: WIRE_TRUNCATED_MARKER.trim_start().to_owned(),
+                            description: None,
+                        });
+                }
+            }
+        }
         SessionEventKind::AgentUpdate { update } => {
             let mut cap = max_bytes / 2;
             while cap >= 64 {
                 truncate_value_strings(update, cap);
-                if serde_json::to_vec(update).is_ok_and(|b| b.len() <= text_budget) {
+                if encoded_len(update).is_some_and(|n| n <= text_budget) {
                     return;
                 }
                 cap /= 2;
             }
             // Fallback for updates with huge structure (e.g. many tiny items).
             let mut minimal = serde_json::Map::new();
+            let key_cap = (max_bytes.saturating_sub(512) / 4).min(256);
             if let Some(obj) = update.as_object() {
                 for key in ["sessionUpdate", "toolCallId", "title", "status"] {
                     if let Some(val) = obj.get(key) {
                         let mut kept = val.clone();
-                        truncate_value_strings(&mut kept, 256);
+                        truncate_value_strings(&mut kept, key_cap);
                         minimal.insert(key.to_owned(), kept);
                     }
                 }
@@ -2726,9 +2938,40 @@ fn truncate_event_for_wire(envelope: &mut SessionEventEnvelope, max_bytes: usize
             );
             *update = serde_json::Value::Object(minimal);
         }
-        SessionEventKind::ProgressChanged { .. }
-        | SessionEventKind::PermissionResolved { .. }
-        | SessionEventKind::ModelModeChanged { .. } => {}
+    }
+    if !fits(envelope) {
+        match &mut envelope.event {
+            SessionEventKind::PromptSubmitted { prompt_id, .. } => {
+                *prompt_id = None;
+            }
+            SessionEventKind::ChildResultSubmitted { session_id, .. } => {
+                truncate_string_to_json_budget(session_id, 256);
+            }
+            SessionEventKind::PermissionRequested {
+                request_id,
+                tool_call_id,
+                policy_files,
+                options,
+                ..
+            } => {
+                policy_files.clear();
+                options.clear();
+                *tool_call_id = None;
+                truncate_string_to_json_budget(request_id, 256);
+            }
+            _ => {}
+        }
+    }
+    if !fits(envelope) {
+        envelope.event = SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "rawOutput": WIRE_TRUNCATED_MARKER.trim_start(),
+            }),
+        };
+    }
+    if !fits(envelope) {
+        let overhead = max_bytes.saturating_sub(128);
+        truncate_string_to_json_budget(&mut envelope.session_id, overhead);
     }
 }
 

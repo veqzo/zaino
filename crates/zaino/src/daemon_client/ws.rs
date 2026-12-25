@@ -71,6 +71,8 @@ use crate::stderr_tail::{MAX_STDOUT_PREFIX_BYTES, StderrTail, stdout_text_before
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a WebSocket write may block before the connection closes.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to wait for the SSH stderr reader to drain after initialization fails.
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long to wait for buffered SSH stdout when initialization fails.
@@ -376,7 +378,16 @@ impl WsDaemonClient {
             ssh.creation_flags(CREATE_NO_WINDOW);
         }
         let mut child = ssh
-            .args(["-oBatchMode=yes", destination, "zaino-daemon", "bridge"])
+            .args([
+                "-T",
+                "-oBatchMode=yes",
+                "-oServerAliveInterval=15",
+                "-oServerAliveCountMax=3",
+                "-oConnectTimeout=5",
+                destination,
+                "zaino-daemon",
+                "bridge",
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -887,6 +898,21 @@ fn cancel_frame(id: i64) -> String {
     .to_string()
 }
 
+async fn send_with_timeout<S>(sink: &mut S, message: Message) -> Result<(), String>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    match tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err(format!(
+            "WebSocket write did not finish within {} seconds",
+            WRITE_TIMEOUT.as_secs()
+        )),
+    }
+}
+
 async fn run_ws_loop<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     ws_stream: tokio_tungstenite::WebSocketStream<S>,
     mut rx: mpsc::Receiver<OutboundCommand>,
@@ -897,64 +923,77 @@ async fn run_ws_loop<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         HashMap::new();
     let mut close_reason = None;
     let mut requested_shutdown = false;
+    let mut read_deadline = tokio::time::Instant::now() + zaino_protocol::WS_READ_TIMEOUT;
 
     loop {
         tokio::select! {
+            () = tokio::time::sleep_until(read_deadline) => {
+                close_reason = Some(format!(
+                    "No WebSocket frame from the Daemon within {} seconds",
+                    zaino_protocol::WS_READ_TIMEOUT.as_secs()
+                ));
+                break;
+            }
             cmd = rx.recv() => {
                 match cmd {
                     Some(OutboundCommand::Request { id, payload, reply }) => {
                         pending.insert(id, reply);
-                        if let Err(err) = sink.send(Message::Text(payload.into())).await {
+                        if let Err(detail) = send_with_timeout(&mut sink, Message::Text(payload.into())).await {
                             if let Some(tx) = pending.remove(&id) {
                                 drop(tx.send(Err(DaemonClientError::Transport {
-                                    detail: err.to_string(),
+                                    detail: detail.clone(),
                                 })));
                             }
-                            close_reason = Some(err.to_string());
+                            close_reason = Some(detail);
                             break;
                         }
                     }
                     Some(OutboundCommand::Cancel { id, stop }) => {
                         drop(pending.remove(&id));
-                        if stop && let Err(err) = sink.send(Message::Text(cancel_frame(id).into())).await {
-                            close_reason = Some(err.to_string());
+                        if stop && let Err(detail) = send_with_timeout(&mut sink, Message::Text(cancel_frame(id).into())).await {
+                            close_reason = Some(detail);
                             break;
                         }
                     }
                     Some(OutboundCommand::Shutdown) | None => {
                         requested_shutdown = true;
-                        drop(sink.close().await);
+                        drop(tokio::time::timeout(WRITE_TIMEOUT, sink.close()).await);
                         break;
                     }
                 }
             }
             incoming = stream.next() => {
                 match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        handle_text_frame(&text, &mut pending, &notif_tx);
-                    }
-                    Some(Ok(Message::Ping(payload))) => {
-                        if let Err(err) = sink.send(Message::Pong(payload)).await {
-                            tracing::debug!(error = %err, "failed to send WebSocket pong");
-                            close_reason = Some(err.to_string());
-                            break;
+                    Some(Ok(frame)) => {
+                        read_deadline = tokio::time::Instant::now() + zaino_protocol::WS_READ_TIMEOUT;
+                        match frame {
+                            Message::Text(text) => {
+                                handle_text_frame(&text, &mut pending, &notif_tx);
+                            }
+                            Message::Ping(payload) => {
+                                if let Err(detail) = send_with_timeout(&mut sink, Message::Pong(payload)).await {
+                                    tracing::debug!(error = %detail, "failed to send WebSocket pong");
+                                    close_reason = Some(detail);
+                                    break;
+                                }
+                            }
+                            Message::Close(frame) => {
+                                close_reason = Some(match frame {
+                                    Some(frame) => format!("{} ({})", frame.reason, frame.code),
+                                    None => "Daemon closed the WebSocket".to_owned(),
+                                });
+                                break;
+                            }
+                            Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
                         }
                     }
-                    Some(Ok(Message::Close(frame))) => {
-                        close_reason = Some(match frame {
-                            Some(frame) => format!("{} ({})", frame.reason, frame.code),
-                            None => "Daemon closed the WebSocket".to_owned(),
-                        });
+                    Some(Err(err)) => {
+                        tracing::debug!(error = %err, "WebSocket read error");
+                        close_reason = Some(err.to_string());
                         break;
                     }
                     None => {
                         close_reason = Some("Daemon closed the WebSocket".to_owned());
-                        break;
-                    }
-                    Some(Ok(Message::Binary(_) | Message::Pong(_) | Message::Frame(_))) => {}
-                    Some(Err(err)) => {
-                        tracing::debug!(error = %err, "WebSocket read error");
-                        close_reason = Some(err.to_string());
                         break;
                     }
                 }
@@ -962,9 +1001,12 @@ async fn run_ws_loop<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
     }
 
+    let detail = close_reason
+        .clone()
+        .unwrap_or_else(|| "WebSocket connection closed".to_owned());
     for (_, waiter) in pending {
         drop(waiter.send(Err(DaemonClientError::Transport {
-            detail: "WebSocket connection closed".to_owned(),
+            detail: detail.clone(),
         })));
     }
 
@@ -1232,6 +1274,98 @@ mod start_limit_tests {
         let frames = frames?;
         assert_eq!(frames[1]["method"], zaino_protocol::METHOD_REQUEST_CANCEL);
         assert_eq!(frames[1]["params"]["id"], frames[0]["id"]);
+        Ok(())
+    }
+
+    async fn test_client(
+        buffer: usize,
+    ) -> (
+        WsDaemonClient,
+        tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (client_io, daemon_io) = tokio::io::duplex(buffer);
+        let stream = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let daemon = WebSocketStream::from_raw_socket(daemon_io, Role::Server, None).await;
+        let (tx, rx) = mpsc::channel(64);
+        let (notifications, _) = broadcast::channel(8);
+        let worker = tokio::spawn(run_ws_loop(stream, rx, notifications.clone()));
+        let client = WsDaemonClient {
+            endpoint: String::new(),
+            auth: None,
+            ssh: None,
+            next_id: AtomicI64::new(1),
+            tx,
+            notifications,
+        };
+        (client, daemon, worker)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_that_does_not_read_closes_the_connection() -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (client, _daemon, worker) = test_client(64).await;
+            let mut events = client.subscribe_notifications();
+            let started = tokio::time::Instant::now();
+            let error = client
+                .session_prompt(SessionPromptParams {
+                    session_id: "sess-1".to_owned(),
+                    text: "x".repeat(1024),
+                    paths: Vec::new(),
+                })
+                .await
+                .expect_err("a peer that does not read must fail the write");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= WRITE_TIMEOUT,
+                "closed before the write timeout: {elapsed:?}"
+            );
+            assert!(
+                elapsed < RPC_TIMEOUT,
+                "the write timeout must be shorter than the RPC timeout: {elapsed:?}"
+            );
+            assert!(
+                matches!(error, DaemonClientError::Transport { .. }),
+                "expected a transport error, got {error:?}"
+            );
+            let notification = events.recv().await?;
+            let DaemonNotification::ConnectionClosed { reason } = notification else {
+                anyhow::bail!("expected ConnectionClosed, got {notification:?}");
+            };
+            assert!(reason.contains("write"), "unexpected reason: {reason}");
+            worker.await?;
+            anyhow::Ok(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_healthy_connection_stays_open_beyond_the_read_limit() -> anyhow::Result<()> {
+        let (client, mut daemon, worker) = test_client(64 * 1024).await;
+        let mut events = client.subscribe_notifications();
+        let pinger = tokio::spawn(async move {
+            let mut heartbeat = tokio::time::interval_at(
+                tokio::time::Instant::now() + zaino_protocol::WS_PING_INTERVAL,
+                zaino_protocol::WS_PING_INTERVAL,
+            );
+            for _ in 0..3 {
+                heartbeat.tick().await;
+                daemon.send(Message::Ping(Vec::new().into())).await?;
+            }
+            anyhow::Ok(daemon)
+        });
+        tokio::time::sleep(zaino_protocol::WS_READ_TIMEOUT + zaino_protocol::WS_PING_INTERVAL)
+            .await;
+        let daemon = pinger.await??;
+        tokio::task::yield_now().await;
+        assert!(
+            events.try_recv().is_err(),
+            "a quiet healthy connection must stay open"
+        );
+        assert!(!worker.is_finished(), "the WebSocket loop must stay open");
+        drop(daemon);
+        drop(client);
         Ok(())
     }
 }

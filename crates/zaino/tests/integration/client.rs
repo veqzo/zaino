@@ -27,6 +27,79 @@ fn client_uses_current_protocol_version() {
     assert_eq!(zaino::protocol_version().as_u32(), PROTOCOL_VERSION);
 }
 
+#[tokio::test(start_paused = true)]
+async fn silent_daemon_becomes_offline() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(300), async {
+        let (addr, server) = silent_daemon().await?;
+        let (client, init) = WsDaemonClient::connect_with_token(addr, "client-it-token").await?;
+        let mut state = ConnectionState::default();
+        state.mark_connected(init);
+        let mut notifications = client.subscribe_notifications();
+        let started = tokio::time::Instant::now();
+        let error = client
+            .workspace_archive(zaino_protocol::WorkspaceArchiveParams {
+                workspace_id: "ws-1".to_owned(),
+                force: false,
+            })
+            .await
+            .expect_err("an open request must fail when the Daemon goes silent");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= zaino_protocol::WS_READ_TIMEOUT,
+            "closed before the read limit: {elapsed:?}"
+        );
+        assert!(
+            matches!(error, DaemonClientError::Transport { .. }),
+            "expected a transport error, got {error:?}"
+        );
+        let closed = notifications.recv().await?;
+        state.apply_notification(&closed);
+        let ConnectionState::Offline { reason } = state else {
+            anyhow::bail!("expected Offline state, got {state:?}");
+        };
+        assert!(reason.contains("frame"), "unexpected reason: {reason}");
+        server.abort();
+        anyhow::Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+/// Accepts one connection, answers `initialize`, then sends no more frames.
+async fn silent_daemon() -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<anyhow::Result<()>>)>
+{
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        let frame = socket.next().await.context("initialize request")??;
+        let request: Value = serde_json::from_str(frame.to_text()?)?;
+        let nonce: [u8; 32] = serde_json::from_value(request["params"]["nonce"].clone())?;
+        let result = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "daemon_version": "test",
+            "capabilities": {
+                "live_notifications": true, "agent_config": true,
+                "skill_packages": true, "store_sync": true,
+                "supported_harnesses": []
+            },
+            "daemon_proof": DaemonAuth::new("client-it-token").daemon_proof(&nonce),
+        });
+        socket
+            .send(Message::Text(
+                json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        std::future::pending::<()>().await;
+        drop(socket);
+        anyhow::Ok(())
+    });
+    Ok((addr, server))
+}
+
 #[tokio::test]
 async fn client_rejects_missing_or_wrong_nonce_daemon_proof() -> anyhow::Result<()> {
     let token = "synthetic-client-test-key"; // secret-scan:allow
@@ -681,7 +754,15 @@ fn write_fake_ssh(dir: &Path) -> anyhow::Result<PathBuf> {
         std::fs::write(
             &fake,
             r#"#!/bin/sh
-[ "$#" = 4 ] && [ "$1" = -oBatchMode=yes ] && [ "$2" = user@remote ] && [ "$3" = zaino-daemon ] && [ "$4" = bridge ] || exit 1
+[ "$#" = 8 ] || exit 1
+[ "$1" = -T ] || exit 1
+[ "$2" = -oBatchMode=yes ] || exit 1
+[ "$3" = -oServerAliveInterval=15 ] || exit 1
+[ "$4" = -oServerAliveCountMax=3 ] || exit 1
+[ "$5" = -oConnectTimeout=5 ] || exit 1
+[ "$6" = user@remote ] || exit 1
+[ "$7" = zaino-daemon ] || exit 1
+[ "$8" = bridge ] || exit 1
 exec "$DAEMON" bridge
 "#,
         )?;
@@ -694,11 +775,15 @@ exec "$DAEMON" bridge
         std::fs::write(
             &fake,
             "@echo off\r\n\
-if not \"%~1\"==\"-oBatchMode=yes\" exit /b 1\r\n\
-if not \"%~2\"==\"user@remote\" exit /b 1\r\n\
-if not \"%~3\"==\"zaino-daemon\" exit /b 1\r\n\
-if not \"%~4\"==\"bridge\" exit /b 1\r\n\
-if not \"%~5\"==\"\" exit /b 1\r\n\
+if not \"%~1\"==\"-T\" exit /b 1\r\n\
+if not \"%~2\"==\"-oBatchMode=yes\" exit /b 1\r\n\
+if not \"%~3\"==\"-oServerAliveInterval=15\" exit /b 1\r\n\
+if not \"%~4\"==\"-oServerAliveCountMax=3\" exit /b 1\r\n\
+if not \"%~5\"==\"-oConnectTimeout=5\" exit /b 1\r\n\
+if not \"%~6\"==\"user@remote\" exit /b 1\r\n\
+if not \"%~7\"==\"zaino-daemon\" exit /b 1\r\n\
+if not \"%~8\"==\"bridge\" exit /b 1\r\n\
+if not \"%~9\"==\"\" exit /b 1\r\n\
 \"%DAEMON%\" bridge\r\n",
         )?;
         Ok(fake)

@@ -331,6 +331,15 @@ pub struct CancelRequestParams {
 /// Longest time the Daemon spends on one `session.create`. A Client waits longer.
 pub const SESSION_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Interval between Daemon WebSocket heartbeat pings.
+pub const WS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Longest time a WebSocket peer may stay quiet before it is closed.
+pub const WS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+// A quiet peer must receive at least one ping before the read limit can close it.
+const _: () = assert!(WS_READ_TIMEOUT.as_secs() >= 2 * WS_PING_INTERVAL.as_secs());
+
 /// Outgoing server-push JSON-RPC 2.0 notification envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JsonRpcNotification {

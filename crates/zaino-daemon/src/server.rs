@@ -27,7 +27,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::sync::CancellationToken;
 use zaino_protocol::{
     BindAddrError, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES,
-    NOTIFY_LISTS_CHANGED, RequestId, resolve_bind_addr as resolve_shared_bind_addr,
+    NOTIFY_LISTS_CHANGED, RequestId, WS_PING_INTERVAL, WS_READ_TIMEOUT,
+    resolve_bind_addr as resolve_shared_bind_addr,
 };
 
 use crate::identity::{MachineIdentityError, read_env_role};
@@ -47,7 +48,6 @@ use watcher::spawn_watcher;
 /// Notifications held back for a response before they go out anyway.
 const MAX_HELD_NOTIFICATIONS: usize = 128;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const READ_TIMEOUT: Duration = Duration::from_mins(2);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 /// One request that runs and 64 more.
@@ -332,7 +332,14 @@ pub fn resolve_bind_addr(
 
 /// Starts the WebSocket JSON-RPC server in the current Tokio runtime.
 pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerError> {
-    start_server_with_read_timeout(config, READ_TIMEOUT).await
+    start_with_github(
+        config,
+        WS_PING_INTERVAL,
+        WS_READ_TIMEOUT,
+        Some(crate::session::github::ReaderConfig::default()),
+        HeadSource::NATIVE,
+    )
+    .await
 }
 
 fn container_paths() -> Result<Option<BTreeMap<String, String>>, ServerError> {
@@ -361,12 +368,14 @@ fn container_paths() -> Result<Option<BTreeMap<String, String>>, ServerError> {
     Ok(Some(paths))
 }
 
+#[cfg(feature = "test-support")]
 pub(crate) async fn start_server_with_read_timeout(
     config: ServeConfig,
     read_timeout: Duration,
 ) -> Result<ServeHandle, ServerError> {
     start_with_github(
         config,
+        read_timeout / 2,
         read_timeout,
         Some(crate::session::github::ReaderConfig::default()),
         HeadSource::NATIVE,
@@ -385,11 +394,19 @@ pub async fn start_server_for_github_test(
         api: Some(addr),
         bin: Some(bin),
     });
-    start_with_github(config, READ_TIMEOUT, reader, HeadSource::NATIVE).await
+    start_with_github(
+        config,
+        WS_PING_INTERVAL,
+        WS_READ_TIMEOUT,
+        reader,
+        HeadSource::NATIVE,
+    )
+    .await
 }
 
 async fn start_with_github(
     config: ServeConfig,
+    ping_interval: Duration,
     read_timeout: Duration,
     reader: Option<crate::session::github::ReaderConfig>,
     heads: HeadSource,
@@ -521,8 +538,15 @@ async fn start_with_github(
             let conn_shutdown = shutdown.child_token();
             conn_tasks.spawn(async move {
                 let _permit = permit;
-                handle_connection(stream, local_addr, conn_state, conn_shutdown, read_timeout)
-                    .await;
+                handle_connection(
+                    stream,
+                    local_addr,
+                    conn_state,
+                    conn_shutdown,
+                    ping_interval,
+                    read_timeout,
+                )
+                .await;
             });
         }
 
@@ -755,6 +779,7 @@ async fn handle_connection(
     local_addr: SocketAddr,
     state: ServerState,
     shutdown: CancellationToken,
+    ping_interval: Duration,
     read_timeout: Duration,
 ) {
     let mut ws_config = WebSocketConfig::default();
@@ -804,9 +829,7 @@ async fn handle_connection(
     let read_deadline = tokio::time::sleep(read_timeout);
     tokio::pin!(read_deadline);
     // A healthy Client can stay connected without sending RPC requests.
-    let heartbeat_period = read_timeout / 2;
-    let mut heartbeat =
-        tokio::time::interval_at(Instant::now() + heartbeat_period, heartbeat_period);
+    let mut heartbeat = tokio::time::interval_at(Instant::now() + ping_interval, ping_interval);
 
     loop {
         tokio::select! {
@@ -1210,7 +1233,14 @@ async fn the_head_timer_follows_a_branch_switch_only_for_a_connected_client() ->
         env_role: None,
         shutdown: CancellationToken::new(),
     };
-    let server = start_with_github(config, READ_TIMEOUT, None, HeadSource::Timer).await?;
+    let server = start_with_github(
+        config,
+        WS_PING_INTERVAL,
+        WS_READ_TIMEOUT,
+        None,
+        HeadSource::Timer,
+    )
+    .await?;
     let mut client = test_client(&server).await?;
     let add = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"workspace.add",
         "params":{"path":repo}});

@@ -1293,6 +1293,175 @@ async fn session_cancel_expires_only_its_own_permission() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
+async fn cancel_answers_open_permissions() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("permission_answer").await?;
+    let id = session["id"].clone();
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "run"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    let (request, _) = wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id && ev["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    let request_id = request["event"]["request_id"]
+        .as_str()
+        .expect("request_id")
+        .to_owned();
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "needs_you"
+    })
+    .await?;
+
+    let cancel = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_CANCEL,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert!(cancel["error"].is_null(), "{cancel}");
+    // An answer sent after cancel loses once and never reaches the Harness.
+    let late = send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_PERMISSION,
+        Some(json!({
+            "session_id": id,
+            "request_id": request_id,
+            "decision": "allow"
+        })),
+    )
+    .await?;
+    assert!(
+        late["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("not pending")),
+        "{late}"
+    );
+
+    let (chunk, _) = wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "agent_message_chunk"
+            && ev["event"]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("permission:"))
+    })
+    .await?;
+    assert_eq!(
+        chunk["event"]["text"], "permission:cancelled replies:1 order:permission_before_cancel",
+        "{chunk}"
+    );
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+    let current = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(current["result"]["session"]["state"], "idle", "{current}");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn completed_turn_answers_open_permission() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("permission_then_end_turn").await?;
+    let id = session["id"].clone();
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "run"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id && ev["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    let (chunk, seen) = wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "agent_message_chunk"
+            && ev["event"]["text"] == "permission:cancelled"
+    })
+    .await?;
+    assert!(
+        seen.iter()
+            .any(|ev| { ev["event"]["kind"] == "state_changed" && ev["event"]["state"] == "idle" }),
+        "missing idle state before {chunk}: {seen:?}"
+    );
+    let current = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(current["result"]["session"]["state"], "idle", "{current}");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_turn_answers_open_permission() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("permission_then_fail_turn").await?;
+    let id = session["id"].clone();
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "run"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id && ev["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    let (chunk, seen) = wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "agent_message_chunk"
+            && ev["event"]["text"] == "permission:cancelled"
+    })
+    .await?;
+    assert!(
+        seen.iter().any(|ev| {
+            ev["event"]["kind"] == "state_changed" && ev["event"]["state"] == "error"
+        }),
+        "missing error state before {chunk}: {seen:?}"
+    );
+    let current = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(current["result"]["session"]["state"], "error", "{current}");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn session_permission_round_trip_allow_and_deny_covers_needs_you_state() -> anyhow::Result<()>
 {
     let harness = SessionTestHarness::start().await?;

@@ -147,6 +147,12 @@ struct PermissionRequest {
     params: Value,
 }
 
+impl PermissionRequest {
+    fn cancel(self) -> Result<(), AcpError> {
+        self.reply.cancel()
+    }
+}
+
 #[derive(Default)]
 struct ActiveTurn {
     deferred_permissions: Vec<PermissionRequest>,
@@ -154,9 +160,63 @@ struct ActiveTurn {
     _usage_demand: Option<crate::usage::UsageDemand>,
 }
 
+impl ActiveTurn {
+    fn cancel_deferred_permissions(&mut self) {
+        for request in self.deferred_permissions.drain(..) {
+            if let Err(err) = request.cancel() {
+                tracing::debug!(?err, "failed to cancel deferred permission");
+            }
+        }
+    }
+}
+
+#[must_use = "answer or cancel the pending permission request"]
 struct PendingPermission {
     reply: AcpReply,
     options: Vec<PermissionOptionDto>,
+}
+
+impl PendingPermission {
+    fn answer(self, option_id: &str) -> Result<(), AcpError> {
+        self.reply.answer(option_id)
+    }
+
+    fn cancel(self) -> Result<(), AcpError> {
+        self.reply.cancel()
+    }
+}
+
+/// Pending permission requests keyed by request ID.
+///
+/// It has no `clear`: every entry is answered with `cancel` or consumed by
+/// `respond_permission`, so an open request never loses its reply handle.
+#[derive(Default)]
+struct PendingPermissions(HashMap<String, PendingPermission>);
+
+impl PendingPermissions {
+    fn insert(&mut self, request_id: String, pending: PendingPermission) {
+        self.0.insert(request_id, pending);
+    }
+
+    fn get(&self, request_id: &str) -> Option<&PendingPermission> {
+        self.0.get(request_id)
+    }
+
+    fn remove(&mut self, request_id: &str) -> Option<PendingPermission> {
+        self.0.remove(request_id)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn cancel_all(&mut self) {
+        for (_, pending) in self.0.drain() {
+            if let Err(err) = pending.cancel() {
+                tracing::debug!(?err, "failed to cancel pending permission");
+            }
+        }
+    }
 }
 
 struct SessionRecord {
@@ -173,7 +233,7 @@ struct SessionRecord {
     history: history::History,
     writes: history::Writes,
     active_turn: Option<ActiveTurn>,
-    pending_permissions: HashMap<String, PendingPermission>,
+    pending_permissions: PendingPermissions,
     acp: Option<Arc<AcpClient>>,
     /// Relays shared login links while `acp` runs.
     relay: Option<CredentialRelay>,
@@ -186,6 +246,19 @@ struct SessionRecord {
 }
 
 impl SessionRecord {
+    /// Answers every open permission request with `cancelled`.
+    fn cancel_open_permissions(&mut self) {
+        self.cancel_pending_permissions();
+        if let Some(turn) = &mut self.active_turn {
+            turn.cancel_deferred_permissions();
+        }
+    }
+
+    /// Answers pending permission requests with `cancelled` before a turn boundary.
+    fn cancel_pending_permissions(&mut self) {
+        self.pending_permissions.cancel_all();
+    }
+
     fn metadata(&self) -> PersistedSessionMeta {
         let mut dto = self.dto.clone();
         // Keep the binding in metadata. The event log supplies the Step on recovery.
@@ -384,7 +457,7 @@ fn load_persisted_sessions(
             history: history::History::default(),
             writes: history::Writes::default(),
             active_turn: None,
-            pending_permissions: HashMap::new(),
+            pending_permissions: PendingPermissions::default(),
             acp: None,
             relay: None,
             config_options: HashMap::new(),
@@ -747,7 +820,7 @@ impl SessionManager {
             history: history::History::new_session(),
             writes: history::Writes::default(),
             active_turn: None,
-            pending_permissions: HashMap::new(),
+            pending_permissions: PendingPermissions::default(),
             acp: Some(Arc::clone(&acp)),
             relay,
             config_options: HashMap::new(),
@@ -1298,11 +1371,11 @@ impl SessionManager {
             .await?)
     }
 
-    /// Sends `session/cancel` to an active turn.
+    /// Answers open permission requests with `cancelled`, then sends `session/cancel`.
     pub(crate) async fn cancel(&self, session_id: &str) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
-        let (acp, agent_session_id, dto) = {
-            let guard = entry.record.lock().await;
+        let (dto, cancel_result) = {
+            let mut guard = entry.record.lock().await;
             if guard.dto.archived {
                 return Err(SessionError::Archived {
                     id: session_id.to_owned(),
@@ -1331,10 +1404,12 @@ impl SessionManager {
                     .ok_or_else(|| SessionError::NoActiveTurn {
                         id: session_id.to_owned(),
                     })?;
-            (acp, agent_session_id, guard.dto.clone())
+            guard.cancel_open_permissions();
+            let cancel_result = acp.cancel(&agent_session_id);
+            (guard.dto.clone(), cancel_result)
         };
 
-        acp.cancel(&agent_session_id)?;
+        cancel_result?;
         Ok(dto)
     }
 
@@ -1350,19 +1425,19 @@ impl SessionManager {
                 id: params.session_id,
             });
         }
-        let Some(pending) = guard.pending_permissions.remove(&params.request_id) else {
-            return Err(SessionError::PermissionNotFound {
-                session_id: params.session_id,
-                request_id: params.request_id,
-            });
-        };
-
-        let chosen_option_id = match params.option_id {
-            Some(explicit) => Some(explicit),
-            None => pick_permission_option(&pending.options, params.decision),
+        let chosen_option_id = {
+            let Some(pending) = guard.pending_permissions.get(&params.request_id) else {
+                return Err(SessionError::PermissionNotFound {
+                    session_id: params.session_id,
+                    request_id: params.request_id,
+                });
+            };
+            match params.option_id {
+                Some(explicit) => Some(explicit),
+                None => pick_permission_option(&pending.options, params.decision),
+            }
         };
         let Some(option_id) = chosen_option_id else {
-            guard.pending_permissions.insert(params.request_id, pending);
             return Err(SessionError::NoMatchingPermissionOption {
                 decision: params.decision,
             });
@@ -1375,7 +1450,13 @@ impl SessionManager {
             });
         }
 
-        pending.reply.permission_selected(Some(&option_id))?;
+        let Some(pending) = guard.pending_permissions.remove(&params.request_id) else {
+            return Err(SessionError::PermissionNotFound {
+                session_id: params.session_id,
+                request_id: params.request_id,
+            });
+        };
+        pending.answer(&option_id)?;
 
         record_and_emit(
             &mut guard,
@@ -1457,8 +1538,8 @@ impl SessionManager {
             guard.archiving = true;
             guard.dto.archived = true;
             self.ticket_bindings_changed.notify_one();
+            guard.cancel_open_permissions();
             guard.active_turn = None;
-            guard.pending_permissions.clear();
             clear_live_selections(&mut guard, &self.notifications);
             (guard.acp.take(), guard.relay.take())
         };
@@ -1539,6 +1620,8 @@ impl SessionManager {
             let (acp, relay) = {
                 let mut guard = entry.record.lock().await;
                 guard.archiving = true;
+                guard.cancel_open_permissions();
+                guard.active_turn = None;
                 (guard.acp.take(), guard.relay.take())
             };
             if let Some(acp) = acp {
@@ -1549,6 +1632,7 @@ impl SessionManager {
             }
             let mut guard = entry.record.lock().await;
             // A stop ends the turn without an event.
+            guard.cancel_open_permissions();
             guard.active_turn = None;
             guard.flush();
         }
@@ -1866,6 +1950,12 @@ impl SessionManager {
                         let request_id = format!("perm-{session_id}-{perm_seq}");
                         let mut guard = entry.record.lock().await;
                         if guard.dto.archived {
+                            if let Err(err) = reply.cancel() {
+                                tracing::debug!(
+                                    ?err,
+                                    "failed to cancel permission for archived Session"
+                                );
+                            }
                             continue;
                         }
                         // A request sent just after the prompt response can beat the
@@ -1888,6 +1978,7 @@ impl SessionManager {
                             break;
                         }
                         guard.acp = None;
+                        guard.cancel_open_permissions();
                         guard.active_turn = None;
                         let relay = guard.relay.take();
                         clear_live_selections(&mut guard, &manager.notifications);
@@ -2228,7 +2319,7 @@ fn set_state(
 ) {
     // Each Session has one active turn. Its permission IDs expire with that turn.
     if matches!(state, SessionStateKind::Idle | SessionStateKind::Error) {
-        record.pending_permissions.clear();
+        record.cancel_pending_permissions();
     }
     record.dto.state = state;
     record.dto.error.clone_from(&error);
@@ -2316,5 +2407,39 @@ mod tests {
         let mut ids = ["sess-10", "zeta", "sess-2", "alpha", "sess-1"];
         ids.sort_by(|a, b| compare_session_ids(a, b));
         assert_eq!(ids, ["alpha", "zeta", "sess-1", "sess-2", "sess-10"]);
+    }
+
+    #[test]
+    fn cancel_answers_pending_and_deferred_permissions() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut pending = PendingPermissions::default();
+        pending.insert(
+            "perm-pending".to_owned(),
+            PendingPermission {
+                reply: AcpReply::test_reply(9001, tx.clone()),
+                options: Vec::new(),
+            },
+        );
+        let mut turn = ActiveTurn {
+            deferred_permissions: vec![PermissionRequest {
+                request_id: "perm-deferred".to_owned(),
+                reply: AcpReply::test_reply(9002, tx),
+                params: Value::Null,
+            }],
+            _usage_demand: None,
+        };
+
+        pending.cancel_all();
+        turn.cancel_deferred_permissions();
+
+        assert!(pending.is_empty());
+        assert!(turn.deferred_permissions.is_empty());
+        for expected_id in [9001, 9002] {
+            let raw = rx.try_recv().expect("cancelled permission reply");
+            let message: Value = serde_json::from_str(&raw).expect("JSON reply");
+            assert_eq!(message["id"], expected_id);
+            assert_eq!(message["result"]["outcome"]["outcome"], "cancelled");
+        }
+        assert!(rx.try_recv().is_err());
     }
 }

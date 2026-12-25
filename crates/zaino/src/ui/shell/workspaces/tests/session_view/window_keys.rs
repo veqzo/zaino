@@ -105,9 +105,28 @@ async fn menu_bar_has_the_zaino_and_window_menus(app: &mut TestAppContext) {
             ("Quit Zaino".to_owned(), key("cmd-q")),
             ("Minimize".to_owned(), key("cmd-m")),
             ("Zoom".to_owned(), None),
-            ("Enter Full Screen".to_owned(), key("ctrl-cmd-f")),
         ]
     );
+    assert!(
+        shown
+            .iter()
+            .all(|(name, _)| !name.to_ascii_lowercase().contains("full screen")),
+        "the Window menu must not add its own full screen entry: {shown:?}"
+    );
+    let fullscreen = fixture.view.update(|window, _| {
+        window
+            .highest_precedence_binding_for_action(
+                &crate::ui::shell::window_actions::ToggleFullScreen,
+            )
+            .map(|binding| {
+                binding
+                    .keystrokes()
+                    .iter()
+                    .map(|key| key.inner().clone())
+                    .collect::<Vec<_>>()
+            })
+    });
+    assert_eq!(fullscreen, key("ctrl-cmd-f"));
 
     // Choosing an entry dispatches its action, as AppKit does.
     for (name, action) in entries.into_iter().skip(1) {
@@ -121,8 +140,7 @@ async fn menu_bar_has_the_zaino_and_window_menus(app: &mut TestAppContext) {
         let expected = match name.as_str() {
             "Minimize" => (before.0 + 1, before.1, before.2),
             "Zoom" => (before.0, before.1, !before.2),
-            // A full screen window does not report itself as zoomed.
-            _ => (before.0, !before.1, false),
+            other => panic!("unexpected Window menu entry: {other}"),
         };
         assert_eq!(after, expected, "{name}");
     }

@@ -138,10 +138,16 @@ pub enum DaemonClientError {
         expected: u32,
     },
     /// WebSocket connection or RPC call timed out.
-    #[error("Daemon RPC `{operation}` timed out")]
+    #[error("{}", timeout_message(.operation))]
     Timeout {
         /// Operation name.
         operation: String,
+    },
+    /// Client called a method that has no rule in the protocol table.
+    #[error("unknown Daemon RPC method `{method}`")]
+    UnknownMethod {
+        /// RPC method name.
+        method: String,
     },
     /// Underlying WebSocket transport closed or failed.
     #[error("Daemon WebSocket transport error: {detail}")]
@@ -178,6 +184,13 @@ pub enum DaemonClientError {
         /// Maximum WebSocket frame size in bytes.
         limit: usize,
     },
+}
+
+fn timeout_message(operation: &str) -> String {
+    match zaino_protocol::timeout_message(operation) {
+        Some(note) => format!("Daemon RPC `{operation}` timed out. {note}"),
+        None => format!("Daemon RPC `{operation}` timed out"),
+    }
 }
 
 /// Async transport boundary between Zaino Client view models and `zaino-daemon`.

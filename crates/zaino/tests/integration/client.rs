@@ -24,6 +24,41 @@ use zaino_protocol::{
 };
 
 #[test]
+fn client_time_limits_are_longer_than_daemon_limits() {
+    let mut limited = 0;
+    for rule in zaino_protocol::METHOD_RULES {
+        let Some(daemon) = rule.daemon_timeout else {
+            continue;
+        };
+        let client = rule.client_timeout();
+        assert!(
+            client > daemon,
+            "{}: Client limit {client:?} must be longer than Daemon limit {daemon:?}",
+            rule.method
+        );
+        limited += 1;
+    }
+    assert_eq!(limited, 4, "expected four Daemon-limited methods");
+}
+
+#[test]
+fn timeout_message_depends_on_repeat_rule() {
+    let timeout = |method: &str| {
+        DaemonClientError::Timeout {
+            operation: method.to_owned(),
+        }
+        .to_string()
+    };
+    let read = timeout(zaino_protocol::METHOD_SESSION_GET);
+    let idempotent = timeout(zaino_protocol::METHOD_SESSION_CANCEL);
+    let needs_id = timeout(zaino_protocol::METHOD_SESSION_PROMPT);
+    assert!(needs_id.contains("can still run"), "{needs_id}");
+    assert_ne!(read, idempotent);
+    assert_ne!(idempotent, needs_id);
+    assert_ne!(read, needs_id);
+}
+
+#[test]
 fn client_uses_current_protocol_version() {
     assert_eq!(zaino::protocol_version().as_u32(), PROTOCOL_VERSION);
 }

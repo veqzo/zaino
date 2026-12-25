@@ -7,6 +7,7 @@ mod diff;
 mod harness_kind;
 mod jsonrpc;
 mod lineup;
+mod method_rules;
 mod methods;
 mod progress;
 pub use progress::{
@@ -42,6 +43,11 @@ pub use jsonrpc::{
 pub use lineup::{
     LineupActivateParams, LineupAssignmentDto, LineupDto, LineupListResult, METHOD_LINEUP_ACTIVATE,
     METHOD_LINEUP_LIST, NOTIFY_LINEUP_CHANGED,
+};
+pub use method_rules::{
+    HARNESS_CLIENT_HEADROOM, METHOD_RULES, MethodRule, QUICK_CLIENT_TIMEOUT, RTK_INSTALL_TIMEOUT,
+    RepeatRule, SCRIPT_CLIENT_HEADROOM, TimeLimitClass, WORKSPACE_SCRIPT_TIMEOUT, daemon_timeout,
+    method_rule, timeout_message,
 };
 pub use methods::{
     ApprovalKind, ClientCapabilities, ConfigAdoptParams, ConfigAdoptResult, ConfigApproveParams,

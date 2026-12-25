@@ -3195,11 +3195,11 @@ async fn session_switches_advertised_model_and_mode() -> anyhow::Result<()> {
     assert_eq!(stored["latest_seq"], mode["seq"]);
     assert_eq!(
         stored["model"],
-        json!({"current_id": "deep", "available": []})
+        json!({"current_id": "deep", "current_name": "Deep", "available": []})
     );
     assert_eq!(
         stored["mode"],
-        json!({"current_id": "plan", "available": []})
+        json!({"current_id": "plan", "current_name": "Plan", "available": []})
     );
     let subscription = send_rpc(
         &mut ws,
@@ -3286,6 +3286,50 @@ async fn resumed_session_reapplies_stored_model_and_mode() -> anyhow::Result<()>
         }),
         "missing restored model and mode advertisement: {replay}"
     );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restarted_daemon_keeps_selection_names_without_available_list() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("model_mode").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let model = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_SET_MODEL,
+        Some(json!({"session_id": id, "model_id": "deep"})),
+    )
+    .await?;
+    assert_eq!(model["result"]["session"]["model"]["current_id"], "deep");
+    let mode = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_SET_MODE,
+        Some(json!({"session_id": id, "mode_id": "plan"})),
+    )
+    .await?;
+    assert_eq!(mode["result"]["session"]["mode"]["current_id"], "plan");
+    drop(ws);
+
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let fetched = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert!(fetched["error"].is_null(), "{fetched}");
+    let restarted = &fetched["result"]["session"];
+    assert_eq!(restarted["model"]["current_id"], "deep", "{restarted}");
+    assert_eq!(restarted["model"]["current_name"], "Deep", "{restarted}");
+    assert_eq!(restarted["model"]["available"], json!([]), "{restarted}");
+    assert_eq!(restarted["mode"]["current_id"], "plan", "{restarted}");
+    assert_eq!(restarted["mode"]["current_name"], "Plan", "{restarted}");
+    assert_eq!(restarted["mode"]["available"], json!([]), "{restarted}");
     harness.handle.shutdown().await;
     Ok(())
 }

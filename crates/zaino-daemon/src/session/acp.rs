@@ -122,7 +122,7 @@ impl SelectionKind {
             );
             return None;
         }
-        let available = selection
+        let available: Vec<SessionSelectionOption> = selection
             .get(available_key)
             .and_then(Value::as_array)
             .into_iter()
@@ -153,8 +153,13 @@ impl SelectionKind {
                 })
             })
             .collect();
+        let current_name = available
+            .iter()
+            .find(|option| option.id == current_id)
+            .map(|option| option.name.clone());
         Some(SessionSelection {
             current_id,
+            current_name,
             available,
         })
     }

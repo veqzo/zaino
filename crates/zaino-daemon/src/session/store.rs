@@ -279,6 +279,13 @@ fn read_meta(path: &Path) -> std::io::Result<Option<PersistedSessionMeta>> {
         .into_iter()
         .flatten()
     {
+        if selection.current_name.is_none() {
+            selection.current_name = selection
+                .available
+                .iter()
+                .find(|option| option.id == selection.current_id)
+                .map(|option| option.name.clone());
+        }
         selection.available.clear();
     }
     Ok(Some(meta))
@@ -669,6 +676,52 @@ mod tests {
             }
         }
         assert_eq!((valid, damaged), (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn load_old_meta_without_current_name_recovers_name_from_list() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let session_dir = dir.path().join("sessions/sess-old");
+        fs::create_dir_all(&session_dir)?;
+        let path = session_dir.join("meta.json");
+        let raw = serde_json::json!({
+            "dto": {
+                "id": "sess-old",
+                "workspace_id": "ws-1",
+                "harness": "fake",
+                "model": {
+                    "current_id": "haiku",
+                    "available": [
+                        {"id": "haiku", "name": "Haiku 5.5"},
+                        {"id": "sonnet", "name": "Sonnet 4.5"}
+                    ]
+                },
+                "mode": {
+                    "current_id": "default",
+                    "available": []
+                },
+                "state": "idle",
+                "latest_seq": 1,
+                "created_at_ms": 0,
+                "updated_at_ms": 0
+            },
+            "cwd": dir.path(),
+            "agent_session_id": null,
+            "supports_load_session": false
+        });
+        fs::write(&path, serde_json::to_vec(&raw)?)?;
+
+        let meta = read_meta(&path)?.expect("meta loads");
+        let model = meta.dto.model.expect("model present");
+        assert_eq!(model.current_id, "haiku");
+        assert_eq!(model.current_name.as_deref(), Some("Haiku 5.5"));
+        assert_eq!(model.available, []);
+
+        let mode = meta.dto.mode.expect("mode present");
+        assert_eq!(mode.current_id, "default");
+        assert_eq!(mode.current_name, None);
+        assert_eq!(mode.available, []);
         Ok(())
     }
 }

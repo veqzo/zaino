@@ -843,7 +843,7 @@ impl Tool {
             return Some(format!("{first}{cut}").into());
         }
         if let Some(path) = self.diffs.first() {
-            return Some(path.path.clone());
+            return Some(permission_text(&path.path).into());
         }
         None
     }
@@ -1013,7 +1013,7 @@ impl Diff {
         let before = field(entry, "oldText").unwrap_or_default();
         let after = field(entry, "newText").unwrap_or_default();
         Some(Self {
-            path: field(entry, "path")?.into(),
+            path: permission_text(field(entry, "path")?).into(),
             before: before.into(),
             after: after.into(),
             removed: before.lines().count(),
@@ -1335,6 +1335,32 @@ mod tests {
             ..Tool::default()
         };
         assert_eq!(tool.subtitle().unwrap().as_ref(), "ls \\u{202e}x …");
+    }
+
+    #[test]
+    fn diff_path_and_tool_subtitle_escape_hidden_characters() {
+        let raw = "file \u{202e}fdp.exe";
+        let shown = "file \\u{202e}fdp.exe";
+        let diff = super::Diff::from_update(&serde_json::json!({
+            "type": "diff",
+            "path": raw,
+            "oldText": "a",
+            "newText": "b",
+        }))
+        .unwrap();
+        assert_eq!(diff.path.as_ref(), shown);
+
+        let tool = Tool {
+            diffs: vec![super::Diff {
+                path: raw.into(),
+                before: "".into(),
+                after: "".into(),
+                removed: 0,
+                added: 0,
+            }],
+            ..Tool::default()
+        };
+        assert_eq!(tool.subtitle().as_deref(), Some(shown));
     }
 
     #[test]

@@ -13,10 +13,10 @@ use tokio_tungstenite::tungstenite::{
     Message,
     client::IntoClientRequest,
     http::header::{AUTHORIZATION, SEC_WEBSOCKET_KEY},
-    protocol::{Role, WebSocketConfig},
+    protocol::Role,
 };
 use tokio_tungstenite::{WebSocketStream, connect_async_with_config};
-use zaino_protocol::{DaemonAuth, MAX_FRAME_SIZE_BYTES, METHOD_INITIALIZE};
+use zaino_protocol::{DaemonAuth, METHOD_INITIALIZE};
 
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -52,9 +52,7 @@ async fn relay(addr: SocketAddr, auth: DaemonAuth) -> anyhow::Result<()> {
         http::HeaderValue::from_str(&format!("Bearer {}", auth.upgrade_token(key.as_bytes())))?;
     bearer.set_sensitive(true);
     request.headers_mut().insert(AUTHORIZATION, bearer);
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_FRAME_SIZE_BYTES))
-        .max_frame_size(Some(MAX_FRAME_SIZE_BYTES));
+    let config = crate::server::ws_config();
     let pipes = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
     let mut client = WebSocketStream::from_raw_socket(pipes, Role::Server, Some(config)).await;
     let (mut daemon, _) = timeout(

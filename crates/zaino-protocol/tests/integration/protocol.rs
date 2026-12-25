@@ -4,10 +4,10 @@ use proptest::prelude::*;
 use serde_json::json;
 use zaino_protocol::{BindAddrError, DEFAULT_DAEMON_PORT, resolve_bind_addr};
 use zaino_protocol::{
-    ClientCapabilities, DaemonAuth, DaemonCapabilities, EffectiveComputeParams, HarnessKind,
+    ClientCapabilities, DaemonAuth, DaemonCapabilities, EffectiveComputeParams, Frame, HarnessKind,
     InitializeParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    METHOD_INITIALIZE, NOTIFY_CONFIG_CHANGED, PROTOCOL_VERSION, ProtocolVersion, RequestId,
-    StoreRelativePath,
+    MAX_FRAME_SIZE_BYTES, METHOD_INITIALIZE, NOTIFY_CONFIG_CHANGED, PROTOCOL_VERSION,
+    ProtocolVersion, RequestId, StoreRelativePath, receiver_limits,
 };
 
 #[test]
@@ -83,6 +83,46 @@ proptest! {
                 Err(BindAddrError::RemoteDisallowed { addr })
             };
             prop_assert_eq!(resolve_bind_addr(Some(&input), false), expected);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        rng_seed: proptest::test_runner::RngSeed::Fixed(7433),
+        cases: 32,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn frame_encode_succeeds_exactly_when_the_receiver_accepts_the_bytes(
+        delta in -8_i64..=8,
+        method_len in 0_usize..=32,
+    ) {
+        let method = format!("test.method{}", "m".repeat(method_len));
+        let limit = i64::try_from(MAX_FRAME_SIZE_BYTES).expect("frame limit fits in i64");
+        let target = usize::try_from(limit + delta).expect("size near the frame limit");
+        let empty = JsonRpcResponse::ok(RequestId::Number(1), json!({"blob": ""}));
+        let base = serde_json::to_string(&empty).expect("encode empty response").len();
+        let response = JsonRpcResponse::ok(
+            RequestId::Number(1),
+            json!({"blob": "a".repeat(target - base)}),
+        );
+        prop_assert_eq!(serde_json::to_string(&response).expect("encode response").len(), target);
+
+        let result = Frame::encode(&response, &method);
+        let accepted = receiver_limits().accepts(target);
+        prop_assert_eq!(result.is_ok(), accepted);
+        match result {
+            Ok(frame) => {
+                prop_assert_eq!(frame.len(), target);
+                prop_assert_eq!(frame.as_str().len(), target);
+            }
+            Err(err) => {
+                prop_assert_eq!(err.method, method);
+                prop_assert_eq!(err.bytes, target);
+                prop_assert_eq!(err.limit, MAX_FRAME_SIZE_BYTES);
+            }
         }
     }
 }

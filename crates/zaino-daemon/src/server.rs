@@ -22,13 +22,13 @@ use tokio::sync::{Semaphore, broadcast};
 use tokio::task::{Id, JoinSet};
 use tokio::time::Instant;
 use tokio_tungstenite::accept_hdr_async_with_config;
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 use tokio_util::sync::CancellationToken;
 use zaino_protocol::{
-    BindAddrError, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES,
-    NOTIFY_LISTS_CHANGED, RequestId, WS_PING_INTERVAL, WS_READ_TIMEOUT,
+    BindAddrError, Frame, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES,
+    NOTIFY_LISTS_CHANGED, RequestId, WS_PING_INTERVAL, WS_READ_TIMEOUT, receiver_limits,
     resolve_bind_addr as resolve_shared_bind_addr,
 };
 
@@ -774,6 +774,14 @@ fn watch_parent_pipe(shutdown: CancellationToken) {
     });
 }
 
+/// WebSocket settings shared by the Daemon server and the Bridge.
+pub(crate) fn ws_config() -> WebSocketConfig {
+    let limits = receiver_limits();
+    WebSocketConfig::default()
+        .max_message_size(Some(limits.max_message_size))
+        .max_frame_size(Some(limits.max_frame_size))
+}
+
 async fn handle_connection(
     stream: TcpStream,
     local_addr: SocketAddr,
@@ -782,9 +790,7 @@ async fn handle_connection(
     ping_interval: Duration,
     read_timeout: Duration,
 ) {
-    let mut ws_config = WebSocketConfig::default();
-    ws_config.max_message_size = Some(MAX_FRAME_SIZE_BYTES);
-    ws_config.max_frame_size = Some(MAX_FRAME_SIZE_BYTES);
+    let ws_config = ws_config();
 
     let expected_port = local_addr.port();
     // Docker forwards the published loopback port without rewriting HTTP Host.
@@ -836,7 +842,7 @@ async fn handle_connection(
             () = shutdown.cancelled() => break,
             () = &mut read_deadline => break,
             _ = heartbeat.tick() => {
-                if !send_frame(&mut ws_tx, OutboundFrame::ping(Vec::new().into())).await {
+                if !send_message(&mut ws_tx, Message::Ping(Vec::new().into())).await {
                     break;
                 }
             }
@@ -874,7 +880,7 @@ async fn handle_connection(
                         }
                     }
                     Message::Ping(payload) => {
-                        if !send_frame(&mut ws_tx, OutboundFrame::pong(payload)).await {
+                        if !send_message(&mut ws_tx, Message::Pong(payload)).await {
                             break;
                         }
                     }
@@ -944,20 +950,18 @@ async fn send_notifications<S: Sink<Message> + Unpin>(
         .then_some(handlers::session::adapt_legacy_event as fn(&mut serde_json::Value));
     let lists = client.is_some_and(|c| c.list_notifications);
     while let Some(notif) = held.pop_front() {
-        if (lists || notif.method != NOTIFY_LISTS_CHANGED)
-            && let Some(encoded) = notif.frame(adapt)
-        {
-            match OutboundFrame::text(encoded) {
+        if lists || notif.method != NOTIFY_LISTS_CHANGED {
+            match notif.frame(adapt) {
                 Ok(frame) => {
                     if !send_frame(socket, frame).await {
                         return false;
                     }
                 }
-                Err(size) => {
+                Err(err) => {
                     tracing::warn!(
-                        method = notif.method,
-                        size,
-                        limit = MAX_FRAME_SIZE_BYTES,
+                        method = %err.method,
+                        size = err.bytes,
+                        limit = err.limit,
                         "dropped oversized notification"
                     );
                 }
@@ -1156,32 +1160,11 @@ impl Requests {
     }
 }
 
-/// A WebSocket frame that fits within [`MAX_FRAME_SIZE_BYTES`].
+/// Converts a size-checked protocol frame into a WebSocket text message.
 ///
-/// Only [`OutboundFrame::text`], [`OutboundFrame::ping`], and [`OutboundFrame::pong`]
-/// create a value, so every text frame passed to [`send_frame`] has passed the
-/// encoded JSON size check.
-struct OutboundFrame(Message);
-
-impl OutboundFrame {
-    fn text(payload: Utf8Bytes) -> Result<Self, usize> {
-        if payload.len() > MAX_FRAME_SIZE_BYTES {
-            return Err(payload.len());
-        }
-        Ok(Self(Message::Text(payload)))
-    }
-
-    fn ping(payload: tokio_tungstenite::tungstenite::Bytes) -> Self {
-        Self(Message::Ping(payload))
-    }
-
-    fn pong(payload: tokio_tungstenite::tungstenite::Bytes) -> Self {
-        Self(Message::Pong(payload))
-    }
-
-    fn into_message(self) -> Message {
-        self.0
-    }
+/// This is the only place in `zaino-daemon` that constructs [`Message::Text`].
+fn into_message(frame: Frame) -> Message {
+    Message::Text(frame.into_string().into())
 }
 
 async fn send_response<S: Sink<Message> + Unpin>(
@@ -1189,42 +1172,38 @@ async fn send_response<S: Sink<Message> + Unpin>(
     method: Option<&str>,
     resp: &JsonRpcResponse,
 ) -> bool {
-    let frame = match serde_json::to_string(resp) {
-        Ok(encoded) => match OutboundFrame::text(encoded.into()) {
-            Ok(frame) => frame,
-            Err(size) => {
-                let name = method.unwrap_or("response");
-                tracing::warn!(
-                    method = name,
-                    size,
-                    limit = MAX_FRAME_SIZE_BYTES,
-                    "refused oversized JSON-RPC response"
-                );
-                let error = JsonRpcError::domain_error(format!(
-                    "response for {name} exceeds maximum frame size ({size} > {MAX_FRAME_SIZE_BYTES} bytes)"
-                ));
-                let fallback = JsonRpcResponse::err(resp.id.clone(), error);
-                let Ok(encoded) = serde_json::to_string(&fallback) else {
-                    return true;
-                };
-                let Ok(frame) = OutboundFrame::text(encoded.into()) else {
-                    return true;
-                };
-                frame
-            }
-        },
+    let name = method.unwrap_or("response");
+    let frame = match Frame::encode(resp, name) {
+        Ok(frame) => frame,
         Err(err) => {
-            tracing::error!(%err, "failed to encode JSON-RPC response");
-            return true;
+            tracing::warn!(
+                method = name,
+                size = err.bytes,
+                limit = err.limit,
+                "refused oversized JSON-RPC response"
+            );
+            let error = JsonRpcError::domain_error(format!(
+                "response for {} exceeds maximum frame size ({} > {} bytes)",
+                err.method, err.bytes, err.limit
+            ));
+            let fallback = JsonRpcResponse::err(resp.id.clone(), error);
+            let Ok(frame) = Frame::encode(&fallback, &err.method) else {
+                return true;
+            };
+            frame
         }
     };
     send_frame(socket, frame).await
 }
 
-async fn send_frame<S: Sink<Message> + Unpin>(socket: &mut S, frame: OutboundFrame) -> bool {
-    tokio::time::timeout(WRITE_TIMEOUT, socket.send(frame.into_message()))
+async fn send_message<S: Sink<Message> + Unpin>(socket: &mut S, message: Message) -> bool {
+    tokio::time::timeout(WRITE_TIMEOUT, socket.send(message))
         .await
         .is_ok_and(|result| result.is_ok())
+}
+
+async fn send_frame<S: Sink<Message> + Unpin>(socket: &mut S, frame: Frame) -> bool {
+    send_message(socket, into_message(frame)).await
 }
 
 async fn close_socket<S: Sink<Message> + Unpin>(socket: &mut S) {

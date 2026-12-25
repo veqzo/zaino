@@ -30,21 +30,20 @@ use zaino_protocol::{
     ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
     ConfigRegenerateResult, DaemonAuth, DaemonRestartResult, DaemonShutdownResult,
     DaemonStatusResult, DirectoriesSuggestParams, DirectoriesSuggestResult, EffectiveComputeParams,
-    EffectiveComputeResult, InitializeParams, InitializeResult, JSONRPC_VERSION,
-    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES,
-    METHOD_CONFIG_ADOPT, METHOD_CONFIG_ADOPT_INTO_SOURCE, METHOD_CONFIG_IMPORT_FILE,
-    METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART,
-    METHOD_DAEMON_SHUTDOWN, METHOD_DAEMON_STATUS, METHOD_DIRECTORIES_SUGGEST,
-    METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
-    METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
-    METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SESSION_ARCHIVE, METHOD_SESSION_CANCEL,
-    METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST, METHOD_SESSION_PERMISSION,
-    METHOD_SESSION_PROGRESS_REFRESH, METHOD_SESSION_PROGRESS_SHOWN, METHOD_SESSION_PROMPT,
-    METHOD_SESSION_SET_MODE, METHOD_SESSION_SET_MODEL, METHOD_SESSION_SUBSCRIBE,
-    METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN, METHOD_SYNC_STATUS,
-    METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_ARCHIVE, METHOD_WORKSPACE_CANCEL_OPERATION,
-    METHOD_WORKSPACE_LIST, NOTIFY_COMPLETE_PATHS_DEGRADED, NOTIFY_CONFIG_CHANGED,
-    NOTIFY_PACKAGES_CHANGED, NOTIFY_SCRIPT_OUTPUT, NOTIFY_SESSION_EVENT,
+    EffectiveComputeResult, Frame, InitializeParams, InitializeResult, JSONRPC_VERSION,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, METHOD_CONFIG_ADOPT,
+    METHOD_CONFIG_ADOPT_INTO_SOURCE, METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST,
+    METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART, METHOD_DAEMON_SHUTDOWN,
+    METHOD_DAEMON_STATUS, METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE,
+    METHOD_PACKAGES_ADD, METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER,
+    METHOD_PACKAGES_LIST, METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SESSION_ARCHIVE,
+    METHOD_SESSION_CANCEL, METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST,
+    METHOD_SESSION_PERMISSION, METHOD_SESSION_PROGRESS_REFRESH, METHOD_SESSION_PROGRESS_SHOWN,
+    METHOD_SESSION_PROMPT, METHOD_SESSION_SET_MODE, METHOD_SESSION_SET_MODEL,
+    METHOD_SESSION_SUBSCRIBE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN,
+    METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_ARCHIVE,
+    METHOD_WORKSPACE_CANCEL_OPERATION, METHOD_WORKSPACE_LIST, NOTIFY_COMPLETE_PATHS_DEGRADED,
+    NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SCRIPT_OUTPUT, NOTIFY_SESSION_EVENT,
     NOTIFY_SYNC_STATUS_CHANGED, NOTIFY_WORKSPACE_CHANGED, PackagesAddParams, PackagesAddResult,
     PackagesChangedNotification, PackagesCheckUpdatesResult, PackagesDiscoverParams,
     PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams, PackagesRemoveResult,
@@ -87,6 +86,14 @@ const SESSION_PROMPT_TIMEOUT: Duration =
 const NOTIFICATION_CAPACITY: usize = 128;
 const SSH_BRIDGE_INIT_FAILED: &str = "SSH Bridge failed to initialize. Check SSH authentication and the host key. Interactive prompts are disabled.";
 const SSH_BRIDGE_HANDSHAKE_TIMEOUT: &str = "SSH Bridge handshake timed out before `initialize` completed. Interactive prompts are disabled.";
+
+/// WebSocket settings shared by both Client connection paths.
+fn ws_config() -> WebSocketConfig {
+    let limits = zaino_protocol::receiver_limits();
+    WebSocketConfig::default()
+        .max_message_size(Some(limits.max_message_size))
+        .max_frame_size(Some(limits.max_frame_size))
+}
 
 /// Reads the `0600` authentication token file written by `zaino-daemon serve`.
 ///
@@ -133,39 +140,16 @@ pub fn read_auth_token(path: &Path) -> Result<String, DaemonClientError> {
     Ok(trimmed)
 }
 
-/// A WebSocket text frame that fits within [`MAX_FRAME_SIZE_BYTES`].
-///
-/// Only [`OutboundFrame::new`] creates a value, so every text frame in the writer queue has
-/// passed the encoded JSON size check.
-struct OutboundFrame(String);
-
-impl OutboundFrame {
-    fn new(payload: String, method: &str) -> Result<Self, DaemonClientError> {
-        if payload.len() > MAX_FRAME_SIZE_BYTES {
-            return Err(DaemonClientError::RequestTooLarge {
-                method: method.to_owned(),
-                size: payload.len(),
-                limit: MAX_FRAME_SIZE_BYTES,
-            });
-        }
-        Ok(Self(payload))
-    }
-
-    fn into_message(self) -> Message {
-        Message::Text(self.0.into())
-    }
-}
-
 enum OutboundCommand {
     Request {
         id: i64,
-        frame: OutboundFrame,
+        frame: Frame,
         reply: oneshot::Sender<Result<Value, DaemonClientError>>,
     },
     Cancel {
         id: i64,
         /// The wire frame that tells the Daemon to stop the request.
-        stop: Option<OutboundFrame>,
+        stop: Option<Frame>,
     },
     Shutdown,
 }
@@ -348,9 +332,7 @@ impl WsDaemonClient {
         auth_header.set_sensitive(true);
         req.headers_mut().insert(AUTHORIZATION, auth_header);
 
-        let ws_config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_FRAME_SIZE_BYTES))
-            .max_frame_size(Some(MAX_FRAME_SIZE_BYTES));
+        let ws_config = ws_config();
         let (ws_stream, _) = tokio::time::timeout(
             CONNECT_TIMEOUT,
             connect_async_with_config(req, Some(ws_config), false),
@@ -445,9 +427,7 @@ impl WsDaemonClient {
                 .take()
                 .ok_or_else(|| error("missing SSH stdin".into()))?,
         );
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_FRAME_SIZE_BYTES))
-            .max_frame_size(Some(MAX_FRAME_SIZE_BYTES));
+        let config = ws_config();
         let stream = WebSocketStream::from_raw_socket(pipes, Role::Client, Some(config)).await;
         match Self::start(stream, destination.into(), None, Some(child)).await {
             Ok(client) => {
@@ -532,8 +512,12 @@ impl WsDaemonClient {
             method: method.to_owned(),
             params: params_val,
         };
-        let payload = serde_json::to_string(&req)?;
-        let frame = OutboundFrame::new(payload, method)?;
+        let frame =
+            Frame::encode(&req, method).map_err(|err| DaemonClientError::RequestTooLarge {
+                method: err.method,
+                size: err.bytes,
+                limit: err.limit,
+            })?;
         let (reply_tx, reply_rx) = oneshot::channel();
 
         self.tx
@@ -928,14 +912,18 @@ impl DaemonClient for WsDaemonClient {
     }
 }
 
-fn cancel_frame(id: i64) -> Result<OutboundFrame, DaemonClientError> {
-    let payload = serde_json::json!({
-        "jsonrpc": JSONRPC_VERSION,
-        "method": zaino_protocol::METHOD_REQUEST_CANCEL,
-        "params": zaino_protocol::CancelRequestParams { id: RequestId::Number(id) },
+fn cancel_frame(id: i64) -> Result<Frame, DaemonClientError> {
+    let params = serde_json::to_value(zaino_protocol::CancelRequestParams {
+        id: RequestId::Number(id),
+    })?;
+    let notification = JsonRpcNotification::new(zaino_protocol::METHOD_REQUEST_CANCEL, params);
+    Frame::encode(&notification, zaino_protocol::METHOD_REQUEST_CANCEL).map_err(|err| {
+        DaemonClientError::RequestTooLarge {
+            method: err.method,
+            size: err.bytes,
+            limit: err.limit,
+        }
     })
-    .to_string();
-    OutboundFrame::new(payload, zaino_protocol::METHOD_REQUEST_CANCEL)
 }
 
 async fn send_with_timeout<S>(sink: &mut S, message: Message) -> Result<(), String>
@@ -953,12 +941,19 @@ where
     }
 }
 
-async fn send_frame<S>(sink: &mut S, frame: OutboundFrame) -> Result<(), String>
+/// Converts a size-checked protocol frame into a WebSocket text message.
+///
+/// This is the only place in the Client that constructs [`Message::Text`].
+fn into_message(frame: Frame) -> Message {
+    Message::Text(frame.into_string().into())
+}
+
+async fn send_frame<S>(sink: &mut S, frame: Frame) -> Result<(), String>
 where
     S: futures_util::Sink<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
-    send_with_timeout(sink, frame.into_message()).await
+    send_with_timeout(sink, into_message(frame)).await
 }
 
 async fn run_ws_loop<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(

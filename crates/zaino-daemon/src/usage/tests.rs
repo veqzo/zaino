@@ -705,6 +705,74 @@ async fn account_rate_limit_without_header_backs_off() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn both_endpoints_rate_limited_in_one_pass_count_one_strike_with_longest_wait()
+-> anyhow::Result<()> {
+    tokio::time::pause();
+    let mut server = FakeServer::start().await?;
+    server.reply("/api/oauth/usage", Reply::ok_usage(10.0));
+    server.reply(
+        "/api/oauth/profile",
+        Reply::new(
+            "200 OK",
+            &[],
+            r#"{"account":{"email":"synthetic@example.com"}}"#,
+        ),
+    );
+    server.push(
+        "/api/oauth/usage",
+        Reply::new("429 Too Many Requests", &[("Retry-After", "7")], ""),
+    );
+    server.push(
+        "/api/oauth/profile",
+        Reply::new("429 Too Many Requests", &[("Retry-After", "11")], ""),
+    );
+    server.push(
+        "/api/oauth/usage",
+        Reply::new("429 Too Many Requests", &[], ""),
+    );
+    server.push(
+        "/api/oauth/profile",
+        Reply::new("429 Too Many Requests", &[], ""),
+    );
+    let mut fixture = PollerFixture::start(&server)?;
+
+    let (usage, profile) = next_pass(&mut server).await.context("first pass")?;
+    let started = usage.at;
+    assert_eq!(profile.at, started);
+    wait_published(&mut fixture.notifications).await?;
+
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_no_request(&mut server).await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (usage, profile) = next_pass(&mut server)
+        .await
+        .context("after longest Retry-After")?;
+    assert_waited(usage.at.duration_since(started), Duration::from_secs(11));
+    assert_waited(profile.at.duration_since(started), Duration::from_secs(11));
+    let second_started = usage.at;
+    wait_published(&mut fixture.notifications).await?;
+
+    tokio::time::sleep(Duration::from_secs(899)).await;
+    assert_no_request(&mut server).await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (usage, profile) = next_pass(&mut server)
+        .await
+        .context("after second pass backoff")?;
+    assert_waited(
+        usage.at.duration_since(second_started),
+        Duration::from_mins(15),
+    );
+    assert_waited(
+        profile.at.duration_since(second_started),
+        Duration::from_mins(15),
+    );
+    wait_published(&mut fixture.notifications).await?;
+
+    fixture.finish(&server).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn retry_after_seconds_is_capped_at_one_hour() -> anyhow::Result<()> {
     tokio::time::pause();
     let mut server = FakeServer::start().await?;

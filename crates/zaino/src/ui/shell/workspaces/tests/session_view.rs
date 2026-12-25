@@ -5,8 +5,8 @@ use gpui::{Bounds, Pixels, Platform as _, VisualTestContext};
 use std::fmt::Write as _;
 use zaino_protocol::{
     BindingSource, HarnessKind, ParentSpec, PermissionOptionDto, SessionEventEnvelope,
-    SessionEventKind, SessionGetParams, SessionProgress, SessionStep, SpecCounts, TicketBinding,
-    TicketData, TicketError, TicketSnapshot, TicketState,
+    SessionEventKind, SessionGetParams, SessionProgress, SessionStep, SessionSubscribeResult,
+    SpecCounts, TicketBinding, TicketData, TicketError, TicketSnapshot, TicketState,
 };
 
 const PRIMARY: HarnessKind = HarnessKind::ALL[0];
@@ -2961,6 +2961,45 @@ fn timeline_state(fixture: &Fixture) -> Option<(u64, usize, usize)> {
     })
 }
 
+fn timeline_subscribed(fixture: &Fixture) -> bool {
+    fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        shell
+            .workspace_shell
+            .sessions
+            .timelines
+            .get(&fixture.session_id)
+            .is_some_and(|timeline| timeline.subscribed)
+    })
+}
+
+fn replay_event(session_id: &str, seq: u64, text: &str) -> SessionEventEnvelope {
+    SessionEventEnvelope {
+        session_id: session_id.to_owned(),
+        seq,
+        timestamp_ms: 0,
+        event: SessionEventKind::AgentMessageChunk {
+            text: text.to_owned(),
+        },
+    }
+}
+
+fn subscribe_page(
+    session: &zaino_protocol::SessionDto,
+    events: Vec<SessionEventEnvelope>,
+    has_more: bool,
+    latest_seq: u64,
+) -> SessionSubscribeResult {
+    let mut session = session.clone();
+    session.latest_seq = latest_seq;
+    SessionSubscribeResult {
+        effective_config: None,
+        session,
+        events,
+        latest_seq,
+        has_more,
+    }
+}
+
 /// Opens the Session and stops after the first replay batch.
 fn open_until_first_batch(fixture: &mut Fixture) {
     record_answered_request(fixture);
@@ -2970,6 +3009,139 @@ fn open_until_first_batch(fixture: &mut Fixture) {
         timeline_state(f).is_some_and(|(seq, ..)| seq > 0)
     });
     assert!(matches!(timeline_state(fixture), Some((128, 1, _))));
+}
+
+#[gpui::test]
+async fn paged_history_replay_applies_pages_in_order(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let session = fixture
+        .client
+        .session_get(SessionGetParams {
+            session_id: fixture.session_id.clone(),
+        })
+        .await
+        .unwrap()
+        .session;
+    let id = fixture.session_id.clone();
+    fixture.client.set_session_subscribe_pages(vec![
+        subscribe_page(
+            &session,
+            vec![replay_event(&id, 1, "one"), replay_event(&id, 2, "two")],
+            true,
+            5,
+        ),
+        subscribe_page(
+            &session,
+            vec![replay_event(&id, 3, "three"), replay_event(&id, 4, "four")],
+            true,
+            5,
+        ),
+        subscribe_page(&session, vec![replay_event(&id, 5, "five")], false, 5),
+    ]);
+    fixture.open_session();
+    fixture.wait_until("paged history", timeline_subscribed);
+    assert_eq!(
+        timeline_state(&fixture).map(|(seq, ..)| seq),
+        Some(5),
+        "all pages were not applied in order"
+    );
+    let calls = fixture.client.session_subscribe_calls();
+    let after_seqs: Vec<_> = calls.iter().map(|call| call.after_seq).collect();
+    assert_eq!(
+        after_seqs,
+        vec![Some(0), Some(2), Some(4)],
+        "wrong after_seq across pages"
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.session_id == fixture.session_id),
+        "{calls:?}"
+    );
+}
+
+#[gpui::test]
+async fn replay_stops_on_empty_page_with_more(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let session = fixture
+        .client
+        .session_get(SessionGetParams {
+            session_id: fixture.session_id.clone(),
+        })
+        .await
+        .unwrap()
+        .session;
+    let id = fixture.session_id.clone();
+    record(
+        &fixture,
+        3,
+        SessionEventKind::AgentMessageChunk {
+            text: "hidden".into(),
+        },
+    );
+    fixture.client.set_session_subscribe_pages(vec![
+        subscribe_page(
+            &session,
+            vec![replay_event(&id, 1, "one"), replay_event(&id, 2, "two")],
+            true,
+            2,
+        ),
+        subscribe_page(&session, Vec::new(), true, 2),
+    ]);
+    fixture.open_session();
+    fixture.wait_until("replay stopped", timeline_subscribed);
+    assert_eq!(
+        timeline_state(&fixture).map(|(seq, ..)| seq),
+        Some(2),
+        "empty page continued into the fallback history"
+    );
+    assert_eq!(
+        fixture.client.session_subscribe_calls().len(),
+        2,
+        "empty page requested another page"
+    );
+}
+
+#[gpui::test]
+async fn replay_stops_on_non_advancing_page(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let session = fixture
+        .client
+        .session_get(SessionGetParams {
+            session_id: fixture.session_id.clone(),
+        })
+        .await
+        .unwrap()
+        .session;
+    let id = fixture.session_id.clone();
+    record(
+        &fixture,
+        3,
+        SessionEventKind::AgentMessageChunk {
+            text: "hidden".into(),
+        },
+    );
+    fixture.client.set_session_subscribe_pages(vec![
+        subscribe_page(
+            &session,
+            vec![replay_event(&id, 1, "one"), replay_event(&id, 2, "two")],
+            true,
+            2,
+        ),
+        subscribe_page(&session, vec![replay_event(&id, 2, "two")], true, 2),
+    ]);
+    fixture.open_session();
+    fixture.wait_until("replay stopped", timeline_subscribed);
+    assert_eq!(
+        timeline_state(&fixture).map(|(seq, ..)| seq),
+        Some(2),
+        "non-advancing page continued into the fallback history"
+    );
+    assert_eq!(
+        fixture.client.session_subscribe_calls().len(),
+        2,
+        "non-advancing page requested another page"
+    );
 }
 
 fn toast_ends_with(fixture: &Fixture, suffix: &str) -> bool {

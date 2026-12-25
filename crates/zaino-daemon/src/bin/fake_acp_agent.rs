@@ -693,6 +693,15 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         while let Ok(Some(_message)) = rx.recv() {}
                         return Ok(ExitCode::SUCCESS);
                     }
+                    "oversized_response_unknown" => {
+                        let prefix = format!(
+                            r#"{{"jsonrpc":"2.0","id":"unknown-{req_id}","result":{{"stopReason":"end_turn","padding":""#
+                        );
+                        write_oversized_line(&mut stdout, &prefix, r#""}}"#)?;
+                        // Keep running so only the closed connection ends the Session.
+                        while let Ok(Some(_message)) = rx.recv() {}
+                        return Ok(ExitCode::SUCCESS);
+                    }
                     _ => {}
                 }
                 if ignore_cancel && !loaded {

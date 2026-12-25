@@ -193,6 +193,60 @@ pub fn load_store(root: &StoreRoot) -> Result<StoreSnapshot, StoreLoadError> {
     })
 }
 
+/// Loads one command-bearing Store file (`hooks/<name>.toml`, `mcp/<name>.toml` or
+/// `settings.toml`) on its own, so a broken neighbor cannot hide it. A hook also gets the
+/// names of the Store hook scripts. Any other path yields an empty store.
+pub fn load_command_file(
+    root: &StoreRoot,
+    store_path: &str,
+) -> Result<StructuredStore, StoreLoadError> {
+    let root_path = root.as_path();
+    let mut store = StructuredStore::default();
+    match store_path.split_once('/') {
+        Some(("hooks", file_name)) => {
+            store.hooks = vec![load_toml_file(
+                root_path,
+                "hooks",
+                file_name,
+                hooks::parse_hook_entry,
+            )?];
+            store.hook_scripts = load_hook_scripts(&root_path.join("hooks").join("scripts"))?;
+        }
+        Some(("mcp", file_name)) => {
+            store.mcp_servers = vec![load_toml_file(
+                root_path,
+                "mcp",
+                file_name,
+                mcp::parse_mcp_entry,
+            )?];
+        }
+        None if store_path == "settings.toml" => {
+            store.settings = load_settings_file(&root_path.join(store_path))?;
+        }
+        _ => {}
+    }
+    Ok(store)
+}
+
+fn load_toml_file<T, F>(
+    root: &Path,
+    subdir: &str,
+    file_name: &str,
+    parser: F,
+) -> Result<T, StoreLoadError>
+where
+    F: Fn(&str, &str, &str, &str) -> Result<T, StructuredStoreError>,
+{
+    let path = root.join(subdir).join(file_name);
+    metadata_no_symlink(&path)?;
+    let name = file_name.strip_suffix(".toml").unwrap_or(file_name);
+    let store_path = format!("{subdir}/{file_name}");
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|source| StoreLoadError::ReadFile { path, source })?;
+    parser(file_name, name, &store_path, &raw)
+        .map_err(|source| StoreLoadError::Structured { store_path, source })
+}
+
 /// Loads only the Store Lineup definitions, in filename order.
 pub fn load_lineups(root: &StoreRoot) -> Result<Vec<LineupEntry>, StoreLoadError> {
     let root = root.as_path();

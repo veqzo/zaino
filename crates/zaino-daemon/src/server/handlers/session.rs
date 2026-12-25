@@ -14,6 +14,8 @@ use crate::session::{SessionError, StartSignals};
 
 use super::{ServerState, parse_params, parse_required_params, to_json};
 
+const MAX_PROMPT_ID_BYTES: usize = 128;
+
 pub(super) async fn handle_session_create(
     state: &ServerState,
     params: Option<Value>,
@@ -84,6 +86,15 @@ pub(super) async fn handle_session_prompt(
         .is_some_and(|id| id.as_str().trim().is_empty())
     {
         return Err(JsonRpcError::invalid_params("prompt_id must not be empty"));
+    }
+    if parsed
+        .prompt_id
+        .as_ref()
+        .is_some_and(|id| id.as_str().len() > MAX_PROMPT_ID_BYTES)
+    {
+        return Err(JsonRpcError::invalid_params(
+            "prompt_id must be at most 128 bytes",
+        ));
     }
     let mut end = 0;
     for selected in &parsed.paths {

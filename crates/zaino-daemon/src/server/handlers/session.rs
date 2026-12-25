@@ -10,7 +10,10 @@ use zaino_protocol::{
 };
 
 use crate::session::acp::SelectionKind;
-use crate::session::{SessionError, StartSignals};
+use crate::session::{
+    SESSION_WIRE_BUDGET, SessionError, StartSignals, bound_session_for_wire,
+    bound_sessions_for_wire,
+};
 
 use super::{ServerState, parse_params, parse_required_params, to_json};
 
@@ -34,7 +37,7 @@ pub(super) async fn handle_session_create(
         },
     );
     tokio::pin!(create);
-    let session = tokio::select! {
+    let mut session = tokio::select! {
         result = &mut create => result,
         () = tokio::time::sleep(limit) => {
             // Wait for the start to stop its Harness and remove its files.
@@ -46,6 +49,7 @@ pub(super) async fn handle_session_create(
         }
     }
     .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    bound_session_for_wire(&mut session, SESSION_WIRE_BUDGET);
     to_json(&SessionCreateResult { session })
 }
 
@@ -54,11 +58,12 @@ pub(super) async fn handle_session_list(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SessionListParams = parse_params(params)?;
-    let sessions = state
+    let mut sessions = state
         .sessions
         .list(parsed)
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    bound_sessions_for_wire(&mut sessions, SESSION_WIRE_BUDGET);
     to_json(&SessionListResult { sessions })
 }
 
@@ -67,11 +72,12 @@ pub(super) async fn handle_session_get(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SessionGetParams = parse_required_params(params)?;
-    let session = state
+    let mut session = state
         .sessions
         .get(&parsed.session_id)
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    bound_session_for_wire(&mut session, SESSION_WIRE_BUDGET);
     to_json(&SessionGetResult { session })
 }
 
@@ -145,11 +151,12 @@ pub(super) async fn handle_session_prompt(
         })
         .await?
     };
-    let session = state
+    let mut session = state
         .sessions
         .prompt(&parsed.session_id, parsed.text, resources, parsed.prompt_id)
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    bound_session_for_wire(&mut session, SESSION_WIRE_BUDGET);
     to_json(&SessionPromptResult { session })
 }
 
@@ -158,11 +165,12 @@ pub(super) async fn handle_session_cancel(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SessionCancelParams = parse_required_params(params)?;
-    let session = state
+    let mut session = state
         .sessions
         .cancel(&parsed.session_id)
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    bound_session_for_wire(&mut session, SESSION_WIRE_BUDGET);
     to_json(&SessionCancelResult { session })
 }
 
@@ -171,11 +179,12 @@ pub(super) async fn handle_session_set_model(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SessionSetModelParams = parse_required_params(params)?;
-    let session = state
+    let mut session = state
         .sessions
         .switch_selection(&parsed.session_id, SelectionKind::Model, parsed.model_id)
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    bound_session_for_wire(&mut session, SESSION_WIRE_BUDGET);
     to_json(&SessionSetModelResult { session })
 }
 
@@ -184,11 +193,12 @@ pub(super) async fn handle_session_set_mode(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SessionSetModeParams = parse_required_params(params)?;
-    let session = state
+    let mut session = state
         .sessions
         .switch_selection(&parsed.session_id, SelectionKind::Mode, parsed.mode_id)
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    bound_session_for_wire(&mut session, SESSION_WIRE_BUDGET);
     to_json(&SessionSetModeResult { session })
 }
 
@@ -197,11 +207,12 @@ pub(super) async fn handle_session_permission(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SessionPermissionParams = parse_required_params(params)?;
-    let session = state
+    let mut session = state
         .sessions
         .respond_permission(parsed)
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    bound_session_for_wire(&mut session, SESSION_WIRE_BUDGET);
     to_json(&SessionPermissionResult { session })
 }
 
@@ -212,10 +223,11 @@ pub(super) async fn handle_session_archive(
     let parsed: SessionArchiveParams = parse_required_params(params)?;
     let sessions = state.sessions.clone();
     // Archive owns the stopped process and config cleanup once the request starts.
-    let session = tokio::spawn(async move { sessions.archive(&parsed.session_id).await })
+    let mut session = tokio::spawn(async move { sessions.archive(&parsed.session_id).await })
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    bound_session_for_wire(&mut session, SESSION_WIRE_BUDGET);
     to_json(&SessionArchiveResult { session })
 }
 

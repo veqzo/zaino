@@ -72,7 +72,7 @@ timer. A new Session and a new prompt check the folder before a Harness starts.
 | --- | --- | --- |
 | `zaino-protocol` | None | Shared wire types and handshake |
 | `zaino-config` | None | Synchronous Store domain, data formats, and atomic file replacement |
-| `zaino-harness` | `zaino-config` | Synchronous native Harness adapters |
+| `zaino-harness` | `zaino-config`, `zaino-protocol` (only `HarnessKind`) | Synchronous native Harness adapters |
 | `zaino-daemon` | `zaino-protocol`, `zaino-config`, `zaino-harness` | Store and native I/O, CLI, and WebSocket server |
 | `zaino` | `zaino-protocol`, `zaino-config` | Native GPUI Client for Windows, macOS and Linux. Uses official `gpui` and `gpui_platform`, pinned to [one Git commit](#gpui-source) |
 
@@ -386,8 +386,9 @@ remain part of the trust model.
 
 ## Add a Harness
 
-- Add a variant to the closed `Harness` enum. Give it a stable Store
-  identifier and display name. Register its adapter in the exhaustive dispatch.
+- Add a variant to the closed `Harness` enum. Define its stable Store
+  identifier and display name on `HarnessKind`. Update both conversions
+  and the Client’s `harness_look`. Register its adapter in the exhaustive dispatch.
 - Put native file planning, path classification, import conversion, and
   matcher names in the adapter. Keep file ownership and secret handling
   explicit when adding native targets.

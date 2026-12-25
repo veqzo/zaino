@@ -15,9 +15,10 @@ use zaino_protocol::{
     HarnessKind, ImportFileErrorData,
 };
 
-use crate::assets::{FontFamilies, IconName};
+use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
 use crate::editor;
+use crate::harness_look::harness_look;
 use crate::model::RoleChoice;
 use crate::model::agent_config::LoadStatus;
 use crate::model::effective::{
@@ -33,8 +34,9 @@ use crate::ui::segmented::{
 };
 use crate::ui::text_input::text_field;
 
-// Keep one width per HarnessKind::ALL entry, in the same display order.
-const HARNESS_WIDTHS: [f32; HarnessKind::ALL.len()] = [104.0, 68.0];
+fn harness_widths() -> [f32; HarnessKind::ALL.len()] {
+    HarnessKind::ALL.map(|kind| harness_look(kind).segment_width)
+}
 const COUNT_EASE: f32 = 0.2;
 const COUNT_SNAP: f32 = 6.0;
 
@@ -155,7 +157,7 @@ impl EffectiveConfigView {
             editor: editor::Editor::default(),
             count_up: TokenCountUp::new(reduce_motion),
             harness_highlight: SlidingHighlight::new_at(
-                &HARNESS_WIDTHS,
+                &harness_widths(),
                 0,
                 reduce_motion,
                 cx.background_executor().now(),
@@ -718,18 +720,19 @@ impl EffectiveConfigView {
             .position(|&harness| harness == selected)
             .unwrap_or_default();
         self.harness_highlight
-            .retarget_at(&HARNESS_WIDTHS, selected_index, now);
+            .retarget_at(&harness_widths(), selected_index, now);
         let highlight = self.harness_highlight.span_at(now);
 
-        let mut cells = Vec::with_capacity(HARNESS_WIDTHS.len());
-        for (harness, width) in HarnessKind::ALL.into_iter().zip(HARNESS_WIDTHS) {
+        let mut cells = Vec::with_capacity(HarnessKind::ALL.len());
+        for harness in HarnessKind::ALL {
+            let look = harness_look(harness);
             let active = selected == harness;
             let mut cell = div()
                 .id(SharedString::from(format!(
                     "effective-harness-{}",
                     harness.as_str()
                 )))
-                .w(unit(width))
+                .w(unit(look.segment_width))
                 .h(unit(SEGMENT_HEIGHT))
                 .flex_shrink_0()
                 .rounded(unit(SEGMENT_RADIUS))
@@ -749,13 +752,7 @@ impl EffectiveConfigView {
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.select_harness(harness, cx);
                 }))
-                .child(
-                    icon(
-                        IconName::Harness(harness),
-                        ColorToken::opaque(harness.identity_rgb()),
-                    )
-                    .size(unit(14.0)),
-                )
+                .child(icon(look.icon, look.color).size(unit(14.0)))
                 .child(harness.display_name());
             if !active {
                 cell = cell.hover(|style| style.bg(colors::BG_HOVER.to_hsla()));

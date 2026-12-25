@@ -232,6 +232,7 @@ impl PendingPermissions {
 }
 
 struct SessionRecord {
+    harness: Option<zaino_harness::Harness>,
     authorization: Option<String>,
     orchestration: bool,
     parent_id: Option<String>,
@@ -556,6 +557,7 @@ fn load_persisted_sessions(
             .resolve(&meta.dto.harness)
             .and_then(|adapter| adapter.config_harness());
         let mut record = SessionRecord {
+            harness,
             authorization: None,
             orchestration: meta.orchestration,
             parent_id: meta.parent_id,
@@ -584,7 +586,7 @@ fn load_persisted_sessions(
             record.dto.state = SessionStateKind::Idle;
             let read = store.read_events(&id);
             // A failed read is on the record or in the log. The next one tries again.
-            if let Ok(events) = record.apply_log(read, harness) {
+            if let Ok(events) = record.apply_log(read) {
                 record.recover_interrupted_turn(&events);
             }
         }
@@ -873,12 +875,8 @@ impl SessionManager {
         let relay =
             CredentialRelay::start(std::mem::take(&mut launch.credential_links), RELAY_RETRY);
         let discovery = self.discovery.register(launch.authorization.as_deref());
-        let (acp, in_rx) = AcpClient::spawn(
-            &launch.spec,
-            &cwd,
-            launch.secrets.take(),
-            adapter.config_harness(),
-        )?;
+        let harness = adapter.config_harness();
+        let (acp, in_rx) = AcpClient::spawn(&launch.spec, &cwd, launch.secrets.take(), harness)?;
         let acp = Arc::new(acp);
 
         let handshake = async {
@@ -929,6 +927,7 @@ impl SessionManager {
         };
 
         let mut record = SessionRecord {
+            harness,
             parent_id,
             pending_results: std::collections::VecDeque::new(),
             orchestration: launch.authorization.is_some(),
@@ -1304,8 +1303,7 @@ impl SessionManager {
                             _ => None,
                         };
                         if let Some(limit) = limit
-                            && let Some(harness) =
-                                zaino_harness::Harness::from_id(&guard.dto.harness)
+                            && let Some(harness) = guard.harness
                         {
                             usage.observe_limit(harness, limit).await;
                         }
@@ -1785,7 +1783,7 @@ impl SessionManager {
         let entry = self.lookup(session_id).await?;
         let mut guard = self.load(&entry).await;
         let min_seq = after_seq.unwrap_or(0);
-        let harness = self.config_harness(&guard.dto.harness);
+        let harness = guard.harness;
         // A damaged log sends no events. `session.error` says why.
         let events = match self.events(&mut guard).await {
             Err(SessionError::DamagedHistory { .. }) => Vec::new(),
@@ -2086,7 +2084,7 @@ impl SessionManager {
             && params["sessionId"].as_str() == record.agent_session_id.as_deref()
             && update["content"]["type"] == "text"
             && let SessionEventKind::AgentMessageChunk { text } = &event
-            && let Some(harness) = zaino_harness::Harness::from_id(&record.dto.harness)
+            && let Some(harness) = record.harness
             && let Some(failure) = harness.turn_failure(text)
         {
             *notice = Some(failure);
@@ -3543,6 +3541,27 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn unknown_persisted_harness_keeps_its_name_without_an_adapter() {
+        let (mut record, _, tmp) = test_session_record();
+        record.dto.harness = "unknown-agent".into();
+        record.dto.state = SessionStateKind::Idle;
+        record.save_meta("save fixture");
+        let paths = DaemonPaths::resolve(&crate::PathOverrides {
+            home_dir: Some(tmp.path().to_owned()),
+            config_dir: Some(tmp.path().join("config")),
+            ..Default::default()
+        })
+        .expect("paths");
+        let loaded =
+            load_persisted_sessions(&record.store, &paths, &HarnessRegistry::with_builtins())
+                .expect("load");
+        let restored = loaded.sessions["sess-1"].record.lock().await;
+        assert_eq!(restored.dto.harness, "unknown-agent");
+        assert_eq!(restored.dto.state, SessionStateKind::Idle);
+        assert_eq!(restored.harness, None);
+    }
+
     fn test_session_record() -> (SessionRecord, Notifier, tempfile::TempDir) {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().to_path_buf();
@@ -3568,6 +3587,7 @@ mod tests {
             updated_at_ms: 0,
         };
         let record = SessionRecord {
+            harness: None,
             authorization: None,
             orchestration: false,
             parent_id: None,

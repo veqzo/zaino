@@ -22,6 +22,7 @@ use zaino_protocol::{
 
 use crate::assets::{FontFamilies, IconName};
 use crate::daemon_client::{DaemonClient, DaemonClientError};
+use crate::harness_look::harness_look;
 use crate::motion::Tween;
 use crate::motion::orb::{BOX_HEIGHT, BOX_WIDTH};
 use crate::theme::{ColorToken, colors, unit};
@@ -875,10 +876,11 @@ fn harness_details(id: &str) -> (String, ColorToken, Option<IconName>) {
         .map_or_else(
             || (id.to_owned(), colors::IDLE, None),
             |harness| {
+                let look = harness_look(harness);
                 (
                     harness.display_name().to_owned(),
-                    ColorToken::opaque(harness.identity_rgb()),
-                    Some(IconName::Harness(harness)),
+                    look.color,
+                    Some(look.icon),
                 )
             },
         )

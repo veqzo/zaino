@@ -66,12 +66,12 @@ fn main() -> anyhow::Result<()> {
             let fit = window_fit(work_area, default_size, min_size);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(fit.bounds)),
-                // The minimum size follows the current display work area. GPUI
-                // scales a fixed minimum with the display factor, so a minimum
-                // fitted at 100 % would block shrinking the window after a scale
-                // increase. The shell enforces the fitted minimum on every
-                // bounds change instead.
-                window_min_size: None,
+                // Native minimum: 640x480 logical pixels at every UI scale,
+                // capped to the work area so a small screen still fits. GPUI
+                // multiplies it by the display scale. The 1024x700 design
+                // minimum cannot fit a 1920x1080 screen at 150 % display
+                // scale, so below it the pages scroll instead.
+                window_min_size: Some(fit.min_size),
                 display_id,
                 ..zaino::ui::title_bar::window_options()
             };

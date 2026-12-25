@@ -118,6 +118,57 @@ async fn window_buttons_follow_the_ui_scale(app: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+async fn minimum_window_width_keeps_all_buttons_visible_at_150_percent_ui_scale(
+    app: &mut TestAppContext,
+) {
+    let (_, mut view) = open(app, TitleBarOs::Linux, client_decorations())
+        .await
+        .unwrap();
+    let view = &mut view;
+    view.update(|window, _| window.set_rem_size(px(24.0)));
+    view.simulate_resize(gpui::size(px(640.0), px(480.0)));
+    view.update(|window, _| crate::ui::full_redraw(window));
+    view.run_until_parked_with_frame();
+
+    let [minimize, maximize, close] = BUTTONS.map(|button| bounds(view, button));
+    let viewport = view.update(|window, _| window.viewport_size());
+    assert_eq!(viewport, gpui::size(px(640.0), px(480.0)));
+    assert_eq!(close.right(), viewport.width);
+    for (name, button) in BUTTONS.into_iter().zip([minimize, maximize, close]) {
+        assert_eq!(
+            button.size,
+            gpui::size(px(69.0), px(48.0)),
+            "{name} at 150 % UI scale"
+        );
+        assert!(button.left() >= px(0.0), "{name} starts inside the window");
+        assert!(
+            button.right() <= viewport.width,
+            "{name} ends inside the window"
+        );
+    }
+    assert_eq!(maximize.right(), close.left());
+    assert_eq!(minimize.right(), maximize.left());
+    assert_eq!(bounds(view, "title-drag-strip").right(), minimize.left());
+}
+
+#[gpui::test]
+async fn title_bar_buttons_keep_their_width_when_space_is_tight(app: &mut TestAppContext) {
+    let (_, mut view) = open(app, TitleBarOs::Linux, client_decorations())
+        .await
+        .unwrap();
+    let view = &mut view;
+    // At 100 % UI scale the sidebar takes 244 px of a 380 px window.
+    view.simulate_resize(gpui::size(px(380.0), px(480.0)));
+    view.update(|window, _| crate::ui::full_redraw(window));
+    view.run_until_parked_with_frame();
+
+    let [minimize, maximize, close] = BUTTONS.map(|button| bounds(view, button));
+    for (name, button) in BUTTONS.into_iter().zip([minimize, maximize, close]) {
+        assert_eq!(button.size.width, px(46.0), "{name} keeps its width");
+    }
+}
+
 const DRAG_AREAS: [&str; 3] = ["title-drag-strip", "title-drag-sidebar", "title-drag-tabs"];
 
 fn click(view: &mut VisualTestContext, selector: &'static str) {

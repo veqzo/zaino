@@ -267,6 +267,7 @@ impl TitleBar {
             .debug_selector(move || id.into())
             .group(id)
             .w(unit(layout::WINDOW_BUTTON_WIDTH))
+            .flex_shrink_0()
             .h_full()
             .flex()
             .items_center()

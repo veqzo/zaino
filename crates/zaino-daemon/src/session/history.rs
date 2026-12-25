@@ -528,6 +528,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Test makes the Session log path unwritable by moving it aside"
+    )]
     fn a_failed_append_loses_no_event_and_the_next_one_writes_all() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let notifications = Notifier::default();

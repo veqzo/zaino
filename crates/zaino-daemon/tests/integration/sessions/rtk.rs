@@ -186,6 +186,10 @@ async fn foreign_bytes_block_both_hooks() -> anyhow::Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test moves a hook file before linking it"
+)]
 async fn wire_refuses_a_link_to_matching_bytes() -> anyhow::Result<()> {
     let (h, mut ws) = configure(SessionTestHarness::start().await?, false).await?;
     let hooks = h.tmp.path().join(".zaino/hooks");

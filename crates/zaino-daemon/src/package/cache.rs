@@ -190,6 +190,10 @@ pub(super) fn sync_cache_repo(
     sync_cache_repo_with_limit(programs, cache_dir, repo, MAX_CACHE_OBJECT_BYTES)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Package cache install moves a directory into place"
+)]
 fn sync_cache_repo_with_limit(
     programs: &ProgramTable,
     cache_dir: &Path,
@@ -258,6 +262,10 @@ fn cache_backup(cache_dir: &Path) -> PathBuf {
     parent.join("package cache recovery").join(name)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Package cache recovery moves a directory back into place"
+)]
 fn recover_cache(programs: &ProgramTable, cache_dir: &Path) -> Result<(), PackageError> {
     let backup = cache_backup(cache_dir);
     let live_git = cache_dir.join(".git");
@@ -318,6 +326,10 @@ fn cache_transfer(
     )
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Package cache swap moves a directory next to its backup"
+)]
 fn fetch_staged(
     programs: &ProgramTable,
     cache_dir: &Path,
@@ -1399,6 +1411,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Test simulates an interrupted package cache swap"
+    )]
     fn package_transfer_limits_clone_and_fetch_from_a_bare_repo() {
         let temp = tempfile::tempdir().expect("tempdir");
         let programs = ProgramTable::default();

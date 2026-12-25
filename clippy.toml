@@ -17,4 +17,8 @@ disallowed-methods = [
     { path = "std::io::BufRead::lines", reason = "Use the bounded stderr tail or read_until; one invalid byte must not end the reader." },
     { path = "tokio::net::TcpListener::accept", reason = "Use accept_with_retry so a failed accept waits instead of spinning at full CPU." },
     { path = "tokio::signal::ctrl_c", reason = "Use shutdown_signal so SIGTERM and SIGHUP also stop the Daemon." },
+    { path = "tempfile::NamedTempFile::persist", reason = "Use the shared atomic file replacement helper in zaino-config; a bare persist has no Windows retry." },
+    { path = "tempfile::TempPath::persist", reason = "Use the shared atomic file replacement helper in zaino-config; a bare persist has no Windows retry." },
+    { path = "std::fs::rename", reason = "Use the shared atomic file replacement helper in zaino-config. Folder and link moves need a reasoned expect." },
+    { path = "tokio::fs::rename", allow-invalid = true, reason = "Use the shared atomic file replacement helper in zaino-config. Folder and link moves need a reasoned expect." },
 ]

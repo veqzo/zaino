@@ -8,7 +8,7 @@ repository.workspace = true
 
 [features]
 # Test-only seams. Enabled for integration tests; never enable it in a shipped build.
-test-support = []
+test-support = ["zaino-config/test-support"]
 
 [[bin]]
 name = "zaino-daemon"

@@ -1,5 +1,6 @@
 //! Pure synchronous Store domain crate for Zaino.
 
+mod atomic_write;
 mod conditionals;
 mod dotenv;
 mod frontmatter;
@@ -14,6 +15,12 @@ pub use rtk::rtk_hook;
 mod structured_store;
 mod workspace_scripts;
 
+#[cfg(all(windows, feature = "test-support"))]
+pub use atomic_write::probe_windows_staging_file;
+pub use atomic_write::{
+    FilePermissions, RetryClock, write_bytes_atomic, write_bytes_atomic_nofollow,
+    write_bytes_atomic_replacing,
+};
 pub use conditionals::{
     ConditionContext, ConditionKind, ConditionalError, MergeConditionalError,
     convert_legacy_conditionals, evaluate_conditionals, has_conditional_directives,

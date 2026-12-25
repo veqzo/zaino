@@ -52,6 +52,10 @@ async fn completion_skips_leaf_symlinks() -> anyhow::Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test moves the tracked folder behind a symlink"
+)]
 async fn completion_skips_tracked_file_below_replaced_directory() -> anyhow::Result<()> {
     let (harness, mut ws, mut params) = repository(1).await?;
     let root = harness.tmp.path().join("repo");
@@ -70,6 +74,10 @@ async fn completion_skips_tracked_file_below_replaced_directory() -> anyhow::Res
 
 #[cfg(unix)]
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test moves a folder behind a symlink"
+)]
 async fn prompt_rechecks_selected_path_after_symlink_swap() -> anyhow::Result<()> {
     let (harness, mut ws, params) = repository(1).await?;
     register_fake_harness(&harness.handle, "links", None, Vec::new());
@@ -145,7 +153,10 @@ async fn newer_query_cancels_pending_search() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[expect(clippy::disallowed_methods, reason = "Integration test timing")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test timing and a file rename"
+)]
 async fn paths_follow_workspace_changes_and_limit_matches() -> anyhow::Result<()> {
     let (harness, mut ws, mut params) = repository(60).await?;
     let reply = send_rpc(&mut ws, 3, "complete.paths", Some(params.clone())).await?;

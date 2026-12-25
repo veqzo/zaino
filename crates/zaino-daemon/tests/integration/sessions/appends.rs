@@ -321,6 +321,10 @@ mod tests {
     use std::fs;
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Test replaces meta.json to observe its identity"
+    )]
     fn duplicate_notifications_of_one_meta_file_count_once() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let meta = dir.path().join("meta.json");

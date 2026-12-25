@@ -1099,6 +1099,10 @@ async fn add_accepts_plain_repo_linked_worktree_submodule_and_separate_git_dir()
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test moves a linked worktree folder"
+)]
 async fn add_refuses_moved_linked_worktree_and_mentions_repair() -> anyhow::Result<()> {
     let harness = SessionTestHarness::start().await?;
     let repo = harness.tmp.path().join("repo");
@@ -1850,6 +1854,10 @@ async fn add_requires_confirmation_for_reclaimed_worktree_of_registered_repo() -
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test moves a worktree folder aside"
+)]
 async fn readd_checks_the_live_common_dir_without_changing_the_pin() -> anyhow::Result<()> {
     let harness = SessionTestHarness::start().await?;
     let path = harness.tmp.path().join("repo-a");
@@ -2857,6 +2865,10 @@ async fn archive_with_an_open_file_deletes_nothing_and_finishes_later() -> anyho
 /// The Daemon stopped after the rename: Git still lists the worktree, so
 /// nothing is deleted yet and every check of the archive applies again.
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test simulates an interrupted worktree archive"
+)]
 async fn archive_interrupted_after_the_rename_checks_the_worktree_again() -> anyhow::Result<()> {
     let managed = Managed::create().await?;
     std::fs::write(managed.checkout.join("untracked"), "untracked")?;
@@ -2874,6 +2886,10 @@ async fn archive_interrupted_after_the_rename_checks_the_worktree_again() -> any
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test simulates an interrupted worktree archive"
+)]
 async fn archive_interrupted_while_deleting_finishes() -> anyhow::Result<()> {
     let managed = Managed::create().await?;
     std::fs::rename(&managed.checkout, managed.staged())?;
@@ -2942,6 +2958,10 @@ async fn archive_of_a_worktree_without_git_data_needs_confirmation() -> anyhow::
 
 #[cfg(unix)]
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test moves a worktree slot behind a link"
+)]
 async fn archive_refuses_a_folder_without_git_data_behind_a_link() -> anyhow::Result<()> {
     let mut managed = Managed::create().await?;
     std::fs::remove_file(managed.checkout.join(".git"))?;
@@ -3108,6 +3128,10 @@ async fn wait_for_missing(ws: &mut WsClient, missing: bool) -> anyhow::Result<()
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test renames the Workspace folder"
+)]
 async fn a_renamed_folder_is_missing_until_it_is_back() -> anyhow::Result<()> {
     let harness = SessionTestHarness::start().await?;
     register_fake_harness(&harness.handle, "slow_reply", None, vec![]);
@@ -3185,6 +3209,10 @@ async fn a_renamed_folder_is_missing_until_it_is_back() -> anyhow::Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test replaces the repository Git directory"
+)]
 async fn a_replaced_git_directory_is_watched_again() -> anyhow::Result<()> {
     let harness = SessionTestHarness::start().await?;
     let repo = dunce::canonicalize(harness.tmp.path())?.join("repo");

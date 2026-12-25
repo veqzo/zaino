@@ -4087,6 +4087,10 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test replaces a native path with a link fixture"
+)]
 async fn config_adopt_refuses_a_tracked_native_path_redirected_by_a_link() -> anyhow::Result<()> {
     let harness = TestHarness::start().await?;
     let mut ws = harness.connect().await?;

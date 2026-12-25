@@ -344,6 +344,10 @@ mod imp {
     }
 
     /// Atomically replaces the destination with a link and adopts the current baseline.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The login relay swaps a symbolic link, not a file"
+    )]
     fn relink(relayed: &mut RelayedLink, source: &Path) -> std::io::Result<()> {
         let destination = &relayed.link.destination;
         let parent = destination
@@ -717,6 +721,10 @@ mod tests {
     }
 
     /// Saves like the observed Harness: a new file renamed over the path.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Test fixture models a native Harness saving a login file"
+    )]
     fn replace_path(path: &Path, bytes: &[u8]) {
         let temp = path.with_file_name(".harness-save.tmp");
         write_user_only(&temp, bytes);
@@ -853,6 +861,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Test replaces the shared login with a symlink fixture"
+    )]
     fn never_writes_through_a_shared_login_that_is_a_symlink() {
         let fixture = Fixture::new();
         let real = fixture.shared.with_file_name("real.json");
@@ -920,6 +932,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Test moves the native login folder aside"
+    )]
     async fn running_relay_follows_events_without_a_timer() {
         let fixture = Fixture::new();
         let (root, link) = fixture.install("a");

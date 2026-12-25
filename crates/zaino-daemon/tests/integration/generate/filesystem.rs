@@ -88,6 +88,10 @@ fn is_case_insensitive(dir: &Path) -> bool {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Test arranges a case-only Store rename"
+)]
 fn case_only_rename_preserves_new_file_on_host_filesystem() {
     let tmp = TempDir::new().expect("create temp dir");
     if !is_case_insensitive(tmp.path()) {

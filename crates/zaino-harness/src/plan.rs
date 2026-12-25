@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 use zaino_config::{
-    ConditionalError, FrontmatterError, HookEntry, HookTool, MachineName, McpServerEntry,
-    McpTransport, RoleEntry, RoutingFilter, RuleEntry, SecretError, SecretMap, SkillEntry,
-    StoreRoot, StoreSnapshot,
+    ConditionalError, FilePermissions, FrontmatterError, HookEntry, HookTool, MachineName,
+    McpServerEntry, McpTransport, RoleEntry, RoutingFilter, RuleEntry, SecretError, SecretMap,
+    SkillEntry, StoreRoot, StoreSnapshot,
 };
 
 use crate::Harness;
@@ -35,16 +35,6 @@ impl TargetPlatform {
             Self::Unix
         }
     }
-}
-
-/// Filesystem permission policy applied when writing generated native targets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FilePermissions {
-    /// Standard OS permissions (`0644` / umask default).
-    #[default]
-    Default,
-    /// User-only read/write permissions (`0600` on Unix) when `${VAR}` values were substituted.
-    UserOnly,
 }
 
 /// Pure inputs required to plan native Harness generation without filesystem I/O.

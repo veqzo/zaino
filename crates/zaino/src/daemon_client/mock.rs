@@ -140,6 +140,8 @@ pub struct MockDaemonClient {
     session_create_error: Mutex<Option<MockRpcError>>,
     session_configs: Mutex<HashMap<String, zaino_protocol::SessionEffectiveConfig>>,
     session_events: Mutex<Vec<zaino_protocol::SessionEventEnvelope>>,
+    session_subscribe_pages: Mutex<VecDeque<SessionSubscribeResult>>,
+    session_subscribe_calls: Mutex<Vec<SessionSubscribeParams>>,
     progress_refresh_calls: Mutex<Vec<SessionGetParams>>,
     progress_shown_calls: Mutex<Vec<Vec<String>>>,
     lineups: Mutex<LineupListResult>,
@@ -302,6 +304,8 @@ impl MockDaemonClient {
             session_create_error: Mutex::new(None),
             session_configs: Mutex::default(),
             session_events: Mutex::new(Vec::new()),
+            session_subscribe_pages: Mutex::default(),
+            session_subscribe_calls: Mutex::new(Vec::new()),
             progress_refresh_calls: Mutex::new(Vec::new()),
             progress_shown_calls: Mutex::new(Vec::new()),
             lineups: Mutex::new(LineupListResult::default()),
@@ -701,6 +705,19 @@ impl MockDaemonClient {
             }
         }
         self.session_events.lock().expect("mock lock").push(event);
+    }
+
+    /// Replaces the next `session.subscribe` replies with scripted pages.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_session_subscribe_pages(&self, pages: Vec<SessionSubscribeResult>) {
+        *self.session_subscribe_pages.lock().expect("mock lock") = VecDeque::from(pages);
+    }
+
+    /// Returns every `session.subscribe` call received so far.
+    pub fn session_subscribe_calls(&self) -> Vec<SessionSubscribeParams> {
+        self.session_subscribe_calls
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.clone())
     }
 
     /// Replaces the `packages.list` result.
@@ -2005,6 +2022,22 @@ impl DaemonClient for MockDaemonClient {
         params: SessionSubscribeParams,
     ) -> ClientFuture<'_, SessionSubscribeResult> {
         Box::pin(async move {
+            self.session_subscribe_calls
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .push(params.clone());
+            if let Some(page) = self
+                .session_subscribe_pages
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .pop_front()
+            {
+                return Ok(page);
+            }
             let guard = self
                 .sessions
                 .lock()

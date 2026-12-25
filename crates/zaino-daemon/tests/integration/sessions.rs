@@ -37,9 +37,9 @@ use zaino_daemon::{
     DaemonPaths, FakeHarnessAdapter, PathOverrides, ServeConfig, ServeHandle, save_local_settings,
 };
 use zaino_protocol::{
-    DOMAIN_ERROR, DaemonAuth, INCOMPATIBLE_VERSION, METHOD_INITIALIZE, METHOD_SESSION_ARCHIVE,
-    METHOD_SESSION_CANCEL, METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST,
-    METHOD_SESSION_PERMISSION, METHOD_SESSION_PROMPT, METHOD_SESSION_SET_MODE,
+    DOMAIN_ERROR, DaemonAuth, INCOMPATIBLE_VERSION, INVALID_PARAMS, METHOD_INITIALIZE,
+    METHOD_SESSION_ARCHIVE, METHOD_SESSION_CANCEL, METHOD_SESSION_CREATE, METHOD_SESSION_GET,
+    METHOD_SESSION_LIST, METHOD_SESSION_PERMISSION, METHOD_SESSION_PROMPT, METHOD_SESSION_SET_MODE,
     METHOD_SESSION_SET_MODEL, METHOD_SESSION_SUBSCRIBE, METHOD_WORKSPACE_ADD,
     METHOD_WORKSPACE_LIST, NOTIFY_SESSION_EVENT, PROTOCOL_VERSION,
 };
@@ -2383,6 +2383,47 @@ async fn session_oversized_response_errors_pending_prompt() -> anyhow::Result<()
     Ok(())
 }
 
+#[tokio::test]
+async fn session_oversized_unknown_response_errors_prompt_and_closes_connection()
+-> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let pid_path = tmp.path().join("agent.pid");
+    let (harness, mut ws, session) = start_fake_with_args(
+        "oversized_response_unknown",
+        vec!["--pid-file".to_owned(), pid_path.display().to_string()],
+    )
+    .await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let pid = wait_agent_pid(&pid_path).await?;
+    prompt_fake_session(&mut ws, &id).await?;
+    let (event, seen) = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(&mut ws, |ev| {
+            ev["session_id"] == id
+                && ev["event"]["kind"] == "state_changed"
+                && ev["event"]["state"] == "error"
+                && ev["event"]["reason"] == "agent_exited"
+        }),
+    )
+    .await??;
+    let error = event["event"]["error"]
+        .as_str()
+        .context("error state message")?;
+    assert!(error.contains("agent exited"), "{error}");
+    assert!(
+        !seen
+            .iter()
+            .any(|ev| ev["event"]["kind"] == "turn_completed"),
+        "{seen:?}"
+    );
+    assert!(
+        !process_alive(pid)?,
+        "connection did not close the agent process {pid}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn session_stops_live_process_after_stdout_closes() -> anyhow::Result<()> {
@@ -3699,6 +3740,58 @@ async fn archive_kills_background_grandchild_without_affecting_other_sessions() 
     assert_eq!(archived_second["result"]["session"]["archived"], true);
     wait_for_windows_process_gone(surviving_grandchild).await?;
 
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_prompt_id_is_invalid_and_records_no_prompt() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("echo").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    for (request_id, prompt_id) in [(4, ""), (5, " \t\n ")] {
+        let rejected = send_rpc(
+            &mut ws,
+            request_id,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id": id, "text": "run", "prompt_id": prompt_id})),
+        )
+        .await?;
+        assert_eq!(rejected["error"]["code"], INVALID_PARAMS, "{rejected}");
+        assert!(
+            rejected["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("prompt_id must not be empty")),
+            "{rejected}"
+        );
+    }
+    let history = send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": id, "after_seq": 0})),
+    )
+    .await?;
+    assert!(history["error"].is_null(), "{history}");
+    let events = history["result"]["events"].as_array().context("events")?;
+    let prompts: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"]["kind"] == "prompt_submitted")
+        .collect();
+    assert!(
+        prompts.is_empty(),
+        "invalid prompt_id recorded a prompt: {prompts:?}"
+    );
+    assert_eq!(
+        history["result"]["latest_seq"], session["latest_seq"],
+        "invalid prompt_id advanced the event log: {history}"
+    );
+    assert_eq!(
+        events.len(),
+        1,
+        "invalid prompt_id recorded an event: {events:?}"
+    );
+    assert_eq!(events[0]["event"]["kind"], "state_changed", "{events:?}");
+    assert_eq!(events[0]["event"]["reason"], "created", "{events:?}");
     harness.handle.shutdown().await;
     Ok(())
 }

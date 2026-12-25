@@ -1643,6 +1643,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn oversized_response_unknown_rejects_pending_and_closes() {
+        let (reply, mut response) = oneshot::channel();
+        let pending: SharedPendingResponses =
+            Arc::new(StdMutex::new(PendingResponses::Open(HashMap::from([(
+                7,
+                PendingResponse {
+                    method: "session/prompt",
+                    reply,
+                    selection: None,
+                },
+            )]))));
+        let (outbound, _outbound_rx) = mpsc::unbounded_channel();
+        let prefix =
+            br#"{"jsonrpc":"2.0","id":"unknown-7","result":{"stopReason":"end_turn","padding":""#;
+        assert!(settle_oversized_line(
+            prefix,
+            lines::MAX_LINE_BYTES + 1,
+            &pending,
+            &outbound,
+        ));
+        assert!(
+            matches!(
+                &*pending.lock().unwrap(),
+                PendingResponses::Open(requests) if requests.is_empty()
+            ),
+            "pending request remained after an unknown oversized response"
+        );
+        assert!(
+            matches!(
+                response.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ),
+            "waiting request was not rejected"
+        );
+    }
+
     /// A request after the reader ends must return `Closed` without waiting for a reply.
     #[tokio::test]
     async fn request_after_reader_end_returns_closed() -> anyhow::Result<()> {

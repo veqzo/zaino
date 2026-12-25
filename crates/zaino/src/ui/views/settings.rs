@@ -1536,6 +1536,12 @@ fn confirmation_explanation(message: &str, branch: &str) -> String {
     let branch = escape_terminal_text(branch);
     let submodules = message.contains("submodule");
     let uncommitted = message.contains("uncommitted changes");
+    // This message also names uncommitted changes, so test for it first.
+    if message.contains("Git data is missing") {
+        return format!(
+            "The Git data of this worktree is missing. Zaino cannot check for uncommitted changes. Holding deletes all files in the folder. It can’t be undone. The branch {branch} stays."
+        );
+    }
     let reason = match (submodules, uncommitted) {
         (true, true) => "This worktree contains submodules and has uncommitted changes. Holding discards those changes and deletes it and its submodules.".to_owned(),
         (true, false) => "This worktree contains submodules. Holding deletes it and its submodules, with any uncommitted changes inside them.".to_owned(),
@@ -2942,6 +2948,20 @@ mod tests {
         );
         assert!(submodules.contains("submodules"));
         assert!(submodules.contains("The branch feat/demo stays."));
+
+        let broken = confirmation_explanation(
+            "worktree Git data is missing and Zaino cannot check for uncommitted changes; confirmation required",
+            "feat/demo",
+        );
+        assert!(
+            broken.contains("Git data of this worktree is missing"),
+            "{broken}"
+        );
+        assert!(
+            broken.contains("cannot check for uncommitted changes"),
+            "{broken}"
+        );
+        assert!(broken.contains("The branch feat/demo stays."));
     }
 
     #[gpui::test]

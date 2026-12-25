@@ -23,6 +23,7 @@ if (suite === undefined || suite === "lint") {
 }
 // Keep the warm local run short. --ci also runs the process and Git suites.
 if (suite === undefined || suite === "tests") {
+  run({}, process.execPath, ["--test", "scripts/measure.test.mjs"]);
   const selection = mode === "--ci"
     ? ["--no-fail-fast"]
     : ["--max-fail=5", "-E", "kind(lib) | package(=zaino-protocol) | test(/^tidy::/)"];

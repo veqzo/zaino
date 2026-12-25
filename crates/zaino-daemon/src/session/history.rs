@@ -5,12 +5,14 @@
 //! log, the metadata if the log cannot restore it, and then the notifications.
 //! So a Client never receives an event that a killed Daemon can lose.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use tokio::sync::MutexGuard;
 use zaino_harness::Harness;
 use zaino_protocol::{
-    JsonRpcNotification, SessionDto, SessionEventEnvelope, SessionEventKind, SessionStateKind,
+    JsonRpcNotification, PromptId, SessionDto, SessionEventEnvelope, SessionEventKind,
+    SessionStateKind,
 };
 
 use super::store::{EventLog, SessionDiskStore};
@@ -58,6 +60,8 @@ pub(super) struct History {
     applied: bool,
     /// The log contains a prompt. Only meaningful after `applied`.
     prompted: bool,
+    /// Client prompt IDs already recorded in this Session's log.
+    prompt_ids: HashSet<PromptId>,
     /// Why the log cannot be read. Cleared by the next successful read.
     damage: Option<String>,
     /// Why `meta.json` cannot be read. The metadata is never written then.
@@ -95,6 +99,10 @@ impl History {
         self.prompted
     }
 
+    pub(super) fn seen_prompt_id(&self, id: &PromptId) -> bool {
+        self.prompt_ids.contains(id)
+    }
+
     pub(super) fn damage(&self) -> Option<&str> {
         self.damage.as_deref()
     }
@@ -104,7 +112,12 @@ impl History {
     }
 
     fn stage(&mut self, envelope: SessionEventEnvelope) {
-        self.prompted |= matches!(envelope.event, SessionEventKind::PromptSubmitted { .. });
+        if let SessionEventKind::PromptSubmitted { prompt_id, .. } = &envelope.event {
+            self.prompted = true;
+            if let Some(id) = prompt_id {
+                self.prompt_ids.insert(id.clone());
+            }
+        }
         match serde_json::to_string(&envelope) {
             Ok(line) => {
                 self.lines.push_str(&line);
@@ -297,7 +310,12 @@ impl SessionRecord {
     fn recover(&mut self, events: &[SessionEventEnvelope], harness: Option<Harness>) {
         for envelope in events {
             match &envelope.event {
-                SessionEventKind::PromptSubmitted { .. } => self.history.prompted = true,
+                SessionEventKind::PromptSubmitted { prompt_id, .. } => {
+                    self.history.prompted = true;
+                    if let Some(id) = prompt_id {
+                        self.history.prompt_ids.insert(id.clone());
+                    }
+                }
                 SessionEventKind::AgentUpdate { update } => {
                     let mut update = update.clone();
                     if let Some(harness) = harness {

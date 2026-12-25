@@ -465,12 +465,10 @@ async fn new_session_starts_in_selected_workspace_without_opening_tabs(app: &mut
         })
         .await
         .unwrap();
-    assert_eq!(
-        history.events[0].event,
-        SessionEventKind::PromptSubmitted {
-            text: "Plan changes".into()
-        }
-    );
+    assert!(matches!(
+        &history.events[0].event,
+        SessionEventKind::PromptSubmitted { text, .. } if text == "Plan changes"
+    ));
     executor.advance_clock(Duration::from_secs(3));
     fixture.wait("session-sess-2");
     assert!(fixture.view.drawn_bounds("tab-label-1").is_none());
@@ -2766,6 +2764,7 @@ async fn closed_tab_releases_history_and_reloads_with_draft(app: &mut TestAppCon
         timestamp_ms: 0,
         event: SessionEventKind::PromptSubmitted {
             text: "Review".into(),
+            prompt_id: None,
         },
     });
     fixture.open_session();
@@ -2815,12 +2814,10 @@ async fn closed_tab_releases_history_and_reloads_with_draft(app: &mut TestAppCon
         })
         .await
         .unwrap();
-    assert_eq!(
-        history.events[0].event,
-        SessionEventKind::PromptSubmitted {
-            text: "Keep this draft".into()
-        }
-    );
+    assert!(matches!(
+        &history.events[0].event,
+        SessionEventKind::PromptSubmitted { text, .. } if text == "Keep this draft"
+    ));
     fixture.click("close-tab-0");
     fixture.permission(5);
     fixture.wait("session-island");
@@ -2911,6 +2908,7 @@ fn record_answered_request(fixture: &Fixture) {
         let event = match seq {
             1 => SessionEventKind::PromptSubmitted {
                 text: "Review".into(),
+                prompt_id: None,
             },
             2 => permission_request(),
             LONG_HISTORY => permission_resolved(),
@@ -3019,10 +3017,10 @@ async fn reopen_during_loading_shows_the_complete_history(app: &mut TestAppConte
             )
             .unwrap();
         history.events.first().is_some_and(|event| {
-            event.event
-                == SessionEventKind::PromptSubmitted {
-                    text: "Keep this draft".into(),
-                }
+            matches!(
+                &event.event,
+                SessionEventKind::PromptSubmitted { text, .. } if text == "Keep this draft"
+            )
         })
     });
 }
@@ -3291,6 +3289,7 @@ async fn history_joins_the_live_timeline_and_renders_acp_updates(app: &mut TestA
             1,
             SessionEventKind::PromptSubmitted {
                 text: "Review this patch".into(),
+                prompt_id: None,
             },
         ),
         (
@@ -3400,12 +3399,10 @@ async fn composer_sends_a_multiline_message_and_cancels_the_turn(app: &mut TestA
         })
         .await
         .unwrap();
-    assert_eq!(
-        history.events[0].event,
-        SessionEventKind::PromptSubmitted {
-            text: "first\nsecond".into(),
-        }
-    );
+    assert!(matches!(
+        &history.events[0].event,
+        SessionEventKind::PromptSubmitted { text, .. } if text == "first\nsecond"
+    ));
     fixture.click("session-cancel");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -3632,6 +3629,7 @@ async fn archiving_closes_the_session_tab_and_preserves_history(app: &mut TestAp
         timestamp_ms: 0,
         event: SessionEventKind::PromptSubmitted {
             text: "Keep this message".into(),
+            prompt_id: None,
         },
     });
     fixture.open_session();
@@ -3664,6 +3662,7 @@ async fn long_session_recovers_missed_events_without_moving_the_scrolled_view(
             timestamp_ms: 0,
             event: SessionEventKind::PromptSubmitted {
                 text: format!("Message {seq}"),
+                prompt_id: None,
             },
         });
     }
@@ -3688,6 +3687,7 @@ async fn long_session_recovers_missed_events_without_moving_the_scrolled_view(
         timestamp_ms: 0,
         event: SessionEventKind::PromptSubmitted {
             text: "Recovered message".into(),
+            prompt_id: None,
         },
     });
     executor.advance_clock(Duration::from_secs(3));
@@ -3763,6 +3763,7 @@ async fn notification_lag_replays_the_open_timeline(app: &mut TestAppContext) {
         timestamp_ms: 0,
         event: SessionEventKind::PromptSubmitted {
             text: "First prompt".into(),
+            prompt_id: None,
         },
     });
     fixture.open_session();
@@ -3912,6 +3913,7 @@ async fn session_view_column_and_user_message_follow_design(app: &mut TestAppCon
         timestamp_ms: 0,
         event: SessionEventKind::PromptSubmitted {
             text: "First message".into(),
+            prompt_id: None,
         },
     });
     fixture.client.record_session_event(SessionEventEnvelope {
@@ -3955,6 +3957,7 @@ async fn session_view_measurements_scale_with_rem(app: &mut TestAppContext) {
         timestamp_ms: 0,
         event: SessionEventKind::PromptSubmitted {
             text: "First message".into(),
+            prompt_id: None,
         },
     });
     fixture.open_session();
@@ -3983,6 +3986,7 @@ async fn timeline_motion_rises_live_messages_and_honors_reduce_motion(app: &mut 
         timestamp_ms: 0,
         event: SessionEventKind::PromptSubmitted {
             text: "Replayed".into(),
+            prompt_id: None,
         },
     });
     fixture.open_session();
@@ -4003,6 +4007,7 @@ async fn timeline_motion_rises_live_messages_and_honors_reduce_motion(app: &mut 
         2,
         SessionEventKind::PromptSubmitted {
             text: "Live message".into(),
+            prompt_id: None,
         },
     );
     fixture.wait("session-user-2");
@@ -4028,6 +4033,7 @@ async fn timeline_motion_rises_live_messages_and_honors_reduce_motion(app: &mut 
         3,
         SessionEventKind::PromptSubmitted {
             text: "Reduced message".into(),
+            prompt_id: None,
         },
     );
     fixture.wait("session-user-3");
@@ -4113,6 +4119,7 @@ async fn scrolling_a_long_session_does_not_animate_messages(app: &mut TestAppCon
             timestamp_ms: 0,
             event: SessionEventKind::PromptSubmitted {
                 text: format!("Message {seq}"),
+                prompt_id: None,
             },
         });
     }
@@ -4329,12 +4336,10 @@ async fn composer_accepts_a_workspace_path(app: &mut TestAppContext) {
         })
         .await
         .unwrap();
-    assert_eq!(
-        history.events[0].event,
-        SessionEventKind::PromptSubmitted {
-            text: "read src/lib.rs".into()
-        }
-    );
+    assert!(matches!(
+        &history.events[0].event,
+        SessionEventKind::PromptSubmitted { text, .. } if text == "read src/lib.rs"
+    ));
 }
 
 #[gpui::test]
@@ -4373,12 +4378,60 @@ async fn composer_keeps_draft_and_reports_a_too_large_message(app: &mut TestAppC
         })
         .await
         .unwrap();
-    assert_eq!(
-        history.events[0].event,
+    assert!(matches!(
+        &history.events[0].event,
+        SessionEventKind::PromptSubmitted { text, prompt_id }
+            if text == "keep this draft" && prompt_id.is_some()
+    ));
+}
+
+#[gpui::test]
+async fn composer_reports_unknown_delivery_on_timeout_and_clears_draft_on_late_event(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.click("session-composer");
+    fixture.view.simulate_input("maybe running");
+    let release = fixture.client.hold_session_prompt();
+    fixture.click("session-send");
+    release
+        .send(Err(crate::daemon_client::DaemonClientError::Timeout {
+            operation: zaino_protocol::METHOD_SESSION_PROMPT.to_owned(),
+        }))
+        .unwrap();
+    fixture.wait_until("unknown delivery toast", |f| {
+        f.root_shell.read_with(&f.view, |shell, cx| {
+            shell
+                .toast_view
+                .read(cx)
+                .text()
+                .is_some_and(|text| text.contains("already be running"))
+        })
+    });
+    // Draft stays after timeout.
+    fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        assert_eq!(
+            shell
+                .workspace_shell
+                .sessions
+                .draft_text(&fixture.session_id),
+            Some("maybe running")
+        );
+    });
+    // Later prompt_submitted event clears the unchanged draft.
+    fixture.emit(
+        1,
         SessionEventKind::PromptSubmitted {
-            text: "keep this draft".into()
-        }
+            text: "maybe running".into(),
+            prompt_id: None,
+        },
     );
+    fixture.wait_until("draft cleared on late event", |f| {
+        f.root_shell.read_with(&f.view, |shell, _| {
+            shell.workspace_shell.sessions.draft_text(&f.session_id) == Some("")
+        })
+    });
 }
 
 #[gpui::test]
@@ -4512,12 +4565,11 @@ async fn composer_prefixes_zaino_commands_on_collision_and_shows_source_labels(
             .await
             .unwrap();
         if let Some(first) = history.events.first() {
-            assert_eq!(
-                first.event,
-                SessionEventKind::PromptSubmitted {
-                    text: "/zaino:clear".into()
-                }
-            );
+            assert!(matches!(
+                &first.event,
+                SessionEventKind::PromptSubmitted { text, prompt_id }
+                    if text == "/zaino:clear" && prompt_id.is_some()
+            ));
             break;
         }
         assert!(Instant::now() < deadline, "prompt was not submitted");
@@ -5641,6 +5693,7 @@ async fn pixel_wave_ignores_sessions_that_are_not_visible(app: &mut TestAppConte
         1,
         SessionEventKind::PromptSubmitted {
             text: "Start in the background".into(),
+            prompt_id: None,
         },
     );
     fixture.assert_no_wave();

@@ -192,6 +192,7 @@ async fn scrollbar_covers_the_virtualized_timeline(app: &mut TestAppContext) {
             timestamp_ms: 0,
             event: SessionEventKind::PromptSubmitted {
                 text: format!("Message {seq}"),
+                prompt_id: None,
             },
         });
     }

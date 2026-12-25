@@ -10,7 +10,13 @@ const COPY: &str = if cfg!(target_os = "macos") {
 };
 
 fn prompt(fixture: &Fixture, seq: u64, text: &str) {
-    fixture.emit(seq, SessionEventKind::PromptSubmitted { text: text.into() });
+    fixture.emit(
+        seq,
+        SessionEventKind::PromptSubmitted {
+            text: text.into(),
+            prompt_id: None,
+        },
+    );
 }
 
 fn chunk(fixture: &Fixture, seq: u64, text: &str) {
@@ -322,6 +328,7 @@ async fn the_selection_stays_on_its_text_while_older_history_loads(app: &mut Tes
             seq,
             SessionEventKind::PromptSubmitted {
                 text: format!("message {seq}"),
+                prompt_id: None,
             },
         );
     }

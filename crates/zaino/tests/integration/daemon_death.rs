@@ -120,6 +120,7 @@ async fn killing_daemon_stops_session_background_grandchild() -> anyhow::Result<
             session_id: session.id,
             text: "start background child".to_owned(),
             paths: Vec::new(),
+            prompt_id: None,
         })
         .await?;
 

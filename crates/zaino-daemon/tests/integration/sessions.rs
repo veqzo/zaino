@@ -3362,3 +3362,163 @@ async fn archive_kills_background_grandchild_without_affecting_other_sessions() 
     harness.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn repeated_prompt_id_submits_one_turn() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    register_fake_harness(&harness.handle, "echo", None, Vec::new());
+
+    let repo_dir = harness.tmp.path().join("prompt-id-repo");
+    init_git_repo(&repo_dir)?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let ws_added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({ "path": repo_dir })),
+    )
+    .await?;
+    let workspace_id = ws_added["result"]["workspace"]["id"]
+        .as_str()
+        .expect("ws id")
+        .to_owned();
+
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({ "workspace_id": workspace_id, "harness": "fake" })),
+    )
+    .await?;
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    let prompt_id = "prompt-id-1";
+    let first = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({
+            "session_id": session_id,
+            "text": "hello once",
+            "prompt_id": prompt_id,
+        })),
+    )
+    .await?;
+    assert!(first.get("error").is_none(), "first prompt failed: {first}");
+    wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == session_id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+
+    // Repeat while the Session is still live.
+    let second = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_PROMPT,
+        Some(json!({
+            "session_id": session_id,
+            "text": "hello once",
+            "prompt_id": prompt_id,
+        })),
+    )
+    .await?;
+    assert!(
+        second.get("error").is_none(),
+        "repeat prompt failed: {second}"
+    );
+    assert_eq!(second["result"]["session"]["state"], "idle");
+
+    // Restart the Daemon and repeat the same prompt_id again.
+    drop(ws);
+    let harness = harness.restart().await?;
+    register_fake_harness(&harness.handle, "echo", None, Vec::new());
+    let mut ws2 = harness.connect().await?;
+    initialize_v3(&mut ws2, 10).await?;
+
+    let after_restart = send_rpc(
+        &mut ws2,
+        11,
+        METHOD_SESSION_PROMPT,
+        Some(json!({
+            "session_id": session_id,
+            "text": "hello once",
+            "prompt_id": prompt_id,
+        })),
+    )
+    .await?;
+    assert!(
+        after_restart.get("error").is_none(),
+        "repeat after restart failed: {after_restart}"
+    );
+    assert_eq!(after_restart["result"]["session"]["state"], "idle");
+
+    let history = send_rpc(
+        &mut ws2,
+        12,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({ "session_id": session_id, "after_seq": 0 })),
+    )
+    .await?;
+    let prompts: Vec<_> = history["result"]["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|ev| ev["event"]["kind"] == "prompt_submitted")
+        .collect();
+    assert_eq!(
+        prompts.len(),
+        1,
+        "expected one prompt_submitted: {prompts:?}"
+    );
+
+    // A prompt without prompt_id still works for older Clients.
+    let legacy = send_rpc(
+        &mut ws2,
+        13,
+        METHOD_SESSION_PROMPT,
+        Some(json!({
+            "session_id": session_id,
+            "text": "legacy prompt",
+        })),
+    )
+    .await?;
+    assert!(
+        legacy.get("error").is_none(),
+        "legacy prompt failed: {legacy}"
+    );
+    wait_for_event(&mut ws2, |ev| {
+        ev["session_id"] == session_id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+
+    let history2 = send_rpc(
+        &mut ws2,
+        14,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({ "session_id": session_id, "after_seq": 0 })),
+    )
+    .await?;
+    let prompts2: Vec<_> = history2["result"]["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|ev| ev["event"]["kind"] == "prompt_submitted")
+        .collect();
+    assert_eq!(
+        prompts2.len(),
+        2,
+        "expected two prompt_submitted: {prompts2:?}"
+    );
+
+    harness.handle.shutdown().await;
+    Ok(())
+}

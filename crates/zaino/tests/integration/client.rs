@@ -115,6 +115,7 @@ fn prompt_text_with_encoded_request_size(id: i64, size: usize) -> anyhow::Result
         session_id: "sess-1".to_owned(),
         text: String::new(),
         paths: Vec::new(),
+        prompt_id: None,
     };
     let base = prompt_request(&params, id)?.len();
     let encoded_text = size
@@ -262,6 +263,7 @@ async fn request_above_the_frame_limit_is_refused_and_keeps_the_connection() -> 
             session_id: "sess-1".to_owned(),
             text: too_large_text,
             paths: Vec::new(),
+            prompt_id: None,
         })
         .await
         .expect_err("a request above the frame limit must be refused");
@@ -290,6 +292,7 @@ async fn request_above_the_frame_limit_is_refused_and_keeps_the_connection() -> 
             session_id: "sess-1".to_owned(),
             text: at_limit_text.clone(),
             paths: Vec::new(),
+            prompt_id: None,
         })
         .await?;
     let next = seen_rx.recv().await.context("prompt at the limit")?;

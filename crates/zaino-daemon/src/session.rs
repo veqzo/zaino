@@ -300,7 +300,10 @@ pub(crate) struct PromptResource {
 }
 
 enum PromptSource {
-    Client(Vec<PromptResource>),
+    Client {
+        paths: Vec<PromptResource>,
+        prompt_id: Option<zaino_protocol::PromptId>,
+    },
     Parent,
     /// Intentionally non-forwarding: limits how far untrusted child text travels
     /// up the session tree and prevents parent-child reply loops.
@@ -971,8 +974,9 @@ impl SessionManager {
         session_id: &str,
         text: String,
         paths: Vec<PromptResource>,
+        prompt_id: Option<zaino_protocol::PromptId>,
     ) -> Result<SessionDto, SessionError> {
-        self.submit(session_id, text, PromptSource::Client(paths))
+        self.submit(session_id, text, PromptSource::Client { paths, prompt_id })
             .await
     }
 
@@ -1002,8 +1006,21 @@ impl SessionManager {
         source: PromptSource,
     ) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
+        let prompt_id = match &source {
+            PromptSource::Client { prompt_id, .. } => prompt_id.clone(),
+            PromptSource::Parent | PromptSource::Child { .. } => None,
+        };
         // A damaged log or a missing folder refuses the prompt before a Harness starts.
-        let workspace_id = self.loaded(&entry).await?.dto.workspace_id.clone();
+        // A repeated prompt ID returns the current Session without starting a Harness.
+        let workspace_id = {
+            let guard = self.loaded(&entry).await?;
+            if let Some(id) = prompt_id.as_ref()
+                && guard.history.seen_prompt_id(id)
+            {
+                return Ok(guard.dto.clone());
+            }
+            guard.dto.workspace_id.clone()
+        };
         self.require_folder(&workspace_id).await?;
         let (acp, agent_session_id) = self.ensure_live_agent(session_id, &entry).await?;
 
@@ -1011,6 +1028,11 @@ impl SessionManager {
         let mut paths = Vec::new();
         let (dto_snapshot, turn_id) = {
             let mut guard = self.loaded(&entry).await?;
+            if let Some(id) = prompt_id.as_ref()
+                && guard.history.seen_prompt_id(id)
+            {
+                return Ok(guard.dto.clone());
+            }
             if guard.dto.archived {
                 return Err(SessionError::Archived {
                     id: session_id.to_owned(),
@@ -1077,13 +1099,20 @@ impl SessionManager {
                             text: text.clone(),
                         }
                     }
-                    PromptSource::Client(selected) => {
+                    PromptSource::Client {
+                        paths: selected,
+                        prompt_id,
+                    } => {
                         paths = selected;
-                        SessionEventKind::PromptSubmitted { text: text.clone() }
+                        SessionEventKind::PromptSubmitted {
+                            text: text.clone(),
+                            prompt_id,
+                        }
                     }
-                    PromptSource::Parent => {
-                        SessionEventKind::PromptSubmitted { text: text.clone() }
-                    }
+                    PromptSource::Parent => SessionEventKind::PromptSubmitted {
+                        text: text.clone(),
+                        prompt_id: None,
+                    },
                 },
             );
             if changed {

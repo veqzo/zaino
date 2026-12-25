@@ -110,6 +110,7 @@ impl SettingsPage {
             .flex()
             .items_center()
             .justify_between()
+            .gap(unit(8.0))
             .text_size(unit(12.0))
             .text_color(colors::TEXT_3.to_hsla());
         if let Some(notice) = self.model.notice() {
@@ -117,11 +118,20 @@ impl SettingsPage {
             bar = bar.child(
                 div()
                     .debug_selector(move || selector.clone())
+                    .flex_1()
+                    .min_w(unit(0.0))
+                    .truncate()
                     .text_color(colors::SUCCESS.to_hsla())
                     .child(notice.to_owned()),
             );
         } else {
-            bar = bar.child(div().child("Daemon settings stay on this Machine."));
+            bar = bar.child(
+                div()
+                    .flex_1()
+                    .min_w(unit(0.0))
+                    .truncate()
+                    .child("Daemon settings stay on this Machine."),
+            );
         }
         bar.child(
             button(
@@ -131,6 +141,7 @@ impl SettingsPage {
                 window,
                 cx,
             )
+            .debug_selector(|| "settings-save".into())
             .on_click(cx.listener(|this, _, _, cx| this.save_daemon(cx)))
             .child("Save changes"),
         )
@@ -156,14 +167,19 @@ impl SettingsPage {
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(unit(8.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(unit(0.0))
                         .flex()
                         .items_center()
                         .gap(unit(8.0))
-                        .child(div().size(unit(6.0)).rounded_full().bg(dot))
+                        .child(div().flex_none().size(unit(6.0)).rounded_full().bg(dot))
                         .child(
                             div()
+                                .min_w(unit(0.0))
+                                .truncate()
                                 .text_size(unit(13.0))
                                 .text_color(colors::TEXT_2.to_hsla())
                                 .child(text),
@@ -171,6 +187,7 @@ impl SettingsPage {
                 )
                 .child(
                     button("settings-restart", Button::Bordered, true, window, cx)
+                        .debug_selector(|| "settings-restart".into())
                         .on_click(cx.listener(|this, _, _, cx| this.restart_daemon(cx)))
                         .child("Restart"),
                 ),
@@ -419,6 +436,8 @@ impl SettingsPage {
         let mut view = card("Workspaces").child(
             div()
                 .flex()
+                .w_full()
+                .min_w(unit(0.0))
                 .items_center()
                 .gap(unit(8.0))
                 .child(text_field(
@@ -450,18 +469,35 @@ impl SettingsPage {
             if let Some(matched) = lines.matches_workspace {
                 details = details.child(
                     div()
+                        .debug_selector(|| "workspace-confirm-match".into())
                         .w_full()
                         .min_w_0()
+                        .truncate()
                         .text_color(colors::TEXT.to_hsla())
                         .child(matched),
                 );
             }
             details = details
-                .child(div().w_full().min_w_0().child(lines.path))
-                .child(div().w_full().min_w_0().child(lines.common_dir));
+                .child(
+                    div()
+                        .debug_selector(|| "workspace-confirm-path".into())
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .child(lines.path),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "workspace-confirm-common-dir".into())
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .child(lines.common_dir),
+                );
             view = view.child(
                 div()
                     .id("workspace-confirm-card")
+                    .debug_selector(|| "workspace-confirm-card".into())
                     .w_full()
                     .min_w_0()
                     .p(unit(12.0))
@@ -493,6 +529,7 @@ impl SettingsPage {
                             .gap(unit(8.0))
                             .child(
                                 button("workspace-confirm-add", Button::Primary, true, window, cx)
+                                    .debug_selector(|| "workspace-confirm-add".into())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.confirm_workspace_add(cx);
                                     }))
@@ -500,6 +537,7 @@ impl SettingsPage {
                             )
                             .child(
                                 button("workspace-confirm-cancel", Button::Quiet, true, window, cx)
+                                    .debug_selector(|| "workspace-confirm-cancel".into())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cancel_workspace_confirm(cx);
                                     }))
@@ -602,6 +640,7 @@ impl SettingsPage {
         };
         let mut row = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(unit(8.))
             .text_size(unit(13.))
@@ -690,7 +729,12 @@ impl SettingsPage {
                     .items_center()
                     .justify_between()
                     .gap(unit(12.0))
-                    .child(read_only_row("Store path", &store))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(unit(0.0))
+                            .child(read_only_row("Store path", &store)),
+                    )
                     .child(
                         button(
                             "settings-open-store",
@@ -720,12 +764,17 @@ impl SettingsPage {
             card = card.child(
                 div()
                     .flex()
+                    .w_full()
+                    .min_w(unit(0.0))
                     .items_center()
                     .justify_between()
                     .gap(unit(8.0))
                     .child(
                         div()
+                            .debug_selector(move || format!("settings-root-path-{index}"))
                             .flex_1()
+                            .min_w(unit(0.0))
+                            .truncate()
                             .font_family(layout::FONT_MONO)
                             .text_size(unit(11.0))
                             .text_color(colors::TEXT_2.to_hsla())
@@ -749,6 +798,8 @@ impl SettingsPage {
         card.child(
             div()
                 .flex()
+                .w_full()
+                .min_w(unit(0.0))
                 .items_center()
                 .gap(unit(8.0))
                 .child(text_field(
@@ -769,24 +820,29 @@ impl SettingsPage {
 
     fn render_editor_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut card = card("Editor").child(
-            div().flex().items_center().gap(unit(6.0)).children(
-                EditorPreset::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, preset)| {
-                        let active = self.model.editor_preset() == preset;
-                        chip(
-                            gpui::ElementId::named_usize("editor-preset", index),
-                            active,
-                            window,
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.choose_preset(preset, window, cx);
-                        }))
-                        .child(preset.label())
-                    }),
-            ),
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(unit(6.0))
+                .children(
+                    EditorPreset::ALL
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, preset)| {
+                            let active = self.model.editor_preset() == preset;
+                            chip(
+                                gpui::ElementId::named_usize("editor-preset", index),
+                                active,
+                                window,
+                                cx,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choose_preset(preset, window, cx);
+                            }))
+                            .child(preset.label())
+                        }),
+                ),
         );
         if self.model.editor_preset() == EditorPreset::Custom {
             card = card
@@ -854,14 +910,18 @@ impl SettingsPage {
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(unit(8.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(unit(0.0))
                         .text_size(unit(13.0))
                         .text_color(colors::TEXT_2.to_hsla())
                         .child("Reduce motion"),
                 )
                 .child(
                     crate::ui::components::switch("settings-reduce-motion".into(), on, window, cx)
+                        .flex_none()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_reduce_motion(cx);
                         })),
@@ -917,15 +977,20 @@ impl SettingsPage {
             .flex()
             .items_center()
             .justify_between()
+            .gap(unit(8.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w(unit(0.0))
+                    .truncate()
                     .text_size(unit(13.0))
                     .text_color(colors::TEXT_2.to_hsla())
                     .child(label),
             )
             .child(
-                crate::ui::components::switch(id, on, window, cx).on_click(cx.listener(
-                    move |this, _, _, cx| {
+                crate::ui::components::switch(id, on, window, cx)
+                    .flex_none()
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(page) = &target {
                             if page == &cx.entity() {
                                 this.toggle_github_tickets(cx);
@@ -935,8 +1000,7 @@ impl SettingsPage {
                         } else {
                             this.toggle_show_session_progress_in_sidebar(cx);
                         }
-                    },
-                )),
+                    })),
             )
     }
 
@@ -966,10 +1030,13 @@ impl SettingsPage {
 fn read_only_row(label: &'static str, value: &str) -> Div {
     div()
         .flex()
+        .w_full()
+        .min_w(unit(0.0))
         .items_center()
         .gap(unit(10.0))
         .child(
             div()
+                .flex_none()
                 .w(unit(90.0))
                 .text_size(unit(11.0))
                 .text_color(colors::TEXT_MUTED.to_hsla())
@@ -978,6 +1045,8 @@ fn read_only_row(label: &'static str, value: &str) -> Div {
         .child(
             div()
                 .flex_1()
+                .min_w(unit(0.0))
+                .truncate()
                 .text_size(unit(12.0))
                 .text_color(colors::TEXT_2.to_hsla())
                 .child(value.to_owned()),

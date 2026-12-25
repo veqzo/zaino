@@ -94,6 +94,7 @@ impl SessionTestHarness {
         Self::start_with_options(tmp, init, api, None, None, None).await
     }
 
+    #[cfg(unix)]
     async fn start_with_github_timers(
         tmp: TempDir,
         init: bool,

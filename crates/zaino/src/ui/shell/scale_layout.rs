@@ -4,6 +4,8 @@ use super::demo;
 use crate::ui::test_frames::DrawnBounds as _;
 use gpui::TestBackgroundExecutorExt as _;
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -108,6 +110,13 @@ struct Fixture {
 
 impl Fixture {
     fn new(app: &mut TestAppContext) -> anyhow::Result<Self> {
+        Self::with(app, |_| {})
+    }
+
+    fn with(
+        app: &mut TestAppContext,
+        configure: impl FnOnce(&Arc<MockDaemonClient>),
+    ) -> anyhow::Result<Self> {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -115,6 +124,7 @@ impl Fixture {
         );
         let client = Arc::new(MockDaemonClient::new());
         let (session, _) = runtime.block_on(demo::populate(&client))?;
+        configure(&client);
         client.set_suggestions(zaino_protocol::DirectoriesSuggestResult {
             directories: vec![zaino_protocol::SuggestedDirectory {
                 path: "/demo/zaino".into(),
@@ -204,6 +214,38 @@ impl Fixture {
                 .update(cx, |page, cx| page.set_ui_scale(scale, cx));
             cx.notify();
         });
+        self.settle();
+    }
+
+    fn scroll(&mut self, position: gpui::Point<gpui::Pixels>, delta: gpui::Point<gpui::Pixels>) {
+        self.view.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(delta),
+            ..Default::default()
+        });
+        self.settle();
+    }
+
+    fn open_right_panel(&mut self) {
+        self.shell.update(&mut self.view, |shell, cx| {
+            shell.open_effective_panel(cx);
+            cx.notify();
+        });
+        self.settle();
+    }
+
+    fn enter_long_workspace_path(&mut self, path: &str) {
+        let main = self.wait("main-panel");
+        let field = self.wait("settings-new-workspace");
+        let delta = main.center().y - field.top();
+        self.scroll(main.center(), point(px(0.0), delta));
+        let field = self.wait("settings-new-workspace");
+        self.view
+            .simulate_click(field.center(), gpui::Modifiers::default());
+        self.view.simulate_input(path);
+        self.settle();
+        self.view.simulate_keystrokes("enter");
+        self.wait("workspace-confirm-card");
         self.settle();
     }
 
@@ -343,6 +385,11 @@ fn inside(inner: Bounds<gpui::Pixels>, outer: Bounds<gpui::Pixels>) -> bool {
         && inner.bottom() <= outer.bottom() + tolerance
 }
 
+fn inside_horizontally(inner: Bounds<gpui::Pixels>, outer: Bounds<gpui::Pixels>) -> bool {
+    let tolerance = px(1.0);
+    inner.left() >= outer.left() - tolerance && inner.right() <= outer.right() + tolerance
+}
+
 fn window_bounds() -> Bounds<gpui::Pixels> {
     Bounds::new(
         point(px(0.0), px(0.0)),
@@ -412,6 +459,9 @@ fn keyboard_focus_scrolls_controls_into_view_at_150_percent(app: &mut TestAppCon
         fixture.check_focus_cycle(page);
     }
     fixture.set_scale(UiScale::Large);
+    fixture.check_focus_cycle(Page::Settings);
+    fixture.show(Page::Session);
+    fixture.open_right_panel();
     fixture.check_focus_cycle(Page::Settings);
 }
 
@@ -711,6 +761,216 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
         .simulate_click(directory.center(), gpui::Modifiers::default());
     fixture.settle();
     assert!(inside(fixture.wait("effective-suggestions"), content));
+}
+
+struct LongSettings {
+    fixture: Fixture,
+    managed_id: String,
+    workspace_path: String,
+    search_root: String,
+}
+
+fn fixture_with_long_settings(app: &mut TestAppContext) -> anyhow::Result<LongSettings> {
+    let workspace_path = format!(
+        "/work/{}checkout",
+        "long-workspace-directory-segment/".repeat(8)
+    );
+    let common_dir = format!(
+        "/work/{}.git",
+        "long-repository-directory-segment/".repeat(8)
+    );
+    let search_root = format!(
+        "/data/{}projects",
+        "long-search-root-directory-segment/".repeat(8)
+    );
+    let managed = Rc::new(RefCell::new(String::new()));
+    let managed_setup = Rc::clone(&managed);
+    let workspace_setup = workspace_path.clone();
+    let common_setup = common_dir.clone();
+    let git_dir = format!("{common_dir}/worktrees/wt-demo");
+    let search_root_setup = search_root.clone();
+    let fixture = Fixture::with(app, move |client| {
+        let workspace = client.add_managed_worktree("/work/root/wt-demo", "wt-demo", "feat/demo");
+        *managed_setup.borrow_mut() = workspace.id;
+        client.require_workspace_confirmation(workspace_setup, common_setup, git_dir);
+        if let Some(mut settings) = client.settings() {
+            settings.search_roots = vec![search_root_setup];
+            client.set_settings(settings);
+        }
+    })?;
+    Ok(LongSettings {
+        fixture,
+        managed_id: managed.borrow().clone(),
+        workspace_path,
+        search_root,
+    })
+}
+
+#[gpui::test]
+fn settings_fits_without_horizontal_scroll_at_150_percent(app: &mut TestAppContext) {
+    let mut setup = fixture_with_long_settings(app).unwrap();
+    let fixture = &mut setup.fixture;
+    fixture.show(Page::Settings);
+    fixture.enter_long_workspace_path(&setup.workspace_path);
+
+    let main = fixture.wait("main-panel");
+    let confirm = fixture.wait("workspace-confirm-card");
+    let path = fixture.wait("workspace-confirm-path");
+    assert!(
+        path.left() >= confirm.left() - px(1.0) && path.right() <= confirm.right() + px(1.0),
+        "long Workspace path leaves the confirm card: path {path:?}, card {confirm:?}"
+    );
+    let directories = fixture.wait("Directories");
+    let root = fixture.wait("settings-root-path-0");
+    assert!(
+        root.left() >= directories.left() - px(1.0)
+            && root.right() <= directories.right() + px(1.0),
+        "long search root {:?} leaves its card: {root:?}, card {directories:?}",
+        setup.search_root
+    );
+    let content = fixture.wait("scaled-page-content");
+    assert!(
+        content.left() >= main.left() - px(1.0) && content.right() <= main.right() + px(1.0),
+        "Settings needs horizontal scroll at 150 %: content {content:?}, main {main:?}"
+    );
+    let archive: &'static str = format!("settings-archive-{}", setup.managed_id).leak();
+    for selector in [
+        "settings-save",
+        "settings-restart",
+        "settings-add-workspace",
+        archive,
+        "settings-reduce-motion",
+        "settings-session-progress-sidebar",
+        "settings-github-tickets-0",
+        "workspace-confirm-path",
+        "workspace-confirm-common-dir",
+        "workspace-confirm-add",
+        "workspace-confirm-cancel",
+        "settings-root-path-0",
+    ] {
+        let bounds = fixture.wait(selector);
+        assert!(
+            inside_horizontally(bounds, main),
+            "{selector} is cut off at 150 %: {bounds:?} in {main:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn settings_scrolls_to_complete_right_edge_with_panel_open_at_150_percent(
+    app: &mut TestAppContext,
+) {
+    let mut setup = fixture_with_long_settings(app).unwrap();
+    let fixture = &mut setup.fixture;
+    fixture.show(Page::Session);
+    fixture.open_right_panel();
+    fixture.show(Page::Settings);
+    fixture.enter_long_workspace_path(&setup.workspace_path);
+
+    let main = fixture.wait("main-panel");
+    let content = fixture.wait("scaled-page-content");
+    assert!(
+        content.left() >= main.left() - px(1.0) && content.right() > main.right() + px(1.0),
+        "Settings should start at the left and scroll with the panel open: content {content:?}, main {main:?}"
+    );
+    for selector in ["workspace-confirm-add", "workspace-confirm-cancel"] {
+        let bounds = fixture.wait(selector);
+        assert!(
+            inside_horizontally(bounds, main),
+            "{selector} is cut off at the start: {bounds:?} in {main:?}"
+        );
+    }
+    fixture.scroll(
+        main.center(),
+        point(px(-4000.0), px(0.0)), // fixed-px: scroll distance
+    );
+    let content = fixture.wait("scaled-page-content");
+    assert!(
+        content.left() < main.left() - px(1.0),
+        "Settings did not scroll right: content {content:?}, main {main:?}"
+    );
+    assert!(
+        content.right() <= main.right() + px(1.0) && content.right() >= main.right() - px(1.0),
+        "scroll end does not show the complete right edge: content {content:?}, main {main:?}"
+    );
+    let archive: &'static str = format!("settings-archive-{}", setup.managed_id).leak();
+    for selector in [
+        "settings-save",
+        "settings-restart",
+        "settings-add-workspace",
+        archive,
+        "settings-reduce-motion",
+        "settings-session-progress-sidebar",
+        "settings-github-tickets-0",
+    ] {
+        let bounds = fixture.wait(selector);
+        assert!(
+            inside_horizontally(bounds, main),
+            "{selector} is not reachable at the scroll end: {bounds:?} in {main:?}"
+        );
+    }
+    let confirm = fixture.wait("workspace-confirm-card");
+    let path = fixture.wait("workspace-confirm-path");
+    assert!(
+        path.right() <= confirm.right() + px(1.0),
+        "long Workspace path leaves the confirm card: path {path:?}, card {confirm:?}"
+    );
+    assert!(
+        path.right() <= main.right() + px(1.0),
+        "long Workspace path is cut off at the scroll end: {path:?} in {main:?}"
+    );
+    let directories = fixture.wait("Directories");
+    let root = fixture.wait("settings-root-path-0");
+    assert!(
+        root.right() <= directories.right() + px(1.0),
+        "long search root leaves its card: {root:?}, card {directories:?}"
+    );
+    assert!(
+        root.right() <= main.right() + px(1.0),
+        "long search root is cut off at the scroll end: {root:?} in {main:?}"
+    );
+}
+
+#[gpui::test]
+fn a_page_change_after_a_scroll_starts_at_the_left_edge_at_150_percent(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).unwrap();
+    fixture.show(Page::Session);
+    fixture.open_right_panel();
+    fixture.show(Page::Settings);
+    let main = fixture.wait("main-panel");
+    fixture.scroll(
+        main.center(),
+        point(px(-4000.0), px(0.0)), // fixed-px: scroll distance
+    );
+    let content = fixture.wait("scaled-page-content");
+    assert!(
+        content.left() < main.left() - px(1.0),
+        "Settings did not scroll right: content {content:?}, main {main:?}"
+    );
+
+    fixture.show(Page::NewSession);
+    let main = fixture.wait("main-panel");
+    let content = fixture.wait("scaled-page-content");
+    assert!(
+        content.left() >= main.left() - px(1.0),
+        "New session opened with its left part cut off: content {content:?}, main {main:?}"
+    );
+    assert!(
+        content.right() > main.right() + px(1.0),
+        "New session should still scroll at this width: content {content:?}, main {main:?}"
+    );
+    let title = fixture.wait("new-session-title");
+    assert!(
+        title.left() >= main.left() - px(1.0),
+        "New session title starts cut off: {title:?} in {main:?}"
+    );
+
+    fixture.show(Page::Settings);
+    let content = fixture.wait("scaled-page-content");
+    assert!(
+        content.left() < main.left() - px(1.0),
+        "Settings forgot its own scroll position: content {content:?}, main {main:?}"
+    );
 }
 
 impl Fixture {

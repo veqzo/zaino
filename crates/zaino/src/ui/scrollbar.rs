@@ -75,6 +75,20 @@ pub(crate) fn scrolled(name: impl Into<SharedString>, area: Stateful<gpui::Div>)
     }
 }
 
+/// Adds scrollbars to a scrolling `div` whose position lives in `handle`.
+pub(crate) fn scrolled_with(
+    name: impl Into<SharedString>,
+    handle: ScrollHandle,
+    area: Stateful<gpui::Div>,
+) -> Scrollbars {
+    let child = area.track_scroll(&handle).into_any_element();
+    Scrollbars {
+        name: name.into(),
+        content: Content::Tracked(ScrollSource::Handle(handle), child),
+        right_gutter: false,
+    }
+}
+
 /// Adds scrollbars to an element that already tracks `source`.
 pub(crate) fn scrollbars_for(
     name: impl Into<SharedString>,

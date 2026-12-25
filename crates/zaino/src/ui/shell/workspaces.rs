@@ -51,6 +51,8 @@ pub(super) struct WorkspaceShell {
     underline_position: Option<Tween>,
     pub(super) path: Option<PathBuf>,
     loaded: bool,
+    #[cfg(all(test, debug_assertions))]
+    layout_load: Option<tokio::sync::oneshot::Receiver<()>>,
     pub(super) watch: Option<gpui::Task<()>>,
     pub(super) save: Option<tokio::task::JoinHandle<()>>,
     selection_menu: Option<(String, SelectionControl)>,
@@ -157,8 +159,14 @@ impl ZainoShell {
             ConnectionState::Connected { capabilities, .. } if capabilities.list_notifications
         );
         let mut lists = ListFeed::new(client.as_ref(), announces);
+        #[cfg(all(test, debug_assertions))]
+        let layout_load = self.workspace_shell.layout_load.take();
         self.workspace_shell.watch = Some(cx.spawn(async move |this, cx| {
             if load {
+                #[cfg(all(test, debug_assertions))]
+                if let Some(held) = layout_load {
+                    drop(held.await);
+                }
                 let restored = match path {
                     Some(path) => runtime.spawn_blocking(move || TabLayout::load(&path)).await,
                     None => Ok(Ok(TabLayout::default())),
@@ -252,6 +260,7 @@ impl ZainoShell {
                         }
                     }
                     shell.watch_selected_session(cx);
+                    shell.flush_deferred_session_events(cx);
                     shell.report_shown_sessions();
                     true
                 });

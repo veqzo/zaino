@@ -755,8 +755,14 @@ fn prompt_error(error: crate::daemon_client::DaemonClientError) -> String {
         crate::daemon_client::DaemonClientError::RequestTooLarge { size, limit, .. } => {
             format!("The message is too large ({size} bytes; the limit is {limit} bytes).")
         }
-        crate::daemon_client::DaemonClientError::Timeout { .. } => {
-            "Timed out waiting for a reply. The prompt may already be running. Check the Session before sending again.".to_owned()
+        crate::daemon_client::DaemonClientError::Timeout { operation } => {
+            match zaino_protocol::method_rule(&operation) {
+                Some(rule) => format!(
+                    "Timed out waiting for a reply. {}",
+                    rule.repeat.timeout_message()
+                ),
+                None => "Timed out waiting for a reply.".to_owned(),
+            }
         }
         crate::daemon_client::DaemonClientError::Transport { .. } => {
             "Connection lost before a reply arrived. The prompt may already be running. Check the Session before sending again.".to_owned()

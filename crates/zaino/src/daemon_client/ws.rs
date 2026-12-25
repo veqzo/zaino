@@ -69,20 +69,12 @@ use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
 use crate::stderr_tail::{MAX_STDOUT_PREFIX_BYTES, StderrTail, stdout_text_before_frame};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a WebSocket write may block before the connection closes.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to wait for the SSH stderr reader to drain after initialization fails.
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long to wait for buffered SSH stdout when initialization fails.
 const STDOUT_READ_TIMEOUT: Duration = Duration::from_millis(100);
-/// The Daemon ends a start at its own limit and then answers.
-const SESSION_CREATE_TIMEOUT: Duration =
-    zaino_protocol::SESSION_START_TIMEOUT.saturating_add(Duration::from_secs(15));
-/// The Daemon can resume an idle Session (initialize, load, restore selections)
-/// before submitting a prompt.
-const SESSION_PROMPT_TIMEOUT: Duration =
-    zaino_protocol::SESSION_RESUME_TIMEOUT.saturating_add(Duration::from_secs(15));
 const NOTIFICATION_CAPACITY: usize = 128;
 const SSH_BRIDGE_INIT_FAILED: &str = "SSH Bridge failed to initialize. Check SSH authentication and the host key. Interactive prompts are disabled.";
 const SSH_BRIDGE_HANDSHAKE_TIMEOUT: &str = "SSH Bridge handshake timed out before `initialize` completed. Interactive prompts are disabled.";
@@ -501,6 +493,11 @@ impl WsDaemonClient {
         P: Serialize + Sync,
         R: DeserializeOwned,
     {
+        let rule = zaino_protocol::method_rule(method).ok_or_else(|| {
+            DaemonClientError::UnknownMethod {
+                method: method.to_owned(),
+            }
+        })?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let params_val = match params {
             Some(p) => Some(serde_json::to_value(p)?),
@@ -531,15 +528,7 @@ impl WsDaemonClient {
                 detail: "WebSocket client loop is closed".to_owned(),
             })?;
 
-        let limit = match method {
-            // Archive can wait behind a running Workspace script (600 s limit).
-            zaino_protocol::METHOD_RTK_INSTALL | zaino_protocol::METHOD_WORKSPACE_ARCHIVE => {
-                Duration::from_secs(620)
-            }
-            METHOD_SESSION_CREATE => SESSION_CREATE_TIMEOUT,
-            METHOD_SESSION_PROMPT => SESSION_PROMPT_TIMEOUT,
-            _ => RPC_TIMEOUT,
-        };
+        let limit = rule.client_timeout();
         let value = if let Ok(reply) = tokio::time::timeout(limit, reply_rx).await {
             reply.map_err(|_| DaemonClientError::Transport {
                 detail: "WebSocket connection closed before RPC response".to_owned(),
@@ -1365,7 +1354,10 @@ mod start_limit_tests {
                 "closed before the write timeout: {elapsed:?}"
             );
             assert!(
-                elapsed < RPC_TIMEOUT,
+                elapsed
+                    < zaino_protocol::method_rule(zaino_protocol::METHOD_SESSION_PROMPT)
+                        .expect("prompt rule")
+                        .client_timeout(),
                 "the write timeout must be shorter than the RPC timeout: {elapsed:?}"
             );
             assert!(

@@ -21,6 +21,8 @@ pub(super) async fn handle_session_create(
     publishing: &tokio_util::sync::CancellationToken,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SessionCreateParams = parse_required_params(params)?;
+    let limit = zaino_protocol::daemon_timeout(zaino_protocol::METHOD_SESSION_CREATE)
+        .ok_or_else(|| JsonRpcError::domain_error("session.create has no Daemon time limit"))?;
     let stop = cancellation.child_token();
     let create = state.sessions.create(
         parsed,
@@ -32,7 +34,7 @@ pub(super) async fn handle_session_create(
     tokio::pin!(create);
     let session = tokio::select! {
         result = &mut create => result,
-        () = tokio::time::sleep(zaino_protocol::SESSION_START_TIMEOUT) => {
+        () = tokio::time::sleep(limit) => {
             // Wait for the start to stop its Harness and remove its files.
             stop.cancel();
             create.await.map_err(|error| match error {

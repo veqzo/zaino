@@ -3,17 +3,16 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use tokio_util::sync::CancellationToken;
 use zaino_config::{WorkspaceScripts, read_bounded};
-use zaino_protocol::{ScriptOutputEvent, WorkspaceScript};
+use zaino_protocol::{ScriptOutputEvent, WORKSPACE_SCRIPT_TIMEOUT, WorkspaceScript};
 
 use crate::git::ChildGuard;
 use crate::wake::{ExitBackoff, on_cancel};
 
-const SCRIPT_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
@@ -112,7 +111,7 @@ pub(crate) fn run_script(
     stream(stderr, sender, |text| ScriptOutputEvent::Stderr { text })?;
     emit(ScriptOutputEvent::Started);
 
-    let deadline = Instant::now() + SCRIPT_TIMEOUT;
+    let deadline = Instant::now() + WORKSPACE_SCRIPT_TIMEOUT;
     let mut open_pipes = 2;
     let mut backoff = ExitBackoff::default();
     loop {
@@ -120,7 +119,8 @@ pub(crate) fn run_script(
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(
             !remaining.is_zero(),
-            "Workspace script timed out after 600 seconds"
+            "Workspace script timed out after {} seconds",
+            WORKSPACE_SCRIPT_TIMEOUT.as_secs()
         );
         let delay = if open_pipes == 0 {
             if let Some(status) = child.try_wait()? {

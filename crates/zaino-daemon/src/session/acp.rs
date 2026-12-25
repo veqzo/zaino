@@ -191,12 +191,21 @@ struct AcpResponse {
 /// Every request owns one handle. Rejecting it or forwarding it to the Session
 /// consumes the handle, so each reply is sent at most once.
 #[derive(Debug)]
+#[must_use = "consume the reply handle with answer, cancel or error"]
 pub(crate) struct AcpReply {
     id: Value,
     outbound: mpsc::UnboundedSender<String>,
 }
 
 impl AcpReply {
+    #[cfg(test)]
+    pub(crate) fn test_reply(id: i64, outbound: mpsc::UnboundedSender<String>) -> Self {
+        Self {
+            id: json!(id),
+            outbound,
+        }
+    }
+
     fn send(self, payload: &Value) -> Result<(), AcpError> {
         let text =
             serde_json::to_string(payload).map_err(|err| AcpError::Write(err.to_string()))?;
@@ -214,13 +223,18 @@ impl AcpReply {
         }))
     }
 
-    /// Sends the Client's decision for `session/request_permission`.
-    pub(crate) fn permission_selected(self, option_id: Option<&str>) -> Result<(), AcpError> {
+    /// Sends the Client's chosen option for `session/request_permission`.
+    pub(crate) fn answer(self, option_id: &str) -> Result<(), AcpError> {
+        self.outcome(&json!({"outcome": "selected", "optionId": option_id}))
+    }
+
+    /// Sends the `cancelled` outcome for `session/request_permission`.
+    pub(crate) fn cancel(self) -> Result<(), AcpError> {
+        self.outcome(&json!({"outcome": "cancelled"}))
+    }
+
+    fn outcome(self, outcome: &Value) -> Result<(), AcpError> {
         let id = self.id.clone();
-        let outcome = match option_id {
-            Some(option_id) => json!({"outcome": "selected", "optionId": option_id}),
-            None => json!({"outcome": "cancelled"}),
-        };
         self.send(&json!({
             "jsonrpc": "2.0",
             "id": id,

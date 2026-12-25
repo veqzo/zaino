@@ -395,7 +395,7 @@ mod tests {
 
     use super::*;
     use crate::session::store::SYNCS;
-    use crate::session::{ActiveTurn, record_and_emit, set_state};
+    use crate::session::{ActiveTurn, PendingPermissions, record_and_emit, set_state};
 
     /// A Session in a turn, as far as its writes need one.
     fn record(dir: &std::path::Path) -> anyhow::Result<SessionRecord> {
@@ -420,7 +420,7 @@ mod tests {
             history: History::new_session(),
             writes: Writes::default(),
             active_turn: Some(ActiveTurn::default()),
-            pending_permissions: std::collections::HashMap::new(),
+            pending_permissions: PendingPermissions::default(),
             acp: None,
             relay: None,
             config_options: std::collections::HashMap::new(),

@@ -568,32 +568,12 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     "permission_allow_deny" => {
                         send_update(&mut stdout, &session_id, "requesting permission")?;
                         let perm_id = 9001;
-                        send_json(
+                        send_permission_request(
                             &mut stdout,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": perm_id,
-                                "method": "session/request_permission",
-                                "params": {
-                                    "sessionId": session_id,
-                                    "toolCall": {
-                                        "toolCallId": "tc-1",
-                                        "title": "Run shell command"
-                                    },
-                                    "options": [
-                                        {
-                                            "optionId": "allow_once",
-                                            "name": "Allow once",
-                                            "kind": "allow_once"
-                                        },
-                                        {
-                                            "optionId": "reject_once",
-                                            "name": "Deny",
-                                            "kind": "reject_once"
-                                        }
-                                    ]
-                                }
-                            }),
+                            &session_id,
+                            perm_id,
+                            "tc-1",
+                            "Run shell command",
                         )?;
 
                         let decision = wait_for_permission_reply(&rx, perm_id);
@@ -607,6 +587,40 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                             )?;
                             "end_turn"
                         }
+                    }
+                    "permission_answer" => {
+                        send_update(&mut stdout, &session_id, "requesting permission")?;
+                        let perm_id = 9001;
+                        send_permission_request(
+                            &mut stdout,
+                            &session_id,
+                            perm_id,
+                            "tc-1",
+                            "Run shell command",
+                        )?;
+                        let (decision, replies, order) =
+                            wait_for_permission_and_cancel(&rx, perm_id);
+                        send_update(
+                            &mut stdout,
+                            &session_id,
+                            &format!("permission:{decision} replies:{replies} order:{order}"),
+                        )?;
+                        if decision == "cancelled" {
+                            "cancelled"
+                        } else {
+                            "end_turn"
+                        }
+                    }
+                    "permission_then_end_turn" | "permission_then_fail_turn" => {
+                        send_update(&mut stdout, &session_id, "requesting permission")?;
+                        send_permission_request(
+                            &mut stdout,
+                            &session_id,
+                            9001,
+                            "tc-1",
+                            "Run shell command",
+                        )?;
+                        "end_turn"
                     }
                     "flood" => {
                         for idx in 1..=1000 {
@@ -667,16 +681,34 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     }
                 };
 
-                send_json(
-                    &mut stdout,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "stopReason": stop_reason
-                        }
-                    }),
-                )?;
+                if scenario == "permission_then_fail_turn" {
+                    send_json(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32603, "message": "turn failed"}
+                        }),
+                    )?;
+                } else {
+                    send_json(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "stopReason": stop_reason
+                            }
+                        }),
+                    )?;
+                }
+                if matches!(
+                    scenario.as_str(),
+                    "permission_then_end_turn" | "permission_then_fail_turn"
+                ) {
+                    let decision = wait_for_permission_reply(&rx, 9001);
+                    send_update(&mut stdout, &session_id, &format!("permission:{decision}"))?;
+                }
                 if scenario == "permission_after_turn" {
                     send_json(
                         &mut stdout,
@@ -922,24 +954,126 @@ fn wait_or_cancel(rx: &mpsc::Receiver<Option<Value>>, duration: Duration) -> boo
     }
 }
 
-fn wait_for_permission_reply(rx: &mpsc::Receiver<Option<Value>>, expected_id: i64) -> String {
+fn send_permission_request(
+    stdout: &mut impl std::io::Write,
+    session_id: &str,
+    request_id: i64,
+    tool_call_id: &str,
+    title: &str,
+) -> std::io::Result<()> {
+    send_json(
+        stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "toolCall": {
+                    "toolCallId": tool_call_id,
+                    "title": title
+                },
+                "options": [
+                    {
+                        "optionId": "allow_once",
+                        "name": "Allow once",
+                        "kind": "allow_once"
+                    },
+                    {
+                        "optionId": "reject_once",
+                        "name": "Deny",
+                        "kind": "reject_once"
+                    }
+                ]
+            }
+        }),
+    )
+}
+
+fn permission_outcome(msg: &Value, expected_id: i64) -> Option<String> {
+    if msg.get("id").and_then(Value::as_i64) != Some(expected_id) {
+        return None;
+    }
+    let outcome = msg.get("result").and_then(|r| r.get("outcome"));
+    if let Some(option_id) = outcome
+        .and_then(|o| o.get("optionId"))
+        .and_then(Value::as_str)
+    {
+        return Some(option_id.to_owned());
+    }
+    Some(
+        outcome
+            .and_then(|o| o.get("outcome"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned(),
+    )
+}
+
+#[expect(clippy::disallowed_methods, reason = "Fake agent process timing")]
+fn wait_for_permission_and_cancel(
+    rx: &mpsc::Receiver<Option<Value>>,
+    expected_id: i64,
+) -> (String, usize, &'static str) {
+    let mut decision = None;
+    let mut replies = 0_usize;
+    let mut cancelled = false;
+    let mut first = None;
     while let Ok(Some(msg)) = rx.recv() {
         if msg.get("method").and_then(Value::as_str) == Some("session/cancel") {
-            return "cancelled".to_owned();
-        }
-        if msg.get("id").and_then(Value::as_i64) == Some(expected_id) {
-            let outcome = msg.get("result").and_then(|r| r.get("outcome"));
-            if let Some(option_id) = outcome
-                .and_then(|o| o.get("optionId"))
-                .and_then(Value::as_str)
-            {
-                return option_id.to_owned();
+            cancelled = true;
+            if first.is_none() {
+                first = Some("cancel_before_permission");
             }
-            return outcome
-                .and_then(|o| o.get("outcome"))
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned();
+            if decision.is_some() {
+                break;
+            }
+            continue;
+        }
+        if let Some(outcome) = permission_outcome(&msg, expected_id) {
+            replies += 1;
+            if decision.is_none() {
+                decision = Some(outcome);
+                if first.is_none() {
+                    first = Some("permission_before_cancel");
+                }
+            }
+            if cancelled {
+                break;
+            }
+        }
+    }
+    // Give a duplicate answer a chance to arrive after both messages.
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        match rx.recv_timeout(remaining) {
+            Ok(Some(msg)) => {
+                if permission_outcome(&msg, expected_id).is_some() {
+                    replies += 1;
+                }
+            }
+            Ok(None)
+            | Err(mpsc::RecvTimeoutError::Disconnected | mpsc::RecvTimeoutError::Timeout) => {
+                break;
+            }
+        }
+    }
+    let order = if cancelled && decision.is_some() {
+        first.unwrap_or("unknown")
+    } else {
+        "missing"
+    };
+    (
+        decision.unwrap_or_else(|| "disconnected".to_owned()),
+        replies,
+        order,
+    )
+}
+
+fn wait_for_permission_reply(rx: &mpsc::Receiver<Option<Value>>, expected_id: i64) -> String {
+    while let Ok(Some(msg)) = rx.recv() {
+        if let Some(outcome) = permission_outcome(&msg, expected_id) {
+            return outcome;
         }
     }
     "disconnected".to_owned()

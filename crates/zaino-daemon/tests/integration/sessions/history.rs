@@ -222,6 +222,10 @@ async fn damaged_meta_affects_only_its_session_and_stays_unchanged() -> anyhow::
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test moves a meta file to model a read error"
+)]
 async fn damaged_meta_read_error_has_the_same_result() -> anyhow::Result<()> {
     let (daemon, ids) = finished_sessions(2).await?;
     let (damaged, whole) = (ids[1].as_str(), ids[0].as_str());
@@ -284,6 +288,10 @@ async fn damaged_last_line_with_a_newline_is_not_torn() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test moves a log file to model a read error"
+)]
 async fn a_read_error_is_returned_and_is_not_damage() -> anyhow::Result<()> {
     let (daemon, ids) = finished_sessions(1).await?;
     let id = ids[0].as_str();

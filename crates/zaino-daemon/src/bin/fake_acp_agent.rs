@@ -47,6 +47,10 @@ fn record_launch() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Saves a synthetic refreshed login like the native CLI does: it writes a new
 /// file and renames it over the path, which replaces a symlink at that path.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Fake agent models the native CLI saving a login over the path"
+)]
 fn replace_login() -> std::io::Result<()> {
     let dir = std::env::args_os()
         .skip_while(|arg| arg != "--gemini-dir")
@@ -860,6 +864,10 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
 }
 
 /// Spawns a detached background grandchild and records its PID for a containment test.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Fake agent publishes the background child PID through a temporary file"
+)]
 fn spawn_background_child(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
     use std::process::{Command, Stdio};
 

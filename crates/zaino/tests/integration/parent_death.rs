@@ -249,6 +249,10 @@ fn child_pids(parent: u32) -> Vec<u32> {
         .collect()
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Test publishes the ready marker through a temporary file"
+)]
 fn write_ready(path: &Path, daemon_pid: u32) -> std::io::Result<()> {
     let part = path.with_extension("part");
     let mut file = std::fs::File::create(&part)?;

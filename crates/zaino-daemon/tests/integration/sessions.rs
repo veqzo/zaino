@@ -540,6 +540,10 @@ async fn subscription_replays_launch_config_after_files_change() -> anyhow::Resu
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test moves a Session config folder"
+)]
 async fn agy_session_isolates_role_config_and_removes_it_on_archive() -> anyhow::Result<()> {
     let (harness, mut ws, mut params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
     let home = harness.tmp.path();

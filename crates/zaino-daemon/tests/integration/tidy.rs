@@ -18,7 +18,7 @@ const DEPENDENCY_DIRECTIONS: [(&str, &[&str]); 5] = [
     ("zaino-protocol", &[]),
     ("zaino-config", &[]),
     ("zaino-harness", &["zaino-config"]),
-    ("zaino", &["zaino-protocol"]),
+    ("zaino", &["zaino-protocol", "zaino-config"]),
     (
         "zaino-daemon",
         &["zaino-protocol", "zaino-config", "zaino-harness"],
@@ -776,6 +776,31 @@ fn clippy_forbids_unbounded_lines_accept_and_ctrl_c() -> anyhow::Result<()> {
         "std::io::BufRead::lines",
         "tokio::net::TcpListener::accept",
         "tokio::signal::ctrl_c",
+    ] {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.get("path").and_then(Value::as_str) == Some(path))
+            .with_context(|| format!("clippy.toml must disallow {path}"))?;
+        let reason = entry.get("reason").and_then(Value::as_str).unwrap_or("");
+        assert!(
+            !reason.is_empty(),
+            "clippy.toml entry for {path} needs a reason"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn clippy_forbids_raw_file_replacement() -> anyhow::Result<()> {
+    let clippy: Value = toml::from_str(&fs::read_to_string(workspace_root().join("clippy.toml"))?)?;
+    let entries = clippy["disallowed-methods"]
+        .as_array()
+        .context("clippy.toml disallowed-methods")?;
+    for path in [
+        "tempfile::NamedTempFile::persist",
+        "tempfile::TempPath::persist",
+        "std::fs::rename",
+        "tokio::fs::rename",
     ] {
         let entry = entries
             .iter()

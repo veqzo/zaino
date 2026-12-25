@@ -3,12 +3,13 @@
 //! Daemon-persisted values go through `settings.get` / `settings.update`; editor and motion
 //! preferences stay on this device in a small JSON file outside the Store.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zaino_config::{FilePermissions, RetryClock, write_bytes_atomic_replacing};
 use zaino_protocol::{
     DaemonStatusResult, SettingsGetResult, SettingsUpdateParams, SyncStatusResult, WorkspaceDto,
 };
@@ -179,63 +180,24 @@ pub(crate) fn load_client_json<T: Default + serde::de::DeserializeOwned>(
     }
 }
 
-/// Creates a new private temporary settings file next to `path` with a random name.
-///
-/// The `create_new` flag refuses every existing entry, including a symbolic link, so a
-/// competing writer can never share or remove this write's temporary file.
-fn create_temporary_settings_file(
-    path: &Path,
-) -> Result<(PathBuf, std::fs::File), ClientSettingsError> {
-    const ATTEMPTS: usize = 32;
-    const NONCE_BYTES: usize = 8;
-    const HEX: &[u8; 16] = b"0123456789abcdef";
+struct ClientClock;
 
-    let file_name = path.file_name().ok_or_else(|| ClientSettingsError::Write {
-        path: path.to_path_buf(),
-        source: std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "settings path has no file name",
-        ),
-    })?;
-    let mut attempt = 0;
-    loop {
-        let mut nonce = [0u8; NONCE_BYTES];
-        getrandom::fill(&mut nonce).map_err(|source| ClientSettingsError::Write {
-            path: path.to_path_buf(),
-            source: source.into(),
-        })?;
-        let mut suffix = String::with_capacity(1 + NONCE_BYTES * 2 + 4);
-        suffix.push('.');
-        for byte in nonce {
-            suffix.push(HEX[(byte >> 4) as usize] as char);
-            suffix.push(HEX[(byte & 0x0f) as usize] as char);
-        }
-        suffix.push_str(".tmp");
-        let mut temporary_name = std::ffi::OsString::from(file_name);
-        temporary_name.push(suffix);
-        let temporary = path.with_file_name(temporary_name);
+impl RetryClock for ClientClock {
+    fn sleep(&self, duration: Duration) {
+        sleep_without_blocking_async_worker(duration);
+    }
+}
 
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+/// Sleeps for `duration`. On the Client's multi-thread runtime, hands the worker's
+/// tasks to another thread before blocking, so retries do not stall async work.
+fn sleep_without_blocking_async_worker(duration: Duration) {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| std::thread::sleep(duration));
         }
-        match options.open(&temporary) {
-            Ok(file) => return Ok((temporary, file)),
-            Err(source)
-                if source.kind() == std::io::ErrorKind::AlreadyExists && attempt + 1 < ATTEMPTS =>
-            {
-                attempt += 1;
-            }
-            Err(source) => {
-                return Err(ClientSettingsError::Write {
-                    path: temporary,
-                    source,
-                });
-            }
-        }
+        _ => std::thread::sleep(duration),
     }
 }
 
@@ -250,36 +212,16 @@ pub(crate) fn save_client_json<T: Serialize>(
         })?;
     }
     let raw = serde_json::to_string_pretty(value).map_err(ClientSettingsError::Serialize)?;
-    let (temporary, mut file) = create_temporary_settings_file(path)?;
-    if let Err(source) = file
-        .write_all(raw.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
-        drop(file);
-        drop(std::fs::remove_file(&temporary));
-        return Err(ClientSettingsError::Write {
-            path: temporary,
-            source,
-        });
-    }
-    drop(file);
-    let mut attempt = 0;
-    loop {
-        match std::fs::rename(&temporary, path) {
-            Ok(()) => return Ok(()),
-            Err(source) if source.kind() == std::io::ErrorKind::PermissionDenied && attempt < 2 => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(source) => {
-                drop(std::fs::remove_file(&temporary));
-                return Err(ClientSettingsError::Write {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
-        }
-    }
+    write_bytes_atomic_replacing(
+        path,
+        raw.as_bytes(),
+        FilePermissions::UserOnly,
+        &ClientClock,
+    )
+    .map_err(|source| ClientSettingsError::Write {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Resolves the per-device Client settings path.
@@ -899,10 +841,11 @@ mod tests {
     };
 
     use super::{
-        CLIENT_SETTINGS_FILE, ClientSettings, EditorPreset, SettingsViewModel,
+        CLIENT_SETTINGS_FILE, ClientClock, ClientSettings, EditorPreset, SettingsViewModel,
         client_settings_path_for,
     };
     use crate::daemon_client::MockDaemonClient;
+    use zaino_config::RetryClock as _;
 
     fn daemon_status() -> DaemonStatusResult {
         DaemonStatusResult {
@@ -1466,6 +1409,36 @@ mod tests {
                 std::ffi::OsString::from("foreign.txt"),
             ]
         );
+    }
+
+    #[test]
+    fn settings_replace_wait_does_not_block_async_worker() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_in_task = Arc::clone(&finished);
+        let overlapped = runtime.block_on(async move {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                if started_tx.send(()).is_err() {
+                    return;
+                }
+                ClientClock.sleep(std::time::Duration::from_millis(300));
+                finished_in_task.store(true, Ordering::Release);
+            });
+            started_rx.await.expect("waiter signals start");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let overlapped = !finished.load(Ordering::Acquire);
+            task.await.expect("wait task finishes");
+            overlapped
+        });
+        assert!(overlapped, "the retry wait must let other async tasks run");
     }
 
     #[test]

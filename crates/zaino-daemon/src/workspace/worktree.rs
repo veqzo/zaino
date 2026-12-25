@@ -303,6 +303,10 @@ impl WorkspaceManager {
     /// Removes the checkout in steps that a later call can continue: record the
     /// removal, rename the checkout, drop the Git entry, delete the files. No file
     /// is deleted while Git still lists the worktree.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Archive stages the worktree folder with a directory rename"
+    )]
     pub(crate) fn remove_worktree(
         &self,
         programs: &ProgramTable,
@@ -419,6 +423,10 @@ impl WorkspaceManager {
 
     /// After a stop between the rename and the Git step, no file is deleted yet.
     /// Put the checkout back, so that every check of the archive applies again.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Archive recovery moves the worktree folder back"
+    )]
     fn restore_interrupted_removal(
         &self,
         programs: &ProgramTable,
@@ -1542,6 +1550,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Test simulates an interrupted worktree archive"
+    )]
     fn remove_worktree_and_restore_match_git_entry_by_folder_identity() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1628,6 +1640,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Test simulates an interrupted worktree archive"
+    )]
     fn remove_worktree_and_restore_preserve_direct_symlink_checkout() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 

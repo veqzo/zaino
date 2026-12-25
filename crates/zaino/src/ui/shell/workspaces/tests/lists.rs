@@ -161,3 +161,37 @@ async fn an_announced_change_reaches_an_open_palette(app: &mut TestAppContext) {
     fixture.wait_calls(5);
     assert!(fixture.view.drawn_bounds("palette-item-0").is_some());
 }
+
+#[gpui::test]
+async fn a_missing_folder_marks_the_workspace_row(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app, true).await.unwrap();
+    let id = fixture.workspace_id.clone();
+    let note: &'static str = format!("workspace-missing-{id}").leak();
+    let row: &'static str = format!("workspace-{id}").leak();
+    fixture.settle();
+    assert!(fixture.view.drawn_bounds(note).is_none());
+
+    fixture.client.set_workspace_missing(&id, true);
+    fixture
+        .client
+        .emit_notification(DaemonNotification::ListsChanged);
+    fixture.settle();
+    assert!(fixture.view.drawn_bounds(note).is_some(), "no note");
+
+    let center = fixture.view.drawn_bounds(row).unwrap().center();
+    fixture
+        .view
+        .simulate_mouse_move(center, None, gpui::Modifiers::default());
+    fixture.run(1);
+    assert!(
+        fixture.view.drawn_bounds("tooltip-/work/project").is_some(),
+        "no tooltip with the full path"
+    );
+
+    fixture.client.set_workspace_missing(&id, false);
+    fixture
+        .client
+        .emit_notification(DaemonNotification::ListsChanged);
+    fixture.settle();
+    assert!(fixture.view.drawn_bounds(note).is_none(), "the note stays");
+}

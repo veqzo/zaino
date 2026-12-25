@@ -975,6 +975,9 @@ pub struct WorkspaceDto {
     /// Whether this Workspace is a worktree managed by the Daemon under its Workspace root.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub managed_worktree: bool,
+    /// Whether the folder at `path` is gone or no longer holds the registered repository.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
 }
 
 /// Parameters for `workspace.add`.

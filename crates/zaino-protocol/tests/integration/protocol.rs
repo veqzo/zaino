@@ -232,3 +232,30 @@ fn permission_requested_deserializes_legacy_events_and_policy_files() {
         serde_json::from_value(encoded).expect("roundtrip permission_requested");
     assert_eq!(roundtrip, with_policies);
 }
+
+/// The Workspace fields of a Client that does not know `missing`.
+#[derive(serde::Deserialize)]
+struct OldWorkspace {
+    id: String,
+}
+
+#[test]
+fn workspace_missing_is_optional_for_old_peers() -> Result<(), serde_json::Error> {
+    // An older Daemon sends no field.
+    let old = serde_json::json!({
+        "id": "ws-1", "path": "/repo", "name": "repo", "created_at_ms": 1
+    });
+    let workspace: zaino_protocol::WorkspaceDto = serde_json::from_value(old.clone())?;
+    assert!(!workspace.missing);
+    assert_eq!(serde_json::to_value(&workspace)?, old);
+
+    // An older Client ignores the field of a newer Daemon.
+    let missing = zaino_protocol::WorkspaceDto {
+        missing: true,
+        ..workspace
+    };
+    let wire = serde_json::to_value(&missing)?;
+    assert_eq!(wire["missing"], true);
+    assert_eq!(serde_json::from_value::<OldWorkspace>(wire)?.id, "ws-1");
+    Ok(())
+}

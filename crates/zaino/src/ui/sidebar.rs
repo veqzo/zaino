@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext as _, Bounds, Context, Div, Entity, EntityId, FocusHandle,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render,
@@ -349,7 +350,8 @@ impl Sidebar {
             let rotation = -std::f32::consts::FRAC_PI_2 * (1.0 - progress);
             let mut group = div().mb(unit(8.0));
             let shell = self.shell.clone();
-            let header = div()
+            let note_selector = format!("workspace-missing-{id}");
+            let mut header = div()
                 .id(SharedString::from(format!("workspace-{id}")))
                 .debug_selector(|| format!("workspace-{id}"))
                 .keyboard_control()
@@ -406,16 +408,34 @@ impl Sidebar {
                                 .truncate()
                                 .text_size(unit(13.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .when(workspace.missing, |name| {
+                                    name.text_color(colors::TEXT_MUTED.to_hsla())
+                                })
                                 .child(workspace.name.clone()),
                         )
-                        .children(workspace.branch.as_ref().map(|branch| {
+                        .children(workspace.missing.then(|| {
                             div()
+                                .debug_selector(move || note_selector.clone())
                                 .truncate()
                                 .text_size(unit(10.0))
-                                .font_family(self.fonts.mono.clone())
                                 .text_color(colors::TEXT_MUTED.to_hsla())
-                                .child(branch.clone())
-                        })),
+                                .child("Folder not found")
+                        }))
+                        // The last branch of a missing folder says nothing.
+                        .children(
+                            workspace
+                                .branch
+                                .as_ref()
+                                .filter(|_| !workspace.missing)
+                                .map(|branch| {
+                                    div()
+                                        .truncate()
+                                        .text_size(unit(10.0))
+                                        .font_family(self.fonts.mono.clone())
+                                        .text_color(colors::TEXT_MUTED.to_hsla())
+                                        .child(branch.clone())
+                                }),
+                        ),
                 )
                 .children(tag.map(|tag| {
                     let tag_selector = format!("workspace-tag-{id}-{tag}");
@@ -439,6 +459,9 @@ impl Sidebar {
                                 ))),
                         ),
                 );
+            if workspace.missing {
+                header = header.tooltip(sync_tooltip(SharedString::from(workspace.path.clone())));
+            }
             group = group.child(header);
             if !collapsed || progress > 0.0 {
                 let mut content_height = 0.0_f32;

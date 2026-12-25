@@ -36,7 +36,7 @@ pub use jsonrpc::{
     JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES, METHOD_NOT_FOUND, METHOD_REQUEST_CANCEL,
     MatchingWorkspaceRef, NOT_INITIALIZED, PARSE_ERROR, RequestId, SESSION_START_TIMEOUT,
     SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE, SyncConflictErrorData, SyncRemoteUnreachableErrorData,
-    WorkspaceAddErrorData,
+    WS_PING_INTERVAL, WS_READ_TIMEOUT, WorkspaceAddErrorData,
 };
 pub use lineup::{
     LineupActivateParams, LineupAssignmentDto, LineupDto, LineupListResult, METHOD_LINEUP_ACTIVATE,

@@ -212,16 +212,19 @@ pub(crate) fn save_client_json<T: Serialize>(
         })?;
     }
     let raw = serde_json::to_string_pretty(value).map_err(ClientSettingsError::Serialize)?;
-    write_bytes_atomic_replacing(
-        path,
-        raw.as_bytes(),
-        FilePermissions::UserOnly,
-        &ClientClock,
+    // Unix needs `0600`. On Windows the user folder already protects the file, and
+    // `UserOnly` would start ACL tools for each save on the calling thread.
+    let permissions = if cfg!(windows) {
+        FilePermissions::Default
+    } else {
+        FilePermissions::UserOnly
+    };
+    write_bytes_atomic_replacing(path, raw.as_bytes(), permissions, &ClientClock).map_err(
+        |source| ClientSettingsError::Write {
+            path: path.to_path_buf(),
+            source,
+        },
     )
-    .map_err(|source| ClientSettingsError::Write {
-        path: path.to_path_buf(),
-        source,
-    })
 }
 
 /// Resolves the per-device Client settings path.

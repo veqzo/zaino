@@ -80,10 +80,16 @@ impl Snapshots {
                 .overflow
                 .as_ref()
                 .context("missing overflow directory")?;
+            // The temporary folder is private. `UserOnly` would start ACL tools on Windows.
+            let permissions = if cfg!(windows) {
+                FilePermissions::Default
+            } else {
+                FilePermissions::UserOnly
+            };
             write_bytes_atomic_replacing(
                 &dir.path().join(workspace.to_string()),
                 &serde_json::to_vec(&stats)?,
-                FilePermissions::UserOnly,
+                permissions,
             )?;
         }
         Ok(())

@@ -166,6 +166,68 @@ fn hook_preview_shows_event_and_matcher() -> anyhow::Result<()> {
 }
 
 #[test]
+fn agy_hook_preview_shows_event_and_tool_and_keeps_id() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    write_file(
+        &tmp.path().join(".zaino"),
+        "hooks/check.toml",
+        b"harnesses = ['agy']\nevent = 'PreToolUse'\ntool = 'shell'\ncommand = 'echo ok'\n",
+    )?;
+    let output = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .arg("generate")
+        .output()?;
+    let preview = stderr_text(&output);
+    assert!(output.status.success(), "{preview}");
+    assert!(!preview.contains("Incomplete preview"), "{preview}");
+    let record = fs::read_to_string(tmp.path().join("data/command-approvals.json"))?;
+    let mut record: Value = serde_json::from_str(&record)?;
+    let entry: zaino_protocol::PendingApproval =
+        serde_json::from_value(record["pending"][0].take())?;
+    let shown: Value = serde_json::from_str(&entry.new)?;
+    assert_eq!(shown["event"], "PreToolUse");
+    assert_eq!(shown["matcher"], "shell");
+    assert!(entry.has_complete_preview());
+    #[cfg(unix)]
+    assert_eq!(
+        entry.id,
+        zaino_config::sha256_hex(
+            br#"["native-command-v1","agy","check",["",null],"echo ok",[],null,null,[]]"#
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn agy_hook_preview_escapes_hidden_characters_in_matcher() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    write_file(
+        &tmp.path().join(".zaino"),
+        "hooks/check.toml",
+        br#"
+harnesses = ["agy"]
+event = "PreToolUse"
+matcher = "run\u202e\n\u001bcommand"
+command = "echo ok"
+"#,
+    )?;
+    let output = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .arg("generate")
+        .output()?;
+    let preview = stderr_text(&output);
+    assert!(output.status.success(), "{preview}");
+    let record = fs::read_to_string(tmp.path().join("data/command-approvals.json"))?;
+    let pending = &serde_json::from_str::<Value>(&record)?["pending"][0];
+    let text = pending["new"].as_str().unwrap_or_default();
+    assert!(!text.contains(['\n', '\u{202e}', '\x1b']), "{text}");
+    assert!(text.contains(r"\u{202e}"), "{text}");
+    assert!(text.contains(r"\u001b"), "{text}");
+    assert!(text.contains(r"\n"), "{text}");
+    Ok(())
+}
+
+#[test]
 fn approval_uses_command_templates_across_local_secret_changes() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let store = tmp.path().join(".zaino");

@@ -429,6 +429,7 @@ struct NativeCommand {
     harness: Harness,
     name: String,
     hook: Option<(String, Option<String>)>,
+    hook_display: Option<(Option<String>, Option<String>)>,
     guarded_setting: bool,
     value: Value,
 }
@@ -438,9 +439,15 @@ impl NativeCommand {
         let kind = if self.guarded_setting {
             CommandKind::GuardedSetting
         } else if let Some((event, matcher)) = &self.hook {
+            let (display_event, display_matcher) = self
+                .hook_display
+                .as_ref()
+                .map_or((None, None), |(e, m)| (e.as_deref(), m.as_deref()));
             CommandKind::Hook {
                 event,
                 matcher: matcher.as_deref(),
+                display_event,
+                display_matcher,
                 script_hash: None,
             }
         } else {
@@ -512,17 +519,28 @@ fn read_native_commands(paths: &DaemonPaths) -> Result<Vec<NativeCommand>, Gener
                 || entry.value.get("command").and_then(Value::as_str).is_some()
                 || entry.value.get("url").and_then(Value::as_str).is_some()
             {
-                let hook = match entry.kind {
-                    CommandKind::Hook { event, matcher, .. } => {
-                        Some((event.to_owned(), matcher.map(str::to_owned)))
-                    }
-                    CommandKind::McpServer | CommandKind::GuardedSetting => None,
+                let (hook, hook_display) = match entry.kind {
+                    CommandKind::Hook {
+                        event,
+                        matcher,
+                        display_event,
+                        display_matcher,
+                        ..
+                    } => (
+                        Some((event.to_owned(), matcher.map(str::to_owned))),
+                        Some((
+                            display_event.map(str::to_owned),
+                            display_matcher.map(str::to_owned),
+                        )),
+                    ),
+                    CommandKind::McpServer | CommandKind::GuardedSetting => (None, None),
                 };
                 commands.push(NativeCommand {
                     path: path.clone(),
                     harness: entry.harness,
                     name: entry.name.to_owned(),
                     hook,
+                    hook_display,
                     guarded_setting,
                     value: entry.value.clone(),
                 });
@@ -563,6 +581,8 @@ struct NormalizedEntry<'a> {
     harness: Harness,
     name: &'a str,
     hook: Option<(&'a str, Option<&'a str>)>,
+    /// Display-only event and matcher override; excluded from `id()` and `matches()`.
+    hook_display: Option<(Option<&'a str>, Option<&'a str>)>,
     command: Option<&'a str>,
     args: &'a [Value],
     url: Option<&'a str>,
@@ -577,14 +597,21 @@ impl<'a> From<&PlannedCommand<'a>> for NormalizedEntry<'a> {
     fn from(entry: &PlannedCommand<'a>) -> Self {
         let value = entry.value;
         let url = value.get("url").and_then(Value::as_str);
-        let (hook, guarded_setting, script_hash) = match entry.kind {
-            CommandKind::McpServer => (None, false, None),
-            CommandKind::GuardedSetting => (None, true, None),
+        let (hook, hook_display, guarded_setting, script_hash) = match entry.kind {
+            CommandKind::McpServer => (None, None, false, None),
+            CommandKind::GuardedSetting => (None, None, true, None),
             CommandKind::Hook {
                 event,
                 matcher,
+                display_event,
+                display_matcher,
                 script_hash,
-            } => (Some((event, matcher)), false, script_hash),
+            } => (
+                Some((event, matcher)),
+                Some((display_event, display_matcher)),
+                false,
+                script_hash,
+            ),
         };
         Self {
             harness: entry.harness,
@@ -594,6 +621,7 @@ impl<'a> From<&PlannedCommand<'a>> for NormalizedEntry<'a> {
                 entry.name
             },
             hook,
+            hook_display,
             command: value.get("command").and_then(Value::as_str),
             args: value.get("args").map_or(&[], array),
             url,
@@ -713,8 +741,12 @@ impl NormalizedEntry<'_> {
         }
         // The event and matcher decide when a hook runs.
         if let Some((event, matcher)) = self.hook {
-            fields.insert("event", json!(redact(event)));
-            if let Some(matcher) = matcher {
+            let shown_event = self.hook_display.and_then(|(e, _)| e).unwrap_or(event);
+            if !shown_event.is_empty() {
+                fields.insert("event", json!(redact(shown_event)));
+            }
+            let shown_matcher = self.hook_display.and_then(|(_, m)| m).or(matcher);
+            if let Some(matcher) = shown_matcher {
                 fields.insert("matcher", json!(redact(matcher)));
             }
         }
@@ -810,4 +842,68 @@ fn url_preview(url: &str) -> String {
 
 fn approval_text(text: &str) -> String {
     zaino_harness::visible_approval_spaces(&escape_terminal_text(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_display_event_escapes_hidden_chars_omits_empty_and_keeps_id() {
+        let harness = Harness::ALL
+            .into_iter()
+            .find(|h| !h.hooks_are_anonymous())
+            .expect("named-hook harness");
+        let value = json!({"command": "echo ok"});
+        let base = PlannedCommand {
+            harness,
+            store_path: "hooks/check.toml",
+            name: "check",
+            kind: CommandKind::Hook {
+                event: "",
+                matcher: None,
+                display_event: None,
+                display_matcher: None,
+                script_hash: None,
+            },
+            value: &value,
+        };
+        let with_display = PlannedCommand {
+            harness,
+            store_path: "hooks/check.toml",
+            name: "check",
+            kind: CommandKind::Hook {
+                event: "",
+                matcher: None,
+                display_event: Some("Pre\u{202e}\n\u{001b}ToolUse"),
+                display_matcher: Some("sh\u{202e}ell"),
+                script_hash: None,
+            },
+            value: &value,
+        };
+        let secrets = SecretMap::new();
+        let base_entry = NormalizedEntry::from(&base);
+        let display_entry = NormalizedEntry::from(&with_display);
+        assert_eq!(base_entry.id(), display_entry.id());
+
+        let base_pending = base_entry.pending(&base, base_entry.id(), &secrets, None, false);
+        let base_shown: Value = serde_json::from_str(&base_pending.new).expect("valid json");
+        assert!(base_shown.get("event").is_none(), "{}", base_pending.new);
+        assert!(base_shown.get("matcher").is_none(), "{}", base_pending.new);
+
+        let display_pending =
+            display_entry.pending(&with_display, display_entry.id(), &secrets, None, false);
+        assert!(!display_pending.new.contains(['\n', '\u{202e}', '\x1b']));
+        assert!(display_pending.new.contains(r"\u{202e}"));
+        assert!(
+            display_pending.new.contains(r"\u001b"),
+            "{}",
+            display_pending.new
+        );
+        assert!(
+            display_pending.new.contains(r"\n"),
+            "{}",
+            display_pending.new
+        );
+    }
 }

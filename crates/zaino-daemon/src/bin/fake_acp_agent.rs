@@ -243,6 +243,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         .nth(1)
         .or_else(|| std::env::var("ZAINO_FAKE_ACP_SCENARIO").ok())
         .unwrap_or_else(|| "echo".to_owned());
+    let ignore_stdin_eof = args.iter().any(|arg| arg == "--ignore-stdin-eof");
     let (tx, rx) = mpsc::channel::<Option<Value>>();
 
     std::thread::spawn(move || {
@@ -259,6 +260,12 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     }
                 }
                 Err(_) => break,
+            }
+        }
+        if ignore_stdin_eof {
+            // Hold the channel open so the agent keeps running without an owner.
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
             }
         }
         drop(tx.send(None));

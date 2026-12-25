@@ -6,6 +6,7 @@ mod handshake;
 mod head_watcher;
 mod orchestration;
 mod order;
+mod signals;
 mod watcher;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -704,17 +705,12 @@ pub fn run_serve(paths: DaemonPaths, bind_addr: SocketAddr) -> Result<(), Server
         #[cfg(unix)]
         watch_parent_pipe(shutdown.clone());
 
-        tokio::select! {
-            () = shutdown.cancelled() => {}
-            ctrl_c = tokio::signal::ctrl_c() => {
-                if let Err(err) = ctrl_c {
-                    tracing::warn!(?err, "failed to listen for ctrl_c");
-                }
-                shutdown.cancel();
-            }
-        }
-
-        handle.wait().await
+        let signal_task = tokio::spawn(signals::shutdown_signal(shutdown.clone()));
+        shutdown.cancelled().await;
+        let result = handle.wait().await;
+        signal_task.abort();
+        drop(signal_task.await);
+        result
     })
 }
 

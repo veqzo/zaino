@@ -3300,6 +3300,46 @@ async fn old_list_snapshot_keeps_a_live_request_active(app: &mut TestAppContext)
 }
 
 #[gpui::test]
+async fn old_list_snapshot_with_following_progress_keeps_live_request_active(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait(format!("session-{}", fixture.session_id).leak());
+    let old = fixture
+        .runtime
+        .block_on(crate::model::workspaces::WorkspaceSnapshot::fetch(
+            fixture.client.as_ref(),
+            &crate::model::workspaces::DaemonId(None),
+        ))
+        .unwrap();
+    fixture.open_session();
+    fixture.emit(1, permission_request());
+    fixture.emit(
+        2,
+        SessionEventKind::StateChanged {
+            state: SessionStateKind::NeedsYou,
+            reason: Some("permission_requested".into()),
+            error: None,
+        },
+    );
+    fixture.wait("session-allow-1");
+    fixture.root_shell.update(&mut fixture.view, |shell, _| {
+        shell.workspace_shell.model.apply(old);
+    });
+    fixture.emit(
+        3,
+        SessionEventKind::ProgressChanged {
+            progress: zaino_protocol::SessionProgress::default(),
+        },
+    );
+    fixture.view.run_until_parked_with_frame();
+    assert!(
+        fixture.view.drawn_bounds("session-allow-1").is_some(),
+        "an older list snapshot plus a progress event expired the live request"
+    );
+}
+
+#[gpui::test]
 async fn replayed_request_in_an_idle_session_expires_without_a_toast(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     record(&fixture, 1, permission_request());

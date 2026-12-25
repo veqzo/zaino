@@ -441,6 +441,7 @@ pub(crate) struct SessionManager {
     ticket_bindings_changed: tokio::sync::Notify,
     result_ready: Arc<tokio::sync::Notify>,
     next_session_seq: AtomicU64,
+    perm_epoch: String,
     next_perm_seq: AtomicU64,
     next_turn_seq: AtomicU64,
     load_state: watch::Sender<LoadState>,
@@ -619,6 +620,10 @@ impl SessionManager {
         workspaces: Arc<WorkspaceManager>,
         usage: Arc<crate::usage::UsageManager>,
     ) -> Result<Self, std::io::Error> {
+        use base64::Engine as _;
+        let mut epoch_bytes = [0u8; 16];
+        getrandom::fill(&mut epoch_bytes).map_err(std::io::Error::other)?;
+        let perm_epoch = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(epoch_bytes);
         Ok(Self {
             endpoint,
             sessions: RwLock::new(BTreeMap::new()),
@@ -636,6 +641,7 @@ impl SessionManager {
             ticket_bindings_changed: tokio::sync::Notify::new(),
             result_ready: Arc::default(),
             next_session_seq: AtomicU64::new(1),
+            perm_epoch,
             next_perm_seq: AtomicU64::new(1),
             next_turn_seq: AtomicU64::new(1),
             load_state: watch::channel(LoadState::Loading).0,
@@ -1627,7 +1633,11 @@ impl SessionManager {
                 });
             };
             match params.option_id {
-                Some(explicit) => Some(explicit),
+                Some(explicit) => pending
+                    .options
+                    .iter()
+                    .any(|option| option.option_id == explicit)
+                    .then_some(explicit),
                 None => pick_permission_option(&pending.options, params.decision),
             }
         };
@@ -2202,7 +2212,8 @@ impl SessionManager {
                         in_turn,
                     } => {
                         let perm_seq = manager.next_perm_seq.fetch_add(1, Ordering::Relaxed);
-                        let request_id = format!("perm-{session_id}-{perm_seq}");
+                        let request_id =
+                            format!("perm-{session_id}-{}-{perm_seq}", manager.perm_epoch);
                         let mut guard = entry.record.lock().await;
                         if guard.dto.archived
                             || !guard

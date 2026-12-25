@@ -331,6 +331,11 @@ fn plan_hooks(
         let event_name = agy_hook_event_name(hook.event);
         let approval_matcher = match (&hook.matcher, hook.event) {
             (_, HookEvent::SessionStart | HookEvent::SessionEnd) => None,
+            // The Session matcher adds only the ACP names of the same edit tools,
+            // so one approval covers both generate and agy Sessions.
+            (Some(HookMatcher::Tool(tool)), HookEvent::PreToolUse | HookEvent::PostToolUse) => {
+                hook_matcher(*tool)
+            }
             (Some(HookMatcher::Raw(raw)), HookEvent::PreToolUse | HookEvent::PostToolUse)
                 if !raw.is_empty() =>
             {

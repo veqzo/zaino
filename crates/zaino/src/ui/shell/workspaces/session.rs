@@ -11,6 +11,7 @@ use gpui::{
 use zaino_protocol::{
     PermissionDecision, PermissionOptionDto, SessionArchiveParams, SessionDto,
     SessionEventEnvelope, SessionEventKind, SessionPermissionParams, SessionSubscribeParams,
+    permission_text,
 };
 
 mod composer;
@@ -78,6 +79,11 @@ pub(super) fn permission_params(
         decision: button.decision,
         option_id: Some(option.option_id.clone()),
     })
+}
+
+/// Shows agent text in a place that has one line.
+pub(super) fn one_line(text: &str) -> String {
+    permission_text(text).replace('\n', "\\n")
 }
 
 pub(super) fn motion_enabled(window: &gpui::Window, cx: &gpui::App) -> bool {
@@ -353,7 +359,7 @@ impl ZainoShell {
                 _ => None,
             };
             if let Some(message) = message {
-                let title = super::session_title(session);
+                let title = one_line(&super::session_title(session));
                 self.show_toast(format!("{title} {message}"), false, cx);
             }
         }
@@ -1125,7 +1131,7 @@ impl ZainoShell {
                                     div()
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .truncate()
-                                        .child(tool.title.clone()),
+                                        .child(tool.title.replace('\n', "\\n")),
                                 )
                                 .when_some(subtitle, |el, subtitle| {
                                     el.child(

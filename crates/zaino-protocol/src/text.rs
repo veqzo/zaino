@@ -60,6 +60,41 @@ pub fn escape_terminal_text(value: &str) -> String {
     out
 }
 
+/// Makes agent text of a permission request safe to show.
+///
+/// Applies [`escape_terminal_text`] to each line, keeps real line breaks, and marks a
+/// run of eight or more spaces so that it cannot move text out of view.
+#[must_use]
+pub fn permission_text(value: &str) -> String {
+    value
+        .split('\n')
+        .map(|line| {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            mark_space_runs(&escape_terminal_text(line))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn mark_space_runs(line: &str) -> String {
+    const LONG_RUN: usize = 8;
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find(' ') {
+        let tail = &rest[start..];
+        let count = tail.len() - tail.trim_start_matches(' ').len();
+        out.push_str(&rest[..start]);
+        if count >= LONG_RUN {
+            out.extend([r"\x20{", &count.to_string(), "}"]);
+        } else {
+            out.push_str(&tail[..count]);
+        }
+        rest = &tail[count..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn is_segment_separator(character: char) -> bool {
     matches!(character, '/' | '\\') || character.is_whitespace()
 }
@@ -284,7 +319,23 @@ fn is_combining_mark(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::escape_terminal_text;
+    use super::{escape_terminal_text, permission_text};
+
+    #[test]
+    fn permission_text_shows_hidden_characters_and_keeps_real_line_breaks() {
+        assert_eq!(
+            permission_text("RED \u{202e} gnp.exe\n\u{1b}[2J a\u{200b}b\r\nnext"),
+            "RED \\u{202e} gnp.exe\n\\u{1b}[2J a\\u{200b}b\nnext"
+        );
+        assert_eq!(
+            permission_text(&format!("ls{}rm", " ".repeat(200))),
+            r"ls\x20{200}rm"
+        );
+        // Nearest safe values: indentation and normal text in any script stay as they are.
+        let safe =
+            "if true; then\n    echo Gr\u{f6}\u{df}e \u{65e5}\u{672c} \u{645}\u{631} \u{1f600}\nfi";
+        assert_eq!(permission_text(safe), safe);
+    }
 
     #[test]
     fn progress_labels_strip_controls_and_cap_unicode_characters() {

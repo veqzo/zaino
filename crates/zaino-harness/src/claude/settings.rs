@@ -245,6 +245,8 @@ pub(crate) fn visit_native_guards<'a>(
                     kind: CommandKind::Hook {
                         event,
                         matcher: group["matcher"].as_str(),
+                        display_event: None,
+                        display_matcher: None,
                         script_hash: None,
                     },
                     value: handler,

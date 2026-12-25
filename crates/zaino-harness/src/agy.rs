@@ -335,6 +335,8 @@ fn plan_hooks(
             kind: CommandKind::Hook {
                 event: "",
                 matcher: None,
+                display_event: Some(agy_hook_event_name(hook.event)),
+                display_matcher: agy_hook_display_matcher(hook.event, hook.matcher.as_ref()),
                 script_hash: expanded_res.script_hash.as_deref(),
             },
             value: &agy_hook_handler(expanded_res.template, ctx.platform, hook.timeout),
@@ -439,6 +441,28 @@ fn agy_hook_handler(
         handler.insert("timeout".to_owned(), Value::from(timeout));
     }
     Value::Object(handler)
+}
+
+fn agy_hook_event_name(event: HookEvent) -> &'static str {
+    match event {
+        HookEvent::SessionStart => "SessionStart",
+        HookEvent::SessionEnd => "Stop",
+        HookEvent::PreToolUse => "PreToolUse",
+        HookEvent::PostToolUse => "PostToolUse",
+    }
+}
+
+fn agy_hook_display_matcher(event: HookEvent, matcher: Option<&HookMatcher>) -> Option<&str> {
+    if matches!(event, HookEvent::SessionStart | HookEvent::SessionEnd) {
+        return None;
+    }
+    match matcher {
+        Some(HookMatcher::Tool(HookTool::Shell)) => Some("shell"),
+        Some(HookMatcher::Tool(HookTool::Edit)) => Some("edit"),
+        Some(HookMatcher::Tool(HookTool::Subagent)) => Some("subagent"),
+        Some(HookMatcher::Raw(raw)) => (!raw.is_empty()).then_some(raw.as_str()),
+        None => Some("*"),
+    }
 }
 
 fn translate_agy_matcher(
@@ -1045,7 +1069,7 @@ pub(crate) fn visit_native_guards<'a>(
         return;
     }
     for (name, spec) in crate::plan::json_entries(value) {
-        for (_, groups) in crate::plan::json_entries(spec) {
+        for (event, groups) in crate::plan::json_entries(spec) {
             for group in groups.as_array().into_iter().flatten() {
                 for handler in
                     std::iter::once(group).chain(group["hooks"].as_array().into_iter().flatten())
@@ -1057,6 +1081,8 @@ pub(crate) fn visit_native_guards<'a>(
                         kind: CommandKind::Hook {
                             event: "",
                             matcher: None,
+                            display_event: (!event.is_empty()).then_some(event),
+                            display_matcher: group["matcher"].as_str().filter(|m| !m.is_empty()),
                             script_hash: None,
                         },
                         value: handler,

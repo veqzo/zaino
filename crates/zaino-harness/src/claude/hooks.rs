@@ -89,6 +89,8 @@ pub(super) fn plan_claude_hooks(
             kind: CommandKind::Hook {
                 event: event_name,
                 matcher: approval_matcher,
+                display_event: None,
+                display_matcher: None,
                 script_hash: expanded_res.script_hash.as_deref(),
             },
             value: &claude_hook_handler(expanded_res.template, hook.timeout),

@@ -577,10 +577,11 @@ fn lineup_rows_keep_the_harness_name_readable_at_150_percent(app: &mut TestAppCo
     );
 }
 
-fn check_page_focus_cycle(app: &mut TestAppContext, page: Page) {
-    let mut fixture = Fixture::new(app).unwrap();
+fn check_page_focus_cycle(app: &mut TestAppContext, page: Page) -> anyhow::Result<()> {
+    let mut fixture = Fixture::new(app)?;
     fixture.set_scale(UiScale::Largest);
     fixture.check_focus_cycle(page);
+    Ok(())
 }
 
 #[test]
@@ -592,42 +593,42 @@ fn every_page_has_a_focus_cycle_test() {
 
 #[gpui::test]
 fn keyboard_focus_scrolls_session_controls_into_view_at_150_percent(app: &mut TestAppContext) {
-    check_page_focus_cycle(app, Page::Session);
+    check_page_focus_cycle(app, Page::Session).unwrap();
 }
 
 #[gpui::test]
 fn keyboard_focus_scrolls_new_session_controls_into_view_at_150_percent(app: &mut TestAppContext) {
-    check_page_focus_cycle(app, Page::NewSession);
+    check_page_focus_cycle(app, Page::NewSession).unwrap();
 }
 
 #[gpui::test]
 fn keyboard_focus_scrolls_lineups_controls_into_view_at_150_percent(app: &mut TestAppContext) {
-    check_page_focus_cycle(app, Page::Lineups);
+    check_page_focus_cycle(app, Page::Lineups).unwrap();
 }
 
 #[gpui::test]
 fn keyboard_focus_scrolls_agent_config_controls_into_view_at_150_percent(app: &mut TestAppContext) {
-    check_page_focus_cycle(app, Page::AgentConfig);
+    check_page_focus_cycle(app, Page::AgentConfig).unwrap();
 }
 
 #[gpui::test]
 fn keyboard_focus_scrolls_effective_controls_into_view_at_150_percent(app: &mut TestAppContext) {
-    check_page_focus_cycle(app, Page::Effective);
+    check_page_focus_cycle(app, Page::Effective).unwrap();
 }
 
 #[gpui::test]
 fn keyboard_focus_scrolls_settings_controls_into_view_at_150_percent(app: &mut TestAppContext) {
-    check_page_focus_cycle(app, Page::Settings);
+    check_page_focus_cycle(app, Page::Settings).unwrap();
 }
 
 #[gpui::test]
 fn keyboard_focus_scrolls_packages_controls_into_view_at_150_percent(app: &mut TestAppContext) {
-    check_page_focus_cycle(app, Page::Packages);
+    check_page_focus_cycle(app, Page::Packages).unwrap();
 }
 
 #[gpui::test]
 fn keyboard_focus_scrolls_diff_controls_into_view_at_150_percent(app: &mut TestAppContext) {
-    check_page_focus_cycle(app, Page::Diff);
+    check_page_focus_cycle(app, Page::Diff).unwrap();
 }
 
 #[gpui::test]

@@ -209,7 +209,11 @@ async fn rate_limited_read_clears_windows_and_pauses_both_endpoints() -> anyhow:
             private.as_str(),
             &[("Retry-After", "2")],
         ),
-        Some(("429 Too Many Requests", private.as_str(), &[])),
+        Some((
+            "429 Too Many Requests",
+            private.as_str(),
+            &[("Retry-After", "2")],
+        )),
     )
     .await?;
     let usage = wait_for_usage(&mut ws, "claude", |entry| entry["status"] == "unknown").await?;

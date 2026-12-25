@@ -612,6 +612,99 @@ async fn rate_limit_retry_after_pauses_both_endpoints_until_deadline() -> anyhow
 }
 
 #[tokio::test]
+async fn account_rate_limit_pauses_both_endpoints_and_keeps_usage_windows() -> anyhow::Result<()> {
+    tokio::time::pause();
+    let mut server = FakeServer::start().await?;
+    server.reply("/api/oauth/usage", Reply::ok_usage(42.5));
+    server.reply(
+        "/api/oauth/profile",
+        Reply::new(
+            "200 OK",
+            &[],
+            r#"{"account":{"email":"synthetic@example.com"}}"#,
+        ),
+    );
+    server.push(
+        "/api/oauth/profile",
+        Reply::new(
+            "429 Too Many Requests",
+            &[("Retry-After", "7")],
+            format!("private reply body {TOKEN}"),
+        ),
+    );
+    let mut fixture = PollerFixture::start(&server)?;
+
+    let (usage, profile) = next_pass(&mut server).await.context("first pass")?;
+    let started = usage.at;
+    assert_eq!(profile.at, started);
+    wait_published(&mut fixture.notifications).await?;
+
+    let snapshot = fixture.manager.get().await;
+    let entry = snapshot
+        .harnesses
+        .get(http_harness_id())
+        .context("missing usage snapshot")?;
+    assert_eq!(entry.status, UsageStatus::Available);
+    assert_eq!(entry.windows.len(), 1);
+    assert_eq!(entry.windows[0].used_percent, Some(42.5));
+
+    write_token(&fixture.manager.paths, TOKEN_2)?;
+    fixture.reconnect();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_no_request(&mut server).await?;
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (usage, profile) = next_pass(&mut server)
+        .await
+        .context("after account Retry-After")?;
+    assert_waited(usage.at.duration_since(started), Duration::from_secs(7));
+    assert_waited(profile.at.duration_since(started), Duration::from_secs(7));
+    assert_eq!(usage.token.as_deref(), Some(TOKEN_2));
+    assert_eq!(profile.token.as_deref(), Some(TOKEN_2));
+    wait_published(&mut fixture.notifications).await?;
+
+    fixture.finish(&server).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn account_rate_limit_without_header_backs_off() -> anyhow::Result<()> {
+    tokio::time::pause();
+    let mut server = FakeServer::start().await?;
+    server.reply("/api/oauth/usage", Reply::ok_usage(10.0));
+    server.reply(
+        "/api/oauth/profile",
+        Reply::new(
+            "200 OK",
+            &[],
+            r#"{"account":{"email":"synthetic@example.com"}}"#,
+        ),
+    );
+    server.push(
+        "/api/oauth/profile",
+        Reply::new("429 Too Many Requests", &[], ""),
+    );
+    let mut fixture = PollerFixture::start(&server)?;
+
+    let (usage, _) = next_pass(&mut server).await.context("first pass")?;
+    let started = usage.at;
+    wait_published(&mut fixture.notifications).await?;
+
+    tokio::time::sleep(Duration::from_secs(299)).await;
+    assert_no_request(&mut server).await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (usage, profile) = next_pass(&mut server)
+        .await
+        .context("after account backoff")?;
+    assert_waited(usage.at.duration_since(started), Duration::from_secs(300));
+    assert_waited(profile.at.duration_since(started), Duration::from_secs(300));
+    wait_published(&mut fixture.notifications).await?;
+
+    fixture.finish(&server).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn retry_after_seconds_is_capped_at_one_hour() -> anyhow::Result<()> {
     tokio::time::pause();
     let mut server = FakeServer::start().await?;

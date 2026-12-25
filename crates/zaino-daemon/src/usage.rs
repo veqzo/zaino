@@ -11,7 +11,7 @@ use reqwest::header::{AUTHORIZATION, HeaderValue, RETRY_AFTER};
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -47,6 +47,42 @@ enum Fetch<T> {
     RateLimited(Option<Duration>),
     Refused,
     Failed,
+}
+
+#[derive(Default)]
+struct Backoff {
+    strikes: usize,
+}
+
+impl Backoff {
+    fn record(&mut self, retry_after: Option<Duration>, now: Instant) -> Instant {
+        self.strikes = self.strikes.saturating_add(1).min(RATE_LIMIT_WAITS.len());
+        let wait = retry_after.map_or(RATE_LIMIT_WAITS[self.strikes - 1], |wait| {
+            wait.min(MAX_RATE_LIMIT_WAIT)
+        });
+        now + wait
+    }
+
+    fn reset(&mut self) {
+        self.strikes = 0;
+    }
+}
+
+fn apply_account_outcome(
+    outcome: &Fetch<()>,
+    backoff: &mut Backoff,
+    rate_limited_until: &mut Option<Instant>,
+    next_read: &mut Option<Instant>,
+) {
+    match outcome {
+        Fetch::RateLimited(retry_after) => {
+            let deadline = backoff.record(*retry_after, Instant::now());
+            *rate_limited_until =
+                Some(rate_limited_until.map_or(deadline, |current| current.max(deadline)));
+            *next_read = *rate_limited_until;
+        }
+        Fetch::Read(()) | Fetch::Refused | Fetch::Failed => {}
+    }
 }
 
 pub(crate) struct UsageManager {
@@ -149,9 +185,11 @@ impl UsageManager {
                     .unwrap_or(reader.base_url);
                 let interval = Duration::from_secs(seconds);
                 let mut account_tasks = JoinSet::new();
+                let (account_tx, mut account_rx) = mpsc::unbounded_channel::<Fetch<()>>();
                 let mut demand = usage.demand.subscribe();
                 let mut next_read: Option<Instant> = None;
-                let mut strikes: usize = 0;
+                let mut rate_limited_until: Option<Instant> = None;
+                let mut backoff = Backoff::default();
                 let mut refused: Option<([u8; 32], u32)> = None;
                 loop {
                     // Without a Client or a running turn there is no timer and no read.
@@ -159,11 +197,42 @@ impl UsageManager {
                         () = shutdown.cancelled() => break,
                         () = demanded(&mut demand, true) => {}
                     }
+                    while let Ok(outcome) = account_rx.try_recv() {
+                        apply_account_outcome(
+                            &outcome,
+                            &mut backoff,
+                            &mut rate_limited_until,
+                            &mut next_read,
+                        );
+                    }
                     if let Some(at) = next_read {
                         tokio::select! {
+                            biased;
                             () = shutdown.cancelled() => break,
+                            outcome = account_rx.recv() => {
+                                if let Some(outcome) = outcome {
+                                    apply_account_outcome(
+                                        &outcome,
+                                        &mut backoff,
+                                        &mut rate_limited_until,
+                                        &mut next_read,
+                                    );
+                                }
+                                continue;
+                            }
                             () = demanded(&mut demand, false) => continue,
                             () = tokio::time::sleep_until(at) => {}
+                        }
+                        while let Ok(outcome) = account_rx.try_recv() {
+                            apply_account_outcome(
+                                &outcome,
+                                &mut backoff,
+                                &mut rate_limited_until,
+                                &mut next_read,
+                            );
+                        }
+                        if next_read.is_some_and(|at| Instant::now() < at) {
+                            continue;
                         }
                     }
                     let revision = usage.revision(harness).await;
@@ -179,6 +248,7 @@ impl UsageManager {
                                 .publish_windows(harness, Vec::new(), None, revision)
                                 .await;
                         }
+                        rate_limited_until = None;
                         next_read = Some(Instant::now() + interval);
                         continue;
                     };
@@ -190,6 +260,7 @@ impl UsageManager {
                     if refused.is_some_and(|(_, count)| count >= REFUSAL_LIMIT) {
                         account_tasks.abort_all();
                         // Any 401 or 403 stop ends only after the token changes.
+                        rate_limited_until = None;
                         next_read = Some(Instant::now() + interval);
                         continue;
                     }
@@ -203,20 +274,28 @@ impl UsageManager {
                         let account_usage = Arc::clone(&usage);
                         let account_shutdown = shutdown.clone();
                         let account_auth = auth.clone();
+                        let account_outcome = account_tx.clone();
                         account_tasks.spawn(async move {
-                            let account = tokio::select! {
+                            let outcome = tokio::select! {
                                 () = account_shutdown.cancelled() => return,
-                                account = account_usage.read_account_with_auth(
+                                outcome = account_usage.read_account_with_auth(
                                     account_reader,
                                     &account_base,
                                     account_auth,
-                                ) => account,
+                                ) => outcome,
                             };
-                            if let Fetch::Read(account) = account {
-                                account_usage
-                                    .publish_account(harness, account, token_digest, revision)
-                                    .await;
-                            }
+                            let result = match outcome {
+                                Fetch::Read(account) => {
+                                    account_usage
+                                        .publish_account(harness, account, token_digest, revision)
+                                        .await;
+                                    Fetch::Read(())
+                                }
+                                Fetch::RateLimited(wait) => Fetch::RateLimited(wait),
+                                Fetch::Refused => Fetch::Refused,
+                                Fetch::Failed => Fetch::Failed,
+                            };
+                            drop(account_outcome.send(result));
                         });
                     }
 
@@ -225,18 +304,17 @@ impl UsageManager {
                         result = usage.read_http_with_auth(reader, base_url, auth) => result,
                     };
                     let now = Instant::now();
-                    let (windows, delay) = match result {
+                    let (windows, next) = match result {
                         Fetch::Read(windows) => {
-                            strikes = 0;
+                            backoff.reset();
+                            rate_limited_until = None;
                             refused = None;
-                            (windows, interval)
+                            (windows, now + interval)
                         }
                         Fetch::RateLimited(retry_after) => {
-                            strikes = strikes.saturating_add(1).min(RATE_LIMIT_WAITS.len());
-                            let delay = retry_after.map_or(RATE_LIMIT_WAITS[strikes - 1], |wait| {
-                                wait.min(MAX_RATE_LIMIT_WAIT)
-                            });
-                            (Vec::new(), delay)
+                            let deadline = backoff.record(retry_after, now);
+                            rate_limited_until = Some(deadline);
+                            (Vec::new(), deadline)
                         }
                         Fetch::Refused => {
                             let count = match refused {
@@ -246,14 +324,18 @@ impl UsageManager {
                                 _ => 1,
                             };
                             refused = Some((token_digest, count));
-                            (Vec::new(), interval)
+                            rate_limited_until = None;
+                            (Vec::new(), now + interval)
                         }
-                        Fetch::Failed => (Vec::new(), interval),
+                        Fetch::Failed => {
+                            rate_limited_until = None;
+                            (Vec::new(), now + interval)
+                        }
                     };
                     usage
                         .publish_windows(harness, windows, Some(token_digest), revision)
                         .await;
-                    next_read = Some(now + delay);
+                    next_read = Some(next);
                 }
             });
         }

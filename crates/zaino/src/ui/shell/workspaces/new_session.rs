@@ -8,12 +8,29 @@ use crate::ui::text_input::text_field;
 use gpui::prelude::FluentBuilder as _;
 use zaino_protocol::{HarnessKind, LineupDto};
 
+/// Inputs of the New session page that determine a start.
+///
+/// The prompt is not here: it is the message, not an input of the Session start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StartInputs {
+    daemon: crate::model::workspaces::DaemonId,
+    daemon_machine: Option<String>,
+    workspace: String,
+    lineup: String,
+    role: String,
+    harness: String,
+    model: String,
+    default_model: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct Draft {
     prompt: String,
     prompt_focus: Option<gpui::FocusHandle>,
     starting: bool,
     outcome: Option<Result<(), String>>,
+    /// Inputs that the shown start error belongs to.
+    error_inputs: Option<StartInputs>,
     visible: bool,
     pack: pack::Preview,
     role: String,
@@ -29,16 +46,24 @@ pub(super) struct Draft {
 }
 
 impl Draft {
-    /// Drops a successful start notice when the page opens again.
+    /// Drops a successful start notice when the page opens again or the prompt changes.
     pub(super) fn dismiss_started_notice(&mut self) {
         if matches!(self.outcome, Some(Ok(()))) {
             self.outcome = None;
         }
     }
 
-    /// Drops old status text when the developer edits the form.
+    /// Drops old status text when the developer changes an input of the start.
     pub(super) fn clear_status(&mut self) {
         self.outcome = None;
+        self.error_inputs = None;
+    }
+
+    /// Drops a start error when the inputs differ from the ones it belongs to.
+    fn inputs_changed(&mut self, inputs: Option<&StartInputs>) {
+        if matches!(self.outcome, Some(Err(_))) && self.error_inputs.as_ref() != inputs {
+            self.clear_status();
+        }
     }
 
     /// Tracks page visibility so returning to the page clears only the success notice.
@@ -151,11 +176,42 @@ impl ZainoShell {
             .find(|l| Some(&l.id) == status.active_id.as_ref())
     }
 
+    /// The current New session inputs and the Daemon that would start the Session.
+    fn current_start_inputs(&self) -> Option<StartInputs> {
+        let model = &self.workspace_shell.model;
+        let workspace = model.current().and_then(|id| model.workspace(id))?;
+        let draft = &self.workspace_shell.new_session;
+        let lineup = self.active_lineup()?;
+        let assignment = lineup.roles.get(&draft.role)?;
+        Some(StartInputs {
+            daemon: self.daemon.clone(),
+            daemon_machine: self
+                .lineups
+                .first_status()
+                .and_then(|status| status.machine.clone()),
+            workspace: workspace.id.clone(),
+            lineup: lineup.id.clone(),
+            role: draft.role.clone(),
+            harness: assignment.harness.clone(),
+            model: draft.model.clone(),
+            default_model: assignment.model.clone(),
+        })
+    }
+
+    /// Clears an old start error when its inputs no longer match the page.
+    fn reconcile_start_error(&mut self) {
+        let inputs = self.current_start_inputs();
+        self.workspace_shell
+            .new_session
+            .inputs_changed(inputs.as_ref());
+    }
+
     pub(in crate::ui::shell) fn sync_new_session(&mut self, cx: &mut Context<Self>) {
         let Some(lineup) = self.active_lineup() else {
             self.workspace_shell.new_session.lineup.clear();
             self.workspace_shell.new_session.model.clear();
             self.workspace_shell.new_session.pack = pack::Preview::default();
+            self.reconcile_start_error();
             return;
         };
         let draft = &self.workspace_shell.new_session;
@@ -184,6 +240,7 @@ impl ZainoShell {
             .new_session
             .prompt_focus
             .get_or_insert_with(|| cx.focus_handle().tab_stop(true));
+        self.reconcile_start_error();
     }
 
     fn option_focus(&mut self, menu: Menu, id: &str, cx: &mut Context<Self>) -> gpui::FocusHandle {

@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use subtle::ConstantTimeEq as _;
@@ -155,6 +155,8 @@ impl PermissionRequest {
 
 #[derive(Default)]
 struct ActiveTurn {
+    id: u64,
+    cancel_requested: bool,
     deferred_permissions: Vec<PermissionRequest>,
     /// Keeps Usage limits fresh while the turn runs.
     _usage_demand: Option<crate::usage::UsageDemand>,
@@ -167,6 +169,15 @@ impl ActiveTurn {
                 tracing::debug!(?err, "failed to cancel deferred permission");
             }
         }
+    }
+
+    /// Returns true only for the first cancel of this turn, which starts the grace timer.
+    fn request_cancel(&mut self) -> bool {
+        if self.cancel_requested {
+            return false;
+        }
+        self.cancel_requested = true;
+        true
     }
 }
 
@@ -298,6 +309,9 @@ enum PromptSource {
     },
 }
 
+/// Time a cancelled turn has to end before the Daemon stops its Harness.
+const CANCEL_GRACE_TIME: Duration = Duration::from_secs(5);
+
 /// Updates in one append. A batch stays far below the notification channel.
 const MAX_BATCH: usize = 64;
 const MAX_CHILDREN: usize = 4;
@@ -386,6 +400,7 @@ pub(crate) struct SessionManager {
     result_ready: Arc<tokio::sync::Notify>,
     next_session_seq: AtomicU64,
     next_perm_seq: AtomicU64,
+    next_turn_seq: AtomicU64,
     load_state: watch::Sender<LoadState>,
     notifications: Notifier,
     harnesses: Arc<HarnessRegistry>,
@@ -522,6 +537,7 @@ impl SessionManager {
             result_ready: Arc::default(),
             next_session_seq: AtomicU64::new(1),
             next_perm_seq: AtomicU64::new(1),
+            next_turn_seq: AtomicU64::new(1),
             load_state: watch::channel(LoadState::Loading).0,
             notifications,
             harnesses,
@@ -978,7 +994,7 @@ impl SessionManager {
 
         let forward = matches!(source, PromptSource::Parent);
         let mut paths = Vec::new();
-        let dto_snapshot = {
+        let (dto_snapshot, turn_id) = {
             let mut guard = self.loaded(&entry).await?;
             if guard.dto.archived {
                 return Err(SessionError::Archived {
@@ -1064,7 +1080,9 @@ impl SessionManager {
                     SessionEventKind::ProgressChanged { progress },
                 );
             }
+            let turn_id = self.next_turn_seq.fetch_add(1, Ordering::Relaxed);
             guard.active_turn = Some(ActiveTurn {
+                id: turn_id,
                 _usage_demand: Some(self.usage.demand()),
                 ..ActiveTurn::default()
             });
@@ -1075,7 +1093,7 @@ impl SessionManager {
                 Some("prompt_submitted".to_owned()),
                 None,
             );
-            guard.dto.clone()
+            (guard.dto.clone(), turn_id)
         };
 
         let notifications = self.notifications.clone();
@@ -1085,7 +1103,13 @@ impl SessionManager {
         tokio::spawn(async move {
             let result = acp.prompt(&agent_session_id, &text, &paths).await;
             let mut guard = entry_bg.record.lock().await;
-            if guard.dto.archived || guard.dto.state == SessionStateKind::Error {
+            if guard.dto.archived
+                || guard.dto.state == SessionStateKind::Error
+                || guard
+                    .active_turn
+                    .as_ref()
+                    .is_none_or(|turn| turn.id != turn_id)
+            {
                 return;
             }
             match result {
@@ -1372,9 +1396,13 @@ impl SessionManager {
     }
 
     /// Answers open permission requests with `cancelled`, then sends `session/cancel`.
+    ///
+    /// The first cancel of a turn starts the [`CANCEL_GRACE_TIME`] timer. If the
+    /// turn still runs when it expires, the Harness is stopped and the turn ends
+    /// as cancelled.
     pub(crate) async fn cancel(&self, session_id: &str) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
-        let (dto, cancel_result) = {
+        let (dto, cancel_result, grace_turn) = {
             let mut guard = entry.record.lock().await;
             if guard.dto.archived {
                 return Err(SessionError::Archived {
@@ -1406,10 +1434,30 @@ impl SessionManager {
                     })?;
             guard.cancel_open_permissions();
             let cancel_result = acp.cancel(&agent_session_id);
-            (guard.dto.clone(), cancel_result)
+            let grace_turn = if cancel_result.is_ok() {
+                guard
+                    .active_turn
+                    .as_mut()
+                    .and_then(|turn| turn.request_cancel().then_some(turn.id))
+            } else {
+                None
+            };
+            (guard.dto.clone(), cancel_result, grace_turn)
         };
 
         cancel_result?;
+        if let Some(turn_id) = grace_turn {
+            let entry = Arc::clone(&entry);
+            let notifications = self.notifications.clone();
+            let result_ready = Arc::clone(&self.result_ready);
+            let deadline = tokio::time::Instant::now() + CANCEL_GRACE_TIME;
+            tokio::spawn(async move {
+                tokio::time::sleep_until(deadline).await;
+                if stop_harness_after_cancel_grace(&entry, turn_id, &notifications).await {
+                    result_ready.notify_one();
+                }
+            });
+        }
         Ok(dto)
     }
 
@@ -1903,6 +1951,13 @@ impl SessionManager {
                     AcpIncoming::Flush(done) => drop(done.send(notice.take())),
                     AcpIncoming::Update(mut params) => {
                         let mut guard = entry.record.lock().await;
+                        if !guard
+                            .acp
+                            .as_ref()
+                            .is_some_and(|live| Arc::ptr_eq(live, &acp))
+                        {
+                            continue;
+                        }
                         // Updates that are already here go into one append.
                         guard.writes.holding = true;
                         for count in 1.. {
@@ -1924,6 +1979,13 @@ impl SessionManager {
                     }
                     AcpIncoming::SelectionChanged(change) => {
                         let mut guard = entry.record.lock().await;
+                        if !guard
+                            .acp
+                            .as_ref()
+                            .is_some_and(|live| Arc::ptr_eq(live, &acp))
+                        {
+                            continue;
+                        }
                         if !guard.dto.archived {
                             match change.update {
                                 SelectionUpdate::Current(kind, id) => {
@@ -1949,11 +2011,16 @@ impl SessionManager {
                         let perm_seq = manager.next_perm_seq.fetch_add(1, Ordering::Relaxed);
                         let request_id = format!("perm-{session_id}-{perm_seq}");
                         let mut guard = entry.record.lock().await;
-                        if guard.dto.archived {
+                        if guard.dto.archived
+                            || !guard
+                                .acp
+                                .as_ref()
+                                .is_some_and(|live| Arc::ptr_eq(live, &acp))
+                        {
                             if let Err(err) = reply.cancel() {
                                 tracing::debug!(
                                     ?err,
-                                    "failed to cancel permission for archived Session"
+                                    "failed to cancel permission for stopped Harness"
                                 );
                             }
                             continue;
@@ -1974,7 +2041,13 @@ impl SessionManager {
                     AcpIncoming::Exited => {
                         let (status, stderr) = acp.wait_exit().await;
                         let mut guard = entry.record.lock().await;
-                        if guard.archiving || guard.dto.archived {
+                        if guard.archiving
+                            || guard.dto.archived
+                            || !guard
+                                .acp
+                                .as_ref()
+                                .is_some_and(|live| Arc::ptr_eq(live, &acp))
+                        {
                             break;
                         }
                         guard.acp = None;
@@ -2005,6 +2078,67 @@ impl SessionManager {
             }
         });
     }
+}
+
+/// Stops a Harness whose cancelled turn did not end within the grace time.
+///
+/// Returns true when this call ended the turn. A turn that already ended, or a
+/// Session that is archiving, is left alone.
+async fn stop_harness_after_cancel_grace(
+    entry: &Arc<SessionEntry>,
+    turn_id: u64,
+    notifications: &Notifier,
+) -> bool {
+    let _lifecycle = entry.lifecycle.lock().await;
+    let (acp, relay) = {
+        let mut guard = entry.record.lock().await;
+        if guard.dto.archived || guard.archiving {
+            return false;
+        }
+        let still_cancelling = guard
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.id == turn_id && turn.cancel_requested);
+        if !still_cancelling {
+            return false;
+        }
+        guard.cancel_open_permissions();
+        guard.active_turn = None;
+        (guard.acp.take(), guard.relay.take())
+    };
+    if let Some(acp) = acp {
+        acp.kill_and_reap().await;
+    }
+    if let Some(relay) = relay {
+        relay.stop().await;
+    }
+
+    let mut guard = entry.record.lock().await;
+    if guard.dto.archived || guard.archiving {
+        return false;
+    }
+    clear_live_selections(&mut guard, notifications);
+    let completed = SessionEventKind::TurnCompleted {
+        stop_reason: "cancelled".to_owned(),
+    };
+    let progress_changed = progress::reduce(&mut guard.dto.progress, &completed);
+    record_and_emit(&mut guard, notifications, completed);
+    if progress_changed {
+        let progress = guard.dto.progress.clone().unwrap_or_default();
+        record_and_emit(
+            &mut guard,
+            notifications,
+            SessionEventKind::ProgressChanged { progress },
+        );
+    }
+    set_state(
+        &mut guard,
+        notifications,
+        SessionStateKind::Idle,
+        Some("turn_cancelled".to_owned()),
+        None,
+    );
+    true
 }
 
 /// Stops the Harness of a Session that was never published.
@@ -2426,7 +2560,7 @@ mod tests {
                 reply: AcpReply::test_reply(9002, tx),
                 params: Value::Null,
             }],
-            _usage_demand: None,
+            ..ActiveTurn::default()
         };
 
         pending.cancel_all();
@@ -2441,5 +2575,13 @@ mod tests {
             assert_eq!(message["result"]["outcome"]["outcome"], "cancelled");
         }
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn second_cancel_does_not_request_a_second_grace_timer() {
+        let mut turn = ActiveTurn::default();
+        assert!(turn.request_cancel());
+        assert!(!turn.request_cancel());
+        assert!(!turn.request_cancel());
     }
 }

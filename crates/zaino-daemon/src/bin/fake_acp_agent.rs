@@ -244,6 +244,8 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         .or_else(|| std::env::var("ZAINO_FAKE_ACP_SCENARIO").ok())
         .unwrap_or_else(|| "echo".to_owned());
     let ignore_stdin_eof = args.iter().any(|arg| arg == "--ignore-stdin-eof");
+    let ignore_cancel =
+        scenario == "ignore_cancel" || args.iter().any(|arg| arg == "--ignore-cancel");
     let (tx, rx) = mpsc::channel::<Option<Value>>();
 
     std::thread::spawn(move || {
@@ -276,6 +278,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let session_id = "fake-session-1".to_owned();
     let mut current_model = "fast".to_owned();
     let mut current_mode = "default".to_owned();
+    let mut loaded = false;
 
     while let Ok(Some(msg)) = rx.recv() {
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
@@ -413,6 +416,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             }
             "session/load" => {
+                loaded = true;
                 if let Some(req_id) = id {
                     if scenario == "no_load_session" {
                         send_json(
@@ -482,6 +486,12 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let Some(req_id) = id else {
                     continue;
                 };
+                if ignore_cancel && !loaded {
+                    send_update(&mut stdout, &session_id, "holding open")?;
+                    // Wait for the Daemon to stop this process. Cancels are ignored.
+                    while let Ok(Some(_message)) = rx.recv() {}
+                    return Ok(ExitCode::SUCCESS);
+                }
                 if scenario == "background_child" {
                     spawn_background_child(&args)?;
                 }
@@ -549,7 +559,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         }
                     }
                     "hold_open" | "orchestration"
-                        if scenario == "hold_open"
+                        if (scenario == "hold_open" && !(ignore_cancel && loaded))
                             || matches!(
                                 prompt_text.as_str(),
                                 "wait for child" | "fail after child"

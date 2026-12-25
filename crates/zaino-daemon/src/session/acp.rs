@@ -250,33 +250,42 @@ impl AcpReply {
 ///
 /// Text `data`, or text `data.details`, follows the message after `": "`. Control characters
 /// are removed and the detail is limited to [`MAX_ERROR_DETAIL_CHARS`] characters. The secret
-/// check runs on the full text, so a local configuration value in either part replaces the
-/// whole message.
+/// check runs on the raw message and the raw detail before cleaning or truncation, and on the
+/// final text, so a local configuration value in any part replaces the whole message.
 fn public_error_message(
     message: &str,
     data: &Value,
     secrets: Option<&zaino_config::SecretMap>,
     launch: &zaino_config::SecretMap,
 ) -> String {
+    let contains_secret = |text: &str| {
+        secrets.is_some_and(|vars| vars.contains_value_line_in(text))
+            || launch.contains_value_line_in(text)
+    };
+    let detail = error_detail(data);
+    if contains_secret(message) || detail.is_some_and(contains_secret) {
+        return SECRET_ERROR_MESSAGE.to_owned();
+    }
     let mut text = message.to_owned();
-    if let Some(detail) = error_detail(data) {
+    if let Some(detail) = detail.and_then(format_error_detail) {
         text.push_str(": ");
         text.push_str(&detail);
     }
-    if secrets.is_some_and(|vars| vars.contains_value_line_in(&text))
-        || launch.contains_value_line_in(&text)
-    {
+    if contains_secret(&text) {
         return SECRET_ERROR_MESSAGE.to_owned();
     }
     text
 }
 
-fn error_detail(data: &Value) -> Option<String> {
-    let raw = match data {
-        Value::String(text) => text.as_str(),
-        Value::Object(object) => object.get("details")?.as_str()?,
-        _ => return None,
-    };
+fn error_detail(data: &Value) -> Option<&str> {
+    match data {
+        Value::String(text) => Some(text.as_str()),
+        Value::Object(object) => object.get("details")?.as_str(),
+        _ => None,
+    }
+}
+
+fn format_error_detail(raw: &str) -> Option<String> {
     let detail: String = raw
         .chars()
         .filter(|ch| !ch.is_control())
@@ -1419,6 +1428,24 @@ mod tests {
                 "ACP error contained a local configuration value"
             );
         }
+    }
+
+    #[test]
+    fn error_detail_secret_near_the_limit_replaces_the_full_message() {
+        let mut secrets = zaino_config::SecretMap::new();
+        secrets.insert_env(
+            "SYNTHETIC_TOKEN".to_owned(),
+            "synthetic-secret-value".to_owned(),
+        );
+        let launch = zaino_config::SecretMap::new();
+        let detail = format!("{}synthetic-secret-value", "a".repeat(190));
+        let text = public_error_message(
+            "Internal error",
+            &json!({"details": detail}),
+            Some(&secrets),
+            &launch,
+        );
+        assert_eq!(text, "ACP error contained a local configuration value");
     }
 
     #[test]

@@ -157,6 +157,8 @@ pub mod colors {
 
     /// Selection, focus ring, and "needs you" accent (`#8b7cff`).
     pub const ACCENT: ColorToken = ColorToken::opaque(0x8b_7c_ff);
+    /// Selected text background: the accent at 35 %.
+    pub const SELECTION_BG: ColorToken = ColorToken::alpha(0x8b_7c_ff_59);
     /// Accent text (`#b3a8ff`).
     pub const ACCENT_TEXT: ColorToken = ColorToken::opaque(0xb3_a8_ff);
     /// Selected pill border (`#51479a`).

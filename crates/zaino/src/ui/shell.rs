@@ -1340,6 +1340,14 @@ impl ZainoShell {
             return;
         }
 
+        // A text field with a selection handles the key first and stops it here.
+        if crate::ui::text_input::is_primary_shortcut(&event.keystroke, "c")
+            && self.copy_session_selection(cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
+
         let modifiers = event.keystroke.modifiers;
         let primary_modifier = if cfg!(target_os = "macos") {
             modifiers.platform

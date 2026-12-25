@@ -130,6 +130,10 @@ struct FakeServer {
 }
 
 impl FakeServer {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Unit test HTTP fixture accepts raw connections"
+    )]
     async fn start() -> anyhow::Result<Self> {
         let socket = TcpListener::bind("127.0.0.1:0").await?;
         let address = socket.local_addr()?;
@@ -181,6 +185,10 @@ impl FakeServer {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Unit test HTTP fixture reads raw request lines"
+)]
 async fn serve_fake_request(
     stream: tokio::net::TcpStream,
     tx: &mpsc::UnboundedSender<anyhow::Result<RecordedRequest>>,
@@ -345,6 +353,10 @@ impl PollerFixture {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Unit test HTTP fixture reads a raw authorization request"
+)]
 async fn authorization(socket: &TcpListener) -> anyhow::Result<(tokio::net::TcpStream, bool)> {
     let (stream, _) = socket.accept().await?;
     let mut stream = BufReader::new(stream);

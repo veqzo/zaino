@@ -199,6 +199,37 @@ mod tests {
     }
 
     #[test]
+    fn capture_blocking_continues_after_an_invalid_line() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct EofReader {
+            data: std::io::Cursor<Vec<u8>>,
+            done: Arc<AtomicBool>,
+        }
+        impl std::io::Read for EofReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let read = std::io::Read::read(&mut self.data, buf)?;
+                if read == 0 {
+                    self.done.store(true, Ordering::SeqCst);
+                }
+                Ok(read)
+            }
+        }
+
+        let done = Arc::new(AtomicBool::new(false));
+        let tail = StderrTail::capture_blocking(EofReader {
+            data: std::io::Cursor::new(b"bad \xff\xfe line\nlast valid line\n".to_vec()),
+            done: Arc::clone(&done),
+        });
+        while !done.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let text = tail.text();
+        assert!(text.ends_with("last valid line"), "{text}");
+    }
+
+    #[test]
     fn tail_stays_within_the_byte_limit() {
         let tail = StderrTail::new();
         tail.push(&vec![b'x'; MAX_BYTES * 3]);

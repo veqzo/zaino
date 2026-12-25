@@ -11,4 +11,10 @@ disallowed-methods = [
     { path = "gpui::Animation::repeat", reason = "An endless animation draws at the full frame rate. Use ui::next_motion_frame for motion that ends, or give a reason." },
     { path = "gpui::Animation::repeat_synced", reason = "An endless animation draws at the full frame rate. Use ui::next_motion_frame for motion that ends, or give a reason." },
     { path = "gpui::Window::request_animation_frame", reason = "A loop of these draws at the full frame rate. Use ui::next_motion_frame for motion that ends, or give a reason." },
+    { path = "tokio::io::AsyncBufReadExt::lines", reason = "Use the bounded ACP line reader; one invalid byte or long line must not end the reader." },
+    { path = "tokio::io::AsyncBufReadExt::read_line", reason = "Use the bounded ACP line reader; one invalid byte or long line must not end the reader." },
+    { path = "tokio::io::Lines::next_line", reason = "Use the bounded ACP line reader; one invalid byte or long line must not end the reader." },
+    { path = "std::io::BufRead::lines", reason = "Use the bounded stderr tail or read_until; one invalid byte must not end the reader." },
+    { path = "tokio::net::TcpListener::accept", reason = "Use accept_with_retry so a failed accept waits instead of spinning at full CPU." },
+    { path = "tokio::signal::ctrl_c", reason = "Use shutdown_signal so SIGTERM and SIGHUP also stop the Daemon." },
 ]

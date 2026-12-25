@@ -61,6 +61,10 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// A failed accept waits [`ACCEPT_RETRY_DELAY`] before it tries again. This
 /// stops a resource error such as `EMFILE` from spinning at full CPU and
 /// filling the log. Shutdown ends the wait at once.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "accept_with_retry is the one helper that retries a failed accept"
+)]
 async fn accept_with_retry(
     listener: &TcpListener,
     shutdown: &CancellationToken,

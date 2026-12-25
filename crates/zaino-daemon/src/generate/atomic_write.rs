@@ -3,6 +3,9 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+#[cfg(any(windows, test))]
+use std::time::Duration;
+
 use zaino_harness::FilePermissions;
 
 use super::GenerateError;
@@ -116,8 +119,125 @@ fn write_bytes_atomic_inner(
         tmp.as_file()
             .set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
-    tmp.persist(target).map_err(|err| err.error)?;
+    persist_named_tempfile(tmp, target)?;
     Ok(())
+}
+
+/// Replaces `target` with the streamed `tmp` file, retrying transient Windows sharing errors.
+fn persist_named_tempfile(tmp: tempfile::NamedTempFile, target: &Path) -> std::io::Result<()> {
+    let mut tmp = Some(tmp);
+    run_replace(move || {
+        let file = tmp
+            .take()
+            .ok_or_else(|| std::io::Error::other("replace operation ran after success"))?;
+        match file.persist(target) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                tmp = Some(error.file);
+                Err(error.error)
+            }
+        }
+    })
+}
+
+/// Replaces `target` with the staged `temp_path`, retrying transient Windows sharing errors.
+#[cfg(windows)]
+fn persist_temp_path(temp_path: tempfile::TempPath, target: &Path) -> std::io::Result<()> {
+    let mut temp_path = Some(temp_path);
+    run_replace(move || {
+        let path = temp_path
+            .take()
+            .ok_or_else(|| std::io::Error::other("replace operation ran after success"))?;
+        match path.persist(target) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                temp_path = Some(error.path);
+                Err(error.error)
+            }
+        }
+    })
+}
+
+fn run_replace<F>(replace: F) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    #[cfg(windows)]
+    {
+        retry_replace(replace, &SystemClock)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut replace = replace;
+        replace()
+    }
+}
+
+/// Windows reports access denied (5), sharing violation (32) and lock violation (33)
+/// when another process holds the target or blocks deletion for a short time.
+#[cfg(any(windows, test))]
+const REPLACE_RETRY_BUDGET: Duration = Duration::from_secs(1);
+#[cfg(any(windows, test))]
+const REPLACE_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(10);
+#[cfg(any(windows, test))]
+const REPLACE_RETRY_MAX_DELAY: Duration = Duration::from_millis(100);
+
+#[cfg(any(windows, test))]
+trait RetryClock {
+    fn sleep(&self, duration: Duration);
+}
+
+#[cfg(any(windows, test))]
+struct SystemClock;
+
+#[cfg(any(windows, test))]
+impl RetryClock for SystemClock {
+    fn sleep(&self, duration: Duration) {
+        sleep_without_blocking_async_worker(duration);
+    }
+}
+
+/// Sleeps for `duration`. On the Daemon's multi-thread runtime, hands the worker's
+/// tasks to another thread before blocking, so retries do not stall async work.
+#[cfg(any(windows, test))]
+fn sleep_without_blocking_async_worker(duration: Duration) {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| std::thread::sleep(duration));
+        }
+        _ => std::thread::sleep(duration),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn retry_replace<F, C>(mut replace: F, clock: &C) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+    C: RetryClock,
+{
+    let mut remaining = REPLACE_RETRY_BUDGET;
+    let mut delay = REPLACE_RETRY_INITIAL_DELAY;
+    loop {
+        match replace() {
+            Ok(()) => return Ok(()),
+            Err(error) if !is_transient_replace_error(&error) || remaining.is_zero() => {
+                return Err(error);
+            }
+            Err(_) => {
+                let wait = delay.min(remaining);
+                clock.sleep(wait);
+                remaining -= wait;
+                delay = (delay * 2).min(REPLACE_RETRY_MAX_DELAY);
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_transient_replace_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
 /// Creates the staging file for a user-only Windows write.
@@ -172,7 +292,7 @@ fn write_windows_user_only(
     file.write_all(contents)?;
     file.sync_all()?;
     drop(file);
-    temp_path.persist(target).map_err(|err| err.error)?;
+    persist_temp_path(temp_path, target)?;
     Ok(())
 }
 
@@ -297,4 +417,154 @@ fn run_windows_acl_tool(
         tracing::debug!(%wait_error, program, "failed to reap Windows ACL tool");
     }
     Err(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    struct FakeClock {
+        waits: RefCell<Vec<Duration>>,
+    }
+
+    impl FakeClock {
+        fn new() -> Self {
+            Self {
+                waits: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn total(&self) -> Duration {
+            self.waits.borrow().iter().copied().sum()
+        }
+    }
+
+    impl RetryClock for FakeClock {
+        fn sleep(&self, duration: Duration) {
+            self.waits.borrow_mut().push(duration);
+        }
+    }
+
+    #[test]
+    fn retry_replace_succeeds_on_third_try() {
+        let codes = [Some(5), Some(32), None];
+        let mut attempts = 0;
+        let clock = FakeClock::new();
+        let result = retry_replace(
+            || {
+                let code = codes[attempts];
+                attempts += 1;
+                match code {
+                    Some(code) => Err(std::io::Error::from_raw_os_error(code)),
+                    None => Ok(()),
+                }
+            },
+            &clock,
+        );
+        assert!(result.is_ok());
+        assert_eq!(attempts, 3);
+        assert_eq!(clock.waits.borrow().len(), 2);
+    }
+
+    #[test]
+    fn retry_replace_stops_at_time_limit_with_last_error() {
+        let codes = [5, 32, 33];
+        let mut attempts = 0;
+        let mut last_code = None;
+        let clock = FakeClock::new();
+        let error = retry_replace(
+            || {
+                let code = codes[attempts % codes.len()];
+                attempts += 1;
+                last_code = Some(code);
+                Err(std::io::Error::from_raw_os_error(code))
+            },
+            &clock,
+        )
+        .expect_err("endless transient errors must fail");
+        assert_eq!(error.raw_os_error(), last_code);
+        assert_eq!(clock.total(), REPLACE_RETRY_BUDGET);
+        assert!(attempts >= 3);
+        assert!(clock.waits.borrow().iter().all(|wait| !wait.is_zero()));
+    }
+
+    #[test]
+    fn retry_replace_fails_at_once_for_other_error() {
+        let mut attempts = 0;
+        let clock = FakeClock::new();
+        let error = retry_replace(
+            || {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(2))
+            },
+            &clock,
+        )
+        .expect_err("non-transient error must fail");
+        assert_eq!(attempts, 1);
+        assert!(clock.waits.borrow().is_empty());
+        assert_eq!(error.raw_os_error(), Some(2));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn run_replace_does_not_retry_on_other_systems() {
+        let mut attempts = 0;
+        let error = run_replace(|| {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(32))
+        })
+        .expect_err("a non-Windows host must fail at once");
+        assert_eq!(attempts, 1);
+        assert_eq!(error.raw_os_error(), Some(32));
+    }
+
+    #[test]
+    fn replace_wait_does_not_block_async_worker() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_in_task = Arc::clone(&finished);
+        let overlapped = runtime.block_on(async move {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                if started_tx.send(()).is_err() {
+                    return;
+                }
+                let clock = SystemClock;
+                clock.sleep(Duration::from_millis(300));
+                finished_in_task.store(true, Ordering::Release);
+            });
+            started_rx.await.expect("waiter signals start");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let overlapped = !finished.load(Ordering::Acquire);
+            task.await.expect("wait task finishes");
+            overlapped
+        });
+        assert!(overlapped, "the retry wait must let other async tasks run");
+    }
+
+    #[test]
+    fn replace_wait_runs_on_the_blocking_pool() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        runtime
+            .block_on(async {
+                tokio::task::spawn_blocking(|| {
+                    sleep_without_blocking_async_worker(Duration::ZERO);
+                })
+                .await
+            })
+            .expect("blocking wait must not panic");
+    }
 }

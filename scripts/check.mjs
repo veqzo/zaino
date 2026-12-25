@@ -4,7 +4,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 const NEXTEST_VERSION = "0.9.154";
-const FAST_FILTER = "kind(lib) | package(=zaino-protocol) | test(/^tidy::/)";
+const FAST_FILTER = "kind(lib) | package(=zaino-protocol) | binary(tidy)";
 const DOCTEST_FENCE_RE = /^[ \t]*\/\/[\/!][ \t]*```/m;
 
 const rawArgs = process.argv.slice(2);

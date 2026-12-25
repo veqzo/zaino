@@ -16,7 +16,6 @@ mod signals;
 mod status;
 mod structured_generate;
 mod sync;
-mod tidy;
 mod websocket;
 
 use zaino_harness::Harness;

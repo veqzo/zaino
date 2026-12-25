@@ -50,6 +50,10 @@ pub(super) async fn shutdown_signal(shutdown: CancellationToken) {
 
 /// Keeps the Windows Ctrl+C behavior and drains later signals during cleanup.
 #[cfg(not(unix))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "shutdown_signal is the one helper that listens for Ctrl+C on Windows"
+)]
 pub(super) async fn shutdown_signal(shutdown: CancellationToken) {
     let mut waiting = true;
     loop {

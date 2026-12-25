@@ -67,6 +67,10 @@ async fn silent_daemon_becomes_offline() -> anyhow::Result<()> {
 }
 
 /// Accepts one connection, answers `initialize`, then sends no more frames.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test WebSocket server accepts raw connections"
+)]
 async fn silent_daemon() -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<anyhow::Result<()>>)>
 {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -151,6 +155,10 @@ where
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test WebSocket server accepts raw connections"
+)]
 async fn request_above_the_frame_limit_is_refused_and_keeps_the_connection() -> anyhow::Result<()> {
     let token = "client-it-token";
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -305,6 +313,10 @@ async fn request_above_the_frame_limit_is_refused_and_keeps_the_connection() -> 
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test WebSocket server accepts raw connections"
+)]
 async fn client_rejects_missing_or_wrong_nonce_daemon_proof() -> anyhow::Result<()> {
     let token = "synthetic-client-test-key"; // secret-scan:allow
     for include_proof in [false, true] {
@@ -753,6 +765,10 @@ enum FakePeer {
 }
 
 /// Serves one connection per entry of `peers`, then releases the port.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test WebSocket server accepts raw connections"
+)]
 async fn fake_daemon(
     peers: Vec<FakePeer>,
 ) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<anyhow::Result<()>>)> {

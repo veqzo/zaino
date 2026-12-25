@@ -1749,6 +1749,10 @@ async fn project_probe_reaps_pipe_waiters_after_cancellation_and_failure() -> an
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test accepts and reads raw pipe waiter connections"
+)]
 async fn accept_pipe_waiters(
     monitor: &tokio::net::TcpListener,
 ) -> anyhow::Result<Vec<(u32, tokio::io::BufReader<TcpStream>)>> {

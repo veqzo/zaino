@@ -764,6 +764,33 @@ fn workspace_is_tidy() {
 }
 
 #[test]
+fn clippy_forbids_unbounded_lines_accept_and_ctrl_c() -> anyhow::Result<()> {
+    let clippy: Value = toml::from_str(&fs::read_to_string(workspace_root().join("clippy.toml"))?)?;
+    let entries = clippy["disallowed-methods"]
+        .as_array()
+        .context("clippy.toml disallowed-methods")?;
+    for path in [
+        "tokio::io::AsyncBufReadExt::lines",
+        "tokio::io::AsyncBufReadExt::read_line",
+        "tokio::io::Lines::next_line",
+        "std::io::BufRead::lines",
+        "tokio::net::TcpListener::accept",
+        "tokio::signal::ctrl_c",
+    ] {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.get("path").and_then(Value::as_str) == Some(path))
+            .with_context(|| format!("clippy.toml must disallow {path}"))?;
+        let reason = entry.get("reason").and_then(Value::as_str).unwrap_or("");
+        assert!(
+            !reason.is_empty(),
+            "clippy.toml entry for {path} needs a reason"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn tidy_checker_flags_violations_and_accepts_clean_code() {
     let dummy = Path::new("sample.rs");
     let bad = format!(

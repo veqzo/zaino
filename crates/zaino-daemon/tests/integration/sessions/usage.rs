@@ -37,6 +37,10 @@ async fn wait_for_usage(
     .await?
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test HTTP fixture reads one raw request"
+)]
 async fn accept_usage_request(
     server: &TcpListener,
     status: &str,
@@ -82,6 +86,10 @@ async fn accept_usage_request(
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test HTTP fixture accepts raw connections"
+)]
 async fn reads_only_while_a_client_is_connected() -> anyhow::Result<()> {
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let tmp = usage_home(&format!(
@@ -173,6 +181,10 @@ async fn timer_reads_both_windows_and_clears_failed_reads() -> anyhow::Result<()
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test HTTP fixture accepts raw connections"
+)]
 async fn rate_limited_read_clears_windows_and_pauses_both_endpoints() -> anyhow::Result<()> {
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let tmp = usage_home(&format!(
@@ -655,6 +667,10 @@ async fn serve_usage_and_profile(
     .await
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test HTTP fixture reads raw requests"
+)]
 async fn serve_usage_and_profile_with(
     server: &TcpListener,
     expected_token: &str,

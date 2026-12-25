@@ -159,7 +159,10 @@ fn mode_selection(current: &str) -> Value {
     })
 }
 
-#[expect(clippy::disallowed_methods, reason = "Fake agent process timing")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Fake agent fixture timing and stdin protocol lines"
+)]
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     if std::env::args_os()
         .skip(1)

@@ -1,9 +1,57 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { spawnSync } from "node:child_process";
+
+const NEXTEST_VERSION = "0.9.154";
+const FAST_FILTER = "kind(lib) | package(=zaino-protocol) | test(/^tidy::/)";
+const DOCTEST_FENCE_RE = /^[ \t]*\/\/[\/!][ \t]*```/m;
+
+const rawArgs = process.argv.slice(2);
+let mode;
+let suite;
+let profile;
+
+for (const arg of rawArgs) {
+  if (arg === "--ci" || arg === "--worker" || arg === "--fast") {
+    if (mode !== undefined) {
+      console.error(`Unexpected extra mode flag: ${arg}`);
+      process.exit(1);
+    }
+    mode = arg;
+  } else if (arg === "lint" || arg === "tests" || arg === "policy") {
+    if (suite !== undefined) {
+      console.error(`Unexpected extra suite argument: ${arg}`);
+      process.exit(1);
+    }
+    suite = arg;
+  } else if (arg.startsWith("--profile=")) {
+    profile = arg.slice("--profile=".length);
+  } else {
+    console.error(
+      "Usage: node scripts/check.mjs [--ci|--worker|--fast] [lint|tests|policy] [--profile=<name>]",
+    );
+    process.exit(1);
+  }
+}
+
+if (mode === "--worker" && profile === undefined) {
+  profile = "worker";
+}
+
+// Respect an explicit CARGO_BUILD_JOBS. In solo/CI runs without one, cap at 6 CPUs.
+const baseEnv = { ...process.env };
+if (mode === "--ci" && !baseEnv.CARGO_BUILD_JOBS) {
+  const cpus = typeof os.availableParallelism === "function"
+    ? os.availableParallelism()
+    : os.cpus().length;
+  baseEnv.CARGO_BUILD_JOBS = String(Math.min(6, Math.max(1, cpus)));
+}
 
 function run(env, command, args) {
   const result = spawnSync(command, args, {
     stdio: "inherit",
-    env: { ...process.env, ...env },
+    env: { ...baseEnv, ...env },
   });
   if (result.status !== 0) {
     console.error(`${command} ${args.join(" ")} failed`);
@@ -14,31 +62,113 @@ function run(env, command, args) {
 
 const cargo = (...args) => run({}, "cargo", args);
 
-// The suites were CI jobs. Bare --ci runs all of them on this machine.
-// "policy" needs cargo-deny, cargo-audit, cargo-llvm-cov and cargo-mutants.
-const [mode, suite] = process.argv.slice(2);
+function ensureNextest() {
+  const result = spawnSync("cargo", ["nextest", "--version"], {
+    stdio: "ignore",
+    env: baseEnv,
+  });
+  if (result.error || result.status !== 0) {
+    console.error(
+      `cargo-nextest is required but was not found. Install it with:\n  cargo install --locked cargo-nextest --version ${NEXTEST_VERSION}`,
+    );
+    process.exit(result.status || 1);
+  }
+}
+
+function hasDoctests(rootDir) {
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(fullPath);
+      } else if (entry.isFile() && entry.name.endsWith(".rs")) {
+        const text = fs.readFileSync(fullPath, "utf8");
+        if (DOCTEST_FENCE_RE.test(text)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function resolveTargetDir() {
+  const configured = baseEnv.CARGO_TARGET_DIR;
+  if (!configured) {
+    return path.join(process.cwd(), "target");
+  }
+  return path.isAbsolute(configured)
+    ? configured
+    : path.resolve(process.cwd(), configured);
+}
+
+const targetDir = resolveTargetDir();
+const exeExt = process.platform === "win32" ? ".exe" : "";
+
 if (suite === undefined || suite === "lint") {
   cargo("fmt", "--all", "--check");
   cargo("lint");
 }
-// Keep the warm local run short. --ci also runs the process and Git suites.
+
 if (suite === undefined || suite === "tests") {
-  run({}, process.execPath, ["--test", "scripts/measure.test.mjs"]);
-  const selection = mode === "--ci"
-    ? ["--no-fail-fast"]
-    : ["--max-fail=5", "-E", "kind(lib) | package(=zaino-protocol) | test(/^tidy::/)"];
-  cargo("nextest", "run", "--workspace", "--locked", ...selection);
-  cargo("test", "--workspace", "--doc", "--locked");
+  ensureNextest();
+  run({}, process.execPath, ["--test", "scripts/measure.test.mjs", "scripts/clean-target.test.mjs"]);
+
+  // Pre-build workspace bins once so client integration tests reuse them
+  // without feature-unification rebuilds or .cargo-lock contention.
+  cargo("build", "--workspace", "--bins", "--locked");
+
+  const nextestEnv = {};
+  if (baseEnv.ZAINO_DAEMON_BIN === undefined) {
+    nextestEnv.ZAINO_DAEMON_BIN = path.join(targetDir, "debug", `zaino-daemon${exeExt}`);
+  }
+  if (baseEnv.ZAINO_FAKE_ACP_BIN === undefined) {
+    nextestEnv.ZAINO_FAKE_ACP_BIN = path.join(targetDir, "debug", `fake-acp-agent${exeExt}`);
+  }
+
+  const nextestArgs = ["nextest", "run", "--workspace", "--locked"];
+  if (profile) {
+    nextestArgs.push("--profile", profile);
+  }
+  if (mode === "--fast") {
+    nextestArgs.push("--max-fail=5", "-E", FAST_FILTER);
+  } else {
+    nextestArgs.push("--no-fail-fast");
+  }
+  run(nextestEnv, "cargo", nextestArgs);
+
+  const cratesDir = path.join(process.cwd(), "crates");
+  if (hasDoctests(cratesDir)) {
+    cargo("test", "--workspace", "--doc", "--locked");
+  } else {
+    console.log("Skipping cargo test --workspace --doc --locked: 0 doctest blocks found in crates/.");
+  }
 }
+
+// "policy" needs cargo-deny, cargo-audit, cargo-llvm-cov and cargo-mutants.
 if (mode === "--ci" && (suite === undefined || suite === "policy")) {
   cargo("deny", "--locked", "check");
   cargo("audit");
   // Linux floor. Other platforms may report other line counts.
   cargo("llvm-cov", "--locked", "-p", "zaino-protocol", "--summary-only", "--fail-under-lines", "82.96");
   // A mutation can leave parameters unused. Test the changed behavior anyway.
+  // Keep mutants artifacts out of the main target/debug/incremental directory.
+  const mutantsDir = path.join(targetDir, "mutants");
   run(
-    { CARGO_BUILD_WARNINGS: "warn", CARGO_INCREMENTAL: "1" },
+    {
+      CARGO_BUILD_WARNINGS: "warn",
+      CARGO_INCREMENTAL: "1",
+      CARGO_TARGET_DIR: mutantsDir,
+    },
     "cargo",
-    ["mutants", "-p", "zaino-protocol", "-f", "harness_kind.rs", "-f", "bind.rs", "-C=--locked", "-o", "target"],
+    ["mutants", "-p", "zaino-protocol", "-f", "harness_kind.rs", "-f", "bind.rs", "-C=--locked", "-o", mutantsDir],
   );
 }

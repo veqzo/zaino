@@ -1299,6 +1299,9 @@ fn allocate_free_loopback_port() -> anyhow::Result<u16> {
 const DAEMON_BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(super) fn resolve_or_build_daemon_bin() -> anyhow::Result<PathBuf> {
+    if let Some(bin) = resolve_env_bin("ZAINO_DAEMON_BIN")? {
+        return Ok(bin);
+    }
     let (workspace_root, target_dir) = workspace_and_target_dir()?;
     build_daemon_binary(&workspace_root)?;
     resolve_built_bin(
@@ -1313,6 +1316,9 @@ pub(super) fn resolve_or_build_daemon_bin() -> anyhow::Result<PathBuf> {
 
 #[cfg(windows)]
 pub(super) fn resolve_or_build_fake_acp_bin() -> anyhow::Result<PathBuf> {
+    if let Some(bin) = resolve_env_bin("ZAINO_FAKE_ACP_BIN")? {
+        return Ok(bin);
+    }
     let (workspace_root, target_dir) = workspace_and_target_dir()?;
     build_daemon_binary(&workspace_root)?;
     resolve_built_bin(
@@ -1323,6 +1329,20 @@ pub(super) fn resolve_or_build_fake_acp_bin() -> anyhow::Result<PathBuf> {
             "fake-acp-agent"
         },
     )
+}
+
+fn resolve_env_bin(var_name: &str) -> anyhow::Result<Option<PathBuf>> {
+    let Some(value) = std::env::var_os(var_name) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(!value.is_empty(), "{var_name} is set but empty");
+    let path = PathBuf::from(value);
+    anyhow::ensure!(
+        path.is_file(),
+        "{var_name} points to missing file: {}",
+        path.display()
+    );
+    Ok(Some(path))
 }
 
 fn workspace_and_target_dir() -> anyhow::Result<(PathBuf, PathBuf)> {

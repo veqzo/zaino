@@ -20,6 +20,60 @@ use crate::git::{
 use crate::paths::paths_lexically_equal;
 use crate::programs::ProgramTable;
 
+/// Windows reports access denied (5), sharing violation (32) and lock violation (33)
+/// when a short-lived process (such as a background Git probe or antivirus scan) holds
+/// a handle or working directory inside the folder being renamed.
+#[cfg(any(windows, test))]
+const RENAME_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(any(windows, test))]
+const RENAME_RETRY_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+#[cfg(any(windows, test))]
+const RENAME_RETRY_MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[cfg(any(windows, test))]
+fn is_transient_directory_rename_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(any(windows, test))]
+fn retry_directory_rename<F, S>(mut rename: F, mut sleep: S) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+    S: FnMut(std::time::Duration),
+{
+    let mut remaining = RENAME_RETRY_BUDGET;
+    let mut delay = RENAME_RETRY_INITIAL_DELAY;
+    loop {
+        match rename() {
+            Ok(()) => return Ok(()),
+            Err(error) if !is_transient_directory_rename_error(&error) || remaining.is_zero() => {
+                return Err(error);
+            }
+            Err(_) => {
+                let wait = delay.min(remaining);
+                sleep(wait);
+                remaining = remaining.saturating_sub(wait);
+                delay = (delay * 2).min(RENAME_RETRY_MAX_DELAY);
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Worktree archive stages and restores the checkout directory with a folder rename"
+)]
+fn rename_directory(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        retry_directory_rename(|| fs::rename(from, to), std::thread::sleep)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
 /// A managed worktree is `<root>/worktree-*/checkout`. The Daemon owns the
 /// `worktree-*` slot and renames the checkout inside it before it deletes it.
 const SLOT_PREFIX: &str = "worktree-";
@@ -303,10 +357,6 @@ impl WorkspaceManager {
     /// Removes the checkout in steps that a later call can continue: record the
     /// removal, rename the checkout, drop the Git entry, delete the files. No file
     /// is deleted while Git still lists the worktree.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "Archive stages the worktree folder with a directory rename"
-    )]
     pub(crate) fn remove_worktree(
         &self,
         programs: &ProgramTable,
@@ -335,7 +385,9 @@ impl WorkspaceManager {
             );
             self.record_removal(id, true)?;
             // Windows refuses this while a program has a file in the folder open.
-            if let Err(error) = fs::rename(&path, &staged) {
+            // Retry briefly so transient handles (such as background Git probes or AV
+            // scans) clear without failing the archive, while a held file still refuses.
+            if let Err(error) = rename_directory(&path, &staged) {
                 self.record_removal(id, false)?;
                 return Err(error).with_context(|| {
                     format!(
@@ -357,7 +409,7 @@ impl WorkspaceManager {
                     in_daemon_slot(&path) && dunce::canonicalize(&staged)? == staged,
                     "managed worktree path has changed"
                 );
-                fs::rename(&staged, &path).with_context(|| {
+                rename_directory(&staged, &path).with_context(|| {
                     format!(
                         "{error:#}; nothing was deleted, the files are in {}",
                         staged.display()
@@ -386,7 +438,7 @@ impl WorkspaceManager {
                         && is_missing(&staged),
                     "managed worktree path has changed"
                 );
-                fs::rename(&path, &staged).with_context(|| {
+                rename_directory(&path, &staged).with_context(|| {
                     format!(
                         "{error:#}; Git no longer lists the worktree, the files are in {path_str}"
                     )
@@ -423,10 +475,6 @@ impl WorkspaceManager {
 
     /// After a stop between the rename and the Git step, no file is deleted yet.
     /// Put the checkout back, so that every check of the archive applies again.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "Archive recovery moves the worktree folder back"
-    )]
     fn restore_interrupted_removal(
         &self,
         programs: &ProgramTable,
@@ -456,12 +504,12 @@ impl WorkspaceManager {
         }
         // Rename back first so direct symlinks and junctions in Git's list
         // resolve to `checkout` before checking folder identity.
-        fs::rename(&staged, path).context("restore the worktree")?;
+        rename_directory(&staged, path).context("restore the worktree")?;
         let listed = list_worktrees(programs, common)?
             .iter()
             .any(|entry| is_same_folder(&entry.path, path));
         if !listed {
-            fs::rename(path, &staged).context("stage the worktree for deletion")?;
+            rename_directory(path, &staged).context("stage the worktree for deletion")?;
         }
         Ok(())
     }
@@ -1718,5 +1766,59 @@ mod tests {
         assert!(is_missing(&staged), "staged folder must be moved back");
         assert_eq!(list_worktrees(&programs, &common)?.len(), 2);
         Ok(())
+    }
+
+    #[test]
+    fn retry_directory_rename_succeeds_after_transient_windows_errors() -> Result<()> {
+        let mut errors = vec![Some(5), Some(32), Some(33), None].into_iter();
+        let mut sleeps = Vec::new();
+        retry_directory_rename(
+            || match errors.next().flatten() {
+                Some(code) => Err(std::io::Error::from_raw_os_error(code)),
+                None => Ok(()),
+            },
+            |duration| sleeps.push(duration),
+        )?;
+        assert_eq!(
+            sleeps,
+            vec![
+                std::time::Duration::from_millis(10),
+                std::time::Duration::from_millis(20),
+                std::time::Duration::from_millis(40),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retry_directory_rename_stops_on_non_transient_error() {
+        let mut attempts = 0;
+        let mut sleeps = 0;
+        let error = retry_directory_rename(
+            || {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(2))
+            },
+            |_| sleeps += 1,
+        )
+        .expect_err("non-transient error must fail immediately");
+        assert_eq!(attempts, 1);
+        assert_eq!(sleeps, 0);
+        assert_eq!(error.raw_os_error(), Some(2));
+    }
+
+    #[test]
+    fn retry_directory_rename_exhausts_budget_and_returns_last_error() {
+        let mut sleeps = Vec::new();
+        let error = retry_directory_rename(
+            || Err(std::io::Error::from_raw_os_error(5)),
+            |duration| sleeps.push(duration),
+        )
+        .expect_err("persistent error must fail once budget expires");
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert_eq!(
+            sleeps.into_iter().sum::<std::time::Duration>(),
+            RENAME_RETRY_BUDGET
+        );
     }
 }

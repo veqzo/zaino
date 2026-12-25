@@ -17,7 +17,14 @@ const WORKSPACE_GIT_TIMEOUT: std::time::Duration = WATCHDOG;
 use crate::git::{
     GitOutput, IsolatedCheckout, WorkspaceGitAccess, run_workspace_git_raw, with_git_cancellation,
 };
+use crate::paths::paths_lexically_equal;
 use crate::programs::ProgramTable;
+
+/// A managed worktree is `<root>/worktree-*/checkout`. The Daemon owns the
+/// `worktree-*` slot and renames the checkout inside it before it deletes it.
+const SLOT_PREFIX: &str = "worktree-";
+const CHECKOUT_DIR: &str = "checkout";
+const REMOVING_DIR: &str = "removing";
 
 impl WorkspaceManager {
     /// Every MCP checkout is a worktree of its creator's repository, including
@@ -106,9 +113,9 @@ impl WorkspaceManager {
         fs::create_dir_all(root).context("create Workspace root")?;
         let root = dunce::canonicalize(root).context("resolve Workspace root")?;
         let slot = tempfile::Builder::new()
-            .prefix("worktree-")
+            .prefix(SLOT_PREFIX)
             .tempdir_in(root)?;
-        let path = slot.path().join("checkout");
+        let path = slot.path().join(CHECKOUT_DIR);
         let path_str = path.to_str().context("Workspace path is not UTF-8")?;
 
         // After the cancellation check, let Git and registry publication finish together.
@@ -220,68 +227,88 @@ impl WorkspaceManager {
         force: bool,
     ) -> Result<()> {
         let (path, common) = self.managed_worktree(id)?;
-        if path.try_exists()? {
-            ensure!(
-                dunce::canonicalize(&path)? == path
-                    && fs::symlink_metadata(path.join(".git"))
-                        .is_ok_and(|metadata| metadata.is_file()),
-                "managed worktree path has changed"
-            );
-            let top = git(programs, &path, &["rev-parse", "--show-toplevel"])?;
-            ensure!(
-                dunce::canonicalize(top.stdout_lossy().trim_end_matches(['\r', '\n']))? == path
-                    && common_dir(programs, &path)? == common,
-                "managed worktree path has changed"
-            );
-            if !force {
-                with_isolated_checkout(programs, &path, &common, |repo| {
-                    let entries = repo.run(
-                        programs,
-                        &["ls-files", "--stage", "-z"],
-                        WorkspaceGitAccess::ReadOnly,
-                    )?;
-                    let submodules = entries
-                        .stdout
-                        .split(|byte| *byte == 0)
-                        .any(|entry| entry.starts_with(b"160000 "));
-                    // Recursive status loads each submodule's own config, so
-                    // `--ignore-submodules=dirty` keeps it out of the submodules.
-                    let status = repo.run(
-                        programs,
-                        &[
-                            "status",
-                            "--porcelain=v1",
-                            "--untracked-files=all",
-                            "--ignore-submodules=dirty",
-                        ],
-                        WorkspaceGitAccess::ReadOnly,
-                    )?;
-                    let dirty = !status.stdout.is_empty();
-                    // One refusal names every reason: a confirmed archive skips both checks.
-                    match (submodules, dirty) {
-                        (false, false) => Ok(()),
-                        (false, true) => {
-                            bail!("worktree has uncommitted changes; confirmation required")
+        self.restore_interrupted_removal(programs, id, &path, &common)?;
+        if !path.try_exists()? {
+            ensure!(is_missing(&path), "managed worktree path has changed");
+            return Ok(());
+        }
+        // Equal only when no part of the path is a link or a junction.
+        ensure!(
+            dunce::canonicalize(&path)? == path,
+            "managed worktree path has changed"
+        );
+        match fs::symlink_metadata(path.join(".git")) {
+            Ok(metadata) if metadata.is_file() => {
+                let top = git(programs, &path, &["rev-parse", "--show-toplevel"])?;
+                ensure!(
+                    dunce::canonicalize(top.stdout_lossy().trim_end_matches(['\r', '\n']))? == path
+                        && common_dir(programs, &path)? == common,
+                    "managed worktree path has changed"
+                );
+                if !force {
+                    with_isolated_checkout(programs, &path, &common, |repo| {
+                        let entries = repo.run(
+                            programs,
+                            &["ls-files", "--stage", "-z"],
+                            WorkspaceGitAccess::ReadOnly,
+                        )?;
+                        let submodules = entries
+                            .stdout
+                            .split(|byte| *byte == 0)
+                            .any(|entry| entry.starts_with(b"160000 "));
+                        // Recursive status loads each submodule's own config, so
+                        // `--ignore-submodules=dirty` keeps it out of the submodules.
+                        let status = repo.run(
+                            programs,
+                            &[
+                                "status",
+                                "--porcelain=v1",
+                                "--untracked-files=all",
+                                "--ignore-submodules=dirty",
+                            ],
+                            WorkspaceGitAccess::ReadOnly,
+                        )?;
+                        let dirty = !status.stdout.is_empty();
+                        // One refusal names every reason: a confirmed archive skips both checks.
+                        match (submodules, dirty) {
+                            (false, false) => Ok(()),
+                            (false, true) => {
+                                bail!("worktree has uncommitted changes; confirmation required")
+                            }
+                            (true, false) => {
+                                bail!("worktree contains submodules; confirmation required")
+                            }
+                            (true, true) => bail!(
+                                "worktree contains submodules and has uncommitted changes; confirmation required"
+                            ),
                         }
-                        (true, false) => {
-                            bail!("worktree contains submodules; confirmation required")
-                        }
-                        (true, true) => bail!(
-                            "worktree contains submodules and has uncommitted changes; confirmation required"
-                        ),
-                    }
-                })?;
+                    })?;
+                }
             }
-        } else {
-            ensure!(
-                fs::symlink_metadata(&path)
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
-                "managed worktree path has changed"
-            );
+            // `git worktree remove` stopped part way, for example on an open file.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ensure!(in_daemon_slot(&path), "managed worktree path has changed");
+                ensure!(
+                    !list_worktrees(programs, &common)?.iter().any(|entry| {
+                        !paths_lexically_equal(&entry.path, &path)
+                            && (entry.path.starts_with(&path) || is_same_folder(&entry.path, &path))
+                    }),
+                    "Git lists another worktree in {} or lists it at another path; nothing was deleted",
+                    path.display()
+                );
+                ensure!(
+                    force,
+                    "worktree Git data is missing and Zaino cannot check for uncommitted changes; confirmation required"
+                );
+            }
+            _ => bail!("managed worktree path has changed"),
         }
         Ok(())
     }
 
+    /// Removes the checkout in steps that a later call can continue: record the
+    /// removal, rename the checkout, drop the Git entry, delete the files. No file
+    /// is deleted while Git still lists the worktree.
     pub(crate) fn remove_worktree(
         &self,
         programs: &ProgramTable,
@@ -291,24 +318,62 @@ impl WorkspaceManager {
         self.check_archive(programs, id, force)?;
         let (path, common) = self.managed_worktree(id)?;
         let path_str = path.to_str().context("Workspace path is not UTF-8")?;
+        let staged = path.with_file_name(REMOVING_DIR);
+        if path.try_exists()? {
+            // Files that an earlier removal left behind.
+            if self.removal_started(id)? && !is_missing(&staged) {
+                delete_staged(&staged)?;
+            }
+            // Git checks the lock only after the rename, so look before it.
+            ensure!(
+                !list_worktrees(programs, &common)?
+                    .iter()
+                    .any(|entry| entry.locked && is_same_folder(&entry.path, &path)),
+                "worktree is locked; nothing was deleted and {path_str} is still on disk"
+            );
+            ensure!(
+                in_daemon_slot(&path) && is_missing(&staged),
+                "managed worktree path has changed"
+            );
+            self.record_removal(id, true)?;
+            // Windows refuses this while a program has a file in the folder open.
+            if let Err(error) = fs::rename(&path, &staged) {
+                self.record_removal(id, false)?;
+                return Err(error).with_context(|| {
+                    format!(
+                        "Nothing was deleted; the worktree is still on disk at {path_str}. Close each program that uses it and try again"
+                    )
+                });
+            }
+        }
+
         // check_archive just checked cleanliness unless the caller confirmed
-        // removal. Git's own second status would reload untrusted filters.
-        // A single --force still respects a locked worktree.
+        // removal. A single --force still respects a locked worktree.
         let args = ["worktree", "remove", "--force", "--", path_str];
         if let Err(error) = git_mutating(programs, &common, &args) {
-            // A previous attempt can have removed the worktree before registry publication failed.
-            let output = git(
-                programs,
-                &common,
-                &["worktree", "list", "--porcelain", "-z"],
-            )?;
-            let listed = output.stdout_lossy().split('\0').any(|line| {
-                line.strip_prefix("worktree ")
-                    .is_some_and(|entry| Path::new(entry) == path)
+            // A previous attempt can have removed the Git entry already.
+            let listed = list_worktrees(programs, &common).map(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| paths_lexically_equal(&entry.path, &path))
             });
-            if listed || path.try_exists()? {
-                return Err(error);
+            if !matches!(listed, Ok(false)) {
+                if !is_missing(&staged) && is_missing(&path) {
+                    fs::rename(&staged, &path).with_context(|| {
+                        format!(
+                            "{error:#}; nothing was deleted, the files are in {}",
+                            staged.display()
+                        )
+                    })?;
+                    self.record_removal(id, false)?;
+                }
+                return Err(error.context(format!(
+                    "Nothing was deleted; the worktree is still on disk at {path_str}"
+                )));
             }
+        }
+        if self.removal_started(id)? && !is_missing(&staged) {
+            delete_staged(&staged)?;
         }
 
         let mut registry = self
@@ -320,6 +385,7 @@ impl WorkspaceManager {
         updated.managed_worktrees.remove(id);
         updated.common_dirs.remove(id);
         updated.github_remotes.remove(id);
+        updated.removing_worktrees.remove(id);
         updated.by_id.remove(id);
         self.persist(&updated)?;
         *registry = updated;
@@ -331,6 +397,62 @@ impl WorkspaceManager {
         {
             tracing::debug!(?error, "could not remove empty worktree slot");
         }
+        Ok(())
+    }
+
+    /// After a stop between the rename and the Git step, no file is deleted yet.
+    /// Put the checkout back, so that every check of the archive applies again.
+    fn restore_interrupted_removal(
+        &self,
+        programs: &ProgramTable,
+        id: &str,
+        path: &Path,
+        common: &Path,
+    ) -> Result<()> {
+        let staged = path.with_file_name(REMOVING_DIR);
+        if !self.removal_started(id)? || is_missing(&staged) {
+            return Ok(());
+        }
+        ensure!(
+            in_daemon_slot(path) && dunce::canonicalize(&staged)? == staged,
+            "managed worktree path has changed"
+        );
+        let listed = list_worktrees(programs, common)?
+            .iter()
+            .any(|entry| paths_lexically_equal(&entry.path, path));
+        if listed {
+            ensure!(
+                is_missing(path),
+                "both {} and {} exist; nothing was deleted. Move one of them away",
+                path.display(),
+                staged.display()
+            );
+            fs::rename(&staged, path).context("restore the worktree")?;
+        }
+        Ok(())
+    }
+
+    fn removal_started(&self, id: &str) -> Result<bool> {
+        let registry = self
+            .inner
+            .lock()
+            .map_err(|_| super::WorkspaceError::LockPoisoned)?;
+        Ok(registry.removing_worktrees.contains(id))
+    }
+
+    fn record_removal(&self, id: &str, started: bool) -> Result<()> {
+        let mut registry = self
+            .inner
+            .lock()
+            .map_err(|_| super::WorkspaceError::LockPoisoned)?;
+        let mut updated = registry.clone();
+        if started {
+            updated.removing_worktrees.insert(id.to_owned());
+        } else {
+            updated.removing_worktrees.remove(id);
+        }
+        self.persist(&updated)?;
+        *registry = updated;
         Ok(())
     }
 
@@ -365,6 +487,67 @@ impl WorkspaceManager {
             .context("workspace is not a Daemon-managed worktree")?;
         Ok((PathBuf::from(&workspace.path), common.clone()))
     }
+}
+
+fn is_missing(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn in_daemon_slot(path: &Path) -> bool {
+    path.file_name() == Some(OsStr::new(CHECKOUT_DIR))
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(OsStr::to_str)
+            .is_some_and(|slot| slot.starts_with(SLOT_PREFIX))
+}
+
+/// `std` removes a link or a junction itself and never follows it.
+fn delete_staged(staged: &Path) -> Result<()> {
+    ensure!(
+        dunce::canonicalize(staged)? == staged,
+        "managed worktree path has changed"
+    );
+    fs::remove_dir_all(staged).with_context(|| {
+        format!(
+            "Git no longer lists the worktree; the files that are not deleted are still on disk in {}",
+            staged.display()
+        )
+    })
+}
+
+struct ListedWorktree {
+    path: PathBuf,
+    locked: bool,
+}
+
+/// The worktrees that the pinned repository lists, also those that are missing.
+fn list_worktrees(programs: &ProgramTable, common: &Path) -> Result<Vec<ListedWorktree>> {
+    // Git would search the parent folders if the pinned directory were no repository.
+    ensure!(
+        common_dir(programs, common)? == common,
+        "Workspace repository changed"
+    );
+    let output = git(programs, common, &["worktree", "list", "--porcelain", "-z"])?;
+    let mut entries: Vec<ListedWorktree> = Vec::new();
+    for line in output.stdout_lossy().split('\0') {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            entries.push(ListedWorktree {
+                path: PathBuf::from(path),
+                locked: false,
+            });
+        } else if (line == "locked" || line.starts_with("locked "))
+            && let Some(entry) = entries.last_mut()
+        {
+            entry.locked = true;
+        }
+    }
+    Ok(entries)
+}
+
+fn is_same_folder(listed: &Path, checkout: &Path) -> bool {
+    paths_lexically_equal(listed, checkout)
+        || same_file::is_same_file(listed, checkout).unwrap_or(false)
 }
 
 pub(super) struct VerifiedGitCheckout {

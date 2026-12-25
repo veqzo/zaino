@@ -257,6 +257,16 @@ after ten minutes. `script.output` reports output and the terminal result.
 `workspace.cancel_operation` stops a running script and leaves its checkout
 and any files it already wrote in place.
 
+`workspace.archive` removes a managed checkout in steps that a later call can
+continue after an error or a stop of the Daemon. It adds the Workspace to
+`removing_worktrees` in `workspaces.json`, renames `<slot>/checkout` to
+`<slot>/removing`, removes the Git entry and then deletes the files. Windows
+refuses the rename while a file in the folder is open, so nothing is deleted
+then. While Git still lists the worktree, a later call renames it back and
+applies every check again. A checkout without `.git` is deleted only after the
+user confirms it, when it is in a Daemon slot, no part of its path is a link and
+Git lists no other worktree in it.
+
 Worktree archive checks for uncommitted changes before stopping Sessions. A
 refusal or cancellation before Session archival leaves the checkout, registry,
 and Sessions unchanged. Once Session archival begins, the Daemon finishes the

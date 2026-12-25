@@ -321,6 +321,7 @@ const REGISTRY_KEYS: &[&str] = &[
     "managed_worktrees",
     "common_dirs",
     "github_remotes",
+    "removing_worktrees",
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -335,6 +336,9 @@ struct WorkspaceRegistry {
     common_dirs: BTreeMap<String, PathBuf>,
     /// GitHub host and repository read from each Workspace's Git remote at registration.
     github_remotes: BTreeMap<String, GitHubRemote>,
+    /// Managed Workspaces whose archive passed every check and started to remove
+    /// the checkout. A later archive can then finish it.
+    removing_worktrees: BTreeSet<String>,
     /// Unknown top-level fields from `workspaces.json`, preserved across rewrites.
     foreign: BTreeMap<String, serde_json::Value>,
     /// Unknown fields inside Workspace entries, keyed by Workspace ID.
@@ -352,6 +356,8 @@ struct WorkspaceRegistryWire {
     common_dirs: BTreeMap<String, PathBuf>,
     #[serde(default)]
     github_remotes: BTreeMap<String, GitHubRemote>,
+    #[serde(default)]
+    removing_worktrees: BTreeSet<String>,
     #[serde(flatten)]
     foreign: BTreeMap<String, serde_json::Value>,
 }
@@ -380,6 +386,7 @@ impl<'de> Deserialize<'de> for WorkspaceRegistry {
             managed_worktrees: wire.managed_worktrees,
             common_dirs: wire.common_dirs,
             github_remotes: wire.github_remotes,
+            removing_worktrees: wire.removing_worktrees,
             foreign: wire.foreign,
             workspace_foreign,
         })
@@ -417,6 +424,9 @@ impl Serialize for WorkspaceRegistry {
         map.serialize_entry("common_dirs", &self.common_dirs)?;
         if !self.github_remotes.is_empty() {
             map.serialize_entry("github_remotes", &self.github_remotes)?;
+        }
+        if !self.removing_worktrees.is_empty() {
+            map.serialize_entry("removing_worktrees", &self.removing_worktrees)?;
         }
         for (key, value) in &self.foreign {
             if !REGISTRY_KEYS.contains(&key.as_str()) {

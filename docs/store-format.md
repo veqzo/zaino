@@ -142,6 +142,8 @@ The Daemon checks that generation can reproduce the edit from that source. It pr
 
 A successful adoption replaces the Store source atomically and updates the manifest hash to clear Drift. The native file retains its bytes and ownership. If the manifest write fails after the Store write, the caller gets an error that identifies the Store source containing the edit. The old manifest still reports Drift. Retrying the action can update the manifest without rewriting the Store file. Once the Store write starts, the Daemon attempts to finish the manifest update even if the request is cancelled.
 
+The same directory holds the Workspace registry, `workspaces.json`. Its optional `removing_worktrees` list names the Workspaces whose archive started to remove the checkout (see [Managed Workspaces](../ARCHITECTURE.md#managed-workspaces)). A Daemon keeps fields that it does not know.
+
 ## 7. Project Files in Effective Config
 
 For a directory `<dir>`, `Effective config` (`DESIGN.md` §14) discovers Project files per Harness and adds them to `At start` and `On demand` alongside global (`Zaino` and `Unmanaged`) items:

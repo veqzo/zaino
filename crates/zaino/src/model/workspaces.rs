@@ -280,6 +280,11 @@ impl Workspaces {
         }
     }
 
+    /// Both Daemon lists have been applied to this model.
+    pub(crate) fn lists_loaded(&self) -> bool {
+        self.loaded
+    }
+
     /// Reconcile persisted tabs only after both Daemon lists succeed.
     pub(crate) fn apply(&mut self, snapshot: WorkspaceSnapshot) -> bool {
         if self.loaded && *self.snapshot == snapshot {

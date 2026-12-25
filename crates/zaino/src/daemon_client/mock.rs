@@ -123,6 +123,7 @@ pub struct MockDaemonClient {
     workspace_confirmations: Mutex<HashMap<String, MockWorkspaceConfirmation>>,
     workspace_add_responses: ControlledResponses<WorkspaceAddResult>,
     session_create_responses: ControlledResponses<SessionCreateResult>,
+    session_list_responses: ControlledResponses<SessionListResult>,
     workspace_archive_calls: Mutex<Vec<WorkspaceArchiveParams>>,
     workspace_archive_confirmations: Mutex<HashMap<String, String>>,
     workspace_archive_responses: ControlledResponses<()>,
@@ -283,6 +284,7 @@ impl MockDaemonClient {
             workspace_confirmations: Mutex::new(HashMap::new()),
             workspace_add_responses: ControlledResponses::new(),
             session_create_responses: ControlledResponses::new(),
+            session_list_responses: ControlledResponses::new(),
             workspace_archive_calls: Mutex::new(Vec::new()),
             workspace_archive_confirmations: Mutex::new(HashMap::new()),
             workspace_archive_responses: ControlledResponses::new(),
@@ -602,6 +604,13 @@ impl MockDaemonClient {
     /// Number of `workspace.list` and `session.list` requests so far.
     pub fn list_calls(&self) -> usize {
         self.list_calls.load(Ordering::SeqCst)
+    }
+
+    /// Holds the next `session.list` response until the test sends one.
+    pub fn hold_session_list(
+        &self,
+    ) -> oneshot::Sender<Result<SessionListResult, DaemonClientError>> {
+        self.session_list_responses.hold()
     }
 
     /// Supplies the recorded launch config for a Session.
@@ -1773,6 +1782,9 @@ impl DaemonClient for MockDaemonClient {
     fn session_list(&self, params: SessionListParams) -> ClientFuture<'_, SessionListResult> {
         Box::pin(async move {
             self.list_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(controlled) = self.session_list_responses.next().await {
+                return controlled;
+            }
             let guard = self
                 .sessions
                 .lock()

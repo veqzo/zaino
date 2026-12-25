@@ -105,7 +105,7 @@ Session status dot: needs permission `accent`, running `success` (+ pulse ring),
 
 ## 3. Window layout
 
-Design size 1280×800. Must resize: sidebar and drawer are fixed width, main flexes, content columns are centred with a max width, views scroll.
+Design size 1280×800. Design minimum 1024×700. Native minimum 640×480 logical pixels; GPUI multiplies it by the display scale, so a 1920×1080 screen at 150 % display scale still fits. Must resize: sidebar and drawer are fixed width, main flexes, content columns are centred with a max width, below the design minimum views still work and pages scroll.
 
 ```
 ┌ sidebar 244 ┬ main (flex, margin 8 8 8 0, radius 16, 1px) ┬ drawer 0 | 272 ┐
@@ -390,7 +390,7 @@ crates/zaino/
 
 ## 8. Done means
 - Each UI ticket includes a Client screenshot at 1280×800 with the mockup's demo data, next to the reference image. The user approves the look of each view. GPUI's headless renderer makes the screenshots on Linux with a software Vulkan driver. Check the title bar and the feel of the motion in a real window.
-- Every view matches its screenshot (`01`–`12` and §13) at 1280×800 and still works at 1024×700 and maximised.
+- Every view matches its screenshot (`01`–`12` and §13) at 1280×800 and still works at the 1024×700 design minimum and maximised.
 - Every interaction in section 4 works with mouse and keyboard.
 - Every row of 5.2–5.4 is implemented, interruptible, and off under Reduce motion.
 - Idle CPU is near zero (no stray frame requests).

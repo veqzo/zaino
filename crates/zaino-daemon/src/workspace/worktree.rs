@@ -245,6 +245,7 @@ impl WorkspaceManager {
                         && common_dir(programs, &path)? == common,
                     "managed worktree path has changed"
                 );
+                ensure_no_nested_worktree(programs, &common, &path, false)?;
                 if !force {
                     with_isolated_checkout(programs, &path, &common, |repo| {
                         let entries = repo.run(
@@ -288,14 +289,7 @@ impl WorkspaceManager {
             // `git worktree remove` stopped part way, for example on an open file.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 ensure!(in_daemon_slot(&path), "managed worktree path has changed");
-                ensure!(
-                    !list_worktrees(programs, &common)?.iter().any(|entry| {
-                        !paths_lexically_equal(&entry.path, &path)
-                            && (entry.path.starts_with(&path) || is_same_folder(&entry.path, &path))
-                    }),
-                    "Git lists another worktree in {} or lists it at another path; nothing was deleted",
-                    path.display()
-                );
+                ensure_no_nested_worktree(programs, &common, &path, true)?;
                 ensure!(
                     force,
                     "worktree Git data is missing and Zaino cannot check for uncommitted changes; confirmation required"
@@ -575,6 +569,41 @@ fn list_worktrees(programs: &ProgramTable, common: &Path) -> Result<Vec<ListedWo
         }
     }
     Ok(entries)
+}
+
+fn ensure_no_nested_worktree(
+    programs: &ProgramTable,
+    common: &Path,
+    path: &Path,
+    refuse_alias: bool,
+) -> Result<()> {
+    let blocked = list_worktrees(programs, common)?.iter().any(|entry| {
+        let nested = !is_same_folder(&entry.path, path)
+            && (entry.path.starts_with(path)
+                || entry
+                    .path
+                    .ancestors()
+                    .skip(1)
+                    .any(|ancestor| is_same_folder(ancestor, path)));
+        let alias = refuse_alias
+            && !paths_lexically_equal(&entry.path, path)
+            && is_same_folder(&entry.path, path);
+        nested || alias
+    });
+    if refuse_alias {
+        ensure!(
+            !blocked,
+            "Git lists another worktree in {} or lists it at another path; nothing was deleted",
+            path.display()
+        );
+    } else {
+        ensure!(
+            !blocked,
+            "Git lists another worktree in {}; nothing was deleted",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 fn is_same_folder(listed: &Path, checkout: &Path) -> bool {

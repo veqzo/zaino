@@ -4,6 +4,7 @@
 //! preferences stay on this device in a small JSON file outside the Store.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use directories::ProjectDirs;
@@ -219,6 +220,11 @@ pub(crate) fn save_client_json<T: Serialize>(
     } else {
         FilePermissions::UserOnly
     };
+    // Serialize in-process replaces so concurrent saves do not fight for the target.
+    // The OS retry still covers contention from other processes.
+    let _replace_guard = CLIENT_SETTINGS_REPLACE_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     write_bytes_atomic_replacing(path, raw.as_bytes(), permissions, &ClientClock).map_err(
         |source| ClientSettingsError::Write {
             path: path.to_path_buf(),
@@ -226,6 +232,8 @@ pub(crate) fn save_client_json<T: Serialize>(
         },
     )
 }
+
+static CLIENT_SETTINGS_REPLACE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Resolves the per-device Client settings path.
 pub(crate) fn client_settings_path() -> Result<PathBuf, ClientSettingsError> {

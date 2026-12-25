@@ -2,6 +2,7 @@
 
 use super::{HarnessKind, Lineups, UsageStatus, UsageView, WARNING_PERCENT, ZainoShell, colors};
 use std::sync::Arc;
+use zaino_protocol::{LineupDto, UsageGetResult, UsageSnapshot};
 
 use crate::theme::{layout, unit};
 use crate::ui::components::{Button, button, presence};
@@ -223,6 +224,97 @@ impl NoticeKey {
     }
 }
 
+/// Why a Lineup cannot take over from the active Lineup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reason {
+    MissingRole,
+    HarnessAtLimit,
+    AboveThreshold,
+}
+
+enum HarnessLimit {
+    None,
+    Limited,
+    AboveThreshold,
+}
+
+fn window_crosses_threshold(
+    lineup: &LineupDto,
+    harness: &str,
+    entry: &UsageSnapshot,
+    window: &zaino_protocol::UsageWindowDto,
+) -> bool {
+    let threshold = lineup
+        .thresholds
+        .get(harness)
+        .and_then(|thresholds| thresholds.get(&window.id))
+        .or_else(|| entry.default_thresholds.get(&window.id))
+        .copied()
+        .map(f64::from);
+    threshold
+        .zip(window.used_percent)
+        .is_some_and(|(threshold, used)| used >= threshold)
+}
+
+fn harness_limit(lineup: &LineupDto, harness: &str, usage: &UsageGetResult) -> HarnessLimit {
+    let Some(entry) = usage.harnesses.get(harness) else {
+        return HarnessLimit::None;
+    };
+    if entry.status == UsageStatus::Unknown {
+        return HarnessLimit::None;
+    }
+    if entry.status == UsageStatus::Limited {
+        return HarnessLimit::Limited;
+    }
+    if entry
+        .windows
+        .iter()
+        .any(|window| window_crosses_threshold(lineup, harness, entry, window))
+    {
+        return HarnessLimit::AboveThreshold;
+    }
+    HarnessLimit::None
+}
+
+/// Returns `Ok(())` when `candidate` can continue the Roles of `active`.
+///
+/// The candidate must assign a Harness to each Role of `active`. A shared Role
+/// cannot keep a Harness that is at its limit for `active`. A candidate Harness
+/// with a known status that is limited or crossed its threshold also blocks the
+/// switch. Unknown Harness status does not block the offer.
+fn can_take_over(
+    active: &LineupDto,
+    candidate: &LineupDto,
+    usage: &UsageGetResult,
+) -> Result<(), Reason> {
+    for role in active.roles.keys() {
+        if !candidate.roles.contains_key(role) {
+            return Err(Reason::MissingRole);
+        }
+    }
+    for (role, assignment) in &active.roles {
+        let Some(candidate_assignment) = candidate.roles.get(role) else {
+            return Err(Reason::MissingRole);
+        };
+        if candidate_assignment.harness == assignment.harness
+            && !matches!(
+                harness_limit(active, &assignment.harness, usage),
+                HarnessLimit::None
+            )
+        {
+            return Err(Reason::HarnessAtLimit);
+        }
+    }
+    for assignment in candidate.roles.values() {
+        match harness_limit(candidate, &assignment.harness, usage) {
+            HarnessLimit::None => {}
+            HarnessLimit::Limited => return Err(Reason::HarnessAtLimit),
+            HarnessLimit::AboveThreshold => return Err(Reason::AboveThreshold),
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct Suggestion {
     key: NoticeKey,
     target: String,
@@ -231,15 +323,18 @@ pub(super) struct Suggestion {
 
 impl UsageView {
     fn notice(&self, lineups: &Lineups) -> Option<Notice> {
+        let usage = self.observed.as_ref()?;
         let status = lineups.first_status()?;
         let active = status.active_id.as_deref()?;
         let lineup = status.lineups.iter().find(|lineup| lineup.id == active)?;
         let target = |id: &str| {
-            status
+            let candidate = status
                 .lineups
                 .iter()
-                .find(|candidate| candidate.id == id && candidate.id != active)
-                .map(|candidate| (candidate.id.clone(), candidate.name.clone()))
+                .find(|candidate| candidate.id == id && candidate.id != active)?;
+            can_take_over(lineup, candidate, usage)
+                .ok()
+                .map(|()| (candidate.id.clone(), candidate.name.clone()))
         };
         for harness in HarnessKind::ALL {
             let id = harness.as_str();
@@ -256,17 +351,10 @@ impl UsageView {
             if entry.status == UsageStatus::Unknown {
                 continue;
             }
-            let thresholds = lineup.thresholds.get(id);
-            let mut crossed = entry.windows.iter().filter(|window| {
-                let threshold = thresholds
-                    .and_then(|thresholds| thresholds.get(&window.id))
-                    .or_else(|| entry.default_thresholds.get(&window.id))
-                    .copied()
-                    .map(f64::from);
-                threshold
-                    .zip(window.used_percent)
-                    .is_some_and(|(threshold, used)| used >= threshold)
-            });
+            let mut crossed = entry
+                .windows
+                .iter()
+                .filter(|window| window_crosses_threshold(lineup, id, entry, window));
             let limited = entry.status == UsageStatus::Limited;
             let make_key = |window: Option<&zaino_protocol::UsageWindowDto>| NoticeKey {
                 lineup: active.into(),
@@ -457,6 +545,7 @@ impl ZainoShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zaino_protocol::{LineupAssignmentDto, LineupDto, UsageGetResult, UsageSnapshot};
 
     fn key(reset: u64, returning: bool) -> NoticeKey {
         NoticeKey {
@@ -476,5 +565,130 @@ mod tests {
         assert_eq!(key(100, false), key(160, false));
         assert_eq!(key(100, true), key(160, true));
         assert_ne!(key(100, false), key(100, true));
+    }
+
+    #[test]
+    fn notice_labels_name_the_limit() {
+        let name = HarnessKind::DEFAULT.display_name();
+        let mut limited = key(100, false);
+        limited.limited = true;
+        assert_eq!(limited.label(), format!("{name} reached a Usage limit."));
+        assert_eq!(
+            key(100, false).label(),
+            format!("{name} is near a Usage limit.")
+        );
+        let mut returning = key(100, true);
+        returning.limited = true;
+        assert_eq!(returning.label(), format!("{name} Usage has reset."));
+    }
+
+    fn lineup_with(roles: &[(&str, &str)]) -> LineupDto {
+        LineupDto {
+            id: "lineup".into(),
+            name: "Lineup".into(),
+            description: String::new(),
+            fallback: None,
+            thresholds: std::collections::BTreeMap::new(),
+            roles: roles
+                .iter()
+                .map(|(role, harness)| {
+                    (
+                        (*role).to_owned(),
+                        LineupAssignmentDto {
+                            harness: (*harness).to_owned(),
+                            model: None,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn snapshot(status: UsageStatus, used: Option<f64>) -> UsageSnapshot {
+        UsageSnapshot {
+            status,
+            windows: used.map_or_else(Vec::new, |used| {
+                vec![zaino_protocol::UsageWindowDto {
+                    id: "five_hour".into(),
+                    label: "5-hour".into(),
+                    duration_seconds: Some(18_000),
+                    used_percent: Some(used),
+                    resets_at_epoch_seconds: None,
+                }]
+            }),
+            ..UsageSnapshot::default()
+        }
+    }
+
+    fn usage(entries: &[(&str, UsageSnapshot)]) -> UsageGetResult {
+        UsageGetResult {
+            harnesses: entries
+                .iter()
+                .map(|(harness, snapshot)| ((*harness).to_owned(), snapshot.clone()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn can_take_over_table() {
+        let primary = HarnessKind::DEFAULT.as_str();
+        let secondary = HarnessKind::ALL[1].as_str();
+        let active = lineup_with(&[("Default", primary)]);
+        let same = lineup_with(&[("Default", primary)]);
+        let alternate = lineup_with(&[("Default", secondary)]);
+        let missing = lineup_with(&[]);
+        let limited_primary = usage(&[(primary, snapshot(UsageStatus::Limited, None))]);
+        let limited_both = usage(&[
+            (primary, snapshot(UsageStatus::Limited, None)),
+            (secondary, snapshot(UsageStatus::Limited, None)),
+        ]);
+        let available_both = usage(&[
+            (primary, snapshot(UsageStatus::Available, Some(10.0))),
+            (secondary, snapshot(UsageStatus::Available, Some(10.0))),
+        ]);
+        let unknown = usage(&[
+            (primary, snapshot(UsageStatus::Limited, None)),
+            (secondary, snapshot(UsageStatus::Unknown, Some(100.0))),
+        ]);
+
+        assert_eq!(
+            can_take_over(&active, &same, &limited_primary),
+            Err(Reason::HarnessAtLimit)
+        );
+        assert_eq!(
+            can_take_over(&active, &alternate, &limited_both),
+            Err(Reason::HarnessAtLimit)
+        );
+        assert_eq!(
+            can_take_over(&active, &missing, &available_both),
+            Err(Reason::MissingRole)
+        );
+        assert_eq!(can_take_over(&active, &alternate, &unknown), Ok(()));
+        assert_eq!(can_take_over(&active, &alternate, &available_both), Ok(()));
+
+        let mut active_threshold = active.clone();
+        active_threshold.thresholds.insert(
+            primary.to_owned(),
+            std::collections::BTreeMap::from([("five_hour".into(), 70)]),
+        );
+        let started = usage(&[(primary, snapshot(UsageStatus::Available, Some(75.0)))]);
+        assert_eq!(
+            can_take_over(&active_threshold, &same, &started),
+            Err(Reason::HarnessAtLimit)
+        );
+
+        let mut strict = alternate.clone();
+        strict.thresholds.insert(
+            secondary.to_owned(),
+            std::collections::BTreeMap::from([("five_hour".into(), 80)]),
+        );
+        let over = usage(&[
+            (primary, snapshot(UsageStatus::Limited, None)),
+            (secondary, snapshot(UsageStatus::Available, Some(85.0))),
+        ]);
+        assert_eq!(
+            can_take_over(&active, &strict, &over),
+            Err(Reason::AboveThreshold)
+        );
     }
 }

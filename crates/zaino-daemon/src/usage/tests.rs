@@ -55,7 +55,9 @@ fn manager_with_settings(home: &Path, settings: &str) -> anyhow::Result<UsageMan
         ..PathOverrides::default()
     })?;
     write_token(&paths, TOKEN)?;
-    Ok(UsageManager::new(paths, crate::notify::Notifier::default()))
+    let mut manager = UsageManager::new(paths, crate::notify::Notifier::default());
+    manager.use_process_env = false;
+    Ok(manager)
 }
 
 fn write_token(paths: &DaemonPaths, token: &str) -> anyhow::Result<()> {
@@ -114,11 +116,31 @@ impl Reply {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct RecordedRequest {
     path: String,
     token: Option<String>,
     at: Instant,
+}
+
+impl std::fmt::Debug for RecordedRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordedRequest")
+            .field("path", &self.path)
+            .field("token", &self.token.as_ref().map(|_| "[redacted]"))
+            .field("at", &self.at)
+            .finish()
+    }
+}
+
+fn assert_token_eq(actual: Option<&str>, expected: &str, label: &str) {
+    let matched = actual == Some(expected);
+    let state = if actual.is_some() {
+        "present (redacted)"
+    } else {
+        "missing"
+    };
+    assert!(matched, "{label} bearer token mismatch: {state}");
 }
 
 struct FakeServer {
@@ -343,6 +365,21 @@ impl PollerFixture {
     fn reconnect(&mut self) {
         self.demand = None;
         self.demand = Some(self.manager.demand());
+    }
+
+    async fn wait_account_settled(&self, pass: u64) -> anyhow::Result<()> {
+        let mut rx = self.manager.account_settled.subscribe();
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
+        let mut guard = tokio::task::spawn_blocking(move || {
+            let _waited = cancel_rx.recv_timeout(Duration::from_secs(2));
+        });
+        let settled = tokio::select! {
+            result = rx.wait_for(|&settled| settled >= pass) => result.is_ok(),
+            _ = &mut guard => false,
+        };
+        let _cancelled = cancel_tx.send(());
+        anyhow::ensure!(settled, "timed out waiting for account read pass {pass}");
+        Ok(())
     }
 
     async fn finish(mut self, server: &FakeServer) {
@@ -587,8 +624,8 @@ async fn rate_limit_retry_after_pauses_both_endpoints_until_deadline() -> anyhow
     let (usage, profile) = next_pass(&mut server).await.context("first pass")?;
     let started = usage.at;
     assert_eq!(profile.at, started);
-    assert_eq!(usage.token.as_deref(), Some(TOKEN));
-    assert_eq!(profile.token.as_deref(), Some(TOKEN));
+    assert_token_eq(usage.token.as_deref(), TOKEN, "usage");
+    assert_token_eq(profile.token.as_deref(), TOKEN, "profile");
     wait_published(&mut fixture.notifications).await?;
 
     let snapshot = fixture.manager.get().await;
@@ -601,7 +638,7 @@ async fn rate_limit_retry_after_pauses_both_endpoints_until_deadline() -> anyhow
     let snapshot_text = serde_json::to_string(&snapshot)?;
     assert!(
         !snapshot_text.contains(TOKEN),
-        "leaked token: {snapshot_text}"
+        "usage snapshot contained the bearer token"
     );
     assert!(!snapshot_text.contains("private reply body"));
 
@@ -615,8 +652,8 @@ async fn rate_limit_retry_after_pauses_both_endpoints_until_deadline() -> anyhow
     let (usage, profile) = next_pass(&mut server).await.context("after Retry-After")?;
     assert_waited(usage.at.duration_since(started), Duration::from_secs(7));
     assert_waited(profile.at.duration_since(started), Duration::from_secs(7));
-    assert_eq!(usage.token.as_deref(), Some(TOKEN_2));
-    assert_eq!(profile.token.as_deref(), Some(TOKEN_2));
+    assert_token_eq(usage.token.as_deref(), TOKEN_2, "usage");
+    assert_token_eq(profile.token.as_deref(), TOKEN_2, "profile");
     wait_published(&mut fixture.notifications).await?;
 
     fixture.finish(&server).await;
@@ -650,6 +687,7 @@ async fn account_rate_limit_pauses_both_endpoints_and_keeps_usage_windows() -> a
     let started = usage.at;
     assert_eq!(profile.at, started);
     wait_published(&mut fixture.notifications).await?;
+    fixture.wait_account_settled(1).await?;
 
     let snapshot = fixture.manager.get().await;
     let entry = snapshot
@@ -671,8 +709,8 @@ async fn account_rate_limit_pauses_both_endpoints_and_keeps_usage_windows() -> a
         .context("after account Retry-After")?;
     assert_waited(usage.at.duration_since(started), Duration::from_secs(7));
     assert_waited(profile.at.duration_since(started), Duration::from_secs(7));
-    assert_eq!(usage.token.as_deref(), Some(TOKEN_2));
-    assert_eq!(profile.token.as_deref(), Some(TOKEN_2));
+    assert_token_eq(usage.token.as_deref(), TOKEN_2, "usage");
+    assert_token_eq(profile.token.as_deref(), TOKEN_2, "profile");
     wait_published(&mut fixture.notifications).await?;
 
     fixture.finish(&server).await;
@@ -701,6 +739,7 @@ async fn account_rate_limit_without_header_backs_off() -> anyhow::Result<()> {
     let (usage, _) = next_pass(&mut server).await.context("first pass")?;
     let started = usage.at;
     wait_published(&mut fixture.notifications).await?;
+    fixture.wait_account_settled(1).await?;
 
     tokio::time::sleep(Duration::from_secs(299)).await;
     assert_no_request(&mut server).await?;
@@ -752,6 +791,7 @@ async fn both_endpoints_rate_limited_in_one_pass_count_one_strike_with_longest_w
     let started = usage.at;
     assert_eq!(profile.at, started);
     wait_published(&mut fixture.notifications).await?;
+    fixture.wait_account_settled(1).await?;
 
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_no_request(&mut server).await?;
@@ -763,6 +803,7 @@ async fn both_endpoints_rate_limited_in_one_pass_count_one_strike_with_longest_w
     assert_waited(profile.at.duration_since(started), Duration::from_secs(11));
     let second_started = usage.at;
     wait_published(&mut fixture.notifications).await?;
+    fixture.wait_account_settled(2).await?;
 
     tokio::time::sleep(Duration::from_secs(899)).await;
     assert_no_request(&mut server).await?;
@@ -927,8 +968,8 @@ async fn repeated_refusal_stops_polling_until_token_changes(
     write_token(&fixture.manager.paths, TOKEN_2)?;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let (usage, profile) = next_pass(&mut server).await.context("after token change")?;
-    assert_eq!(usage.token.as_deref(), Some(TOKEN_2));
-    assert_eq!(profile.token.as_deref(), Some(TOKEN_2));
+    assert_token_eq(usage.token.as_deref(), TOKEN_2, "usage");
+    assert_token_eq(profile.token.as_deref(), TOKEN_2, "profile");
     let elapsed = usage.at.duration_since(started);
     assert!(
         elapsed >= Duration::from_secs(7) && elapsed <= Duration::from_secs(9),

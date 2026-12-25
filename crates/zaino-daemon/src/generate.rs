@@ -6,6 +6,8 @@ mod execute;
 pub(crate) use execute::install_hook_script;
 mod prepare;
 pub(crate) use prepare::load_secrets;
+#[cfg(test)]
+pub(crate) use prepare::load_secrets_with_env;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

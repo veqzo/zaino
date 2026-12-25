@@ -91,6 +91,9 @@ async fn accept_usage_request(
     reason = "Integration test HTTP fixture accepts raw connections"
 )]
 async fn reads_only_while_a_client_is_connected() -> anyhow::Result<()> {
+    if rerun_without_claude_login("sessions::usage::reads_only_while_a_client_is_connected")? {
+        return Ok(());
+    }
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let tmp = usage_home(&format!(
         "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n",
@@ -135,6 +138,11 @@ async fn reads_only_while_a_client_is_connected() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn timer_reads_both_windows_and_clears_failed_reads() -> anyhow::Result<()> {
+    if rerun_without_claude_login(
+        "sessions::usage::timer_reads_both_windows_and_clears_failed_reads",
+    )? {
+        return Ok(());
+    }
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let tmp = usage_home(&format!(
         "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n",
@@ -186,6 +194,11 @@ async fn timer_reads_both_windows_and_clears_failed_reads() -> anyhow::Result<()
     reason = "Integration test HTTP fixture accepts raw connections"
 )]
 async fn rate_limited_read_clears_windows_and_pauses_both_endpoints() -> anyhow::Result<()> {
+    if rerun_without_claude_login(
+        "sessions::usage::rate_limited_read_clears_windows_and_pauses_both_endpoints",
+    )? {
+        return Ok(());
+    }
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let tmp = usage_home(&format!(
         "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n",
@@ -231,7 +244,10 @@ async fn rate_limited_read_clears_windows_and_pauses_both_endpoints() -> anyhow:
     let usage = wait_for_usage(&mut ws, "claude", |entry| entry["status"] == "unknown").await?;
     assert_eq!(usage["windows"], json!([]));
     let text = usage.to_string();
-    assert!(!text.contains(TOKEN), "leaked token: {text}");
+    assert!(
+        !text.contains(TOKEN),
+        "usage snapshot contained the bearer token"
+    );
     assert!(!text.contains("private reply body"));
 
     assert!(
@@ -706,7 +722,7 @@ async fn serve_usage_and_profile_with(
                 }
             }
         }
-        assert!(authorized, "expected Bearer {expected_token}");
+        assert!(authorized, "expected the synthetic bearer credential");
         assert!(beta_ok, "expected anthropic-beta: oauth-2025-04-20");
 
         if request_line.starts_with("GET /api/oauth/usage HTTP/1.1") {
@@ -734,6 +750,11 @@ async fn serve_usage_and_profile_with(
 #[tokio::test]
 async fn claude_reads_account_with_oauth_token_and_clears_when_token_missing() -> anyhow::Result<()>
 {
+    if rerun_without_claude_login(
+        "sessions::usage::claude_reads_account_with_oauth_token_and_clears_when_token_missing",
+    )? {
+        return Ok(());
+    }
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let tmp = usage_home(&format!(
         "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n",
@@ -776,6 +797,11 @@ async fn claude_reads_account_with_oauth_token_and_clears_when_token_missing() -
 
 #[tokio::test]
 async fn hanging_account_read_does_not_delay_usage_windows() -> anyhow::Result<()> {
+    if rerun_without_claude_login(
+        "sessions::usage::hanging_account_read_does_not_delay_usage_windows",
+    )? {
+        return Ok(());
+    }
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let tmp = usage_home(&format!(
         "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n",
@@ -813,6 +839,11 @@ async fn hanging_account_read_does_not_delay_usage_windows() -> anyhow::Result<(
 
 #[tokio::test]
 async fn failed_account_read_keeps_previous_account_for_same_token() -> anyhow::Result<()> {
+    if rerun_without_claude_login(
+        "sessions::usage::failed_account_read_keeps_previous_account_for_same_token",
+    )? {
+        return Ok(());
+    }
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let tmp = usage_home(&format!(
         "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n",

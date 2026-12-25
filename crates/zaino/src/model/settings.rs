@@ -179,6 +179,66 @@ pub(crate) fn load_client_json<T: Default + serde::de::DeserializeOwned>(
     }
 }
 
+/// Creates a new private temporary settings file next to `path` with a random name.
+///
+/// The `create_new` flag refuses every existing entry, including a symbolic link, so a
+/// competing writer can never share or remove this write's temporary file.
+fn create_temporary_settings_file(
+    path: &Path,
+) -> Result<(PathBuf, std::fs::File), ClientSettingsError> {
+    const ATTEMPTS: usize = 32;
+    const NONCE_BYTES: usize = 8;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let file_name = path.file_name().ok_or_else(|| ClientSettingsError::Write {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "settings path has no file name",
+        ),
+    })?;
+    let mut attempt = 0;
+    loop {
+        let mut nonce = [0u8; NONCE_BYTES];
+        getrandom::fill(&mut nonce).map_err(|source| ClientSettingsError::Write {
+            path: path.to_path_buf(),
+            source: source.into(),
+        })?;
+        let mut suffix = String::with_capacity(1 + NONCE_BYTES * 2 + 4);
+        suffix.push('.');
+        for byte in nonce {
+            suffix.push(HEX[(byte >> 4) as usize] as char);
+            suffix.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        suffix.push_str(".tmp");
+        let mut temporary_name = std::ffi::OsString::from(file_name);
+        temporary_name.push(suffix);
+        let temporary = path.with_file_name(temporary_name);
+
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temporary) {
+            Ok(file) => return Ok((temporary, file)),
+            Err(source)
+                if source.kind() == std::io::ErrorKind::AlreadyExists && attempt + 1 < ATTEMPTS =>
+            {
+                attempt += 1;
+            }
+            Err(source) => {
+                return Err(ClientSettingsError::Write {
+                    path: temporary,
+                    source,
+                });
+            }
+        }
+    }
+}
+
 pub(crate) fn save_client_json<T: Serialize>(
     value: &T,
     path: &Path,
@@ -190,44 +250,7 @@ pub(crate) fn save_client_json<T: Serialize>(
         })?;
     }
     let raw = serde_json::to_string_pretty(value).map_err(ClientSettingsError::Serialize)?;
-    let temporary = path.with_extension("json.tmp");
-    match std::fs::symlink_metadata(&temporary) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(ClientSettingsError::Write {
-                path: temporary,
-                source: std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "refusing symlink at settings temp path",
-                ),
-            });
-        }
-        Ok(_) => {
-            std::fs::remove_file(&temporary).map_err(|source| ClientSettingsError::Write {
-                path: temporary.clone(),
-                source,
-            })?;
-        }
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
-        Err(source) => {
-            return Err(ClientSettingsError::Write {
-                path: temporary,
-                source,
-            });
-        }
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temporary)
-        .map_err(|source| ClientSettingsError::Write {
-            path: temporary.clone(),
-            source,
-        })?;
+    let (temporary, mut file) = create_temporary_settings_file(path)?;
     if let Err(source) = file
         .write_all(raw.as_bytes())
         .and_then(|()| file.sync_all())
@@ -1044,7 +1067,13 @@ mod tests {
         settings.save_to_path(&path).expect("overwrite");
         let loaded = ClientSettings::load_from_path(&path).expect("reload");
         assert!(!loaded.reduce_motion);
-        assert!(!path.with_extension("json.tmp").exists());
+        assert_eq!(
+            std::fs::read_dir(tmp.path())
+                .expect("read dir")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect::<Vec<_>>(),
+            vec![std::ffi::OsString::from("client-settings.json")]
+        );
     }
 
     #[test]
@@ -1289,7 +1318,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_settings_are_private_and_refuse_a_symlink_temp_file() {
+    fn saved_settings_are_private_and_replace_a_symlink_at_the_target() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
         let path = tmp.path().join(CLIENT_SETTINGS_FILE);
         let settings = ClientSettings::default();
@@ -1310,34 +1339,181 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600, "settings mode was {mode:o}");
 
-            let temporary = path.with_extension("json.tmp");
             let victim = tmp.path().join("victim.json");
             std::fs::write(&victim, "do not touch").expect("write victim");
-            std::os::unix::fs::symlink(&victim, &temporary).expect("symlink temp path");
-            let err = settings
+            std::fs::remove_file(&path).expect("remove settings file");
+            std::os::unix::fs::symlink(&victim, &path).expect("symlink target path");
+
+            let updated = ClientSettings {
+                reduce_motion: true,
+                ..ClientSettings::default()
+            };
+            updated
                 .save_to_path(&path)
-                .expect_err("symlink temp path must be refused");
-            assert!(matches!(err, super::ClientSettingsError::Write { .. }));
+                .expect("save over target symlink");
+            assert!(
+                !std::fs::symlink_metadata(&path)
+                    .expect("settings metadata")
+                    .file_type()
+                    .is_symlink(),
+                "the target must become a regular file"
+            );
             assert_eq!(
                 std::fs::read_to_string(&victim).expect("read victim"),
                 "do not touch"
+            );
+            assert_eq!(
+                ClientSettings::load_from_path(&path).expect("load updated settings"),
+                updated
             );
         }
     }
 
     #[test]
-    fn stale_settings_temp_file_does_not_block_saving() {
+    fn stale_settings_temp_file_is_preserved_and_does_not_block_saving() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
         let path = tmp.path().join(CLIENT_SETTINGS_FILE);
-        let temporary = path.with_extension("json.tmp");
-        std::fs::write(&temporary, "stale").expect("write stale temp");
+        let stale = path.with_extension("json.tmp");
+        std::fs::write(&stale, "stale").expect("write stale temp");
+        let foreign = tmp.path().join("foreign.txt");
+        std::fs::write(&foreign, "foreign").expect("write foreign file");
         let settings = ClientSettings::default();
         settings.save_to_path(&path).expect("save settings");
 
-        assert!(!temporary.exists());
+        assert_eq!(
+            std::fs::read_to_string(&stale).expect("read stale temp"),
+            "stale"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&foreign).expect("read foreign file"),
+            "foreign"
+        );
         assert_eq!(
             ClientSettings::load_from_path(&path).expect("load settings"),
             settings
+        );
+        let mut entries = std::fs::read_dir(tmp.path())
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<Vec<_>>();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![
+                std::ffi::OsString::from("client-settings.json"),
+                std::ffi::OsString::from("client-settings.json.tmp"),
+                std::ffi::OsString::from("foreign.txt"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_preserves_a_symlink_at_a_legacy_temp_path() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join(CLIENT_SETTINGS_FILE);
+        let legacy_temp = path.with_extension("json.tmp");
+        let victim = tmp.path().join("victim.json");
+        std::fs::write(&victim, "do not touch").expect("write victim");
+        std::os::unix::fs::symlink(&victim, &legacy_temp).expect("symlink legacy temp path");
+
+        let settings = ClientSettings::default();
+        settings.save_to_path(&path).expect("save settings");
+
+        assert!(
+            std::fs::symlink_metadata(&legacy_temp)
+                .expect("legacy temp metadata")
+                .file_type()
+                .is_symlink(),
+            "the legacy temp path is not this write's temporary file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("read victim"),
+            "do not touch"
+        );
+        assert_eq!(
+            ClientSettings::load_from_path(&path).expect("load settings"),
+            settings
+        );
+    }
+
+    #[test]
+    fn failed_save_removes_its_own_temp_file_and_no_other_file() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join(CLIENT_SETTINGS_FILE);
+        std::fs::create_dir(&path).expect("target directory");
+        let foreign = tmp.path().join("foreign.txt");
+        std::fs::write(&foreign, "foreign").expect("write foreign file");
+
+        let error = ClientSettings::default()
+            .save_to_path(&path)
+            .expect_err("target directory refuses file replacement");
+        assert!(matches!(error, super::ClientSettingsError::Write { .. }));
+        assert!(path.is_dir(), "the target directory is unchanged");
+        assert_eq!(
+            std::fs::read_to_string(&foreign).expect("read foreign file"),
+            "foreign"
+        );
+        let mut entries = std::fs::read_dir(tmp.path())
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<Vec<_>>();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![
+                std::ffi::OsString::from("client-settings.json"),
+                std::ffi::OsString::from("foreign.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn concurrent_saves_leave_one_valid_file_and_no_temporary_files() {
+        use std::sync::{Arc, Barrier};
+
+        const WORKERS: usize = 8;
+        const SAVES: usize = 50;
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join(CLIENT_SETTINGS_FILE);
+        ClientSettings::default()
+            .save_to_path(&path)
+            .expect("initial save");
+
+        let barrier = Arc::new(Barrier::new(WORKERS));
+        std::thread::scope(|scope| {
+            for worker in 0..WORKERS {
+                let path = path.clone();
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for iteration in 0..SAVES {
+                        let settings = ClientSettings {
+                            custom_local_template: format!("writer-{worker}-{iteration}"),
+                            reduce_motion: (worker + iteration) % 2 == 0,
+                            ..ClientSettings::default()
+                        };
+                        settings.save_to_path(&path).expect("concurrent save");
+                        let raw = std::fs::read_to_string(&path).expect("read settings file");
+                        let parsed: ClientSettings =
+                            serde_json::from_str(&raw).expect("settings file is valid JSON");
+                        assert!(parsed.custom_local_template.starts_with("writer-"));
+                    }
+                });
+            }
+        });
+
+        let final_settings = ClientSettings::load_from_path(&path).expect("load final settings");
+        assert!(final_settings.custom_local_template.starts_with("writer-"));
+        let mut entries = std::fs::read_dir(tmp.path())
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<Vec<_>>();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("client-settings.json")],
+            "no temporary file is left"
         );
     }
 }

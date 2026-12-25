@@ -351,25 +351,48 @@ impl WorkspaceManager {
         // removal. A single --force still respects a locked worktree.
         let args = ["worktree", "remove", "--force", "--", path_str];
         if let Err(error) = git_mutating(programs, &common, &args) {
+            // Rename back first so direct symlinks and junctions in Git's list
+            // resolve to `checkout` before checking folder identity.
+            let mut restored = false;
+            if !is_missing(&staged) && is_missing(&path) {
+                ensure!(
+                    in_daemon_slot(&path) && dunce::canonicalize(&staged)? == staged,
+                    "managed worktree path has changed"
+                );
+                fs::rename(&staged, &path).with_context(|| {
+                    format!(
+                        "{error:#}; nothing was deleted, the files are in {}",
+                        staged.display()
+                    )
+                })?;
+                restored = true;
+            }
             // A previous attempt can have removed the Git entry already.
             let listed = list_worktrees(programs, &common).map(|entries| {
                 entries
                     .iter()
-                    .any(|entry| is_listed_checkout(&entry.path, &path, &staged))
+                    .any(|entry| is_same_folder(&entry.path, &path))
             });
             if !matches!(listed, Ok(false)) {
-                if !is_missing(&staged) && is_missing(&path) {
-                    fs::rename(&staged, &path).with_context(|| {
-                        format!(
-                            "{error:#}; nothing was deleted, the files are in {}",
-                            staged.display()
-                        )
-                    })?;
+                if restored {
                     self.record_removal(id, false)?;
                 }
                 return Err(error.context(format!(
                     "Nothing was deleted; the worktree is still on disk at {path_str}"
                 )));
+            }
+            if restored {
+                ensure!(
+                    in_daemon_slot(&path)
+                        && dunce::canonicalize(&path)? == path
+                        && is_missing(&staged),
+                    "managed worktree path has changed"
+                );
+                fs::rename(&path, &staged).with_context(|| {
+                    format!(
+                        "{error:#}; Git no longer lists the worktree, the files are in {path_str}"
+                    )
+                })?;
             }
         }
         if self.removal_started(id)? && !is_missing(&staged) {
@@ -417,17 +440,26 @@ impl WorkspaceManager {
             in_daemon_slot(path) && dunce::canonicalize(&staged)? == staged,
             "managed worktree path has changed"
         );
-        let listed = list_worktrees(programs, common)?
-            .iter()
-            .any(|entry| is_listed_checkout(&entry.path, path, &staged));
-        if listed {
+        if !is_missing(path) {
+            let listed = list_worktrees(programs, common)?.iter().any(|entry| {
+                is_same_folder(&entry.path, path) || is_same_folder(&entry.path, &staged)
+            });
             ensure!(
-                is_missing(path),
+                !listed,
                 "both {} and {} exist; nothing was deleted. Move one of them away",
                 path.display(),
                 staged.display()
             );
-            fs::rename(&staged, path).context("restore the worktree")?;
+            return Ok(());
+        }
+        // Rename back first so direct symlinks and junctions in Git's list
+        // resolve to `checkout` before checking folder identity.
+        fs::rename(&staged, path).context("restore the worktree")?;
+        let listed = list_worktrees(programs, common)?
+            .iter()
+            .any(|entry| is_same_folder(&entry.path, path));
+        if !listed {
+            fs::rename(path, &staged).context("stage the worktree for deletion")?;
         }
         Ok(())
     }
@@ -548,21 +580,6 @@ fn list_worktrees(programs: &ProgramTable, common: &Path) -> Result<Vec<ListedWo
 fn is_same_folder(listed: &Path, checkout: &Path) -> bool {
     paths_lexically_equal(listed, checkout)
         || same_file::is_same_file(listed, checkout).unwrap_or(false)
-}
-
-fn is_listed_checkout(listed: &Path, checkout: &Path, staged: &Path) -> bool {
-    is_same_folder(listed, checkout)
-        || is_same_folder(listed, staged)
-        || listed
-            .file_name()
-            .zip(checkout.file_name())
-            .is_some_and(|(a, b)| {
-                a.eq_ignore_ascii_case(b)
-                    && listed
-                        .parent()
-                        .zip(checkout.parent())
-                        .is_some_and(|(lp, cp)| is_same_folder(lp, cp))
-            })
 }
 
 pub(super) struct VerifiedGitCheckout {
@@ -1562,6 +1579,84 @@ mod tests {
         let failing_programs = ProgramTable::from_settings_file(&daemon_toml)?;
 
         // Case 1: remove_worktree fails `git worktree remove` (alias spelling) and must not delete.
+        let err = manager
+            .remove_worktree(&failing_programs, &ws.id, true)
+            .expect_err("must not delete while Git still lists the worktree");
+        assert!(err.to_string().contains("Nothing was deleted"), "{err:#}");
+        assert!(keep.is_file(), "checkout files must stay on disk");
+        assert!(is_missing(&staged), "staged folder must be moved back");
+        assert_eq!(list_worktrees(&programs, &common)?.len(), 2);
+
+        // Case 2: interrupted removal (renamed to `removing`) must restore the checkout.
+        manager.record_removal(&ws.id, true)?;
+        fs::rename(&path, &staged)?;
+        manager.check_archive(&programs, &ws.id, true)?;
+        assert!(keep.is_file(), "restored checkout files must stay on disk");
+        assert!(is_missing(&staged), "staged folder must be moved back");
+        assert_eq!(list_worktrees(&programs, &common)?.len(), 2);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_worktree_and_restore_preserve_direct_symlink_checkout() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let programs = ProgramTable::default();
+        let repo = tmp.path().join("repo");
+        init_repo(&programs, &repo)?;
+
+        let manager = WorkspaceManager::load_or_new(tmp.path())?;
+        let source = manager.add(&programs, repo.to_str().context("repo utf8")?, None)?;
+        let trees = tmp.path().join("trees");
+        let ws = manager.create_worktree(
+            &trees,
+            &programs,
+            &source.id,
+            "direct-link-wt",
+            true,
+            &CancellationToken::new(),
+        )?;
+        let path = PathBuf::from(&ws.path);
+        let staged = path.with_file_name(REMOVING_DIR);
+        let keep = path.join("keep.txt");
+        fs::write(&keep, "do not delete")?;
+
+        // Point Git's worktree admin entry at a symlink pointing directly at `<slot>/checkout`.
+        let direct_link = tmp.path().join("direct-checkout-link");
+        std::os::unix::fs::symlink(&path, &direct_link)?;
+        let worktrees_dir = repo.join(".git/worktrees");
+        let mut updated_admin = false;
+        for entry in fs::read_dir(&worktrees_dir)? {
+            let entry_path = entry?.path();
+            let gitdir_file = entry_path.join("gitdir");
+            if gitdir_file.is_file() {
+                fs::write(&gitdir_file, format!("{}/.git\n", direct_link.display()))?;
+                updated_admin = true;
+            }
+        }
+        assert!(updated_admin, "expected a worktree admin entry");
+        let common = common_dir(&programs, &repo)?;
+        assert_eq!(list_worktrees(&programs, &common)?.len(), 2);
+
+        // Wrapper that fails `git worktree remove` while leaving the entry in Git.
+        let wrapper = tmp.path().join("git-fail-remove.sh");
+        fs::write(
+            &wrapper,
+            "#!/bin/sh\ncase \" $* \" in\n  *\" worktree remove \"*)\n    echo 'simulated remove failure' >&2\n    exit 1\n    ;;\nesac\nexec git \"$@\"\n",
+        )?;
+        let mut perms = fs::metadata(&wrapper)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&wrapper, perms)?;
+        let daemon_toml = tmp.path().join("daemon.toml");
+        fs::write(
+            &daemon_toml,
+            format!("[programs.git]\ncommand = '{}'\n", wrapper.display()),
+        )?;
+        let failing_programs = ProgramTable::from_settings_file(&daemon_toml)?;
+
+        // Case 1: remove_worktree fails `git worktree remove` (direct symlink) and must not delete.
         let err = manager
             .remove_worktree(&failing_programs, &ws.id, true)
             .expect_err("must not delete while Git still lists the worktree");

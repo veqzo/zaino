@@ -705,6 +705,7 @@ impl ZainoShell {
         self.listen_for_daemon_notifications(cx);
         self.load_usage(None, cx);
         if sessions_supported && !self.quitting {
+            self.workspace_shell.model.mark_reconnected();
             self.watch_workspaces(Arc::clone(&client), cx);
         } else if self.state.route == NavRoute::Workspace {
             self.state.navigate(NavRoute::default());

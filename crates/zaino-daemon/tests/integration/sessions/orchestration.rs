@@ -31,7 +31,16 @@ async fn orchestration_requires_role_opt_in() -> anyhow::Result<()> {
     Ok(())
 }
 async fn lead() -> anyhow::Result<(SessionTestHarness, WsClient, Value, Value)> {
-    let (daemon, _, mut params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    lead_with_args(&[]).await
+}
+
+async fn lead_with_args(
+    extra_args: &[&str],
+) -> anyhow::Result<(SessionTestHarness, WsClient, Value, Value)> {
+    let mut args = vec!["--record-launch", "launch-record.json"];
+    args.extend_from_slice(extra_args);
+    let (daemon, _, mut params) =
+        agy_fixture_with_args(env!("CARGO_BIN_EXE_fake-acp-agent"), &args).await?;
     let settings = daemon.tmp.path().join("config/daemon.toml");
     let source = std::fs::read_to_string(&settings)?;
     std::fs::write(
@@ -72,7 +81,7 @@ fn server_config(home: &Path) -> anyhow::Result<Value> {
 async fn post(server: &Value, method: &str, params: Value) -> anyhow::Result<reqwest::Response> {
     Ok(reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(8))
+        .timeout(WATCHDOG)
         .build()?
         .post(server["url"].as_str().context("url")?)
         .header(
@@ -159,8 +168,7 @@ async fn orchestration_requires_exact_host_and_no_origin() -> anyhow::Result<()>
             )
             .await?;
         let mut response = String::new();
-        tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
-            .await??;
+        tokio::time::timeout(WATCHDOG, stream.read_to_string(&mut response)).await??;
         assert!(response.starts_with("HTTP/1.1 403"));
     }
     Ok(())
@@ -459,7 +467,7 @@ async fn create_session_uses_active_lineup_and_submits_prompt() -> anyhow::Resul
 }
 
 async fn idle(server: &Value, id: &Value) -> anyhow::Result<Value> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(WATCHDOG, async {
         loop {
             let result = call(server, "get_session", json!({"session_id":id})).await?;
             if result["state"] == "idle" {
@@ -532,7 +540,7 @@ async fn another_session_cannot_claim_a_child_by_id() -> anyhow::Result<()> {
 }
 
 async fn forwarded(ws: &mut WsClient, parent: &Value, expected: &str) -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(WATCHDOG, async {
         loop {
             let replay = send_rpc(
                 ws,
@@ -597,6 +605,17 @@ async fn child_results_reach_parent_before_and_after_restart() -> anyhow::Result
     .await?;
     forwarded(&mut ws, &parent, "echo:after restart").await?;
     forwarded(&mut ws, &parent, "echo:first").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_child_result_is_delivered_without_loss() -> anyhow::Result<()> {
+    // The child answers after the old 3 s wait: the result is late, not lost.
+    let (daemon, mut ws, parent, server) = lead_with_args(&["--turn-delay-ms", "3500"]).await?;
+    let created = child(&daemon, &mut ws, &server).await?;
+    forwarded(&mut ws, &parent, "echo:first").await?;
+    let snapshot = call(&server, "get_session", json!({"session_id": created["id"]})).await?;
+    assert_eq!(snapshot["last_result"], "echo:first");
     Ok(())
 }
 
@@ -672,7 +691,7 @@ async fn pending_result_cleared_after_parent_archive() -> anyhow::Result<()> {
     )
     .await?;
     assert_eq!(child["result"]["session"]["archived"], true);
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(WATCHDOG, async {
         while metadata()?["pending_results"].is_array() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1058,7 +1077,7 @@ async fn archiving_session_stops_running_script() -> anyhow::Result<()> {
     });
 
     loop {
-        let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        let frame = tokio::time::timeout(WATCHDOG, ws.next())
             .await?
             .context("ws closed before script.output")??;
         let Message::Text(text) = frame else {
@@ -1082,7 +1101,7 @@ async fn archiving_session_stops_running_script() -> anyhow::Result<()> {
     .await?;
     assert!(archived["error"].is_null(), "{archived}");
 
-    let reply = tokio::time::timeout(Duration::from_secs(5), check_task)
+    let reply = tokio::time::timeout(WATCHDOG, check_task)
         .await
         .context("running script was not stopped when calling Session was archived")???;
     let body: Value = serde_json::from_slice(&reply.bytes().await?)?;
@@ -1113,7 +1132,7 @@ async fn running_mcp_script_can_be_cancelled_by_operation_id() -> anyhow::Result
     });
 
     let operation_id = loop {
-        let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        let frame = tokio::time::timeout(WATCHDOG, ws.next())
             .await?
             .context("ws closed before script.output")??;
         let Message::Text(text) = frame else {
@@ -1139,7 +1158,7 @@ async fn running_mcp_script_can_be_cancelled_by_operation_id() -> anyhow::Result
     )
     .await?;
     assert!(cancelled["error"].is_null(), "{cancelled}");
-    let reply = tokio::time::timeout(Duration::from_secs(5), check_task)
+    let reply = tokio::time::timeout(WATCHDOG, check_task)
         .await
         .context("running script was not cancelled by operation id")???;
     let body: Value = serde_json::from_slice(&reply.bytes().await?)?;
@@ -1170,7 +1189,7 @@ async fn dropped_mcp_request_unregisters_script_cancel_token() -> anyhow::Result
     });
 
     let operation_id = loop {
-        let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        let frame = tokio::time::timeout(WATCHDOG, ws.next())
             .await?
             .context("ws closed before script.output")??;
         let Message::Text(text) = frame else {
@@ -1192,7 +1211,7 @@ async fn dropped_mcp_request_unregisters_script_cancel_token() -> anyhow::Result
     check_task.abort();
     assert!(check_task.await.is_err(), "request task was not aborted");
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(WATCHDOG, async {
         loop {
             let cancelled = send_rpc(
                 &mut ws,
@@ -1433,7 +1452,6 @@ async fn cross_path_script_approval_is_refused() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[expect(clippy::disallowed_methods, reason = "Integration test timing")]
 async fn parent_reply_to_child_result_is_not_forwarded_to_grandparent() -> anyhow::Result<()> {
     let (daemon, mut ws, grandparent, grandparent_server) = lead().await?;
     let home = daemon.tmp.path();
@@ -1467,7 +1485,7 @@ async fn parent_reply_to_child_result_is_not_forwarded_to_grandparent() -> anyho
         .join("data/sessions")
         .join(parent["id"].as_str().context("parent id")?)
         .join("meta.json");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + WATCHDOG;
     loop {
         let gp = send_rpc(
             &mut ws,
@@ -1484,11 +1502,11 @@ async fn parent_reply_to_child_result_is_not_forwarded_to_grandparent() -> anyho
         if gp["result"]["session"]["state"] == "idle" && pending_empty {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "{gp} {meta}");
+        assert!(tokio::time::Instant::now() < deadline, "{gp} {meta}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    let window = std::time::Instant::now() + Duration::from_millis(200);
+    let window = tokio::time::Instant::now() + Duration::from_millis(200);
     loop {
         let replay = send_rpc(
             &mut ws,
@@ -1515,7 +1533,7 @@ async fn parent_reply_to_child_result_is_not_forwarded_to_grandparent() -> anyho
                 .is_some_and(|text| text.contains("echo:parent-init")),
             "{forwarded_to_grandparent:?}"
         );
-        if std::time::Instant::now() >= window {
+        if tokio::time::Instant::now() >= window {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1568,7 +1586,7 @@ async fn slow_child_creation_does_not_delay_archive_in_another_tree() -> anyhow:
         .await
     });
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + WATCHDOG;
     while !waiting.exists() {
         assert!(
             std::time::Instant::now() < deadline,
@@ -1735,7 +1753,7 @@ async fn cancelled_create_session_frees_reserved_slot() -> anyhow::Result<()> {
         .await
     });
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + WATCHDOG;
     while !waiting.exists() {
         assert!(std::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(10)).await;

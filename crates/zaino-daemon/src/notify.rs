@@ -3,7 +3,7 @@
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 use zaino_protocol::{JsonRpcNotification, NOTIFY_LISTS_CHANGED, NOTIFY_SESSION_EVENT};
 
@@ -11,11 +11,26 @@ use zaino_protocol::{JsonRpcNotification, NOTIFY_LISTS_CHANGED, NOTIFY_SESSION_E
 const CAPACITY: usize = 4096;
 
 #[derive(Clone)]
-pub(crate) struct Notifier(broadcast::Sender<Outgoing>);
+pub(crate) struct Notifier {
+    channel: broadcast::Sender<Outgoing>,
+    clients: watch::Sender<usize>,
+}
 
 impl Default for Notifier {
     fn default() -> Self {
-        Self(broadcast::channel(CAPACITY).0)
+        Self {
+            channel: broadcast::channel(CAPACITY).0,
+            clients: watch::Sender::new(0),
+        }
+    }
+}
+
+/// Counts one connected Client until it is dropped.
+pub(crate) struct ConnectedClient(watch::Sender<usize>);
+
+impl Drop for ConnectedClient {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
     }
 }
 
@@ -24,16 +39,26 @@ impl Notifier {
         &self,
         notification: JsonRpcNotification,
     ) -> Result<usize, broadcast::error::SendError<Outgoing>> {
-        self.0.send(Outgoing::new(notification))
+        self.channel.send(Outgoing::new(notification))
     }
 
     /// Tells the Clients to read the Workspace and Session lists again.
     pub(crate) fn lists_changed(&self) {
-        drop(self.0.send(Outgoing::lists_changed()));
+        drop(self.channel.send(Outgoing::lists_changed()));
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Outgoing> {
-        self.0.subscribe()
+        self.channel.subscribe()
+    }
+
+    pub(crate) fn connected_client(&self) -> ConnectedClient {
+        self.clients.send_modify(|count| *count += 1);
+        ConnectedClient(self.clients.clone())
+    }
+
+    /// The number of connected Clients.
+    pub(crate) fn clients(&self) -> watch::Receiver<usize> {
+        self.clients.subscribe()
     }
 }
 

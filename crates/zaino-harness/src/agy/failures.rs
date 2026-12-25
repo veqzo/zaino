@@ -1,5 +1,6 @@
 use serde_json::Value;
 
+use crate::usage::unix_epoch_ms;
 use crate::{LimitSignal, TurnFailure};
 
 pub(super) fn limit_signal(code: i64, data: &Value) -> Option<LimitSignal> {
@@ -38,12 +39,14 @@ pub(super) fn turn_failure(text: &str) -> Option<TurnFailure> {
 }
 
 fn limit(message: &str) -> LimitSignal {
+    let observed_at_epoch_ms = unix_epoch_ms();
     LimitSignal {
         window: None,
         resets_at_epoch_seconds: reset_after(message).and_then(|seconds| {
-            let now = u64::try_from(jiff::Timestamp::now().as_second()).ok()?;
+            let now = observed_at_epoch_ms? / 1000;
             now.checked_add(seconds)
         }),
+        observed_at_epoch_ms,
     }
 }
 

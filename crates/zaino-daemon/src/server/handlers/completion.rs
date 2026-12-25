@@ -429,7 +429,8 @@ fn map_watch_error(root: &Path, err: &notify::Error) -> anyhow::Error {
 }
 
 struct Index {
-    watch: RecommendedWatcher,
+    /// `None` on Windows. The index then expires after `degraded_ttl`.
+    watch: Option<RecommendedWatcher>,
     watched_dirs: HashMap<PathBuf, DirIdentity>,
     max_watched_dirs: usize,
     dirty: Arc<AtomicBool>,
@@ -449,14 +450,27 @@ impl Index {
         root: &Path,
         cancel: &CancellationToken,
     ) -> anyhow::Result<Self> {
-        Self::new_with_limit(programs, root, cancel, MAX_WATCHED_DIRS)
+        // Windows does not rename a folder while a watch keeps it open.
+        Self::build(programs, root, cancel, MAX_WATCHED_DIRS, !cfg!(windows))
     }
 
+    #[cfg(test)]
     fn new_with_limit(
         programs: &ProgramTable,
         root: &Path,
         cancel: &CancellationToken,
         max_watched_dirs: usize,
+    ) -> anyhow::Result<Self> {
+        Self::build(programs, root, cancel, max_watched_dirs, true)
+    }
+
+    /// Without `watching` the index is rebuilt after `degraded_ttl`.
+    fn build(
+        programs: &ProgramTable,
+        root: &Path,
+        cancel: &CancellationToken,
+        max_watched_dirs: usize,
+        watching: bool,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
         if max_watched_dirs == 0 {
@@ -468,12 +482,16 @@ impl Index {
         let flag = dirty.clone();
         let degraded_flag = watch_limit_degraded.clone();
         let warned_flag = warned_max_files.clone();
-        let watch = RecommendedWatcher::new(
-            move |event: notify::Result<Event>| {
-                handle_watch_event(event, &flag, &degraded_flag, &warned_flag);
-            },
-            notify::Config::default().with_follow_symlinks(false),
-        )?;
+        let watch = if watching {
+            Some(RecommendedWatcher::new(
+                move |event: notify::Result<Event>| {
+                    handle_watch_event(event, &flag, &degraded_flag, &warned_flag);
+                },
+                notify::Config::default().with_follow_symlinks(false),
+            )?)
+        } else {
+            None
+        };
         anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
         let mut index = Self {
             watch,
@@ -499,7 +517,7 @@ impl Index {
 
     fn should_rebuild(&self) -> bool {
         let dirty = self.dirty.swap(false, Ordering::AcqRel);
-        let stale = self.is_degraded()
+        let stale = (self.watch.is_none() || self.is_degraded())
             && self
                 .last_rebuild
                 .is_none_or(|last| last.elapsed() >= self.degraded_ttl);
@@ -554,13 +572,16 @@ impl Index {
         cancel: &CancellationToken,
         mut watch_dir: impl FnMut(&mut RecommendedWatcher, &Path) -> notify::Result<()>,
     ) -> anyhow::Result<()> {
+        let Some(watch) = &mut self.watch else {
+            return Ok(());
+        };
         let (needed_dirs, mut unreadable) =
             collect_watch_dirs(programs, root, self.max_watched_dirs, cancel)?;
         self.watched_dirs.retain(|dir, identity| {
             if needed_dirs.get(dir) == Some(identity) {
                 true
             } else {
-                if let Err(err) = self.watch.unwatch(dir) {
+                if let Err(err) = watch.unwatch(dir) {
                     tracing::debug!(
                         dir = %dir.display(),
                         error = %err,
@@ -575,7 +596,7 @@ impl Index {
             if self.watched_dirs.get(&dir) == Some(&identity) {
                 continue;
             }
-            match watch_dir(&mut self.watch, &dir) {
+            match watch_dir(watch, &dir) {
                 Ok(()) => {
                     self.watched_dirs.insert(dir, identity);
                 }
@@ -841,6 +862,30 @@ mod tests {
             anyhow::bail!("expected watch limit error");
         };
         assert!(err.to_string().contains("too many files"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn index_without_a_watch_keeps_no_directory_and_rebuilds_after_ttl() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        init_git(&root)?;
+        std::fs::create_dir(root.join("src"))?;
+
+        let programs = ProgramTable::default();
+        let cancel = CancellationToken::new();
+        let mut index = Index::build(&programs, &root, &cancel, 16, false)?;
+        index.degraded_ttl = Duration::from_millis(50);
+        assert!(index.should_rebuild());
+        index.rebuild(&programs, &root, &cancel)?;
+        assert!(index.watched_dirs.is_empty());
+
+        std::fs::write(root.join("src/added.rs"), "")?;
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(index.should_rebuild());
+        index.rebuild(&programs, &root, &cancel)?;
+        assert_eq!(index.search("added", &cancel).len(), 1);
+        assert!(!index.is_degraded(), "no notice for the user");
         Ok(())
     }
 

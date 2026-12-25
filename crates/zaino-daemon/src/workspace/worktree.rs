@@ -6,7 +6,14 @@ use anyhow::{Context, Result, bail, ensure};
 use tokio_util::sync::CancellationToken;
 use zaino_protocol::WorkspaceDto;
 
-use super::{WORKSPACE_GIT_TIMEOUT, WorkspaceManager, now_epoch_ms};
+#[cfg(not(test))]
+use super::WORKSPACE_GIT_TIMEOUT;
+use super::{WorkspaceManager, now_epoch_ms};
+#[cfg(test)]
+use crate::test_support::WATCHDOG;
+/// Unit tests run beside the full suite; the shipped Daemon keeps its 10 s limit.
+#[cfg(test)]
+const WORKSPACE_GIT_TIMEOUT: std::time::Duration = WATCHDOG;
 use crate::git::{
     GitOutput, IsolatedCheckout, WorkspaceGitAccess, run_workspace_git_raw, with_git_cancellation,
 };

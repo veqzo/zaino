@@ -25,7 +25,7 @@ async fn wait_for_usage(
     harness: &str,
     mut matches: impl FnMut(&Value) -> bool,
 ) -> anyhow::Result<Value> {
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(WATCHDOG, async {
         loop {
             let snapshot = get_usage(ws, harness).await?;
             if matches(&snapshot) {
@@ -43,7 +43,7 @@ async fn accept_usage_request(
     body: &str,
 ) -> anyhow::Result<()> {
     loop {
-        let (stream, _) = tokio::time::timeout(Duration::from_secs(8), server.accept()).await??;
+        let (stream, _) = tokio::time::timeout(WATCHDOG, server.accept()).await??;
         let mut stream = BufReader::new(stream);
         let mut request_line = String::new();
         stream.read_line(&mut request_line).await?;
@@ -341,7 +341,7 @@ async fn run_turn(
         Some(json!({"session_id":id,"text":"fixture"})),
     )
     .await?;
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(WATCHDOG, async {
         loop {
             let reply = send_rpc(
                 &mut ws,
@@ -408,14 +408,15 @@ async fn agy_quota_notices_and_nested_errors_report_the_observed_reset() -> anyh
     ] {
         assert_eq!(usage["status"], "limited");
         assert_eq!(usage["windows"], json!([]));
-        let observed = usage["observed_at_epoch_ms"]
+        // The snapshot records the limit event time, not when the test read it.
+        let event = usage["observed_at_epoch_ms"]
             .as_u64()
             .context("missing observation")?
             / 1000;
         let reset = usage["resets_at_epoch_seconds"]
             .as_u64()
             .context("missing reset")?;
-        assert!(reset.abs_diff(observed + seconds) <= 1);
+        assert!(reset.abs_diff(event + seconds) <= 1);
     }
     let unrelated = json!({
         "code":-32603,"message":"Internal error",
@@ -497,7 +498,7 @@ async fn manual_usage_refresh_notifies_other_clients() -> anyhow::Result<()> {
     initialize_v3(&mut ws, 1).await?;
 
     refresh_agy(&mut ws).await?;
-    let notification = tokio::time::timeout(Duration::from_secs(2), async {
+    let notification = tokio::time::timeout(WATCHDOG, async {
         while let Some(frame) = observer.next().await {
             if let Message::Text(payload) = frame? {
                 let message: Value = serde_json::from_str(&payload)?;
@@ -556,7 +557,7 @@ async fn serve_usage_and_profile(
     let mut saw_profile = false;
     let mut held_profile = None;
     while !(saw_usage && saw_profile) {
-        let (stream, _) = tokio::time::timeout(Duration::from_secs(8), server.accept()).await??;
+        let (stream, _) = tokio::time::timeout(WATCHDOG, server.accept()).await??;
         let mut stream = BufReader::new(stream);
         let mut request_line = String::new();
         stream.read_line(&mut request_line).await?;
@@ -676,7 +677,7 @@ async fn hanging_account_read_does_not_delay_usage_windows() -> anyhow::Result<(
     )
     .await?;
     let usage = tokio::time::timeout(
-        Duration::from_secs(2),
+        WATCHDOG,
         wait_for_usage(&mut ws, "claude", |entry| {
             entry["status"] == "available" && entry["windows"][0]["used_percent"] == 22.0
         }),

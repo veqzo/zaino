@@ -12,13 +12,11 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use zaino_harness::{AcpLaunchSpec, Harness, LimitSignal};
-use zaino_protocol::{SessionDto, SessionSelection, SessionSelectionOption};
+use zaino_protocol::{ACP_HANDSHAKE_TIMEOUT, SessionDto, SessionSelection, SessionSelectionOption};
 
 mod stderr;
 
 use super::program::resolve_program_in_env;
-
-const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 type PendingResponses = Arc<StdMutex<HashMap<i64, PendingResponse>>>;
 

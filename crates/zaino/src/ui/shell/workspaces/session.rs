@@ -139,6 +139,11 @@ impl Sessions {
     pub(in crate::ui::shell) fn draft_focus(&self, id: &str) -> Option<gpui::FocusHandle> {
         self.drafts.get(id).and_then(|draft| draft.focus.clone())
     }
+
+    #[cfg(test)]
+    pub(super) fn draft_text(&self, id: &str) -> Option<&str> {
+        self.drafts.get(id).map(composer::Draft::text)
+    }
 }
 
 pub(super) fn harness_display_name(harness: &str) -> &str {
@@ -323,6 +328,11 @@ impl ZainoShell {
 
     fn session_event(&mut self, envelope: PreparedEvent, cx: &mut Context<Self>) {
         let id = envelope.session_id.clone();
+        if let Some(SessionEventKind::PromptSubmitted { text, prompt_id }) = envelope.wire()
+            && let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(&id)
+        {
+            draft.clear_if_confirmed(text, prompt_id.as_ref());
+        }
         let model = &mut self.workspace_shell.model;
         if let Some(session) = model
             .session(&id)

@@ -472,7 +472,7 @@ impl Timeline {
                     return self.note_start(live);
                 }
             }
-            SessionEventKind::PromptSubmitted { text } => {
+            SessionEventKind::PromptSubmitted { text, .. } => {
                 self.plan = None;
                 self.deck = None;
                 self.push(Content::User(text.into()), live);

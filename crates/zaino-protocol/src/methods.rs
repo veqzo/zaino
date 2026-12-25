@@ -1152,6 +1152,9 @@ pub enum SessionEventKind {
     PromptSubmitted {
         /// Prompt text.
         text: String,
+        /// Optional Client-generated ID that produced this prompt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<PromptId>,
     },
     /// Untrusted child output submitted to the parent Harness.
     ChildResultSubmitted {
@@ -1268,6 +1271,36 @@ pub struct SessionGetResult {
     pub session: SessionDto,
 }
 
+/// Client-generated identifier that makes `session.prompt` idempotent for one Session.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PromptId(String);
+
+impl PromptId {
+    /// Creates a [`PromptId`] when `raw` is non-empty.
+    #[must_use]
+    pub fn new(raw: impl Into<String>) -> Option<Self> {
+        let raw = raw.into();
+        if raw.trim().is_empty() {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    /// Returns the identifier string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for PromptId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Parameters for `session.prompt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPromptParams {
@@ -1278,6 +1311,9 @@ pub struct SessionPromptParams {
     /// Selected Workspace references. Plain prompts omit this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<crate::PromptPath>,
+    /// Optional Client-generated ID so a repeat submits only once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<PromptId>,
 }
 
 /// Result returned by `session.prompt`.
@@ -1403,7 +1439,36 @@ pub struct SessionSubscribeResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{EffectiveComputeResult, SettingsUpdateParams};
+    use super::{
+        EffectiveComputeResult, PromptId, SessionEventKind, SessionPromptParams,
+        SettingsUpdateParams,
+    };
+
+    #[test]
+    fn prompt_id_fields_default_for_old_payloads() {
+        assert_eq!(PromptId::new(""), None);
+        assert_eq!(PromptId::new("   "), None);
+        let id = PromptId::new("abc-123").expect("valid id");
+        assert_eq!(id.as_str(), "abc-123");
+
+        let old_params: SessionPromptParams =
+            serde_json::from_str(r#"{"session_id":"sess-1","text":"hi"}"#).expect("old params");
+        assert_eq!(old_params.prompt_id, None);
+        let encoded = serde_json::to_value(&old_params).expect("serialize");
+        assert!(encoded.get("prompt_id").is_none());
+
+        let old_event: SessionEventKind =
+            serde_json::from_str(r#"{"kind":"prompt_submitted","text":"hi"}"#).expect("old event");
+        assert_eq!(
+            old_event,
+            SessionEventKind::PromptSubmitted {
+                text: "hi".to_owned(),
+                prompt_id: None,
+            }
+        );
+        let encoded_event = serde_json::to_value(&old_event).expect("serialize");
+        assert!(encoded_event.get("prompt_id").is_none());
+    }
 
     #[test]
     fn effective_compute_result_accepts_old_payload_without_policy_id() {

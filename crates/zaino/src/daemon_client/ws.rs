@@ -80,6 +80,10 @@ const STDOUT_READ_TIMEOUT: Duration = Duration::from_millis(100);
 /// The Daemon ends a start at its own limit and then answers.
 const SESSION_CREATE_TIMEOUT: Duration =
     zaino_protocol::SESSION_START_TIMEOUT.saturating_add(Duration::from_secs(15));
+/// The Daemon can resume an idle Session (initialize, load, restore selections)
+/// before submitting a prompt.
+const SESSION_PROMPT_TIMEOUT: Duration =
+    zaino_protocol::SESSION_RESUME_TIMEOUT.saturating_add(Duration::from_secs(15));
 const NOTIFICATION_CAPACITY: usize = 128;
 const SSH_BRIDGE_INIT_FAILED: &str = "SSH Bridge failed to initialize. Check SSH authentication and the host key. Interactive prompts are disabled.";
 const SSH_BRIDGE_HANDSHAKE_TIMEOUT: &str = "SSH Bridge handshake timed out before `initialize` completed. Interactive prompts are disabled.";
@@ -549,6 +553,7 @@ impl WsDaemonClient {
                 Duration::from_secs(620)
             }
             METHOD_SESSION_CREATE => SESSION_CREATE_TIMEOUT,
+            METHOD_SESSION_PROMPT => SESSION_PROMPT_TIMEOUT,
             _ => RPC_TIMEOUT,
         };
         let value = if let Ok(reply) = tokio::time::timeout(limit, reply_rx).await {
@@ -1355,6 +1360,7 @@ mod start_limit_tests {
                     session_id: "sess-1".to_owned(),
                     text: "x".repeat(1024),
                     paths: Vec::new(),
+                    prompt_id: None,
                 })
                 .await
                 .expect_err("a peer that does not read must fail the write");

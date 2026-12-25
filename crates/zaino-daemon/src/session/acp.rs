@@ -377,13 +377,13 @@ fn parse_frame(msg: Value, outbound: &mpsc::UnboundedSender<String>) -> Option<A
 ///
 /// Returns true when the connection is too ambiguous to keep reading.
 fn settle_oversized_line(
-    prefix: &[u8],
+    frame: lines::OversizedFrame,
     bytes: usize,
     pending: &SharedPendingResponses,
     outbound: &mpsc::UnboundedSender<String>,
 ) -> bool {
     let limit = lines::MAX_LINE_BYTES;
-    match lines::classify_json_rpc_prefix(prefix) {
+    match frame {
         lines::OversizedFrame::Request { id } => {
             tracing::warn!(
                 kind = "request",
@@ -852,8 +852,8 @@ impl AcpClient {
                         tracing::warn!(bytes, "skipping invalid UTF-8 line from ACP agent");
                         continue;
                     }
-                    lines::Line::TooLong { prefix, bytes } => {
-                        if settle_oversized_line(&prefix, bytes, &reader_pending, &reply_outbound) {
+                    lines::Line::TooLong { frame, bytes } => {
+                        if settle_oversized_line(frame, bytes, &reader_pending, &reply_outbound) {
                             break;
                         }
                         continue;
@@ -1708,7 +1708,7 @@ mod tests {
         let prefix =
             br#"{"jsonrpc":"2.0","id":"unknown-7","result":{"stopReason":"end_turn","padding":""#;
         assert!(settle_oversized_line(
-            prefix,
+            lines::classify_json_rpc_prefix(prefix),
             lines::MAX_LINE_BYTES + 1,
             &pending,
             &outbound,

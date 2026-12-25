@@ -30,6 +30,9 @@ pub(crate) struct PersistedSessionMeta {
     pub(crate) applied_policies: Vec<String>,
 }
 
+/// Fixed number of threads that read Session metadata files at the same time.
+const META_READ_WORKERS: usize = 8;
+
 /// Manages Session directories, `meta.json`, and `events.jsonl` in the Daemon data directory.
 #[derive(Debug, Clone)]
 pub(crate) struct SessionDiskStore {
@@ -101,40 +104,35 @@ impl SessionDiskStore {
 
     /// Loads the metadata of all persisted Sessions. It does not read event logs.
     pub(crate) fn load_all(&self) -> std::io::Result<Vec<PersistedSessionMeta>> {
-        if !self.sessions_root.exists() {
+        #[cfg(any(test, feature = "test-support"))]
+        wait_for_test_load_gate(&self.sessions_root)?;
+        self.load_all_with(read_meta)
+    }
+
+    fn load_all_with<F>(&self, read: F) -> std::io::Result<Vec<PersistedSessionMeta>>
+    where
+        F: Fn(&Path) -> std::io::Result<Option<PersistedSessionMeta>> + Sync,
+    {
+        let entries = match fs::read_dir(&self.sessions_root) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            paths.push(entry.path().join("meta.json"));
+        }
+        if paths.is_empty() {
             return Ok(Vec::new());
         }
-
-        let mut loaded = Vec::new();
-        for entry in fs::read_dir(&self.sessions_root)? {
-            let entry = entry?;
-            let dir = entry.path();
-            if !dir.is_dir() {
-                continue;
+        let results = read_meta_parallel(&paths, &read);
+        let mut loaded = Vec::with_capacity(results.len());
+        for result in results {
+            if let Some(meta) = result? {
+                loaded.push(meta);
             }
-            let meta_path = dir.join("meta.json");
-            if !meta_path.is_file() {
-                continue;
-            }
-            let meta_raw = fs::read_to_string(&meta_path)?;
-            let mut meta: PersistedSessionMeta = serde_json::from_str(&meta_raw)
-                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-
-            // The event log supplies the Step when it is read.
-            if let Some(progress) = &mut meta.dto.progress {
-                progress.step = None;
-            }
-            // The current selection is historical until a live Harness advertises choices.
-            for selection in [&mut meta.dto.model, &mut meta.dto.mode]
-                .into_iter()
-                .flatten()
-            {
-                selection.available.clear();
-            }
-
-            loaded.push(meta);
         }
-
         Ok(loaded)
     }
 
@@ -150,6 +148,108 @@ impl SessionDiskStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             result => result,
         }
+    }
+}
+
+fn read_meta_parallel<F>(
+    paths: &[PathBuf],
+    read: &F,
+) -> Vec<std::io::Result<Option<PersistedSessionMeta>>>
+where
+    F: Fn(&Path) -> std::io::Result<Option<PersistedSessionMeta>> + Sync,
+{
+    if paths.len() == 1 {
+        return vec![read(&paths[0])];
+    }
+    let workers = paths.len().min(META_READ_WORKERS);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::OnceLock<std::io::Result<Option<PersistedSessionMeta>>>> = (0..paths
+        .len())
+        .map(|_| std::sync::OnceLock::new())
+        .collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if index >= paths.len() {
+                        break;
+                    }
+                    let _set = slots[index].set(read(&paths[index]));
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|| Err(std::io::Error::other("Session metadata read did not run")))
+        })
+        .collect()
+}
+
+fn read_meta(path: &Path) -> std::io::Result<Option<PersistedSessionMeta>> {
+    let meta_raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if skips_missing_meta(&err) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut meta: PersistedSessionMeta = serde_json::from_str(&meta_raw)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+
+    // The event log supplies the Step when it is read.
+    if let Some(progress) = &mut meta.dto.progress {
+        progress.step = None;
+    }
+    // The current selection is historical until a live Harness advertises choices.
+    for selection in [&mut meta.dto.model, &mut meta.dto.mode]
+        .into_iter()
+        .flatten()
+    {
+        selection.available.clear();
+    }
+    Ok(Some(meta))
+}
+
+fn skips_missing_meta(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::NotADirectory
+            | std::io::ErrorKind::IsADirectory
+    )
+}
+
+/// Pauses the session metadata load for a test until the test writes the release file.
+/// A test marks its data directory with `session-load-gate`; other directories do not wait.
+#[cfg(any(test, feature = "test-support"))]
+fn wait_for_test_load_gate(sessions_root: &Path) -> std::io::Result<()> {
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    let Some(data_dir) = sessions_root.parent() else {
+        return Ok(());
+    };
+    let gate = data_dir.join("session-load-gate");
+    match fs::symlink_metadata(&gate) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    fs::write(data_dir.join("session-load-entered"), b"")?;
+    let release = data_dir.join("session-load-release");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match fs::symlink_metadata(&release) {
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -355,6 +455,88 @@ mod tests {
         let loaded = store.load_all()?;
         assert_eq!(loaded.len(), 1);
         assert!(!loaded[0].dto.policy_rules_unenforced);
+        Ok(())
+    }
+
+    fn write_meta(dir: &Path, id: &str) -> std::io::Result<()> {
+        let session_dir = dir.join("sessions").join(id);
+        fs::create_dir_all(&session_dir)?;
+        let meta = serde_json::json!({
+            "cwd": dir,
+            "agent_session_id": null,
+            "supports_load_session": false,
+            "dto": {
+                "id": id,
+                "workspace_id": "ws-1",
+                "harness": "fake",
+                "state": "idle",
+                "latest_seq": 0,
+                "created_at_ms": 1,
+                "updated_at_ms": 1,
+                "archived": true,
+            },
+        });
+        fs::write(session_dir.join("meta.json"), serde_json::to_vec(&meta)?)
+    }
+
+    #[test]
+    fn load_reads_several_meta_files_at_the_same_time_within_the_limit() -> std::io::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir()?;
+        let store = SessionDiskStore::new(dir.path());
+        for index in 0..24 {
+            write_meta(dir.path(), &format!("sess-{index}"))?;
+        }
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let calls = AtomicUsize::new(0);
+        let loaded = store.load_all_with(|path| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let now = active.fetch_add(1, Ordering::Relaxed) + 1;
+            peak.fetch_max(now, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(10));
+            active.fetch_sub(1, Ordering::Relaxed);
+            read_meta(path)
+        })?;
+        assert_eq!(loaded.len(), 24);
+        assert_eq!(calls.load(Ordering::Relaxed), 24);
+        assert!(
+            peak.load(Ordering::Relaxed) > 1,
+            "metadata reads ran one after another"
+        );
+        assert!(
+            peak.load(Ordering::Relaxed) <= META_READ_WORKERS,
+            "more than {META_READ_WORKERS} metadata reads ran at once"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn load_skips_entries_without_a_meta_file() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = SessionDiskStore::new(dir.path());
+        write_meta(dir.path(), "sess-1")?;
+        fs::write(dir.path().join("sessions/plain-file"), b"not a Session")?;
+        fs::create_dir(dir.path().join("sessions/empty-dir"))?;
+        let loaded = store.load_all()?;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].dto.id, "sess-1");
+        Ok(())
+    }
+
+    #[test]
+    fn load_reports_damaged_meta_as_invalid_data() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = SessionDiskStore::new(dir.path());
+        let session_dir = dir.path().join("sessions/sess-1");
+        fs::create_dir_all(&session_dir)?;
+        fs::write(session_dir.join("meta.json"), b"{not json")?;
+        let Err(error) = store.load_all() else {
+            return Err(std::io::Error::other("damaged meta must fail"));
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         Ok(())
     }
 }

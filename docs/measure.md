@@ -36,6 +36,9 @@ The script prints the CPU resolution on start: Linux from `getconf CLK_TCK`
 over-budget CPU value that is smaller than one resolution step is not a
 failure. Other limits keep the strict comparison.
 
+Set `RUST_LOG=zaino_daemon=debug` to print the Daemon start phases, with the
+time of the listeners, token, Workspace load, Session load and tasks.
+
 CPU is cumulative process time in milliseconds during the sample.
 RSS is the final resident size rounded up to MiB. Wakeups use a proxy.
 Linux counts voluntary context switches of surviving threads in procfs.

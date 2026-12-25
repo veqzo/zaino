@@ -22,7 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use subtle::ConstantTimeEq as _;
 use thiserror::Error;
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use zaino_protocol::{
     JsonRpcNotification, NOTIFY_SESSION_EVENT, PermissionDecision, PermissionOptionDto,
     SessionCreateParams, SessionDto, SessionEventEnvelope, SessionEventKind, SessionListParams,
@@ -133,6 +133,12 @@ pub(crate) enum SessionError {
     /// Session configuration could not be prepared or removed.
     #[error("Session config: {0}")]
     Config(#[source] anyhow::Error),
+    /// Persisted Session metadata could not be loaded.
+    #[error("Session list is not available: {detail}")]
+    LoadFailed {
+        /// What prevented the load.
+        detail: String,
+    },
 }
 
 struct PermissionRequest {
@@ -284,6 +290,14 @@ pub(crate) struct StartSignals {
     pub(crate) publishing: tokio_util::sync::CancellationToken,
 }
 
+/// Progress of the one-time load of persisted Session metadata.
+#[derive(Clone, Debug)]
+enum LoadState {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
 /// Manages active and persisted Sessions across Workspaces.
 pub(crate) struct SessionManager {
     // Acquire after Workspace lifecycle and before any Session lifecycle.
@@ -299,6 +313,7 @@ pub(crate) struct SessionManager {
     result_ready: Arc<tokio::sync::Notify>,
     next_session_seq: AtomicU64,
     next_perm_seq: AtomicU64,
+    load_state: watch::Sender<LoadState>,
     notifications: Notifier,
     harnesses: Arc<HarnessRegistry>,
     workspaces: Arc<WorkspaceManager>,
@@ -308,9 +323,106 @@ pub(crate) struct SessionManager {
     env_role: Option<String>,
 }
 
+struct LoadedSessions {
+    sessions: BTreeMap<String, Arc<SessionEntry>>,
+    max_seq_num: u64,
+}
+
+fn load_persisted_sessions(
+    store: &SessionDiskStore,
+    paths: &DaemonPaths,
+    harnesses: &HarnessRegistry,
+) -> std::io::Result<LoadedSessions> {
+    let read_start = tokio::time::Instant::now();
+    let loaded = store.load_all()?;
+    let read_time = read_start.elapsed();
+    let build_start = tokio::time::Instant::now();
+    let count = loaded.len();
+    let mut sessions = BTreeMap::new();
+    let mut max_seq_num = 0_u64;
+
+    for meta in loaded {
+        if let Some(num) = meta
+            .dto
+            .id
+            .strip_prefix("sess-")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            max_seq_num = max_seq_num.max(num);
+        }
+        let id = meta.dto.id.clone();
+        if !meta.dto.archived
+            && let Some(harness) = zaino_harness::Harness::from_id(&meta.dto.harness)
+            && let Err(error) = store
+                .config_dir(&id)
+                .and_then(|root| config::sweep_credential_links(paths, harness, &root))
+        {
+            tracing::warn!(%error, session_id = %id, "failed to align Session login links");
+        }
+        // A crash can leave the metadata of a running Session behind its log.
+        let running = matches!(
+            meta.dto.state,
+            SessionStateKind::Running
+                | SessionStateKind::WaitingForReply
+                | SessionStateKind::NeedsYou
+        );
+        let harness = harnesses
+            .resolve(&meta.dto.harness)
+            .and_then(|adapter| adapter.config_harness());
+        let mut record = SessionRecord {
+            authorization: None,
+            orchestration: meta.orchestration,
+            parent_id: meta.parent_id,
+            pending_results: meta.pending_results,
+            observed: meta.observed,
+            dto: meta.dto,
+            cwd: meta.cwd,
+            agent_session_id: meta.agent_session_id,
+            supports_load_session: meta.supports_load_session,
+            effective_config: meta.effective_config,
+            applied_policies: meta.applied_policies,
+            history: history::History::default(),
+            writes: history::Writes::default(),
+            active_turn: None,
+            pending_permissions: HashMap::new(),
+            acp: None,
+            relay: None,
+            config_options: HashMap::new(),
+            gh_writes: gh_write::Tracker::default(),
+            archiving: false,
+            store: store.clone(),
+        };
+        if running {
+            // No ACP subprocess runs yet.
+            record.dto.state = SessionStateKind::Idle;
+            let read = store.read_events(&id);
+            // A failed read is on the record or in the log. The next one tries again.
+            drop(record.apply_log(read, harness));
+        }
+        let entry = Arc::new(SessionEntry {
+            calls: Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            lifecycle: Mutex::new(()),
+            record: Mutex::new(record),
+        });
+        sessions.insert(id, entry);
+    }
+
+    tracing::debug!(
+        sessions = count,
+        meta_read_ms = read_time.as_secs_f64() * 1000.0,
+        build_ms = build_start.elapsed().as_secs_f64() * 1000.0,
+        "loaded persisted Sessions"
+    );
+    Ok(LoadedSessions {
+        sessions,
+        max_seq_num,
+    })
+}
+
 impl SessionManager {
-    /// Creates a [`SessionManager`] and loads any persisted Sessions from `<data_dir>/sessions`.
-    pub(crate) fn load_or_new(
+    /// Creates an empty [`SessionManager`]. Call [`Self::load_persisted`] to load persisted Sessions.
+    pub(crate) fn new(
         endpoint: std::net::SocketAddr,
         paths: DaemonPaths,
         env_role: Option<String>,
@@ -319,81 +431,9 @@ impl SessionManager {
         workspaces: Arc<WorkspaceManager>,
         usage: Arc<crate::usage::UsageManager>,
     ) -> Result<Self, std::io::Error> {
-        let store = SessionDiskStore::new(paths.data_dir());
-        let loaded = store.load_all()?;
-        let mut sessions = BTreeMap::new();
-        let mut max_seq_num = 0_u64;
-
-        for meta in loaded {
-            if let Some(num) = meta
-                .dto
-                .id
-                .strip_prefix("sess-")
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                max_seq_num = max_seq_num.max(num);
-            }
-            let id = meta.dto.id.clone();
-            if !meta.dto.archived
-                && let Some(harness) = zaino_harness::Harness::from_id(&meta.dto.harness)
-                && let Err(error) = store
-                    .config_dir(&id)
-                    .and_then(|root| config::sweep_credential_links(&paths, harness, &root))
-            {
-                tracing::warn!(%error, session_id = %id, "failed to align Session login links");
-            }
-            // A crash can leave the metadata of a running Session behind its log.
-            let running = matches!(
-                meta.dto.state,
-                SessionStateKind::Running
-                    | SessionStateKind::WaitingForReply
-                    | SessionStateKind::NeedsYou
-            );
-            let harness = harnesses
-                .resolve(&meta.dto.harness)
-                .and_then(|adapter| adapter.config_harness());
-            let mut record = SessionRecord {
-                authorization: None,
-                orchestration: meta.orchestration,
-                parent_id: meta.parent_id,
-                pending_results: meta.pending_results,
-                observed: meta.observed,
-                dto: meta.dto,
-                cwd: meta.cwd,
-                agent_session_id: meta.agent_session_id,
-                supports_load_session: meta.supports_load_session,
-                effective_config: meta.effective_config,
-                applied_policies: meta.applied_policies,
-                history: history::History::default(),
-                writes: history::Writes::default(),
-                active_turn: None,
-                pending_permissions: HashMap::new(),
-                acp: None,
-                relay: None,
-                config_options: HashMap::new(),
-                gh_writes: gh_write::Tracker::default(),
-                archiving: false,
-                store: store.clone(),
-            };
-            if running {
-                // No ACP subprocess runs yet.
-                record.dto.state = SessionStateKind::Idle;
-                let read = store.read_events(&id);
-                // A failed read is on the record or in the log. The next one tries again.
-                drop(record.apply_log(read, harness));
-            }
-            let entry = Arc::new(SessionEntry {
-                calls: Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
-                cancel: tokio_util::sync::CancellationToken::new(),
-                lifecycle: Mutex::new(()),
-                record: Mutex::new(record),
-            });
-            sessions.insert(id, entry);
-        }
-
         Ok(Self {
             endpoint,
-            sessions: RwLock::new(sessions),
+            sessions: RwLock::new(BTreeMap::new()),
             tree: Mutex::new(()),
             discovery: discovery::Registry::default(),
             reserved_children: std::sync::Mutex::new(HashMap::new()),
@@ -407,16 +447,70 @@ impl SessionManager {
             ticket_requests: Mutex::default(),
             ticket_bindings_changed: tokio::sync::Notify::new(),
             result_ready: Arc::default(),
-            next_session_seq: AtomicU64::new(max_seq_num + 1),
+            next_session_seq: AtomicU64::new(1),
             next_perm_seq: AtomicU64::new(1),
+            load_state: watch::channel(LoadState::Loading).0,
             notifications,
             harnesses,
             workspaces,
             usage,
-            store,
+            store: SessionDiskStore::new(paths.data_dir()),
             paths,
             env_role,
         })
+    }
+
+    /// Loads persisted Session metadata on the blocking pool and publishes it.
+    pub(crate) async fn load_persisted(&self) -> Result<(), std::io::Error> {
+        let store = self.store.clone();
+        let paths = self.paths.clone();
+        let harnesses = Arc::clone(&self.harnesses);
+        let loaded = match tokio::task::spawn_blocking(move || {
+            load_persisted_sessions(&store, &paths, &harnesses)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => Err(std::io::Error::other(error)),
+        };
+        let loaded = match loaded {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                self.load_state
+                    .send_replace(LoadState::Failed(error.to_string()));
+                return Err(error);
+            }
+        };
+        *self.sessions.write().await = loaded.sessions;
+        self.next_session_seq
+            .store(loaded.max_seq_num + 1, Ordering::Relaxed);
+        self.load_state.send_replace(LoadState::Ready);
+        self.ticket_bindings_changed.notify_one();
+        self.result_ready.notify_one();
+        Ok(())
+    }
+
+    /// Accepts connections while the Session metadata loads. Requests that use
+    /// Sessions wait for the load, so they never see an incomplete Session list.
+    async fn wait_loaded(&self) -> Result<(), SessionError> {
+        let mut state = self.load_state.subscribe();
+        let Ok(state) = state
+            .wait_for(|state| !matches!(state, LoadState::Loading))
+            .await
+        else {
+            return Err(SessionError::LoadFailed {
+                detail: "Session load ended before it was ready".to_owned(),
+            });
+        };
+        match &*state {
+            LoadState::Ready => Ok(()),
+            LoadState::Failed(detail) => Err(SessionError::LoadFailed {
+                detail: detail.clone(),
+            }),
+            LoadState::Loading => Err(SessionError::LoadFailed {
+                detail: "Session load is still running".to_owned(),
+            }),
+        }
     }
 
     pub(crate) fn check_lineup_login(&self, id: &str) -> anyhow::Result<()> {
@@ -484,6 +578,9 @@ impl SessionManager {
         self: &Arc<Self>,
         parent: &str,
     ) -> Result<ChildSlotGuard, &'static str> {
+        if self.wait_loaded().await.is_err() {
+            return Err("Session list is not available");
+        }
         let _tree = self.tree.lock().await;
         let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
         let mut parents = HashMap::new();
@@ -533,6 +630,10 @@ impl SessionManager {
         signals: &StartSignals,
     ) -> Result<SessionDto, SessionError> {
         let stop = &signals.stop;
+        tokio::select! {
+            () = stop.cancelled() => return Err(SessionError::StartCancelled),
+            loaded = self.wait_loaded() => loaded?,
+        }
         let workspace = self.workspaces.get(&params.workspace_id)?;
         self.require_folder(&workspace.id).await?;
         let remote = self.workspaces.github_remote(&workspace.id)?;
@@ -734,6 +835,7 @@ impl SessionManager {
         &self,
         params: SessionListParams,
     ) -> Result<Vec<SessionDto>, SessionError> {
+        self.wait_loaded().await?;
         let entries: Vec<Arc<SessionEntry>> =
             self.sessions.read().await.values().cloned().collect();
         let mut out = Vec::new();
@@ -1303,6 +1405,7 @@ impl SessionManager {
 
     /// Archives a Session and kills + reaps its agent subprocess.
     pub(crate) async fn archive(&self, session_id: &str) -> Result<SessionDto, SessionError> {
+        self.wait_loaded().await?;
         let _tree = self.tree.lock().await;
         let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
         let mut children = HashMap::<String, Vec<String>>::new();
@@ -1426,6 +1529,9 @@ impl SessionManager {
 
     /// Kills and reaps all running ACP subprocesses (used on Daemon shutdown).
     pub(crate) async fn shutdown_all(&self) {
+        if self.wait_loaded().await.is_err() {
+            return;
+        }
         let entries: Vec<Arc<SessionEntry>> =
             self.sessions.read().await.values().cloned().collect();
         for entry in entries {
@@ -1451,6 +1557,9 @@ impl SessionManager {
     /// One consumer serializes deliveries. If a parent is busy, its turn
     /// completion wakes this loop again. Never hold both Session locks.
     pub(crate) async fn forward_results(self: Arc<Self>) {
+        if self.wait_loaded().await.is_err() {
+            return;
+        }
         self.result_ready.notify_one();
         loop {
             self.result_ready.notified().await;
@@ -1565,6 +1674,9 @@ impl SessionManager {
         Arc<tokio::sync::Semaphore>,
         tokio_util::sync::CancellationToken,
     )> {
+        if self.wait_loaded().await.is_err() {
+            return None;
+        }
         let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
         for entry in entries {
             let record = entry.record.lock().await;
@@ -1586,6 +1698,7 @@ impl SessionManager {
     }
 
     async fn lookup(&self, session_id: &str) -> Result<Arc<SessionEntry>, SessionError> {
+        self.wait_loaded().await?;
         self.sessions
             .read()
             .await

@@ -260,6 +260,7 @@ async fn start_with_github(
     reader: Option<crate::session::github::ReaderConfig>,
     heads: HeadSource,
 ) -> Result<ServeHandle, ServerError> {
+    let started = Instant::now();
     let container_paths = container_paths()?.map(Arc::new);
     let listener = TcpListener::bind(config.bind_addr)
         .await
@@ -279,7 +280,9 @@ async fn start_with_github(
     let endpoint = mcp
         .local_addr()
         .map_err(|source| ServerError::Bind { addr, source })?;
+    let bind_done = started.elapsed();
     let (auth, token_lock) = publish_token(&config.paths).await?;
+    let token_done = started.elapsed();
     let token_path = config.paths.auth_token_path();
     let cleanup_path = token_path.clone();
 
@@ -291,12 +294,13 @@ async fn start_with_github(
         WorkspaceManager::load_or_new(config.paths.data_dir())
             .map_err(|err| ServerError::StateLoad(err.to_string()))?,
     );
+    let workspaces_done = started.elapsed();
     let usage = Arc::new(crate::usage::UsageManager::new(
         config.paths.clone(),
         notif_tx.clone(),
     ));
     let sessions = Arc::new(
-        SessionManager::load_or_new(
+        SessionManager::new(
             endpoint,
             config.paths.clone(),
             config.env_role.clone(),
@@ -307,8 +311,17 @@ async fn start_with_github(
         )
         .map_err(|err| ServerError::StateLoad(err.to_string()))?,
     );
+    let sessions_new_done = started.elapsed();
+    let run_shutdown = config.shutdown.clone();
+    let load_started = Instant::now();
+    // Listeners and tasks start before the load ends. Session requests wait on the
+    // load gate; initialize and unrelated reads can answer at once.
+    let session_load = {
+        let sessions = Arc::clone(&sessions);
+        tokio::spawn(async move { sessions.load_persisted().await })
+    };
     let workspace_jobs = Arc::new(handlers::workspace::WorkspaceJobs::default());
-    let mut usage_tasks = usage.start_pollers(&config.shutdown);
+    let mut usage_tasks = usage.start_pollers(&run_shutdown);
     let state = ServerState {
         completions: handlers::completion::Completions::default(),
         orchestration: Arc::default(),
@@ -318,7 +331,7 @@ async fn start_with_github(
         paths: config.paths.clone(),
         env_role: config.env_role.clone(),
         notifications: notif_tx.clone(),
-        shutdown: config.shutdown.clone(),
+        shutdown: run_shutdown.clone(),
         rtk_probes: Arc::default(),
         mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
         workspaces,
@@ -330,11 +343,11 @@ async fn start_with_github(
         Arc::clone(&state.workspaces),
         config.paths.programs().clone(),
         notif_tx.clone(),
-        config.shutdown.clone(),
+        run_shutdown.clone(),
         heads,
     );
-    let watcher_task = spawn_watcher(config.paths, notif_tx, config.shutdown.clone()).await;
-    let shutdown = config.shutdown.clone();
+    let watcher_task = spawn_watcher(config.paths, notif_tx, run_shutdown.clone()).await;
+    let shutdown = run_shutdown.clone();
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     let agent_server = tokio::spawn(orchestration::serve(mcp, endpoint, state.clone()));
@@ -432,6 +445,28 @@ async fn start_with_github(
         .map_err(ServerError::Task)??;
         agent_result.map_err(ServerError::Task)
     });
+    let tasks_done = started.elapsed();
+    let load_result = match session_load.await {
+        Ok(result) => result,
+        Err(error) => Err(std::io::Error::other(error)),
+    };
+    if let Err(error) = load_result {
+        run_shutdown.cancel();
+        drop(task.await);
+        return Err(ServerError::StateLoad(error.to_string()));
+    }
+    let load_done = Instant::now();
+    let millis = |duration: Duration| duration.as_secs_f64() * 1000.0;
+    tracing::debug!(
+        bind_ms = millis(bind_done),
+        token_ms = millis(token_done.saturating_sub(bind_done)),
+        workspaces_ms = millis(workspaces_done.saturating_sub(token_done)),
+        sessions_init_ms = millis(sessions_new_done.saturating_sub(workspaces_done)),
+        tasks_ms = millis(tasks_done.saturating_sub(sessions_new_done)),
+        session_load_ms = millis(load_done.saturating_duration_since(load_started)),
+        total_ms = millis(load_done.saturating_duration_since(started)),
+        "Daemon start phases"
+    );
 
     Ok(ServeHandle {
         local_addr,
@@ -523,6 +558,7 @@ async fn a_slow_client_is_told_to_read_the_lists_again() -> anyhow::Result<()> {
 
 /// Runs `zaino-daemon serve` synchronously until a shutdown signal or lifecycle RPC.
 pub fn run_serve(paths: DaemonPaths, bind_addr: SocketAddr) -> Result<(), ServerError> {
+    let started = Instant::now();
     crate::arena::limit();
     // The Daemon waits on I/O. Blocking work runs on Tokio's blocking pool, which
     // grows on demand, so the worker count does not follow the processor count.
@@ -543,6 +579,10 @@ pub fn run_serve(paths: DaemonPaths, bind_addr: SocketAddr) -> Result<(), Server
         })
         .await?;
 
+        tracing::debug!(
+            ready_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "zaino-daemon startup finished"
+        );
         tracing::info!(addr = %handle.local_addr, "zaino-daemon WebSocket server listening");
 
         #[cfg(unix)]

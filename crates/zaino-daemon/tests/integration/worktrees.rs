@@ -2671,3 +2671,355 @@ async fn archive_refusal_names_submodules_and_uncommitted_changes() -> anyhow::R
     harness.handle.shutdown().await;
     Ok(())
 }
+
+/// A managed worktree with one tracked file, made through the Daemon.
+struct Managed {
+    harness: SessionTestHarness,
+    ws: WsClient,
+    source: std::path::PathBuf,
+    id: String,
+    checkout: std::path::PathBuf,
+    next_request: i64,
+}
+
+impl Managed {
+    async fn create() -> anyhow::Result<Self> {
+        let harness = SessionTestHarness::start().await?;
+        let source = harness.tmp.path().join("repo");
+        init_git_repo(&source)?;
+        std::fs::write(source.join("tracked"), "tracked\n")?;
+        git(&source, &["add", "tracked"])?;
+        commit(&source)?;
+        let mut ws = harness.connect().await?;
+        initialize_v3(&mut ws, 1).await?;
+        let added = send_rpc(
+            &mut ws,
+            2,
+            METHOD_WORKSPACE_ADD,
+            Some(json!({"path": source})),
+        )
+        .await?;
+        send_rpc(
+            &mut ws,
+            3,
+            "workspace.create_worktree",
+            Some(json!({
+                "workspace_id": added["result"]["workspace"]["id"],
+                "branch": "feature/kept", "new_branch": true,
+            })),
+        )
+        .await?;
+        let changed = notification(&mut ws, "workspace.changed").await?;
+        let id = changed["workspace"]["id"]
+            .as_str()
+            .context("worktree id")?
+            .to_owned();
+        let checkout = std::path::PathBuf::from(
+            changed["workspace"]["path"]
+                .as_str()
+                .context("worktree path")?,
+        );
+        Ok(Self {
+            harness,
+            ws,
+            source,
+            id,
+            checkout,
+            next_request: 10,
+        })
+    }
+
+    /// Restarts the Daemon after `edit` changed its persisted Workspace registry.
+    async fn restart(mut self, edit: impl FnOnce(&mut Value, &str)) -> anyhow::Result<Self> {
+        let path = self.harness.tmp.path().join("data/workspaces.json");
+        let tmp = self.harness.tmp;
+        self.harness.handle.shutdown().await;
+        let mut registry: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        edit(&mut registry, &self.id);
+        std::fs::write(&path, serde_json::to_vec_pretty(&registry)?)?;
+        self.harness = SessionTestHarness::start_in(tmp, false).await?;
+        self.ws = self.harness.connect().await?;
+        initialize_v3(&mut self.ws, 1).await?;
+        Ok(self)
+    }
+
+    async fn archive(&mut self, force: bool) -> anyhow::Result<Value> {
+        self.next_request += 1;
+        send_rpc(
+            &mut self.ws,
+            self.next_request,
+            "workspace.archive",
+            Some(json!({"workspace_id": self.id, "force": force})),
+        )
+        .await
+    }
+
+    fn staged(&self) -> std::path::PathBuf {
+        self.checkout.with_file_name("removing")
+    }
+
+    fn git_lists_checkout(&self) -> anyhow::Result<bool> {
+        let output = std::process::Command::new("git")
+            .current_dir(&self.source)
+            .args(["worktree", "list", "--porcelain", "-z"])
+            .output()?;
+        anyhow::ensure!(output.status.success(), "git worktree list failed");
+        Ok(String::from_utf8(output.stdout)?.split('\0').any(|line| {
+            line.strip_prefix("worktree ")
+                .is_some_and(|entry| Path::new(entry) == self.checkout)
+        }))
+    }
+
+    async fn assert_archived(mut self) -> anyhow::Result<()> {
+        assert!(!self.checkout.exists());
+        assert!(!self.staged().exists());
+        assert!(!self.checkout.parent().context("slot")?.exists());
+        assert!(!self.git_lists_checkout()?);
+        git(
+            &self.source,
+            &["show-ref", "--verify", "refs/heads/feature/kept"],
+        )?;
+        let listed = send_rpc(&mut self.ws, 900, METHOD_WORKSPACE_LIST, None).await?;
+        let listed = listed["result"]["workspaces"]
+            .as_array()
+            .context("workspaces")?;
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        let registry = read_workspace_registry(&self.harness)?;
+        assert!(registry.get("removing_worktrees").is_none(), "{registry}");
+        self.harness.handle.shutdown().await;
+        Ok(())
+    }
+}
+
+fn error_text(response: &Value) -> &str {
+    response["error"]["message"].as_str().unwrap_or_default()
+}
+
+fn mark_removing(registry: &mut Value, id: &str) {
+    registry["removing_worktrees"] = json!([id]);
+}
+
+/// A read-only slot makes the rename fail, as an open file does on Windows.
+#[cfg(unix)]
+#[tokio::test]
+async fn archive_whose_rename_fails_deletes_nothing_and_finishes_later() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut managed = Managed::create().await?;
+    let slot = managed.checkout.parent().context("slot")?.to_owned();
+    std::fs::write(managed.checkout.join("untracked"), "untracked")?;
+    std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o500))?;
+    let failed = managed.archive(true).await;
+    std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o700))?;
+    let failed = failed?;
+
+    let message = error_text(&failed);
+    assert!(message.contains("Sessions archived"), "{failed}");
+    assert!(message.contains("Nothing was deleted"), "{failed}");
+    assert!(
+        message.contains(managed.checkout.to_str().context("UTF-8")?),
+        "{failed}"
+    );
+    assert!(managed.checkout.join(".git").is_file());
+    assert!(managed.checkout.join("tracked").is_file());
+    assert!(managed.checkout.join("untracked").is_file());
+    assert!(managed.git_lists_checkout()?);
+
+    let mut managed = managed.restart(|_, _| {}).await?;
+    let archived = managed.archive(true).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn archive_with_an_open_file_deletes_nothing_and_finishes_later() -> anyhow::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let mut managed = Managed::create().await?;
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(managed.checkout.join("tracked"))?;
+    let failed = managed.archive(true).await?;
+    assert!(
+        error_text(&failed).contains("Nothing was deleted"),
+        "{failed}"
+    );
+    assert!(managed.checkout.join(".git").is_file());
+    assert!(managed.git_lists_checkout()?);
+    drop(held);
+    let archived = managed.archive(true).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}
+
+/// The Daemon stopped after the rename: Git still lists the worktree, so
+/// nothing is deleted yet and every check of the archive applies again.
+#[tokio::test]
+async fn archive_interrupted_after_the_rename_checks_the_worktree_again() -> anyhow::Result<()> {
+    let managed = Managed::create().await?;
+    std::fs::write(managed.checkout.join("untracked"), "untracked")?;
+    std::fs::rename(&managed.checkout, managed.staged())?;
+    let mut managed = managed.restart(mark_removing).await?;
+    let refused = managed.archive(false).await?;
+    assert!(
+        error_text(&refused).contains("uncommitted changes; confirmation required"),
+        "{refused}"
+    );
+    assert!(managed.checkout.join("untracked").is_file());
+    let archived = managed.archive(true).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}
+
+#[tokio::test]
+async fn archive_interrupted_while_deleting_finishes() -> anyhow::Result<()> {
+    let managed = Managed::create().await?;
+    std::fs::rename(&managed.checkout, managed.staged())?;
+    git(&managed.source, &["worktree", "prune", "--expire", "now"])?;
+    std::fs::remove_file(managed.staged().join(".git"))?;
+    let mut managed = managed.restart(mark_removing).await?;
+    let archived = managed.archive(false).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}
+
+#[tokio::test]
+async fn archive_interrupted_before_the_rename_or_after_the_delete_finishes() -> anyhow::Result<()>
+{
+    let mut managed = Managed::create().await?.restart(mark_removing).await?;
+    let archived = managed.archive(false).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await?;
+
+    let managed = Managed::create().await?;
+    std::fs::remove_dir_all(&managed.checkout)?;
+    git(&managed.source, &["worktree", "prune", "--expire", "now"])?;
+    let mut managed = managed.restart(mark_removing).await?;
+    let archived = managed.archive(false).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}
+
+/// `git worktree remove` stopped on an open file: `.git` and the Git entry are gone.
+#[tokio::test]
+async fn archive_of_a_worktree_without_git_data_needs_confirmation() -> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    std::fs::remove_file(managed.checkout.join(".git"))?;
+    git(&managed.source, &["worktree", "prune", "--expire", "now"])?;
+    let outside = managed.harness.tmp.path().join("outside");
+    std::fs::create_dir(&outside)?;
+    std::fs::write(outside.join("keep"), "keep")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, managed.checkout.join("link"))?;
+    #[cfg(windows)]
+    anyhow::ensure!(
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(managed.checkout.join("link"))
+            .arg(&outside)
+            .status()?
+            .success(),
+        "mklink failed"
+    );
+
+    let refused = managed.archive(false).await?;
+    assert!(
+        error_text(&refused).contains("Git data is missing"),
+        "{refused}"
+    );
+    assert!(
+        error_text(&refused).contains("confirmation required"),
+        "{refused}"
+    );
+    assert!(managed.checkout.join("tracked").is_file());
+    let archived = managed.archive(true).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    assert_eq!(std::fs::read_to_string(outside.join("keep"))?, "keep");
+    managed.assert_archived().await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn archive_refuses_a_folder_without_git_data_behind_a_link() -> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    std::fs::remove_file(managed.checkout.join(".git"))?;
+    git(&managed.source, &["worktree", "prune", "--expire", "now"])?;
+    let slot = managed.checkout.parent().context("slot")?.to_owned();
+    let moved = managed.harness.tmp.path().join("moved");
+    std::fs::rename(&slot, &moved)?;
+    std::os::unix::fs::symlink(&moved, &slot)?;
+    let refused = managed.archive(true).await?;
+    assert!(
+        error_text(&refused).contains("path has changed"),
+        "{refused}"
+    );
+    assert!(moved.join("checkout/tracked").is_file());
+    managed.harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_refuses_a_folder_without_git_data_that_holds_another_worktree()
+-> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    std::fs::remove_file(managed.checkout.join(".git"))?;
+    git(&managed.source, &["worktree", "prune", "--expire", "now"])?;
+    let inner = managed.checkout.join("inner");
+    git(
+        &managed.source,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "inner",
+            inner.to_str().context("UTF-8")?,
+        ],
+    )?;
+    let refused = managed.archive(true).await?;
+    assert!(
+        error_text(&refused).contains("Git lists another worktree"),
+        "{refused}"
+    );
+    assert!(inner.join("tracked").is_file());
+    assert!(managed.checkout.join("tracked").is_file());
+    managed.harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn archive_whose_delete_stops_part_way_names_the_rest_and_finishes_later()
+-> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut managed = Managed::create().await?;
+    let sealed = managed.checkout.join("sealed");
+    std::fs::create_dir(&sealed)?;
+    std::fs::write(sealed.join("file"), "sealed")?;
+    std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o500))?;
+    let failed = managed.archive(true).await;
+    let staged = managed.staged();
+    std::fs::set_permissions(
+        staged.join("sealed"),
+        std::fs::Permissions::from_mode(0o700),
+    )?;
+    let failed = failed?;
+
+    assert!(
+        error_text(&failed).contains("Sessions archived"),
+        "{failed}"
+    );
+    assert!(
+        error_text(&failed).contains(staged.to_str().context("UTF-8")?),
+        "{failed}"
+    );
+    assert!(staged.join("sealed/file").is_file());
+    assert!(!managed.git_lists_checkout()?);
+
+    let mut managed = managed.restart(|_, _| {}).await?;
+    let archived = managed.archive(false).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}

@@ -3226,12 +3226,10 @@ mod tests {
         ));
     }
 
-    fn test_session_record() -> (SessionRecord, Notifier) {
+    fn test_session_record() -> (SessionRecord, Notifier, tempfile::TempDir) {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().to_path_buf();
         let store = SessionDiskStore::new(&dir);
-        // Keep the temp directory path valid for the duration of the unit test.
-        std::mem::forget(tmp);
         let dto = SessionDto {
             progress: None,
             id: "sess-1".into(),
@@ -3275,12 +3273,12 @@ mod tests {
             archiving: false,
             store,
         };
-        (record, Notifier::default())
+        (record, Notifier::default(), tmp)
     }
 
     #[test]
     fn request_permission_cancels_oversized_and_all_oversized_options() {
-        let (mut record, notifier) = test_session_record();
+        let (mut record, notifier, _tmp) = test_session_record();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let huge = "X".repeat(MAX_HARNESS_ID_BYTES + 1);
 

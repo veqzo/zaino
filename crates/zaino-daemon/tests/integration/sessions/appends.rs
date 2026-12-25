@@ -16,7 +16,8 @@ use notify::{RecursiveMode, Watcher as _};
 use serde_json::{Value, json};
 use zaino_daemon::{ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME};
 use zaino_protocol::{
-    METHOD_SESSION_CREATE, METHOD_SESSION_PROMPT, METHOD_SESSION_SUBSCRIBE, METHOD_WORKSPACE_ADD,
+    METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_PROMPT, METHOD_SESSION_SUBSCRIBE,
+    METHOD_WORKSPACE_ADD,
 };
 
 use super::{
@@ -251,6 +252,136 @@ impl Drop for Killed {
         drop(self.0.kill());
         drop(self.0.wait());
     }
+}
+
+#[tokio::test]
+async fn restart_closes_an_interrupted_turn_once() -> anyhow::Result<()> {
+    let daemon = SessionTestHarness::start().await?;
+    let home = daemon.tmp.path().to_path_buf();
+    agy_test_login(&home)?;
+    let settings = home.join("config/daemon.toml");
+    let existing = fs::read_to_string(&settings)?;
+    let program = toml::Value::String(env!("CARGO_BIN_EXE_fake-acp-agent").to_owned());
+    fs::write(
+        &settings,
+        format!(
+            "{existing}\n[programs.agy]\ncommand = {program}\nargs = [\"--scenario\", \"permission_allow_deny\"]\n"
+        ),
+    )?;
+    let SessionTestHarness { tmp, handle, .. } = daemon;
+    handle.shutdown().await;
+
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+        .local_addr()?
+        .port();
+    let token = home.join("data/auth-token");
+    drop(fs::remove_file(&token));
+    let child = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+        .args(["serve", "--bind", &format!("127.0.0.1:{port}")])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env(ENV_HOME, &home)
+        .env(ENV_CONFIG_DIR, home.join("config"))
+        .env(ENV_DATA_DIR, home.join("data"))
+        .env_remove("ZAINO_ROLE")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let server = Killed(child);
+    let mut running = None;
+    for _ in 0..1500 {
+        if let Ok(token) = fs::read_to_string(&token) {
+            running = Some(token);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let spare = SessionTestHarness::start().await?;
+    let remote = SessionTestHarness {
+        tmp,
+        token: running.context("the Daemon did not start")?,
+        handle: spare.handle,
+    };
+    let mut ws = remote
+        .connect_to((Ipv4Addr::LOCALHOST, port).into())
+        .await?;
+    initialize_v3(&mut ws, 1).await?;
+    let id = create(&remote, &mut ws, "agy").await?;
+    send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id":id,"text":"run"})),
+    )
+    .await?;
+    wait_for_event(&mut ws, |event| {
+        event["session_id"] == id && event["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    wait_for_event(&mut ws, |event| {
+        event["session_id"] == id
+            && event["event"]["kind"] == "state_changed"
+            && event["event"]["state"] == "needs_you"
+    })
+    .await?;
+    drop(server);
+
+    let log_path = home.join("data/sessions").join(&id).join("events.jsonl");
+    let before = fs::read(&log_path)?;
+    let SessionTestHarness { tmp, handle, .. } = remote;
+    handle.shutdown().await;
+    let daemon = SessionTestHarness::start_in(tmp, false).await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let current = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(current["result"]["session"]["state"], "idle", "{current}");
+    let after = fs::read(&log_path)?;
+    assert!(
+        after.starts_with(&before),
+        "recovery rewrote existing log lines"
+    );
+    let added = history(&mut ws, &id).await?;
+    assert_eq!(
+        added.last().map(|e| &e["event"]["kind"]),
+        Some(&json!("state_changed"))
+    );
+    assert_eq!(
+        added.last().map(|e| &e["event"]["state"]),
+        Some(&json!("idle"))
+    );
+    assert!(added.iter().any(|e| {
+        e["event"]["kind"] == "turn_completed" && e["event"]["stop_reason"] == "cancelled"
+    }));
+    let seqs: Vec<u64> = added.iter().filter_map(|e| e["seq"].as_u64()).collect();
+    assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
+    let after_first = fs::read(&log_path)?;
+    let SessionTestHarness { tmp, handle, .. } = daemon;
+    handle.shutdown().await;
+
+    let daemon = SessionTestHarness::start_in(tmp, false).await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let listed = send_rpc(
+        &mut ws,
+        2,
+        zaino_protocol::METHOD_SESSION_LIST,
+        Some(json!({})),
+    )
+    .await?;
+    assert_eq!(listed["result"]["sessions"][0]["state"], "idle", "{listed}");
+    assert_eq!(
+        fs::read(&log_path)?,
+        after_first,
+        "a second restart added events"
+    );
+    daemon.handle.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]

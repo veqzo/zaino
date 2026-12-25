@@ -3227,6 +3227,101 @@ async fn reconnect_drops_a_closed_tab_request_answered_offline(app: &mut TestApp
 }
 
 #[gpui::test]
+async fn request_in_an_idle_session_has_no_active_buttons_or_toast(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait(format!("session-{}", fixture.session_id).leak());
+    record(&fixture, 1, permission_request());
+    fixture.emit(
+        2,
+        SessionEventKind::StateChanged {
+            state: SessionStateKind::Idle,
+            reason: Some("turn_completed".into()),
+            error: None,
+        },
+    );
+    fixture.emit(1, permission_request());
+    fixture.view.run_until_parked_with_frame();
+    assert!(!toast_ends_with(&fixture, "needs you"));
+    fixture.open_session();
+    fixture.wait("session-permission-expired-1");
+    assert!(
+        fixture.view.drawn_bounds("session-allow-1").is_none(),
+        "an idle Session must not offer Allow for an old request"
+    );
+    assert!(
+        fixture.view.drawn_bounds("session-deny-1").is_none(),
+        "an idle Session must not offer Deny for an old request"
+    );
+    assert!(!toast_ends_with(&fixture, "needs you"));
+}
+
+#[gpui::test]
+async fn live_request_after_idle_state_stays_active_and_toasts(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait(format!("session-{}", fixture.session_id).leak());
+    fixture.emit(1, permission_request());
+    fixture.wait_until("request toast", |f| toast_ends_with(f, "needs you"));
+    fixture.emit(
+        2,
+        SessionEventKind::StateChanged {
+            state: SessionStateKind::NeedsYou,
+            reason: Some("permission_requested".into()),
+            error: None,
+        },
+    );
+    fixture.open_session();
+    fixture.wait("session-allow-1");
+    assert!(fixture.view.drawn_bounds("session-allow-1").is_some());
+}
+
+#[gpui::test]
+async fn old_list_snapshot_keeps_a_live_request_active(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait(format!("session-{}", fixture.session_id).leak());
+    let old = fixture
+        .runtime
+        .block_on(crate::model::workspaces::WorkspaceSnapshot::fetch(
+            fixture.client.as_ref(),
+            &crate::model::workspaces::DaemonId(None),
+        ))
+        .unwrap();
+    fixture.open_session();
+    fixture.emit(1, permission_request());
+    fixture.wait("session-allow-1");
+    fixture.root_shell.update(&mut fixture.view, |shell, cx| {
+        shell.workspace_shell.model.apply(old);
+        shell.watch_selected_session(cx);
+    });
+    fixture.view.run_until_parked_with_frame();
+    assert!(
+        fixture.view.drawn_bounds("session-allow-1").is_some(),
+        "an older list snapshot expired the live request"
+    );
+}
+
+#[gpui::test]
+async fn replayed_request_in_an_idle_session_expires_without_a_toast(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    record(&fixture, 1, permission_request());
+    record(
+        &fixture,
+        2,
+        SessionEventKind::StateChanged {
+            state: SessionStateKind::NeedsYou,
+            reason: Some("permission_requested".into()),
+            error: None,
+        },
+    );
+    fixture
+        .client
+        .set_session_state(&fixture.session_id, SessionStateKind::Idle);
+    fixture.open_session();
+    fixture.wait("session-permission-expired-1");
+    assert!(fixture.view.drawn_bounds("session-allow-1").is_none());
+    assert!(!toast_ends_with(&fixture, "needs you"));
+}
+
+#[gpui::test]
 async fn never_opened_session_shows_a_toast_only_for_a_request(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.wait(format!("session-{}", fixture.session_id).leak());

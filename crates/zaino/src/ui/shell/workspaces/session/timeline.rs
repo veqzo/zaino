@@ -607,19 +607,65 @@ impl Timeline {
         }
     }
 
-    fn expire_permissions(&mut self) {
+    pub(super) fn expire_permissions(&mut self) -> bool {
+        self.expire_permissions_through(u64::MAX)
+    }
+
+    /// Expires pending requests whose sequence is not newer than `state_seq`.
+    pub(super) fn expire_permissions_through(&mut self, state_seq: u64) -> bool {
         if self.background {
+            let old_rows = std::mem::take(&mut self.rows);
             self.permissions.clear();
-            self.rows.clear();
-            self.list.reset(0);
-            return;
+            let mut changed = false;
+            for row in old_rows {
+                let expired = row.seq <= state_seq
+                    && matches!(
+                        &row.content,
+                        Content::Permission(permission)
+                            if matches!(permission.status, PermissionStatus::Pending)
+                    );
+                if expired {
+                    changed = true;
+                    continue;
+                }
+                let Content::Permission(permission) = &row.content else {
+                    continue;
+                };
+                if matches!(permission.status, PermissionStatus::Pending) {
+                    let index = self.rows.len();
+                    self.permissions
+                        .insert(permission.request_id.clone(), index);
+                    self.rows.push(row);
+                }
+            }
+            if changed {
+                self.list.reset(self.rows.len());
+            }
+            return changed;
         }
-        for (_, index) in std::mem::take(&mut self.permissions) {
-            if let Content::Permission(permission) = &mut self.rows[index].content {
+        let permissions = std::mem::take(&mut self.permissions);
+        let mut remaining = BTreeMap::new();
+        let mut expired = Vec::new();
+        for (request_id, index) in permissions {
+            let Some(row) = self.rows.get(index) else {
+                continue;
+            };
+            if row.seq > state_seq {
+                remaining.insert(request_id, index);
+                continue;
+            }
+            if let Content::Permission(permission) = &mut self.rows[index].content
+                && matches!(permission.status, PermissionStatus::Pending)
+            {
                 permission.status = PermissionStatus::Expired;
-                self.list.remeasure_items(index..index + 1);
+                expired.push(index);
             }
         }
+        self.permissions = remaining;
+        for index in &expired {
+            self.list.remeasure_items(*index..*index + 1);
+        }
+        !expired.is_empty()
     }
 
     pub(super) fn toggle(&mut self, index: usize) {

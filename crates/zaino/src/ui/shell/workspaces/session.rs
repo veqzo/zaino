@@ -10,8 +10,8 @@ use gpui::{
 };
 use zaino_protocol::{
     PermissionDecision, PermissionOptionDto, SessionArchiveParams, SessionDto,
-    SessionEventEnvelope, SessionEventKind, SessionPermissionParams, SessionSubscribeParams,
-    permission_text,
+    SessionEventEnvelope, SessionEventKind, SessionPermissionParams, SessionStateKind,
+    SessionSubscribeParams, permission_text,
 };
 
 mod composer;
@@ -36,6 +36,14 @@ use crate::ui::pixel_wave::PixelWave;
 use crate::ui::selection::{Part, SelectableText, Selection};
 
 const REPLAY_BATCH: usize = 128;
+
+/// A Session can wait for a permission during an active turn or at the prompt.
+fn waits_for_permission(state: SessionStateKind) -> bool {
+    matches!(
+        state,
+        SessionStateKind::Running | SessionStateKind::WaitingForReply | SessionStateKind::NeedsYou
+    )
+}
 
 struct RowRender<'a> {
     window: &'a mut Window,
@@ -370,12 +378,24 @@ impl ZainoShell {
                 model.refresh_session(session);
             }
         }
+        let request = matches!(
+            envelope.wire(),
+            Some(SessionEventKind::PermissionRequested { .. })
+        );
+        let session_state = model
+            .session(&id)
+            .map(|session| (session.state, session.latest_seq));
+        let waits = session_state.is_some_and(|(state, _)| waits_for_permission(state));
+        let state_seq = session_state.map(|(_, seq)| seq);
+        let stale_request = request && state_seq.is_some_and(|seq| !waits && seq >= envelope.seq);
         let background = !model.has_session_tab(&id);
         if background && let Some(session) = model.session(&id) {
             // A request blocks its Session, so each one counts. A result counts only
             // for a Session that the user opened in this run.
             let message = match envelope.wire() {
-                Some(SessionEventKind::PermissionRequested { .. }) => Some("needs you"),
+                Some(SessionEventKind::PermissionRequested { .. }) if !stale_request => {
+                    Some("needs you")
+                }
                 Some(SessionEventKind::TurnCompleted { .. }) if model.opened_session(&id) => {
                     Some("finished")
                 }
@@ -386,10 +406,7 @@ impl ZainoShell {
                 self.show_toast(format!("{title} {message}"), false, cx);
             }
         }
-        if matches!(
-            envelope.wire(),
-            Some(SessionEventKind::PermissionRequested { .. })
-        ) {
+        if request {
             self.workspace_shell
                 .sessions
                 .timelines
@@ -409,6 +426,9 @@ impl ZainoShell {
                 return;
             };
             let moment = timeline.ingest(envelope);
+            if let Some(state_seq) = state_seq.filter(|_| !waits) {
+                timeline.expire_permissions_through(state_seq);
+            }
             (moment, !timeline.waiting.is_empty())
         };
         if needs_replay {
@@ -519,6 +539,19 @@ impl ZainoShell {
                 .focus
                 .get_or_insert_with(|| cx.focus_handle().tab_stop(true));
             self.replay_session(&id, cx);
+        }
+        let model = &self.workspace_shell.model;
+        let mut expired = false;
+        for (id, timeline) in &mut self.workspace_shell.sessions.timelines {
+            if let Some(session) = model.session(id)
+                && !waits_for_permission(session.state)
+            {
+                expired |= timeline.expire_permissions_through(session.latest_seq);
+            }
+        }
+        if expired {
+            self.notify_island(cx);
+            cx.notify();
         }
         let model = &self.workspace_shell.model;
         let timelines = &self.workspace_shell.sessions.timelines;
@@ -676,6 +709,9 @@ impl ZainoShell {
                 let mut newly_subscribed = false;
                 match result {
                     Ok((session, config)) => {
+                        if !waits_for_permission(session.state) {
+                            timeline.expire_permissions_through(session.latest_seq);
+                        }
                         if timeline.config != config {
                             timeline.config = config;
                             timeline.config_revision = timeline.config_revision.wrapping_add(1);

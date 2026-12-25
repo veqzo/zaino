@@ -185,6 +185,8 @@ pub(super) fn prepare(
             )?);
             launch.applied_policies = Some(files.applied_policies);
             launch.policy_rules_unenforced = Some(files.policy_rules_unenforced);
+            let parent = root.parent().context("missing Session config parent")?;
+            create_private_dir_all(parent)?;
             create_config_dir(root)?;
             launch.new_dir = Some(NewConfigDir(Some(root.to_owned())));
             for link in harness.session_credential_links(paths.home_dir(), root) {
@@ -376,6 +378,7 @@ fn validate_location(paths: &DaemonPaths, root: &Path) -> anyhow::Result<()> {
     }
     let mut parent = data;
     let relative = root.strip_prefix(paths.data_dir())?;
+    let mut missing = false;
     for component in relative
         .parent()
         .context("missing Session config parent")?
@@ -384,6 +387,9 @@ fn validate_location(paths: &DaemonPaths, root: &Path) -> anyhow::Result<()> {
         let Component::Normal(name) = component else {
             anyhow::bail!("invalid Session config parent");
         };
+        if missing {
+            continue;
+        }
         parent.push(name);
         match std::fs::symlink_metadata(&parent) {
             Ok(meta) => ensure!(
@@ -392,7 +398,7 @@ fn validate_location(paths: &DaemonPaths, root: &Path) -> anyhow::Result<()> {
                     && paths_lexically_equal(&parent.canonicalize()?, &parent),
                 "invalid Session config parent"
             ),
-            Err(error) if error.kind() == ErrorKind::NotFound => create_private_dir_all(&parent)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => missing = true,
             Err(error) => return Err(error.into()),
         }
     }

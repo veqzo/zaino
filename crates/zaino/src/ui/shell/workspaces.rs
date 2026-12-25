@@ -660,7 +660,6 @@ impl ZainoShell {
     }
 
     fn render_stored_selection(
-        &self,
         control: SelectionControl,
         selection: &SessionSelection,
     ) -> gpui::Stateful<Div> {
@@ -989,7 +988,7 @@ impl ZainoShell {
             };
             if selection.available.is_empty() {
                 if !selection.current_id.is_empty() {
-                    controls = controls.child(self.render_stored_selection(control, selection));
+                    controls = controls.child(Self::render_stored_selection(control, selection));
                 }
             } else {
                 controls = controls.child(self.render_selection_control(

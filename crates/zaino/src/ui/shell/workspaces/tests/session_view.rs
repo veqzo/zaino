@@ -2833,6 +2833,74 @@ async fn closed_tab_releases_history_and_reloads_with_draft(app: &mut TestAppCon
     });
 }
 
+fn permission_titled(title: &str) -> SessionEventKind {
+    let mut event = permission_request();
+    if let SessionEventKind::PermissionRequested {
+        title: shown,
+        options,
+        ..
+    } = &mut event
+    {
+        title.clone_into(shown);
+        options.push(PermissionOptionDto {
+            option_id: "reject".into(),
+            name: "Deny".into(),
+            kind: "reject_once".into(),
+        });
+    }
+    event
+}
+
+#[gpui::test]
+async fn needs_you_pill_and_toast_escape_the_session_title(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let row: &'static str = format!("session-{}", fixture.session_id).leak();
+    fixture.wait(row);
+    let mut session = fixture
+        .client
+        .session_get(SessionGetParams {
+            session_id: fixture.session_id.clone(),
+        })
+        .await
+        .unwrap()
+        .session;
+    session.title = Some(format!("a\u{202e}\u{1b}\u{200b}\nb{}c", " ".repeat(200)));
+    fixture.root_shell.update(&mut fixture.view, |shell, _| {
+        shell.workspace_shell.model.refresh_session(session);
+    });
+    fixture.emit(1, permission_request());
+    // Both places are one line, so they show the line break as an escape.
+    let shown = "a\\u{202e}\\u{1b}\\u{200b}\\nb\\x20{200}c needs you";
+    fixture.wait(format!("session-island-label-{shown}").leak());
+    fixture.root_shell.read_with(&fixture.view, |shell, cx| {
+        assert_eq!(shell.toast_view.read(cx).text(), Some(shown));
+    });
+}
+
+#[gpui::test]
+async fn island_shows_the_whole_escaped_command(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait(format!("session-{}", fixture.session_id).leak());
+    let command = format!("RED \u{202e} gnp.exe\u{1b}\u{200b}\nls{}x", " ".repeat(200));
+    fixture.emit(1, permission_titled(&command));
+    fixture.click("session-island");
+    fixture.wait("session-island-command-RED \\u{202e} gnp.exe\\u{1b}\\u{200b}\nls\\x20{200}x");
+    fixture.wait("session-island-allow");
+}
+
+#[gpui::test]
+async fn island_offers_no_allow_for_a_command_it_has_to_cut(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait(format!("session-{}", fixture.session_id).leak());
+    fixture.emit(1, permission_titled(&"echo safe\n".repeat(20)));
+    fixture.click("session-island");
+    fixture.wait("session-island-review");
+    assert!(fixture.view.drawn_bounds("session-island-allow").is_none());
+    assert!(fixture.view.drawn_bounds("session-island-deny").is_some());
+    fixture.click("session-island-review");
+    fixture.wait("session-allow-1");
+}
+
 const LONG_HISTORY: u64 = 130;
 
 /// History with a permission request in the first replay batch and its answer in the second.

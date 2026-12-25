@@ -3523,6 +3523,106 @@ async fn composer_switches_live_advertised_model_and_mode(app: &mut TestAppConte
 }
 
 #[gpui::test]
+async fn composer_shows_stored_model_and_mode_until_the_harness_list_arrives(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+
+    // No stored value and no list: nothing is shown.
+    assert!(fixture.view.drawn_bounds("session-select-Model").is_none());
+    assert!(fixture.view.drawn_bounds("session-select-Mode").is_none());
+    assert!(fixture.view.drawn_bounds("session-stored-Model").is_none());
+    assert!(fixture.view.drawn_bounds("session-stored-Mode").is_none());
+
+    // A restarted Daemon has the stored values but an empty list.
+    let stored = SessionEventKind::ModelModeChanged {
+        model: Some(zaino_protocol::SessionSelection {
+            current_id: "fast".into(),
+            available: Vec::new(),
+        }),
+        mode: Some(zaino_protocol::SessionSelection {
+            current_id: "plan".into(),
+            available: Vec::new(),
+        }),
+    };
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 1,
+        timestamp_ms: 0,
+        event: stored.clone(),
+    });
+    fixture.emit(1, stored);
+    let stored_model = fixture.wait("session-stored-Model");
+    let stored_mode = fixture.wait("session-stored-Mode");
+    let composer_before = fixture.wait("session-composer-box");
+    assert_eq!(stored_model.size.height, px(28.0));
+    assert_eq!(stored_mode.size.height, px(28.0));
+    assert!(fixture.view.drawn_bounds("session-select-Model").is_none());
+    assert!(fixture.view.drawn_bounds("session-select-Mode").is_none());
+
+    // The label takes no focus of its own and opens no menu.
+    let root_focus = fixture
+        .root_shell
+        .read_with(&fixture.view, |shell, _| shell.root_focus.clone());
+    fixture.click("session-composer");
+    let composer_focus = fixture.view.update(|window, cx| window.focused(cx));
+    assert!(composer_focus.is_some());
+    assert_ne!(composer_focus, Some(root_focus.clone()));
+    fixture.click("session-stored-Model");
+    assert_eq!(
+        fixture.view.update(|window, cx| window.focused(cx)),
+        Some(root_focus)
+    );
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("session-selection-Model")
+            .is_none()
+    );
+
+    // The label explains when it can be changed.
+    fixture
+        .view
+        .simulate_mouse_move(stored_model.center(), None, Modifiers::default());
+    fixture.advance(600);
+    fixture.wait("tooltip-You can change this after the next message starts the agent");
+
+    // When the Harness list arrives, the control replaces the label in place.
+    let live = SessionEventKind::ModelModeChanged {
+        model: Some(live_selection(
+            "fast",
+            &[("fast", "fast"), ("balanced", "balanced")],
+        )),
+        mode: Some(live_selection(
+            "plan",
+            &[("plan", "plan"), ("build", "build")],
+        )),
+    };
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 2,
+        timestamp_ms: 0,
+        event: live.clone(),
+    });
+    fixture.emit(2, live);
+    let control_model = fixture.wait("session-select-Model");
+    let control_mode = fixture.wait("session-select-Mode");
+    assert!(fixture.view.drawn_bounds("session-stored-Model").is_none());
+    assert!(fixture.view.drawn_bounds("session-stored-Mode").is_none());
+    assert_eq!(control_model.origin, stored_model.origin);
+    assert_eq!(control_mode.origin, stored_mode.origin);
+    assert_eq!(control_model.size.height, stored_model.size.height);
+    assert_eq!(control_mode.size.height, stored_mode.size.height);
+    assert_eq!(
+        fixture.wait("session-composer-box"),
+        composer_before,
+        "the composer does not jump when the list arrives"
+    );
+}
+
+#[gpui::test]
 async fn archiving_closes_the_session_tab_and_preserves_history(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.client.record_session_event(SessionEventEnvelope {

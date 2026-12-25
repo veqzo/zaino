@@ -101,10 +101,6 @@ pub(in crate::ui::shell) struct Sessions {
 }
 
 impl Sessions {
-    pub(super) fn clear_deferred(&mut self) {
-        self.deferred.clear();
-    }
-
     pub(in crate::ui::shell) fn mark_completion_degraded(&mut self, workspace_id: String) {
         self.degraded_completion_workspaces.insert(workspace_id);
     }

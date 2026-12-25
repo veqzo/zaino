@@ -346,7 +346,7 @@ fn parse_frame(msg: Value, outbound: &mpsc::UnboundedSender<String>) -> Option<A
 fn settle_oversized_line(
     prefix: &[u8],
     bytes: usize,
-    pending: &PendingResponses,
+    pending: &SharedPendingResponses,
     outbound: &mpsc::UnboundedSender<String>,
 ) -> bool {
     let limit = lines::MAX_LINE_BYTES;
@@ -381,7 +381,8 @@ fn settle_oversized_line(
                 "dropped ACP line above line limit"
             );
             if let Ok(mut guard) = pending.lock()
-                && let Some(PendingResponse { reply, .. }) = guard.remove(&id)
+                && let PendingResponses::Open(requests) = &mut *guard
+                && let Some(PendingResponse { reply, .. }) = requests.remove(&id)
             {
                 drop(reply.send(Err(RejectedRequest {
                     code: -32603,
@@ -407,8 +408,10 @@ fn settle_oversized_line(
                 limit,
                 "dropped ACP line above line limit"
             );
-            if let Ok(mut guard) = pending.lock() {
-                guard.clear();
+            if let Ok(mut guard) = pending.lock()
+                && let PendingResponses::Open(requests) = &mut *guard
+            {
+                requests.clear();
             }
             true
         }

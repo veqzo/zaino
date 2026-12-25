@@ -2684,7 +2684,7 @@ fn truncate_event_for_wire(envelope: &mut SessionEventEnvelope, max_bytes: usize
     }
     let text_budget = max_bytes.saturating_sub(1024);
     match &mut envelope.event {
-        SessionEventKind::PromptSubmitted { text }
+        SessionEventKind::PromptSubmitted { text, .. }
         | SessionEventKind::ChildResultSubmitted { text, .. }
         | SessionEventKind::AgentMessageChunk { text }
         | SessionEventKind::PermissionRequested { title: text, .. }

@@ -93,6 +93,32 @@ fn send_update(
     )
 }
 
+fn write_oversized_line(
+    stdout: &mut impl std::io::Write,
+    prefix: &str,
+    suffix: &str,
+) -> std::io::Result<()> {
+    let mut line = Vec::with_capacity(8 * 1024 * 1024 + prefix.len() + suffix.len() + 1);
+    line.extend_from_slice(prefix.as_bytes());
+    line.resize(8 * 1024 * 1024 + 1, b'x');
+    line.extend_from_slice(suffix.as_bytes());
+    line.push(b'\n');
+    stdout.write_all(&line)?;
+    stdout.flush()
+}
+
+#[cfg(unix)]
+fn close_stdout() -> std::io::Result<()> {
+    nix::unistd::close(1).map_err(std::io::Error::other)
+}
+
+#[cfg(not(unix))]
+fn close_stdout() -> std::io::Result<()> {
+    Err(std::io::Error::other(
+        "close_stdout scenario is only implemented on Unix",
+    ))
+}
+
 fn extract_prompt_text(params: Option<&Value>) -> String {
     params
         .and_then(|p| p.get("prompt"))
@@ -486,6 +512,48 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let Some(req_id) = id else {
                     continue;
                 };
+                match scenario.as_str() {
+                    "invalid_utf8_line" => {
+                        use std::io::Write as _;
+                        stdout.write_all(b"\xff\xfe invalid-utf8-line-marker\n")?;
+                        stdout.flush()?;
+                    }
+                    "oversized_line" => {
+                        write_oversized_line(
+                            &mut stdout,
+                            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"oversized-marker"#,
+                            r#""}}}}"#,
+                        )?;
+                    }
+                    "oversized_request" => {
+                        let prefix = format!(
+                            r#"{{"jsonrpc":"2.0","id":7701,"method":"session/request_permission","params":{{"sessionId":"{session_id}","options":[{{"optionId":"allow_once","name":"Allow once"}}],"padding":""#
+                        );
+                        write_oversized_line(&mut stdout, &prefix, r#""}}"#)?;
+                        let reply = next_check_reply(&rx, Duration::from_secs(5))?;
+                        expect_error_reply(&reply, &json!(7701), -32600)?;
+                        send_update(&mut stdout, &session_id, "oversized-reply:-32600")?;
+                        send_json(
+                            &mut stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {"stopReason": "end_turn"}
+                            }),
+                        )?;
+                        continue;
+                    }
+                    "oversized_response" => {
+                        let prefix = format!(
+                            r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{"stopReason":"end_turn","padding":""#
+                        );
+                        write_oversized_line(&mut stdout, &prefix, r#""}}"#)?;
+                        // Keep running so only the dropped response settles the prompt.
+                        while let Ok(Some(_message)) = rx.recv() {}
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    _ => {}
+                }
                 if ignore_cancel && !loaded {
                     send_update(&mut stdout, &session_id, "holding open")?;
                     // Wait for the Daemon to stop this process. Cancels are ignored.
@@ -531,6 +599,12 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         use std::io::Write as _;
                         writeln!(std::io::stderr(), "clean diagnostic")?;
                         return Ok(ExitCode::SUCCESS);
+                    }
+                    "close_stdout" => {
+                        close_stdout()?;
+                        loop {
+                            std::thread::sleep(Duration::from_secs(60));
+                        }
                     }
                     "crash" => {
                         use std::io::Write as _;

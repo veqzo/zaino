@@ -9,16 +9,19 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncWriteExt as _, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use zaino_harness::{AcpLaunchSpec, Harness, LimitSignal};
 use zaino_protocol::{SessionDto, SessionSelection, SessionSelectionOption};
 
+mod lines;
 mod stderr;
 
 use super::program::resolve_program_in_env;
 
 const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time to wait for the Harness to exit after its stdout closes.
+const STDOUT_CLOSE_GRACE: Duration = Duration::from_secs(1);
 
 type PendingResponses = Arc<StdMutex<HashMap<i64, PendingResponse>>>;
 
@@ -262,6 +265,90 @@ fn parse_frame(msg: Value, outbound: &mpsc::UnboundedSender<String>) -> Option<A
     }
     let id = object.get("id").and_then(Value::as_i64);
     Some(AcpFrame::Response(AcpResponse { id, payload: msg }))
+}
+
+/// Settles a peer whose request or response was dropped for exceeding the line limit.
+///
+/// Returns true when the connection is too ambiguous to keep reading.
+fn settle_oversized_line(
+    prefix: &[u8],
+    bytes: usize,
+    pending: &PendingResponses,
+    outbound: &mpsc::UnboundedSender<String>,
+) -> bool {
+    let limit = lines::MAX_LINE_BYTES;
+    match lines::classify_json_rpc_prefix(prefix) {
+        lines::OversizedFrame::Request { id } => {
+            tracing::warn!(
+                kind = "request",
+                bytes,
+                limit,
+                "dropped ACP line above line limit"
+            );
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32600,
+                    "message": format!("ACP request exceeds {limit} byte limit"),
+                },
+            });
+            if let Ok(text) = serde_json::to_string(&payload)
+                && outbound.send(text).is_err()
+            {
+                tracing::debug!("failed to answer oversized ACP request");
+            }
+            false
+        }
+        lines::OversizedFrame::Response { id } => {
+            tracing::warn!(
+                kind = "response",
+                bytes,
+                limit,
+                "dropped ACP line above line limit"
+            );
+            if let Ok(mut guard) = pending.lock()
+                && let Some(PendingResponse { reply, .. }) = guard.remove(&id)
+            {
+                drop(reply.send(Err(RejectedRequest {
+                    code: -32603,
+                    message: format!("ACP response exceeds {limit} byte limit"),
+                    limit: None,
+                })));
+            }
+            false
+        }
+        lines::OversizedFrame::Notification => {
+            tracing::warn!(
+                kind = "notification",
+                bytes,
+                limit,
+                "dropped ACP line above line limit"
+            );
+            false
+        }
+        lines::OversizedFrame::ResponseUnknown => {
+            tracing::warn!(
+                kind = "response-unknown",
+                bytes,
+                limit,
+                "dropped ACP line above line limit"
+            );
+            if let Ok(mut guard) = pending.lock() {
+                guard.clear();
+            }
+            true
+        }
+        lines::OversizedFrame::Unknown => {
+            tracing::warn!(
+                kind = "unknown",
+                bytes,
+                limit,
+                "dropped ACP line above line limit"
+            );
+            false
+        }
+    }
 }
 
 fn validate_permission_request(params: &Value) -> Result<(), &'static str> {
@@ -647,8 +734,21 @@ impl AcpClient {
 
         let reply_outbound = out_tx.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut lines = lines::Lines::new(BufReader::new(stdout));
+            while let Ok(Some(event)) = lines.next_event().await {
+                let line = match event {
+                    lines::Line::Text(line) => line,
+                    lines::Line::InvalidUtf8 { bytes } => {
+                        tracing::warn!(bytes, "skipping invalid UTF-8 line from ACP agent");
+                        continue;
+                    }
+                    lines::Line::TooLong { prefix, bytes } => {
+                        if settle_oversized_line(&prefix, bytes, &reader_pending, &reply_outbound) {
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -1242,7 +1342,24 @@ impl AcpClient {
     /// Windows closing the Job Object after the leader exits also stops leftover
     /// descendants.
     pub(crate) async fn wait_exit(&self) -> (Option<ExitStatus>, String) {
-        let status = self.process.wait_leader().await;
+        let wait = self.process.wait_leader();
+        tokio::pin!(wait);
+        let deadline = tokio::time::sleep(STDOUT_CLOSE_GRACE);
+        tokio::pin!(deadline);
+        let status = tokio::select! {
+            status = wait.as_mut() => status,
+            () = deadline.as_mut() => {
+                tracing::warn!(
+                    grace_ms = STDOUT_CLOSE_GRACE.as_millis(),
+                    "ACP stdout closed while the process kept running; stopping it"
+                );
+                #[cfg(unix)]
+                self.process.kill_process_group();
+                #[cfg(windows)]
+                self.close_job();
+                wait.await
+            }
+        };
         #[cfg(windows)]
         self.close_job();
         let tail = if status.is_some_and(|s| !s.success()) {
@@ -1414,6 +1531,25 @@ mod tests {
         let waiter = tokio::task::spawn_blocking(move || child.wait());
         let status = tokio::time::timeout(Duration::from_secs(5), waiter).await???;
         assert!(!status.success(), "leader survived its process-group kill");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stdout_close_stops_live_process() -> anyhow::Result<()> {
+        let spec = AcpLaunchSpec {
+            program: std::path::PathBuf::from("sh"),
+            args: vec!["-c".to_owned(), "exec 1>&-; exec sleep 60".to_owned()],
+            env: std::collections::BTreeMap::new(),
+        };
+        let (client, mut incoming) = AcpClient::spawn(&spec, Path::new("."), None, None)?;
+        let exited = tokio::time::timeout(Duration::from_secs(5), incoming.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing incoming message"))?;
+        assert!(matches!(exited, AcpIncoming::Exited));
+        let pid = i32::try_from(client.process.pid)?;
+        let (status, _) = tokio::time::timeout(Duration::from_secs(5), client.wait_exit()).await?;
+        assert!(status.is_some_and(|status| !status.success()), "{status:?}");
+        assert!(!alive(pid), "process survived stdout close");
         Ok(())
     }
 }

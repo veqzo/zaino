@@ -2074,6 +2074,177 @@ async fn session_clean_exit_omits_stderr() -> anyhow::Result<()> {
     check_agent_exit("clean_exit").await
 }
 
+async fn prompt_fake_session(ws: &mut WsClient, session_id: &str) -> anyhow::Result<()> {
+    let prompted = send_rpc(
+        ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": session_id, "text": "check"})),
+    )
+    .await?;
+    assert!(prompted["error"].is_null(), "{prompted}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_skips_invalid_utf8_line_and_logs_no_text() -> anyhow::Result<()> {
+    use std::io::{Read as _, Seek as _};
+
+    let mut capture = tempfile::tempfile()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(std::sync::Mutex::new(capture.try_clone()?))
+        .finish();
+    let _capture_guard = tracing::subscriber::set_default(subscriber);
+
+    let (harness, mut ws, session) = start_switch_session("invalid_utf8_line").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    prompt_fake_session(&mut ws, &id).await?;
+    let (_, seen) = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(&mut ws, |ev| {
+            ev["session_id"] == id
+                && ev["event"]["kind"] == "turn_completed"
+                && ev["event"]["stop_reason"] == "end_turn"
+        }),
+    )
+    .await??;
+    assert!(
+        seen.iter().any(|ev| {
+            ev["event"]["kind"] == "agent_message_chunk" && ev["event"]["text"] == "echo:check"
+        }),
+        "{seen:?}"
+    );
+
+    let mut log = String::new();
+    capture.rewind()?;
+    capture.read_to_string(&mut log)?;
+    assert_eq!(
+        log.matches("skipping invalid UTF-8 line").count(),
+        1,
+        "{log}"
+    );
+    assert!(!log.contains("invalid-utf8-line-marker"), "{log}");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_drops_oversized_line_and_handles_next_response() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("oversized_line").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    prompt_fake_session(&mut ws, &id).await?;
+    let (_, seen) = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(&mut ws, |ev| {
+            ev["session_id"] == id
+                && ev["event"]["kind"] == "turn_completed"
+                && ev["event"]["stop_reason"] == "end_turn"
+        }),
+    )
+    .await??;
+    assert!(
+        !seen.iter().any(|ev| {
+            ev["event"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("oversized-marker"))
+        }),
+        "oversized line reached the Session"
+    );
+    assert!(
+        seen.iter().any(|ev| {
+            ev["event"]["kind"] == "agent_message_chunk" && ev["event"]["text"] == "echo:check"
+        }),
+        "{seen:?}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_oversized_request_gets_error_reply() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("oversized_request").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    prompt_fake_session(&mut ws, &id).await?;
+    let (_, seen) = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(&mut ws, |ev| {
+            ev["session_id"] == id
+                && ev["event"]["kind"] == "turn_completed"
+                && ev["event"]["stop_reason"] == "end_turn"
+        }),
+    )
+    .await??;
+    assert!(
+        seen.iter().any(|ev| {
+            ev["event"]["kind"] == "agent_message_chunk"
+                && ev["event"]["text"] == "oversized-reply:-32600"
+        }),
+        "{seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|ev| {
+            ev["event"]["kind"] == "state_changed" && ev["event"]["state"] == "needs_you"
+        }),
+        "oversized request was delivered to the Session: {seen:?}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_oversized_response_errors_pending_prompt() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("oversized_response").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    prompt_fake_session(&mut ws, &id).await?;
+    let (event, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(&mut ws, |ev| {
+            ev["session_id"] == id
+                && ev["event"]["kind"] == "state_changed"
+                && ev["event"]["state"] == "error"
+        }),
+    )
+    .await??;
+    let error = event["event"]["error"]
+        .as_str()
+        .context("error state message")?;
+    assert!(error.contains("byte limit"), "{error}");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_stops_live_process_after_stdout_closes() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let pid_path = tmp.path().join("agent.pid");
+    let (harness, mut ws, session) = start_fake_with_args(
+        "close_stdout",
+        vec!["--pid-file".to_owned(), pid_path.display().to_string()],
+    )
+    .await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let pid = wait_agent_pid(&pid_path).await?;
+    prompt_fake_session(&mut ws, &id).await?;
+    let (event, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(&mut ws, |ev| {
+            ev["session_id"] == id
+                && ev["event"]["kind"] == "state_changed"
+                && ev["event"]["state"] == "error"
+        }),
+    )
+    .await??;
+    let error = event["event"]["error"]
+        .as_str()
+        .context("error state message")?;
+    assert!(error.contains("agent exited"), "{error}");
+    assert!(!process_alive(pid)?, "harness process {pid} survived");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
 async fn check_agent_exit(scenario: &str) -> anyhow::Result<()> {
     let harness = SessionTestHarness::start().await?;
     register_fake_harness(&harness.handle, scenario, None, Vec::new());

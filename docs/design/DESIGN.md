@@ -155,6 +155,8 @@ Shown when the Claude 5h window ≥ 80% and the active lineup is not "agy only".
 7. **Sub-agent deck** (sessions with sub-agents): 3 stacked cards of 56px; collapsed offsets top 0/12/24 and side inset 0/16/32; fanned top 0/64/128, inset 0. Click toggles.
 8. **Thinking:** "Thinking…" with an opacity wave across the letters.
 
+**Text selection:** messages, tool lines, tool output, diffs and permission text can be selected. A drag selects over rows and messages, and the list scrolls while the pointer is within 24px of the top or bottom edge. A double click selects a word, a triple click a line. The background of selected text is `accent` at 35 %. ⌘/Ctrl+C copies the text as shown, with one line break between two rows or blocks. A selection in a text field has priority. A click elsewhere and a Session or tab change end the selection. A drag does not open a tool line or a permission result. Plan cards and Sub-agent cards are not selectable.
+
 ### 4.5 Composer dock (max 620, padding 0 20 14)
 - **Context row** above the box, 30px chips: **branch chip** (18px workspace tile, branch icon, branch in mono 11.5) · **Session Progress pill** (§16.3) · spacer · **diff pill** `+40 −5` (opens the drawer on Diff).
 - **Box:** multiline input, placeholder "Ask the agent or reference @files…", model button and mode button (popovers open upward), role button (opens drawer), round 30px send. The three buttons use the quiet style of the mockup's model and role buttons. Enter sends, Shift+Enter inserts a newline.

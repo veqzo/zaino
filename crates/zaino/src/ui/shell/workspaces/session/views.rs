@@ -125,6 +125,16 @@ impl ZainoShell {
         )
     }
 
+    /// Redraws the timeline only.
+    pub(super) fn notify_messages(&self, cx: &mut Context<Self>) {
+        // An offline page draws the timeline itself, without the cached view.
+        let cached = self.workspace_shell.sessions.views.messages.as_ref();
+        match cached.filter(|_| self.connection.is_connected()) {
+            Some(view) => gpui::App::notify(cx, view.entity_id()),
+            None => cx.notify(),
+        }
+    }
+
     pub(super) fn notify_composer(&self, resize: bool, cx: &mut Context<Self>) {
         // An offline page draws the composer itself, without the cached view.
         let cached = self.workspace_shell.sessions.views.composer.as_ref();

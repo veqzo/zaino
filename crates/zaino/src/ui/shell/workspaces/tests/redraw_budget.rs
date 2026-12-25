@@ -2007,3 +2007,72 @@ async fn offline_bar_height_follows_the_connections(app: &mut TestAppContext) {
     let both = height(&mut fixture);
     assert!((both - 101.0).abs() <= 1.0, "both offline {both}");
 }
+
+#[gpui::test]
+async fn a_selection_drag_redraws_only_the_session_and_idles_without_frames(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    for seq in 1..=40 {
+        fixture.record(
+            seq,
+            SessionEventKind::PromptSubmitted {
+                text: format!("message {seq}"),
+            },
+        );
+    }
+    fixture.open_session();
+    fixture.wait("session-user-40");
+    fixture.activate();
+    fixture.settle(Duration::from_secs(2));
+    let last = fixture.wait("session-user-40");
+    let viewport = fixture.wait("session-timeline");
+    let left = gpui::MouseButton::Left;
+    let drag_to = gpui::point(viewport.left() + gpui::px(1.), viewport.center().y);
+    // The first pointer events of a window redraw it once, without a button too.
+    fixture
+        .view
+        .simulate_mouse_move(drag_to, None, Modifiers::default());
+    fixture
+        .view
+        .simulate_mouse_move(last.center(), None, Modifiers::default());
+    fixture.settle(Duration::from_secs(1));
+    fixture
+        .view
+        .simulate_mouse_down(last.center(), left, Modifiers::default());
+    fixture.view.run_until_parked_with_frame();
+    redraw_budget::reset();
+    fixture
+        .view
+        .simulate_mouse_move(drag_to, left, Modifiers::default());
+    fixture.view.run_until_parked_with_frame();
+    let dragged = redraw_budget::measurement(0);
+    assert!(dragged.renders(View::Session) >= 1, "{dragged:?}");
+    // A notified view also draws its parent, the shell, until #306.
+    assert_render_budgets(
+        &dragged,
+        &[(View::Shell, 1, "#306"), (View::Session, 1, "")],
+    );
+
+    // Held at the edge, the list scrolls and still only the Session draws.
+    let above = gpui::point(viewport.center().x, viewport.top() - gpui::px(30.));
+    fixture
+        .view
+        .simulate_mouse_move(above, left, Modifiers::default());
+    fixture.view.run_until_parked_with_frame();
+    let scrolling = fixture.measure(Duration::from_millis(160));
+    assert!(scrolling.renders(View::Session) >= 1, "{scrolling:?}");
+    assert_render_budgets(
+        &scrolling,
+        &[(View::Shell, 10, "#306"), (View::Session, 10, "")],
+    );
+    scrolling.assert_frame_budget(0, "");
+
+    fixture
+        .view
+        .simulate_mouse_up(above, left, Modifiers::default());
+    fixture.settle(Duration::from_secs(1));
+    let idle = fixture.measure(Duration::from_secs(2));
+    idle.assert_frame_budget(0, "");
+    assert_eq!(idle.total_renders(), 0, "{idle:?}");
+}

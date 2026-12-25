@@ -341,7 +341,7 @@ fn is_select_all(keystroke: &Keystroke) -> bool {
     is_primary_shortcut(keystroke, "a")
 }
 
-fn is_primary_shortcut(keystroke: &Keystroke, key: &str) -> bool {
+pub(crate) fn is_primary_shortcut(keystroke: &Keystroke, key: &str) -> bool {
     let modifiers = keystroke.modifiers;
     let primary = if cfg!(target_os = "macos") {
         modifiers.platform && !modifiers.control

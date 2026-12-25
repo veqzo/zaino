@@ -2513,16 +2513,23 @@ fn request_permission(
         reply,
         params,
     } = request;
+    let had_options = params
+        .get("options")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
     let (tool_call_id, title, options) = parse_permission_request(&params);
     if request_id.len() > MAX_HARNESS_ID_BYTES
         || tool_call_id
             .as_deref()
             .is_some_and(|id| id.len() > MAX_HARNESS_ID_BYTES)
+        || (had_options && options.is_empty())
     {
         tracing::warn!(
             session_id = %guard.dto.id,
             request_id_bytes = request_id.len(),
             tool_call_id_bytes = tool_call_id.as_deref().map_or(0, str::len),
+            had_options,
+            remaining_options = options.len(),
             limit = MAX_HARNESS_ID_BYTES,
             "cancelling permission request with oversized identifier from Harness"
         );
@@ -2971,15 +2978,26 @@ fn truncate_event_for_wire(envelope: &mut SessionEventEnvelope, max_bytes: usize
     }
     if !fits(envelope)
         && let SessionEventKind::PermissionRequested {
+            title,
             policy_files,
             options,
             ..
         } = &mut envelope.event
     {
         policy_files.clear();
-        while !options.is_empty() && encoded_len(options).is_none_or(|n| n > text_budget) {
-            options.truncate(options.len() / 2);
+        truncate_string_to_json_budget(title, (text_budget / 2).min(256));
+        for opt in options.iter_mut() {
+            truncate_string_to_json_budget(&mut opt.name, 256);
         }
+    }
+    while !fits(envelope) {
+        let SessionEventKind::PermissionRequested { options, .. } = &mut envelope.event else {
+            break;
+        };
+        if options.is_empty() {
+            break;
+        }
+        options.truncate(options.len() / 2);
     }
 }
 
@@ -3167,5 +3185,158 @@ mod tests {
             }
         });
         assert!(acp::SelectionKind::Model.advertised(&bad_current).is_none());
+    }
+
+    #[test]
+    fn permission_requested_truncates_whole_envelope_to_fit() {
+        let mut envelope = SessionEventEnvelope {
+            session_id: "sess-1".into(),
+            seq: 1,
+            timestamp_ms: 1_700_000_000_000,
+            event: SessionEventKind::PermissionRequested {
+                request_id: "req-1".into(),
+                tool_call_id: Some("call-1".into()),
+                title: "T".repeat(1_200_000),
+                policy_files: vec!["standard-dev.toml".into()],
+                options: (0..200)
+                    .map(|i| PermissionOptionDto {
+                        option_id: format!("opt-{i}"),
+                        name: "N".repeat(200),
+                        kind: "allow_once".into(),
+                    })
+                    .collect(),
+            },
+        };
+        let max_bytes = 32 * 1024;
+        truncate_event_for_wire(&mut envelope, max_bytes);
+        let len = encoded_len(&envelope).expect("encode");
+        assert!(len <= max_bytes, "expected <= {max_bytes}, got {len}");
+        let encoded = serde_json::to_string(&envelope).expect("serialize");
+        assert!(encoded.contains("[truncated]"));
+        assert!(matches!(
+            &envelope.event,
+            SessionEventKind::PermissionRequested {
+                request_id,
+                tool_call_id,
+                options,
+                ..
+            } if request_id == "req-1"
+                && tool_call_id.as_deref() == Some("call-1")
+                && options.iter().all(|opt| opt.option_id.starts_with("opt-"))
+        ));
+    }
+
+    fn test_session_record() -> (SessionRecord, Notifier) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_path_buf();
+        let store = SessionDiskStore::new(&dir);
+        // Keep the temp directory path valid for the duration of the unit test.
+        std::mem::forget(tmp);
+        let dto = SessionDto {
+            progress: None,
+            id: "sess-1".into(),
+            workspace_id: "ws-1".into(),
+            harness: "fake".into(),
+            lineup_id: None,
+            role: None,
+            title: None,
+            model: None,
+            mode: None,
+            state: SessionStateKind::Running,
+            error: None,
+            read_only: false,
+            read_only_reason: None,
+            archived: false,
+            policy_rules_unenforced: false,
+            latest_seq: 0,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let record = SessionRecord {
+            authorization: None,
+            orchestration: false,
+            parent_id: None,
+            pending_results: std::collections::VecDeque::new(),
+            dto,
+            cwd: dir,
+            agent_session_id: None,
+            supports_load_session: false,
+            effective_config: None,
+            applied_policies: Vec::new(),
+            history: history::History::default(),
+            writes: history::Writes::default(),
+            active_turn: None,
+            pending_permissions: PendingPermissions::default(),
+            acp: None,
+            relay: None,
+            config_options: HashMap::new(),
+            observed: None,
+            gh_writes: gh_write::Tracker::default(),
+            archiving: false,
+            store,
+        };
+        (record, Notifier::default())
+    }
+
+    #[test]
+    fn request_permission_cancels_oversized_and_all_oversized_options() {
+        let (mut record, notifier) = test_session_record();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let huge = "X".repeat(MAX_HARNESS_ID_BYTES + 1);
+
+        // Case 1: oversized request_id is cancelled without entering NeedsYou.
+        request_permission(
+            &mut record,
+            &notifier,
+            PermissionRequest {
+                request_id: huge.clone(),
+                reply: AcpReply::test_reply(1, tx.clone()),
+                params: serde_json::json!({
+                    "toolCall": {"toolCallId": "call-1", "title": "Run"},
+                    "options": [{"optionId": "allow-1", "name": "Allow", "kind": "allow_once"}]
+                }),
+            },
+        );
+        let reply: Value = serde_json::from_str(&rx.try_recv().expect("cancelled")).expect("json");
+        assert_eq!(reply["id"], 1);
+        assert_eq!(reply["result"]["outcome"]["outcome"], "cancelled");
+        assert!(record.pending_permissions.is_empty());
+        assert_eq!(record.dto.state, SessionStateKind::Running);
+
+        // Case 2: options supplied, every optionId oversized -> cancelled without NeedsYou.
+        request_permission(
+            &mut record,
+            &notifier,
+            PermissionRequest {
+                request_id: "req-all-bad".into(),
+                reply: AcpReply::test_reply(2, tx.clone()),
+                params: serde_json::json!({
+                    "toolCall": {"toolCallId": "call-2", "title": "Run"},
+                    "options": [{"optionId": huge, "name": "Bad", "kind": "allow_once"}]
+                }),
+            },
+        );
+        let reply: Value = serde_json::from_str(&rx.try_recv().expect("cancelled")).expect("json");
+        assert_eq!(reply["id"], 2);
+        assert_eq!(reply["result"]["outcome"]["outcome"], "cancelled");
+        assert!(record.pending_permissions.is_empty());
+        assert_eq!(record.dto.state, SessionStateKind::Running);
+
+        // Case 3: request with no options keeps the old behavior (pending + NeedsYou).
+        request_permission(
+            &mut record,
+            &notifier,
+            PermissionRequest {
+                request_id: "req-empty".into(),
+                reply: AcpReply::test_reply(3, tx),
+                params: serde_json::json!({
+                    "toolCall": {"toolCallId": "call-3", "title": "Run"},
+                    "options": []
+                }),
+            },
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(!record.pending_permissions.is_empty());
+        assert_eq!(record.dto.state, SessionStateKind::NeedsYou);
     }
 }

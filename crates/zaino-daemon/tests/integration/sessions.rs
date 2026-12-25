@@ -508,7 +508,7 @@ async fn subscription_replays_launch_config_after_files_change() -> anyhow::Resu
         .as_str()
         .context("created Session")?;
     std::fs::remove_file(rules.join("launch.md"))?;
-    let canonical_project = project.canonicalize()?;
+    let canonical_project = dunce::canonicalize(&project)?;
     std::fs::remove_file(&project)?;
     drop(ws);
     let harness = harness.restart().await?;

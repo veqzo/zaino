@@ -9,7 +9,7 @@ Agentic development environment. The product: an app that runs and orchestrates 
 _Avoid_: harness, IDE, agent app
 
 **Harness**:
-An external coding agent program that runs the model loop, for example Claude Code, Codex CLI, Gemini CLI or agy. The **ADE** drives Harnesses; it does not contain one.
+An external coding agent program that runs the model loop, for example Claude Code, Codex CLI, OpenCode or agy. The **ADE** drives Harnesses; it does not contain one.
 _Avoid_: provider, model, agent runtime
 
 **Daemon**:
@@ -22,7 +22,11 @@ _Avoid_: frontend, UI, app
 
 **Bridge**:
 The process that connects a **Client** to a remote **Daemon** over SSH.
-_Avoid_: tunnel, proxy, relay
+_Avoid_: tunnel, proxy
+
+**Relay**:
+A server that forwards end-to-end encrypted frames between an outbound-connecting **Daemon** and paired **Clients** when SSH is not used.
+_Avoid_: bridge, tunnel, proxy
 
 **Workspace**:
 A directory on a **Daemon**, a git repository or a git worktree, in which **Sessions** run.

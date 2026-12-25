@@ -106,7 +106,9 @@ impl SyncTooltip {
 
 impl Render for SyncTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let selector = format!("sync-tooltip-{}", self.text);
         div()
+            .debug_selector(move || selector)
             .max_w(unit(320.0))
             .px(unit(10.0))
             .py(unit(6.0))

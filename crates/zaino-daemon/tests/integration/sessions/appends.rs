@@ -1,8 +1,10 @@
 //! A streamed turn reaches the disk in few appends, and a kill loses nothing.
 
+#[cfg(target_os = "macos")]
 use std::collections::HashSet;
 use std::fs;
 use std::net::{Ipv4Addr, TcpListener};
+#[cfg(target_os = "macos")]
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -66,10 +68,10 @@ fn chunks(events: &[Value]) -> Vec<&str> {
         .collect()
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 type FileIdentity = (u64, u64, i64, i64, u64);
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = fs::metadata(path)?;
@@ -82,49 +84,67 @@ fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
     ))
 }
 
-#[cfg(windows)]
-type FileIdentity = (u32, u64, u64, u64);
-
-#[cfg(windows)]
-fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
-    use std::os::windows::fs::MetadataExt as _;
-    let meta = fs::metadata(path)?;
-    Ok((
-        meta.volume_serial_number().unwrap_or_default(),
-        meta.file_index().unwrap_or_default(),
-        meta.last_write_time(),
-        meta.file_size(),
-    ))
+fn is_meta_replacement(event: &notify::Event) -> bool {
+    matches!(
+        event.kind,
+        EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Any))
+    ) && event.paths.iter().any(|path| path.ends_with("meta.json"))
 }
 
-#[cfg(not(any(unix, windows)))]
-type FileIdentity = (u128, u64);
-
-#[cfg(not(any(unix, windows)))]
-fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
-    let meta = fs::metadata(path)?;
-    let modified = meta
-        .modified()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    Ok((modified, meta.len()))
-}
-
-/// Counts distinct `meta.json` versions. Repeated notifications for one atomic
-/// replacement have the same file identity and count once.
+/// Counts `meta.json` replacements. Linux counts the rename events directly.
+/// macOS `FSEvents` reports one atomic rename more than once, so it deduplicates
+/// by the file identity read when the callback runs. Two fast replacements can
+/// share that identity if both finish before the read, so the macOS count can
+/// be too low.
 #[derive(Default)]
-struct MetaReplacements {
+struct ReplacementCount {
+    #[cfg(target_os = "macos")]
     identities: HashSet<FileIdentity>,
+    #[cfg(not(target_os = "macos"))]
+    events: usize,
 }
 
-impl MetaReplacements {
+impl ReplacementCount {
+    #[cfg(target_os = "macos")]
     fn record_identity(&mut self, identity: FileIdentity) {
         self.identities.insert(identity);
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn record_event(&mut self) {
+        self.events += 1;
+    }
+
+    #[cfg(target_os = "macos")]
     fn count(&self) -> usize {
         self.identities.len()
     }
+
+    #[cfg(not(target_os = "macos"))]
+    fn count(&self) -> usize {
+        self.events
+    }
+}
+
+struct WatchedEvent {
+    event: notify::Event,
+    #[cfg(target_os = "macos")]
+    identity: Option<FileIdentity>,
+}
+
+#[cfg(target_os = "macos")]
+fn record_event(event: notify::Event, meta_path: &Path) -> notify::Result<WatchedEvent> {
+    let identity = if is_meta_replacement(&event) {
+        Some(file_identity(meta_path)?)
+    } else {
+        None
+    };
+    Ok(WatchedEvent { event, identity })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn record_event(event: notify::Event) -> WatchedEvent {
+    WatchedEvent { event }
 }
 
 #[tokio::test]
@@ -135,23 +155,17 @@ async fn long_turn_replaces_the_metadata_only_for_state_changes() -> anyhow::Res
     initialize_v3(&mut ws, 1).await?;
     let id = create(&daemon, &mut ws, "fake").await?;
     let data = daemon.tmp.path().join("data");
-    let meta_path = data.join("sessions").join(&id).join("meta.json");
-    let watched_meta = meta_path.clone();
+    #[cfg(target_os = "macos")]
+    let watched_meta = data.join("sessions").join(&id).join("meta.json");
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        let recorded = event.and_then(|event| {
-            // A replacement is a rename onto the file.
-            let replaced = matches!(
-                event.kind,
-                EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Any))
-            ) && event.paths.iter().any(|path| path.ends_with("meta.json"));
-            let identity = if replaced {
-                Some(file_identity(&watched_meta)?)
-            } else {
-                None
-            };
-            Ok((event, identity))
-        });
+        let recorded = match event {
+            Err(error) => Err(error),
+            #[cfg(target_os = "macos")]
+            Ok(event) => record_event(event, &watched_meta),
+            #[cfg(not(target_os = "macos"))]
+            Ok(event) => Ok(record_event(event)),
+        };
         drop(tx.send(recorded));
     })?;
     watcher.watch(&data, RecursiveMode::Recursive)?;
@@ -172,14 +186,24 @@ async fn long_turn_replaces_the_metadata_only_for_state_changes() -> anyhow::Res
 
     // Everything the Daemon did before this file is reported before it.
     fs::write(data.join("watch-end"), b"")?;
-    let mut replacements = MetaReplacements::default();
+    let mut replacements = ReplacementCount::default();
     loop {
-        let (event, identity) = rx.recv_timeout(Duration::from_secs(10))??;
-        if event.paths.iter().any(|path| path.ends_with("watch-end")) {
+        let received = rx.recv_timeout(Duration::from_secs(10))??;
+        if received
+            .event
+            .paths
+            .iter()
+            .any(|path| path.ends_with("watch-end"))
+        {
             break;
         }
-        if let Some(identity) = identity {
+        #[cfg(target_os = "macos")]
+        if let Some(identity) = received.identity {
             replacements.record_identity(identity);
+        }
+        #[cfg(not(target_os = "macos"))]
+        if is_meta_replacement(&received.event) {
+            replacements.record_event();
         }
     }
     let replaced = replacements.count();
@@ -291,9 +315,9 @@ async fn a_killed_daemon_keeps_each_event_that_a_client_received() -> anyhow::Re
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::{MetaReplacements, file_identity};
+    use super::{ReplacementCount, file_identity};
     use std::fs;
 
     #[test]
@@ -301,7 +325,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let meta = dir.path().join("meta.json");
         fs::write(&meta, b"one")?;
-        let mut replacements = MetaReplacements::default();
+        let mut replacements = ReplacementCount::default();
         replacements.record_identity(file_identity(&meta)?);
         replacements.record_identity(file_identity(&meta)?);
         assert_eq!(replacements.count(), 1);

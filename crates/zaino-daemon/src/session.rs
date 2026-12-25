@@ -2514,6 +2514,27 @@ fn request_permission(
         params,
     } = request;
     let (tool_call_id, title, options) = parse_permission_request(&params);
+    if request_id.len() > MAX_HARNESS_ID_BYTES
+        || tool_call_id
+            .as_deref()
+            .is_some_and(|id| id.len() > MAX_HARNESS_ID_BYTES)
+    {
+        tracing::warn!(
+            session_id = %guard.dto.id,
+            request_id_bytes = request_id.len(),
+            tool_call_id_bytes = tool_call_id.as_deref().map_or(0, str::len),
+            limit = MAX_HARNESS_ID_BYTES,
+            "cancelling permission request with oversized identifier from Harness"
+        );
+        if let Err(err) = reply.cancel() {
+            tracing::warn!(
+                session_id = %guard.dto.id,
+                %err,
+                "failed to cancel permission request with oversized identifier"
+            );
+        }
+        return;
+    }
     guard.pending_permissions.insert(
         request_id.clone(),
         PendingPermission {
@@ -2560,7 +2581,16 @@ fn parse_permission_request(params: &Value) -> (Option<String>, String, Vec<Perm
         .map_or_default(|arr| {
             arr.iter()
                 .filter_map(|opt| {
-                    let option_id = opt.get("optionId").and_then(Value::as_str)?.to_owned();
+                    let option_id = opt.get("optionId").and_then(Value::as_str)?;
+                    if option_id.len() > MAX_HARNESS_ID_BYTES {
+                        tracing::warn!(
+                            bytes = option_id.len(),
+                            limit = MAX_HARNESS_ID_BYTES,
+                            "ignoring permission option with oversized optionId from Harness"
+                        );
+                        return None;
+                    }
+                    let option_id = option_id.to_owned();
                     let name = opt
                         .get("name")
                         .and_then(Value::as_str)
@@ -2637,6 +2667,10 @@ fn session_id_number(id: &str) -> Option<u64> {
     }
     id[start..].parse().ok()
 }
+
+/// Upper bound for Harness-supplied identifiers (permission request/option IDs,
+/// tool call IDs, model/mode IDs) accepted at ingest.
+pub(super) const MAX_HARNESS_ID_BYTES: usize = 256;
 
 const FRAME_ENVELOPE_MARGIN: usize = 4 * 1024;
 const MIN_EVENT_BUDGET: usize = 16 * 1024;
@@ -2716,9 +2750,6 @@ fn truncate_progress_for_wire(progress: &mut zaino_protocol::SessionProgress, ma
         return;
     }
     let field_cap = (max_bytes / 4).clamp(64, 512);
-    if let Some(binding) = progress.binding.as_mut() {
-        truncate_string_to_json_budget(&mut binding.repo, field_cap);
-    }
     if let Some(ticket) = progress.github.ticket.as_mut() {
         truncate_string_to_json_budget(&mut ticket.title, field_cap);
         if let Some(spec) = ticket.spec.as_mut() {
@@ -2745,19 +2776,15 @@ fn truncate_progress_for_wire(progress: &mut zaino_protocol::SessionProgress, ma
     }
     if encoded_len(progress).is_none_or(|n| n > max_bytes) {
         progress.github.ticket = None;
-        progress.binding = None;
     }
     if encoded_len(progress).is_none_or(|n| n > max_bytes) {
         progress.step = None;
     }
 }
 
-fn truncate_selection_for_wire(
-    selection: &mut zaino_protocol::SessionSelection,
-    max_bytes: usize,
-) -> bool {
+fn truncate_selection_for_wire(selection: &mut zaino_protocol::SessionSelection, max_bytes: usize) {
     if encoded_len(selection).is_some_and(|n| n <= max_bytes) {
-        return false;
+        return;
     }
     let field_cap = (max_bytes / 4).clamp(32, 256);
     for opt in &mut selection.available {
@@ -2766,25 +2793,47 @@ fn truncate_selection_for_wire(
         }
     }
     if encoded_len(selection).is_some_and(|n| n <= max_bytes) {
-        return true;
+        return;
     }
     for opt in &mut selection.available {
         opt.description = None;
         truncate_string_to_json_budget(&mut opt.name, field_cap);
-        truncate_string_to_json_budget(&mut opt.id, field_cap);
     }
-    let mut dropped = false;
+    if encoded_len(selection).is_some_and(|n| n <= max_bytes) {
+        return;
+    }
+    // Preserve the currently selected option when it fits.
+    let current = selection
+        .available
+        .iter()
+        .find(|opt| opt.id == selection.current_id)
+        .cloned();
     while !selection.available.is_empty() && encoded_len(selection).is_none_or(|n| n > max_bytes) {
         selection.available.truncate(selection.available.len() / 2);
-        dropped = true;
     }
-    if dropped && let Some(last) = selection.available.last_mut() {
+    if let Some(current_opt) = current
+        && !selection
+            .available
+            .iter()
+            .any(|opt| opt.id == current_opt.id)
+    {
+        selection.available.push(current_opt.clone());
+        if encoded_len(selection).is_none_or(|n| n > max_bytes) {
+            selection.available = vec![current_opt];
+            if encoded_len(selection).is_none_or(|n| n > max_bytes) {
+                selection.available.clear();
+            }
+        }
+    }
+    if let Some(last) = selection.available.last_mut() {
+        let prev = last.description.take();
         last.description = Some(WIRE_TRUNCATED_MARKER.trim_start().to_owned());
+        if encoded_len(selection).is_none_or(|n| n > max_bytes)
+            && let Some(last) = selection.available.last_mut()
+        {
+            last.description = prev;
+        }
     }
-    if encoded_len(selection).is_none_or(|n| n > max_bytes) {
-        truncate_string_to_json_budget(&mut selection.current_id, max_bytes.saturating_sub(64));
-    }
-    true
 }
 
 fn bound_subscribe_base(
@@ -2843,21 +2892,6 @@ fn bound_subscribe_base(
     session.progress = None;
     session.model = None;
     session.mode = None;
-    if fits(session, effective_config) {
-        return;
-    }
-    if let Some(lineup_id) = session.lineup_id.as_mut() {
-        truncate_string_to_json_budget(lineup_id, field_cap);
-    }
-    if let Some(role) = session.role.as_mut() {
-        truncate_string_to_json_budget(role, field_cap);
-    }
-    if fits(session, effective_config) {
-        return;
-    }
-    truncate_string_to_json_budget(&mut session.workspace_id, field_cap);
-    truncate_string_to_json_budget(&mut session.harness, field_cap);
-    truncate_string_to_json_budget(&mut session.id, field_cap);
 }
 
 fn truncate_event_for_wire(envelope: &mut SessionEventEnvelope, max_bytes: usize) {
@@ -2874,9 +2908,7 @@ fn truncate_event_for_wire(envelope: &mut SessionEventEnvelope, max_bytes: usize
         | SessionEventKind::PermissionRequested { title: text, .. } => {
             truncate_string_to_json_budget(text, text_budget);
         }
-        SessionEventKind::PermissionResolved { request_id, .. } => {
-            truncate_string_to_json_budget(request_id, text_budget);
-        }
+        SessionEventKind::PermissionResolved { .. } => {}
         SessionEventKind::StateChanged { reason, error, .. } => {
             let half = text_budget / 2;
             if let Some(reason) = reason {
@@ -2900,15 +2932,7 @@ fn truncate_event_for_wire(envelope: &mut SessionEventEnvelope, max_bytes: usize
         SessionEventKind::ModelModeChanged { model, mode } => {
             let half = text_budget / 2;
             for selection in [model.as_mut(), mode.as_mut()].into_iter().flatten() {
-                if truncate_selection_for_wire(selection, half) && selection.available.is_empty() {
-                    selection
-                        .available
-                        .push(zaino_protocol::SessionSelectionOption {
-                            id: String::new(),
-                            name: WIRE_TRUNCATED_MARKER.trim_start().to_owned(),
-                            description: None,
-                        });
-                }
+                truncate_selection_for_wire(selection, half);
             }
         }
         SessionEventKind::AgentUpdate { update } => {
@@ -2921,10 +2945,16 @@ fn truncate_event_for_wire(envelope: &mut SessionEventEnvelope, max_bytes: usize
                 cap /= 2;
             }
             // Fallback for updates with huge structure (e.g. many tiny items).
+            // Never modify identifier keys (`sessionUpdate`, `toolCallId`).
             let mut minimal = serde_json::Map::new();
             let key_cap = (max_bytes.saturating_sub(512) / 4).min(256);
             if let Some(obj) = update.as_object() {
-                for key in ["sessionUpdate", "toolCallId", "title", "status"] {
+                for key in ["sessionUpdate", "toolCallId"] {
+                    if let Some(val) = obj.get(key) {
+                        minimal.insert(key.to_owned(), val.clone());
+                    }
+                }
+                for key in ["title", "status"] {
                     if let Some(val) = obj.get(key) {
                         let mut kept = val.clone();
                         truncate_value_strings(&mut kept, key_cap);
@@ -2939,39 +2969,17 @@ fn truncate_event_for_wire(envelope: &mut SessionEventEnvelope, max_bytes: usize
             *update = serde_json::Value::Object(minimal);
         }
     }
-    if !fits(envelope) {
-        match &mut envelope.event {
-            SessionEventKind::PromptSubmitted { prompt_id, .. } => {
-                *prompt_id = None;
-            }
-            SessionEventKind::ChildResultSubmitted { session_id, .. } => {
-                truncate_string_to_json_budget(session_id, 256);
-            }
-            SessionEventKind::PermissionRequested {
-                request_id,
-                tool_call_id,
-                policy_files,
-                options,
-                ..
-            } => {
-                policy_files.clear();
-                options.clear();
-                *tool_call_id = None;
-                truncate_string_to_json_budget(request_id, 256);
-            }
-            _ => {}
+    if !fits(envelope)
+        && let SessionEventKind::PermissionRequested {
+            policy_files,
+            options,
+            ..
+        } = &mut envelope.event
+    {
+        policy_files.clear();
+        while !options.is_empty() && encoded_len(options).is_none_or(|n| n > text_budget) {
+            options.truncate(options.len() / 2);
         }
-    }
-    if !fits(envelope) {
-        envelope.event = SessionEventKind::AgentUpdate {
-            update: serde_json::json!({
-                "rawOutput": WIRE_TRUNCATED_MARKER.trim_start(),
-            }),
-        };
-    }
-    if !fits(envelope) {
-        let overhead = max_bytes.saturating_sub(128);
-        truncate_string_to_json_budget(&mut envelope.session_id, overhead);
     }
 }
 
@@ -3095,5 +3103,69 @@ mod tests {
         assert!(
             matches!(&envelope.event, SessionEventKind::AgentUpdate { update } if update["rawOutput"].as_str().map(str::len) == Some(1_800_000))
         );
+    }
+
+    #[test]
+    fn selection_truncation_keeps_ids_and_respects_budget() {
+        let mut selection = zaino_protocol::SessionSelection {
+            current_id: "model-99".to_owned(),
+            available: (0..100)
+                .map(|i| zaino_protocol::SessionSelectionOption {
+                    id: format!("model-{i}"),
+                    name: format!("Model {i}"),
+                    description: Some("D".repeat(40)),
+                })
+                .collect(),
+        };
+        let max_bytes = 220;
+        truncate_selection_for_wire(&mut selection, max_bytes);
+        assert!(encoded_len(&selection).expect("encode") <= max_bytes);
+        assert_eq!(selection.current_id, "model-99");
+        assert!(selection.available.iter().any(|opt| opt.id == "model-99"));
+        assert!(selection.available.iter().all(|opt| !opt.id.is_empty()));
+    }
+
+    #[test]
+    fn permission_request_skips_oversized_option_id() {
+        let oversized = "O".repeat(MAX_HARNESS_ID_BYTES + 1);
+        let params = serde_json::json!({
+            "toolCall": {"toolCallId": "call-1", "title": "Run"},
+            "options": [
+                {"optionId": oversized, "name": "Bad", "kind": "allow_once"},
+                {"optionId": "allow-1", "name": "Allow", "kind": "allow_once"},
+            ]
+        });
+        let (tool_call_id, _title, options) = parse_permission_request(&params);
+        assert_eq!(tool_call_id.as_deref(), Some("call-1"));
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].option_id, "allow-1");
+    }
+
+    #[test]
+    fn selection_ingest_ignores_oversized_ids() {
+        let oversized = "M".repeat(MAX_HARNESS_ID_BYTES + 1);
+        let raw = serde_json::json!({
+            "models": {
+                "currentModelId": "ok-model",
+                "availableModels": [
+                    {"modelId": oversized, "name": "Too big"},
+                    {"modelId": "ok-model", "name": "OK"},
+                ]
+            }
+        });
+        let parsed = acp::SelectionKind::Model
+            .advertised(&raw)
+            .expect("valid selection");
+        assert_eq!(parsed.current_id, "ok-model");
+        assert_eq!(parsed.available.len(), 1);
+        assert_eq!(parsed.available[0].id, "ok-model");
+
+        let bad_current = serde_json::json!({
+            "models": {
+                "currentModelId": oversized,
+                "availableModels": [{"modelId": "ok-model", "name": "OK"}]
+            }
+        });
+        assert!(acp::SelectionKind::Model.advertised(&bad_current).is_none());
     }
 }

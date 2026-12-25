@@ -709,14 +709,38 @@ async fn large_session_record_and_large_event_subscribe_within_frame_limit() -> 
     fs::write(&log_path, &log)?;
 
     let (daemon, mut ws) = restarted(tmp).await?;
+    let first_page = send_rpc(
+        &mut ws,
+        1,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert!(
+        first_page["error"].is_null(),
+        "subscribe failed: {first_page}"
+    );
+    assert_eq!(first_page["result"]["session"]["id"], id);
+    assert_eq!(first_page["result"]["session"]["harness"], "fake");
+    let expected_ws = first_page["result"]["session"]["workspace_id"].clone();
+    let expected_role = first_page["result"]["session"]["role"].clone();
+    let expected_lineup = first_page["result"]["session"]["lineup_id"].clone();
+
     let (events, pages) = read_all_pages(&mut ws, &id).await?;
     assert!(pages >= 2, "expected paged reply, got {pages}");
+    assert_eq!(first_page["result"]["session"]["workspace_id"], expected_ws);
+    assert_eq!(first_page["result"]["session"]["role"], expected_role);
+    assert_eq!(
+        first_page["result"]["session"]["lineup_id"],
+        expected_lineup
+    );
     let got_seqs: Vec<u64> = events.iter().filter_map(|e| e["seq"].as_u64()).collect();
     assert_eq!(got_seqs, (1..=after_seq).collect::<Vec<_>>());
     let big_wire = events
         .iter()
         .find(|e| e["seq"].as_u64() == Some(big_seq))
         .context("missing big event")?;
+    assert_eq!(big_wire["session_id"], id);
     assert!(
         serde_json::to_string(big_wire)?.contains("[truncated]"),
         "expected visible truncation mark in big wire event"
@@ -765,14 +789,9 @@ async fn oversized_non_text_event_variants_subscribe_within_frame_limit() -> any
             }
         }),
         json!({
-            "kind": "permission_resolved",
-            "request_id": "R".repeat(1_200_000),
-            "decision": "allow",
-        }),
-        json!({
             "kind": "model_mode_changed",
             "model": {
-                "current_id": "m1",
+                "current_id": "model-9999",
                 "available": (0..10_000).map(|i| json!({
                     "id": format!("model-{i}"),
                     "name": "N".repeat(120),
@@ -825,11 +844,81 @@ async fn oversized_non_text_event_variants_subscribe_within_frame_limit() -> any
             .iter()
             .find(|e| e["seq"].as_u64() == Some(big_seq))
             .context("missing oversized variant event")?;
-        assert!(
-            serde_json::to_string(wire)?.contains("[truncated]"),
-            "expected [truncated] mark for event seq {big_seq}"
-        );
+        assert_eq!(wire["session_id"], id);
+        if wire["event"]["kind"] == "model_mode_changed" {
+            let model = &wire["event"]["model"];
+            assert_eq!(model["current_id"], "model-9999");
+            let available = model["available"].as_array().context("available")?;
+            assert!(
+                available
+                    .iter()
+                    .all(|opt| opt["id"].as_str().is_some_and(|s| !s.is_empty())),
+                "must not emit synthetic option with empty id"
+            );
+            assert!(
+                available.iter().any(|opt| opt["id"] == "model-9999"),
+                "current_id option should be kept when it fits"
+            );
+        } else {
+            assert!(
+                serde_json::to_string(wire)?.contains("[truncated]"),
+                "expected [truncated] mark for event seq {big_seq}"
+            );
+        }
     }
+    assert_eq!(fs::read_to_string(&log_path)?, log);
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_stored_identifier_returns_error_without_mutating_id() -> anyhow::Result<()> {
+    let (daemon, ids) = finished_sessions(1).await?;
+    let id = ids[0].clone();
+    let log_path = dir(&daemon, &id).join("events.jsonl");
+    let tmp = daemon.tmp;
+    daemon.handle.shutdown().await;
+
+    let mut log = fs::read_to_string(&log_path)?;
+    let seq = log.lines().count() as u64 + 1;
+    let huge_req_id = "R".repeat(1_200_000);
+    let envelope = json!({
+        "session_id": id,
+        "seq": seq,
+        "timestamp_ms": 1_700_000_001_000_u64,
+        "event": {
+            "kind": "permission_resolved",
+            "request_id": huge_req_id,
+            "decision": "allow",
+        }
+    });
+    log.push_str(&serde_json::to_string(&envelope)?);
+    log.push('\n');
+    fs::write(&log_path, &log)?;
+
+    let (daemon, mut ws) = restarted(tmp).await?;
+    let mut after_seq: Option<u64> = None;
+    let mut pages = 0;
+    let message = loop {
+        let mut params = json!({"session_id": id});
+        if let Some(cursor) = after_seq {
+            params["after_seq"] = json!(cursor);
+        }
+        let reply = send_rpc(&mut ws, 10 + pages, METHOD_SESSION_SUBSCRIBE, Some(params)).await?;
+        if let Some(msg) = reply["error"]["message"].as_str() {
+            break msg.to_owned();
+        }
+        let result = &reply["result"];
+        let events = result["events"].as_array().context("events")?;
+        assert_eq!(result["has_more"].as_bool(), Some(true));
+        after_seq = events.last().and_then(|e| e["seq"].as_u64());
+        pages += 1;
+        anyhow::ensure!(pages < 16, "never reached oversized event");
+    };
+    assert!(
+        message.contains("exceeds maximum frame size"),
+        "unexpected error: {message}"
+    );
     assert_eq!(fs::read_to_string(&log_path)?, log);
     daemon.handle.shutdown().await;
     Ok(())

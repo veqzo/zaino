@@ -636,7 +636,7 @@ impl ZainoShell {
                 }
                 match result {
                     Ok(Ok(reply)) => shell.workspace_shell.model.refresh_session(reply.session),
-                    Ok(Err(err)) => shell.show_toast(err.to_string(), true, cx),
+                    Ok(Err(err)) => shell.show_toast(prompt_error(err), true, cx),
                     Err(err) => shell.show_toast(err.to_string(), true, cx),
                 }
                 cx.notify();
@@ -682,6 +682,15 @@ impl ZainoShell {
             }));
         })
         .detach();
+    }
+}
+
+fn prompt_error(error: crate::daemon_client::DaemonClientError) -> String {
+    match error {
+        crate::daemon_client::DaemonClientError::RequestTooLarge { size, limit, .. } => {
+            format!("The message is too large ({size} bytes; the limit is {limit} bytes).")
+        }
+        other => other.to_string(),
     }
 }
 

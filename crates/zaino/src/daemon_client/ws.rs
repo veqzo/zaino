@@ -129,16 +129,39 @@ pub fn read_auth_token(path: &Path) -> Result<String, DaemonClientError> {
     Ok(trimmed)
 }
 
+/// A WebSocket text frame that fits within [`MAX_FRAME_SIZE_BYTES`].
+///
+/// Only [`OutboundFrame::new`] creates a value, so every text frame in the writer queue has
+/// passed the encoded JSON size check.
+struct OutboundFrame(String);
+
+impl OutboundFrame {
+    fn new(payload: String, method: &str) -> Result<Self, DaemonClientError> {
+        if payload.len() > MAX_FRAME_SIZE_BYTES {
+            return Err(DaemonClientError::RequestTooLarge {
+                method: method.to_owned(),
+                size: payload.len(),
+                limit: MAX_FRAME_SIZE_BYTES,
+            });
+        }
+        Ok(Self(payload))
+    }
+
+    fn into_message(self) -> Message {
+        Message::Text(self.0.into())
+    }
+}
+
 enum OutboundCommand {
     Request {
         id: i64,
-        payload: String,
+        frame: OutboundFrame,
         reply: oneshot::Sender<Result<Value, DaemonClientError>>,
     },
     Cancel {
         id: i64,
-        /// Also tell the Daemon to stop the request.
-        stop: bool,
+        /// The wire frame that tells the Daemon to stop the request.
+        stop: Option<OutboundFrame>,
     },
     Shutdown,
 }
@@ -506,12 +529,13 @@ impl WsDaemonClient {
             params: params_val,
         };
         let payload = serde_json::to_string(&req)?;
+        let frame = OutboundFrame::new(payload, method)?;
         let (reply_tx, reply_rx) = oneshot::channel();
 
         self.tx
             .send(OutboundCommand::Request {
                 id,
-                payload,
+                frame,
                 reply: reply_tx,
             })
             .await
@@ -533,7 +557,17 @@ impl WsDaemonClient {
             })??
         } else {
             // Only a start is stopped on the Daemon. Other work may still finish.
-            let stop = method == METHOD_SESSION_CREATE;
+            let stop = if method == METHOD_SESSION_CREATE {
+                match cancel_frame(id) {
+                    Ok(frame) => Some(frame),
+                    Err(err) => {
+                        tracing::warn!(error = %err, id, "failed to build request cancel frame");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             if let Err(err) = self.tx.try_send(OutboundCommand::Cancel { id, stop }) {
                 tracing::debug!(error = %err, id, "failed to cancel timed-out RPC");
             }
@@ -889,13 +923,14 @@ impl DaemonClient for WsDaemonClient {
     }
 }
 
-fn cancel_frame(id: i64) -> String {
-    serde_json::json!({
+fn cancel_frame(id: i64) -> Result<OutboundFrame, DaemonClientError> {
+    let payload = serde_json::json!({
         "jsonrpc": JSONRPC_VERSION,
         "method": zaino_protocol::METHOD_REQUEST_CANCEL,
         "params": zaino_protocol::CancelRequestParams { id: RequestId::Number(id) },
     })
-    .to_string()
+    .to_string();
+    OutboundFrame::new(payload, zaino_protocol::METHOD_REQUEST_CANCEL)
 }
 
 async fn send_with_timeout<S>(sink: &mut S, message: Message) -> Result<(), String>
@@ -911,6 +946,14 @@ where
             WRITE_TIMEOUT.as_secs()
         )),
     }
+}
+
+async fn send_frame<S>(sink: &mut S, frame: OutboundFrame) -> Result<(), String>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    send_with_timeout(sink, frame.into_message()).await
 }
 
 async fn run_ws_loop<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
@@ -936,9 +979,9 @@ async fn run_ws_loop<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             }
             cmd = rx.recv() => {
                 match cmd {
-                    Some(OutboundCommand::Request { id, payload, reply }) => {
+                    Some(OutboundCommand::Request { id, frame, reply }) => {
                         pending.insert(id, reply);
-                        if let Err(detail) = send_with_timeout(&mut sink, Message::Text(payload.into())).await {
+                        if let Err(detail) = send_frame(&mut sink, frame).await {
                             if let Some(tx) = pending.remove(&id) {
                                 drop(tx.send(Err(DaemonClientError::Transport {
                                     detail: detail.clone(),
@@ -950,7 +993,7 @@ async fn run_ws_loop<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     }
                     Some(OutboundCommand::Cancel { id, stop }) => {
                         drop(pending.remove(&id));
-                        if stop && let Err(detail) = send_with_timeout(&mut sink, Message::Text(cancel_frame(id).into())).await {
+                        if let Some(frame) = stop && let Err(detail) = send_frame(&mut sink, frame).await {
                             close_reason = Some(detail);
                             break;
                         }

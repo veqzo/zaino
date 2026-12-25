@@ -19,7 +19,8 @@ use zaino::model::ConnectionState;
 use zaino::model::agent_config::FilesModel;
 use zaino_protocol::{
     ConfigCategoryKind, ConfigListParams, ConfigListResult, ConfigReadParams, DaemonAuth,
-    METHOD_INITIALIZE, PROTOCOL_VERSION, StoreEntrySummary,
+    JSONRPC_VERSION, JsonRpcRequest, MAX_FRAME_SIZE_BYTES, METHOD_INITIALIZE,
+    METHOD_SESSION_PROMPT, PROTOCOL_VERSION, RequestId, SessionPromptParams, StoreEntrySummary,
 };
 
 #[test]
@@ -98,6 +99,206 @@ async fn silent_daemon() -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<
         anyhow::Ok(())
     });
     Ok((addr, server))
+}
+
+fn prompt_request(params: &SessionPromptParams, id: i64) -> anyhow::Result<String> {
+    Ok(serde_json::to_string(&JsonRpcRequest {
+        jsonrpc: JSONRPC_VERSION.to_owned(),
+        id: Some(RequestId::Number(id)),
+        method: METHOD_SESSION_PROMPT.to_owned(),
+        params: Some(serde_json::to_value(params)?),
+    })?)
+}
+
+fn prompt_text_with_encoded_request_size(id: i64, size: usize) -> anyhow::Result<String> {
+    let mut params = SessionPromptParams {
+        session_id: "sess-1".to_owned(),
+        text: String::new(),
+        paths: Vec::new(),
+    };
+    let base = prompt_request(&params, id)?.len();
+    let encoded_text = size
+        .checked_sub(base)
+        .context("target request size smaller than envelope")?;
+    let mut text = String::new();
+    let mut used = 0;
+    // A quote encodes as `\"` (2 bytes) and `é` as 2 UTF-8 bytes.
+    while used + 4 <= encoded_text {
+        text.push_str("\"é");
+        used += 4;
+    }
+    while used < encoded_text {
+        text.push('a');
+        used += 1;
+    }
+    params.text.clone_from(&text);
+    assert_eq!(prompt_request(&params, id)?.len(), size);
+    assert!(
+        text.chars().count() < MAX_FRAME_SIZE_BYTES,
+        "the limit must count encoded JSON, not characters"
+    );
+    Ok(text)
+}
+
+async fn send_test_frame<S>(sink: &mut S, value: Value) -> anyhow::Result<()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::error::Error + Send + Sync + 'static,
+{
+    sink.send(Message::Text(value.to_string().into())).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn request_above_the_frame_limit_is_refused_and_keeps_the_connection() -> anyhow::Result<()> {
+    let token = "client-it-token";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        let frame = socket.next().await.context("initialize request")??;
+        let request: Value = serde_json::from_str(frame.to_text()?)?;
+        let nonce: [u8; 32] = serde_json::from_value(request["params"]["nonce"].clone())?;
+        let result = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "daemon_version": "test",
+            "capabilities": {
+                "live_notifications": true, "agent_config": true,
+                "skill_packages": true, "store_sync": true,
+                "supported_harnesses": []
+            },
+            "daemon_proof": DaemonAuth::new(token).daemon_proof(&nonce),
+        });
+        send_test_frame(
+            &mut socket,
+            json!({"jsonrpc": "2.0", "id": request["id"], "result": result}),
+        )
+        .await?;
+
+        let (mut sink, mut stream) = socket.split();
+        let (req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let reader = tokio::spawn(async move {
+            while let Some(frame) = stream.next().await {
+                let frame = frame?;
+                if let Message::Text(text) = frame {
+                    let request: Value = serde_json::from_str(&text)?;
+                    if req_tx.send(request).is_err() {
+                        break;
+                    }
+                }
+            }
+            anyhow::Ok(())
+        });
+
+        let mut open_id = None;
+        let mut released = false;
+        tokio::pin!(release_rx);
+        loop {
+            tokio::select! {
+                result = &mut release_rx, if !released => {
+                    result.context("release sender")?;
+                    released = true;
+                    if let Some(id) = open_id.take() {
+                        send_test_frame(&mut sink, json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"packages": []},
+                        })).await?;
+                    }
+                }
+                request = req_rx.recv() => {
+                    let Some(request) = request else { break };
+                    let id = request["id"].clone();
+                    let method = request["method"].as_str().unwrap_or_default().to_owned();
+                    drop(seen_tx.send(request));
+                    match method.as_str() {
+                        "packages.list" if !released => open_id = Some(id),
+                        "packages.list" => {
+                            send_test_frame(&mut sink, json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"packages": []},
+                            })).await?;
+                        }
+                        "session.prompt" => {
+                            send_test_frame(&mut sink, json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "session": {
+                                        "id": "sess-1",
+                                        "workspace_id": "ws-1",
+                                        "harness": "fake",
+                                        "state": "waiting_for_reply",
+                                        "latest_seq": 1,
+                                        "created_at_ms": 0,
+                                        "updated_at_ms": 0,
+                                    }
+                                },
+                            })).await?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        reader.abort();
+        anyhow::Ok(())
+    });
+
+    let (client, _) = WsDaemonClient::connect_with_token(addr, token).await?;
+    let client = std::sync::Arc::new(client);
+    let open_client = std::sync::Arc::clone(&client);
+    let open = tokio::spawn(async move { open_client.packages_list().await });
+    let first = seen_rx.recv().await.context("open request")?;
+    assert_eq!(first["method"], "packages.list");
+
+    let too_large_text = prompt_text_with_encoded_request_size(3, MAX_FRAME_SIZE_BYTES + 1)?;
+    let error = client
+        .session_prompt(SessionPromptParams {
+            session_id: "sess-1".to_owned(),
+            text: too_large_text,
+            paths: Vec::new(),
+        })
+        .await
+        .expect_err("a request above the frame limit must be refused");
+    match error {
+        DaemonClientError::RequestTooLarge {
+            method,
+            size,
+            limit,
+        } => {
+            assert_eq!(method, METHOD_SESSION_PROMPT);
+            assert_eq!(size, MAX_FRAME_SIZE_BYTES + 1);
+            assert_eq!(limit, MAX_FRAME_SIZE_BYTES);
+        }
+        other => anyhow::bail!("expected RequestTooLarge, got {other:?}"),
+    }
+
+    if release_tx.send(()).is_err() {
+        anyhow::bail!("open request finished early");
+    }
+    let open = tokio::time::timeout(Duration::from_secs(5), open).await???;
+    assert_eq!(open.packages.len(), 0);
+
+    let at_limit_text = prompt_text_with_encoded_request_size(4, MAX_FRAME_SIZE_BYTES)?;
+    client
+        .session_prompt(SessionPromptParams {
+            session_id: "sess-1".to_owned(),
+            text: at_limit_text.clone(),
+            paths: Vec::new(),
+        })
+        .await?;
+    let next = seen_rx.recv().await.context("prompt at the limit")?;
+    assert_eq!(next["method"], METHOD_SESSION_PROMPT);
+    assert_eq!(next["params"]["text"], at_limit_text);
+
+    drop(client);
+    server.abort();
+    Ok(())
 }
 
 #[tokio::test]

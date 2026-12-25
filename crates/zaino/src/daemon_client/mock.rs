@@ -123,6 +123,7 @@ pub struct MockDaemonClient {
     workspace_confirmations: Mutex<HashMap<String, MockWorkspaceConfirmation>>,
     workspace_add_responses: ControlledResponses<WorkspaceAddResult>,
     session_create_responses: ControlledResponses<SessionCreateResult>,
+    session_prompt_responses: ControlledResponses<SessionPromptResult>,
     session_list_responses: ControlledResponses<SessionListResult>,
     workspace_archive_calls: Mutex<Vec<WorkspaceArchiveParams>>,
     workspace_archive_confirmations: Mutex<HashMap<String, String>>,
@@ -284,6 +285,7 @@ impl MockDaemonClient {
             workspace_confirmations: Mutex::new(HashMap::new()),
             workspace_add_responses: ControlledResponses::new(),
             session_create_responses: ControlledResponses::new(),
+            session_prompt_responses: ControlledResponses::new(),
             session_list_responses: ControlledResponses::new(),
             workspace_archive_calls: Mutex::new(Vec::new()),
             workspace_archive_confirmations: Mutex::new(HashMap::new()),
@@ -921,6 +923,12 @@ impl MockDaemonClient {
     #[cfg(test)]
     pub fn hold_session_create(&self) -> oneshot::Sender<MockResponse<SessionCreateResult>> {
         self.session_create_responses.hold()
+    }
+
+    /// Holds the next `session.prompt` response until the returned sender resolves.
+    #[cfg(test)]
+    pub fn hold_session_prompt(&self) -> oneshot::Sender<MockResponse<SessionPromptResult>> {
+        self.session_prompt_responses.hold()
     }
 
     /// Returns all recorded `workspace.add` parameter payloads.
@@ -1856,6 +1864,9 @@ impl DaemonClient for MockDaemonClient {
 
     fn session_prompt(&self, params: SessionPromptParams) -> ClientFuture<'_, SessionPromptResult> {
         Box::pin(async move {
+            if let Some(response) = self.session_prompt_responses.next().await {
+                return response;
+            }
             let mut guard = self
                 .sessions
                 .lock()

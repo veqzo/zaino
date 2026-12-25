@@ -187,6 +187,41 @@ async fn refuses_account_plaintext_non_loopback() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn limit_observation_uses_the_limit_event_time() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let home = tempfile::tempdir()?;
+    let manager = manager(home.path())?;
+    let harness = Harness::ALL
+        .into_iter()
+        .find(|harness| matches!(harness.usage_reader(), UsageReader::Command(_)))
+        .context("missing command harness")?;
+    let failure = harness
+        .turn_failure("⚠ Individual quota reached. Resets in 1h.")
+        .context("missing limit notice")?;
+    let zaino_harness::TurnFailure::Limited(limit) = failure else {
+        anyhow::bail!("expected a limited turn");
+    };
+    // A delayed observation must not move the reset away from the event time.
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    manager.observe_limit(harness, limit).await;
+    let result = manager.get().await;
+    let snapshot = result
+        .harnesses
+        .get(harness.as_str())
+        .context("missing command snapshot")?;
+    let observed = snapshot
+        .observed_at_epoch_ms
+        .context("missing observation")?
+        / 1000;
+    let reset = snapshot.resets_at_epoch_seconds.context("missing reset")?;
+    assert!(
+        reset.abs_diff(observed + 3600) <= 1,
+        "reset {reset} and observation {observed} must come from the same event"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn does_not_follow_account_redirect() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let manager = manager(home.path())?;

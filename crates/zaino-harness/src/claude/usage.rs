@@ -1,6 +1,8 @@
 use serde_json::Value;
 
-use crate::usage::{AccountReader, HttpUsageReader, LimitSignal, UsageWindow, reset_timestamp};
+use crate::usage::{
+    AccountReader, HttpUsageReader, LimitSignal, UsageWindow, reset_timestamp, unix_epoch_ms,
+};
 
 const WINDOWS: [(&str, &str, u32); 2] = [
     ("five_hour", "5-hour", 5 * 3600),
@@ -71,6 +73,7 @@ pub(super) fn limit_signal(_: i64, data: &Value) -> Option<LimitSignal> {
     Some(LimitSignal {
         window,
         resets_at_epoch_seconds: reset,
+        observed_at_epoch_ms: unix_epoch_ms(),
     })
 }
 

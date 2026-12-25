@@ -30,6 +30,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tokio_util::sync::CancellationToken;
 use zaino_config::{LocalSettings, MachineName, init_store};
+use zaino_daemon::test_support::WATCHDOG;
 use zaino_daemon::{
     DaemonPaths, FakeHarnessAdapter, PathOverrides, ServeConfig, ServeHandle, save_local_settings,
 };
@@ -145,7 +146,7 @@ async fn send_rpc(
     ws.send(Message::Text(payload.to_string().into())).await?;
 
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(20), ws.next())
+        let msg = tokio::time::timeout(WATCHDOG, ws.next())
             .await?
             .ok_or_else(|| anyhow::anyhow!("ws stream closed"))??;
         if let Message::Text(text) = msg {
@@ -413,7 +414,7 @@ fn register_fake_harness(
 
 async fn next_session_event(ws: &mut WsClient) -> anyhow::Result<Value> {
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        let msg = tokio::time::timeout(WATCHDOG, ws.next())
             .await?
             .ok_or_else(|| anyhow::anyhow!("ws stream closed"))??;
         if let Message::Text(text) = msg {
@@ -1770,7 +1771,7 @@ async fn session_reattach_two_clients_has_no_gap_and_no_duplicate() -> anyhow::R
 
     let mut client2_live_buffer = Vec::new();
     let sub_resp = loop {
-        let msg = tokio::time::timeout(Duration::from_secs(10), ws2.next())
+        let msg = tokio::time::timeout(WATCHDOG, ws2.next())
             .await?
             .ok_or_else(|| anyhow::anyhow!("ws2 closed"))??;
         if let Message::Text(text) = msg {
@@ -2427,7 +2428,7 @@ fn recorded_session_dir(home: &Path) -> anyhow::Result<std::path::PathBuf> {
 
 #[cfg(target_os = "linux")]
 async fn wait_until(mut done: impl FnMut() -> bool) -> anyhow::Result<()> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + WATCHDOG;
     while !done() {
         anyhow::ensure!(
             tokio::time::Instant::now() < deadline,
@@ -2520,7 +2521,7 @@ fn windows_process_exists(pid: u32) -> anyhow::Result<bool> {
 
 #[cfg(windows)]
 async fn wait_for_windows_process_gone(pid: u32) -> anyhow::Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + WATCHDOG;
     while windows_process_exists(pid)? {
         anyhow::ensure!(
             tokio::time::Instant::now() < deadline,
@@ -2533,7 +2534,7 @@ async fn wait_for_windows_process_gone(pid: u32) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 async fn read_background_pid(path: &Path) -> anyhow::Result<u32> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + WATCHDOG;
     loop {
         match std::fs::read_to_string(path) {
             Ok(raw) => {

@@ -88,6 +88,16 @@ pub struct LimitSignal {
     pub window: Option<UsageWindow>,
     /// Reset time, even if the Harness did not identify a window.
     pub resets_at_epoch_seconds: Option<u64>,
+    /// Time the limit event was observed as Unix milliseconds, when available.
+    pub observed_at_epoch_ms: Option<u64>,
+}
+
+/// Returns the current Unix time in milliseconds.
+pub(crate) fn unix_epoch_ms() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
 }
 
 pub(crate) type ParseLimitSignal = fn(i64, &serde_json::Value) -> Option<LimitSignal>;

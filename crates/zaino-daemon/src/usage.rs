@@ -326,19 +326,24 @@ impl UsageManager {
     }
 
     pub(crate) async fn observe_limit(&self, harness: Harness, limit: LimitSignal) {
+        let LimitSignal {
+            window,
+            resets_at_epoch_seconds,
+            observed_at_epoch_ms: event_at_epoch_ms,
+        } = limit;
         let mut snapshots = self.snapshots.write().await;
         let Some(record) = snapshots.get_mut(&harness) else {
             return;
         };
-        if let Some(window) = limit.window {
+        if let Some(window) = window {
             let windows = &mut record.snapshot.windows;
             windows.retain(|previous| previous.id != window.id);
             windows.push(wire_window(window));
         }
         record.revision += 1;
         record.snapshot.status = UsageStatus::Limited;
-        record.snapshot.observed_at_epoch_ms = observed_at_epoch_ms();
-        record.snapshot.resets_at_epoch_seconds = limit.resets_at_epoch_seconds;
+        record.snapshot.observed_at_epoch_ms = event_at_epoch_ms.or_else(observed_at_epoch_ms);
+        record.snapshot.resets_at_epoch_seconds = resets_at_epoch_seconds;
         self.notify(harness);
     }
 

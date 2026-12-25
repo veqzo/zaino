@@ -230,6 +230,14 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let turn_updates = args
         .windows(2)
         .find_map(|pair| (pair[0] == "--turn-updates").then_some(&pair[1]));
+    let turn_delay = args
+        .windows(2)
+        .find_map(|pair| {
+            (pair[0] == "--turn-delay-ms")
+                .then(|| pair[1].to_str()?.parse().ok())
+                .flatten()
+        })
+        .map(Duration::from_millis);
     let scenario = std::env::args()
         .skip_while(|arg| arg != "--scenario")
         .nth(1)
@@ -469,6 +477,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 };
                 if scenario == "background_child" {
                     spawn_background_child(&args)?;
+                }
+                if let Some(delay) = turn_delay {
+                    std::thread::sleep(delay);
                 }
                 if let Some(path) = turn_error {
                     let error: Value = serde_json::from_slice(&std::fs::read(path)?)?;

@@ -18,6 +18,8 @@ mod server;
 mod session;
 mod status;
 mod sync;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 mod usage;
 mod wake;
 #[cfg(windows)]

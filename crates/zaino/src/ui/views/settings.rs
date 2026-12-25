@@ -1620,6 +1620,7 @@ mod tests {
 
     use super::*;
     use crate::model::settings::CLIENT_SETTINGS_FILE;
+    use crate::test_support;
 
     fn approval_poll_counts(app: &mut TestAppContext, hide: bool) -> (usize, usize) {
         let rt = Arc::new(
@@ -1691,7 +1692,7 @@ mod tests {
         let local =
             app.update(|cx| cx.new(|cx| SettingsPage::new(rt.clone(), Some(path.clone()), cx)));
         let wait = |app: &mut TestAppContext, ready: &dyn Fn(&mut TestAppContext) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = test_support::deadline();
             while !ready(app) {
                 assert!(Instant::now() < deadline);
                 rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
@@ -1742,7 +1743,7 @@ mod tests {
         let page =
             app.update(|cx| cx.new(|cx| SettingsPage::new(rt.clone(), Some(path.clone()), cx)));
         let wait = |app: &mut TestAppContext, ready: &dyn Fn(&mut TestAppContext) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = test_support::deadline();
             while !ready(app) {
                 assert!(Instant::now() < deadline);
                 rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
@@ -1934,7 +1935,7 @@ mod tests {
             });
         });
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = test_support::deadline();
         loop {
             rt.block_on(async {
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -2100,7 +2101,7 @@ mod tests {
             page.add_workspace(cx);
         });
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = test_support::deadline();
         loop {
             rt.block_on(tokio::task::yield_now());
             view.run_until_parked_with_frame();
@@ -2134,7 +2135,7 @@ mod tests {
 
         // Retry and click Add: sends the exact shown common dir.
         page.update(view, SettingsPage::add_workspace);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = test_support::deadline();
         loop {
             rt.block_on(tokio::task::yield_now());
             view.run_until_parked_with_frame();
@@ -2148,7 +2149,7 @@ mod tests {
         }
 
         page.update(view, SettingsPage::confirm_workspace_add);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = test_support::deadline();
         loop {
             rt.block_on(tokio::task::yield_now());
             view.run_until_parked_with_frame();
@@ -2193,7 +2194,7 @@ mod tests {
             page
         });
         let view = &mut view;
-        let loaded = Instant::now() + Duration::from_secs(5);
+        let loaded = test_support::deadline();
         while page.read_with(view, |page, _| page.busy) {
             rt.block_on(tokio::task::yield_now());
             view.run_until_parked_with_frame();
@@ -2213,7 +2214,7 @@ mod tests {
                 }))
                 .is_ok()
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = test_support::deadline();
         while page.read_with(view, |page, _| page.workspace_add_busy) {
             rt.block_on(tokio::task::yield_now());
             view.run_until_parked_with_frame();
@@ -2325,7 +2326,7 @@ mod tests {
             page.add_workspace(cx);
         });
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = test_support::deadline();
         loop {
             rt.block_on(tokio::task::yield_now());
             view.run_until_parked_with_frame();
@@ -2883,7 +2884,7 @@ mod tests {
         view: &mut gpui::VisualTestContext,
         workspaces: usize,
     ) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = test_support::deadline();
         loop {
             rt.block_on(tokio::task::yield_now());
             view.run_until_parked_with_frame();
@@ -2902,7 +2903,7 @@ mod tests {
         page: &gpui::Entity<SettingsPage>,
         view: &mut gpui::VisualTestContext,
     ) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = test_support::deadline();
         loop {
             rt.block_on(tokio::task::yield_now());
             view.run_until_parked_with_frame();
@@ -3088,7 +3089,7 @@ mod tests {
                 page.request_archive(&managed.id, cx);
                 page.archive_hold_completed(cx);
             });
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = test_support::deadline();
             while client.workspace_archive_calls().len() < expected_calls {
                 rt.block_on(tokio::task::yield_now());
                 view.run_until_parked_with_frame();
@@ -3174,7 +3175,7 @@ mod tests {
             .drawn_bounds("settings-script-cancel-op-silent")
             .expect("cancel silent script");
         view.simulate_click(cancel.center(), gpui::Modifiers::default());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = test_support::deadline();
         while client.workspace_cancel_calls().is_empty() {
             rt.block_on(tokio::task::yield_now());
             view.run_until_parked_with_frame();
@@ -3273,7 +3274,7 @@ mod tests {
             .drawn_bounds("settings-script-cancel")
             .expect("cancel button");
         view.simulate_click(cancel.center(), gpui::Modifiers::default());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = test_support::deadline();
         while client.workspace_cancel_calls().is_empty() {
             rt.block_on(tokio::task::yield_now());
             view.run_until_parked_with_frame();

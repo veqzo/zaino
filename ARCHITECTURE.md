@@ -161,8 +161,11 @@ pages that each fit within `MAX_FRAME_SIZE_BYTES`, setting `has_more` when more
 events follow; the Client reads pages in order using `after_seq`. A single event
 larger than the frame limit is shortened for the wire with a visible
 `[truncated]` mark while `events.jsonl` keeps the full event. Every outbound
-WebSocket frame in both the Daemon and the Client passes through an
-`OutboundFrame` size check. An oversized reply for any other method returns a
+WebSocket text frame in the Daemon and the Client is a `zaino_protocol::Frame`
+that only [`Frame::encode`](crates/zaino-protocol/src/jsonrpc.rs) constructs
+after the encoded JSON size check; each crate converts a `Frame` to its socket
+type in one place. Every WebSocket receiver takes its socket limits from one
+function in `zaino-protocol`. An oversized reply for any other method returns a
 JSON-RPC error naming the method and size and keeps the connection open.
 
 The first read of a log brings the metadata up to date: the latest sequence,

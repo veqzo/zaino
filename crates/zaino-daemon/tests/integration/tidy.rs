@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::Context;
+use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use toml::Value;
 
@@ -14,6 +15,11 @@ const MARKERS: [&str; 3] = [
 ];
 const IGNORE_ATTR: &str = concat!("#[", "ignore");
 const CRATE_ALLOW: &str = concat!("#![", "allow(");
+/// The only functions that convert a size-checked protocol `Frame` to `Message::Text`.
+const MESSAGE_TEXT_SITES: [(&str, &str); 2] = [
+    ("zaino-daemon/src/server.rs", "into_message"),
+    ("zaino/src/daemon_client/ws.rs", "into_message"),
+];
 const DEPENDENCY_DIRECTIONS: [(&str, &[&str]); 5] = [
     ("zaino-protocol", &[]),
     ("zaino-config", &[]),
@@ -395,6 +401,205 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
             out.push(path);
         }
     }
+    Ok(())
+}
+
+fn message_text_constructions(
+    path: &str,
+    src: &str,
+    allowed: &[(&str, &str)],
+) -> syn::Result<Vec<String>> {
+    let file = syn::parse_file(src)?;
+    let mut checker = MessageTextCalls {
+        path,
+        allowed,
+        functions: Vec::new(),
+        violations: Vec::new(),
+    };
+    checker.visit_file(&file);
+    Ok(checker.violations)
+}
+
+struct MessageTextCalls<'a> {
+    path: &'a str,
+    allowed: &'a [(&'a str, &'a str)],
+    functions: Vec<String>,
+    violations: Vec<String>,
+}
+
+impl MessageTextCalls<'_> {
+    fn allowed_site(&self) -> bool {
+        let Some(function) = self.functions.last() else {
+            return false;
+        };
+        self.allowed
+            .iter()
+            .any(|&(path, name)| path == self.path && name == function)
+    }
+}
+
+fn is_message_text_path(expr: &syn::Expr) -> bool {
+    let syn::Expr::Path(path) = expr else {
+        return false;
+    };
+    let segments: Vec<String> = path
+        .path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    matches!(
+        segments.as_slice(),
+        [.., message, text] if message == "Message" && text == "Text"
+    )
+}
+
+fn meta_contains_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::List(list) if list.path.is_ident("not") => false,
+        syn::Meta::List(list) => list
+            .parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+            .is_ok_and(|nested| nested.iter().any(meta_contains_test)),
+        syn::Meta::NameValue(_) => false,
+    }
+}
+
+fn is_test_attr(attr: &syn::Attribute) -> bool {
+    if attr
+        .path()
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident == "test")
+    {
+        return true;
+    }
+    if !attr.path().is_ident("cfg") {
+        return false;
+    }
+    attr.parse_args::<syn::Meta>()
+        .is_ok_and(|meta| meta_contains_test(&meta))
+}
+
+fn is_test_item(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(is_test_attr)
+}
+
+impl<'ast> Visit<'ast> for MessageTextCalls<'_> {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, item);
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        self.functions.push(item.sig.ident.to_string());
+        visit::visit_item_fn(self, item);
+        self.functions.pop();
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        self.functions.push(item.sig.ident.to_string());
+        visit::visit_impl_item_fn(self, item);
+        self.functions.pop();
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if is_message_text_path(&call.func) && !self.allowed_site() {
+            self.violations.push("Message::Text".to_owned());
+        }
+        visit::visit_expr_call(self, call);
+    }
+}
+
+#[test]
+fn message_text_check_flags_constructions_and_allows_patterns_and_tests() -> anyhow::Result<()> {
+    let forbidden = r"
+        fn send(payload: String) {
+            let _ = Message::Text(payload.into());
+        }
+    ";
+    assert_eq!(
+        message_text_constructions(
+            "zaino/src/daemon_client/ws.rs",
+            forbidden,
+            &MESSAGE_TEXT_SITES,
+        )?,
+        ["Message::Text"]
+    );
+
+    let pattern = r"
+        fn receive(message: Message) {
+            if let Message::Text(text) = message {
+                drop(text);
+            }
+        }
+    ";
+    assert_eq!(
+        message_text_constructions(
+            "zaino/src/daemon_client/ws.rs",
+            pattern,
+            &MESSAGE_TEXT_SITES,
+        )?,
+        Vec::<String>::new()
+    );
+
+    let test = r"
+        #[cfg(test)]
+        mod tests {
+            #[test]
+            fn fixture() {
+                let _ = Message::Text(String::new().into());
+            }
+        }
+    ";
+    assert_eq!(
+        message_text_constructions("zaino/src/daemon_client/ws.rs", test, &MESSAGE_TEXT_SITES,)?,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+#[test]
+fn message_text_is_only_constructed_by_frame_converters() -> anyhow::Result<()> {
+    let crates_dir = workspace_root().join("crates");
+    let mut violations = Vec::new();
+    for member in fs::read_dir(&crates_dir).expect("walk crates/") {
+        let src = member.expect("read crate entry").path().join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_rs_files(&src, &mut files)?;
+        files.sort();
+        for file in files {
+            let relative = file
+                .strip_prefix(&crates_dir)
+                .context("source under crates/")?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let contents = fs::read_to_string(&file).expect("read Rust source");
+            let found = message_text_constructions(&relative, &contents, &MESSAGE_TEXT_SITES)
+                .with_context(|| format!("parse {}", file.display()))?;
+            violations.extend(
+                found
+                    .into_iter()
+                    .map(|found| format!("{relative}: {found}")),
+            );
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "construct Message::Text only by converting a protocol Frame:\n{}",
+        violations.join("\n")
+    );
     Ok(())
 }
 

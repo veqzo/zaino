@@ -4,8 +4,9 @@ use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{broadcast, watch};
-use tokio_tungstenite::tungstenite::Utf8Bytes;
-use zaino_protocol::{JsonRpcNotification, NOTIFY_LISTS_CHANGED, NOTIFY_SESSION_EVENT};
+use zaino_protocol::{
+    Frame, FrameTooLarge, JsonRpcNotification, NOTIFY_LISTS_CHANGED, NOTIFY_SESSION_EVENT,
+};
 
 /// A fast Harness must not push a Client out of the channel between two reads.
 const CAPACITY: usize = 4096;
@@ -69,9 +70,9 @@ pub(crate) struct Outgoing(Arc<Frames>);
 #[derive(Debug)]
 pub(crate) struct Frames {
     notification: JsonRpcNotification,
-    current: OnceLock<Option<Utf8Bytes>>,
+    current: OnceLock<Result<Frame, FrameTooLarge>>,
     /// For a Client without Session Progress.
-    legacy: OnceLock<Option<Utf8Bytes>>,
+    legacy: OnceLock<Result<Frame, FrameTooLarge>>,
 }
 
 impl Deref for Outgoing {
@@ -99,13 +100,13 @@ impl Outgoing {
         ))
     }
 
-    /// The wire text. `adapt` changes the event of a Session for an older Client.
-    pub(crate) fn frame(&self, adapt: Option<fn(&mut serde_json::Value)>) -> Option<Utf8Bytes> {
-        let encode = |notification: &JsonRpcNotification| {
-            serde_json::to_string(notification)
-                .ok()
-                .map(Utf8Bytes::from)
-        };
+    /// The checked wire frame. `adapt` changes the event of a Session for an older Client.
+    pub(crate) fn frame(
+        &self,
+        adapt: Option<fn(&mut serde_json::Value)>,
+    ) -> Result<Frame, FrameTooLarge> {
+        let encode =
+            |notification: &JsonRpcNotification| Frame::encode(notification, &notification.method);
         match adapt {
             Some(adapt) if self.method == NOTIFY_SESSION_EVENT => self.0.legacy.get_or_init(|| {
                 let mut notification = self.0.notification.clone();

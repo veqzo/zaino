@@ -76,7 +76,7 @@ timer. A new Session and a new prompt check the folder before a Harness starts.
 | `zaino-daemon` | `zaino-protocol`, `zaino-config`, `zaino-harness` | Store and native I/O, CLI, and WebSocket server |
 | `zaino` | `zaino-protocol`, `zaino-config` | Native GPUI Client for Windows, macOS and Linux. Uses official `gpui` and `gpui_platform`, pinned to [one Git commit](#gpui-source) |
 
-The Client accesses the Store through the Daemon's wire API. The synchronous core computes plans without an async runtime or process globals. The Daemon owns filesystem writes and subprocesses. Async concurrency stays at the Daemon and Client edges. File replacement goes through the atomic helper in `zaino-config`; the Client and Daemon supply the retry clock, so a Windows retry wait does not block an async worker. Directory and link moves keep a reasoned `#[expect]` for the raw rename. [Tidy](crates/zaino-daemon/tests/integration/tidy.rs) checks the manifest dependencies.
+The Client accesses the Store through the Daemon's wire API. The synchronous core computes plans without an async runtime or process globals. The Daemon owns filesystem writes and subprocesses. Async concurrency stays at the Daemon and Client edges. File replacement goes through the atomic helper in `zaino-config`; the Client and Daemon supply the retry clock, so a Windows retry wait does not block an async worker. Directory and link moves keep a reasoned `#[expect]` for the raw rename. [Tidy](crates/zaino-daemon/tests/tidy.rs) checks the manifest dependencies.
 
 ### GPUI source
 

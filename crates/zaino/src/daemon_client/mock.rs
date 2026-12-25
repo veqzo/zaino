@@ -329,6 +329,16 @@ impl MockDaemonClient {
         *self.workspace_paths.lock().expect("mock lock") = paths;
     }
 
+    /// Marks the folder of a Workspace as gone or back.
+    #[cfg(test)]
+    pub fn set_workspace_missing(&self, id: &str, missing: bool) {
+        for workspace in self.workspaces.lock().expect("mock lock").iter_mut() {
+            if workspace.id == id {
+                workspace.missing = missing;
+            }
+        }
+    }
+
     /// Supplies one changed file and its patch, replacing any others.
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn set_diff(&self, diff: zaino_protocol::FileDiff) {
@@ -936,6 +946,7 @@ impl MockDaemonClient {
             branch: Some(branch.into()),
             created_at_ms: 0,
             managed_worktree: true,
+            missing: false,
         };
         guard.push(workspace.clone());
         workspace
@@ -1474,6 +1485,7 @@ impl DaemonClient for MockDaemonClient {
                 branch: Some("main".to_owned()),
                 created_at_ms: 0,
                 managed_worktree: false,
+                missing: false,
             };
             guard.push(ws.clone());
             Ok(WorkspaceAddResult { workspace: ws })

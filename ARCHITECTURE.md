@@ -58,6 +58,14 @@ Daemon keeps no watch in a checkout. It reads each `HEAD` every two seconds
 while a Client is connected. Path completion also adds no watch there and
 rebuilds its index after two seconds.
 
+A Workspace whose folder is renamed, moved or deleted, or holds another
+repository, is `missing` in the list. The flag is not persisted. The `HEAD` watch
+cannot see a rename of the folder or of one of its parents. So the same file
+checks each folder while a Client is connected, at once for a new Client and then
+every four seconds (two on Windows). It starts Git only when the folder or its
+`.git` entry changed, or when the folder is missing. Without a Client there is no
+timer. A new Session and a new prompt check the folder before a Harness starts.
+
 ## Crate Map and Dependency Direction
 
 | Crate | Workspace dependencies | Responsibility |

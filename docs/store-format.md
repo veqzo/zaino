@@ -260,6 +260,12 @@ installed older command. The next `generate` for that Role compares them.
 Effective config shows a pending approval hint for unapproved Store hooks
 and MCP servers.
 
+The approval list shows only entries that the Store file or the `zaino.toml`
+script still yields. Role, Machine and `enabled` do not remove an entry. A
+changed or deleted source removes it from the list and refuses its ID. Reading
+the list does not change the record. If the source cannot be read, the entry
+shows the error and cannot be approved.
+
 ### Machine-local Session events
 
 The Daemon appends `child_result_submitted` to the parent Session's

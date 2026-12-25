@@ -11,6 +11,8 @@ mod packages;
 mod paths;
 mod programs;
 mod sessions;
+#[cfg(unix)]
+mod signals;
 mod status;
 mod structured_generate;
 mod sync;

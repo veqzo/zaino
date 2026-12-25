@@ -1916,7 +1916,13 @@ async fn hold_delete_dialog_keeps_the_shell_keys_and_text_style(app: &mut TestAp
     let scale = fixture.shell.read_with(&fixture.view, |shell, cx| {
         shell.settings_page.read(cx).ui_scale()
     });
-    fixture.view.simulate_keystrokes("ctrl-=");
+    fixture
+        .view
+        .simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-="
+        } else {
+            "ctrl-="
+        });
     fixture.view.run_until_parked_with_frame();
     assert_eq!(
         fixture.shell.read_with(&fixture.view, |shell, cx| {
@@ -1924,7 +1930,7 @@ async fn hold_delete_dialog_keeps_the_shell_keys_and_text_style(app: &mut TestAp
         }),
         scale.step(true)
     );
-    fixture.view.simulate_keystrokes("ctrl-k");
+    fixture.view.simulate_keystrokes(palette_shortcut());
     fixture.view.run_until_parked_with_frame();
     assert!(fixture.shell.read_with(&fixture.view, |shell, cx| {
         shell.palette_view.read(cx).is_open()

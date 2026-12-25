@@ -1,7 +1,11 @@
 //! A streamed turn reaches the disk in few appends, and a kill loses nothing.
 
+#[cfg(target_os = "macos")]
+use std::collections::HashSet;
 use std::fs;
 use std::net::{Ipv4Addr, TcpListener};
+#[cfg(target_os = "macos")]
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -64,6 +68,85 @@ fn chunks(events: &[Value]) -> Vec<&str> {
         .collect()
 }
 
+#[cfg(target_os = "macos")]
+type FileIdentity = (u64, u64, i64, i64, u64);
+
+#[cfg(target_os = "macos")]
+fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = fs::metadata(path)?;
+    Ok((
+        meta.dev(),
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.len(),
+    ))
+}
+
+fn is_meta_replacement(event: &notify::Event) -> bool {
+    matches!(
+        event.kind,
+        EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Any))
+    ) && event.paths.iter().any(|path| path.ends_with("meta.json"))
+}
+
+/// Counts `meta.json` replacements. Linux counts the rename events directly.
+/// macOS `FSEvents` reports one atomic rename more than once, so it deduplicates
+/// by the file identity read when the callback runs. Two fast replacements can
+/// share that identity if both finish before the read, so the macOS count can
+/// be too low.
+#[derive(Default)]
+struct ReplacementCount {
+    #[cfg(target_os = "macos")]
+    identities: HashSet<FileIdentity>,
+    #[cfg(not(target_os = "macos"))]
+    events: usize,
+}
+
+impl ReplacementCount {
+    #[cfg(target_os = "macos")]
+    fn record_identity(&mut self, identity: FileIdentity) {
+        self.identities.insert(identity);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn record_event(&mut self) {
+        self.events += 1;
+    }
+
+    #[cfg(target_os = "macos")]
+    fn count(&self) -> usize {
+        self.identities.len()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn count(&self) -> usize {
+        self.events
+    }
+}
+
+struct WatchedEvent {
+    event: notify::Event,
+    #[cfg(target_os = "macos")]
+    identity: Option<FileIdentity>,
+}
+
+#[cfg(target_os = "macos")]
+fn record_event(event: notify::Event, meta_path: &Path) -> notify::Result<WatchedEvent> {
+    let identity = if is_meta_replacement(&event) {
+        Some(file_identity(meta_path)?)
+    } else {
+        None
+    };
+    Ok(WatchedEvent { event, identity })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn record_event(event: notify::Event) -> WatchedEvent {
+    WatchedEvent { event }
+}
+
 #[tokio::test]
 async fn long_turn_replaces_the_metadata_only_for_state_changes() -> anyhow::Result<()> {
     let daemon = SessionTestHarness::start().await?;
@@ -72,8 +155,19 @@ async fn long_turn_replaces_the_metadata_only_for_state_changes() -> anyhow::Res
     initialize_v3(&mut ws, 1).await?;
     let id = create(&daemon, &mut ws, "fake").await?;
     let data = daemon.tmp.path().join("data");
+    #[cfg(target_os = "macos")]
+    let watched_meta = data.join("sessions").join(&id).join("meta.json");
     let (tx, rx) = mpsc::channel();
-    let mut watcher = notify::recommended_watcher(tx)?;
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let recorded = match event {
+            Err(error) => Err(error),
+            #[cfg(target_os = "macos")]
+            Ok(event) => record_event(event, &watched_meta),
+            #[cfg(not(target_os = "macos"))]
+            Ok(event) => Ok(record_event(event)),
+        };
+        drop(tx.send(recorded));
+    })?;
     watcher.watch(&data, RecursiveMode::Recursive)?;
 
     send_rpc(
@@ -92,21 +186,27 @@ async fn long_turn_replaces_the_metadata_only_for_state_changes() -> anyhow::Res
 
     // Everything the Daemon did before this file is reported before it.
     fs::write(data.join("watch-end"), b"")?;
-    let mut replaced = 0;
+    let mut replacements = ReplacementCount::default();
     loop {
-        let event = rx.recv_timeout(Duration::from_secs(10))??;
-        if event.paths.iter().any(|path| path.ends_with("watch-end")) {
+        let received = rx.recv_timeout(Duration::from_secs(10))??;
+        if received
+            .event
+            .paths
+            .iter()
+            .any(|path| path.ends_with("watch-end"))
+        {
             break;
         }
-        // A replacement is a rename onto the file.
-        if matches!(
-            event.kind,
-            EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Any))
-        ) && event.paths.iter().any(|path| path.ends_with("meta.json"))
-        {
-            replaced += 1;
+        #[cfg(target_os = "macos")]
+        if let Some(identity) = received.identity {
+            replacements.record_identity(identity);
+        }
+        #[cfg(not(target_os = "macos"))]
+        if is_meta_replacement(&received.event) {
+            replacements.record_event();
         }
     }
+    let replaced = replacements.count();
     // Waiting for a reply, running and idle.
     assert!(replaced <= 3, "meta.json was replaced {replaced} times");
     #[cfg(target_os = "linux")]
@@ -213,4 +313,28 @@ async fn a_killed_daemon_keeps_each_event_that_a_client_received() -> anyhow::Re
     }
     daemon.handle.shutdown().await;
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::{ReplacementCount, file_identity};
+    use std::fs;
+
+    #[test]
+    fn duplicate_notifications_of_one_meta_file_count_once() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let meta = dir.path().join("meta.json");
+        fs::write(&meta, b"one")?;
+        let mut replacements = ReplacementCount::default();
+        replacements.record_identity(file_identity(&meta)?);
+        replacements.record_identity(file_identity(&meta)?);
+        assert_eq!(replacements.count(), 1);
+
+        let staged = dir.path().join("staged.json");
+        fs::write(&staged, b"two")?;
+        fs::rename(&staged, &meta)?;
+        replacements.record_identity(file_identity(&meta)?);
+        assert_eq!(replacements.count(), 2);
+        Ok(())
+    }
 }

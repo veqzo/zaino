@@ -307,6 +307,12 @@ pub(super) fn sweep_credential_links(
     harness: zaino_harness::Harness,
     root: &Path,
 ) -> std::io::Result<()> {
+    if harness
+        .session_credential_links(paths.home_dir(), root)
+        .is_empty()
+    {
+        return Ok(());
+    }
     let root = existing_config_dir(paths, root, true)?;
     if std::fs::symlink_metadata(root.as_ref()).is_ok_and(|meta| meta.is_dir()) {
         credential_relay::sweep(

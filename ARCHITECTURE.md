@@ -142,7 +142,11 @@ The two traits serve crate-level boundaries. Local traits can isolate a concrete
 ## Session history
 
 The Daemon reads only `meta.json` at startup. It does not keep events in
-memory. Each operation that needs the history reads `events.jsonl` again:
+memory. It accepts connections before that metadata load ends: `initialize`
+and reads that do not use Sessions answer at once, and Session requests wait
+for the load, so no list is incomplete and a new Session number cannot repeat
+a loaded one. The load opens each `meta.json` directly and reads a bounded
+number of files at the same time. Each operation that needs the history reads `events.jsonl` again:
 `session.subscribe`, a prompt without a Ticket binding, result delivery to a
 parent and the MCP Session snapshot.
 

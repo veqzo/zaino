@@ -124,9 +124,10 @@ async function run(archived) {
     ZAINO_DAEMON_BIN:daemon, XDG_CONFIG_HOME:home, XDG_CACHE_HOME:home, XDG_DATA_HOME:home,
   };
   for (const key of ["PATH","SystemRoot","ComSpec","PATHEXT","DISPLAY","XAUTHORITY","WAYLAND_DISPLAY",
-    "XDG_RUNTIME_DIR","LD_LIBRARY_PATH","VK_DRIVER_FILES","LANG"])
+    "XDG_RUNTIME_DIR","LD_LIBRARY_PATH","VK_DRIVER_FILES","LANG","RUST_LOG"])
     if (process.env[key]) env[key] = process.env[key];
   const options = {cwd:home,env,stdio:["pipe","ignore","ignore"]};
+  const serverOptions = {...options, stdio:["pipe","ignore","inherit"]};
   const command = (file,...args) => execFileSync(file,args,{...options,timeout:15000});
   let server, app, input;
   try {
@@ -141,7 +142,7 @@ async function run(archived) {
     if (archived) archives(home);
     const label = archived ? "archives" : "idle";
     const start = performance.now();
-    server = spawn(daemon,["serve"],options);
+    server = spawn(daemon,["serve"],serverOptions);
     while (!existsSync(join(home,"data","auth-token"))) {
       if (server.exitCode !== null || performance.now()-start>15000) throw Error("Daemon startup failed");
       await pause(5);

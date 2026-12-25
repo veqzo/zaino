@@ -360,6 +360,9 @@ impl SessionManager {
     }
 
     async fn read_enabled_tickets(&self, config: ReaderConfig, shutdown: CancellationToken) {
+        if self.wait_loaded().await.is_err() {
+            return;
+        }
         let mut reader = Reader::new(config, shutdown.clone()).ok();
         let mut cache: HashMap<Key, Entry> = HashMap::new();
         let mut waiters = Vec::new();

@@ -5,27 +5,33 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, Div, Hsla, InteractiveElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, rgb, svg,
+    Context, Div, Entity, Hsla, InteractiveElement as _, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, rgb,
 };
+use std::sync::Arc;
 use zaino_protocol::{
     HarnessKind, UsageGetResult, UsageRefreshParams, UsageSnapshot, UsageStatus, UsageWindowDto,
 };
 
+use crate::assets::{FontFamilies, IconName};
 use crate::motion::Tween;
-use crate::theme::{colors, unit};
+use crate::theme::{ColorToken, colors, tabular_figures, unit};
 use crate::ui::KeyboardControl as _;
 use crate::ui::components::{
-    Button, button as shared_button, section_label as shared_section_label, surface,
+    Button, button as shared_button, icon, section_label as shared_section_label, surface,
 };
 use crate::ui::segmented::SlidingHighlight;
 
 use super::ZainoShell;
 use super::lineups::Lineups;
 
-mod suggestions;
+pub(super) use suggestions::{UsageNotice, UsageNoticeSnapshot, notice_snapshot_from};
+
+pub(super) mod suggestions;
 use suggestions::{LastSwitch, Notice, NoticeKey, Suggestion};
 const WARNING_PERCENT: f64 = 80.0;
+/// Fits `100%` in Figtree with tabular figures at every supported UI scale.
+const PERCENT_COLUMN_WIDTH: f32 = 36.0;
 const PERIOD_WIDTHS: [f32; 2] = [42.0; 2];
 const USAGE_BAR_DURATION: Duration = Duration::from_millis(320);
 const FILL_DURATION: Duration = Duration::from_millis(600);
@@ -85,17 +91,11 @@ enum RefreshState {
 }
 
 #[derive(Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the view tracks independent loading, visibility and pin flags"
-)]
 pub(super) struct UsageView {
-    pub(super) supported: bool,
-    observed: UsageGetResult,
+    pub(super) observed: crate::model::shared::Shared<Option<UsageGetResult>>,
     period: Period,
     hidden: BTreeSet<HarnessKind>,
     pub(super) pins_open: bool,
-    pin_trigger: Option<gpui::FocusHandle>,
     task: Option<gpui::Task<()>>,
     pending: bool,
     refresh: RefreshState,
@@ -103,10 +103,6 @@ pub(super) struct UsageView {
     shown_notice: Option<Notice>,
     dismissed: Vec<NoticeKey>,
     last_switch: Option<LastSwitch>,
-    period_highlight: Option<SlidingHighlight>,
-    bars: BTreeMap<HarnessKind, BarMotion>,
-    page_visible: bool,
-    fill: Option<Tween>,
     #[cfg(test)]
     frozen_fill: Option<f32>,
 }
@@ -168,6 +164,11 @@ fn mix_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
 }
 
 impl UsageView {
+    /// The usage controls shown inside the Sidebar.
+    pub(crate) fn sidebar_controls(&self) -> (usize, BTreeSet<HarnessKind>, bool) {
+        (self.period.index(), self.hidden.clone(), self.pins_open)
+    }
+
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn freeze_fill_for_screenshot(&mut self, progress: Option<f32>) {
         self.frozen_fill = progress;
@@ -176,22 +177,6 @@ impl UsageView {
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn clear_suggestion_for_screenshot(&mut self) {
         self.suggestion = None;
-    }
-
-    pub(super) fn set_page_visible(&mut self, visible: bool, now: Instant, reduce_motion: bool) {
-        let opened = visible && !self.page_visible;
-        self.page_visible = visible;
-        if !opened {
-            return;
-        }
-        if let Some(fill) = self.fill.as_mut().filter(|fill| fill.active_at(now)) {
-            fill.set_reduce_motion(reduce_motion);
-            fill.retarget_at(1.0, now);
-        } else {
-            let mut fill = Tween::settled(0.0, FILL_DURATION, reduce_motion);
-            fill.retarget_at(1.0, now);
-            self.fill = Some(fill);
-        }
     }
 
     pub(super) fn lineup_selected(&mut self, active: Option<&str>) {
@@ -205,38 +190,274 @@ impl UsageView {
     }
 
     pub(super) fn set_supported(&mut self, supported: bool) {
+        self.observed
+            .replace(supported.then(UsageGetResult::default));
         *self = Self {
-            supported,
             period: self.period,
+            observed: std::mem::take(&mut self.observed),
             hidden: std::mem::take(&mut self.hidden),
             ..Self::default()
         };
     }
 
     fn snapshot(&self, harness: HarnessKind) -> Option<&UsageSnapshot> {
-        self.observed.harnesses.get(harness.as_str())
+        self.observed.as_ref()?.harnesses.get(harness.as_str())
+    }
+}
+
+const USAGE_LINE_13: f32 = 19.5;
+const USAGE_LINE_11_5: f32 = 17.0;
+const USAGE_LINE_11: f32 = 16.5;
+const USAGE_LINE_10_5: f32 = 15.5;
+const USAGE_ROW_MIN: f32 = 46.0;
+
+pub(super) fn sidebar_height_design(usage: &UsageView) -> f32 {
+    let visible = HarnessKind::ALL
+        .into_iter()
+        .filter(|harness| !usage.hidden.contains(harness))
+        .count();
+    let visible = u16::try_from(visible).unwrap_or(u16::MAX);
+    33.0 + 35.5 * f32::from(visible)
+}
+
+pub(super) fn table_height_design(usage: &UsageView) -> Option<f32> {
+    let observed = usage.observed.as_ref()?;
+    let refreshing = usage.refresh == RefreshState::Running;
+    let failed = usage.refresh == RefreshState::Failed;
+    let has_buttons = usage.task.is_none()
+        && HarnessKind::ALL.into_iter().any(|harness| {
+            observed
+                .harnesses
+                .get(harness.as_str())
+                .is_some_and(|snapshot| snapshot.manual_refresh)
+        });
+    let actions = if has_buttons {
+        30.0
+    } else if refreshing {
+        18.0
+    } else {
+        0.0
+    };
+    let header = 6.0 + USAGE_LINE_10_5.max(actions);
+    let mut card_inner = 32.0;
+    if failed {
+        card_inner += 31.5;
+    }
+    for harness in HarnessKind::ALL {
+        let snapshot = observed.harnesses.get(harness.as_str());
+        let label = USAGE_LINE_13
+            + if snapshot
+                .and_then(|entry| entry.account.as_deref())
+                .map(str::trim)
+                .is_some_and(|account| !account.is_empty())
+            {
+                USAGE_LINE_10_5
+            } else {
+                0.0
+            }
+            + if snapshot.is_some_and(|entry| entry.status == UsageStatus::Limited) {
+                USAGE_LINE_11
+            } else {
+                0.0
+            };
+        let mut max_cell = 0.0_f32;
+        for period in Period::ALL {
+            let windows: Vec<&UsageWindowDto> = snapshot.map_or_else(Vec::new, |entry| {
+                entry
+                    .windows
+                    .iter()
+                    .filter(|window| window.duration_seconds == Some(period.seconds()))
+                    .collect()
+            });
+            let cell = if windows.is_empty() {
+                USAGE_LINE_13
+            } else {
+                let mut height = 0.0_f32;
+                for (index, window) in windows.into_iter().enumerate() {
+                    if index > 0 {
+                        height += 5.0;
+                    }
+                    height += USAGE_LINE_13;
+                    if window.label != period.title() {
+                        height += 4.0 + USAGE_LINE_11_5;
+                    }
+                }
+                height
+            };
+            max_cell = max_cell.max(cell);
+        }
+        let models = snapshot.map_or(0.0, |entry| {
+            let count = entry
+                .windows
+                .iter()
+                .filter(|window| window.duration_seconds.is_none())
+                .count();
+            f32::from(u16::try_from(count).unwrap_or(u16::MAX)) * (5.0 + USAGE_LINE_13)
+        });
+        let row = (label.max(max_cell) + models).max(USAGE_ROW_MIN);
+        card_inner += row;
+    }
+    Some(header + 12.0 + 6.0 + card_inner)
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct UsageSidebarSnapshot {
+    observed: Arc<Option<UsageGetResult>>,
+    period: Period,
+    hidden: BTreeSet<HarnessKind>,
+    pins_open: bool,
+    reduce_motion: bool,
+}
+
+fn observed_ref(observed: &Arc<Option<UsageGetResult>>) -> Option<&UsageGetResult> {
+    match &**observed {
+        Some(value) => Some(value),
+        None => None,
+    }
+}
+
+pub(super) struct UsageSidebar {
+    shell: WeakEntity<ZainoShell>,
+    snapshot: Option<UsageSidebarSnapshot>,
+    period_highlight: Option<SlidingHighlight>,
+    bars: BTreeMap<HarnessKind, BarMotion>,
+    pin_trigger: gpui::FocusHandle,
+    model: Option<Subscription>,
+}
+
+pub(super) fn sidebar_snapshot_from(
+    shell: &ZainoShell,
+    reduce_motion: bool,
+) -> UsageSidebarSnapshot {
+    UsageSidebarSnapshot {
+        observed: shell.usage.observed.arc(),
+        period: shell.usage.period,
+        hidden: shell.usage.hidden.clone(),
+        pins_open: shell.usage.pins_open,
+        reduce_motion,
+    }
+}
+
+impl UsageSidebar {
+    pub(super) fn new(shell: &Entity<ZainoShell>, pin_trigger: gpui::FocusHandle) -> Self {
+        Self {
+            shell: shell.downgrade(),
+            snapshot: None,
+            period_highlight: None,
+            bars: BTreeMap::new(),
+            pin_trigger,
+            model: None,
+        }
     }
 
-    fn windows(&self, harness: HarnessKind) -> &[UsageWindowDto] {
-        self.snapshot(harness).map_or(&[], |entry| &entry.windows)
+    pub(super) fn attach(
+        &mut self,
+        model: &Entity<Arc<Option<UsageSidebarSnapshot>>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model = Some(cx.observe(model, |view, model, cx| {
+            if let Some(snapshot) = model.read(cx).as_ref().clone() {
+                view.set_snapshot(snapshot, cx);
+            }
+        }));
+        if let Some(snapshot) = model.read(cx).as_ref().clone() {
+            self.set_snapshot(snapshot, cx);
+        }
     }
 
-    fn account(&self, harness: HarnessKind) -> Option<&str> {
-        self.snapshot(harness)
-            .and_then(|entry| entry.account.as_deref())
-            .map(str::trim)
-            .filter(|account| !account.is_empty())
+    fn set_snapshot(&mut self, snapshot: UsageSidebarSnapshot, cx: &mut Context<Self>) {
+        if self.snapshot.as_ref() != Some(&snapshot) {
+            self.snapshot = Some(snapshot);
+            cx.notify();
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct UsageTableSnapshot {
+    observed: Arc<Option<UsageGetResult>>,
+    period: Period,
+    refresh: RefreshState,
+    task_busy: bool,
+    reduce_motion: bool,
+    visible: bool,
+    #[cfg(test)]
+    frozen_fill: Option<f32>,
+}
+
+pub(super) struct UsageTable {
+    shell: WeakEntity<ZainoShell>,
+    fonts: FontFamilies,
+    snapshot: Option<UsageTableSnapshot>,
+    fill: Option<Tween>,
+    model: Option<Subscription>,
+}
+
+pub(super) fn table_snapshot_from(shell: &ZainoShell, reduce_motion: bool) -> UsageTableSnapshot {
+    UsageTableSnapshot {
+        observed: shell.usage.observed.arc(),
+        period: shell.usage.period,
+        refresh: shell.usage.refresh,
+        task_busy: shell.usage.task.is_some(),
+        reduce_motion,
+        visible: shell.state.route == crate::model::NavRoute::Lineups,
+        #[cfg(test)]
+        frozen_fill: shell.usage.frozen_fill,
+    }
+}
+
+impl UsageTable {
+    pub(super) fn new(shell: &Entity<ZainoShell>, fonts: FontFamilies) -> Self {
+        Self {
+            shell: shell.downgrade(),
+            fonts,
+            snapshot: None,
+            fill: None,
+            model: None,
+        }
     }
 
-    fn is_limited(&self, harness: HarnessKind) -> bool {
-        self.snapshot(harness)
-            .is_some_and(|entry| entry.status == UsageStatus::Limited)
+    pub(super) fn attach(
+        &mut self,
+        model: &Entity<Arc<Option<UsageTableSnapshot>>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model = Some(cx.observe(model, |view, model, cx| {
+            if let Some(snapshot) = model.read(cx).as_ref().clone() {
+                view.set_snapshot(snapshot, cx);
+            }
+        }));
+        if let Some(snapshot) = model.read(cx).as_ref().clone() {
+            self.set_snapshot(snapshot, cx);
+        }
+    }
+
+    fn set_snapshot(&mut self, snapshot: UsageTableSnapshot, cx: &mut Context<Self>) {
+        let was_visible = self.snapshot.as_ref().is_some_and(|old| old.visible);
+        let opened = snapshot.visible && !was_visible;
+        if self.snapshot.as_ref() == Some(&snapshot) {
+            return;
+        }
+        let reduce_motion = snapshot.reduce_motion;
+        self.snapshot = Some(snapshot);
+        if opened {
+            let now = cx.background_executor().now();
+            if let Some(fill) = self.fill.as_mut().filter(|fill| fill.active_at(now)) {
+                fill.set_reduce_motion(reduce_motion);
+                fill.retarget_at(1.0, now);
+            } else {
+                let mut fill = Tween::settled(0.0, FILL_DURATION, reduce_motion);
+                fill.retarget_at(1.0, now);
+                self.fill = Some(fill);
+            }
+        }
+        cx.notify();
     }
 }
 
 impl ZainoShell {
     pub(super) fn load_usage(&mut self, refresh: Option<HarnessKind>, cx: &mut Context<Self>) {
-        if !self.usage.supported {
+        if self.usage.observed.is_none() {
             return;
         }
         if self.usage.task.is_some() {
@@ -269,7 +490,7 @@ impl ZainoShell {
                     };
                 }
                 if let Some(observed) = response {
-                    usage.observed = observed;
+                    usage.observed.replace(Some(observed));
                 }
                 if std::mem::take(&mut usage.pending) {
                     shell.load_usage(None, cx);
@@ -278,35 +499,37 @@ impl ZainoShell {
                 cx.notify();
             }));
         }));
-        cx.notify();
+        if refresh.is_some() {
+            cx.notify();
+        }
     }
 
     pub(super) fn close_pins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.usage.pins_open = false;
-        if let Some(trigger) = &self.usage.pin_trigger {
-            window.focus(trigger, cx);
-        }
+        window.focus(&self.usage_pin_trigger, cx);
         cx.notify();
     }
-    pub(super) fn render_usage_sidebar(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        _now: Instant,
-    ) -> Option<Div> {
-        if !self.usage.supported {
-            return None;
-        }
+}
+
+impl Render for UsageSidebar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::UsageSidebar);
+        let Some(snapshot) = self.snapshot.clone() else {
+            return div();
+        };
+        let Some(observed) = observed_ref(&snapshot.observed) else {
+            return div();
+        };
         let now = cx.background_executor().now();
-        let reduce_motion = cx.reduce_motion();
-        let state = &mut self.usage;
-        let highlight = state.period_highlight.get_or_insert_with(|| {
-            SlidingHighlight::new_at(&PERIOD_WIDTHS, state.period.index(), reduce_motion, now)
+        let reduce_motion = snapshot.reduce_motion;
+        let period = snapshot.period;
+        let highlight = self.period_highlight.get_or_insert_with(|| {
+            SlidingHighlight::new_at(&PERIOD_WIDTHS, period.index(), reduce_motion, now)
         });
         highlight.set_reduce_motion(reduce_motion);
-        highlight.retarget_at(&PERIOD_WIDTHS, state.period.index(), now);
+        highlight.retarget_at(&PERIOD_WIDTHS, period.index(), now);
         if highlight.active_at(now) && window.is_visible() {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         let span = highlight.span_at(now);
         let highlight = div()
@@ -319,19 +542,30 @@ impl ZainoShell {
             .bg(colors::BG_SEGMENT.to_hsla());
         let tabs = Period::ALL
             .into_iter()
-            .map(|period| {
-                button(period.id(), period.label())
+            .map(|choice| {
+                let shell = self.shell.clone();
+                button(choice.id(), choice.label())
                     .w(unit(42.0))
                     .relative()
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.usage.period = period;
-                        cx.notify();
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if let Some(shell) = shell.upgrade() {
+                            shell.update(cx, |shell, cx| {
+                                shell.usage.period = choice;
+                                cx.notify();
+                            });
+                        }
                     }))
             })
             .collect::<Vec<_>>();
-        let trigger = state
-            .pin_trigger
-            .get_or_insert_with(|| cx.focus_handle().tab_stop(true));
+        let pins_shell = self.shell.clone();
+        let pins_button = cx.listener(move |_, _, _, cx| {
+            if let Some(shell) = pins_shell.upgrade() {
+                shell.update(cx, |shell, cx| {
+                    shell.usage.pins_open = !shell.usage.pins_open;
+                    cx.notify();
+                });
+            }
+        });
         let header = div()
             .flex()
             .items_center()
@@ -353,42 +587,42 @@ impl ZainoShell {
                     )
                     .child(
                         button("usage-pins", "+")
-                            .track_focus(trigger)
+                            .track_focus(&self.pin_trigger)
                             .w(unit(20.0))
-                            .on_click(cx.listener(|shell, _, _, cx| {
-                                shell.usage.pins_open = !shell.usage.pins_open;
-                                cx.notify();
-                            })),
+                            .on_click(pins_button),
                     ),
             );
 
         let visible: Vec<HarnessKind> = HarnessKind::ALL
             .into_iter()
-            .filter(|harness| !state.hidden.contains(harness))
+            .filter(|harness| !snapshot.hidden.contains(harness))
             .collect();
         let rows = visible
             .into_iter()
             .map(|harness| {
-                let value = state
-                    .windows(harness)
+                let value = observed
+                    .harnesses
+                    .get(harness.as_str())
+                    .map_or(&[][..], |entry| &entry.windows)
                     .iter()
-                    .filter(|window| window.duration_seconds == Some(state.period.seconds()))
+                    .filter(|window| window.duration_seconds == Some(period.seconds()))
                     .filter_map(|window| window.used_percent)
                     .max_by(f64::total_cmp);
                 let percent = percent_label(value, "unknown");
                 let tint = bar_color(harness, value);
                 let percent_tint = usage_text_color(value);
                 let ratio = value.map_or(0.0, percent_ratio);
-                let motion = state
+                let motion = self
                     .bars
                     .entry(harness)
                     .or_insert_with(|| BarMotion::new(ratio, tint, reduce_motion, now));
                 motion.prepare(ratio, tint, reduce_motion, now);
                 if motion.active_at(now) && window.is_visible() {
-                    window.request_animation_frame();
+                    crate::ui::next_motion_frame(window);
                 }
                 let displayed_ratio = motion.width_at(now);
                 let displayed_tint = motion.tint_at(now);
+                let shell = self.shell.clone();
                 div()
                     .id(format!("usage-harness-{}", harness.as_str()))
                     .debug_selector(|| format!("usage-sidebar-{}-{percent}", harness.as_str()))
@@ -401,8 +635,16 @@ impl ZainoShell {
                     .p(unit(4.0))
                     .rounded(unit(7.0))
                     .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                    .on_click(cx.listener(|shell, _, window, cx| {
-                        shell.activate_sidebar(crate::model::SidebarItem::Lineups, window, cx);
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        if let Some(shell) = shell.upgrade() {
+                            shell.update(cx, |shell, cx| {
+                                shell.activate_sidebar(
+                                    crate::model::SidebarItem::Lineups,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
                     }))
                     .child(
                         div()
@@ -430,28 +672,38 @@ impl ZainoShell {
                     )
             })
             .collect::<Vec<_>>();
-        let pins = state.pins_open.then(|| {
+        let pins = snapshot.pins_open.then(|| {
             let options = HarnessKind::ALL.into_iter().map(|harness| {
-                let mark = if state.hidden.contains(&harness) {
+                let mark = if snapshot.hidden.contains(&harness) {
                     " "
                 } else {
                     "✓"
                 };
                 let label = format!("{mark}  {}", harness.display_name());
-                button(harness.as_str(), label).on_click(cx.listener(move |shell, _, _, cx| {
-                    if !shell.usage.hidden.remove(&harness) {
-                        shell.usage.hidden.insert(harness);
+                let shell = self.shell.clone();
+                button(harness.as_str(), label).on_click(cx.listener(move |_, _, _, cx| {
+                    if let Some(shell) = shell.upgrade() {
+                        shell.update(cx, |shell, cx| {
+                            if !shell.usage.hidden.remove(&harness) {
+                                shell.usage.hidden.insert(harness);
+                            }
+                            cx.notify();
+                        });
                     }
-                    cx.notify();
                 }))
             });
-            crate::ui::components::Popover(
+            let close_shell = self.shell.clone();
+            crate::ui::layers::Layer::Popover.raise(crate::ui::components::Popover(
                 "usage-entry",
                 div()
                     .id("usage-options")
-                    .on_mouse_down_out(cx.listener(|shell, _, window, cx| {
-                        shell.close_pins(window, cx);
-                        cx.stop_propagation();
+                    .on_mouse_down_out(cx.listener(move |_, _, window, cx| {
+                        if let Some(shell) = close_shell.upgrade() {
+                            shell.update(cx, |shell, cx| {
+                                shell.close_pins(window, cx);
+                                cx.stop_propagation();
+                            });
+                        }
                     }))
                     .absolute()
                     .right_0()
@@ -460,45 +712,46 @@ impl ZainoShell {
                     .flex()
                     .flex_col()
                     .children(options),
-            )
+            ))
         });
-        Some(
-            div()
-                .relative()
-                .flex_shrink_0()
-                .border_t_1()
-                .border_color(colors::BORDER_FAINT.to_hsla())
-                .p(unit(6.0))
-                .flex()
-                .flex_col()
-                .gap(unit(3.0))
-                .text_size(unit(11.0))
-                .child(header)
-                .children(rows)
-                .children(pins),
-        )
+        div()
+            .debug_selector(|| "usage-sidebar".into())
+            .size_full()
+            .relative()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(colors::BORDER_FAINT.to_hsla())
+            .p(unit(6.0))
+            .flex()
+            .flex_col()
+            .gap(unit(3.0))
+            .text_size(unit(11.0))
+            .child(header)
+            .children(rows)
+            .children(pins)
     }
+}
 
-    pub(super) fn render_usage_table(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        now: Instant,
-    ) -> Option<Div> {
-        if !self.usage.supported {
-            return None;
-        }
-        let reduce_motion = cx.reduce_motion();
+impl Render for UsageTable {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::UsageTable);
+        let Some(snapshot) = self.snapshot.clone() else {
+            return div();
+        };
+        let Some(observed) = observed_ref(&snapshot.observed) else {
+            return div();
+        };
+        let reduce_motion = snapshot.reduce_motion;
+        let now = cx.background_executor().now();
         #[cfg(test)]
-        let frozen_fill = self.usage.frozen_fill;
+        let frozen_fill = snapshot.frozen_fill;
         let progress = {
             let fill = self
-                .usage
                 .fill
                 .get_or_insert_with(|| Tween::settled(1.0, FILL_DURATION, reduce_motion));
             fill.set_reduce_motion(reduce_motion);
             if fill.active_at(now) && window.is_visible() {
-                window.request_animation_frame();
+                crate::ui::next_motion_frame(window);
             }
             #[cfg(test)]
             {
@@ -512,15 +765,15 @@ impl ZainoShell {
         let refresh_harnesses: Vec<HarnessKind> = HarnessKind::ALL
             .into_iter()
             .filter(|harness| {
-                self.usage.task.is_none()
-                    && self
-                        .usage
-                        .snapshot(*harness)
+                !snapshot.task_busy
+                    && observed
+                        .harnesses
+                        .get(harness.as_str())
                         .is_some_and(|entry| entry.manual_refresh)
             })
             .collect();
-        let refreshing = self.usage.refresh == RefreshState::Running;
-        let failed = self.usage.refresh == RefreshState::Failed;
+        let refreshing = snapshot.refresh == RefreshState::Running;
+        let failed = snapshot.refresh == RefreshState::Failed;
 
         let mut actions = div().flex().items_center().gap(unit(8.0));
         if refreshing {
@@ -533,12 +786,17 @@ impl ZainoShell {
         }
         for harness in refresh_harnesses {
             let selector = format!("usage-refresh-{}", harness.as_str());
+            let shell = self.shell.clone();
             actions = actions.child(
                 shared_button(selector.clone(), Button::Bordered, true, window, cx)
                     .debug_selector(move || selector.clone())
-                    .on_click(
-                        cx.listener(move |shell, _, _, cx| shell.load_usage(Some(harness), cx)),
-                    )
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if let Some(shell) = shell.upgrade() {
+                            shell.update(cx, |shell, cx| {
+                                shell.load_usage(Some(harness), cx);
+                            });
+                        }
+                    }))
                     .child(format!("Refresh {}", harness.display_name())),
             );
         }
@@ -556,7 +814,6 @@ impl ZainoShell {
             )
             .child(actions);
 
-        let usage = &self.usage;
         let table_header = div()
             .debug_selector(|| "usage-table-header".into())
             .flex()
@@ -570,8 +827,13 @@ impl ZainoShell {
             .child(div().flex_1().min_w(unit(0.0)).child("Weekly window"));
 
         let rows = HarnessKind::ALL.into_iter().map(|harness| {
+            let entry = observed.harnesses.get(harness.as_str());
             let name = harness.display_name();
-            let account = usage.account(harness).map(str::to_owned);
+            let account = entry
+                .and_then(|snapshot| snapshot.account.as_deref())
+                .map(str::trim)
+                .filter(|account| !account.is_empty())
+                .map(str::to_owned);
             let label = div()
                 .w(unit(170.0))
                 .flex_none()
@@ -601,17 +863,20 @@ impl ZainoShell {
                             ),
                     )
                 })
-                .when(usage.is_limited(harness), |label| {
-                    label.child(
-                        div()
-                            .text_size(unit(11.0))
-                            .text_color(colors::WARNING.to_hsla())
-                            .child("Limit reached"),
-                    )
-                });
+                .when(
+                    entry.is_some_and(|snapshot| snapshot.status == UsageStatus::Limited),
+                    |label| {
+                        label.child(
+                            div()
+                                .text_size(unit(11.0))
+                                .text_color(colors::WARNING.to_hsla())
+                                .child("Limit reached"),
+                        )
+                    },
+                );
+            let windows = entry.map_or(&[][..], |snapshot| &snapshot.windows);
             let periods = Period::ALL.map(|period| {
-                let mut windows = usage
-                    .windows(harness)
+                let mut windows = windows
                     .iter()
                     .filter(|window| window.duration_seconds == Some(period.seconds()))
                     .peekable();
@@ -647,8 +912,7 @@ impl ZainoShell {
                 }
                 cell
             });
-            let models = usage
-                .windows(harness)
+            let models = windows
                 .iter()
                 .filter(|window| window.duration_seconds.is_none())
                 .map(|window| {
@@ -670,7 +934,8 @@ impl ZainoShell {
                         .child(
                             div()
                                 .flex_none()
-                                .w(unit(34.0))
+                                .w(unit(PERCENT_COLUMN_WIDTH))
+                                .whitespace_nowrap()
                                 .text_right()
                                 .text_color(colors::TEXT.to_hsla())
                                 .font_features(tabular_figures())
@@ -715,14 +980,14 @@ impl ZainoShell {
             );
         }
         card = card.child(table_header).children(rows);
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap(unit(12.0))
-                .child(header)
-                .child(card),
-        )
+        div()
+            .debug_selector(|| "usage-table".into())
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(unit(12.0))
+            .child(header)
+            .child(card)
     }
 }
 
@@ -733,7 +998,7 @@ fn section_label(label: &'static str) -> Div {
         .child(label)
 }
 
-fn button(
+pub(super) fn button(
     id: impl Into<gpui::SharedString>,
     label: impl Into<gpui::SharedString>,
 ) -> gpui::Stateful<Div> {
@@ -764,10 +1029,11 @@ fn harness_label(harness: HarnessKind) -> Div {
         .gap(unit(5.0))
         .text_color(colors::TEXT.to_hsla())
         .child(
-            svg()
-                .path(harness.icon_path())
-                .size(unit(11.0))
-                .text_color(rgb(harness.identity_rgb())),
+            icon(
+                IconName::Harness(harness),
+                ColorToken::opaque(harness.identity_rgb()),
+            )
+            .size(unit(11.0)),
         )
         .child(harness.display_name())
 }
@@ -882,17 +1148,14 @@ fn tick_bar(
                     div()
                         .debug_selector(move || fill_selector.clone())
                         .flex_none()
-                        .w(unit(34.0))
+                        .w(unit(PERCENT_COLUMN_WIDTH))
+                        .whitespace_nowrap()
                         .text_right()
                         .text_color(value_color)
                         .font_features(tabular_figures())
                         .child(displayed),
                 ),
         )
-}
-
-fn tabular_figures() -> gpui::FontFeatures {
-    gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
 }
 
 fn table_tick_color(harness: HarnessKind, value: Option<f64>) -> gpui::Hsla {
@@ -1002,7 +1265,7 @@ mod tests {
         });
         // Complete the startup request before injecting an RPC failure.
         runtime.block_on(tokio::task::yield_now());
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         app.update(|cx| {
             assert!(shell.read(cx).usage.task.is_none());
             assert_eq!(
@@ -1017,7 +1280,7 @@ mod tests {
         client.set_usage_failure(true);
         shell.update(app, |shell, cx| shell.load_usage(refresh, cx));
         runtime.block_on(tokio::task::yield_now());
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         app.update(|cx| {
             let usage = &shell.read(cx).usage;
             assert!(usage.task.is_none());

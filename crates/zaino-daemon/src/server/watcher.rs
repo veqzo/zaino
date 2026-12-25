@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zaino_protocol::{
     ConfigChangedNotification, JsonRpcNotification, NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED,
@@ -19,8 +19,18 @@ use crate::sync::sync_status;
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(100);
 const WATCHER_CHANNEL_CAPACITY: usize = 256;
+/// Backoff before the second try of a watcher that cannot start.
+const RETRY_INITIAL_DELAY: Duration = Duration::from_millis(100);
+/// Longest wait between two tries of a watcher that cannot start.
+const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 
 type RegisteredRoots = BTreeMap<PathBuf, RecursiveMode>;
+type WatcherFactory = Arc<
+    dyn Fn(mpsc::Sender<Option<PathBuf>>, Arc<AtomicBool>) -> notify::Result<RecommendedWatcher>
+        + Send
+        + Sync
+        + 'static,
+>;
 
 /// Spawns a background task watching the Store, local config, and native Harness files.
 ///
@@ -30,36 +40,97 @@ type RegisteredRoots = BTreeMap<PathBuf, RecursiveMode>;
 /// Tokio worker never performs blocking I/O.
 pub(crate) async fn spawn_watcher(
     paths: DaemonPaths,
-    tx: broadcast::Sender<JsonRpcNotification>,
+    tx: crate::notify::Notifier,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
-    let (ev_tx, mut ev_rx) = mpsc::channel::<PathBuf>(WATCHER_CHANNEL_CAPACITY);
-    let overflowed = Arc::new(AtomicBool::new(false));
-    let build_paths = paths.clone();
-    let build_overflowed = Arc::clone(&overflowed);
-    let created = tokio::task::spawn_blocking(move || {
-        let mut watcher = create_watcher(ev_tx, build_overflowed)?;
-        let mut registered = RegisteredRoots::new();
-        let upgraded = sync_watches(&mut watcher, &mut registered, &build_paths);
-        Ok::<_, notify::Error>((watcher, registered, upgraded))
-    })
-    .await;
+    spawn_watcher_with(paths, tx, shutdown, Arc::new(create_watcher)).await
+}
 
-    let (watcher, mut registered, _) = match created {
-        Ok(Ok(created)) => created,
-        Ok(Err(err)) => {
-            tracing::warn!(?err, "failed to initialize filesystem watcher");
-            return tokio::spawn(async {});
-        }
+/// Double the retry delay, up to the fixed limit.
+fn next_retry_delay(delay: Duration) -> Duration {
+    delay.saturating_mul(2).min(RETRY_MAX_DELAY)
+}
+
+async fn build_watcher(
+    create: &WatcherFactory,
+    ev_tx: &mpsc::Sender<Option<PathBuf>>,
+    overflowed: &Arc<AtomicBool>,
+    paths: &DaemonPaths,
+) -> anyhow::Result<(RecommendedWatcher, RegisteredRoots)> {
+    let create = Arc::clone(create);
+    let ev_tx = ev_tx.clone();
+    let overflowed = Arc::clone(overflowed);
+    let paths = paths.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut watcher = create(ev_tx, overflowed)?;
+        let mut registered = RegisteredRoots::new();
+        let _upgraded = sync_watches(&mut watcher, &mut registered, &paths);
+        Ok::<_, notify::Error>((watcher, registered))
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map_err(anyhow::Error::from)
+}
+
+async fn spawn_watcher_with(
+    paths: DaemonPaths,
+    tx: crate::notify::Notifier,
+    shutdown: CancellationToken,
+    create: WatcherFactory,
+) -> tokio::task::JoinHandle<()> {
+    let (ev_tx, mut ev_rx) = mpsc::channel::<Option<PathBuf>>(WATCHER_CHANNEL_CAPACITY);
+    let overflowed = Arc::new(AtomicBool::new(false));
+    let initial = build_watcher(&create, &ev_tx, &overflowed, &paths).await;
+    let (watcher, registered, recovering) = match initial {
+        Ok((watcher, registered)) => (Some(watcher), registered, false),
         Err(err) => {
-            tracing::warn!(?err, "filesystem watcher setup task failed");
-            return tokio::spawn(async {});
+            tracing::warn!(?err, "failed to initialize filesystem watcher; retrying");
+            (None, RegisteredRoots::new(), true)
         }
     };
 
     tokio::spawn(async move {
         let store_root = paths.store_root().as_path().to_path_buf();
-        let mut watcher_slot = Some(watcher);
+        let mut watcher_slot = watcher;
+        let mut registered = registered;
+        if recovering {
+            let mut delay = RETRY_INITIAL_DELAY;
+            loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => {
+                        tracing::info!("filesystem watcher retry stopped on shutdown");
+                        return;
+                    }
+                    () = tokio::time::sleep(delay) => {}
+                }
+                match build_watcher(&create, &ev_tx, &overflowed, &paths).await {
+                    Ok((watcher, roots)) => {
+                        if shutdown.is_cancelled() {
+                            tracing::info!("filesystem watcher retry stopped on shutdown");
+                            return;
+                        }
+                        watcher_slot = Some(watcher);
+                        registered = roots;
+                        tracing::info!("filesystem watcher recovered after retry");
+                        emit_notifications_for_batch(
+                            &paths,
+                            &store_root,
+                            BTreeSet::new(),
+                            true,
+                            &tx,
+                        )
+                        .await;
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::debug!(?err, "filesystem watcher still unavailable; retrying");
+                        delay = next_retry_delay(delay);
+                    }
+                }
+            }
+        }
+        drop(ev_tx);
+
         let mut pending_paths: BTreeSet<PathBuf> = BTreeSet::new();
         let mut flush_deadline: Option<tokio::time::Instant> = None;
 
@@ -70,7 +141,7 @@ pub(crate) async fn spawn_watcher(
                         () = shutdown.cancelled() => break,
                         maybe_path = ev_rx.recv() => {
                             let Some(path) = maybe_path else { break };
-                            pending_paths.insert(path);
+                            pending_paths.extend(path);
                             // Fixed deadline from the first event in a batch prevents starvation.
                             flush_deadline = Some(tokio::time::Instant::now() + DEBOUNCE_WINDOW);
                         }
@@ -81,7 +152,7 @@ pub(crate) async fn spawn_watcher(
                         () = shutdown.cancelled() => break,
                         maybe_path = ev_rx.recv() => {
                             let Some(path) = maybe_path else { break };
-                            pending_paths.insert(path);
+                            pending_paths.extend(path);
                         }
                         () = tokio::time::sleep_until(deadline) => {
                             let batch = std::mem::take(&mut pending_paths);
@@ -129,24 +200,37 @@ pub(crate) async fn spawn_watcher(
 }
 
 fn create_watcher(
-    ev_tx: mpsc::Sender<PathBuf>,
+    ev_tx: mpsc::Sender<Option<PathBuf>>,
     overflowed: Arc<AtomicBool>,
 ) -> notify::Result<RecommendedWatcher> {
-    notify::recommended_watcher(move |res: notify::Result<Event>| {
-        let Ok(event) = res else {
-            return;
-        };
-        if matches!(
-            event.kind,
-            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-        ) {
-            for path in event.paths {
-                if let Err(mpsc::error::TrySendError::Full(_)) = ev_tx.try_send(path) {
-                    overflowed.store(true, Ordering::Release);
-                }
+    notify::recommended_watcher(move |res| forward_event(res, &ev_tx, &overflowed))
+}
+
+/// Queues the changed paths of one event. Runs on the `notify` thread.
+/// `None` only starts a flush, for an event that has no path.
+fn forward_event(
+    res: notify::Result<Event>,
+    ev_tx: &mpsc::Sender<Option<PathBuf>>,
+    overflowed: &AtomicBool,
+) {
+    let Ok(event) = res else {
+        return;
+    };
+    // The backend dropped events, so anything can have changed.
+    if event.need_rescan() {
+        overflowed.store(true, Ordering::Release);
+        // A full channel already starts a flush.
+        ev_tx.try_send(None).ok();
+    } else if matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    ) {
+        for path in event.paths {
+            if let Err(mpsc::error::TrySendError::Full(_)) = ev_tx.try_send(Some(path)) {
+                overflowed.store(true, Ordering::Release);
             }
         }
-    })
+    }
 }
 
 /// Registers the current set of watch roots and returns whether any watch was added or upgraded.
@@ -290,7 +374,7 @@ async fn emit_notifications_for_batch(
     store_root: &Path,
     batch: BTreeSet<PathBuf>,
     full_refresh: bool,
-    tx: &broadcast::Sender<JsonRpcNotification>,
+    tx: &crate::notify::Notifier,
 ) {
     let mut config_paths = Vec::new();
     let mut native_paths = Vec::new();
@@ -387,5 +471,119 @@ async fn emit_notifications_for_batch(
             NOTIFY_SYNC_STATUS_CHANGED,
             payload,
         )));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use notify::event::Flag;
+    use notify::{Event, EventKind};
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+    use zaino_protocol::NOTIFY_CONFIG_CHANGED;
+
+    use super::{
+        RETRY_INITIAL_DELAY, RETRY_MAX_DELAY, WatcherFactory, create_watcher, forward_event,
+        next_retry_delay, spawn_watcher_with,
+    };
+    use crate::notify::{Notifier, Outgoing};
+    use crate::paths::{DaemonPaths, PathOverrides};
+
+    fn test_paths(dir: &Path) -> anyhow::Result<DaemonPaths> {
+        let paths = DaemonPaths::resolve(&PathOverrides {
+            home_dir: Some(dir.to_owned()),
+            store_dir: Some(dir.join(".zaino")),
+            config_dir: Some(dir.join("config")),
+            data_dir: Some(dir.join("data")),
+            ..PathOverrides::default()
+        })?;
+        zaino_config::init_store(paths.store_root())?;
+        Ok(paths)
+    }
+
+    fn is_full_refresh(notification: &Outgoing) -> bool {
+        notification.method == NOTIFY_CONFIG_CHANGED
+            && notification.params.as_ref().is_some_and(|params| {
+                params["reason"] == "filesystem"
+                    && params["paths"].as_array().is_some_and(Vec::is_empty)
+            })
+    }
+
+    #[test]
+    fn a_lost_event_queue_queues_a_full_refresh() {
+        let (sender, mut queued) = mpsc::channel(1);
+        let overflowed = AtomicBool::new(false);
+
+        forward_event(Ok(Event::new(EventKind::Other)), &sender, &overflowed);
+        assert!(queued.try_recv().is_err());
+
+        let lost = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        forward_event(Ok(lost), &sender, &overflowed);
+        assert!(queued.try_recv().is_ok(), "nothing wakes the flush");
+        assert!(overflowed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn watcher_retry_delay_grows_and_stops_at_the_limit() {
+        let mut delay = RETRY_INITIAL_DELAY;
+        assert_eq!(delay, Duration::from_millis(100));
+        delay = next_retry_delay(delay);
+        assert_eq!(delay, Duration::from_millis(200));
+        delay = next_retry_delay(delay);
+        assert_eq!(delay, Duration::from_millis(400));
+        assert_eq!(next_retry_delay(RETRY_MAX_DELAY), RETRY_MAX_DELAY);
+        assert_eq!(next_retry_delay(RETRY_MAX_DELAY / 2), RETRY_MAX_DELAY);
+    }
+
+    #[tokio::test]
+    async fn a_failed_store_watcher_retries_and_sends_one_full_refresh() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = test_paths(dir.path())?;
+        let notifier = Notifier::default();
+        let mut events = notifier.subscribe();
+        let shutdown = CancellationToken::new();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let factory_attempts = Arc::clone(&attempts);
+        let factory: WatcherFactory = Arc::new(move |sender, overflowed| {
+            let attempt = factory_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt == 1 {
+                Err(notify::Error::generic("no inotify instances available"))
+            } else {
+                create_watcher(sender, overflowed)
+            }
+        });
+
+        let task = spawn_watcher_with(paths, notifier.clone(), shutdown.clone(), factory).await;
+        let refresh = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notification = events
+                    .recv()
+                    .await
+                    .map_err(|err| anyhow::anyhow!("notification channel closed: {err}"))?;
+                if is_full_refresh(&notification) {
+                    break anyhow::Ok(notification);
+                }
+            }
+        })
+        .await??;
+        assert!(is_full_refresh(&refresh));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        while let Ok(notification) = events.try_recv() {
+            assert!(
+                !is_full_refresh(&notification),
+                "a recovery must send only one full refresh"
+            );
+        }
+
+        shutdown.cancel();
+        task.await?;
+        Ok(())
     }
 }

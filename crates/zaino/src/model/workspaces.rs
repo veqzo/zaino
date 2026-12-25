@@ -1,13 +1,53 @@
 //! Workspace navigation and Client-local tab sets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast::{self, error::RecvError};
 use zaino_protocol::{SessionDto, SessionListParams, WorkspaceDto};
 
 use super::settings::{ClientSettingsError, load_client_json, save_client_json};
-use crate::daemon_client::{DaemonClient, DaemonClientError};
+use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
+
+/// Orders Sessions by the number in their ID before falling back to text order.
+fn compare_session_ids(a: &str, b: &str) -> std::cmp::Ordering {
+    session_id_number(a)
+        .cmp(&session_id_number(b))
+        .then_with(|| a.cmp(b))
+}
+
+/// Returns the trailing decimal number of a Session ID, if it has one.
+fn session_id_number(id: &str) -> Option<u64> {
+    let start = id
+        .rfind(|ch: char| !ch.is_ascii_digit())
+        .map_or(0, |i| i + 1);
+    if start == id.len() {
+        return None;
+    }
+    id[start..].parse().ok()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SessionKey(String);
+
+impl SessionKey {
+    fn new(id: &str) -> Self {
+        Self(id.to_owned())
+    }
+}
+
+impl Ord for SessionKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        compare_session_ids(&self.0, &other.0)
+    }
+}
+
+impl PartialOrd for SessionKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DaemonId(pub(crate) Option<String>);
@@ -66,14 +106,17 @@ struct TabSet {
 }
 
 impl TabSet {
-    fn remove_missing_sessions(&mut self, sessions: &BTreeMap<String, OwnedByDaemon<SessionDto>>) {
+    fn remove_missing_sessions(
+        &mut self,
+        sessions: &BTreeMap<SessionKey, OwnedByDaemon<SessionDto>>,
+    ) {
         // Drop the active tab last so fallback only considers tabs that will survive.
         let mut closed: Vec<_> = self
             .tabs
             .iter()
             .filter(|tab| {
                 tab.session_id()
-                    .is_some_and(|id| !sessions.contains_key(id))
+                    .is_some_and(|id| !sessions.contains_key(&SessionKey::new(id)))
             })
             .cloned()
             .collect();
@@ -121,10 +164,10 @@ impl TabLayout {
     }
 }
 
-#[derive(Default, Eq, PartialEq)]
+#[derive(Clone, Default, Eq, PartialEq)]
 pub(crate) struct WorkspaceSnapshot {
     workspaces: Vec<OwnedByDaemon<WorkspaceDto>>,
-    sessions: BTreeMap<String, OwnedByDaemon<SessionDto>>,
+    sessions: BTreeMap<SessionKey, OwnedByDaemon<SessionDto>>,
 }
 
 impl WorkspaceSnapshot {
@@ -147,8 +190,9 @@ impl WorkspaceSnapshot {
                         .any(|ws| ws.id == session.workspace_id)
             })
             .map(|session| {
+                let key = SessionKey::new(&session.id);
                 (
-                    session.id.clone(),
+                    key,
                     OwnedByDaemon {
                         daemon: daemon.clone(),
                         value: session,
@@ -170,28 +214,107 @@ impl WorkspaceSnapshot {
     }
 }
 
-#[derive(Default)]
+/// Tells when to read the lists of one Daemon again.
+pub(crate) struct ListFeed {
+    /// `None` for an older Daemon, which does not announce changes.
+    announced: Option<broadcast::Receiver<DaemonNotification>>,
+}
+
+impl ListFeed {
+    /// Create it before the first read, so no change gets lost.
+    pub(crate) fn new(client: &dyn DaemonClient, announces: bool) -> Self {
+        Self {
+            announced: announces.then(|| client.subscribe_notifications()),
+        }
+    }
+
+    pub(crate) fn announces(&self) -> bool {
+        self.announced.is_some()
+    }
+
+    /// Call it before each read. The read covers all earlier announcements.
+    pub(crate) fn start_read(&mut self) {
+        if let Some(announced) = &mut self.announced {
+            *announced = announced.resubscribe();
+        }
+    }
+
+    /// Completes when the lists can be old: after an announcement, or after the
+    /// Client missed notifications. It never completes for an older Daemon.
+    pub(crate) async fn changed(&mut self) {
+        if let Some(announced) = &mut self.announced {
+            loop {
+                match announced.recv().await {
+                    Ok(DaemonNotification::ListsChanged) | Err(RecvError::Lagged(_)) => return,
+                    Ok(_) => {}
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        }
+        std::future::pending::<()>().await;
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct Workspaces {
     pub(crate) layout: TabLayout,
-    snapshot: WorkspaceSnapshot,
+    snapshot: std::sync::Arc<WorkspaceSnapshot>,
     loaded: bool,
+    /// Sessions that had a tab since this Client started. It is not saved.
+    opened: BTreeSet<String>,
+    /// Next `apply` replaces every Session even if its `latest_seq` is lower.
+    replace_on_next_apply: bool,
 }
 
 impl Workspaces {
     pub(crate) fn with_layout(layout: TabLayout) -> Self {
+        let opened = layout
+            .sets
+            .values()
+            .flat_map(|set| &set.tabs)
+            .filter_map(Tab::session_id)
+            .map(str::to_owned)
+            .collect();
         Self {
             layout,
+            opened,
             ..Self::default()
         }
     }
 
+    /// Both Daemon lists have been applied to this model.
+    pub(crate) fn lists_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    /// Marks the start of a new Daemon connection so the next list wins.
+    pub(crate) fn mark_reconnected(&mut self) {
+        self.replace_on_next_apply = true;
+    }
+
     /// Reconcile persisted tabs only after both Daemon lists succeed.
-    pub(crate) fn apply(&mut self, snapshot: WorkspaceSnapshot) -> bool {
-        if self.loaded && self.snapshot == snapshot {
+    pub(crate) fn apply(&mut self, mut snapshot: WorkspaceSnapshot) -> bool {
+        if self.loaded && !self.replace_on_next_apply {
+            for (key, next) in &mut snapshot.sessions {
+                if let Some(current) = self.snapshot.sessions.get(key)
+                    && current.daemon == next.daemon
+                    && current.latest_seq > next.latest_seq
+                {
+                    *next = current.clone();
+                }
+            }
+        }
+        self.replace_on_next_apply = false;
+        if self.loaded && *self.snapshot == snapshot {
             return false;
         }
         self.loaded = true;
-        self.snapshot = snapshot;
+        self.snapshot = snapshot.into();
+        self.reconcile_layout();
+        true
+    }
+
+    fn reconcile_layout(&mut self) {
         let workspaces = &self.snapshot.workspaces;
         let sessions = &self.snapshot.sessions;
         self.layout.sets.retain(|id, set| {
@@ -216,6 +339,20 @@ impl Workspaces {
         {
             self.layout.current = workspaces.first().map(|ws| ws.id.clone());
         }
+    }
+
+    /// Removes an archived Workspace, its Sessions and their tabs from every set.
+    pub(crate) fn remove_workspace(&mut self, id: &str) -> bool {
+        let snapshot = std::sync::Arc::make_mut(&mut self.snapshot);
+        let before = snapshot.workspaces.len();
+        snapshot.workspaces.retain(|workspace| workspace.id != id);
+        if snapshot.workspaces.len() == before {
+            return false;
+        }
+        snapshot
+            .sessions
+            .retain(|_, session| session.workspace_id != id);
+        self.reconcile_layout();
         true
     }
 
@@ -238,11 +375,14 @@ impl Workspaces {
     }
 
     pub(crate) fn session(&self, id: &str) -> Option<&OwnedByDaemon<SessionDto>> {
-        self.snapshot.sessions.get(id)
+        self.snapshot.sessions.get(&SessionKey::new(id))
     }
 
     pub(crate) fn refresh_session(&mut self, session: SessionDto) {
-        if let Some(current) = self.snapshot.sessions.get_mut(&session.id)
+        let key = SessionKey::new(&session.id);
+        if let Some(current) = std::sync::Arc::make_mut(&mut self.snapshot)
+            .sessions
+            .get_mut(&key)
             && current.latest_seq <= session.latest_seq
         {
             current.value = session;
@@ -250,7 +390,9 @@ impl Workspaces {
     }
 
     pub(crate) fn remove_archived_session(&mut self, id: &str) {
-        self.snapshot.sessions.remove(id);
+        std::sync::Arc::make_mut(&mut self.snapshot)
+            .sessions
+            .remove(&SessionKey::new(id));
         for set in self.layout.sets.values_mut() {
             set.remove_missing_sessions(&self.snapshot.sessions);
         }
@@ -270,6 +412,18 @@ impl Workspaces {
 
     fn set(&self) -> Option<&TabSet> {
         self.layout.sets.get(self.current()?)
+    }
+
+    pub(crate) fn has_session_tab(&self, id: &str) -> bool {
+        self.layout
+            .sets
+            .values()
+            .any(|set| set.tabs.iter().any(|tab| tab.session_id() == Some(id)))
+    }
+
+    /// Whether the Session has a tab now or had one earlier in this run.
+    pub(crate) fn opened_session(&self, id: &str) -> bool {
+        self.opened.contains(id)
     }
 
     pub(crate) fn tabs(&self) -> &[Tab] {
@@ -301,6 +455,9 @@ impl Workspaces {
             return false;
         }
         let set = self.layout.sets.entry(workspace.to_owned()).or_default();
+        if let Some(id) = tab.session_id() {
+            self.opened.insert(id.to_owned());
+        }
         if !set.tabs.contains(&tab) {
             set.tabs.push(tab.clone());
         }

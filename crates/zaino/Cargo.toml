@@ -28,11 +28,16 @@ tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 unicode-segmentation.workspace = true
+zaino-config.workspace = true
 zaino-protocol.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # GPUI needs font-kit to render text on macOS.
 gpui_platform = { workspace = true, features = ["font-kit"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Without these GPUI runs headless and opens no window. Tidy checks them.
+gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 
 [target.'cfg(windows)'.dependencies]
 # Kill-on-close Job Object so an auto-started Daemon dies with a crashed Client.
@@ -47,12 +52,14 @@ nix = { version = "0.32", default-features = false, features = ["signal"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 gpui_platform = { workspace = true, features = ["test-support"] }
-gpui_renderer_wgpu = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+gpui_renderer_wgpu = { git = "https://github.com/zed-industries/gpui", rev = "c267f389bcaee615f712d2dfcd9c6154471852d7", default-features = false, features = ["test-support"] }
 
 [dev-dependencies]
 ttf-parser = "0.25.1"
 gpui = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 zaino = { path = ".", features = ["test-support"] }
 
 [lints]

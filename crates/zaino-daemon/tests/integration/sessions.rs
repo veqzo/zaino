@@ -1,11 +1,17 @@
+mod appends;
+mod bad_behavior;
 mod completion;
 #[cfg(unix)]
 mod github;
 mod guards;
+mod history;
 mod lineups;
+mod lists;
+mod load;
 mod orchestration;
 mod progress;
 mod rtk;
+mod slow_start;
 mod subagents;
 mod usage;
 
@@ -26,13 +32,14 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tokio_util::sync::CancellationToken;
 use zaino_config::{LocalSettings, MachineName, init_store};
+use zaino_daemon::test_support::WATCHDOG;
 use zaino_daemon::{
     DaemonPaths, FakeHarnessAdapter, PathOverrides, ServeConfig, ServeHandle, save_local_settings,
 };
 use zaino_protocol::{
-    DOMAIN_ERROR, DaemonAuth, INCOMPATIBLE_VERSION, METHOD_INITIALIZE, METHOD_SESSION_ARCHIVE,
-    METHOD_SESSION_CANCEL, METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST,
-    METHOD_SESSION_PERMISSION, METHOD_SESSION_PROMPT, METHOD_SESSION_SET_MODE,
+    DOMAIN_ERROR, DaemonAuth, INCOMPATIBLE_VERSION, INVALID_PARAMS, METHOD_INITIALIZE,
+    METHOD_SESSION_ARCHIVE, METHOD_SESSION_CANCEL, METHOD_SESSION_CREATE, METHOD_SESSION_GET,
+    METHOD_SESSION_LIST, METHOD_SESSION_PERMISSION, METHOD_SESSION_PROMPT, METHOD_SESSION_SET_MODE,
     METHOD_SESSION_SET_MODEL, METHOD_SESSION_SUBSCRIBE, METHOD_WORKSPACE_ADD,
     METHOD_WORKSPACE_LIST, NOTIFY_SESSION_EVENT, PROTOCOL_VERSION,
 };
@@ -43,6 +50,7 @@ struct SessionTestHarness {
     tmp: TempDir,
     handle: ServeHandle,
     token: String,
+    head_intervals: Option<(Duration, Duration)>,
 }
 
 impl SessionTestHarness {
@@ -51,10 +59,27 @@ impl SessionTestHarness {
         Self::start_in(tmp, true).await
     }
 
+    async fn start_with_head_intervals(
+        head_interval: Duration,
+        folder_interval: Duration,
+    ) -> anyhow::Result<Self> {
+        let tmp = TempDir::new()?;
+        Self::start_with_options(
+            tmp,
+            true,
+            None,
+            None,
+            None,
+            Some((head_interval, folder_interval)),
+        )
+        .await
+    }
+
     async fn restart(self) -> anyhow::Result<Self> {
         let tmp = self.tmp;
+        let head_intervals = self.head_intervals;
         self.handle.shutdown().await;
-        Self::start_in(tmp, false).await
+        Self::start_with_options(tmp, false, None, None, None, head_intervals).await
     }
 
     async fn start_in(tmp: TempDir, init: bool) -> anyhow::Result<Self> {
@@ -65,6 +90,28 @@ impl SessionTestHarness {
         tmp: TempDir,
         init: bool,
         api: Option<SocketAddr>,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_options(tmp, init, api, None, None, None).await
+    }
+
+    #[cfg(unix)]
+    async fn start_with_github_timers(
+        tmp: TempDir,
+        init: bool,
+        api: Option<SocketAddr>,
+        merge_ms: Option<u64>,
+        timer_ms: Option<u64>,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_options(tmp, init, api, merge_ms, timer_ms, None).await
+    }
+
+    async fn start_with_options(
+        tmp: TempDir,
+        init: bool,
+        api: Option<SocketAddr>,
+        merge_ms: Option<u64>,
+        timer_ms: Option<u64>,
+        head_intervals: Option<(Duration, Duration)>,
     ) -> anyhow::Result<Self> {
         let overrides = PathOverrides {
             home_dir: Some(tmp.path().to_path_buf()),
@@ -86,24 +133,41 @@ impl SessionTestHarness {
             )?;
         }
 
-        let handle = zaino_daemon::start_server_for_github_test(
-            ServeConfig {
-                paths,
-                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-                env_role: None,
-                shutdown: CancellationToken::new(),
-            },
-            tmp.path().join("bin"),
-            api,
-        )
-        .await?;
+        let serve_config = ServeConfig {
+            paths,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            env_role: None,
+            shutdown: CancellationToken::new(),
+        };
+        let handle = if let Some((head, folder)) = head_intervals {
+            zaino_daemon::start_server_with_head_intervals(serve_config, head, folder).await?
+        } else {
+            zaino_daemon::start_server_for_github_test_with_timers(
+                serve_config,
+                tmp.path().join("bin"),
+                api,
+                merge_ms,
+                timer_ms,
+            )
+            .await?
+        };
 
         let token = std::fs::read_to_string(&handle.token_path)?;
-        Ok(Self { tmp, handle, token })
+        Ok(Self {
+            tmp,
+            handle,
+            token,
+            head_intervals,
+        })
     }
 
     async fn connect(&self) -> anyhow::Result<WsClient> {
-        let url = format!("ws://{}", self.handle.local_addr);
+        self.connect_to(self.handle.local_addr).await
+    }
+
+    /// Connects to a Daemon that uses the same token file at another address.
+    async fn connect_to(&self, addr: SocketAddr) -> anyhow::Result<WsClient> {
+        let url = format!("ws://{addr}");
         let mut req = url.into_client_request()?;
         let key = req
             .headers()
@@ -136,7 +200,7 @@ async fn send_rpc(
     ws.send(Message::Text(payload.to_string().into())).await?;
 
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(20), ws.next())
+        let msg = tokio::time::timeout(WATCHDOG, ws.next())
             .await?
             .ok_or_else(|| anyhow::anyhow!("ws stream closed"))??;
         if let Message::Text(text) = msg {
@@ -176,6 +240,50 @@ fn init_git_repo(dir: &Path) -> anyhow::Result<()> {
         "git init failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_list_orders_sessions_by_id_number() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    register_fake_harness(&harness.handle, "slow_reply", None, Vec::new());
+    let repo_dir = harness.tmp.path().join("numbered-repo");
+    init_git_repo(&repo_dir)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({ "path": repo_dir })),
+    )
+    .await?;
+    let workspace_id = added["result"]["workspace"]["id"].clone();
+    for n in 0..10 {
+        let created = send_rpc(
+            &mut ws,
+            3 + n,
+            METHOD_SESSION_CREATE,
+            Some(json!({
+                "workspace_id": workspace_id,
+                "harness": "fake"
+            })),
+        )
+        .await?;
+        assert!(created["error"].is_null(), "create failed: {created}");
+    }
+
+    let listed = send_rpc(&mut ws, 20, METHOD_SESSION_LIST, Some(json!({}))).await?;
+    let ids: Vec<String> = listed["result"]["sessions"]
+        .as_array()
+        .context("sessions array")?
+        .iter()
+        .map(|session| session["id"].as_str().expect("session id").to_owned())
+        .collect();
+    let expected: Vec<String> = (1..=10).map(|n| format!("sess-{n}")).collect();
+    assert_eq!(ids, expected);
+
+    harness.handle.shutdown().await;
     Ok(())
 }
 
@@ -360,7 +468,7 @@ fn register_fake_harness(
 
 async fn next_session_event(ws: &mut WsClient) -> anyhow::Result<Value> {
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        let msg = tokio::time::timeout(WATCHDOG, ws.next())
             .await?
             .ok_or_else(|| anyhow::anyhow!("ws stream closed"))??;
         if let Message::Text(text) = msg {
@@ -455,7 +563,7 @@ async fn subscription_replays_launch_config_after_files_change() -> anyhow::Resu
         .as_str()
         .context("created Session")?;
     std::fs::remove_file(rules.join("launch.md"))?;
-    let canonical_project = project.canonicalize()?;
+    let canonical_project = dunce::canonicalize(&project)?;
     std::fs::remove_file(&project)?;
     drop(ws);
     let harness = harness.restart().await?;
@@ -485,6 +593,10 @@ async fn subscription_replays_launch_config_after_files_change() -> anyhow::Resu
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test moves a Session config folder"
+)]
 async fn agy_session_isolates_role_config_and_removes_it_on_archive() -> anyhow::Result<()> {
     let (harness, mut ws, mut params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
     let home = harness.tmp.path();
@@ -610,6 +722,10 @@ async fn agy_session_refuses_missing_linux_login_without_leaving_config() -> any
             .join("data/sessions/sess-1/config")
             .exists()
     );
+    assert!(
+        !harness.tmp.path().join("data/sessions/sess-1").exists(),
+        "refused start left a Session directory"
+    );
     harness.handle.shutdown().await;
     Ok(())
 }
@@ -630,6 +746,10 @@ async fn agy_session_spawn_failure_removes_config_and_preserves_login() -> anyho
             .join("data/sessions/sess-1/config")
             .exists()
     );
+    assert!(
+        !harness.tmp.path().join("data/sessions/sess-1").exists(),
+        "failed spawn left a Session directory"
+    );
     assert_eq!(std::fs::read(token)?, b"synthetic fixture");
     harness.handle.shutdown().await;
     Ok(())
@@ -645,15 +765,33 @@ async fn agy_session_refuses_unapproved_commands_before_launch() -> anyhow::Resu
     let original = "command = 'fixture-command'\nharnesses = ['agy']\n";
     std::fs::write(&mcp_path, original)?;
 
-    let reply = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    let reply = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params.clone())).await?;
     let error = reply["error"]["message"]
         .as_str()
         .context("expected an approval error")?;
     assert!(error.contains("Machine approval"), "{error}");
     assert!(error.contains("mcp/example.toml"), "{error}");
     assert!(!home.join("repo/launch-record.json").exists());
-    assert_eq!(std::fs::read_to_string(mcp_path)?, original);
+    assert_eq!(std::fs::read_to_string(&mcp_path)?, original);
     assert!(!home.join("data/sessions/sess-1/config").exists());
+    assert!(
+        !home.join("data/sessions/sess-1").exists(),
+        "refused start left a Session directory"
+    );
+
+    std::fs::remove_file(&mcp_path)?;
+    let next = send_rpc(&mut ws, 4, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert!(next["error"].is_null(), "next start failed: {next}");
+    let next_id = next["result"]["session"]["id"]
+        .as_str()
+        .context("next Session ID")?;
+    assert_ne!(next_id, "sess-1");
+    assert!(
+        home.join("data/sessions")
+            .join(next_id)
+            .join("meta.json")
+            .is_file()
+    );
     harness.handle.shutdown().await;
     Ok(())
 }
@@ -693,6 +831,7 @@ async fn claude_session_reports_missing_login_before_launch() -> anyhow::Result<
             .join("data/sessions/sess-1/config")
             .exists()
     );
+    assert!(!harness.tmp.path().join("data/sessions/sess-1").exists());
     harness.handle.shutdown().await;
     Ok(())
 }
@@ -1093,6 +1232,148 @@ async fn permission_after_prompt_response_survives_turn_completion() -> anyhow::
 }
 
 #[tokio::test]
+async fn permission_refuses_unknown_option_id_and_stays_pending() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("permission_allow_deny").await?;
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let id = &session["id"];
+    let prompt = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "run"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    let (request, _) = wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == *id && ev["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    let request_id = request["event"]["request_id"]
+        .as_str()
+        .expect("request_id")
+        .to_owned();
+
+    let bad = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_PERMISSION,
+        Some(json!({
+            "session_id": id,
+            "request_id": request_id,
+            "decision": "allow",
+            "option_id": "not-offered-option"
+        })),
+    )
+    .await?;
+    assert!(
+        bad["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("no matching permission option")),
+        "{bad}"
+    );
+
+    let good = send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_PERMISSION,
+        Some(json!({
+            "session_id": id,
+            "request_id": request_id,
+            "decision": "allow",
+            "option_id": "allow_once"
+        })),
+    )
+    .await?;
+    assert!(good["error"].is_null(), "{good}");
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == *id
+            && ev["event"]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("permission:allow_once"))
+    })
+    .await?;
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_starts_program_shim_from_path_with_exact_arguments() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let shim_dir = harness.tmp.path().join("npm bin with spaces");
+    std::fs::create_dir_all(&shim_dir)?;
+    let shim = shim_dir.join("claude-agent-acp.cmd");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_fake-acp-agent"), &shim)?;
+    #[cfg(windows)]
+    std::fs::write(
+        &shim,
+        format!(
+            "@echo off\r\n\"{}\" %*\r\n",
+            env!("CARGO_BIN_EXE_fake-acp-agent")
+        ),
+    )?;
+
+    let record_path = harness.tmp.path().join("shim-launch.json");
+    let special_args = [
+        "argument with spaces",
+        "amp&pipe|angle<><>caret^^bang!!quote'semi;",
+    ]
+    .map(str::to_owned);
+    let mut path_entries = vec![shim_dir.clone()];
+    if let Some(path) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&path));
+    }
+    let path = std::env::join_paths(path_entries)?;
+    let mut env = BTreeMap::new();
+    env.insert("PATH".to_owned(), path.to_string_lossy().into_owned());
+    env.insert("PATHEXT".to_owned(), ".exe;.cmd".to_owned());
+    env.insert("ZAINO_FAKE_ACP_SCENARIO".to_owned(), "echo".to_owned());
+    env.insert(
+        "ZAINO_FAKE_ACP_RECORD_PATH".to_owned(),
+        record_path.display().to_string(),
+    );
+    let adapter = FakeHarnessAdapter::new("claude-agent-acp")
+        .with_args(special_args.to_vec())
+        .with_env(env);
+    harness.handle.register_test_harness(Arc::new(adapter));
+
+    let repo_dir = harness.tmp.path().join("repo");
+    init_git_repo(&repo_dir)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo_dir})),
+    )
+    .await?;
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({
+            "workspace_id": added["result"]["workspace"]["id"],
+            "harness": "fake",
+        })),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "create failed: {created}");
+
+    let recorded: Value = serde_json::from_slice(&std::fs::read(&record_path)?)?;
+    let argv = recorded["argv"].as_array().context("argv")?;
+    for expected in &special_args {
+        assert!(
+            argv.iter().any(|argument| argument == expected),
+            "missing {expected:?} in {argv:?}"
+        );
+    }
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn session_cancel_expires_only_its_own_permission() -> anyhow::Result<()> {
     let (harness, mut ws, first) = start_switch_session("permission_allow_deny").await?;
     let created = send_rpc(
@@ -1157,6 +1438,775 @@ async fn session_cancel_expires_only_its_own_permission() -> anyhow::Result<()> 
         ev["session_id"] == second["id"] && ev["event"]["text"] == "permission:allow_once"
     })
     .await?;
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_answers_open_permissions() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("permission_answer").await?;
+    let id = session["id"].clone();
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "run"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    let (request, _) = wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id && ev["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    let request_id = request["event"]["request_id"]
+        .as_str()
+        .expect("request_id")
+        .to_owned();
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "needs_you"
+    })
+    .await?;
+
+    let cancel = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_CANCEL,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert!(cancel["error"].is_null(), "{cancel}");
+    // An answer sent after cancel loses once and never reaches the Harness.
+    let late = send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_PERMISSION,
+        Some(json!({
+            "session_id": id,
+            "request_id": request_id,
+            "decision": "allow"
+        })),
+    )
+    .await?;
+    assert!(
+        late["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("not pending")),
+        "{late}"
+    );
+
+    let (chunk, _) = wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "agent_message_chunk"
+            && ev["event"]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("permission:"))
+    })
+    .await?;
+    assert_eq!(
+        chunk["event"]["text"], "permission:cancelled replies:1 order:permission_before_cancel",
+        "{chunk}"
+    );
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+    let current = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(current["result"]["session"]["state"], "idle", "{current}");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn permission_after_cancel_during_grace_is_answered_cancelled() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("permission_after_cancel").await?;
+    let id = session["id"].clone();
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "run"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "agent_message_chunk"
+            && ev["event"]["text"] == "holding open"
+    })
+    .await?;
+
+    tokio::time::pause();
+    let hold = AutoAdvanceHold::new();
+    let cancel = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_CANCEL,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert!(cancel["error"].is_null(), "{cancel}");
+
+    let (event, events) = wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && (ev["event"]["kind"] == "permission_requested"
+                || (ev["event"]["kind"] == "agent_message_chunk"
+                    && ev["event"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("permission:"))))
+    })
+    .await?;
+    drop(hold);
+    tokio::time::resume();
+    assert_eq!(event["event"]["kind"], "agent_message_chunk", "{events:?}");
+    assert_eq!(event["event"]["text"], "permission:cancelled", "{events:?}");
+    assert!(
+        !events.iter().any(|ev| {
+            ev["event"]["kind"] == "permission_requested" || ev["event"]["state"] == "needs_you"
+        }),
+        "{events:?}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn completed_turn_answers_open_permission() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("permission_then_end_turn").await?;
+    let id = session["id"].clone();
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "run"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id && ev["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    let (chunk, seen) = wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "agent_message_chunk"
+            && ev["event"]["text"] == "permission:cancelled"
+    })
+    .await?;
+    assert!(
+        seen.iter()
+            .any(|ev| { ev["event"]["kind"] == "state_changed" && ev["event"]["state"] == "idle" }),
+        "missing idle state before {chunk}: {seen:?}"
+    );
+    let current = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(current["result"]["session"]["state"], "idle", "{current}");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_turn_answers_open_permission() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("permission_then_fail_turn").await?;
+    let id = session["id"].clone();
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "run"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id && ev["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    let (chunk, seen) = wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "agent_message_chunk"
+            && ev["event"]["text"] == "permission:cancelled"
+    })
+    .await?;
+    assert!(
+        seen.iter().any(|ev| {
+            ev["event"]["kind"] == "state_changed" && ev["event"]["state"] == "error"
+        }),
+        "missing error state before {chunk}: {seen:?}"
+    );
+    let current = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(current["result"]["session"]["state"], "error", "{current}");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+/// Kept in sync with the Daemon cancel grace time for paused-time tests.
+const TEST_CANCEL_GRACE_TIME: Duration = Duration::from_secs(5);
+
+async fn start_fake_with_args(
+    scenario: &str,
+    args: Vec<String>,
+) -> anyhow::Result<(SessionTestHarness, WsClient, Value)> {
+    let harness = SessionTestHarness::start().await?;
+    register_fake_harness(&harness.handle, scenario, None, args);
+    let repo_dir = harness.tmp.path().join("repo");
+    init_git_repo(&repo_dir)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo_dir})),
+    )
+    .await?;
+    assert!(added["error"].is_null(), "{added}");
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({"workspace_id": added["result"]["workspace"]["id"], "harness": "fake"})),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "{created}");
+    Ok((harness, ws, created["result"]["session"].clone()))
+}
+
+async fn wait_agent_pid(path: &Path) -> anyhow::Result<u32> {
+    let deadline = tokio::time::Instant::now() + WATCHDOG;
+    loop {
+        if let Ok(raw) = std::fs::read_to_string(path)
+            && let Ok(pid) = raw.trim().parse()
+        {
+            return Ok(pid);
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn process_alive(pid: u32) -> anyhow::Result<bool> {
+    #[cfg(unix)]
+    {
+        let raw = i32::try_from(pid)?;
+        let pid = nix::unistd::Pid::from_raw(raw);
+        Ok(nix::sys::signal::kill(pid, None) != Err(nix::errno::Errno::ESRCH))
+    }
+    #[cfg(windows)]
+    {
+        windows_process_exists(pid)
+    }
+}
+
+fn kill_process(pid: u32) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let raw = i32::try_from(pid)?;
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(raw),
+            nix::sys::signal::Signal::SIGKILL,
+        )?;
+    }
+    #[cfg(windows)]
+    {
+        let output = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .output()?;
+        anyhow::ensure!(output.status.success(), "taskkill failed");
+    }
+    Ok(())
+}
+
+async fn wait_for_file(path: &Path, limit: Duration) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + limit;
+    while !path.exists() {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+async fn advance_past_cancel_grace() {
+    tokio::time::pause();
+    tokio::time::advance(TEST_CANCEL_GRACE_TIME + Duration::from_secs(1)).await;
+    tokio::time::resume();
+}
+
+/// Keeps the paused clock from auto-advancing while an RPC waits for I/O.
+struct AutoAdvanceHold {
+    release: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl AutoAdvanceHold {
+    fn new() -> Self {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        drop(tokio::task::spawn_blocking(move || {
+            let _ready = ready_tx.send(());
+            let _released = release_rx.recv();
+        }));
+        let _started = ready_rx.recv();
+        Self {
+            release: Some(release_tx),
+        }
+    }
+}
+
+impl Drop for AutoAdvanceHold {
+    fn drop(&mut self) {
+        drop(self.release.take());
+    }
+}
+
+#[tokio::test]
+async fn ignored_cancel_stops_the_harness_after_the_grace_time() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let pid_path = tmp.path().join("agent.pid");
+    let (harness, mut ws, session) = start_fake_with_args(
+        "echo",
+        vec![
+            "--ignore-cancel".to_owned(),
+            "--pid-file".to_owned(),
+            pid_path.display().to_string(),
+        ],
+    )
+    .await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let old_pid = wait_agent_pid(&pid_path).await?;
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+
+    let prompt = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "first"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "agent_message_chunk"
+            && ev["event"]["text"] == "holding open"
+    })
+    .await?;
+
+    let cancel = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_CANCEL,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert!(cancel["error"].is_null(), "{cancel}");
+    advance_past_cancel_grace().await;
+
+    let (_, events) = wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+    assert!(
+        events.iter().any(|ev| {
+            ev["event"]["kind"] == "turn_completed" && ev["event"]["stop_reason"] == "cancelled"
+        }),
+        "{events:?}"
+    );
+    assert!(
+        !events.iter().any(|ev| {
+            ev["event"]["kind"] == "state_changed" && ev["event"]["state"] == "error"
+        }),
+        "{events:?}"
+    );
+    let current = send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(current["result"]["session"]["state"], "idle", "{current}");
+    assert!(current["result"]["session"]["error"].is_null(), "{current}");
+    assert!(
+        !process_alive(old_pid)?,
+        "old harness process {old_pid} still alive"
+    );
+
+    let next = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "second"})),
+    )
+    .await?;
+    assert!(next["error"].is_null(), "{next}");
+    let (_, after) = wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "turn_completed"
+            && ev["event"]["stop_reason"] == "end_turn"
+    })
+    .await?;
+    assert!(
+        after.iter().any(|ev| {
+            ev["event"]["kind"] == "agent_message_chunk" && ev["event"]["text"] == "echo:second"
+        }),
+        "{after:?}"
+    );
+    let new_pid = wait_agent_pid(&pid_path).await?;
+    assert_ne!(
+        new_pid, old_pid,
+        "expected a new harness process after resume"
+    );
+    assert!(process_alive(new_pid)?);
+
+    let history = send_rpc(
+        &mut ws,
+        8,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": id, "after_seq": 0})),
+    )
+    .await?;
+    assert!(history["error"].is_null(), "{history}");
+    let texts: Vec<_> = history["result"]["events"]
+        .as_array()
+        .context("events")?
+        .iter()
+        .filter_map(|ev| ev["event"]["text"].as_str())
+        .collect();
+    for expected in ["first", "holding open", "second", "echo:second"] {
+        assert!(
+            texts.contains(&expected),
+            "missing `{expected}` in history: {texts:?}"
+        );
+    }
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ignored_cancel_marks_a_harness_without_session_load_read_only() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let pid_path = tmp.path().join("agent.pid");
+    let (harness, mut ws, session) = start_fake_with_args(
+        "no_load_session",
+        vec![
+            "--ignore-cancel".to_owned(),
+            "--pid-file".to_owned(),
+            pid_path.display().to_string(),
+        ],
+    )
+    .await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "first"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "agent_message_chunk"
+            && ev["event"]["text"] == "holding open"
+    })
+    .await?;
+    let cancel = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_CANCEL,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert!(cancel["error"].is_null(), "{cancel}");
+    advance_past_cancel_grace().await;
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+
+    let refused = send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "second"})),
+    )
+    .await?;
+    assert_eq!(refused["error"]["code"], DOMAIN_ERROR, "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("session/load")),
+        "{refused}"
+    );
+    let current = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(current["result"]["session"]["read_only"], true, "{current}");
+    assert!(
+        current["result"]["session"]["read_only_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("session/load")),
+        "{current}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_answered_in_time_keeps_the_harness_alive() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let pid_path = tmp.path().join("agent.pid");
+    let (harness, mut ws, session) = start_fake_with_args(
+        "slow_reply",
+        vec!["--pid-file".to_owned(), pid_path.display().to_string()],
+    )
+    .await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let old_pid = wait_agent_pid(&pid_path).await?;
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "first"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    let cancel = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_CANCEL,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert!(cancel["error"].is_null(), "{cancel}");
+    let (_, events) = wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+    assert!(
+        events.iter().any(|ev| {
+            ev["event"]["kind"] == "turn_completed" && ev["event"]["stop_reason"] == "cancelled"
+        }),
+        "{events:?}"
+    );
+
+    advance_past_cancel_grace().await;
+    assert!(
+        process_alive(old_pid)?,
+        "harness process {old_pid} died after its turn ended"
+    );
+    let next = send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "second"})),
+    )
+    .await?;
+    assert!(next["error"].is_null(), "{next}");
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+    assert_eq!(wait_agent_pid(&pid_path).await?, old_pid);
+    assert!(process_alive(old_pid)?);
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn second_cancel_during_grace_keeps_the_first_timer() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let pid_path = tmp.path().join("agent.pid");
+    let (harness, mut ws, session) = start_fake_with_args(
+        "echo",
+        vec![
+            "--ignore-cancel".to_owned(),
+            "--pid-file".to_owned(),
+            pid_path.display().to_string(),
+        ],
+    )
+    .await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "first"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "agent_message_chunk"
+            && ev["event"]["text"] == "holding open"
+    })
+    .await?;
+
+    tokio::time::pause();
+    let hold = AutoAdvanceHold::new();
+    let first = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_CANCEL,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert!(first["error"].is_null(), "{first}");
+    tokio::time::advance(TEST_CANCEL_GRACE_TIME.saturating_sub(Duration::from_secs(1))).await;
+    let second = send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_CANCEL,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert!(second["error"].is_null(), "{second}");
+    tokio::time::advance(Duration::from_secs(1) + Duration::from_millis(100)).await;
+    drop(hold);
+    tokio::time::resume();
+
+    let (_, events) = wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+    let cancelled = events
+        .iter()
+        .filter(|ev| {
+            ev["event"]["kind"] == "turn_completed" && ev["event"]["stop_reason"] == "cancelled"
+        })
+        .count();
+    assert_eq!(cancelled, 1, "{events:?}");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn harness_exit_during_admission_does_not_leave_the_session_busy() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let pid_path = tmp.path().join("agent.pid");
+    let (harness, mut ws, session) = start_fake_with_args(
+        "echo",
+        vec!["--pid-file".to_owned(), pid_path.display().to_string()],
+    )
+    .await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let old_pid = wait_agent_pid(&pid_path).await?;
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let mut prompt_ws = harness.connect().await?;
+    initialize_v3(&mut prompt_ws, 1).await?;
+    let data_dir = harness.tmp.path().join("data");
+    std::fs::write(data_dir.join("session-admission-gate"), b"")?;
+
+    let prompt_id = id.clone();
+    let prompt_task = tokio::spawn(async move {
+        send_rpc(
+            &mut prompt_ws,
+            4,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id": prompt_id, "text": "first"})),
+        )
+        .await
+    });
+    wait_for_file(
+        &data_dir.join("session-admission-entered"),
+        Duration::from_secs(10),
+    )
+    .await?;
+
+    kill_process(old_pid)?;
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "error"
+            && ev["event"]["reason"] == "agent_exited"
+    })
+    .await?;
+
+    std::fs::remove_file(data_dir.join("session-admission-gate"))?;
+    std::fs::write(data_dir.join("session-admission-release"), b"")?;
+
+    let prompt = tokio::time::timeout(Duration::from_secs(10), prompt_task)
+        .await
+        .context("prompt stayed blocked after admission release")???;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(&mut observer, |ev| {
+            ev["session_id"] == id
+                && ev["event"]["kind"] == "state_changed"
+                && ev["event"]["state"] == "idle"
+                && ev["event"]["reason"] == "turn_completed"
+        }),
+    )
+    .await
+    .context("harness exit during admission left the Session busy")??;
+
+    let new_pid = wait_agent_pid(&pid_path).await?;
+    assert_ne!(new_pid, old_pid, "expected a new harness process");
+    assert!(process_alive(new_pid)?);
+    let current = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(current["result"]["session"]["state"], "idle", "{current}");
     harness.handle.shutdown().await;
     Ok(())
 }
@@ -1264,10 +2314,295 @@ async fn session_permission_round_trip_allow_and_deny_covers_needs_you_state() -
     Ok(())
 }
 
+async fn run_acp_check(scenario: &str) -> anyhow::Result<SessionTestHarness> {
+    let (harness, mut ws, session) = start_switch_session(scenario).await?;
+    let prompted = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": session["id"], "text": "check"})),
+    )
+    .await?;
+    assert!(prompted["error"].is_null(), "{prompted}");
+    let (event, _) = wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == session["id"]
+            && ev["event"]["kind"] == "agent_message_chunk"
+            && ev["event"]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("acp-check:"))
+    })
+    .await?;
+    assert_eq!(event["event"]["text"], "acp-check:ok", "{event}");
+    Ok(harness)
+}
+
+#[tokio::test]
+async fn unknown_harness_request_gets_method_not_found() -> anyhow::Result<()> {
+    use std::io::{Read as _, Seek as _};
+
+    let mut capture = tempfile::tempfile()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(std::sync::Mutex::new(capture.try_clone()?))
+        .finish();
+    let _capture_guard = tracing::subscriber::set_default(subscriber);
+
+    let harness = run_acp_check("unknown_request").await?;
+    let mut log = String::new();
+    capture.rewind()?;
+    capture.read_to_string(&mut log)?;
+    assert!(
+        log.contains("fs/read_text_file"),
+        "missing method log: {log}"
+    );
+    assert!(log.contains("terminal/create"), "missing method log: {log}");
+    assert!(
+        !log.contains("do-not-log-params-marker"),
+        "logged parameters: {log}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_harness_notification_gets_no_reply() -> anyhow::Result<()> {
+    let harness = run_acp_check("unknown_notification").await?;
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_permission_request_gets_invalid_params() -> anyhow::Result<()> {
+    let harness = run_acp_check("invalid_permission").await?;
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn session_agent_crash_sets_error_state_with_exit_status() -> anyhow::Result<()> {
+    check_agent_exit("crash").await
+}
+
+#[tokio::test]
+async fn session_clean_exit_omits_stderr() -> anyhow::Result<()> {
+    check_agent_exit("clean_exit").await
+}
+
+async fn prompt_fake_session(ws: &mut WsClient, session_id: &str) -> anyhow::Result<()> {
+    let prompted = send_rpc(
+        ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": session_id, "text": "check"})),
+    )
+    .await?;
+    assert!(prompted["error"].is_null(), "{prompted}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_skips_invalid_utf8_line_and_logs_no_text() -> anyhow::Result<()> {
+    use std::io::{Read as _, Seek as _};
+
+    let mut capture = tempfile::tempfile()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(std::sync::Mutex::new(capture.try_clone()?))
+        .finish();
+    let _capture_guard = tracing::subscriber::set_default(subscriber);
+
+    let (harness, mut ws, session) = start_switch_session("invalid_utf8_line").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    prompt_fake_session(&mut ws, &id).await?;
+    let (_, seen) = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(&mut ws, |ev| {
+            ev["session_id"] == id
+                && ev["event"]["kind"] == "turn_completed"
+                && ev["event"]["stop_reason"] == "end_turn"
+        }),
+    )
+    .await??;
+    assert!(
+        seen.iter().any(|ev| {
+            ev["event"]["kind"] == "agent_message_chunk" && ev["event"]["text"] == "echo:check"
+        }),
+        "{seen:?}"
+    );
+
+    let mut log = String::new();
+    capture.rewind()?;
+    capture.read_to_string(&mut log)?;
+    assert_eq!(
+        log.matches("skipping invalid UTF-8 line").count(),
+        1,
+        "{log}"
+    );
+    assert!(!log.contains("invalid-utf8-line-marker"), "{log}");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_drops_oversized_line_and_handles_next_response() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("oversized_line").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    prompt_fake_session(&mut ws, &id).await?;
+    let (_, seen) = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(&mut ws, |ev| {
+            ev["session_id"] == id
+                && ev["event"]["kind"] == "turn_completed"
+                && ev["event"]["stop_reason"] == "end_turn"
+        }),
+    )
+    .await??;
+    assert!(
+        !seen.iter().any(|ev| {
+            ev["event"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("oversized-marker"))
+        }),
+        "oversized line reached the Session"
+    );
+    assert!(
+        seen.iter().any(|ev| {
+            ev["event"]["kind"] == "agent_message_chunk" && ev["event"]["text"] == "echo:check"
+        }),
+        "{seen:?}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_oversized_request_gets_error_reply() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("oversized_request").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    prompt_fake_session(&mut ws, &id).await?;
+    let (_, seen) = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(&mut ws, |ev| {
+            ev["session_id"] == id
+                && ev["event"]["kind"] == "turn_completed"
+                && ev["event"]["stop_reason"] == "end_turn"
+        }),
+    )
+    .await??;
+    assert!(
+        seen.iter().any(|ev| {
+            ev["event"]["kind"] == "agent_message_chunk"
+                && ev["event"]["text"] == "oversized-reply:-32600"
+        }),
+        "{seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|ev| {
+            ev["event"]["kind"] == "state_changed" && ev["event"]["state"] == "needs_you"
+        }),
+        "oversized request was delivered to the Session: {seen:?}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_oversized_response_errors_pending_prompt() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("oversized_response").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    prompt_fake_session(&mut ws, &id).await?;
+    let (event, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(&mut ws, |ev| {
+            ev["session_id"] == id
+                && ev["event"]["kind"] == "state_changed"
+                && ev["event"]["state"] == "error"
+        }),
+    )
+    .await??;
+    let error = event["event"]["error"]
+        .as_str()
+        .context("error state message")?;
+    assert!(error.contains("byte limit"), "{error}");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_oversized_unknown_response_errors_prompt_and_closes_connection()
+-> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let pid_path = tmp.path().join("agent.pid");
+    let (harness, mut ws, session) = start_fake_with_args(
+        "oversized_response_unknown",
+        vec!["--pid-file".to_owned(), pid_path.display().to_string()],
+    )
+    .await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let pid = wait_agent_pid(&pid_path).await?;
+    prompt_fake_session(&mut ws, &id).await?;
+    let (event, seen) = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(&mut ws, |ev| {
+            ev["session_id"] == id
+                && ev["event"]["kind"] == "state_changed"
+                && ev["event"]["state"] == "error"
+                && ev["event"]["reason"] == "agent_exited"
+        }),
+    )
+    .await??;
+    let error = event["event"]["error"]
+        .as_str()
+        .context("error state message")?;
+    assert!(error.contains("agent exited"), "{error}");
+    assert!(
+        !seen
+            .iter()
+            .any(|ev| ev["event"]["kind"] == "turn_completed"),
+        "{seen:?}"
+    );
+    assert!(
+        !process_alive(pid)?,
+        "connection did not close the agent process {pid}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_stops_live_process_after_stdout_closes() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let pid_path = tmp.path().join("agent.pid");
+    let (harness, mut ws, session) = start_fake_with_args(
+        "close_stdout",
+        vec!["--pid-file".to_owned(), pid_path.display().to_string()],
+    )
+    .await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let pid = wait_agent_pid(&pid_path).await?;
+    prompt_fake_session(&mut ws, &id).await?;
+    let (event, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(&mut ws, |ev| {
+            ev["session_id"] == id
+                && ev["event"]["kind"] == "state_changed"
+                && ev["event"]["state"] == "error"
+        }),
+    )
+    .await??;
+    let error = event["event"]["error"]
+        .as_str()
+        .context("error state message")?;
+    assert!(error.contains("agent exited"), "{error}");
+    assert!(!process_alive(pid)?, "harness process {pid} survived");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+async fn check_agent_exit(scenario: &str) -> anyhow::Result<()> {
     let harness = SessionTestHarness::start().await?;
-    register_fake_harness(&harness.handle, "crash", None, Vec::new());
+    register_fake_harness(&harness.handle, scenario, None, Vec::new());
 
     let repo_dir = harness.tmp.path().join("crash-repo");
     init_git_repo(&repo_dir)?;
@@ -1283,7 +2618,7 @@ async fn session_agent_crash_sets_error_state_with_exit_status() -> anyhow::Resu
     .await?;
     let workspace_id = ws_added["result"]["workspace"]["id"]
         .as_str()
-        .expect("ws id")
+        .ok_or_else(|| anyhow::anyhow!("ws id"))?
         .to_owned();
 
     let created = send_rpc(
@@ -1295,7 +2630,7 @@ async fn session_agent_crash_sets_error_state_with_exit_status() -> anyhow::Resu
     .await?;
     let session_id = created["result"]["session"]["id"]
         .as_str()
-        .expect("session id")
+        .ok_or_else(|| anyhow::anyhow!("session id"))?
         .to_owned();
 
     send_rpc(
@@ -1314,7 +2649,19 @@ async fn session_agent_crash_sets_error_state_with_exit_status() -> anyhow::Resu
     .await?;
     let err_msg = err_ev["event"]["error"]
         .as_str()
-        .expect("error state message");
+        .ok_or_else(|| anyhow::anyhow!("error state message"))?;
+    if scenario == "clean_exit" {
+        assert!(!err_msg.contains("clean diagnostic"));
+        harness.handle.shutdown().await;
+        return Ok(());
+    }
+    assert!(
+        err_msg.ends_with("\n[redacted]\n[redacted]\nconnection refused\\u{1b}"),
+        "{err_msg}"
+    );
+    assert!(!err_msg.contains("discarded suffix"));
+    assert!(!err_msg.contains("fake-env-secret-value"));
+    assert!(!err_msg.contains("synthetic123456789"));
     assert!(
         err_msg.contains("42"),
         "expected exit status 42 in error message, got: {err_msg}"
@@ -1328,6 +2675,7 @@ async fn session_agent_crash_sets_error_state_with_exit_status() -> anyhow::Resu
     )
     .await?;
     assert_eq!(got["result"]["session"]["state"], "error");
+    assert_eq!(got["result"]["session"]["error"], err_msg);
     assert!(
         got["result"]["session"]["error"]
             .as_str()
@@ -1619,7 +2967,7 @@ async fn session_reattach_two_clients_has_no_gap_and_no_duplicate() -> anyhow::R
 
     let mut client2_live_buffer = Vec::new();
     let sub_resp = loop {
-        let msg = tokio::time::timeout(Duration::from_secs(10), ws2.next())
+        let msg = tokio::time::timeout(WATCHDOG, ws2.next())
             .await?
             .ok_or_else(|| anyhow::anyhow!("ws2 closed"))??;
         if let Message::Text(text) = msg {
@@ -1756,6 +3104,25 @@ async fn session_after_restart_uses_session_load_or_marks_read_only() -> anyhow:
     let mut ws2 = harness.connect().await?;
     initialize_v3(&mut ws2, 10).await?;
 
+    // send_rpc skips notifications before the response. Observe the entire resume
+    // on a separate connection so an early duplicate cannot escape the assertion.
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let history = send_rpc(
+        &mut observer,
+        2,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({ "session_id": s1_id, "after_seq": 0 })),
+    )
+    .await?;
+    let stored: Vec<_> = history["result"]["events"]
+        .as_array()
+        .expect("stored events")
+        .iter()
+        .filter_map(|ev| ev["event"]["text"].as_str())
+        .collect();
+    assert_eq!(stored, ["original", "echo:original"]);
+
     // Path 1: agent advertises loadSession: true -> session/load succeeds and prompt runs.
     register_fake_harness(&harness.handle, "replay_on_load", None, Vec::new());
     let resumed = send_rpc(
@@ -1769,12 +3136,18 @@ async fn session_after_restart_uses_session_load_or_marks_read_only() -> anyhow:
         resumed["error"].is_null(),
         "resume prompt failed: {resumed}"
     );
-    let (_, after_resume) = wait_for_event(&mut ws2, |ev| {
+    let (_, after_resume) = wait_for_event(&mut observer, |ev| {
         ev["session_id"] == s1_id
             && ev["event"]["kind"] == "state_changed"
             && ev["event"]["state"] == "idle"
     })
     .await?;
+    let updates: Vec<_> = after_resume
+        .iter()
+        .filter(|ev| ev["session_id"] == s1_id)
+        .filter_map(|ev| ev["event"]["text"].as_str())
+        .collect();
+    assert_eq!(updates, ["resumed", "echo:resumed"]);
     assert!(after_resume.iter().any(|ev| {
         ev["event"]["kind"] == "agent_message_chunk" && ev["event"]["text"] == "echo:resumed"
     }));
@@ -1967,11 +3340,11 @@ async fn session_switches_advertised_model_and_mode() -> anyhow::Result<()> {
     assert_eq!(stored["latest_seq"], mode["seq"]);
     assert_eq!(
         stored["model"],
-        json!({"current_id": "deep", "available": []})
+        json!({"current_id": "deep", "current_name": "Deep", "available": []})
     );
     assert_eq!(
         stored["mode"],
-        json!({"current_id": "plan", "available": []})
+        json!({"current_id": "plan", "current_name": "Plan", "available": []})
     );
     let subscription = send_rpc(
         &mut ws,
@@ -1982,6 +3355,274 @@ async fn session_switches_advertised_model_and_mode() -> anyhow::Result<()> {
     .await?;
     assert_eq!(subscription["result"]["events"], json!([mode]));
     persisted.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumed_session_reapplies_stored_model_and_mode() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("model_mode").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let model = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_SET_MODEL,
+        Some(json!({"session_id": id, "model_id": "deep"})),
+    )
+    .await?;
+    assert_eq!(
+        model["result"]["session"]["model"]["current_id"], "deep",
+        "{model}"
+    );
+    let mode = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_SET_MODE,
+        Some(json!({"session_id": id, "mode_id": "plan"})),
+    )
+    .await?;
+    assert_eq!(
+        mode["result"]["session"]["mode"]["current_id"], "plan",
+        "{mode}"
+    );
+    drop(ws);
+
+    let harness = harness.restart().await?;
+    register_fake_harness(&harness.handle, "model_mode", None, Vec::new());
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "resumed"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    assert_eq!(
+        prompt["result"]["session"]["model"]["current_id"], "deep",
+        "{prompt}"
+    );
+    assert_eq!(
+        prompt["result"]["session"]["mode"]["current_id"], "plan",
+        "{prompt}"
+    );
+    wait_for_event(&mut ws, |event| {
+        event["session_id"] == id.as_str()
+            && event["event"]["kind"] == "agent_message_chunk"
+            && event["event"]["text"] == "echo:resumed model=deep mode=plan"
+    })
+    .await?;
+    let replay = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": id, "after_seq": 0})),
+    )
+    .await?;
+    let events = replay["result"]["events"].as_array().context("events")?;
+    assert!(
+        events.iter().any(|event| {
+            event["event"]["kind"] == "model_mode_changed"
+                && event["event"]["model"]["current_id"] == "deep"
+                && event["event"]["mode"]["current_id"] == "plan"
+                && event["event"]["model"]["available"]
+                    .as_array()
+                    .is_some_and(|available| !available.is_empty())
+        }),
+        "missing restored model and mode advertisement: {replay}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restarted_daemon_keeps_selection_names_without_available_list() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("model_mode").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let model = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_SET_MODEL,
+        Some(json!({"session_id": id, "model_id": "deep"})),
+    )
+    .await?;
+    assert_eq!(model["result"]["session"]["model"]["current_id"], "deep");
+    let mode = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_SET_MODE,
+        Some(json!({"session_id": id, "mode_id": "plan"})),
+    )
+    .await?;
+    assert_eq!(mode["result"]["session"]["mode"]["current_id"], "plan");
+    drop(ws);
+
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let fetched = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert!(fetched["error"].is_null(), "{fetched}");
+    let restarted = &fetched["result"]["session"];
+    assert_eq!(restarted["model"]["current_id"], "deep", "{restarted}");
+    assert_eq!(restarted["model"]["current_name"], "Deep", "{restarted}");
+    assert_eq!(restarted["model"]["available"], json!([]), "{restarted}");
+    assert_eq!(restarted["mode"]["current_id"], "plan", "{restarted}");
+    assert_eq!(restarted["mode"]["current_name"], "Plan", "{restarted}");
+    assert_eq!(restarted["mode"]["available"], json!([]), "{restarted}");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumed_session_reapplies_model_advertised_as_config_option() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("config_options").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let model = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_SET_MODEL,
+        Some(json!({"session_id": id, "model_id": "deep"})),
+    )
+    .await?;
+    assert_eq!(
+        model["result"]["session"]["model"]["current_id"], "deep",
+        "{model}"
+    );
+    drop(ws);
+
+    let harness = harness.restart().await?;
+    register_fake_harness(&harness.handle, "config_options", None, Vec::new());
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "resumed"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    assert_eq!(
+        prompt["result"]["session"]["model"]["current_id"], "deep",
+        "{prompt}"
+    );
+    wait_for_event(&mut ws, |event| {
+        event["session_id"] == id.as_str()
+            && event["event"]["kind"] == "agent_message_chunk"
+            && event["event"]["text"] == "echo:resumed model=deep"
+    })
+    .await?;
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumed_session_falls_back_when_stored_model_is_unavailable() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("model_mode").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let model = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_SET_MODEL,
+        Some(json!({"session_id": id, "model_id": "deep"})),
+    )
+    .await?;
+    assert_eq!(
+        model["result"]["session"]["model"]["current_id"], "deep",
+        "{model}"
+    );
+    drop(ws);
+
+    let harness = harness.restart().await?;
+    register_fake_harness(&harness.handle, "fast_only_resume", None, Vec::new());
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "resumed"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    assert_eq!(
+        prompt["result"]["session"]["model"]["current_id"], "fast",
+        "{prompt}"
+    );
+    wait_for_event(&mut ws, |event| {
+        event["session_id"] == id.as_str()
+            && event["event"]["kind"] == "agent_message_chunk"
+            && event["event"]["text"] == "echo:resumed model=fast"
+    })
+    .await?;
+    let replay = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": id, "after_seq": 0})),
+    )
+    .await?;
+    let events = replay["result"]["events"].as_array().context("events")?;
+    assert!(
+        events.iter().any(|event| {
+            event["event"]["kind"] == "agent_update"
+                && event["event"]["update"]["sessionUpdate"] == "warning"
+                && event["event"]["update"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("deep") && message.contains("fast"))
+        }),
+        "missing unavailable-model warning: {replay}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumed_session_without_advertised_selections_works_as_before() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("model_mode").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let model = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_SET_MODEL,
+        Some(json!({"session_id": id, "model_id": "deep"})),
+    )
+    .await?;
+    assert_eq!(
+        model["result"]["session"]["model"]["current_id"], "deep",
+        "{model}"
+    );
+    drop(ws);
+
+    let harness = harness.restart().await?;
+    register_fake_harness(&harness.handle, "echo", None, Vec::new());
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "resumed"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    assert_eq!(
+        prompt["result"]["session"]["model"]["current_id"], "deep",
+        "{prompt}"
+    );
+    wait_for_event(&mut ws, |event| {
+        event["session_id"] == id.as_str()
+            && event["event"]["kind"] == "agent_message_chunk"
+            && event["event"]["text"] == "echo:resumed"
+    })
+    .await?;
+    harness.handle.shutdown().await;
     Ok(())
 }
 
@@ -2027,7 +3668,7 @@ fn recorded_session_dir(home: &Path) -> anyhow::Result<std::path::PathBuf> {
 
 #[cfg(target_os = "linux")]
 async fn wait_until(mut done: impl FnMut() -> bool) -> anyhow::Result<()> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + WATCHDOG;
     while !done() {
         anyhow::ensure!(
             tokio::time::Instant::now() < deadline,
@@ -2091,6 +3732,514 @@ async fn agy_session_relays_a_replaced_login_and_restores_its_link() -> anyhow::
         std::fs::read(&token)?,
         br#"{"token":"synthetic-refreshed"}"#
     );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn register_background_harness(handle: &ServeHandle, pid_path: &Path) {
+    let args = vec![
+        "--scenario".to_owned(),
+        "background_child".to_owned(),
+        "--background-pid".to_owned(),
+        pid_path.display().to_string(),
+    ];
+    register_fake_harness(handle, "background_child", None, args);
+}
+
+#[cfg(windows)]
+fn windows_process_exists(pid: u32) -> anyhow::Result<bool> {
+    let output = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()?;
+    anyhow::ensure!(output.status.success(), "tasklist failed");
+    let pid = pid.to_string();
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .any(|word| word == pid))
+}
+
+#[cfg(windows)]
+async fn wait_for_windows_process_gone(pid: u32) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + WATCHDOG;
+    while windows_process_exists(pid)? {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "process {pid} is still alive after archive"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn read_background_pid(path: &Path) -> anyhow::Result<u32> {
+    let deadline = tokio::time::Instant::now() + WATCHDOG;
+    loop {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => {
+                if let Ok(pid) = raw.trim().parse::<u32>() {
+                    return Ok(pid);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[cfg(windows)]
+struct BackgroundCleanup(Vec<u32>);
+
+#[cfg(windows)]
+impl Drop for BackgroundCleanup {
+    fn drop(&mut self) {
+        for pid in self.0.drain(..) {
+            let _taskkill = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .output();
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn start_background_session(
+    harness: &SessionTestHarness,
+    ws: &mut WsClient,
+    workspace_id: &str,
+    pid_path: &Path,
+    request_id: i64,
+) -> anyhow::Result<(String, u32)> {
+    register_background_harness(&harness.handle, pid_path);
+    let created = send_rpc(
+        ws,
+        request_id,
+        METHOD_SESSION_CREATE,
+        Some(json!({"workspace_id": workspace_id, "harness": "fake"})),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "create failed: {created}");
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .context("session id")?
+        .to_owned();
+    wait_for_event(ws, |ev| {
+        ev["session_id"].as_str() == Some(session_id.as_str())
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+    let prompted = send_rpc(
+        ws,
+        request_id + 1,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": &session_id, "text": "start background child"})),
+    )
+    .await?;
+    assert!(prompted["error"].is_null(), "prompt failed: {prompted}");
+    wait_for_event(ws, |ev| {
+        ev["session_id"].as_str() == Some(session_id.as_str())
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+    let pid = read_background_pid(pid_path).await?;
+    Ok((session_id, pid))
+}
+
+/// Closing the Session job stops the Harness's background grandchild, and leaves
+/// another Session's Harness processes untouched.
+#[cfg(windows)]
+#[tokio::test]
+async fn archive_kills_background_grandchild_without_affecting_other_sessions() -> anyhow::Result<()>
+{
+    let harness = SessionTestHarness::start().await?;
+    let repo_dir = harness.tmp.path().join("repo");
+    init_git_repo(&repo_dir)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo_dir})),
+    )
+    .await?;
+    assert!(added["error"].is_null(), "workspace add failed: {added}");
+    let workspace_id = added["result"]["workspace"]["id"]
+        .as_str()
+        .expect("workspace id")
+        .to_owned();
+
+    let archived_pid_path = harness.tmp.path().join("archived-background.pid");
+    let (session_to_archive, archived_grandchild) =
+        start_background_session(&harness, &mut ws, &workspace_id, &archived_pid_path, 3).await?;
+    let mut cleanup = BackgroundCleanup(vec![archived_grandchild]);
+    assert!(
+        windows_process_exists(archived_grandchild)?,
+        "archived Session background grandchild must be running"
+    );
+
+    let surviving_pid_path = harness.tmp.path().join("surviving-background.pid");
+    let (surviving_session, surviving_grandchild) =
+        start_background_session(&harness, &mut ws, &workspace_id, &surviving_pid_path, 5).await?;
+    cleanup.0.push(surviving_grandchild);
+    assert!(
+        windows_process_exists(surviving_grandchild)?,
+        "surviving Session background grandchild must be running"
+    );
+
+    let archived = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_ARCHIVE,
+        Some(json!({"session_id": session_to_archive})),
+    )
+    .await?;
+    assert_eq!(archived["result"]["session"]["archived"], true);
+    wait_for_windows_process_gone(archived_grandchild).await?;
+
+    assert!(
+        windows_process_exists(surviving_grandchild)?,
+        "archiving one Session killed another Session's background process"
+    );
+    let second = send_rpc(
+        &mut ws,
+        8,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": &surviving_session})),
+    )
+    .await?;
+    assert_eq!(second["result"]["session"]["archived"], false);
+    assert_eq!(second["result"]["session"]["state"], "idle");
+
+    let archived_second = send_rpc(
+        &mut ws,
+        9,
+        METHOD_SESSION_ARCHIVE,
+        Some(json!({"session_id": &surviving_session})),
+    )
+    .await?;
+    assert_eq!(archived_second["result"]["session"]["archived"], true);
+    wait_for_windows_process_gone(surviving_grandchild).await?;
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_prompt_id_is_invalid_and_records_no_prompt() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("echo").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    for (request_id, prompt_id) in [(4, ""), (5, " \t\n ")] {
+        let rejected = send_rpc(
+            &mut ws,
+            request_id,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id": id, "text": "run", "prompt_id": prompt_id})),
+        )
+        .await?;
+        assert_eq!(rejected["error"]["code"], INVALID_PARAMS, "{rejected}");
+        assert!(
+            rejected["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("prompt_id must not be empty")),
+            "{rejected}"
+        );
+    }
+    let history = send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": id, "after_seq": 0})),
+    )
+    .await?;
+    assert!(history["error"].is_null(), "{history}");
+    let events = history["result"]["events"].as_array().context("events")?;
+    let prompts: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"]["kind"] == "prompt_submitted")
+        .collect();
+    assert!(
+        prompts.is_empty(),
+        "invalid prompt_id recorded a prompt: {prompts:?}"
+    );
+    assert_eq!(
+        history["result"]["latest_seq"], session["latest_seq"],
+        "invalid prompt_id advanced the event log: {history}"
+    );
+    assert_eq!(
+        events.len(),
+        1,
+        "invalid prompt_id recorded an event: {events:?}"
+    );
+    assert_eq!(events[0]["event"]["kind"], "state_changed", "{events:?}");
+    assert_eq!(events[0]["event"]["reason"], "created", "{events:?}");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_prompt_id_submits_one_turn() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    register_fake_harness(&harness.handle, "echo", None, Vec::new());
+
+    let repo_dir = harness.tmp.path().join("prompt-id-repo");
+    init_git_repo(&repo_dir)?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let ws_added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({ "path": repo_dir })),
+    )
+    .await?;
+    let workspace_id = ws_added["result"]["workspace"]["id"]
+        .as_str()
+        .expect("ws id")
+        .to_owned();
+
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({ "workspace_id": workspace_id, "harness": "fake" })),
+    )
+    .await?;
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    let prompt_id = "prompt-id-1";
+    let first = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({
+            "session_id": session_id,
+            "text": "hello once",
+            "prompt_id": prompt_id,
+        })),
+    )
+    .await?;
+    assert!(first.get("error").is_none(), "first prompt failed: {first}");
+    wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == session_id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+
+    // Repeat while the Session is still live.
+    let second = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_PROMPT,
+        Some(json!({
+            "session_id": session_id,
+            "text": "hello once",
+            "prompt_id": prompt_id,
+        })),
+    )
+    .await?;
+    assert!(
+        second.get("error").is_none(),
+        "repeat prompt failed: {second}"
+    );
+    assert_eq!(second["result"]["session"]["state"], "idle");
+
+    // Restart the Daemon and repeat the same prompt_id again.
+    drop(ws);
+    let harness = harness.restart().await?;
+    register_fake_harness(&harness.handle, "echo", None, Vec::new());
+    let mut ws2 = harness.connect().await?;
+    initialize_v3(&mut ws2, 10).await?;
+
+    let after_restart = send_rpc(
+        &mut ws2,
+        11,
+        METHOD_SESSION_PROMPT,
+        Some(json!({
+            "session_id": session_id,
+            "text": "hello once",
+            "prompt_id": prompt_id,
+        })),
+    )
+    .await?;
+    assert!(
+        after_restart.get("error").is_none(),
+        "repeat after restart failed: {after_restart}"
+    );
+    assert_eq!(after_restart["result"]["session"]["state"], "idle");
+
+    let history = send_rpc(
+        &mut ws2,
+        12,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({ "session_id": session_id, "after_seq": 0 })),
+    )
+    .await?;
+    let prompts: Vec<_> = history["result"]["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|ev| ev["event"]["kind"] == "prompt_submitted")
+        .collect();
+    assert_eq!(
+        prompts.len(),
+        1,
+        "expected one prompt_submitted: {prompts:?}"
+    );
+
+    // A prompt without prompt_id still works for older Clients.
+    let legacy = send_rpc(
+        &mut ws2,
+        13,
+        METHOD_SESSION_PROMPT,
+        Some(json!({
+            "session_id": session_id,
+            "text": "legacy prompt",
+        })),
+    )
+    .await?;
+    assert!(
+        legacy.get("error").is_none(),
+        "legacy prompt failed: {legacy}"
+    );
+    wait_for_event(&mut ws2, |ev| {
+        ev["session_id"] == session_id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+
+    let history2 = send_rpc(
+        &mut ws2,
+        14,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({ "session_id": session_id, "after_seq": 0 })),
+    )
+    .await?;
+    let prompts2: Vec<_> = history2["result"]["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|ev| ev["event"]["kind"] == "prompt_submitted")
+        .collect();
+    assert_eq!(
+        prompts2.len(),
+        2,
+        "expected two prompt_submitted: {prompts2:?}"
+    );
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_id_must_fit_history_limit() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    register_fake_harness(&harness.handle, "echo", None, Vec::new());
+
+    let repo_dir = harness.tmp.path().join("prompt-id-length-repo");
+    init_git_repo(&repo_dir)?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let ws_added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({ "path": repo_dir })),
+    )
+    .await?;
+    let workspace_id = ws_added["result"]["workspace"]["id"]
+        .as_str()
+        .expect("ws id")
+        .to_owned();
+
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({ "workspace_id": workspace_id, "harness": "fake" })),
+    )
+    .await?;
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    let rejected_id = "r".repeat(129);
+    let rejected = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({
+            "session_id": session_id,
+            "text": "too long",
+            "prompt_id": rejected_id,
+        })),
+    )
+    .await?;
+    assert_eq!(
+        rejected["error"]["code"],
+        zaino_protocol::INVALID_PARAMS,
+        "129-byte prompt_id was not rejected: {rejected}"
+    );
+
+    let accepted_id = "a".repeat(128);
+    let accepted = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_PROMPT,
+        Some(json!({
+            "session_id": session_id,
+            "text": "fits",
+            "prompt_id": accepted_id,
+        })),
+    )
+    .await?;
+    assert!(
+        accepted.get("error").is_none(),
+        "128-byte prompt_id failed: {accepted}"
+    );
+    wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == session_id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+
+    let history = send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({ "session_id": session_id, "after_seq": 0 })),
+    )
+    .await?;
+    let prompts: Vec<_> = history["result"]["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|ev| ev["event"]["kind"] == "prompt_submitted")
+        .collect();
+    assert_eq!(
+        prompts.len(),
+        1,
+        "expected one prompt_submitted: {prompts:?}"
+    );
+    assert_eq!(prompts[0]["event"]["prompt_id"], accepted_id);
+
     harness.handle.shutdown().await;
     Ok(())
 }

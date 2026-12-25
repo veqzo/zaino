@@ -31,6 +31,8 @@ pub(super) async fn publish_token(paths: &DaemonPaths) -> Result<(DaemonAuth, Fi
                 if tokio::time::Instant::now() >= deadline {
                     return Err(ServerError::TokenLockBusy);
                 }
+                // This poll stays: a file lock has no release event. It runs only
+                // during start, for at most two seconds.
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         }

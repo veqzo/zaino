@@ -60,6 +60,57 @@ pub fn escape_terminal_text(value: &str) -> String {
     out
 }
 
+/// Makes agent text of a permission request safe to show.
+///
+/// Applies [`escape_terminal_text`] to each line, keeps real line breaks, marks a
+/// run of eight or more spaces, and collapses a run of three or more blank or
+/// whitespace-only lines so that padding cannot move text out of view.
+#[must_use]
+pub fn permission_text(value: &str) -> String {
+    const LONG_BLANK_RUN: usize = 3;
+    let mut out = Vec::new();
+    let mut pending_blanks = Vec::new();
+    let flush_blanks = |out: &mut Vec<String>, pending_blanks: &mut Vec<String>| {
+        if pending_blanks.len() >= LONG_BLANK_RUN {
+            out.push(format!(r"\n{{{}}}", pending_blanks.len()));
+            pending_blanks.clear();
+        } else {
+            out.append(pending_blanks);
+        }
+    };
+    for raw_line in value.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let escaped = mark_space_runs(&escape_terminal_text(line));
+        if line.chars().all(char::is_whitespace) {
+            pending_blanks.push(escaped);
+        } else {
+            flush_blanks(&mut out, &mut pending_blanks);
+            out.push(escaped);
+        }
+    }
+    flush_blanks(&mut out, &mut pending_blanks);
+    out.join("\n")
+}
+
+fn mark_space_runs(line: &str) -> String {
+    const LONG_RUN: usize = 8;
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find(' ') {
+        let tail = &rest[start..];
+        let count = tail.len() - tail.trim_start_matches(' ').len();
+        out.push_str(&rest[..start]);
+        if count >= LONG_RUN {
+            out.extend([r"\x20{", &count.to_string(), "}"]);
+        } else {
+            out.push_str(&tail[..count]);
+        }
+        rest = &tail[count..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn is_segment_separator(character: char) -> bool {
     matches!(character, '/' | '\\') || character.is_whitespace()
 }
@@ -284,7 +335,37 @@ fn is_combining_mark(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::escape_terminal_text;
+    use super::{escape_terminal_text, permission_text};
+
+    #[test]
+    fn permission_text_shows_hidden_characters_and_keeps_real_line_breaks() {
+        assert_eq!(
+            permission_text("RED \u{202e} gnp.exe\n\u{1b}[2J a\u{200b}b\r\nnext"),
+            "RED \\u{202e} gnp.exe\n\\u{1b}[2J a\\u{200b}b\nnext"
+        );
+        assert_eq!(
+            permission_text(&format!("ls{}rm", " ".repeat(200))),
+            r"ls\x20{200}rm"
+        );
+        // Nearest safe values: indentation and normal text in any script stay as they are.
+        let safe =
+            "if true; then\n    echo Gr\u{f6}\u{df}e \u{65e5}\u{672c} \u{645}\u{631} \u{1f600}\nfi";
+        assert_eq!(permission_text(safe), safe);
+    }
+
+    #[test]
+    fn permission_text_collapses_long_runs_of_blank_lines() {
+        assert_eq!(
+            permission_text(&format!("ls{}rm", "\n".repeat(200))),
+            "ls\n\\n{199}\nrm"
+        );
+        assert_eq!(
+            permission_text("cmd1\n   \n\t\n  \ncmd2"),
+            "cmd1\n\\n{3}\ncmd2"
+        );
+        assert_eq!(permission_text("cmd1\n\n\ncmd2"), "cmd1\n\n\ncmd2");
+        assert_eq!(permission_text("\n\n\ncmd1\n\n\n"), "\\n{3}\ncmd1\n\\n{3}");
+    }
 
     #[test]
     fn progress_labels_strip_controls_and_cap_unicode_characters() {

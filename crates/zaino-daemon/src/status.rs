@@ -20,7 +20,7 @@ use zaino_harness::{
 
 use crate::generate::approval::ApprovedCommands;
 use crate::identity::{ResolvedMachineRole, RoleSource};
-use crate::paths::DaemonPaths;
+use crate::paths::{DaemonPaths, display_path};
 
 use discovery::{discover_project_items, discover_unmanaged_items, managed_entry};
 use mcp_probe::McpSchemaCache;
@@ -156,6 +156,8 @@ pub struct EffectiveConfigReport {
     pub role_id: Option<String>,
     /// Previewed Role display name, if any.
     pub role_name: Option<String>,
+    /// Resolved policy identifier the Session will use.
+    pub policy_id: String,
     /// Whether the Harness executable is installed on `PATH`.
     pub harness_installed: bool,
     /// Notice shown when the Harness is not installed on this Machine.
@@ -412,7 +414,7 @@ fn evaluate_snapshot(
 
         rows.push(EffectiveConfigRow {
             name: native_file,
-            path: native_path.display().to_string(),
+            path: display_path(&native_path),
             category: ConfigCategory::Rules,
             timing,
             source: ItemSource::Zaino {
@@ -502,7 +504,7 @@ fn evaluate_snapshot(
 
         rows.push(EffectiveConfigRow {
             name: display_name.clone(),
-            path: native_path.display().to_string(),
+            path: display_path(&native_path),
             category: ConfigCategory::Skills,
             timing: LoadTiming::AtStart,
             source: source.clone(),
@@ -510,7 +512,7 @@ fn evaluate_snapshot(
         });
         rows.push(EffectiveConfigRow {
             name: display_name,
-            path: native_path.display().to_string(),
+            path: display_path(&native_path),
             category: ConfigCategory::Skills,
             timing: LoadTiming::OnDemand,
             source,
@@ -518,32 +520,38 @@ fn evaluate_snapshot(
         });
     }
 
+    // Resolve the Session policy for every Harness, so callers can show the policy
+    // that a Session would use even when this Harness has no policy row.
+    let resolved_settings = store
+        .structured
+        .settings
+        .as_ref()
+        .map_or_default(|s| s.resolve_for_machine(machine));
+    let policy_id = role_entry
+        .and_then(|r| r.policy.as_deref())
+        .or(resolved_settings.default_policy.as_deref())
+        .unwrap_or("standard-dev");
+    let policy =
+        store
+            .structured
+            .resolve_policy(policy_id)
+            .ok_or_else(|| StatusError::UnknownPolicy {
+                policy: policy_id.to_owned(),
+            })?;
+
     // 4. Active policy and hooks
     if native.settings.1 == NativeTargetKind::SettingsWithGuards {
-        let resolved_settings = store
-            .structured
-            .settings
-            .as_ref()
-            .map_or_default(|s| s.resolve_for_machine(machine));
-        let policy_id = role_entry
-            .and_then(|r| r.policy.as_deref())
-            .or(resolved_settings.default_policy.as_deref())
-            .unwrap_or("standard-dev");
-        let policy = store.structured.resolve_policy(policy_id).ok_or_else(|| {
-            StatusError::UnknownPolicy {
-                policy: policy_id.to_owned(),
-            }
-        })?;
         let summary = format!(
             "mode={:?} allow={:?} ask={:?} deny={:?}",
             policy.mode, policy.allow, policy.ask, policy.deny
         );
         let store_path = policy
             .store_path
+            .clone()
             .unwrap_or_else(|| format!("builtin:{policy_id}"));
         rows.push(EffectiveConfigRow {
             name: format!("policy:{}", policy.id),
-            path: native.settings.0.display().to_string(),
+            path: display_path(&native.settings.0),
             category: ConfigCategory::Policy,
             timing: LoadTiming::AtStart,
             source: ItemSource::Zaino {
@@ -606,7 +614,7 @@ fn evaluate_snapshot(
         let hook_summary = format!("{:?} {:?} {:?}", hook.event, hook.matcher, hook.command);
         rows.push(EffectiveConfigRow {
             name: format!("hook:{}", hook.name),
-            path: native_hooks_path.display().to_string(),
+            path: display_path(native_hooks_path),
             category: ConfigCategory::Policy,
             timing: LoadTiming::AtStart,
             source: ItemSource::Zaino {
@@ -670,7 +678,7 @@ fn evaluate_snapshot(
 
         rows.push(EffectiveConfigRow {
             name: mcp.name.clone(),
-            path: native_mcp_path.display().to_string(),
+            path: display_path(native_mcp_path),
             category: ConfigCategory::Mcp,
             timing: LoadTiming::AtStart,
             source: ItemSource::Zaino {
@@ -741,6 +749,7 @@ fn evaluate_snapshot(
         machine: machine.clone(),
         role_id: role_entry.map(|r| r.id.clone()),
         role_name: role_entry.map(|r| r.name.clone()),
+        policy_id: policy.id,
         harness_installed,
         harness_notice,
         role_notice,
@@ -762,7 +771,7 @@ pub fn format_effective_config(
     writeln!(
         out,
         "Effective config for {} ({}, role: {}, machine: {})",
-        report.dir.display(),
+        display_path(&report.dir),
         report.harness.display_name(),
         role_label,
         report.machine
@@ -886,15 +895,15 @@ fn sanitize_display(value: &str) -> String {
 
 fn check_directory(dir: &Path) -> Option<String> {
     match std::fs::metadata(dir) {
-        Ok(meta) if !meta.is_dir() => Some(format!("`{}` is not a directory", dir.display())),
+        Ok(meta) if !meta.is_dir() => Some(format!("`{}` is not a directory", display_path(dir))),
         Ok(_) => match std::fs::read_dir(dir) {
             Ok(_) => None,
-            Err(err) => Some(format!("cannot read `{}`: {err}", dir.display())),
+            Err(err) => Some(format!("cannot read `{}`: {err}", display_path(dir))),
         },
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            Some(format!("directory `{}` does not exist", dir.display()))
+            Some(format!("directory `{}` does not exist", display_path(dir)))
         }
-        Err(err) => Some(format!("cannot access `{}`: {err}", dir.display())),
+        Err(err) => Some(format!("cannot access `{}`: {err}", display_path(dir))),
     }
 }
 

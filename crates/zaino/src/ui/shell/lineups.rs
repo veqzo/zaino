@@ -3,27 +3,30 @@
 #[cfg(all(test, debug_assertions))]
 mod tests;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Context, Entity, InteractiveElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, rgb, svg,
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
+    WeakEntity, Window, div,
 };
 use zaino_protocol::{
     HarnessKind, LineupActivateParams, LineupAssignmentDto, LineupDto, LineupListResult,
 };
 
-use crate::assets::FontFamilies;
+use crate::assets::{FontFamilies, IconName};
 use crate::daemon_client::{DaemonClient, DaemonClientError};
 use crate::motion::Tween;
-use crate::motion::orb::BOX_WIDTH;
-use crate::theme::{colors, unit};
+use crate::motion::orb::{BOX_HEIGHT, BOX_WIDTH};
+use crate::theme::{ColorToken, colors, unit};
 use crate::ui::KeyboardControl as _;
-use crate::ui::components::surface;
+use crate::ui::components::{icon, surface};
 use crate::ui::orb::{Orb, OrbRole};
 
 use super::ZainoShell;
@@ -33,39 +36,47 @@ const CELL_HEIGHT: f32 = 30.0;
 const SWITCH_PADDING: f32 = 3.0;
 const HIGHLIGHT_DURATION: Duration = Duration::from_millis(240);
 
-struct DaemonLineups {
-    label: String,
-    client: Arc<dyn DaemonClient>,
-    status: Option<LineupListResult>,
-    load_error: Option<String>,
-    activation_error: Option<String>,
-}
+use crate::model::shared::DaemonLineups;
 
 pub(super) struct Lineups {
-    daemons: Vec<DaemonLineups>,
+    pub(super) daemons: crate::model::shared::Shared<Vec<DaemonLineups>>,
+    clients: Vec<Arc<dyn DaemonClient>>,
     task: Option<gpui::Task<()>>,
     refresh_pending: bool,
     choice: Option<String>,
-    role: Option<String>,
-    highlight: Option<Tween>,
-    orb: Entity<Orb>,
+    pub(super) role: Option<String>,
+    pub(super) highlight: Rc<RefCell<Option<Tween>>>,
+    pub(super) orb: Entity<Orb>,
+    pub(super) orb_bounds: crate::ui::animation_slot::AnimationSlot,
 }
 
 impl Lineups {
-    pub(super) fn new(cx: &mut Context<ZainoShell>) -> Self {
+    pub(super) fn new(
+        cx: &mut Context<ZainoShell>,
+        orb_bounds: crate::ui::animation_slot::AnimationSlot,
+    ) -> Self {
         Self {
-            daemons: Vec::new(),
+            daemons: crate::model::shared::Shared::default(),
+            clients: Vec::new(),
             task: None,
             refresh_pending: false,
             choice: None,
             role: None,
-            highlight: None,
+            highlight: Rc::new(RefCell::new(None)),
             orb: cx.new(|_| Orb::new()),
+            orb_bounds,
         }
     }
 
     pub(super) fn set_page_visible(&mut self, visible: bool, cx: &mut Context<ZainoShell>) {
-        self.orb.update(cx, |orb, _| orb.set_page_visible(visible));
+        let changed = self.orb.update(cx, |orb, _| orb.set_page_visible(visible));
+        if changed {
+            self.orb.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    pub(super) fn refresh_orb(&self, cx: &mut Context<ZainoShell>) {
+        self.orb.update(cx, |_, cx| cx.notify());
     }
 
     pub(super) fn toggle_role(&mut self, role: &str) {
@@ -89,7 +100,7 @@ impl Lineups {
 
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn settle_highlight_for_screenshot(&mut self) {
-        self.highlight = None;
+        *self.highlight.borrow_mut() = None;
     }
 
     pub(super) fn first_error(&self) -> Option<&str> {
@@ -109,21 +120,23 @@ impl Lineups {
     }
 
     pub(super) fn set_daemons(&mut self, daemons: Vec<(String, Arc<dyn DaemonClient>)>) {
-        self.daemons = daemons
-            .into_iter()
-            .map(|(label, client)| DaemonLineups {
-                label,
-                client,
-                status: None,
-                load_error: None,
-                activation_error: None,
-            })
-            .collect();
+        self.clients = daemons.iter().map(|(_, client)| client.clone()).collect();
+        self.daemons.replace(
+            daemons
+                .into_iter()
+                .map(|(label, _)| DaemonLineups {
+                    label,
+                    status: None,
+                    load_error: None,
+                    activation_error: None,
+                })
+                .collect(),
+        );
         self.task = None;
         self.refresh_pending = false;
         self.choice = None;
         self.role = None;
-        self.highlight = None;
+        *self.highlight.borrow_mut() = None;
     }
 }
 
@@ -141,15 +154,11 @@ impl ZainoShell {
         if switching {
             lineups.choice.clone_from(&target);
             lineups.role = None;
-            for daemon in &mut lineups.daemons {
+            for daemon in lineups.daemons.iter_mut() {
                 daemon.activation_error = None;
             }
         }
-        let clients: Vec<_> = lineups
-            .daemons
-            .iter()
-            .map(|daemon| daemon.client.clone())
-            .collect();
+        let clients = lineups.clients.clone();
         let request = self.tokio_rt.spawn(async move {
             join_all(clients.iter().map(|client| async {
                 if let Some(id) = &target {
@@ -189,7 +198,7 @@ impl ZainoShell {
                         }
                     }
                 } else {
-                    for daemon in &mut lineups.daemons {
+                    for daemon in lineups.daemons.iter_mut() {
                         daemon.load_error = Some("Lineup request stopped".into());
                     }
                 }
@@ -207,46 +216,178 @@ impl ZainoShell {
         }));
         cx.notify();
     }
+}
 
-    pub(super) fn render_lineups(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        now: Instant,
-    ) -> gpui::Div {
-        let lineups = &mut self.lineups;
-        let mut definitions: Vec<&LineupDto> = Vec::new();
-        for status in lineups
-            .daemons
-            .iter()
-            .filter_map(|daemon| daemon.status.as_ref())
-        {
-            for lineup in &status.lineups {
-                if !definitions.iter().any(|existing| existing.id == lineup.id) {
-                    definitions.push(lineup);
-                }
+#[derive(Clone, PartialEq)]
+pub(super) struct LineupsSnapshot {
+    daemons: Arc<Vec<DaemonLineups>>,
+    choice: Option<String>,
+    role: Option<String>,
+    busy: bool,
+    table_height: Option<f32>,
+    reduce_motion: bool,
+}
+
+pub(super) struct LineupsPage {
+    shell: WeakEntity<ZainoShell>,
+    snapshot: Option<LineupsSnapshot>,
+    highlight: Rc<RefCell<Option<Tween>>>,
+    orb: Entity<Orb>,
+    orb_bounds: crate::ui::animation_slot::AnimationSlot,
+    usage_table: Entity<super::usage::UsageTable>,
+    fonts: FontFamilies,
+    model: Option<Subscription>,
+}
+
+pub(super) fn lineups_snapshot_from(shell: &ZainoShell, reduce_motion: bool) -> LineupsSnapshot {
+    LineupsSnapshot {
+        daemons: shell.lineups.daemons.arc(),
+        choice: shell.lineups.choice.clone(),
+        role: shell.lineups.role.clone(),
+        busy: shell.lineups.busy(),
+        table_height: super::usage::table_height_design(&shell.usage),
+        reduce_motion,
+    }
+}
+
+/// Each Lineup once, in the order of the Daemons.
+fn definitions(snapshot: &LineupsSnapshot) -> Vec<&LineupDto> {
+    let mut definitions: Vec<&LineupDto> = Vec::new();
+    for status in snapshot
+        .daemons
+        .iter()
+        .filter_map(|daemon| daemon.status.as_ref())
+    {
+        for lineup in &status.lineups {
+            if !definitions.iter().any(|existing| existing.id == lineup.id) {
+                definitions.push(lineup);
             }
         }
-        let active = lineups
-            .daemons
-            .first()
-            .and_then(|daemon| daemon.status.as_ref())
-            .and_then(|status| status.active_id.as_deref())
-            .filter(|id| {
-                lineups.daemons.iter().all(|daemon| {
-                    daemon
-                        .status
-                        .as_ref()
-                        .and_then(|status| status.active_id.as_deref())
-                        == Some(*id)
-                })
-            });
-        let preview = active
-            .or(lineups.choice.as_deref())
-            .and_then(|id| definitions.iter().find(|lineup| lineup.id == id).copied())
-            .or_else(|| definitions.first().copied());
-        let busy = lineups.task.is_some();
-        let reduce_motion = cx.reduce_motion();
+    }
+    definitions
+}
+
+/// The Lineup that every Daemon has active.
+fn active_id(snapshot: &LineupsSnapshot) -> Option<&str> {
+    snapshot
+        .daemons
+        .first()
+        .and_then(|daemon| daemon.status.as_ref())
+        .and_then(|status| status.active_id.as_deref())
+        .filter(|id| {
+            snapshot.daemons.iter().all(|daemon| {
+                daemon
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.active_id.as_deref())
+                    == Some(*id)
+            })
+        })
+}
+
+fn preview<'a>(snapshot: &LineupsSnapshot, definitions: &[&'a LineupDto]) -> Option<&'a LineupDto> {
+    active_id(snapshot)
+        .or(snapshot.choice.as_deref())
+        .and_then(|id| definitions.iter().find(|lineup| lineup.id == id).copied())
+        .or_else(|| definitions.first().copied())
+}
+
+fn selected_role<'a>(snapshot: &'a LineupsSnapshot, lineup: &LineupDto) -> Option<&'a str> {
+    snapshot
+        .role
+        .as_deref()
+        .filter(|role| lineup.roles.contains_key(*role))
+}
+
+impl LineupsPage {
+    pub(super) fn new(
+        shell: &Entity<ZainoShell>,
+        fonts: FontFamilies,
+        orb: Entity<Orb>,
+        orb_bounds: crate::ui::animation_slot::AnimationSlot,
+        highlight: Rc<RefCell<Option<Tween>>>,
+        usage_table: Entity<super::usage::UsageTable>,
+    ) -> Self {
+        Self {
+            shell: shell.downgrade(),
+            snapshot: None,
+            highlight,
+            orb,
+            orb_bounds,
+            usage_table,
+            fonts,
+            model: None,
+        }
+    }
+
+    pub(super) fn attach(
+        &mut self,
+        model: &Entity<Arc<Option<LineupsSnapshot>>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model = Some(cx.observe(model, |view, model, cx| {
+            if let Some(snapshot) = model.read(cx).as_ref().clone() {
+                view.set_snapshot(snapshot, cx);
+            }
+        }));
+        if let Some(snapshot) = model.read(cx).as_ref().clone() {
+            self.set_snapshot(snapshot, cx);
+        }
+    }
+
+    fn set_snapshot(&mut self, snapshot: LineupsSnapshot, cx: &mut Context<Self>) {
+        if self.snapshot.as_ref() != Some(&snapshot) {
+            self.sync_orb(&snapshot, cx);
+            self.snapshot = Some(snapshot);
+            cx.notify();
+        }
+    }
+
+    /// Outside of a draw, because GPUI drops a notification from a draw.
+    fn sync_orb(&self, snapshot: &LineupsSnapshot, cx: &mut Context<Self>) {
+        let definitions = definitions(snapshot);
+        let Some(lineup) = preview(snapshot, &definitions) else {
+            return;
+        };
+        let selected = selected_role(snapshot, lineup).map(str::to_owned);
+        let now = cx.background_executor().now();
+        self.orb.update(cx, |orb, cx| {
+            if orb.sync(orb_roles(lineup), selected, now) {
+                cx.notify();
+            }
+        });
+    }
+}
+
+impl ZainoShell {
+    pub(super) fn render_lineups(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+        _now: Instant,
+    ) -> gpui::Div {
+        let _ = cx;
+        div().size_full().child(
+            self.lineups_page
+                .clone()
+                .cached(gpui::StyleRefinement::default().size_full()),
+        )
+    }
+}
+
+impl Render for LineupsPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Lineups);
+        self.orb_bounds.age();
+        let Some(snapshot) = self.snapshot.clone() else {
+            return div();
+        };
+        let lineups = &snapshot;
+        let definitions = definitions(lineups);
+        let active = active_id(lineups);
+        let preview = preview(lineups, &definitions);
+        let busy = lineups.busy;
+        let reduce_motion = lineups.reduce_motion;
         let motion_now = cx.background_executor().now();
 
         let mut switch = div()
@@ -268,7 +409,8 @@ impl ZainoShell {
                     .then(|| f32::from(u16::try_from(index).unwrap_or(u16::MAX)) * CELL_WIDTH)
             })
         }) {
-            let highlight = lineups.highlight.get_or_insert_with(|| {
+            let mut highlight_state = self.highlight.borrow_mut();
+            let highlight = highlight_state.get_or_insert_with(|| {
                 Tween::settled_at(
                     SWITCH_PADDING + target,
                     HIGHLIGHT_DURATION,
@@ -279,7 +421,7 @@ impl ZainoShell {
             highlight.set_reduce_motion(reduce_motion);
             highlight.retarget_at(SWITCH_PADDING + target, motion_now);
             if highlight.active_at(motion_now) && window.is_visible() {
-                window.request_animation_frame();
+                crate::ui::next_motion_frame(window);
             }
             switch = switch.child(
                 div()
@@ -293,13 +435,14 @@ impl ZainoShell {
                     .bg(colors::BG_SEGMENT.to_hsla()),
             );
         } else {
-            lineups.highlight = None;
+            *self.highlight.borrow_mut() = None;
         }
         for lineup in &definitions {
             let id = lineup.id.as_str();
             let target = id.to_owned();
             let active_cell = active == Some(id);
             let cell_selector = format!("lineup-choice-{id}");
+            let shell = self.shell.clone();
             let button = div()
                 .id(cell_selector.clone())
                 .debug_selector(move || cell_selector.clone())
@@ -323,8 +466,12 @@ impl ZainoShell {
                         .keyboard_control()
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                        .on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.update_lineups(Some(target.clone()), cx);
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            if let Some(shell) = shell.upgrade() {
+                                shell.update(cx, |shell, cx| {
+                                    shell.update_lineups(Some(target.clone()), cx);
+                                });
+                            }
                         }))
                 })
                 .child(lineup.name.clone());
@@ -363,22 +510,8 @@ impl ZainoShell {
                     ),
             );
         if let Some(lineup) = preview {
-            let selected_role = lineups
-                .role
-                .as_deref()
-                .filter(|role| lineup.roles.contains_key(*role));
-            lineups.orb.update(cx, |orb, cx| {
-                if orb.sync(orb_roles(lineup), selected_role.map(str::to_owned), now) {
-                    cx.notify();
-                }
-            });
-            body = body.child(Self::render_lineup_card(
-                lineup,
-                selected_role,
-                &lineups.orb,
-                &self.fonts,
-                cx,
-            ));
+            let selected_role = selected_role(lineups, lineup);
+            body = body.child(self.render_lineup_card(lineup, selected_role, cx));
         } else if busy {
             body = body.child("Loading Lineups…");
         } else if lineups.daemons.is_empty() {
@@ -464,8 +597,14 @@ impl ZainoShell {
             })
             .collect::<Vec<_>>();
 
-        if let Some(table) = self.render_usage_table(window, cx, motion_now) {
-            body = body.child(table);
+        if let Some(height) = lineups.table_height {
+            body = body.child(
+                div().w_full().h(unit(height)).child(
+                    self.usage_table
+                        .clone()
+                        .cached(gpui::StyleRefinement::default().size_full()),
+                ),
+            );
         }
         body = body.children(daemon_rows);
 
@@ -484,12 +623,30 @@ impl ZainoShell {
                 .child(body),
         ))
     }
+}
 
+impl ZainoShell {
+    pub(super) fn render_lineups_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        // An offline page replaces the cached Lineups page without rendering it.
+        if self.state.route != crate::model::NavRoute::Lineups || !self.connection.is_connected() {
+            return None;
+        }
+        let view = self
+            .lineups
+            .orb
+            .clone()
+            .cached(crate::ui::animation_slot::fill())
+            .into_any_element();
+        let _ = cx;
+        crate::ui::animation_slot::overlay(&self.lineups.orb_bounds, || view)
+    }
+}
+
+impl LineupsPage {
     fn render_lineup_card(
+        &self,
         lineup: &LineupDto,
         selected_role: Option<&str>,
-        orb: &Entity<Orb>,
-        fonts: &FontFamilies,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let roles = sorted_roles(lineup);
@@ -513,7 +670,7 @@ impl ZainoShell {
         let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
         for &(role, assignment) in &roles {
             *counts.entry(assignment.harness.as_str()).or_insert(0_u32) += 1;
-            let (name, color, icon) = harness_details(&assignment.harness);
+            let (name, color, icon_name) = harness_details(&assignment.harness);
             let selected = selected_role == Some(role);
             let label = role_label(role);
             let model = assignment
@@ -527,6 +684,7 @@ impl ZainoShell {
             let harness_selector = format!("lineup-role-harness-{role}");
             let model_selector = format!("lineup-role-model-{role}");
             let click_role = role.to_owned();
+            let shell = self.shell.clone();
             let tile = div()
                 .debug_selector(move || tile_selector.clone())
                 .size(unit(30.0))
@@ -536,8 +694,8 @@ impl ZainoShell {
                 .flex()
                 .items_center()
                 .justify_center();
-            let tile = if let Some(path) = icon {
-                tile.child(svg().path(path).size(unit(15.0)).text_color(color))
+            let tile = if let Some(name) = icon_name {
+                tile.child(icon(name, color).size(unit(15.0)))
             } else {
                 tile
             };
@@ -559,35 +717,49 @@ impl ZainoShell {
                     .cursor_pointer()
                     .when(selected, |row| row.bg(colors::BG_HOVER.to_hsla()))
                     .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.lineups.toggle_role(&click_role);
-                        cx.notify();
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if let Some(shell) = shell.upgrade() {
+                            shell.update(cx, |shell, cx| {
+                                shell.lineups.toggle_role(&click_role);
+                                cx.notify();
+                            });
+                        }
                     }))
                     .child(tile)
                     .child(
+                        // A narrow card moves the Harness under the Role instead of cutting it.
                         div()
-                            .debug_selector(move || name_selector.clone())
-                            .w(unit(110.0))
-                            .flex_none()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(colors::TEXT.to_hsla())
-                            .truncate()
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(move || harness_selector.clone())
                             .flex_1()
                             .min_w(unit(0.0))
-                            .truncate()
-                            .text_color(colors::TEXT.to_hsla())
-                            .child(name),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x(unit(12.0))
+                            .child(
+                                div()
+                                    .debug_selector(move || name_selector.clone())
+                                    .w(unit(110.0))
+                                    .flex_none()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(colors::TEXT.to_hsla())
+                                    .truncate()
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(move || harness_selector.clone())
+                                    .flex_1()
+                                    .min_w(unit(80.0))
+                                    .truncate()
+                                    .text_color(colors::TEXT.to_hsla())
+                                    .child(name),
+                            ),
                     )
                     .child(
                         div()
                             .debug_selector(move || model_selector.clone())
                             .flex_none()
-                            .font_family(fonts.mono.clone())
+                            .font_family(self.fonts.mono.clone())
                             .text_size(unit(12.0))
                             .text_color(colors::TEXT_3.to_hsla())
                             .child(model),
@@ -619,7 +791,7 @@ impl ZainoShell {
                     .flex_none()
                     .items_center()
                     .gap(unit(6.0))
-                    .child(div().size(unit(6.0)).rounded_full().bg(color))
+                    .child(div().size(unit(6.0)).rounded_full().bg(color.to_hsla()))
                     .child(format!("{name} {pct}%"))
             }));
         let orb_column = div()
@@ -630,7 +802,12 @@ impl ZainoShell {
             .flex_none()
             .border_l_1()
             .border_color(colors::BORDER_FAINT.to_hsla())
-            .child(orb.clone())
+            .child(
+                self.orb_bounds
+                    .measure()
+                    .w(unit(BOX_WIDTH))
+                    .h(unit(BOX_HEIGHT)),
+            )
             .child(legend);
         surface()
             .debug_selector(|| "lineup-card".into())
@@ -685,23 +862,23 @@ fn orb_roles(lineup: &LineupDto) -> Vec<OrbRole> {
             let (_, color, _) = harness_details(&assignment.harness);
             OrbRole {
                 id: role.to_owned(),
-                color,
+                color: color.to_hsla(),
             }
         })
         .collect()
 }
 
-fn harness_details(id: &str) -> (String, gpui::Hsla, Option<&'static str>) {
+fn harness_details(id: &str) -> (String, ColorToken, Option<IconName>) {
     HarnessKind::ALL
         .into_iter()
         .find(|harness| harness.as_str() == id)
         .map_or_else(
-            || (id.to_owned(), colors::IDLE.to_hsla(), None),
+            || (id.to_owned(), colors::IDLE, None),
             |harness| {
                 (
                     harness.display_name().to_owned(),
-                    rgb(harness.identity_rgb()).into(),
-                    Some(harness.icon_path()),
+                    ColorToken::opaque(harness.identity_rgb()),
+                    Some(IconName::Harness(harness)),
                 )
             },
         )

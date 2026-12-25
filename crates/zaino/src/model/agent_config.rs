@@ -17,6 +17,30 @@ use zaino_protocol::{
 
 use cache::ParseCache;
 
+/// How the detail preview renders a Store file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviewKind {
+    /// Safe Markdown parsing.
+    Markdown,
+    /// Plain text with preserved line breaks (for example a TOML file).
+    PlainText,
+}
+
+impl PreviewKind {
+    /// Chooses the preview by file extension.
+    pub(crate) fn for_path(path: &str) -> Self {
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let is_toml = name
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("toml"));
+        if is_toml {
+            Self::PlainText
+        } else {
+            Self::Markdown
+        }
+    }
+}
+
 /// One row in the Files mode file list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRow {
@@ -184,7 +208,10 @@ impl FilesModel {
 
     /// Parses and caches detail content, returning the parsed file to render.
     pub fn apply_content(&mut self, content: &str) -> Arc<ParsedFile> {
-        let parsed = self.cache.get_or_parse(content);
+        let parsed = match self.selected.clone() {
+            Some(path) => self.cache.get_or_parse_for_path(&path, content),
+            None => self.cache.get_or_parse(content),
+        };
         self.detail = Some(Arc::clone(&parsed));
         self.detail_status = LoadStatus::Idle;
         parsed

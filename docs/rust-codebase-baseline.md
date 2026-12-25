@@ -4,7 +4,7 @@
 
 Research-backed architecture and workflow baseline for Zaino's five-crate workspace (`zaino-protocol`, `zaino-config`, `zaino-harness`, `zaino-daemon`, `zaino`). Every recommendation cites its primary source and argues **why to add it** or **why to skip/defer it** for a greenfield, solo + agent-assisted project starting Phase 1.
 
-**Status:** `#57` landed on 2026-12-10. Items marked **Done (`#57`)** are in `Cargo.toml`, `rust-toolchain.toml`, `.cargo/config.toml`, `ARCHITECTURE.md`, and `crates/zaino-daemon/tests/integration/tidy.rs`. The reactive `clippy.toml` entries stay open: add them when a mistake recurs.
+**Status:** `#57` landed on 2026-12-10. Items marked **Done (`#57`)** are in `Cargo.toml`, `rust-toolchain.toml`, `.cargo/config.toml`, `ARCHITECTURE.md`, and `crates/zaino-daemon/tests/tidy.rs`. The reactive `clippy.toml` entries stay open: add them when a mistake recurs.
 
 ---
 

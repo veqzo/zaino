@@ -10,6 +10,7 @@ pub use patterns::{
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
 
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -136,12 +137,58 @@ impl SecretMap {
         self.get_with_source(key).is_some()
     }
 
-    /// Checks whether text contains a nonempty value from either local secret source.
-    pub fn contains_value_in(&self, text: &str) -> bool {
+    /// Checks one text for a value from either local secret source, including
+    /// single lines of multiline credentials.
+    ///
+    /// The length of each line of a value decides how it matches, see
+    /// [`Self::redact_approval`].
+    pub fn contains_value_line_in(&self, text: &str) -> bool {
         self.env_vars
             .values()
             .chain(self.dotenv_vars.values())
-            .any(|value| !value.is_empty() && text.contains(value))
+            .any(|value| value_matches(text, value).next().is_some())
+    }
+
+    /// Like [`Self::contains_value_line_in`], but counts a process-environment value only
+    /// if its name or its form looks secret. This keeps lines that hold ordinary machine
+    /// settings such as `SystemDrive`. All dotenv values still count.
+    pub fn contains_private_value_line_in(&self, text: &str) -> bool {
+        self.private_values()
+            .any(|value| value_matches(text, value).next().is_some())
+    }
+
+    /// Hide credentials in approval templates without masking ordinary process
+    /// settings such as `SystemDrive`. Treat all local dotenv values as private.
+    ///
+    /// The search by value matches each line of a value by its length in characters:
+    /// 1 to 3 never match, 4 to 7 match only as a whole word (no letter, digit or
+    /// `_` beside them), and 8 or more match at any place. A secret with fewer than
+    /// 4 characters therefore stays visible, unless a check by name or form hides it.
+    pub fn redact_approval(&self, text: &str) -> String {
+        let mut spans = secret_pattern_spans(text, true);
+        for value in self.private_values() {
+            spans.extend(value_matches(text, value));
+        }
+        spans.sort_unstable_by_key(|span| span.start);
+        let mut result = String::new();
+        let mut cursor = 0;
+        for span in spans {
+            if span.start >= cursor {
+                result.push_str(&text[cursor..span.start]);
+                result.push_str("[redacted]");
+            }
+            cursor = cursor.max(span.end);
+        }
+        result.push_str(&text[cursor..]);
+        result
+    }
+
+    fn private_values(&self) -> impl Iterator<Item = &String> {
+        self.env_vars
+            .iter()
+            .filter(|(key, value)| is_secret_key_name(key) || is_secret_value_pattern(value))
+            .map(|(_, value)| value)
+            .chain(self.dotenv_vars.values())
     }
 
     /// Returns the number of distinct addressable variables across process env and `.env`.
@@ -163,6 +210,30 @@ impl SecretMap {
     pub fn is_empty(&self) -> bool {
         self.env_vars.is_empty() && self.dotenv_vars.is_empty()
     }
+}
+
+/// Byte ranges of `text` that a search for the secret `value` hides, overlaps included.
+fn value_matches<'a>(text: &'a str, value: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+    value.lines().flat_map(move |line| {
+        let length = line.chars().count();
+        let step = line.chars().next().map_or(0, char::len_utf8);
+        let mut from = 0;
+        std::iter::from_fn(move || {
+            if length < 4 {
+                return None;
+            }
+            let start = from + text[from..].find(line)?;
+            from = start + step;
+            Some(start..start + line.len())
+        })
+        .filter(move |span| length >= 8 || is_whole_word(text, span))
+    })
+}
+
+fn is_whole_word(text: &str, span: &Range<usize>) -> bool {
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    !text[..span.start].chars().next_back().is_some_and(is_word)
+        && !text[span.end..].chars().next().is_some_and(is_word)
 }
 
 impl fmt::Debug for SecretMap {

@@ -1,38 +1,25 @@
 //! Shared editing and native input for the Client's text fields.
 
+mod caret;
 mod multiline;
 mod native;
 
-use std::{
-    cell::{OnceCell, RefCell},
-    ops::Range,
-    rc::Rc,
-    time::Duration,
-};
+use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use gpui::{
-    Animation, AnimationExt as _, App, Bounds, DispatchPhase, Div, FocusHandle, Global,
-    InteractiveElement as _, IntoElement as _, KeyDownEvent, Keystroke, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, ShapedLine, SharedString,
-    Stateful, Styled as _, Subscription, TextAlign, TextRun, TruncateFrom, WeakFocusHandle, Window,
-    canvas, div, fill, point, px,
+    App, AppContext as _, Bounds, Context, DispatchPhase, Div, Entity, EntityId, FocusHandle,
+    Global, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, RenderOnce,
+    ShapedLine, SharedString, Stateful, Styled as _, Subscription, TextAlign, TextRun,
+    TruncateFrom, WeakFocusHandle, Window, canvas, div, fill, point, px,
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::{theme::colors, ui::KeyboardControl as _};
+use caret::Caret;
+pub(crate) use caret::caret_layer;
 
-#[derive(Default)]
-struct FocusedField(Option<ActiveField>);
-
-impl Global for FocusedField {}
-
-struct ActiveField {
-    focus: WeakFocusHandle,
-    editor: Rc<RefCell<Editor>>,
-    _blur: Subscription,
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Selection {
     anchor: usize,
     head: usize,
@@ -125,38 +112,21 @@ struct Field {
     focus: FocusHandle,
     editor: Rc<RefCell<Editor>>,
     behavior: FieldBehavior,
+    view: EntityId,
 }
 
 impl Field {
-    fn activate(&self, window: &mut Window, cx: &mut App) {
-        let focused = cx.default_global::<FocusedField>();
-        if focused
-            .0
-            .as_ref()
-            .is_some_and(|active| active.focus == self.focus)
-        {
-            return;
-        }
-        let blur = window.on_focus_out(&self.focus, cx, |event, _, cx| {
-            let focused = cx.default_global::<FocusedField>();
-            if focused
-                .0
-                .as_ref()
-                .is_some_and(|active| active.focus == event.blurred)
-            {
-                focused.0 = None;
-            }
-        });
-        cx.default_global::<FocusedField>().0 = Some(ActiveField {
-            focus: self.focus.downgrade(),
-            editor: self.editor.clone(),
-            _blur: blur,
-        });
+    /// Shows the caret at once and redraws this field.
+    fn redraw(&self, window: &mut Window, cx: &mut App) {
+        show_caret(window, cx);
+        cx.notify(self.view);
     }
 
-    fn selection_changed(&self, window: &mut Window) {
+    fn selection_changed(&self, window: &mut Window, cx: &mut App) {
+        // A field that the user scrolled away comes back when the caret moves.
+        crate::ui::focus_scroll::request_scroll();
         window.notify_text_selection_changed(&self.focus);
-        window.refresh();
+        self.redraw(window, cx);
     }
 
     fn commit(&self, window: &mut Window, cx: &mut App) {
@@ -173,10 +143,11 @@ impl Field {
         };
         if let Some(text) = change {
             let caret = self.editor.borrow().selection.head;
+            crate::ui::focus_scroll::request_scroll();
             (self.behavior.change)(&text, caret, window, cx);
         }
         window.notify_text_input_changed(&self.focus);
-        window.refresh();
+        self.redraw(window, cx);
     }
 
     /// Replaces `range` (UTF-8), or the active selection/composition, with filtered text.
@@ -199,7 +170,7 @@ impl Field {
             editor.cancel_composition();
             drop(editor);
             window.notify_text_input_changed(&self.focus);
-            window.refresh();
+            self.redraw(window, cx);
             return;
         }
         let range = range.unwrap_or_else(|| editor.replacement_range());
@@ -242,9 +213,37 @@ impl Field {
                 anchor: 0,
                 head: editor.text.len(),
             };
+        } else if is_primary_shortcut(key, "c") {
+            // Without a selection the key passes on, so selected Session text still copies.
+            let selected = &editor.text[range.clone()];
+            if !selected.is_empty() {
+                cx.write_clipboard(
+                    gpui::ClipboardKind::Standard,
+                    gpui::ClipboardItem::new_string(selected.to_owned()),
+                );
+                cx.stop_propagation();
+            }
+            return;
+        } else if is_primary_shortcut(key, "x") {
+            let selected = &editor.text[range.clone()];
+            if selected.is_empty() {
+                return;
+            }
+            cx.write_clipboard(
+                gpui::ClipboardKind::Standard,
+                gpui::ClipboardItem::new_string(selected.to_owned()),
+            );
+            editor.replace(range, "");
+            drop(editor);
+            self.commit(window, cx);
+            cx.stop_propagation();
+            return;
         } else if key.key == "v" && (modifiers.control || modifiers.platform) && !modifiers.alt {
             drop(editor);
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            if let Some(text) = cx
+                .read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|item| item.text())
+            {
                 self.insert(&text, window, cx);
             }
             cx.stop_propagation();
@@ -302,9 +301,11 @@ impl Field {
                         (true, _) => range.start..editor.next(range.end),
                         (false, _) => range,
                     };
-                    editor.replace(range, "");
-                    drop(editor);
-                    self.commit(window, cx);
+                    if !range.is_empty() {
+                        editor.replace(range, "");
+                        drop(editor);
+                        self.commit(window, cx);
+                    }
                     cx.stop_propagation();
                     return;
                 }
@@ -316,10 +317,20 @@ impl Field {
                 Selection::caret(head)
             };
         }
+        let changed = editor.selection != selection;
         drop(editor);
-        self.selection_changed(window);
+        if changed {
+            self.selection_changed(window, cx);
+        } else {
+            show_caret(window, cx);
+        }
         cx.stop_propagation();
     }
+}
+
+/// Shows the caret at once, after input.
+fn show_caret(window: &mut Window, cx: &mut App) {
+    Caret::of(window, cx).update(cx, |caret, cx| caret.restart(window, cx));
 }
 
 fn single_line(text: &str) -> String {
@@ -327,13 +338,17 @@ fn single_line(text: &str) -> String {
 }
 
 fn is_select_all(keystroke: &Keystroke) -> bool {
+    is_primary_shortcut(keystroke, "a")
+}
+
+pub(crate) fn is_primary_shortcut(keystroke: &Keystroke, key: &str) -> bool {
     let modifiers = keystroke.modifiers;
     let primary = if cfg!(target_os = "macos") {
         modifiers.platform && !modifiers.control
     } else {
         modifiers.control && !modifiers.platform
     };
-    keystroke.key == "a" && primary && !modifiers.alt && !modifiers.shift
+    keystroke.key == key && primary && !modifiers.alt && !modifiers.shift
 }
 
 fn text_from_key_down(keystroke: &Keystroke) -> Option<&str> {
@@ -359,8 +374,6 @@ pub(crate) fn text_field(
     value: &str,
     placeholder: &str,
     focus: &FocusHandle,
-    window: &Window,
-    cx: &App,
     change: impl Fn(&str, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     render_field(
@@ -368,8 +381,6 @@ pub(crate) fn text_field(
         value,
         placeholder,
         focus,
-        window,
-        cx,
         FieldBehavior {
             change: Rc::new(move |text, _, window, cx| change(text, window, cx)),
             submit: None,
@@ -379,17 +390,11 @@ pub(crate) fn text_field(
 
 pub(crate) const SESSION_COMPOSER_PLACEHOLDER: &str = "Ask the agent or reference @files…";
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the composer helper passes the field, focus, placeholder and callbacks together"
-)]
 pub(crate) fn composer_field_with_placeholder(
     element: Stateful<Div>,
     value: &str,
     placeholder: &str,
     focus: &FocusHandle,
-    window: &Window,
-    cx: &App,
     change: impl Fn(&str, usize, &mut Window, &mut App) + 'static,
     submit: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
@@ -398,8 +403,6 @@ pub(crate) fn composer_field_with_placeholder(
         value,
         placeholder,
         focus,
-        window,
-        cx,
         FieldBehavior {
             change: Rc::new(change),
             submit: Some(Rc::new(submit)),
@@ -411,22 +414,16 @@ pub(crate) fn session_composer_field(
     element: Stateful<Div>,
     value: &str,
     focus: &FocusHandle,
-    window: &Window,
-    cx: &App,
     change: impl Fn(&str, usize, &mut Window, &mut App) + 'static,
     submit: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    render_field(
+    composer_field_with_placeholder(
         element,
         value,
         SESSION_COMPOSER_PLACEHOLDER,
         focus,
-        window,
-        cx,
-        FieldBehavior {
-            change: Rc::new(change),
-            submit: Some(Rc::new(submit)),
-        },
+        change,
+        submit,
     )
 }
 
@@ -435,102 +432,18 @@ fn render_field(
     value: &str,
     placeholder: &str,
     focus: &FocusHandle,
-    window: &Window,
-    cx: &App,
     behavior: FieldBehavior,
 ) -> Stateful<Div> {
-    let focused = focus.is_focused(window);
-    let editor = cx
-        .try_global::<FocusedField>()
-        .and_then(|active| active.0.as_ref())
-        .filter(|active| focused && active.focus == *focus)
-        .map_or_else(
-            || Rc::new(RefCell::new(Editor::new(value))),
-            |active| active.editor.clone(),
-        );
-    if editor.borrow().committed != value {
-        *editor.borrow_mut() = Editor::new(value);
-    }
-    let field = Field {
-        focus: focus.clone(),
-        editor,
-        behavior,
-    };
-    let multiline = field.behavior.submit.is_some();
-    let layout = Rc::new(OnceCell::<Rc<FieldLayout>>::new());
-    let click_field = field.clone();
-    let click_layout = layout.clone();
-    let key_field = field.clone();
-    let key_layout = layout.clone();
-    let paint_editor = field.editor.clone();
-    let placeholder = placeholder.to_owned();
-    let caret = (focused && window.is_window_active()).then(|| {
-        let layout = layout.clone();
-        let editor = field.editor.clone();
-        let caret = canvas(
-            |_, _, _| (),
-            move |_, (), window, _| {
-                if let Some(layout) = layout.get() {
-                    layout.paint_caret(editor.borrow().selection, window);
-                }
-            },
-        )
-        .size_full();
-        let caret = div().absolute().top_0().left_0().size_full().child(caret);
-        if cx.reduce_motion() {
-            caret.into_any_element()
-        } else {
-            caret
-                .with_animation(
-                    "field-caret",
-                    Animation::new(Duration::from_millis(1000)).repeat(),
-                    |caret, phase| caret.opacity(if phase < 0.6 { 1.0 } else { 0.0 }),
-                )
-                .into_any_element()
-        }
-    });
-    let text = canvas(
-        move |bounds, window, _| {
-            layout
-                .get_or_init(|| {
-                    Rc::new(FieldLayout::shape(
-                        &mut paint_editor.borrow_mut(),
-                        placeholder,
-                        focused,
-                        bounds,
-                        window,
-                        multiline,
-                    ))
-                })
-                .clone()
-        },
-        move |_, layout, window, cx| {
-            layout.paint(&field.editor.borrow(), focused, window, cx);
-            if focused {
-                field.activate(window, cx);
-                window.handle_input(
-                    &field.focus,
-                    native::NativeInput {
-                        field: field.clone(),
-                        layout: layout.clone(),
-                    },
-                    cx,
-                );
-            }
-            track_drag(field, layout, window);
-        },
-    )
-    .size_full();
-
+    let click_focus = focus.clone();
+    let key_focus = focus.clone();
     element
         .keyboard_control()
         .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-            let Some(layout) = click_layout.get() else {
+            let Some((field, Some(layout))) = mounted(&click_focus, cx) else {
                 return;
             };
-            window.focus(&click_field.focus, cx);
-            click_field.activate(window, cx);
-            let mut editor = click_field.editor.borrow_mut();
+            window.focus(&field.focus, cx);
+            let mut editor = field.editor.borrow_mut();
             if event.click_count >= 2 {
                 editor.selection = Selection {
                     anchor: 0,
@@ -541,24 +454,170 @@ fn render_field(
             }
             editor.dragging = event.click_count == 1;
             drop(editor);
-            click_field.selection_changed(window);
+            field.selection_changed(window, cx);
         })
         .on_key_down(move |event, window, cx| {
-            key_field.key_down(event, key_layout.get().map(Rc::as_ref), window, cx);
+            if let Some((field, layout)) = mounted(&key_focus, cx) {
+                field.key_down(event, layout.as_deref(), window, cx);
+            }
         })
-        .child(
-            div()
-                .relative()
-                .w_full()
-                .h(if multiline {
-                    multiline::height(value)
-                } else {
-                    crate::theme::unit(16.)
-                })
-                .overflow_hidden()
-                .child(text)
-                .children(caret),
+        .child(Mount {
+            focus: focus.clone(),
+            value: value.to_owned(),
+            placeholder: placeholder.to_owned().into(),
+            behavior,
+        })
+}
+
+/// The views of the fields whose focus handle is alive.
+#[derive(Default)]
+struct Fields(Vec<(WeakFocusHandle, Entity<FieldView>)>);
+
+impl Global for Fields {}
+
+fn view_of(focus: &FocusHandle, cx: &App) -> Option<Entity<FieldView>> {
+    cx.try_global::<Fields>()?
+        .0
+        .iter()
+        .find(|(handle, _)| handle == focus)
+        .map(|(_, view)| view.clone())
+}
+
+/// The editing state and the last drawn text layout of a field.
+fn mounted(focus: &FocusHandle, cx: &App) -> Option<(Field, Option<Rc<FieldLayout>>)> {
+    let entity = view_of(focus, cx)?;
+    let view = entity.read(cx);
+    let field = Field {
+        focus: focus.clone(),
+        editor: view.editor.clone(),
+        behavior: view.behavior.clone(),
+        view: entity.entity_id(),
+    };
+    Some((field, view.layout.borrow().clone()))
+}
+
+/// Puts the view of a field into the element of its owner.
+#[derive(IntoElement)]
+struct Mount {
+    focus: FocusHandle,
+    value: String,
+    placeholder: SharedString,
+    behavior: FieldBehavior,
+}
+
+impl RenderOnce for Mount {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let view = view_of(&self.focus, cx).unwrap_or_else(|| {
+            let handle = self.focus.downgrade();
+            let caret = Caret::of(window, cx);
+            let left = handle.clone();
+            let blur = window.on_focus_out(&self.focus, cx, move |_, _, cx| {
+                caret.update(cx, |caret, _| caret.leave(&left));
+            });
+            let view = cx.new(|_| FieldView {
+                focus: handle.clone(),
+                editor: Rc::new(RefCell::new(Editor::new(&self.value))),
+                layout: Rc::default(),
+                value: self.value.clone(),
+                placeholder: self.placeholder.clone(),
+                behavior: self.behavior.clone(),
+                _blur: blur,
+            });
+            let fields = &mut cx.default_global::<Fields>().0;
+            fields.retain(|(handle, _)| handle.upgrade().is_some());
+            fields.push((handle, view.clone()));
+            view
+        });
+        let focused = self.focus.is_focused(window);
+        view.update(cx, |view, _| {
+            // A field without the focus keeps no selection, composition or scroll.
+            let mut editor = view.editor.borrow_mut();
+            if !focused || editor.committed != self.value {
+                *editor = Editor::new(&self.value);
+            }
+            drop(editor);
+            view.value = self.value;
+            view.placeholder = self.placeholder;
+            view.behavior = self.behavior;
+        });
+        view
+    }
+}
+
+/// The text of one field. Input notifies this view, not the whole window.
+struct FieldView {
+    focus: WeakFocusHandle,
+    editor: Rc<RefCell<Editor>>,
+    layout: Rc<RefCell<Option<Rc<FieldLayout>>>>,
+    value: String,
+    placeholder: SharedString,
+    behavior: FieldBehavior,
+    _blur: Subscription,
+}
+
+impl Render for FieldView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Field);
+        let multiline = self.behavior.submit.is_some();
+        let height = if multiline {
+            multiline::height(&self.value)
+        } else {
+            crate::theme::unit(16.)
+        };
+        let frame = div().relative().w_full().h(height).overflow_hidden();
+        let Some(focus) = self.focus.upgrade() else {
+            return frame;
+        };
+        let focused = focus.is_focused(window);
+        let field = Field {
+            focus,
+            editor: self.editor.clone(),
+            behavior: self.behavior.clone(),
+            view: cx.entity_id(),
+        };
+        let paint_editor = self.editor.clone();
+        let drawn = self.layout.clone();
+        let placeholder = self.placeholder.to_string();
+        let text = canvas(
+            move |bounds, window, _| {
+                let layout = Rc::new(FieldLayout::shape(
+                    &mut paint_editor.borrow_mut(),
+                    placeholder,
+                    focused,
+                    bounds,
+                    window,
+                    multiline,
+                ));
+                *drawn.borrow_mut() = Some(layout.clone());
+                layout
+            },
+            move |_, layout, window, cx| {
+                layout.paint(&field.editor.borrow(), focused, window, cx);
+                if focused {
+                    window.handle_input(
+                        &field.focus,
+                        native::NativeInput {
+                            field: field.clone(),
+                            layout: layout.clone(),
+                        },
+                        cx,
+                    );
+                    let selection = field.editor.borrow().selection;
+                    let bounds = selection
+                        .range()
+                        .is_empty()
+                        .then(|| layout.caret_bounds(selection.head));
+                    let handle = field.focus.downgrade();
+                    Caret::of(window, cx).update(cx, |caret, cx| {
+                        caret.place(handle, bounds, window, cx);
+                    });
+                }
+                track_drag(field, layout, window);
+            },
         )
+        .size_full();
+        frame.child(text)
+    }
 }
 
 enum FieldLayout {
@@ -624,10 +683,10 @@ impl FieldLayout {
         }
     }
 
-    fn paint_caret(&self, selection: Selection, window: &mut Window) {
+    fn caret_bounds(&self, head: usize) -> Bounds<Pixels> {
         match self {
-            Self::Single(line) => line.paint_caret(selection, window),
-            Self::Multiple(lines) => lines.paint_caret(selection, window),
+            Self::Single(line) => line.caret_bounds(head),
+            Self::Multiple(lines) => lines.caret_bounds(head),
         }
     }
 }
@@ -764,14 +823,12 @@ impl SingleLine {
         }
     }
 
-    fn paint_caret(&self, selection: Selection, window: &mut Window) {
-        if selection.anchor == selection.head {
-            let mut caret = self.range_bounds(selection.range());
-            caret.origin.y += px(1.0);
-            caret.size.width = px(1.0);
-            caret.size.height -= px(1.0) * 2.;
-            window.paint_quad(fill(caret, colors::TEXT.to_hsla()));
-        }
+    fn caret_bounds(&self, head: usize) -> Bounds<Pixels> {
+        let mut caret = self.range_bounds(head..head);
+        caret.origin.y += px(1.0);
+        caret.size.width = px(1.0);
+        caret.size.height -= px(1.0) * 2.;
+        caret
     }
 }
 
@@ -782,7 +839,7 @@ fn track_drag(field: Field, layout: Rc<FieldLayout>, window: &mut Window) {
             release.borrow_mut().dragging = false;
         }
     });
-    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
         if phase != DispatchPhase::Capture || !field.focus.is_focused(window) {
             return;
         }
@@ -800,7 +857,7 @@ fn track_drag(field: Field, layout: Rc<FieldLayout>, window: &mut Window) {
             if head != editor.selection.head {
                 editor.selection.head = head;
                 drop(editor);
-                field.selection_changed(window);
+                field.selection_changed(window, cx);
             }
         }
     });
@@ -909,5 +966,62 @@ mod tests {
     #[test]
     fn key_without_a_character_is_a_shortcut() {
         assert!(!is_text_keystroke(&key("down", None, Modifiers::default())));
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use gpui::{
+        Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+        TestAppContext, Window, div,
+    };
+
+    /// A field below a key handler that counts the keys that the field lets pass.
+    struct Host {
+        focus: FocusHandle,
+        passed: Rc<Cell<usize>>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let passed = Rc::clone(&self.passed);
+            div()
+                .on_key_down(move |_, _, _| passed.set(passed.get() + 1))
+                .child(super::text_field(
+                    div().id("field").track_focus(&self.focus),
+                    "text",
+                    "",
+                    &self.focus,
+                    |_, _, _| {},
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn copy_and_cut_without_a_selection_pass_on(app: &mut TestAppContext) {
+        let passed = Rc::new(Cell::new(0));
+        let count = Rc::clone(&passed);
+        let (host, mut view) = app.add_window_view(|_, cx| Host {
+            focus: cx.focus_handle(),
+            passed: count,
+        });
+        view.update(|window, cx| {
+            let focus = host.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        });
+        view.run_until_parked();
+        let (select_all, copy, cut) = if cfg!(target_os = "macos") {
+            ("cmd-a", "cmd-c", "cmd-x")
+        } else {
+            ("ctrl-a", "ctrl-c", "ctrl-x")
+        };
+        view.simulate_keystrokes(copy);
+        view.simulate_keystrokes(cut);
+        assert_eq!(passed.get(), 2);
+        view.simulate_keystrokes(select_all);
+        view.simulate_keystrokes(copy);
+        assert_eq!(passed.get(), 2, "a copied selection ends the key");
     }
 }

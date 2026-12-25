@@ -73,16 +73,6 @@ pub(crate) struct SlidingHighlight {
 }
 
 impl SlidingHighlight {
-    /// Creates a settled highlight on `index`.
-    #[must_use]
-    pub(crate) fn new<const N: usize>(
-        widths: &[f32; N],
-        index: usize,
-        reduce_motion: bool,
-    ) -> Self {
-        Self::new_at(widths, index, reduce_motion, Instant::now())
-    }
-
     /// Creates a settled highlight on `index` on the supplied animation clock.
     #[must_use]
     pub(crate) fn new_at<const N: usize>(
@@ -230,10 +220,11 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn sliding_highlight_tweens_left_and_width_between_segments() {
         let t0 = Instant::now();
         let widths = [80.0, 120.0];
-        let mut highlight = SlidingHighlight::new(&widths, 0, false);
+        let mut highlight = SlidingHighlight::new_at(&widths, 0, false, t0);
         highlight.retarget_at(&widths, 1, t0);
 
         assert!(highlight.active_at(t0));
@@ -247,10 +238,11 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn sliding_highlight_reduce_motion_jumps_to_the_target() {
         let t0 = Instant::now();
         let widths = [80.0, 120.0];
-        let mut highlight = SlidingHighlight::new(&widths, 0, true);
+        let mut highlight = SlidingHighlight::new_at(&widths, 0, true, t0);
         highlight.retarget_at(&widths, 1, t0);
 
         assert!(!highlight.active_at(t0));
@@ -258,10 +250,11 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn sliding_highlight_reduce_motion_mid_flight_jumps_to_the_target() {
         let t0 = Instant::now();
         let widths = [80.0, 120.0];
-        let mut highlight = SlidingHighlight::new(&widths, 0, false);
+        let mut highlight = SlidingHighlight::new_at(&widths, 0, false, t0);
         highlight.retarget_at(&widths, 1, t0);
         assert!(highlight.active_at(t0));
 
@@ -272,6 +265,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn stacked_bar_tweens_each_segment_and_shrinks_to_zero() {
         let t0 = Instant::now();
         let mut bar = StackedBar::<4>::new(false);
@@ -298,6 +292,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn stacked_bar_mid_tween_retarget_keeps_one_timeline() {
         let t0 = Instant::now();
         let mut bar = StackedBar::<4>::new(false);
@@ -322,6 +317,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn stacked_bar_reduce_motion_jumps_to_the_target() {
         let t0 = Instant::now();
         let mut bar = StackedBar::<4>::new(true);
@@ -336,6 +332,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn stacked_bar_reduce_motion_mid_flight_jumps_to_the_target() {
         let t0 = Instant::now();
         let mut bar = StackedBar::<4>::new(false);

@@ -6,11 +6,79 @@ use anyhow::{Context, Result, bail, ensure};
 use tokio_util::sync::CancellationToken;
 use zaino_protocol::WorkspaceDto;
 
-use super::{WORKSPACE_GIT_TIMEOUT, WorkspaceManager, now_epoch_ms};
+#[cfg(not(test))]
+use super::WORKSPACE_GIT_TIMEOUT;
+use super::{WorkspaceManager, now_epoch_ms};
+#[cfg(test)]
+use crate::test_support::WATCHDOG;
+/// Unit tests run beside the full suite; the shipped Daemon keeps its 10 s limit.
+#[cfg(test)]
+const WORKSPACE_GIT_TIMEOUT: std::time::Duration = WATCHDOG;
 use crate::git::{
     GitOutput, IsolatedCheckout, WorkspaceGitAccess, run_workspace_git_raw, with_git_cancellation,
 };
+use crate::paths::paths_lexically_equal;
 use crate::programs::ProgramTable;
+
+/// Windows reports access denied (5), sharing violation (32) and lock violation (33)
+/// when a short-lived process (such as a background Git probe or antivirus scan) holds
+/// a handle or working directory inside the folder being renamed.
+#[cfg(any(windows, test))]
+const RENAME_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(any(windows, test))]
+const RENAME_RETRY_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+#[cfg(any(windows, test))]
+const RENAME_RETRY_MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[cfg(any(windows, test))]
+fn is_transient_directory_rename_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(any(windows, test))]
+fn retry_directory_rename<F, S>(mut rename: F, mut sleep: S) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+    S: FnMut(std::time::Duration),
+{
+    let mut remaining = RENAME_RETRY_BUDGET;
+    let mut delay = RENAME_RETRY_INITIAL_DELAY;
+    loop {
+        match rename() {
+            Ok(()) => return Ok(()),
+            Err(error) if !is_transient_directory_rename_error(&error) || remaining.is_zero() => {
+                return Err(error);
+            }
+            Err(_) => {
+                let wait = delay.min(remaining);
+                sleep(wait);
+                remaining = remaining.saturating_sub(wait);
+                delay = (delay * 2).min(RENAME_RETRY_MAX_DELAY);
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Worktree archive stages and restores the checkout directory with a folder rename"
+)]
+fn rename_directory(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        retry_directory_rename(|| fs::rename(from, to), std::thread::sleep)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
+/// A managed worktree is `<root>/worktree-*/checkout`. The Daemon owns the
+/// `worktree-*` slot and renames the checkout inside it before it deletes it.
+const SLOT_PREFIX: &str = "worktree-";
+const CHECKOUT_DIR: &str = "checkout";
+const REMOVING_DIR: &str = "removing";
 
 impl WorkspaceManager {
     /// Every MCP checkout is a worktree of its creator's repository, including
@@ -99,9 +167,9 @@ impl WorkspaceManager {
         fs::create_dir_all(root).context("create Workspace root")?;
         let root = dunce::canonicalize(root).context("resolve Workspace root")?;
         let slot = tempfile::Builder::new()
-            .prefix("worktree-")
+            .prefix(SLOT_PREFIX)
             .tempdir_in(root)?;
-        let path = slot.path().join("checkout");
+        let path = slot.path().join(CHECKOUT_DIR);
         let path_str = path.to_str().context("Workspace path is not UTF-8")?;
 
         // After the cancellation check, let Git and registry publication finish together.
@@ -149,6 +217,8 @@ impl WorkspaceManager {
                 name: branch.to_owned(),
                 branch: Some(branch.to_owned()),
                 created_at_ms: now_epoch_ms(),
+                managed_worktree: true,
+                missing: false,
             };
             updated.by_path.insert(path.clone(), id.clone());
             updated.managed_worktrees.insert(id.clone(), common.clone());
@@ -211,61 +281,82 @@ impl WorkspaceManager {
         force: bool,
     ) -> Result<()> {
         let (path, common) = self.managed_worktree(id)?;
-        if path.try_exists()? {
-            ensure!(
-                dunce::canonicalize(&path)? == path
-                    && fs::symlink_metadata(path.join(".git"))
-                        .is_ok_and(|metadata| metadata.is_file()),
-                "managed worktree path has changed"
-            );
-            let top = git(programs, &path, &["rev-parse", "--show-toplevel"])?;
-            ensure!(
-                dunce::canonicalize(top.stdout_lossy().trim_end_matches(['\r', '\n']))? == path
-                    && common_dir(programs, &path)? == common,
-                "managed worktree path has changed"
-            );
-            if !force {
-                with_isolated_checkout(programs, &path, &common, |repo| {
-                    // Recursive status loads each submodule's own config.
-                    let entries = repo.run(
-                        programs,
-                        &["ls-files", "--stage", "-z"],
-                        WorkspaceGitAccess::ReadOnly,
-                    )?;
-                    ensure!(
-                        !entries
+        self.restore_interrupted_removal(programs, id, &path, &common)?;
+        if !path.try_exists()? {
+            ensure!(is_missing(&path), "managed worktree path has changed");
+            return Ok(());
+        }
+        // Equal only when no part of the path is a link or a junction.
+        ensure!(
+            dunce::canonicalize(&path)? == path,
+            "managed worktree path has changed"
+        );
+        match fs::symlink_metadata(path.join(".git")) {
+            Ok(metadata) if metadata.is_file() => {
+                let top = git(programs, &path, &["rev-parse", "--show-toplevel"])?;
+                ensure!(
+                    dunce::canonicalize(top.stdout_lossy().trim_end_matches(['\r', '\n']))? == path
+                        && common_dir(programs, &path)? == common,
+                    "managed worktree path has changed"
+                );
+                ensure_no_nested_worktree(programs, &common, &path, false)?;
+                if !force {
+                    with_isolated_checkout(programs, &path, &common, |repo| {
+                        let entries = repo.run(
+                            programs,
+                            &["ls-files", "--stage", "-z"],
+                            WorkspaceGitAccess::ReadOnly,
+                        )?;
+                        let submodules = entries
                             .stdout
                             .split(|byte| *byte == 0)
-                            .any(|entry| entry.starts_with(b"160000 ")),
-                        "worktree contains submodules; confirmation required"
-                    );
-                    let status = repo.run(
-                        programs,
-                        &[
-                            "status",
-                            "--porcelain=v1",
-                            "--untracked-files=all",
-                            "--ignore-submodules=dirty",
-                        ],
-                        WorkspaceGitAccess::ReadOnly,
-                    )?;
-                    ensure!(
-                        status.stdout.is_empty(),
-                        "worktree has uncommitted changes; confirmation required"
-                    );
-                    Ok(())
-                })?;
+                            .any(|entry| entry.starts_with(b"160000 "));
+                        // Recursive status loads each submodule's own config, so
+                        // `--ignore-submodules=dirty` keeps it out of the submodules.
+                        let status = repo.run(
+                            programs,
+                            &[
+                                "status",
+                                "--porcelain=v1",
+                                "--untracked-files=all",
+                                "--ignore-submodules=dirty",
+                            ],
+                            WorkspaceGitAccess::ReadOnly,
+                        )?;
+                        let dirty = !status.stdout.is_empty();
+                        // One refusal names every reason: a confirmed archive skips both checks.
+                        match (submodules, dirty) {
+                            (false, false) => Ok(()),
+                            (false, true) => {
+                                bail!("worktree has uncommitted changes; confirmation required")
+                            }
+                            (true, false) => {
+                                bail!("worktree contains submodules; confirmation required")
+                            }
+                            (true, true) => bail!(
+                                "worktree contains submodules and has uncommitted changes; confirmation required"
+                            ),
+                        }
+                    })?;
+                }
             }
-        } else {
-            ensure!(
-                fs::symlink_metadata(&path)
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
-                "managed worktree path has changed"
-            );
+            // `git worktree remove` stopped part way, for example on an open file.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ensure!(in_daemon_slot(&path), "managed worktree path has changed");
+                ensure_no_nested_worktree(programs, &common, &path, true)?;
+                ensure!(
+                    force,
+                    "worktree Git data is missing and Zaino cannot check for uncommitted changes; confirmation required"
+                );
+            }
+            _ => bail!("managed worktree path has changed"),
         }
         Ok(())
     }
 
+    /// Removes the checkout in steps that a later call can continue: record the
+    /// removal, rename the checkout, drop the Git entry, delete the files. No file
+    /// is deleted while Git still lists the worktree.
     pub(crate) fn remove_worktree(
         &self,
         programs: &ProgramTable,
@@ -275,24 +366,87 @@ impl WorkspaceManager {
         self.check_archive(programs, id, force)?;
         let (path, common) = self.managed_worktree(id)?;
         let path_str = path.to_str().context("Workspace path is not UTF-8")?;
+        let staged = path.with_file_name(REMOVING_DIR);
+        if path.try_exists()? {
+            // Files that an earlier removal left behind.
+            if self.removal_started(id)? && !is_missing(&staged) {
+                delete_staged(&staged)?;
+            }
+            // Git checks the lock only after the rename, so look before it.
+            ensure!(
+                !list_worktrees(programs, &common)?
+                    .iter()
+                    .any(|entry| entry.locked && is_same_folder(&entry.path, &path)),
+                "worktree is locked; nothing was deleted and {path_str} is still on disk"
+            );
+            ensure!(
+                in_daemon_slot(&path) && is_missing(&staged),
+                "managed worktree path has changed"
+            );
+            self.record_removal(id, true)?;
+            // Windows refuses this while a program has a file in the folder open.
+            // Retry briefly so transient handles (such as background Git probes or AV
+            // scans) clear without failing the archive, while a held file still refuses.
+            if let Err(error) = rename_directory(&path, &staged) {
+                self.record_removal(id, false)?;
+                return Err(error).with_context(|| {
+                    format!(
+                        "Nothing was deleted; the worktree is still on disk at {path_str}. Close each program that uses it and try again"
+                    )
+                });
+            }
+        }
+
         // check_archive just checked cleanliness unless the caller confirmed
-        // removal. Git's own second status would reload untrusted filters.
-        // A single --force still respects a locked worktree.
+        // removal. A single --force still respects a locked worktree.
         let args = ["worktree", "remove", "--force", "--", path_str];
         if let Err(error) = git_mutating(programs, &common, &args) {
-            // A previous attempt can have removed the worktree before registry publication failed.
-            let output = git(
-                programs,
-                &common,
-                &["worktree", "list", "--porcelain", "-z"],
-            )?;
-            let listed = output.stdout_lossy().split('\0').any(|line| {
-                line.strip_prefix("worktree ")
-                    .is_some_and(|entry| Path::new(entry) == path)
-            });
-            if listed || path.try_exists()? {
-                return Err(error);
+            // Rename back first so direct symlinks and junctions in Git's list
+            // resolve to `checkout` before checking folder identity.
+            let mut restored = false;
+            if !is_missing(&staged) && is_missing(&path) {
+                ensure!(
+                    in_daemon_slot(&path) && dunce::canonicalize(&staged)? == staged,
+                    "managed worktree path has changed"
+                );
+                rename_directory(&staged, &path).with_context(|| {
+                    format!(
+                        "{error:#}; nothing was deleted, the files are in {}",
+                        staged.display()
+                    )
+                })?;
+                restored = true;
             }
+            // A previous attempt can have removed the Git entry already.
+            let listed = list_worktrees(programs, &common).map(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| is_same_folder(&entry.path, &path))
+            });
+            if !matches!(listed, Ok(false)) {
+                if restored {
+                    self.record_removal(id, false)?;
+                }
+                return Err(error.context(format!(
+                    "Nothing was deleted; the worktree is still on disk at {path_str}"
+                )));
+            }
+            if restored {
+                ensure!(
+                    in_daemon_slot(&path)
+                        && dunce::canonicalize(&path)? == path
+                        && is_missing(&staged),
+                    "managed worktree path has changed"
+                );
+                rename_directory(&path, &staged).with_context(|| {
+                    format!(
+                        "{error:#}; Git no longer lists the worktree, the files are in {path_str}"
+                    )
+                })?;
+            }
+        }
+        if self.removal_started(id)? && !is_missing(&staged) {
+            delete_staged(&staged)?;
         }
 
         let mut registry = self
@@ -304,6 +458,7 @@ impl WorkspaceManager {
         updated.managed_worktrees.remove(id);
         updated.common_dirs.remove(id);
         updated.github_remotes.remove(id);
+        updated.removing_worktrees.remove(id);
         updated.by_id.remove(id);
         self.persist(&updated)?;
         *registry = updated;
@@ -315,6 +470,71 @@ impl WorkspaceManager {
         {
             tracing::debug!(?error, "could not remove empty worktree slot");
         }
+        Ok(())
+    }
+
+    /// After a stop between the rename and the Git step, no file is deleted yet.
+    /// Put the checkout back, so that every check of the archive applies again.
+    fn restore_interrupted_removal(
+        &self,
+        programs: &ProgramTable,
+        id: &str,
+        path: &Path,
+        common: &Path,
+    ) -> Result<()> {
+        let staged = path.with_file_name(REMOVING_DIR);
+        if !self.removal_started(id)? || is_missing(&staged) {
+            return Ok(());
+        }
+        ensure!(
+            in_daemon_slot(path) && dunce::canonicalize(&staged)? == staged,
+            "managed worktree path has changed"
+        );
+        if !is_missing(path) {
+            let listed = list_worktrees(programs, common)?.iter().any(|entry| {
+                is_same_folder(&entry.path, path) || is_same_folder(&entry.path, &staged)
+            });
+            ensure!(
+                !listed,
+                "both {} and {} exist; nothing was deleted. Move one of them away",
+                path.display(),
+                staged.display()
+            );
+            return Ok(());
+        }
+        // Rename back first so direct symlinks and junctions in Git's list
+        // resolve to `checkout` before checking folder identity.
+        rename_directory(&staged, path).context("restore the worktree")?;
+        let listed = list_worktrees(programs, common)?
+            .iter()
+            .any(|entry| is_same_folder(&entry.path, path));
+        if !listed {
+            rename_directory(path, &staged).context("stage the worktree for deletion")?;
+        }
+        Ok(())
+    }
+
+    fn removal_started(&self, id: &str) -> Result<bool> {
+        let registry = self
+            .inner
+            .lock()
+            .map_err(|_| super::WorkspaceError::LockPoisoned)?;
+        Ok(registry.removing_worktrees.contains(id))
+    }
+
+    fn record_removal(&self, id: &str, started: bool) -> Result<()> {
+        let mut registry = self
+            .inner
+            .lock()
+            .map_err(|_| super::WorkspaceError::LockPoisoned)?;
+        let mut updated = registry.clone();
+        if started {
+            updated.removing_worktrees.insert(id.to_owned());
+        } else {
+            updated.removing_worktrees.remove(id);
+        }
+        self.persist(&updated)?;
+        *registry = updated;
         Ok(())
     }
 
@@ -349,6 +569,102 @@ impl WorkspaceManager {
             .context("workspace is not a Daemon-managed worktree")?;
         Ok((PathBuf::from(&workspace.path), common.clone()))
     }
+}
+
+fn is_missing(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn in_daemon_slot(path: &Path) -> bool {
+    path.file_name() == Some(OsStr::new(CHECKOUT_DIR))
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(OsStr::to_str)
+            .is_some_and(|slot| slot.starts_with(SLOT_PREFIX))
+}
+
+/// `std` removes a link or a junction itself and never follows it.
+fn delete_staged(staged: &Path) -> Result<()> {
+    ensure!(
+        dunce::canonicalize(staged)? == staged,
+        "managed worktree path has changed"
+    );
+    fs::remove_dir_all(staged).with_context(|| {
+        format!(
+            "Git no longer lists the worktree; the files that are not deleted are still on disk in {}",
+            staged.display()
+        )
+    })
+}
+
+struct ListedWorktree {
+    path: PathBuf,
+    locked: bool,
+}
+
+/// The worktrees that the pinned repository lists, also those that are missing.
+fn list_worktrees(programs: &ProgramTable, common: &Path) -> Result<Vec<ListedWorktree>> {
+    // Git would search the parent folders if the pinned directory were no repository.
+    ensure!(
+        common_dir(programs, common)? == common,
+        "Workspace repository changed"
+    );
+    let output = git(programs, common, &["worktree", "list", "--porcelain", "-z"])?;
+    let mut entries: Vec<ListedWorktree> = Vec::new();
+    for line in output.stdout_lossy().split('\0') {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            entries.push(ListedWorktree {
+                path: PathBuf::from(path),
+                locked: false,
+            });
+        } else if (line == "locked" || line.starts_with("locked "))
+            && let Some(entry) = entries.last_mut()
+        {
+            entry.locked = true;
+        }
+    }
+    Ok(entries)
+}
+
+fn ensure_no_nested_worktree(
+    programs: &ProgramTable,
+    common: &Path,
+    path: &Path,
+    refuse_alias: bool,
+) -> Result<()> {
+    let blocked = list_worktrees(programs, common)?.iter().any(|entry| {
+        let nested = !is_same_folder(&entry.path, path)
+            && (entry.path.starts_with(path)
+                || entry
+                    .path
+                    .ancestors()
+                    .skip(1)
+                    .any(|ancestor| is_same_folder(ancestor, path)));
+        let alias = refuse_alias
+            && !paths_lexically_equal(&entry.path, path)
+            && is_same_folder(&entry.path, path);
+        nested || alias
+    });
+    if refuse_alias {
+        ensure!(
+            !blocked,
+            "Git lists another worktree in {} or lists it at another path; nothing was deleted",
+            path.display()
+        );
+    } else {
+        ensure!(
+            !blocked,
+            "Git lists another worktree in {}; nothing was deleted",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn is_same_folder(listed: &Path, checkout: &Path) -> bool {
+    paths_lexically_equal(listed, checkout)
+        || same_file::is_same_file(listed, checkout).unwrap_or(false)
 }
 
 pub(super) struct VerifiedGitCheckout {
@@ -1278,5 +1594,231 @@ mod tests {
         assert!(!git_log.exists(), "foreign workspace must not spawn git");
         assert_eq!(unknown_err.to_string(), foreign_err.to_string());
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Test simulates an interrupted worktree archive"
+    )]
+    fn remove_worktree_and_restore_match_git_entry_by_folder_identity() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let programs = ProgramTable::default();
+        let repo = tmp.path().join("repo");
+        init_repo(&programs, &repo)?;
+
+        let manager = WorkspaceManager::load_or_new(tmp.path())?;
+        let source = manager.add(&programs, repo.to_str().context("repo utf8")?, None)?;
+        let trees = tmp.path().join("trees");
+        let ws = manager.create_worktree(
+            &trees,
+            &programs,
+            &source.id,
+            "aliased-wt",
+            true,
+            &CancellationToken::new(),
+        )?;
+        let path = PathBuf::from(&ws.path);
+        let staged = path.with_file_name(REMOVING_DIR);
+        let keep = path.join("keep.txt");
+        fs::write(&keep, "do not delete")?;
+
+        // Point Git's worktree admin entry at a symlink alias of `trees`.
+        let alias = tmp.path().join("trees-alias");
+        std::os::unix::fs::symlink(&trees, &alias)?;
+        let slot_name = path
+            .parent()
+            .and_then(Path::file_name)
+            .context("slot name")?;
+        let aliased_checkout = alias.join(slot_name).join(CHECKOUT_DIR);
+        let worktrees_dir = repo.join(".git/worktrees");
+        let mut updated_admin = false;
+        for entry in fs::read_dir(&worktrees_dir)? {
+            let entry_path = entry?.path();
+            let gitdir_file = entry_path.join("gitdir");
+            if gitdir_file.is_file() {
+                fs::write(
+                    &gitdir_file,
+                    format!("{}/.git\n", aliased_checkout.display()),
+                )?;
+                updated_admin = true;
+            }
+        }
+        assert!(updated_admin, "expected a worktree admin entry");
+        let common = common_dir(&programs, &repo)?;
+        assert_eq!(list_worktrees(&programs, &common)?.len(), 2);
+
+        // Wrapper that fails `git worktree remove` while leaving the entry in Git.
+        let wrapper = tmp.path().join("git-fail-remove.sh");
+        fs::write(
+            &wrapper,
+            "#!/bin/sh\ncase \" $* \" in\n  *\" worktree remove \"*)\n    echo 'simulated remove failure' >&2\n    exit 1\n    ;;\nesac\nexec git \"$@\"\n",
+        )?;
+        let mut perms = fs::metadata(&wrapper)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&wrapper, perms)?;
+        let daemon_toml = tmp.path().join("daemon.toml");
+        fs::write(
+            &daemon_toml,
+            format!("[programs.git]\ncommand = '{}'\n", wrapper.display()),
+        )?;
+        let failing_programs = ProgramTable::from_settings_file(&daemon_toml)?;
+
+        // Case 1: remove_worktree fails `git worktree remove` (alias spelling) and must not delete.
+        let err = manager
+            .remove_worktree(&failing_programs, &ws.id, true)
+            .expect_err("must not delete while Git still lists the worktree");
+        assert!(err.to_string().contains("Nothing was deleted"), "{err:#}");
+        assert!(keep.is_file(), "checkout files must stay on disk");
+        assert!(is_missing(&staged), "staged folder must be moved back");
+        assert_eq!(list_worktrees(&programs, &common)?.len(), 2);
+
+        // Case 2: interrupted removal (renamed to `removing`) must restore the checkout.
+        manager.record_removal(&ws.id, true)?;
+        fs::rename(&path, &staged)?;
+        manager.check_archive(&programs, &ws.id, true)?;
+        assert!(keep.is_file(), "restored checkout files must stay on disk");
+        assert!(is_missing(&staged), "staged folder must be moved back");
+        assert_eq!(list_worktrees(&programs, &common)?.len(), 2);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Test simulates an interrupted worktree archive"
+    )]
+    fn remove_worktree_and_restore_preserve_direct_symlink_checkout() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let programs = ProgramTable::default();
+        let repo = tmp.path().join("repo");
+        init_repo(&programs, &repo)?;
+
+        let manager = WorkspaceManager::load_or_new(tmp.path())?;
+        let source = manager.add(&programs, repo.to_str().context("repo utf8")?, None)?;
+        let trees = tmp.path().join("trees");
+        let ws = manager.create_worktree(
+            &trees,
+            &programs,
+            &source.id,
+            "direct-link-wt",
+            true,
+            &CancellationToken::new(),
+        )?;
+        let path = PathBuf::from(&ws.path);
+        let staged = path.with_file_name(REMOVING_DIR);
+        let keep = path.join("keep.txt");
+        fs::write(&keep, "do not delete")?;
+
+        // Point Git's worktree admin entry at a symlink pointing directly at `<slot>/checkout`.
+        let direct_link = tmp.path().join("direct-checkout-link");
+        std::os::unix::fs::symlink(&path, &direct_link)?;
+        let worktrees_dir = repo.join(".git/worktrees");
+        let mut updated_admin = false;
+        for entry in fs::read_dir(&worktrees_dir)? {
+            let entry_path = entry?.path();
+            let gitdir_file = entry_path.join("gitdir");
+            if gitdir_file.is_file() {
+                fs::write(&gitdir_file, format!("{}/.git\n", direct_link.display()))?;
+                updated_admin = true;
+            }
+        }
+        assert!(updated_admin, "expected a worktree admin entry");
+        let common = common_dir(&programs, &repo)?;
+        assert_eq!(list_worktrees(&programs, &common)?.len(), 2);
+
+        // Wrapper that fails `git worktree remove` while leaving the entry in Git.
+        let wrapper = tmp.path().join("git-fail-remove.sh");
+        fs::write(
+            &wrapper,
+            "#!/bin/sh\ncase \" $* \" in\n  *\" worktree remove \"*)\n    echo 'simulated remove failure' >&2\n    exit 1\n    ;;\nesac\nexec git \"$@\"\n",
+        )?;
+        let mut perms = fs::metadata(&wrapper)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&wrapper, perms)?;
+        let daemon_toml = tmp.path().join("daemon.toml");
+        fs::write(
+            &daemon_toml,
+            format!("[programs.git]\ncommand = '{}'\n", wrapper.display()),
+        )?;
+        let failing_programs = ProgramTable::from_settings_file(&daemon_toml)?;
+
+        // Case 1: remove_worktree fails `git worktree remove` (direct symlink) and must not delete.
+        let err = manager
+            .remove_worktree(&failing_programs, &ws.id, true)
+            .expect_err("must not delete while Git still lists the worktree");
+        assert!(err.to_string().contains("Nothing was deleted"), "{err:#}");
+        assert!(keep.is_file(), "checkout files must stay on disk");
+        assert!(is_missing(&staged), "staged folder must be moved back");
+        assert_eq!(list_worktrees(&programs, &common)?.len(), 2);
+
+        // Case 2: interrupted removal (renamed to `removing`) must restore the checkout.
+        manager.record_removal(&ws.id, true)?;
+        fs::rename(&path, &staged)?;
+        manager.check_archive(&programs, &ws.id, true)?;
+        assert!(keep.is_file(), "restored checkout files must stay on disk");
+        assert!(is_missing(&staged), "staged folder must be moved back");
+        assert_eq!(list_worktrees(&programs, &common)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn retry_directory_rename_succeeds_after_transient_windows_errors() -> Result<()> {
+        let mut errors = vec![Some(5), Some(32), Some(33), None].into_iter();
+        let mut sleeps = Vec::new();
+        retry_directory_rename(
+            || match errors.next().flatten() {
+                Some(code) => Err(std::io::Error::from_raw_os_error(code)),
+                None => Ok(()),
+            },
+            |duration| sleeps.push(duration),
+        )?;
+        assert_eq!(
+            sleeps,
+            vec![
+                std::time::Duration::from_millis(10),
+                std::time::Duration::from_millis(20),
+                std::time::Duration::from_millis(40),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retry_directory_rename_stops_on_non_transient_error() {
+        let mut attempts = 0;
+        let mut sleeps = 0;
+        let error = retry_directory_rename(
+            || {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(2))
+            },
+            |_| sleeps += 1,
+        )
+        .expect_err("non-transient error must fail immediately");
+        assert_eq!(attempts, 1);
+        assert_eq!(sleeps, 0);
+        assert_eq!(error.raw_os_error(), Some(2));
+    }
+
+    #[test]
+    fn retry_directory_rename_exhausts_budget_and_returns_last_error() {
+        let mut sleeps = Vec::new();
+        let error = retry_directory_rename(
+            || Err(std::io::Error::from_raw_os_error(5)),
+            |duration| sleeps.push(duration),
+        )
+        .expect_err("persistent error must fail once budget expires");
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert_eq!(
+            sleeps.into_iter().sum::<std::time::Duration>(),
+            RENAME_RETRY_BUDGET
+        );
     }
 }

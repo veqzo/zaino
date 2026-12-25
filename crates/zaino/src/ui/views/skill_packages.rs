@@ -1,5 +1,6 @@
 //! Skill packages page and Add package dialog (`DESIGN.md` §15.2).
 
+use gpui::EntityId;
 use gpui::{
     Context, Div, FocusHandle, InteractiveElement as _, KeyDownEvent, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div,
@@ -10,10 +11,11 @@ use crate::model::packages::{
     AddDialogPhase, ConflictState, PackageBusy, PackageCard, PackageSkillRow,
     SkillPackagesViewModel, UpdateState, short_commit,
 };
-use crate::theme::{colors, layout, unit};
+use crate::theme::{colors, layout, tabular_figures, unit};
 use crate::ui::KeyboardControl as _;
 use crate::ui::components::{Button, Dialog, button, surface};
-use crate::ui::shell::ZainoShell;
+use crate::ui::shell::SkillPackagesPage;
+use crate::ui::shell::packages::PackagesEvent;
 use crate::ui::text_input::text_field;
 
 const COLUMN_MAX_WIDTH: f32 = 900.0;
@@ -40,12 +42,17 @@ pub(crate) struct SkillPackagesFocus {
 
 impl SkillPackagesFocus {
     /// Allocates focus handles for the Add package dialog.
-    pub(crate) fn new(cx: &mut Context<ZainoShell>) -> Self {
+    pub(crate) fn new(cx: &mut Context<SkillPackagesPage>) -> Self {
         Self {
             dialog_repo: cx.focus_handle().tab_stop(true),
             footer_last: cx.focus_handle().tab_stop(true),
             dialog_ref: cx.focus_handle().tab_stop(true),
         }
+    }
+
+    /// One of the text fields has the focus.
+    pub(crate) fn in_field(&self, window: &Window) -> bool {
+        self.dialog_repo.is_focused(window) || self.dialog_ref.is_focused(window)
     }
 }
 
@@ -54,7 +61,7 @@ pub(crate) fn render_skill_packages_page(
     view_model: &SkillPackagesViewModel,
     fonts: &FontFamilies,
     window: &mut Window,
-    cx: &mut Context<ZainoShell>,
+    cx: &mut Context<SkillPackagesPage>,
 ) -> Div {
     let add_button = button(("packages-add", 0usize), Button::Primary, true, window, cx)
         .debug_selector(|| "packages-add".into())
@@ -127,7 +134,7 @@ pub(crate) fn render_skill_packages_page(
         ))
 }
 
-fn render_empty_state(window: &mut Window, cx: &mut Context<ZainoShell>) -> Div {
+fn render_empty_state(window: &mut Window, cx: &mut Context<SkillPackagesPage>) -> Div {
     div()
         .debug_selector(|| "packages-empty".into())
         .h(unit(280.0))
@@ -161,7 +168,7 @@ fn render_package_card(
     index: usize,
     fonts: &FontFamilies,
     window: &mut Window,
-    cx: &mut Context<ZainoShell>,
+    cx: &mut Context<SkillPackagesPage>,
 ) -> Div {
     let selector = format!("packages-card-{index}");
     let mut container = surface()
@@ -192,7 +199,7 @@ fn render_package_head(
     index: usize,
     fonts: &FontFamilies,
     window: &mut Window,
-    cx: &mut Context<ZainoShell>,
+    cx: &mut Context<SkillPackagesPage>,
 ) -> Div {
     let update_name = card.name.clone();
     let remove_name = card.name.clone();
@@ -314,7 +321,7 @@ fn render_skill_row(
     card_index: usize,
     skill_index: usize,
     fonts: &FontFamilies,
-    cx: &mut Context<ZainoShell>,
+    cx: &mut Context<SkillPackagesPage>,
 ) -> impl gpui::IntoElement {
     let store_path = skill.store_path.clone();
     let token_label = skill
@@ -359,8 +366,8 @@ fn render_skill_row(
         .cursor_pointer()
         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
         .keyboard_control()
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.packages_open_skill(&store_path, cx);
+        .on_click(cx.listener(move |_, _, _, cx| {
+            cx.emit(PackagesEvent::OpenSkill(store_path.clone()));
         }))
         .child(
             div()
@@ -391,7 +398,7 @@ fn render_conflict_card(
     index: usize,
     fonts: &FontFamilies,
     window: &mut Window,
-    cx: &mut Context<ZainoShell>,
+    cx: &mut Context<SkillPackagesPage>,
 ) -> Div {
     let file_count = conflict.files.len();
     let noun = if file_count == 1 { "file" } else { "files" };
@@ -492,8 +499,9 @@ pub(crate) fn render_add_dialog(
     view_model: &SkillPackagesViewModel,
     fonts: &FontFamilies,
     focus: &SkillPackagesFocus,
+    view_id: EntityId,
     window: &mut Window,
-    cx: &mut Context<ZainoShell>,
+    cx: &mut Context<SkillPackagesPage>,
 ) -> Option<Dialog> {
     let dialog = view_model.add_dialog.as_ref()?;
 
@@ -515,6 +523,7 @@ pub(crate) fn render_add_dialog(
             &dialog.repo,
             DialogField::Repo,
             &focus.dialog_repo,
+            view_id,
             window,
             fonts,
             cx,
@@ -525,6 +534,7 @@ pub(crate) fn render_add_dialog(
             &dialog.git_ref,
             DialogField::GitRef,
             &focus.dialog_ref,
+            view_id,
             window,
             fonts,
             cx,
@@ -688,6 +698,7 @@ pub(crate) fn render_add_dialog(
         id: "add-package",
         width: DIALOG_WIDTH,
         body: body.child(footer),
+        on_scrim: None,
     })
 }
 
@@ -701,9 +712,10 @@ fn render_text_field(
     value: &str,
     field: DialogField,
     focus_handle: &FocusHandle,
+    view_id: EntityId,
     window: &Window,
     fonts: &FontFamilies,
-    cx: &mut Context<ZainoShell>,
+    cx: &mut Context<SkillPackagesPage>,
 ) -> Div {
     let focused = focus_handle.is_focused(window);
     let (id, selector) = match field {
@@ -732,16 +744,19 @@ fn render_text_field(
         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
             this.packages_dialog_key(field, event, window, cx);
         }));
+    let shell_entity = cx.entity();
     let input = text_field(
         input,
         value,
         placeholder,
         focus_handle,
-        window,
-        cx,
-        cx.listener(move |this, text: &str, _, cx| {
-            this.packages_set_text(field, text.to_owned(), cx);
-        }),
+        move |text, _, cx| {
+            let text = text.to_owned();
+            shell_entity.update(cx, |shell, cx| {
+                shell.packages_set_text(field, text, cx);
+            });
+            gpui::App::notify(cx, view_id);
+        },
     );
     div()
         .flex()
@@ -761,8 +776,4 @@ fn muted_label(label: impl Into<String>) -> Div {
         .text_size(unit(11.0))
         .text_color(colors::TEXT_MUTED.to_hsla())
         .child(label.into())
-}
-
-fn tabular_figures() -> gpui::FontFeatures {
-    gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
 }

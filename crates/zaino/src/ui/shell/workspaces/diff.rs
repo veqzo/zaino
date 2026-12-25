@@ -148,24 +148,29 @@ fn format_size(bytes: u64) -> String {
 }
 
 use super::{Tab, ZainoShell};
-use crate::assets::IconName;
+use crate::assets::{FontFamilies, IconName};
 use crate::model::NavRoute;
-use crate::model::effective::BAR_SEGMENTS;
+use crate::model::effective::{
+    BAR_SEGMENTS, bar_category, category_color, category_totals, source_kind, token_label,
+};
 use crate::motion::Tween;
 use crate::theme::{ColorToken, colors, layout, unit};
 use crate::ui::KeyboardControl as _;
-use crate::ui::components::{Button, button as shared_button};
-use crate::ui::segmented::StackedBar;
+use crate::ui::components::{Button, button as shared_button, icon};
+use crate::ui::segmented::{StackedBar, segment_fractions};
+use crate::ui::views::effective_config::{EffectiveConfigView, render_source_pill};
 use gpui::{
-    Context, Div, InteractiveElement as _, IntoElement as _, ListAlignment, ListState,
-    ParentElement as _, Pixels, Stateful, StatefulInteractiveElement as _, Styled as _, Window,
-    div, list, px, svg,
+    Context, Div, Entity, InteractiveElement as _, IntoElement as _, ListAlignment, ListState,
+    ParentElement as _, Pixels, Render, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Subscription, WeakEntity, Window, div, list, px,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use zaino_protocol::{DiffFile, FileDiff, FileDiffParams, WorkspaceDiffParams};
+use zaino_protocol::{
+    DiffFile, EffectiveConfigRowDto, FileDiff, FileDiffParams, LoadTimingKind, WorkspaceDiffParams,
+};
 
 const PANEL_OPEN_DURATION: Duration = Duration::from_millis(220);
 const PANEL_PADDING: f32 = 14.0;
@@ -240,6 +245,19 @@ enum Preview {
     Ready(Arc<FileDiff>, Arc<Patch>),
 }
 
+impl Preview {
+    /// Both previews without a patch show the same text.
+    fn same_text(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unchanged, Self::Unchanged) => true,
+            (Self::Failed(a), Self::Failed(b)) | (Self::Unavailable(a), Self::Unavailable(b)) => {
+                a == b
+            }
+            _ => false,
+        }
+    }
+}
+
 pub(super) struct Drawer {
     panel: Option<Panel>,
     open: bool,
@@ -251,7 +269,7 @@ pub(super) struct Drawer {
     patch: Preview,
     positions: BTreeMap<Key, Position>,
     selection: Option<(usize, usize)>,
-    category_bar: StackedBar<BAR_SEGMENTS>,
+    revision: u64,
 }
 
 impl Default for Drawer {
@@ -267,12 +285,16 @@ impl Default for Drawer {
             patch: Preview::Loading,
             positions: BTreeMap::new(),
             selection: None,
-            category_bar: StackedBar::new(false),
+            revision: 0,
         }
     }
 }
 
 impl Drawer {
+    fn touch(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     fn prepare_width(&mut self, now: Instant, reduce_motion: bool) -> (f32, bool) {
         let target = if self.open {
             layout::RIGHT_PANEL_WIDTH
@@ -285,20 +307,6 @@ impl Drawer {
         tween.set_reduce_motion(reduce_motion);
         tween.retarget_at(target, now);
         (tween.value_at(now), tween.active_at(now))
-    }
-
-    pub(super) fn prepare_category_bar(
-        &mut self,
-        targets: [f32; BAR_SEGMENTS],
-        now: Instant,
-        reduce_motion: bool,
-    ) -> ([f32; BAR_SEGMENTS], bool) {
-        self.category_bar.set_reduce_motion(reduce_motion);
-        self.category_bar.retarget_at(targets, now);
-        (
-            self.category_bar.values_at(now),
-            self.category_bar.active_at(now),
-        )
     }
 }
 
@@ -324,6 +332,7 @@ impl ZainoShell {
             && self.workspace_shell.drawer.panel == Some(Panel::Effective);
         self.workspace_shell.drawer.panel = Some(Panel::Effective);
         self.workspace_shell.drawer.open = true;
+        self.workspace_shell.drawer.touch();
         if !already_open {
             self.replay_session(&session_id, cx);
         }
@@ -344,6 +353,7 @@ impl ZainoShell {
         if drawer.workspace != workspace {
             drawer.files = None;
             drawer.workspace.clone_from(&workspace);
+            drawer.touch();
         }
         let active = model.active();
         let key = if self.state.route == NavRoute::Workspace {
@@ -367,10 +377,12 @@ impl ZainoShell {
             drawer.patch = Preview::Loading;
             drawer.selection = None;
             drawer.key.clone_from(&key);
+            drawer.touch();
         }
         let Some(workspace_id) = workspace else {
             drawer.panel = None;
             drawer.open = false;
+            drawer.touch();
             return;
         };
         // One refresh owns both calls. Keep the current preview visible while it runs.
@@ -472,11 +484,19 @@ impl ZainoShell {
                     (Preview::Ready(_, old), Preview::Ready(_, new)) => Arc::ptr_eq(old, new),
                     _ => false,
                 };
+                // The list request of an older Daemon reads the diff every two seconds.
+                // An equal result draws the same picture.
+                if drawer.files.as_ref() == Some(&files)
+                    && (same || drawer.patch.same_text(&preview))
+                {
+                    return;
+                }
                 if !same {
                     drawer.selection = None;
                 }
                 drawer.files = Some(files);
                 drawer.patch = preview;
+                drawer.touch();
                 cx.notify();
             }));
         }));
@@ -498,6 +518,7 @@ impl ZainoShell {
                 Panel::Effective
             });
         }
+        drawer.touch();
         let needs_replay = opening && drawer.panel == Some(Panel::Effective);
         if needs_replay {
             self.replay_session(&session_id, cx);
@@ -532,6 +553,7 @@ impl ZainoShell {
     pub(in crate::ui::shell) fn show_diff_panel(&mut self, cx: &mut Context<Self>) {
         self.workspace_shell.drawer.panel = Some(Panel::Diff);
         self.workspace_shell.drawer.open = true;
+        self.workspace_shell.drawer.touch();
         cx.notify();
     }
 
@@ -543,6 +565,7 @@ impl ZainoShell {
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(in crate::ui::shell) fn screenshot_close_panel(&mut self, cx: &mut Context<Self>) {
         self.workspace_shell.drawer.open = false;
+        self.workspace_shell.drawer.touch();
         cx.notify();
     }
 
@@ -588,6 +611,7 @@ impl ZainoShell {
             .on_click(cx.listener(|shell, _, _, cx| {
                 shell.workspace_shell.drawer.panel = Some(Panel::Diff);
                 shell.workspace_shell.drawer.open = true;
+                shell.workspace_shell.drawer.touch();
                 cx.notify();
             }))
             .child(
@@ -625,40 +649,215 @@ impl ZainoShell {
             .drawer
             .prepare_width(now, reduce_motion);
         if width_active {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         let open = self.workspace_shell.drawer.open;
         if width <= 0.0 && !open {
             return div();
         }
-        let panel = self
-            .workspace_shell
-            .drawer
-            .panel
-            .unwrap_or(Panel::Effective);
-        let session = self.panel_target_session();
-        let body = match panel {
-            Panel::Effective => {
-                self.render_session_config_panel(session.as_deref(), window, cx, now)
-            }
-            Panel::Diff => self.render_diff_panel(session.as_deref(), window, cx),
-        };
-        let title = match panel {
-            Panel::Effective => "Effective config",
-            Panel::Diff => "Diff",
-        };
-        let mut host = div()
+        div()
             .debug_selector(|| "right-panel-host".into())
             .w(unit(width))
             .h_full()
             .flex_shrink_0()
             .overflow_hidden()
+            .child(
+                self.right_panel
+                    .clone()
+                    .cached(gpui::StyleRefinement::default().size_full()),
+            )
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::ui::shell) struct RightPanelKey {
+    panel: Panel,
+    drawer_revision: u64,
+    target_session: Option<String>,
+    active_diff: Option<(String, String)>,
+    effective: Option<EffectiveKey>,
+}
+
+type EffectiveKey = (bool, Option<(u64, u64)>, u64);
+
+pub(in crate::ui::shell) fn right_panel_key(shell: &ZainoShell) -> RightPanelKey {
+    let panel = shell
+        .workspace_shell
+        .drawer
+        .panel
+        .unwrap_or(Panel::Effective);
+    let target = shell.panel_target_session();
+    let active_diff = if shell.state.route == NavRoute::Workspace {
+        match shell.workspace_shell.model.active() {
+            Some(Tab::Diff { session, path }) => Some((session.clone(), path.clone())),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    match panel {
+        Panel::Effective => {
+            let timeline = target
+                .as_deref()
+                .and_then(|id| shell.workspace_shell.sessions.timelines.get(id));
+            let effective = target.as_ref().map(|_| {
+                (
+                    timeline.is_some_and(|timeline| timeline.subscribed),
+                    timeline
+                        .and_then(|timeline| timeline.usage.map(|usage| (usage.used, usage.size))),
+                    timeline.map_or(0, |timeline| timeline.config_revision),
+                )
+            });
+            RightPanelKey {
+                panel,
+                drawer_revision: 0,
+                target_session: target,
+                active_diff: None,
+                effective,
+            }
+        }
+        Panel::Diff => RightPanelKey {
+            panel,
+            drawer_revision: shell.workspace_shell.drawer.revision,
+            target_session: target,
+            active_diff,
+            effective: None,
+        },
+    }
+}
+
+pub(in crate::ui::shell) fn right_panel_snapshot(
+    shell: &ZainoShell,
+    key: &RightPanelKey,
+) -> RightPanelSnapshot {
+    match key.panel {
+        Panel::Effective => {
+            let session_id = key.target_session.clone();
+            let timeline = session_id
+                .as_deref()
+                .and_then(|id| shell.workspace_shell.sessions.timelines.get(id))
+                .filter(|timeline| timeline.subscribed);
+            let snapshot = EffectivePanelSnapshot {
+                session_id,
+                loading: key.target_session.is_some() && timeline.is_none(),
+                context: timeline
+                    .and_then(|timeline| timeline.usage.map(|usage| (usage.used, usage.size))),
+                config: timeline.and_then(|timeline| timeline.config.clone()),
+            };
+            RightPanelSnapshot {
+                body: RightPanelBody::Effective(snapshot),
+            }
+        }
+        Panel::Diff => RightPanelSnapshot {
+            body: RightPanelBody::Diff(DiffPanelSnapshot {
+                files: shell.workspace_shell.drawer.files.clone(),
+                session_id: key.target_session.clone(),
+                active_diff: key.active_diff.clone(),
+            }),
+        },
+    }
+}
+
+#[derive(Clone)]
+struct EffectivePanelSnapshot {
+    session_id: Option<String>,
+    loading: bool,
+    context: Option<(u64, u64)>,
+    config: Option<zaino_protocol::SessionEffectiveConfig>,
+}
+
+#[derive(Clone)]
+struct DiffPanelSnapshot {
+    files: Option<Result<Vec<DiffFile>, String>>,
+    session_id: Option<String>,
+    active_diff: Option<(String, String)>,
+}
+
+#[derive(Clone)]
+enum RightPanelBody {
+    Effective(EffectivePanelSnapshot),
+    Diff(DiffPanelSnapshot),
+}
+
+#[derive(Clone)]
+pub(in crate::ui::shell) struct RightPanelSnapshot {
+    body: RightPanelBody,
+}
+
+/// The published panel content. The key says when it changed.
+pub(in crate::ui::shell) struct RightPanelModel {
+    pub(in crate::ui::shell) key: RightPanelKey,
+    pub(in crate::ui::shell) snapshot: RightPanelSnapshot,
+}
+
+impl PartialEq for RightPanelModel {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+pub(crate) struct RightPanel {
+    shell: WeakEntity<ZainoShell>,
+    fonts: FontFamilies,
+    snapshot: Option<RightPanelSnapshot>,
+    category_bar: StackedBar<BAR_SEGMENTS>,
+    model: Option<Subscription>,
+}
+
+impl RightPanel {
+    pub(in crate::ui::shell) fn new(shell: &Entity<ZainoShell>, fonts: FontFamilies) -> Self {
+        Self {
+            shell: shell.downgrade(),
+            fonts,
+            snapshot: None,
+            category_bar: StackedBar::new(false),
+            model: None,
+        }
+    }
+
+    pub(in crate::ui::shell) fn attach(
+        &mut self,
+        model: &Entity<Arc<Option<RightPanelModel>>>,
+        cx: &mut Context<Self>,
+    ) {
+        // The model notifies only when its key changed.
+        self.model = Some(cx.observe(model, |view, model, cx| {
+            view.snapshot = model
+                .read(cx)
+                .as_ref()
+                .as_ref()
+                .map(|model| model.snapshot.clone());
+            cx.notify();
+        }));
+        self.snapshot = model
+            .read(cx)
+            .as_ref()
+            .as_ref()
+            .map(|model| model.snapshot.clone());
+    }
+}
+
+impl Render for RightPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::RightPanel);
+        let Some(snapshot) = self.snapshot.clone() else {
+            return div();
+        };
+        let now = cx.background_executor().now();
+        let (title, body) = match snapshot.body {
+            RightPanelBody::Effective(data) => (
+                "Effective config",
+                self.render_effective_panel(&data, window, cx, now),
+            ),
+            RightPanelBody::Diff(data) => ("Diff", self.render_diff_panel(&data, window, cx)),
+        };
+        div()
+            .size_full()
             .flex()
             .flex_col()
             .pt(unit(layout::MAIN_PANEL_MARGIN))
-            .pb(unit(layout::MAIN_PANEL_MARGIN));
-        if width > 0.0 {
-            host = host.child(
+            .pb(unit(layout::MAIN_PANEL_MARGIN))
+            .child(
                 div()
                     .debug_selector(|| "right-panel".into())
                     .w(unit(layout::RIGHT_PANEL_INNER_WIDTH))
@@ -683,18 +882,153 @@ impl ZainoShell {
                             .child(title),
                     )
                     .child(body),
+            )
+    }
+}
+
+impl RightPanel {
+    fn render_effective_panel(
+        &mut self,
+        data: &EffectivePanelSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        now: Instant,
+    ) -> Div {
+        let panel = div()
+            .debug_selector(|| "effective-panel".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(unit(0.0))
+            .text_size(unit(12.0));
+        let Some(session_id) = data.session_id.as_deref() else {
+            return panel.child("Open a Session to see its config.");
+        };
+        if data.loading {
+            return panel.child("Loading…");
+        }
+        let mut panel = panel;
+        if let Some((used, size)) = data.context {
+            panel = panel.child(
+                div()
+                    .debug_selector(|| format!("session-context-{used}-{size}"))
+                    .mb(unit(6.0))
+                    .font_family(self.fonts.mono.clone())
+                    .text_color(colors::TEXT_2.to_hsla())
+                    .child(format!("Context {used} / {size} tok")),
             );
         }
-        host
+        let Some(config) = &data.config else {
+            return panel.child("No config recorded for this Session.");
+        };
+        let estimate = config.total_at_start_tokens;
+        let totals = category_totals(
+            config
+                .rows
+                .iter()
+                .filter(|row| row.timing == LoadTimingKind::AtStart),
+        );
+        let targets = segment_fractions(totals.map(|total| total.tokens));
+        self.category_bar.set_reduce_motion(cx.reduce_motion());
+        self.category_bar.retarget_at(targets, now);
+        let values = self.category_bar.values_at(now);
+        if self.category_bar.active_at(now) && window.is_visible() {
+            crate::ui::next_motion_frame(window);
+        }
+        let bar = EffectiveConfigView::render_category_bar(&totals, &values);
+        let mut list = div()
+            .id(gpui::SharedString::from(format!(
+                "session-config-{session_id}"
+            )))
+            .flex_1()
+            .min_h(unit(0.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col();
+        let mut timing = None;
+        for row in &config.rows {
+            if timing != Some(row.timing) {
+                timing = Some(row.timing);
+                list = list.child(
+                    div()
+                        .py(unit(4.0))
+                        .text_size(unit(10.5))
+                        .text_color(colors::TEXT_MUTED.to_hsla())
+                        .child(match row.timing {
+                            LoadTimingKind::AtStart => "AT START",
+                            LoadTimingKind::OnDemand => "ON DEMAND",
+                        }),
+                );
+            }
+            list = list.child(self.session_config_row(row));
+        }
+        panel
+            .child(
+                crate::theme::typography(crate::theme::TextRole::BigNumber)
+                    .debug_selector(|| format!("session-estimate-{estimate}"))
+                    .mt(unit(8.0))
+                    .text_size(unit(34.0))
+                    .text_color(colors::TEXT.to_hsla())
+                    .child(format!("≈{}", format_tokens(estimate))),
+            )
+            .child(
+                div()
+                    .text_size(unit(12.0))
+                    .text_color(colors::TEXT_3.to_hsla())
+                    .child("tokens packed"),
+            )
+            .child(div().mt(unit(10.0)).mb(unit(14.0)).child(bar))
+            .child(crate::ui::scrollbar::scrolled(
+                format!("session-config-{session_id}"),
+                list,
+            ))
+    }
+
+    fn session_config_row(&self, row: &EffectiveConfigRowDto) -> Div {
+        let color = category_color(bar_category(row.category)).to_hsla();
+        div()
+            .debug_selector(|| format!("session-config-{}", row.name))
+            .flex()
+            .items_center()
+            .h(unit(40.0))
+            .px(unit(6.0))
+            .gap(unit(9.0))
+            .child(
+                div()
+                    .w(unit(3.0))
+                    .h(unit(20.0))
+                    .flex_shrink_0()
+                    .rounded(unit(3.0))
+                    .bg(color),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(unit(0.0))
+                    .font_family(self.fonts.mono.clone())
+                    .text_size(unit(11.5))
+                    .truncate()
+                    .text_color(colors::TEXT_BODY.to_hsla())
+                    .child(row.name.clone()),
+            )
+            .child(render_source_pill(&source_kind(row)))
+            .child(
+                div()
+                    .debug_selector(|| format!("session-config-token-{}", row.name))
+                    .flex_shrink_0()
+                    .font_family(self.fonts.mono.clone())
+                    .text_size(unit(11.0))
+                    .text_color(colors::TEXT_3.to_hsla())
+                    .child(token_label(row)),
+            )
     }
 
     fn render_diff_panel(
         &self,
-        session_id: Option<&str>,
+        data: &DiffPanelSnapshot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let drawer = &self.workspace_shell.drawer;
         let mut body = div()
             .debug_selector(|| "diff-panel".into())
             .mt(unit(2.0))
@@ -702,10 +1036,10 @@ impl ZainoShell {
             .flex_col()
             .flex_1()
             .min_h(unit(0.0));
-        let files = match &drawer.files {
+        let files = match &data.files {
             None => return body.child(panel_message("Loading…".into())),
             Some(Err(e)) => {
-                return body.child(panel_message(e.clone())).child(Self::retry_diff(
+                return body.child(panel_message(e.clone())).child(self.retry_diff(
                     "diff-panel-retry",
                     window,
                     cx,
@@ -734,7 +1068,7 @@ impl ZainoShell {
                     if files.len() == 1 { "file" } else { "files" }
                 )),
         );
-        let Some(session) = session_id else {
+        let Some(session) = data.session_id.as_deref() else {
             return body;
         };
         let mut list = div()
@@ -749,8 +1083,12 @@ impl ZainoShell {
                 session: session.to_owned(),
                 path: file.path.clone(),
             };
-            let selected = self.state.route == NavRoute::Workspace
-                && self.workspace_shell.model.active() == Some(&tab);
+            let selected =
+                data.active_diff
+                    .as_ref()
+                    .is_some_and(|(selected_session, selected_path)| {
+                        selected_session == session && selected_path == &file.path
+                    });
             let (dir, name) = file
                 .path
                 .rsplit_once('/')
@@ -761,6 +1099,7 @@ impl ZainoShell {
                 format!("{dir}/")
             };
             let badge = badge(file);
+            let shell = self.shell.clone();
             list = list.child(
                 div()
                     .id(("diff-file", i))
@@ -817,27 +1156,52 @@ impl ZainoShell {
                             ),
                     )
                     .child(panel_counts(file, i))
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.change_workspace_tabs(cx, |model| model.open(tab.clone()));
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if let Some(shell) = shell.upgrade() {
+                            shell.update(cx, |shell, cx| {
+                                shell.change_workspace_tabs(cx, |model| model.open(tab.clone()));
+                            });
+                        }
                     })),
             );
         }
         body.child(crate::ui::scrollbar::scrolled("diff-files", list))
     }
 
-    fn retry_diff(id: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn retry_diff(
+        &self,
+        id: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let shell = self.shell.clone();
         shared_button(id, Button::Bordered, true, window, cx)
             .debug_selector(move || id.into())
             .h(unit(28.0))
             .px(unit(11.0))
             .child("Retry")
-            .on_click(cx.listener(|shell, _, _, cx| {
-                shell.watch_diff(cx);
-                cx.notify();
+            .on_click(cx.listener(move |_, _, _, cx| {
+                if let Some(shell) = shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.watch_diff(cx);
+                        cx.notify();
+                    });
+                }
             }))
     }
 }
 
+fn format_tokens(tokens: usize) -> String {
+    let digits = tokens.to_string();
+    let mut formatted = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, character) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            formatted.push(',');
+        }
+        formatted.push(character);
+    }
+    formatted
+}
 fn panel_shortcut() -> &'static str {
     if cfg!(target_os = "macos") {
         "⌘B"
@@ -995,12 +1359,7 @@ fn icon_tile(selector: &'static str) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            svg()
-                .path(IconName::File.asset_path())
-                .size(unit(20.0))
-                .text_color(colors::TEXT_2.to_hsla()),
-        )
+        .child(icon(IconName::File, colors::TEXT_2).size(unit(20.0)))
 }
 
 fn separator_view(hunk: &Hunk, sticky: bool) -> Div {
@@ -1142,7 +1501,7 @@ impl ZainoShell {
                                         .text_color(colors::TEXT_3.to_hsla())
                                         .child(reason.clone()),
                                 )
-                                .child(Self::retry_diff("diff-retry", window, cx)),
+                                .child(Self::retry_diff_in_tab("diff-retry", window, cx)),
                         ),
                 );
             }
@@ -1429,15 +1788,17 @@ impl ZainoShell {
                 let drawer = &mut shell.workspace_shell.drawer;
                 let key = key.as_ref().or(drawer.key.as_ref());
                 if let Some(pos) = key.and_then(|k| drawer.positions.get_mut(k)) {
-                    let delta = event.delta.pixel_delta(line_height);
+                    let viewport = pos.scroll.borrow().viewport_bounds().size;
+                    let delta = event.delta.pixel_delta(line_height, viewport);
                     let dx = if event.modifiers.shift && delta.x == px(0.0) {
                         delta.y
                     } else {
                         delta.x
                     };
-                    let viewport = pos.scroll.borrow().viewport_bounds().size.width;
-                    pos.x =
-                        (pos.x - dx).clamp(px(0.0), (width + gutter_width - viewport).max(px(0.0)));
+                    pos.x = (pos.x - dx).clamp(
+                        px(0.0),
+                        (width + gutter_width - viewport.width).max(px(0.0)),
+                    );
                     cx.notify();
                 }
             }))
@@ -1463,6 +1824,22 @@ impl ZainoShell {
         body.child(area)
     }
 
+    fn retry_diff_in_tab(
+        id: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        shared_button(id, Button::Bordered, true, window, cx)
+            .debug_selector(move || id.into())
+            .h(unit(28.0))
+            .px(unit(11.0))
+            .child("Retry")
+            .on_click(cx.listener(|shell, _, _, cx| {
+                shell.watch_diff(cx);
+                cx.notify();
+            }))
+    }
+
     pub(in crate::ui::shell) fn diff_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         if key == "b" && self.panel_target_session().is_some() {
             self.toggle_panel(cx);
@@ -1476,7 +1853,10 @@ impl ZainoShell {
             && let Some((a, b)) = drawer.selection
             && let Preview::Ready(_, patch) = &drawer.patch
         {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(patch.copy(a, b)));
+            cx.write_clipboard(
+                gpui::ClipboardKind::Standard,
+                gpui::ClipboardItem::new_string(patch.copy(a, b)),
+            );
             return true;
         }
         false
@@ -1487,6 +1867,7 @@ impl ZainoShell {
 mod tests {
     use super::*;
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn drawer_width_tweens_220ms_interrupts_and_reduce_motion_jumps() {
         let t0 = Instant::now();
         let mut drawer = Drawer {

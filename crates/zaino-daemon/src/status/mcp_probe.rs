@@ -17,6 +17,7 @@ use zaino_harness::FilePermissions;
 use crate::generate::atomic_write::write_bytes_atomic;
 use crate::git::ChildGuard;
 use crate::paths::{DaemonPaths, create_private_dir_all};
+use crate::wake::on_cancel;
 
 const CACHE_VERSION: u32 = 2;
 const CACHE_FILE_NAME: &str = "mcp-schema-cache.json";
@@ -181,6 +182,15 @@ impl McpProber for RequestMcpProber<'_> {
     }
 }
 
+/// Why the wait for an MCP probe woke.
+enum Woke {
+    Line(String),
+    Failed(String),
+    Closed,
+    Cancelled,
+}
+
+#[expect(clippy::disallowed_methods, reason = "MCP probe timing")]
 fn probe_stdio_tools_list_with_limits(
     command: &str,
     args: &[String],
@@ -199,6 +209,12 @@ fn probe_stdio_tools_list_with_limits(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
     for key in ENV_ALLOWLIST {
         if let Some(value) = std::env::var_os(key) {
@@ -252,7 +268,11 @@ fn probe_stdio_tools_list_with_limits(
         .map_err(|err| format!("failed flushing MCP stdin: {err}"))?;
     drop(stdin);
 
-    let (line_tx, line_rx) = mpsc::channel::<Result<String, String>>();
+    let (line_tx, line_rx) = mpsc::channel::<Woke>();
+    let _cancel = cancellation.map(|token| {
+        let line_tx = line_tx.clone();
+        on_cancel(token, move || drop(line_tx.send(Woke::Cancelled)))
+    });
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut total = 0usize;
@@ -265,25 +285,26 @@ fn probe_stdio_tools_list_with_limits(
                 Ok(0) => break,
                 Ok(n) => {
                     if buf.len() > max_line_bytes {
-                        drop(line_tx.send(Err(output_limit_error(max_line_bytes))));
+                        drop(line_tx.send(Woke::Failed(output_limit_error(max_line_bytes))));
                         break;
                     }
                     total += n;
                     if total > max_output_bytes {
-                        drop(line_tx.send(Err(output_limit_error(max_output_bytes))));
+                        drop(line_tx.send(Woke::Failed(output_limit_error(max_output_bytes))));
                         break;
                     }
                     let line = String::from_utf8_lossy(&buf).into_owned();
-                    if line_tx.send(Ok(line)).is_err() {
+                    if line_tx.send(Woke::Line(line)).is_err() {
                         break;
                     }
                 }
                 Err(err) => {
-                    drop(line_tx.send(Err(format!("failed reading MCP stdout: {err}"))));
+                    drop(line_tx.send(Woke::Failed(format!("failed reading MCP stdout: {err}"))));
                     break;
                 }
             }
         }
+        drop(line_tx.send(Woke::Closed));
     });
 
     loop {
@@ -294,13 +315,8 @@ fn probe_stdio_tools_list_with_limits(
         if remaining.is_zero() {
             return Err(timeout_error(timeout));
         }
-        let wait = if cancellation.is_some() {
-            remaining.min(Duration::from_millis(25))
-        } else {
-            remaining
-        };
-        match line_rx.recv_timeout(wait) {
-            Ok(Ok(line)) => {
+        match line_rx.recv_timeout(remaining) {
+            Ok(Woke::Line(line)) => {
                 let Ok(parsed) = serde_json::from_str::<Value>(line.trim()) else {
                     continue;
                 };
@@ -314,9 +330,9 @@ fn probe_stdio_tools_list_with_limits(
                     return Ok(estimate_tokens(&encoded));
                 }
             }
-            Ok(Err(hint)) => return Err(hint),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {
+            Ok(Woke::Failed(hint)) => return Err(hint),
+            Ok(Woke::Cancelled) | Err(RecvTimeoutError::Timeout) => {}
+            Ok(Woke::Closed) | Err(RecvTimeoutError::Disconnected) => {
                 return Err("MCP server exited before answering `tools/list`".to_owned());
             }
         }
@@ -429,6 +445,7 @@ impl McpSchemaCache {
         write_bytes_atomic(&path, &bytes, FilePermissions::UserOnly)
     }
 
+    #[expect(clippy::disallowed_methods, reason = "MCP probe timing")]
     pub(crate) fn lookup_or_probe(
         &mut self,
         cache_key: &str,
@@ -628,6 +645,7 @@ mod cache_tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "MCP probe timing")]
     fn probe_budget_clamps_cache_misses_and_preserves_hits() {
         let remaining = Duration::from_secs(2);
         let mut cache = McpSchemaCache {
@@ -720,6 +738,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "MCP probe timing")]
     fn probe_stdio_times_out_and_kills_hanging_server() {
         let tmp = tempfile::tempdir().expect("temp dir");
         let pid_file = tmp.path().join("child.pid");
@@ -830,6 +849,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "MCP probe timing")]
     fn probe_stops_endless_output_without_newline_at_cap() {
         let args = vec!["-c".to_owned(), "while :; do printf 'x'; done".to_owned()];
         let started = Instant::now();

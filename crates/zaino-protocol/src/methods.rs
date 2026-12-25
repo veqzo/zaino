@@ -116,6 +116,9 @@ pub struct ClientCapabilities {
     /// Client supports receiving live `config.changed` / `sync.status_changed` / `packages.changed` pushes.
     #[serde(default)]
     pub live_notifications: bool,
+    /// Client reads the lists again on `lists.changed`. The Daemon sends it to no other Client.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub list_notifications: bool,
 }
 
 /// Daemon capability flags returned from `initialize`.
@@ -142,6 +145,10 @@ pub struct DaemonCapabilities {
     /// Daemon can report account Usage limits.
     #[serde(default)]
     pub usage: bool,
+    /// Daemon announces each change of the Workspace and Session lists with
+    /// `lists.changed`. Without it a Client has to ask again and again.
+    #[serde(default)]
+    pub list_notifications: bool,
     /// Harnesses supported by this Daemon build.
     pub supported_harnesses: Vec<HarnessKind>,
 }
@@ -361,9 +368,37 @@ pub struct ConfigRegenerateResult {
     pub pending_approvals: Vec<PendingApproval>,
 }
 
+/// Source of a pending approval. Older Daemons omit the kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    /// A native hook.
+    Hook,
+    /// An MCP server.
+    McpServer,
+    /// A guarded Harness setting.
+    GuardedSetting,
+    /// A Workspace setup or check script.
+    WorkspaceScript,
+    /// No reliable description is available.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
 /// A withheld command and its redacted native command previews.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingApproval {
+    /// What would run or change.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub kind: ApprovalKind,
+    /// True for omitted content. Older Daemons leave completeness unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redacted: Option<bool>,
     /// Stable identifier for this normalized command entry.
     pub id: String,
     /// Harness that would receive the command.
@@ -377,6 +412,21 @@ pub struct PendingApproval {
     pub old_not_compared: bool,
     /// Proposed native command.
     pub new: String,
+}
+
+impl PendingApproval {
+    /// Clients must withhold approval unless the Daemon supplied a complete preview.
+    pub fn has_complete_preview(&self) -> bool {
+        if self.new.trim().is_empty() {
+            return false;
+        }
+        match self.kind {
+            // Older Daemons always sent the whole Workspace script, but could
+            // omit parts of native previews without marking them.
+            ApprovalKind::Unknown => self.harness == "workspace" && self.redacted.is_none(),
+            _ => self.redacted == Some(false),
+        }
+    }
 }
 
 /// Parameters for `config.approve`. An empty list requests pending commands.
@@ -494,6 +544,11 @@ pub struct EffectiveComputeResult {
     pub role_id: Option<String>,
     /// Previewed Role display name, if any.
     pub role_name: Option<String>,
+    /// Resolved policy identifier for this Harness and Role.
+    ///
+    /// Absent from older Daemons that do not report the resolved policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<String>,
     /// Whether the Harness executable is installed on `PATH`.
     pub harness_installed: bool,
     /// Non-fatal issue when the target directory is missing or unreadable.
@@ -780,7 +835,7 @@ pub struct SyncStatusResult {
     pub ahead: u32,
     /// Commits behind upstream, if known.
     pub behind: u32,
-    /// High-level sync state label (`"idle"`, `"dirty"`, `"ahead"`, `"behind"`, `"diverged"`, `"no_remote"`, `"uninitialized"`).
+    /// High-level sync state label (`"idle"`, `"dirty"`, `"ahead"`, `"behind"`, `"diverged"`, `"unknown"`, `"no_remote"`, `"uninitialized"`).
     pub state: String,
 }
 
@@ -917,6 +972,12 @@ pub struct WorkspaceDto {
     pub branch: Option<String>,
     /// Unix epoch milliseconds when the Workspace was added.
     pub created_at_ms: u64,
+    /// Whether this Workspace is a worktree managed by the Daemon under its Workspace root.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_worktree: bool,
+    /// Whether the folder at `path` is gone or no longer holds the registered repository.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
 }
 
 /// Parameters for `workspace.add`.
@@ -998,6 +1059,9 @@ pub struct SessionSelectionOption {
 pub struct SessionSelection {
     /// Current Harness-assigned choice identifier.
     pub current_id: String,
+    /// Display name of `current_id`, retained when `available` is cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_name: Option<String>,
     /// An empty list means the Client should hide the switch control.
     pub available: Vec<SessionSelectionOption>,
 }
@@ -1091,6 +1155,9 @@ pub enum SessionEventKind {
     PromptSubmitted {
         /// Prompt text.
         text: String,
+        /// Optional Client-generated ID that produced this prompt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<PromptId>,
     },
     /// Untrusted child output submitted to the parent Harness.
     ChildResultSubmitted {
@@ -1207,6 +1274,36 @@ pub struct SessionGetResult {
     pub session: SessionDto,
 }
 
+/// Client-generated identifier that makes `session.prompt` idempotent for one Session.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PromptId(String);
+
+impl PromptId {
+    /// Creates a [`PromptId`] when `raw` is non-empty.
+    #[must_use]
+    pub fn new(raw: impl Into<String>) -> Option<Self> {
+        let raw = raw.into();
+        if raw.trim().is_empty() {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    /// Returns the identifier string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for PromptId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Parameters for `session.prompt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPromptParams {
@@ -1217,6 +1314,9 @@ pub struct SessionPromptParams {
     /// Selected Workspace references. Plain prompts omit this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<crate::PromptPath>,
+    /// Optional Client-generated ID so a repeat submits only once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<PromptId>,
 }
 
 /// Result returned by `session.prompt`.
@@ -1338,11 +1438,62 @@ pub struct SessionSubscribeResult {
     pub events: Vec<SessionEventEnvelope>,
     /// Highest sequence number included in this snapshot.
     pub latest_seq: u64,
+    /// True when more events after the last returned event remain for the next page.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_more: bool,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SettingsUpdateParams;
+    use super::{
+        EffectiveComputeResult, PromptId, SessionEventKind, SessionPromptParams,
+        SettingsUpdateParams,
+    };
+
+    #[test]
+    fn prompt_id_fields_default_for_old_payloads() {
+        assert_eq!(PromptId::new(""), None);
+        assert_eq!(PromptId::new("   "), None);
+        let id = PromptId::new("abc-123").expect("valid id");
+        assert_eq!(id.as_str(), "abc-123");
+
+        let old_params: SessionPromptParams =
+            serde_json::from_str(r#"{"session_id":"sess-1","text":"hi"}"#).expect("old params");
+        assert_eq!(old_params.prompt_id, None);
+        let encoded = serde_json::to_value(&old_params).expect("serialize");
+        assert!(encoded.get("prompt_id").is_none());
+
+        let old_event: SessionEventKind =
+            serde_json::from_str(r#"{"kind":"prompt_submitted","text":"hi"}"#).expect("old event");
+        assert_eq!(
+            old_event,
+            SessionEventKind::PromptSubmitted {
+                text: "hi".to_owned(),
+                prompt_id: None,
+            }
+        );
+        let encoded_event = serde_json::to_value(&old_event).expect("serialize");
+        assert!(encoded_event.get("prompt_id").is_none());
+    }
+
+    #[test]
+    fn effective_compute_result_accepts_old_payload_without_policy_id() {
+        let old = serde_json::json!({
+            "dir": "/work",
+            "harness": crate::HarnessKind::DEFAULT.as_str(),
+            "machine": "local",
+            "role_id": null,
+            "role_name": null,
+            "harness_installed": true,
+            "rows": [],
+            "total_at_start_tokens": 0,
+            "warnings": [],
+        });
+        let parsed: EffectiveComputeResult = serde_json::from_value(old).expect("old result");
+        assert_eq!(parsed.policy_id, None);
+        let serialized = serde_json::to_value(&parsed).expect("serialize");
+        assert!(serialized.get("policy_id").is_none());
+    }
 
     #[test]
     fn settings_update_remote_distinguishes_absent_clear_and_set() {

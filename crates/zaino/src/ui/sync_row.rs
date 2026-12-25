@@ -49,6 +49,7 @@ impl PulseRing {
 
 impl Render for PulseRing {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::PulseRing);
         self.ensure_observers(window, cx);
         let dot = div().size(unit(DOT_DIAMETER)).rounded_full().bg(self.color);
 
@@ -59,6 +60,11 @@ impl Render for PulseRing {
         let selector = self.debug_id.to_string();
         let animation_id = SharedString::from(format!("{}-ring", self.debug_id));
         let color = self.color;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the ring pulses while a Session runs. Only its own view renders, and Reduce motion or a hidden window stops it"
+        )]
+        let pulse = Animation::new(PULSE_PERIOD).repeat();
         div()
             .relative()
             .size(unit(DOT_DIAMETER))
@@ -73,18 +79,14 @@ impl Render for PulseRing {
                     .rounded_full()
                     .border_1()
                     .border_color(color)
-                    .with_animation(
-                        animation_id,
-                        Animation::new(PULSE_PERIOD).repeat(),
-                        move |el, phase| {
-                            el.when_some(pulse_frame(phase), |el, frame| {
-                                el.top(unit((DOT_DIAMETER - frame.diameter) / 2.0))
-                                    .left(unit((DOT_DIAMETER - frame.diameter) / 2.0))
-                                    .size(unit(frame.diameter))
-                                    .border_color(color.opacity(frame.opacity))
-                            })
-                        },
-                    ),
+                    .with_animation(animation_id, pulse, move |el, phase| {
+                        el.when_some(pulse_frame(phase), |el, frame| {
+                            el.top(unit((DOT_DIAMETER - frame.diameter) / 2.0))
+                                .left(unit((DOT_DIAMETER - frame.diameter) / 2.0))
+                                .size(unit(frame.diameter))
+                                .border_color(color.opacity(frame.opacity))
+                        })
+                    }),
             )
             .into_any_element()
     }
@@ -104,7 +106,9 @@ impl SyncTooltip {
 
 impl Render for SyncTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let selector = format!("tooltip-{}", self.text);
         div()
+            .debug_selector(move || selector)
             .max_w(unit(320.0))
             .px(unit(10.0))
             .py(unit(6.0))

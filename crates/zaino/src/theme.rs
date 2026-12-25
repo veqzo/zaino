@@ -157,6 +157,8 @@ pub mod colors {
 
     /// Selection, focus ring, and "needs you" accent (`#8b7cff`).
     pub const ACCENT: ColorToken = ColorToken::opaque(0x8b_7c_ff);
+    /// Selected text background: the accent at 35 %.
+    pub const SELECTION_BG: ColorToken = ColorToken::alpha(0x8b_7c_ff_59);
     /// Accent text (`#b3a8ff`).
     pub const ACCENT_TEXT: ColorToken = ColorToken::opaque(0xb3_a8_ff);
     /// Selected pill border (`#51479a`).
@@ -265,10 +267,16 @@ pub mod layout {
     pub const WINDOW_DEFAULT_WIDTH: f32 = 1280.0;
     /// Default window height (`DESIGN.md` §3).
     pub const WINDOW_DEFAULT_HEIGHT: f32 = 800.0;
-    /// Minimum supported window width (`DESIGN.md` §8).
-    pub const WINDOW_MIN_WIDTH: f32 = 1024.0;
-    /// Minimum supported window height (`DESIGN.md` §8).
-    pub const WINDOW_MIN_HEIGHT: f32 = 700.0;
+    /// Native minimum window width in logical pixels (`DESIGN.md` §3).
+    /// GPUI multiplies it by the display scale.
+    pub const WINDOW_MIN_WIDTH: f32 = 640.0;
+    /// Native minimum window height in logical pixels (`DESIGN.md` §3).
+    /// GPUI multiplies it by the display scale.
+    pub const WINDOW_MIN_HEIGHT: f32 = 480.0;
+    /// Design minimum window width (`DESIGN.md` §3, §8). Below it pages scroll.
+    pub const WINDOW_DESIGN_MIN_WIDTH: f32 = 1024.0;
+    /// Design minimum window height (`DESIGN.md` §3, §8). Below it pages scroll.
+    pub const WINDOW_DESIGN_MIN_HEIGHT: f32 = 700.0;
 
     /// Main panel outer margin (top, right, bottom = 8px; left = 0px).
     pub const MAIN_PANEL_MARGIN: f32 = 8.0;
@@ -323,10 +331,7 @@ pub(crate) fn typography(role: TextRole) -> gpui::Div {
         TextRole::Body => element
             .text_size(unit(13.))
             .line_height(gpui::relative(1.5))
-            .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![(
-                "tnum".into(),
-                1,
-            )]))),
+            .font_features(tabular_figures()),
         TextRole::Section => element.text_size(unit(10.5)),
         TextRole::NewSession => element
             .text_size(unit(26.))
@@ -335,6 +340,12 @@ pub(crate) fn typography(role: TextRole) -> gpui::Div {
             .text_size(unit(34.))
             .font_weight(gpui::FontWeight::MEDIUM),
     }
+}
+
+/// Gives every digit the same width, so counters do not move.
+pub(crate) fn tabular_figures() -> gpui::FontFeatures {
+    const TNUM: gpui::FontFeatureTag = gpui::FontFeatureTag::expect_valid(*b"tnum");
+    gpui::FontFeatures::new([(TNUM, 1)])
 }
 
 #[cfg(test)]
@@ -364,7 +375,7 @@ mod tests {
                 .as_ref()
                 .expect("digit features")
                 .tag_value_list(),
-            &[("tnum".to_owned(), 1)]
+            &[(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)]
         );
     }
     #[test]
@@ -436,8 +447,10 @@ mod tests {
         assert!((layout::SIDEBAR_WIDTH - 244.0).abs() < f32::EPSILON);
         assert!((layout::WINDOW_DEFAULT_WIDTH - 1280.0).abs() < f32::EPSILON);
         assert!((layout::WINDOW_DEFAULT_HEIGHT - 800.0).abs() < f32::EPSILON);
-        assert!((layout::WINDOW_MIN_WIDTH - 1024.0).abs() < f32::EPSILON);
-        assert!((layout::WINDOW_MIN_HEIGHT - 700.0).abs() < f32::EPSILON);
+        assert!((layout::WINDOW_MIN_WIDTH - 640.0).abs() < f32::EPSILON);
+        assert!((layout::WINDOW_MIN_HEIGHT - 480.0).abs() < f32::EPSILON);
+        assert!((layout::WINDOW_DESIGN_MIN_WIDTH - 1024.0).abs() < f32::EPSILON);
+        assert!((layout::WINDOW_DESIGN_MIN_HEIGHT - 700.0).abs() < f32::EPSILON);
         assert!((layout::FOCUS_RING_WIDTH - 2.0).abs() < f32::EPSILON);
         assert!(!ColorToken::opaque(0x12_34_56).has_alpha);
     }

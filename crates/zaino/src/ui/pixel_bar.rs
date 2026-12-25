@@ -2,7 +2,7 @@
 
 use gpui::{
     Bounds, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
-    Window, canvas, div, fill, point, px, size,
+    Subscription, Window, canvas, div, fill, point, px, size,
 };
 
 use crate::motion::Tween;
@@ -11,13 +11,14 @@ use crate::theme::{colors, unit};
 
 const CELL: f32 = 4.0;
 const GRID_STEP: f32 = 5.0;
-const GRID_WIDTH: f32 = 400.0;
-const GRID_HEIGHT: f32 = 20.0;
+pub(crate) const GRID_WIDTH: f32 = 400.0;
+pub(crate) const GRID_HEIGHT: f32 = 20.0;
 
 /// One-shot Bayer pixel bar shown while Regenerate runs.
 pub struct PixelBar {
     tween: Tween,
     reduce_motion: bool,
+    observers: Option<Vec<Subscription>>,
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     frozen: Option<f32>,
 }
@@ -28,9 +29,26 @@ impl PixelBar {
         Self {
             tween: Tween::settled(0.0, BAR_DURATION, reduce_motion),
             reduce_motion,
+            observers: None,
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             frozen: None,
         }
+    }
+
+    pub fn set_reduce_motion(&mut self, reduce_motion: bool, cx: &mut Context<Self>) {
+        if self.reduce_motion != reduce_motion {
+            self.reduce_motion = reduce_motion;
+            self.tween.set_reduce_motion(reduce_motion);
+            cx.notify();
+        }
+    }
+
+    fn ensure_observers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.observers.is_some() {
+            return;
+        }
+        let visibility = cx.observe_window_visibility(window, |_, _, _, cx| cx.notify());
+        self.observers = Some(vec![visibility]);
     }
 
     /// Starts the bar from zero, or continues from its current value when already running.
@@ -76,6 +94,8 @@ impl Render for PixelBar {
         reason = "fixed 80x4 bar grid indices fit exactly in f32"
     )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::PixelBar);
+        self.ensure_observers(window, cx);
         let now = cx.background_executor().now();
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         let (progress, animate) = match self.frozen {
@@ -85,7 +105,7 @@ impl Render for PixelBar {
         #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
         let (progress, animate) = (self.tween.value_at(now), self.tween.active_at(now));
         if animate && window.is_visible() {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         let cells = bar_cells(progress, BAR_COLS, BAR_ROWS, self.reduce_motion);
         let mut lit = [false; BAR_COLS * BAR_ROWS];

@@ -142,6 +142,8 @@ The Daemon checks that generation can reproduce the edit from that source. It pr
 
 A successful adoption replaces the Store source atomically and updates the manifest hash to clear Drift. The native file retains its bytes and ownership. If the manifest write fails after the Store write, the caller gets an error that identifies the Store source containing the edit. The old manifest still reports Drift. Retrying the action can update the manifest without rewriting the Store file. Once the Store write starts, the Daemon attempts to finish the manifest update even if the request is cancelled.
 
+The same directory holds the Workspace registry, `workspaces.json`. Its optional `removing_worktrees` list names the Workspaces whose archive started to remove the checkout (see [Managed Workspaces](../ARCHITECTURE.md#managed-workspaces)). A Daemon keeps fields that it does not know.
+
 ## 7. Project Files in Effective Config
 
 For a directory `<dir>`, `Effective config` (`DESIGN.md` §14) discovers Project files per Harness and adds them to `At start` and `On demand` alongside global (`Zaino` and `Unmanaged`) items:
@@ -214,6 +216,26 @@ conflicting files. If only one write succeeds, retry to add the other file.
 The usual Machine approval and Role selection rules apply. Wiring does not
 edit native files or run `rtk init`.
 
+### Redaction of approval text
+
+Approval previews, ACP error messages and Harness diagnostics hide secrets by
+name, by known form and by value. The search by value uses the process
+environment, the `.env` files and the Harness launch values. Approval previews
+and diagnostics count a process environment value only if its name or form
+looks secret. The length of a value, in characters, decides how it matches.
+Each line of a value with several lines follows the rule for its own length.
+
+| Length | Match by value |
+|---|---|
+| 1 to 3 | None |
+| 4 to 7 | Only as a whole word: no letter, digit or `_` beside it |
+| 8 or more | At any place |
+
+**Remaining risk:** a secret with fewer than 4 characters is visible, unless
+the check by name or form hides it. A secret with 4 to 7 characters is visible
+when it is part of a longer word. The redaction does not change the hash of an
+approval.
+
 ### Workspace script approvals
 
 MCP attempts add pending entries to the existing Machine-local
@@ -237,6 +259,12 @@ entries set `old_not_compared`, because a refused Session does not look for an
 installed older command. The next `generate` for that Role compares them.
 Effective config shows a pending approval hint for unapproved Store hooks
 and MCP servers.
+
+The approval list shows only entries that the Store file or the `zaino.toml`
+script still yields. Role, Machine and `enabled` do not remove an entry. A
+changed or deleted source removes it from the list and refuses its ID. Reading
+the list does not change the record. If the source cannot be read, the entry
+shows the error and cannot be approved.
 
 ### Machine-local Session events
 

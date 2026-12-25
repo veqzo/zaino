@@ -81,9 +81,14 @@ impl SyncViewModel {
         }
     }
 
-    /// Returns the badge rendered in the sidebar.
-    pub fn badge(&self) -> SyncBadge {
-        self.badge_at(Instant::now())
+    pub(crate) fn next_change(&self, now: Instant) -> Option<Instant> {
+        let last = self.last_synced?;
+        let age = now.saturating_duration_since(last);
+        if age >= CLEAN_LABEL_MAX_AGE || !matches!(self.badge_at(now), SyncBadge::Clean { .. }) {
+            return None;
+        }
+        let unit = if age.as_secs() < 3600 { 60 } else { 3600 };
+        Some(last + Duration::from_secs((age.as_secs() / unit + 1) * unit))
     }
 
     /// Returns the badge at a fixed instant for deterministic tests and label ageing.
@@ -112,13 +117,26 @@ impl SyncViewModel {
         match &self.status {
             Some(status) if status.initialized && status.remote.is_some() => {
                 if status.dirty {
-                    SyncBadge::LocalChanges {
+                    return SyncBadge::LocalChanges {
                         label: "Changes to sync".to_owned(),
-                    }
-                } else {
-                    SyncBadge::Clean {
+                    };
+                }
+                match remote_relation(status) {
+                    RemoteRelation::Equal => SyncBadge::Clean {
                         label: clean_label(self.last_synced, now),
-                    }
+                    },
+                    RemoteRelation::Ahead(count) => SyncBadge::Ahead {
+                        label: ahead_label(count),
+                    },
+                    RemoteRelation::Behind(count) => SyncBadge::Behind {
+                        label: behind_label(count),
+                    },
+                    RemoteRelation::Diverged => SyncBadge::Diverged {
+                        label: "Diverged from remote".to_owned(),
+                    },
+                    RemoteRelation::Unknown => SyncBadge::Unknown {
+                        label: "Not compared yet".to_owned(),
+                    },
                 }
             }
             _ => SyncBadge::NotSetUp,
@@ -126,13 +144,17 @@ impl SyncViewModel {
     }
 
     /// Returns the action for a click on the Sync row.
-    pub fn action(&self) -> SyncAction {
-        match self.badge() {
+    pub fn action(&self, now: Instant) -> SyncAction {
+        match self.badge_at(now) {
             SyncBadge::Syncing => SyncAction::Ignore,
             SyncBadge::Conflict { .. } => SyncAction::OpenConflictPopover,
             SyncBadge::NotSetUp => SyncAction::OpenSettings,
             SyncBadge::Clean { .. }
             | SyncBadge::LocalChanges { .. }
+            | SyncBadge::Ahead { .. }
+            | SyncBadge::Behind { .. }
+            | SyncBadge::Diverged { .. }
+            | SyncBadge::Unknown { .. }
             | SyncBadge::RemoteUnreachable { .. }
             | SyncBadge::Error { .. } => SyncAction::RunSync,
         }
@@ -140,8 +162,8 @@ impl SyncViewModel {
 
     /// Marks a sync as running and clears a previous failure. Returns `true` when the sync
     /// may start.
-    pub fn begin_sync(&mut self) -> bool {
-        if !matches!(self.action(), SyncAction::RunSync) {
+    pub fn begin_sync(&mut self, now: Instant) -> bool {
+        if !matches!(self.action(now), SyncAction::RunSync) {
             return false;
         }
         self.running = true;
@@ -159,13 +181,13 @@ impl SyncViewModel {
     }
 
     /// Records the result of `sync.run` and produces the result toast.
-    pub fn finish_sync(&mut self, result: Result<SyncRunResult, DaemonClientError>) {
+    pub fn finish_sync(&mut self, now: Instant, result: Result<SyncRunResult, DaemonClientError>) {
         self.running = false;
         match result {
             Ok(run) => {
                 self.failure = None;
                 self.popover_open = false;
-                self.last_synced = Some(Instant::now());
+                self.last_synced = Some(now);
                 self.push_toast(SyncToast {
                     text: clean_toast(&run),
                     is_error: false,
@@ -224,6 +246,54 @@ impl SyncViewModel {
 
     fn push_toast(&mut self, toast: SyncToast) {
         self.toast = Some(toast);
+    }
+}
+
+/// How the Store relates to the remote state known to the Daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteRelation {
+    /// Local and known remote state have no commits on either side.
+    Equal,
+    /// Local branch has this many commits the remote state lacks.
+    Ahead(u32),
+    /// Local branch lacks this many commits from the remote state.
+    Behind(u32),
+    /// Local and remote state each have commits the other lacks.
+    Diverged,
+    /// The status does not report a recognized comparison.
+    Unknown,
+}
+
+fn remote_relation(status: &SyncStatusResult) -> RemoteRelation {
+    let (ahead, behind) = (status.ahead, status.behind);
+    if ahead > 0 && behind > 0 {
+        return RemoteRelation::Diverged;
+    }
+    if ahead > 0 {
+        return RemoteRelation::Ahead(ahead);
+    }
+    if behind > 0 {
+        return RemoteRelation::Behind(behind);
+    }
+    match status.state.as_str() {
+        "idle" => RemoteRelation::Equal,
+        _ => RemoteRelation::Unknown,
+    }
+}
+
+fn ahead_label(count: u32) -> String {
+    commit_count_label("Ahead by", count)
+}
+
+fn behind_label(count: u32) -> String {
+    commit_count_label("Behind by", count)
+}
+
+fn commit_count_label(prefix: &str, count: u32) -> String {
+    if count == 1 {
+        format!("{prefix} 1 commit")
+    } else {
+        format!("{prefix} {count} commits")
     }
 }
 
@@ -354,6 +424,15 @@ mod tests {
         }
     }
 
+    fn remote_status(ahead: u32, behind: u32, state: &str) -> SyncStatusResult {
+        SyncStatusResult {
+            ahead,
+            behind,
+            state: state.to_owned(),
+            ..status(true, Some("remote"), false)
+        }
+    }
+
     fn run_result() -> SyncRunResult {
         SyncRunResult {
             committed: false,
@@ -366,66 +445,80 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn sync_row_maps_all_six_states_and_generic_errors() {
+        let now = Instant::now();
         let mut model = SyncViewModel::new();
-        assert_eq!(model.badge(), SyncBadge::NotSetUp);
-        assert_eq!(model.action(), SyncAction::OpenSettings);
+        assert_eq!(model.badge_at(now), SyncBadge::NotSetUp);
+        assert_eq!(model.action(now), SyncAction::OpenSettings);
 
         model.apply_status(status(true, None, false));
-        assert_eq!(model.badge(), SyncBadge::NotSetUp);
+        assert_eq!(model.badge_at(now), SyncBadge::NotSetUp);
 
         model.apply_status(status(true, Some("git@example.com:zaino.git"), false));
-        assert!(matches!(model.badge(), SyncBadge::Clean { .. }));
-        assert_eq!(model.action(), SyncAction::RunSync);
+        assert!(matches!(model.badge_at(now), SyncBadge::Clean { .. }));
+        assert_eq!(model.action(now), SyncAction::RunSync);
 
         model.apply_status(status(true, Some("git@example.com:zaino.git"), true));
-        assert!(matches!(model.badge(), SyncBadge::LocalChanges { .. }));
+        assert!(matches!(
+            model.badge_at(now),
+            SyncBadge::LocalChanges { .. }
+        ));
 
-        assert!(model.begin_sync());
-        assert_eq!(model.badge(), SyncBadge::Syncing);
-        assert_eq!(model.action(), SyncAction::Ignore);
+        assert!(model.begin_sync(now));
+        assert_eq!(model.badge_at(now), SyncBadge::Syncing);
+        assert_eq!(model.action(now), SyncAction::Ignore);
 
-        model.finish_sync(Err(DaemonClientError::Rpc {
-            code: zaino_protocol::SYNC_CONFLICT,
-            message: "sync aborted due to rebase conflict".to_owned(),
-            data: Some(serde_json::json!({
-                "files": ["rules/a.md", "rules/b.md"]
-            })),
-        }));
+        model.finish_sync(
+            now,
+            Err(DaemonClientError::Rpc {
+                code: zaino_protocol::SYNC_CONFLICT,
+                message: "sync aborted due to rebase conflict".to_owned(),
+                data: Some(serde_json::json!({
+                    "files": ["rules/a.md", "rules/b.md"]
+                })),
+            }),
+        );
         assert_eq!(
-            model.badge(),
+            model.badge_at(now),
             SyncBadge::Conflict {
                 label: "Sync stopped · 2 conflicts".to_owned()
             }
         );
-        assert_eq!(model.action(), SyncAction::OpenConflictPopover);
+        assert_eq!(model.action(now), SyncAction::OpenConflictPopover);
         assert_eq!(model.conflict_files(), ["rules/a.md", "rules/b.md"]);
         assert!(model.is_popover_open());
 
         model.resolve_failure();
-        model.finish_sync(Err(DaemonClientError::Rpc {
-            code: zaino_protocol::SYNC_REMOTE_UNREACHABLE,
-            message: "git remote is unreachable".to_owned(),
-            data: Some(serde_json::json!({
-                "remote": "git@example.com:zaino.git",
-                "detail": "ssh: connect to host example.com port 22: Connection refused"
-            })),
-        }));
+        model.finish_sync(
+            now,
+            Err(DaemonClientError::Rpc {
+                code: zaino_protocol::SYNC_REMOTE_UNREACHABLE,
+                message: "git remote is unreachable".to_owned(),
+                data: Some(serde_json::json!({
+                    "remote": "git@example.com:zaino.git",
+                    "detail": "ssh: connect to host example.com port 22: Connection refused"
+                })),
+            }),
+        );
         assert_eq!(
-            model.badge(),
+            model.badge_at(now),
             SyncBadge::RemoteUnreachable {
                 reason: "ssh: connect to host example.com port 22: Connection refused".to_owned()
             }
         );
-        assert_eq!(model.action(), SyncAction::RunSync);
+        assert_eq!(model.action(now), SyncAction::RunSync);
 
-        model.finish_sync(Err(DaemonClientError::Rpc {
-            code: zaino_protocol::DOMAIN_ERROR,
-            message: "store is not a git repository".to_owned(),
-            data: None,
-        }));
+        model.finish_sync(
+            now,
+            Err(DaemonClientError::Rpc {
+                code: zaino_protocol::DOMAIN_ERROR,
+                message: "store is not a git repository".to_owned(),
+                data: None,
+            }),
+        );
         assert_eq!(
-            model.badge(),
+            model.badge_at(now),
             SyncBadge::Error {
                 message: "store is not a git repository".to_owned()
             }
@@ -433,31 +526,41 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn failures_survive_status_notifications_until_an_explicit_resolve() {
+        let now = Instant::now();
         let mut model = SyncViewModel::new();
-        model.finish_sync(Err(DaemonClientError::Rpc {
-            code: zaino_protocol::SYNC_REMOTE_UNREACHABLE,
-            message: "git remote is unreachable".to_owned(),
-            data: Some(serde_json::json!({ "remote": "remote", "detail": "boom" })),
-        }));
+        model.finish_sync(
+            now,
+            Err(DaemonClientError::Rpc {
+                code: zaino_protocol::SYNC_REMOTE_UNREACHABLE,
+                message: "git remote is unreachable".to_owned(),
+                data: Some(serde_json::json!({ "remote": "remote", "detail": "boom" })),
+            }),
+        );
 
         model.apply_notification(&DaemonNotification::SyncStatusChanged(
             SyncStatusChangedNotification {
                 status: status(true, Some("remote"), false),
             },
         ));
-        assert!(matches!(model.badge(), SyncBadge::RemoteUnreachable { .. }));
+        assert!(matches!(
+            model.badge_at(now),
+            SyncBadge::RemoteUnreachable { .. }
+        ));
 
         model.resolve_failure();
-        assert!(matches!(model.badge(), SyncBadge::Clean { .. }));
+        assert!(matches!(model.badge_at(now), SyncBadge::Clean { .. }));
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn clean_label_ages_from_just_now_to_hours() {
         let now = Instant::now();
         let mut model = SyncViewModel::new();
         model.apply_status(status(true, Some("remote"), false));
         model.last_synced = Some(now.checked_sub(Duration::from_secs(10)).expect("sub"));
+        assert_eq!(model.next_change(now), Some(now + Duration::from_secs(50)));
         assert!(
             matches!(model.badge_at(now), SyncBadge::Clean { label } if label == "Synced just now")
         );
@@ -468,6 +571,8 @@ mod tests {
         );
 
         model.last_synced = Some(now.checked_sub(Duration::from_hours(3)).expect("sub"));
+        assert_eq!(model.next_change(now), Some(now + Duration::from_hours(1)));
+        assert_eq!(model.next_change(now + Duration::from_hours(21)), None);
         assert!(
             matches!(model.badge_at(now), SyncBadge::Clean { label } if label == "Synced 3 h ago")
         );
@@ -477,29 +582,107 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
+    fn badge_uses_remote_relation_for_equal_ahead_behind_diverged_and_unknown() {
+        let now = Instant::now();
+        let mut model = SyncViewModel::new();
+        model.apply_status(remote_status(0, 0, "idle"));
+        assert_eq!(
+            model.badge_at(now),
+            SyncBadge::Clean {
+                label: "Synced".to_owned()
+            }
+        );
+        assert_eq!(model.action(now), SyncAction::RunSync);
+
+        model.apply_status(remote_status(0, 0, "unknown"));
+        assert_eq!(
+            model.badge_at(now),
+            SyncBadge::Unknown {
+                label: "Not compared yet".to_owned()
+            }
+        );
+        assert_eq!(model.action(now), SyncAction::RunSync);
+
+        model.apply_status(remote_status(1, 0, "ahead"));
+        assert_eq!(
+            model.badge_at(now),
+            SyncBadge::Ahead {
+                label: "Ahead by 1 commit".to_owned()
+            }
+        );
+        assert_eq!(model.action(now), SyncAction::RunSync);
+
+        model.apply_status(remote_status(0, 3, "behind"));
+        assert_eq!(
+            model.badge_at(now),
+            SyncBadge::Behind {
+                label: "Behind by 3 commits".to_owned()
+            }
+        );
+        assert_eq!(model.action(now), SyncAction::RunSync);
+
+        model.apply_status(remote_status(2, 1, "diverged"));
+        assert_eq!(
+            model.badge_at(now),
+            SyncBadge::Diverged {
+                label: "Diverged from remote".to_owned()
+            }
+        );
+        assert_eq!(model.action(now), SyncAction::RunSync);
+
+        model.apply_status(remote_status(0, 0, "mystery"));
+        assert_eq!(
+            model.badge_at(now),
+            SyncBadge::Unknown {
+                label: "Not compared yet".to_owned()
+            }
+        );
+        assert_eq!(model.action(now), SyncAction::RunSync);
+
+        model.apply_status(status(true, Some("remote"), true));
+        assert_eq!(
+            model.badge_at(now),
+            SyncBadge::LocalChanges {
+                label: "Changes to sync".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn notification_updates_the_state_machine() {
+        let now = Instant::now();
         let mut model = SyncViewModel::new();
         model.apply_notification(&DaemonNotification::SyncStatusChanged(
             SyncStatusChangedNotification {
                 status: status(true, Some("remote"), true),
             },
         ));
-        assert!(matches!(model.badge(), SyncBadge::LocalChanges { .. }));
+        assert!(matches!(
+            model.badge_at(now),
+            SyncBadge::LocalChanges { .. }
+        ));
     }
 
     #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     async fn sync_run_against_mock_sets_toast_and_clears_syncing() {
+        let now = Instant::now();
         let mock = MockDaemonClient::new();
         mock.set_sync_status(status(true, Some("remote"), true));
         mock.set_sync_run_ok(run_result());
 
         let mut model = SyncViewModel::new();
         model.apply_status(status(true, Some("remote"), true));
-        assert!(matches!(model.badge(), SyncBadge::LocalChanges { .. }));
+        assert!(matches!(
+            model.badge_at(now),
+            SyncBadge::LocalChanges { .. }
+        ));
 
-        assert!(model.begin_sync());
+        assert!(model.begin_sync(now));
         let result = mock.sync_run().await.expect("mock sync");
-        model.finish_sync(Ok(result));
+        model.finish_sync(now, Ok(result));
         assert!(!model.running);
         assert_eq!(mock.sync_run_count(), 1);
         let toast = model.toast().expect("toast");
@@ -511,21 +694,23 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     async fn conflict_error_from_mock_opens_the_popover() {
+        let now = Instant::now();
         let mock = MockDaemonClient::new();
         mock.set_sync_status(status(true, Some("remote"), true));
         mock.fail_sync_run_conflict(&["skills/a/SKILL.md"]);
 
         let mut model = SyncViewModel::new();
         model.apply_status(status(true, Some("remote"), true));
-        assert!(model.begin_sync());
+        assert!(model.begin_sync(now));
         let error = mock.sync_run().await.expect_err("conflict");
-        model.finish_sync(Err(error));
+        model.finish_sync(now, Err(error));
 
         assert!(model.is_popover_open());
         assert_eq!(model.conflict_files(), ["skills/a/SKILL.md"]);
         assert_eq!(
-            model.badge(),
+            model.badge_at(now),
             SyncBadge::Conflict {
                 label: "Sync stopped · 1 conflict".to_owned()
             }
@@ -533,7 +718,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     async fn refresh_against_mock_reads_sync_status() {
+        let now = Instant::now();
         let mock = MockDaemonClient::new();
         mock.set_sync_status(status(true, Some("remote"), false));
 
@@ -541,20 +728,25 @@ mod tests {
         let status = mock.sync_status().await.expect("sync status");
         model.apply_status(status);
         assert_eq!(mock.sync_status_count(), 1);
-        assert!(matches!(model.badge(), SyncBadge::Clean { .. }));
+        assert!(matches!(model.badge_at(now), SyncBadge::Clean { .. }));
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn malformed_conflict_data_still_opens_the_popover_and_allows_a_retry() {
+        let now = Instant::now();
         let mut model = SyncViewModel::new();
-        model.finish_sync(Err(DaemonClientError::Rpc {
-            code: zaino_protocol::SYNC_CONFLICT,
-            message: "sync aborted due to rebase conflict".to_owned(),
-            data: Some(serde_json::json!({ "files": "not-a-list" })),
-        }));
+        model.finish_sync(
+            now,
+            Err(DaemonClientError::Rpc {
+                code: zaino_protocol::SYNC_CONFLICT,
+                message: "sync aborted due to rebase conflict".to_owned(),
+                data: Some(serde_json::json!({ "files": "not-a-list" })),
+            }),
+        );
 
         assert_eq!(
-            model.badge(),
+            model.badge_at(now),
             SyncBadge::Conflict {
                 label: "Sync stopped · conflict".to_owned()
             }
@@ -567,16 +759,18 @@ mod tests {
 
         model.resolve_failure();
         model.apply_status(status(true, Some("remote"), true));
-        assert!(model.begin_sync());
+        assert!(model.begin_sync(now));
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn transport_failure_is_surfaced_instead_of_swallowed() {
+        let now = Instant::now();
         let mut model = SyncViewModel::new();
         model.record_failure(&DaemonClientError::Transport {
             detail: "connection refused".to_owned(),
         });
-        assert!(matches!(model.badge(), SyncBadge::Error { .. }));
+        assert!(matches!(model.badge_at(now), SyncBadge::Error { .. }));
         assert!(model.toast().is_some());
     }
 }

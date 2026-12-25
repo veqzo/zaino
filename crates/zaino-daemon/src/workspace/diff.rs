@@ -7,10 +7,12 @@ use crate::programs::ProgramTable;
 use anyhow::{Context, Result, ensure};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::Write as _;
 use std::path::Path;
 use std::sync::Mutex;
+use zaino_config::FilePermissions;
 use zaino_protocol::{DiffFile, DiffStatus, FileDiff};
+
+use crate::generate::atomic_write::write_bytes_atomic_replacing;
 
 const PATCH_LIMIT: u64 = 1_048_576;
 const CONTENT_LIMIT: u64 = 512 * 1024;
@@ -78,9 +80,17 @@ impl Snapshots {
                 .overflow
                 .as_ref()
                 .context("missing overflow directory")?;
-            let mut file = tempfile::NamedTempFile::new_in(dir)?;
-            file.write_all(&serde_json::to_vec(&stats)?)?;
-            file.persist(dir.path().join(workspace.to_string()))?;
+            // The temporary folder is private. `UserOnly` would start ACL tools on Windows.
+            let permissions = if cfg!(windows) {
+                FilePermissions::Default
+            } else {
+                FilePermissions::UserOnly
+            };
+            write_bytes_atomic_replacing(
+                &dir.path().join(workspace.to_string()),
+                &serde_json::to_vec(&stats)?,
+                permissions,
+            )?;
         }
         Ok(())
     }
@@ -530,6 +540,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Test hides a Git object inside the repository folder"
+    )]
     fn gitlinks_and_large_base_do_not_hide_other_changes() -> Result<()> {
         let programs = ProgramTable::default();
         let cache = Cache::default();

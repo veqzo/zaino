@@ -2,9 +2,22 @@
 
 Install Node.js and cargo-nextest 0.9.154. Run the Paseo check or
 `node scripts/check.mjs` from the workspace root. It checks formatting,
-all targets and features with Clippy, library tests, protocol integration
-tests, tidy and doctests.
-The first build also compiles GPUI. A successful check prints nothing.
+all targets and features with Clippy, `scripts/measure.test.mjs`, the full
+workspace suite with `cargo nextest run --workspace --locked`, and doctests
+when `crates/` contains at least one doctest block (`/// ```` ` or `//! ```` `).
+The first build also compiles GPUI.
+
+Profiles live in `.config/nextest.toml`:
+- `default` uses `test-threads = "num-cpus"` for solo, post-merge, and CI runs.
+- `worker` uses `test-threads = 4` for concurrent worktree agents
+  (`node scripts/check.mjs --worker`).
+
+For inner-loop scoped runs without `-p` feature-unification rebuilds, run:
+`cargo nextest run --workspace --locked -E 'package(=<crate>)'`
+or `node scripts/check.mjs --fast` (library tests, `zaino-protocol`, and tidy).
+
+`scripts/check.mjs` respects `CARGO_BUILD_JOBS` when it is set. In `--ci`
+mode without `CARGO_BUILD_JOBS`, it defaults to `min(6, available CPUs)`.
 
 Run `node scripts/check.mjs --ci` for the full suite on this machine. It
 runs the `lint`, `tests` and `policy` suites. `policy` runs
@@ -54,3 +67,21 @@ regression test results in the pull request.
       Dismiss stale approvals when the diff changes.
 - [ ] Require `Rust quality` from GitHub Actions and an up-to-date branch.
 - [ ] Activate the ruleset and verify that a failing check blocks merging.
+
+## Target and worktree hygiene
+
+Do not share one `CARGO_TARGET_DIR` across parallel worktrees. Cargo's
+`target/.cargo-lock` serializes concurrent builds and forces rebuilds when
+branches differ. Keep a separate `target/` per worktree and use a shared
+build cache such as `sccache` instead.
+
+In `scripts/check.mjs`, `cargo mutants` runs with
+`CARGO_TARGET_DIR=target/mutants` and `-o target/mutants` so its
+`CARGO_INCREMENTAL=1` artifacts do not pollute `target/debug/incremental`.
+
+Use `node scripts/clean-target.mjs` to inspect stale generated folders inside
+the current checkout's `target/` directory and report other worktree `target/`
+sizes. It is dry-run by default and never deletes worktrees or follows
+symlinks/junctions. Pass `--apply` to remove only the listed known generated
+folders (`target/mutants`, `target/llvm-cov-target`, `target/tmp`, and
+`target/debug/incremental` when `CARGO_INCREMENTAL=0`).

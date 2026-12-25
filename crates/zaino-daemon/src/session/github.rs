@@ -25,6 +25,10 @@ pub(crate) struct ReaderConfig {
     // Only the test startup path can set these.
     pub(crate) bin: Option<PathBuf>,
     pub(crate) api: Option<SocketAddr>,
+    #[cfg(feature = "test-support")]
+    pub(crate) merge_ms: Option<u64>,
+    #[cfg(feature = "test-support")]
+    pub(crate) timer_ms: Option<u64>,
 }
 
 pub(super) struct Reader {
@@ -306,6 +310,11 @@ impl ReaderConfig {
         let mut command = Command::new("gh");
         if let Some(bin) = &self.bin {
             command.env("PATH", bin);
+        }
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
         }
         let mut child = command
             .args(["auth", "token", "--hostname", host])

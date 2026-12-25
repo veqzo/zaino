@@ -105,7 +105,7 @@ Session status dot: needs permission `accent`, running `success` (+ pulse ring),
 
 ## 3. Window layout
 
-Design size 1280×800. Must resize: sidebar and drawer are fixed width, main flexes, content columns are centred with a max width, views scroll.
+Design size 1280×800. Design minimum 1024×700. Native minimum 640×480 logical pixels; GPUI multiplies it by the display scale, so a 1920×1080 screen at 150 % display scale still fits. Must resize: sidebar and drawer are fixed width, main flexes, content columns are centred with a max width, below the design minimum views still work and pages scroll.
 
 ```
 ┌ sidebar 244 ┬ main (flex, margin 8 8 8 0, radius 16, 1px) ┬ drawer 0 | 272 ┐
@@ -134,6 +134,7 @@ Scrollbars: thin, overlay, thumb `#2c2c31`, no track. (The white scrollbar in so
 - **Nav rows** 32px, radius 9: New session (⌘N), Search (⌘K), Agent config (hint "1 drift"), Skill packages (§15.1), Lineups. Each row starts with a 16px icon in the text colour (gap 8). The mockup has no icons here; this file applies.
 - **"WORKSPACES · 2 DAEMONS"** label above a top divider.
 - **Workspace header** 36px: 22px icon tile (radius 7, letter 11/600) · name 13/600 with branch under it (mono 10) · tag ("vps", or session count when collapsed) · 12px chevron. Click toggles.
+- **Missing folder** (the folder was renamed, moved or deleted outside Zaino, or another repository is at the path): the name uses `text_muted`, and the note "Folder not found" (10px, `text_muted`) replaces the branch. Tooltip: the full path. The Sessions stay as they are. Nothing is archived or removed. A new Session or prompt fails with an error that names the path.
 - **Sessions** under it: container with left margin 18, 1px `tree_line` left border, padding-left 7. Rows 28px, 12.5px, `#a9a9b0`; 6px status dot, title with ellipsis, right tag ("Allow?", "Reply", "Error", "now"). 8px gap between workspace groups. Phase 2 adds a second line for Session Progress (§16.2).
 - **Usage block** (top divider): label "USAGE", segmented `5h | Week` (two 42×20 cells, sliding highlight), `+` button opening a pin popover with check marks. One row per pinned harness: 11px harness icon, name, percentage, then a 4px bar. ≥80% turns bar and number `warning`. Unknown limit shows "unknown" with an empty bar. Click a row → Lineups.
 - **Settings & daemons** row 30px, with the vps status dot on the right.
@@ -153,6 +154,8 @@ Shown when the Claude 5h window ≥ 80% and the active lineup is not "agy only".
 6. **Diff card:** header with path and `+14 −5`, tinted rows, mono 12/1.8.
 7. **Sub-agent deck** (sessions with sub-agents): 3 stacked cards of 56px; collapsed offsets top 0/12/24 and side inset 0/16/32; fanned top 0/64/128, inset 0. Click toggles.
 8. **Thinking:** "Thinking…" with an opacity wave across the letters.
+
+**Text selection:** messages, tool lines, tool output, diffs and permission text can be selected. A drag selects over rows and messages, and the list scrolls while the pointer is within 24px of the top or bottom edge. A double click selects a word, a triple click a line. The background of selected text is `accent` at 35 %. ⌘/Ctrl+C copies the text as shown, with one line break between two rows or blocks. A selection in a text field has priority. A click elsewhere and a Session or tab change end the selection. A drag does not open a tool line or a permission result. Plan cards and Sub-agent cards are not selectable.
 
 ### 4.5 Composer dock (max 620, padding 0 20 14)
 - **Context row** above the box, 30px chips: **branch chip** (18px workspace tile, branch icon, branch in mono 11.5) · **Session Progress pill** (§16.3) · spacer · **diff pill** `+40 −5` (opens the drawer on Diff).
@@ -201,7 +204,7 @@ The UI scale setting (§3) is on this page (§15.4).
 Card 460px, radius 22, padding 26, on a 74% scrim. Red icon tile, title, explanation, item row (name + branch), 406×60 hold button, hint "Release to cancel". Use Figtree and the tokens above (the mockup file still uses Geist).
 
 ### 4.13 Session island
-Floating black pill, 56px from the top of main, centred, border `#34343c`. Shown when a permission is pending in a session you are **not** looking at. Collapsed 264×40 ("<session> needs you"); expanded 394×136 with command and "Allow once". Collapses on navigation. On a diff tab it sits 8px below the diff header instead.
+Floating black pill, 56px from the top of main, centred, border `#34343c`. Shown when a permission is pending in a session you are **not** looking at. Collapsed 264×40 ("<session> needs you"); expanded 394×136 with command and "Allow once". The expanded island grows to the height of the command. For a command of more than 8 lines or 400 characters it shows the start with "…" and offers "Read in Session" in place of "Allow once". Hidden characters show as escapes here and on the permission card. Collapses on navigation. On a diff tab it sits 8px below the diff header instead.
 
 ### 4.14 Toast
 Bottom right of main, 16px inset, radius 11, auto-hide after 2.2s. A new toast replaces the current one.
@@ -303,7 +306,7 @@ Lineup switch: **colour sweep** top to bottom over 700ms (`(1-y)/2 < sweep` uses
 
 ## 6. GPUI implementation notes
 
-**Check the pinned GPUI first.** The Client uses the official `gpui` and `gpui_platform` crates 0.3.0 from crates.io, pinned to exactly `=0.3.0`. The project follows upstream [`zed-industries/gpui`](https://github.com/zed-industries/gpui) (tag `v0.3.0`), not a community snapshot. Upstream Zed `gpui`, the crates.io release and `gpui-ce` differ (gpui-ce also has style transitions and springs). Read the examples shipped with the exact version before writing code. The sketches below are **not compiled**.
+**Check the pinned GPUI first.** The Client uses the official `gpui` and `gpui_platform` crates from [`zed-industries/gpui`](https://github.com/zed-industries/gpui), pinned to commit `c267f389bcaee615f712d2dfcd9c6154471852d7`. Release 0.3.0 wakes each window on Windows at every display refresh, and no release has both fixes: frames on demand (upstream #757) and frame records for nested cached views (#648). Go back to crates.io with the next release that contains both ([ARCHITECTURE.md](../../ARCHITECTURE.md#gpui-source)). The project follows the official repository, not a community snapshot. Upstream Zed `gpui`, this commit and `gpui-ce` differ (gpui-ce also has style transitions and springs). Read the examples shipped with the exact version before writing code. The sketches below are **not compiled**.
 
 ### 6.1 Retargetable tween (covers almost all of 5.2)
 `with_animation` is ideal for one-shot enters and loops. For state changes that can be interrupted, keep a tween in view state:
@@ -364,7 +367,7 @@ Orb dots are quads with corner radius = half their size. Put the math in pure fu
 - **Text input / textarea:** use the version's input example or a component crate such as `gpui-component`. Decide this early.
 - **Popovers and menus:** `deferred(anchored()...)`, close on outside click and Esc.
 - **Focus:** `FocusHandle` per interactive element, 2px `accent` focus ring, full keyboard operation.
-- **Shortcuts:** actions + keymap; ⌘ on macOS, Ctrl on Windows/Linux for N, K, B.
+- **Shortcuts:** actions + keymap; ⌘ on macOS, Ctrl on Windows/Linux for N, K, B. macOS only: ⌘M minimizes and ⌃⌘F switches full screen. The menu bar has "Zaino" (Quit Zaino) and "Window" (Minimize, Zoom); AppKit adds its own "Enter Full Screen" entry to the Window menu. Windows and Linux get no window keys from the Client and no menu.
 
 ---
 
@@ -390,7 +393,7 @@ crates/zaino/
 
 ## 8. Done means
 - Each UI ticket includes a Client screenshot at 1280×800 with the mockup's demo data, next to the reference image. The user approves the look of each view. GPUI's headless renderer makes the screenshots on Linux with a software Vulkan driver. Check the title bar and the feel of the motion in a real window.
-- Every view matches its screenshot (`01`–`12` and §13) at 1280×800 and still works at 1024×700 and maximised.
+- Every view matches its screenshot (`01`–`12` and §13) at 1280×800 and still works at the 1024×700 design minimum and maximised.
 - Every interaction in section 4 works with mouse and keyboard.
 - Every row of 5.2–5.4 is implemented, interruptible, and off under Reduce motion.
 - Idle CPU is near zero (no stray frame requests).

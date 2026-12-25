@@ -73,6 +73,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
             0,
             SessionEventKind::PromptSubmitted {
                 text: PROMPT.into(),
+                prompt_id: None,
             },
         ),
         (
@@ -157,6 +158,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
     for (seq, event) in (1..).zip([
         SessionEventKind::PromptSubmitted {
             text: "Prevent duplicate OAuth refreshes when the token expires.".into(),
+            prompt_id: None,
         },
         SessionEventKind::AgentMessageChunk {
             text: "I added a single-flight mutex and started sub-agents to check the callers."
@@ -312,6 +314,7 @@ fn config(client: &MockDaemonClient, session: &str) {
         machine: "local".into(),
         role_id: None,
         role_name: None,
+        policy_id: Some("standard-dev".into()),
         harness_installed: true,
         directory_issue: None,
         rows,
@@ -465,6 +468,7 @@ fn lineups(client: &MockDaemonClient) {
 fn model_mode_event() -> SessionEventKind {
     let selection = |current: &str, options: &[&str]| SessionSelection {
         current_id: current.into(),
+        current_name: Some(current.into()),
         available: options
             .iter()
             .map(|name| SessionSelectionOption {
@@ -839,7 +843,9 @@ cargo nextest run --no-capture tab_bar
 - Flaky tests go into the `ci` profile with retries";
 
 #[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn demo_usage_in_sidebar_and_lineups(app: &mut gpui::TestAppContext) {
+    use crate::ui::test_frames::DrawnBounds as _;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -853,22 +859,23 @@ async fn demo_usage_in_sidebar_and_lineups(app: &mut gpui::TestAppContext) {
     populate(&client).await.expect("demo data");
     let mut init = client.initialize().await.expect("mock initialize");
     init.capabilities.usage = true;
-    let (_, view) = app.add_window_view(|_, cx| {
+    let (_, mut view) = app.add_window_view(|_, cx| {
         let fonts = crate::assets::FontFamilies {
             ui: ".SystemUIFont".into(),
             mono: ".SystemUIFont".into(),
         };
         crate::ui::ZainoShell::new_with_client(runtime.clone(), fonts, client, init, cx)
     });
+    let view = &mut view;
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        view.run_until_parked();
-        if let Some(row) = view.debug_bounds("usage-sidebar-claude-86%") {
-            let trigger = view.debug_bounds("usage-pins").unwrap().center();
+        view.run_until_parked_with_frame();
+        if let Some(row) = view.drawn_bounds("usage-sidebar-claude-86%") {
+            let trigger = view.drawn_bounds("usage-pins").unwrap().center();
             for escape in [true, false] {
                 view.simulate_click(trigger, gpui::Modifiers::default());
-                view.run_until_parked();
-                assert!(view.debug_bounds("claude").is_some());
+                view.run_until_parked_with_frame();
+                assert!(view.drawn_bounds("claude").is_some());
                 if escape {
                     view.simulate_keystrokes("escape");
                 } else {
@@ -877,8 +884,8 @@ async fn demo_usage_in_sidebar_and_lineups(app: &mut gpui::TestAppContext) {
                         gpui::Modifiers::default(),
                     );
                 }
-                view.run_until_parked();
-                assert!(view.debug_bounds("claude").is_none());
+                view.run_until_parked_with_frame();
+                assert!(view.drawn_bounds("claude").is_none());
             }
             view.simulate_click(row.center(), gpui::Modifiers::default());
             break;
@@ -894,6 +901,6 @@ async fn demo_usage_in_sidebar_and_lineups(app: &mut gpui::TestAppContext) {
         "usage-table-agy-5h-unknown",
         "usage-table-agy-week-unknown",
     ] {
-        assert!(view.debug_bounds(selector).is_some(), "{selector}");
+        assert!(view.drawn_bounds(selector).is_some(), "{selector}");
     }
 }

@@ -8,7 +8,7 @@ repository.workspace = true
 
 [features]
 # Test-only seams. Enabled for integration tests; never enable it in a shipped build.
-test-support = []
+test-support = ["zaino-config/test-support"]
 
 [[bin]]
 name = "zaino-daemon"
@@ -59,7 +59,7 @@ tokio = { workspace = true, features = ["test-util"] }
 zaino-daemon = { path = ".", features = ["test-support"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.32", default-features = false, features = ["signal"] }
+nix = { version = "0.32", default-features = false, features = ["process", "signal"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.32", default-features = false, features = ["term"] }

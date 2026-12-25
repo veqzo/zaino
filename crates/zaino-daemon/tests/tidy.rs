@@ -1,7 +1,10 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::Context;
+use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use toml::Value;
 
@@ -12,14 +15,42 @@ const MARKERS: [&str; 3] = [
 ];
 const IGNORE_ATTR: &str = concat!("#[", "ignore");
 const CRATE_ALLOW: &str = concat!("#![", "allow(");
+/// The only functions that convert a size-checked protocol `Frame` to `Message::Text`.
+const MESSAGE_TEXT_SITES: [(&str, &str); 2] = [
+    ("zaino-daemon/src/server.rs", "into_message"),
+    ("zaino/src/daemon_client/ws.rs", "into_message"),
+];
 const DEPENDENCY_DIRECTIONS: [(&str, &[&str]); 5] = [
     ("zaino-protocol", &[]),
     ("zaino-config", &[]),
     ("zaino-harness", &["zaino-config"]),
-    ("zaino", &["zaino-protocol"]),
+    ("zaino", &["zaino-protocol", "zaino-config"]),
     (
         "zaino-daemon",
         &["zaino-protocol", "zaino-config", "zaino-harness"],
+    ),
+];
+
+// GPUI comes from the official repository at one commit, not from crates.io.
+// Reason: the Client needs frames on demand on Windows (upstream #757) and frame
+// records for nested cached views (upstream #648). No release has both.
+// Way back: when a crates.io release has both, pin that exact version, then delete
+// this rule's Git constants and the `[sources]` entries in deny.toml.
+const GPUI_REPOSITORY: &str = "https://github.com/zed-industries/gpui";
+const GPUI_REVISION: &str = "c267f389bcaee615f712d2dfcd9c6154471852d7";
+// The Git dependencies of that commit which reach Cargo.lock. Each is pinned upstream.
+const GPUI_GIT_DEPENDENCIES: [(&str, &str); 3] = [
+    (
+        "https://github.com/Veykril/async-task",
+        "e91a66cfe9fbdbebe189d86a30d7957cececdc71",
+    ),
+    (
+        "https://github.com/zed-industries/font-kit",
+        "94b0f28166665e8fd2f53ff6d268a14955c82269",
+    ),
+    (
+        "https://github.com/zed-industries/xim-rs.git",
+        "16f35a2c881b815a2b6cdfd6687988e84f8447d8",
     ),
 ];
 
@@ -163,7 +194,7 @@ fn workspace_manifests_respect_architecture() -> anyhow::Result<()> {
 
 fn external_dependency_allowed(name: &str, kind: &str, package: &str) -> bool {
     match package {
-        "gpui" | "gpui_platform" => name == "zaino",
+        "gpui" | "gpui_platform" | "gpui_renderer_wgpu" => name == "zaino",
         "tokio" | "tokio-util" | "tokio-tungstenite" if kind == "dependencies" => {
             matches!(name, "zaino" | "zaino-daemon")
         }
@@ -173,7 +204,7 @@ fn external_dependency_allowed(name: &str, kind: &str, package: &str) -> bool {
 
 #[test]
 fn desktop_and_runtime_dependencies_stay_at_the_edges() {
-    for package in ["gpui", "gpui_platform"] {
+    for package in ["gpui", "gpui_platform", "gpui_renderer_wgpu"] {
         assert!(external_dependency_allowed(
             "zaino",
             "dependencies",
@@ -198,6 +229,107 @@ fn desktop_and_runtime_dependencies_stay_at_the_edges() {
             ));
         }
     }
+}
+
+// GPUI runs headless on Linux without these features and opens no window. The Client's
+// dev-dependencies differ, so resolve the features that a shipped build gets.
+#[test]
+fn linux_client_build_keeps_the_display_features() -> anyhow::Result<()> {
+    let output = Command::new(env!("CARGO"))
+        .current_dir(workspace_root())
+        .args([
+            "tree",
+            "--locked",
+            "--package",
+            "zaino",
+            "--edges",
+            "no-dev",
+        ])
+        .args(["--target", "x86_64-unknown-linux-gnu"])
+        .args(["--prefix", "none", "--format", "{p}|{f}"])
+        .output()
+        .context("run cargo tree")?;
+    assert!(
+        output.status.success(),
+        "cargo tree: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let tree = String::from_utf8(output.stdout)?;
+    let features = tree
+        .lines()
+        .find(|line| line.starts_with("gpui_platform_linux "))
+        .and_then(|line| line.split('|').nth(1))
+        .context("gpui_platform_linux in the Linux Client")?
+        .split(',')
+        .collect::<BTreeSet<_>>();
+    for feature in ["wayland", "x11"] {
+        assert!(
+            features.contains(feature),
+            "the Linux Client lost the {feature} feature of gpui_platform"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gpui_comes_from_one_commit_of_the_official_repository() -> anyhow::Result<()> {
+    let root = workspace_root();
+    let workspace = read_manifest(root)?;
+    let client = read_manifest(&root.join("crates/zaino"))?;
+    let mut declarations = vec![
+        &workspace["workspace"]["dependencies"]["gpui"],
+        &workspace["workspace"]["dependencies"]["gpui_platform"],
+    ];
+    let targets = client["target"].as_table().context("Client targets")?;
+    declarations.extend(
+        targets
+            .values()
+            .filter_map(|target| target.get("dev-dependencies")?.get("gpui_renderer_wgpu")),
+    );
+    assert_eq!(declarations.len(), 3, "declare each GPUI crate once");
+    for declaration in declarations {
+        assert_eq!(
+            declaration.get("git").and_then(Value::as_str),
+            Some(GPUI_REPOSITORY)
+        );
+        assert_eq!(
+            declaration.get("rev").and_then(Value::as_str),
+            Some(GPUI_REVISION)
+        );
+    }
+
+    let expected = std::iter::once((GPUI_REPOSITORY, GPUI_REVISION))
+        .chain(GPUI_GIT_DEPENDENCIES)
+        .map(|(url, rev)| format!("git+{url}?rev={rev}#{rev}"))
+        .collect::<BTreeSet<_>>();
+    let lock: Value = toml::from_str(&fs::read_to_string(root.join("Cargo.lock"))?)?;
+    let locked = lock["package"]
+        .as_array()
+        .context("locked packages")?
+        .iter()
+        .filter_map(|package| package.get("source")?.as_str())
+        .filter(|source| source.starts_with("git+"))
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(locked, expected, "Cargo.lock Git sources");
+
+    let deny: Value = toml::from_str(&fs::read_to_string(root.join("deny.toml"))?)?;
+    let sources = &deny["sources"];
+    assert_eq!(sources["unknown-git"].as_str(), Some("deny"));
+    assert_eq!(sources["unknown-registry"].as_str(), Some("deny"));
+    assert_eq!(sources["required-git-spec"].as_str(), Some("rev"));
+    assert!(sources.get("allow-org").is_none());
+    let allowed = sources["allow-git"]
+        .as_array()
+        .context("allowed Git sources")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<BTreeSet<_>>();
+    let repositories = std::iter::once(GPUI_REPOSITORY)
+        .chain(GPUI_GIT_DEPENDENCIES.map(|(url, _)| url))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(allowed, repositories, "deny.toml Git sources");
+    Ok(())
 }
 
 fn check_source(path: &Path, src: &str, violations: &mut Vec<String>) {
@@ -269,6 +401,205 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
             out.push(path);
         }
     }
+    Ok(())
+}
+
+fn message_text_constructions(
+    path: &str,
+    src: &str,
+    allowed: &[(&str, &str)],
+) -> syn::Result<Vec<String>> {
+    let file = syn::parse_file(src)?;
+    let mut checker = MessageTextCalls {
+        path,
+        allowed,
+        functions: Vec::new(),
+        violations: Vec::new(),
+    };
+    checker.visit_file(&file);
+    Ok(checker.violations)
+}
+
+struct MessageTextCalls<'a> {
+    path: &'a str,
+    allowed: &'a [(&'a str, &'a str)],
+    functions: Vec<String>,
+    violations: Vec<String>,
+}
+
+impl MessageTextCalls<'_> {
+    fn allowed_site(&self) -> bool {
+        let Some(function) = self.functions.last() else {
+            return false;
+        };
+        self.allowed
+            .iter()
+            .any(|&(path, name)| path == self.path && name == function)
+    }
+}
+
+fn is_message_text_path(expr: &syn::Expr) -> bool {
+    let syn::Expr::Path(path) = expr else {
+        return false;
+    };
+    let segments: Vec<String> = path
+        .path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    matches!(
+        segments.as_slice(),
+        [.., message, text] if message == "Message" && text == "Text"
+    )
+}
+
+fn meta_contains_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::List(list) if list.path.is_ident("not") => false,
+        syn::Meta::List(list) => list
+            .parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+            .is_ok_and(|nested| nested.iter().any(meta_contains_test)),
+        syn::Meta::NameValue(_) => false,
+    }
+}
+
+fn is_test_attr(attr: &syn::Attribute) -> bool {
+    if attr
+        .path()
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident == "test")
+    {
+        return true;
+    }
+    if !attr.path().is_ident("cfg") {
+        return false;
+    }
+    attr.parse_args::<syn::Meta>()
+        .is_ok_and(|meta| meta_contains_test(&meta))
+}
+
+fn is_test_item(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(is_test_attr)
+}
+
+impl<'ast> Visit<'ast> for MessageTextCalls<'_> {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, item);
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        self.functions.push(item.sig.ident.to_string());
+        visit::visit_item_fn(self, item);
+        self.functions.pop();
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        self.functions.push(item.sig.ident.to_string());
+        visit::visit_impl_item_fn(self, item);
+        self.functions.pop();
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if is_message_text_path(&call.func) && !self.allowed_site() {
+            self.violations.push("Message::Text".to_owned());
+        }
+        visit::visit_expr_call(self, call);
+    }
+}
+
+#[test]
+fn message_text_check_flags_constructions_and_allows_patterns_and_tests() -> anyhow::Result<()> {
+    let forbidden = r"
+        fn send(payload: String) {
+            let _ = Message::Text(payload.into());
+        }
+    ";
+    assert_eq!(
+        message_text_constructions(
+            "zaino/src/daemon_client/ws.rs",
+            forbidden,
+            &MESSAGE_TEXT_SITES,
+        )?,
+        ["Message::Text"]
+    );
+
+    let pattern = r"
+        fn receive(message: Message) {
+            if let Message::Text(text) = message {
+                drop(text);
+            }
+        }
+    ";
+    assert_eq!(
+        message_text_constructions(
+            "zaino/src/daemon_client/ws.rs",
+            pattern,
+            &MESSAGE_TEXT_SITES,
+        )?,
+        Vec::<String>::new()
+    );
+
+    let test = r"
+        #[cfg(test)]
+        mod tests {
+            #[test]
+            fn fixture() {
+                let _ = Message::Text(String::new().into());
+            }
+        }
+    ";
+    assert_eq!(
+        message_text_constructions("zaino/src/daemon_client/ws.rs", test, &MESSAGE_TEXT_SITES,)?,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+#[test]
+fn message_text_is_only_constructed_by_frame_converters() -> anyhow::Result<()> {
+    let crates_dir = workspace_root().join("crates");
+    let mut violations = Vec::new();
+    for member in fs::read_dir(&crates_dir).expect("walk crates/") {
+        let src = member.expect("read crate entry").path().join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_rs_files(&src, &mut files)?;
+        files.sort();
+        for file in files {
+            let relative = file
+                .strip_prefix(&crates_dir)
+                .context("source under crates/")?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let contents = fs::read_to_string(&file).expect("read Rust source");
+            let found = message_text_constructions(&relative, &contents, &MESSAGE_TEXT_SITES)
+                .with_context(|| format!("parse {}", file.display()))?;
+            violations.extend(
+                found
+                    .into_iter()
+                    .map(|found| format!("{relative}: {found}")),
+            );
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "construct Message::Text only by converting a protocol Frame:\n{}",
+        violations.join("\n")
+    );
     Ok(())
 }
 
@@ -638,6 +969,58 @@ fn workspace_is_tidy() {
 }
 
 #[test]
+fn clippy_forbids_unbounded_lines_accept_and_ctrl_c() -> anyhow::Result<()> {
+    let clippy: Value = toml::from_str(&fs::read_to_string(workspace_root().join("clippy.toml"))?)?;
+    let entries = clippy["disallowed-methods"]
+        .as_array()
+        .context("clippy.toml disallowed-methods")?;
+    for path in [
+        "tokio::io::AsyncBufReadExt::lines",
+        "tokio::io::AsyncBufReadExt::read_line",
+        "tokio::io::Lines::next_line",
+        "std::io::BufRead::lines",
+        "tokio::net::TcpListener::accept",
+        "tokio::signal::ctrl_c",
+    ] {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.get("path").and_then(Value::as_str) == Some(path))
+            .with_context(|| format!("clippy.toml must disallow {path}"))?;
+        let reason = entry.get("reason").and_then(Value::as_str).unwrap_or("");
+        assert!(
+            !reason.is_empty(),
+            "clippy.toml entry for {path} needs a reason"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn clippy_forbids_raw_file_replacement() -> anyhow::Result<()> {
+    let clippy: Value = toml::from_str(&fs::read_to_string(workspace_root().join("clippy.toml"))?)?;
+    let entries = clippy["disallowed-methods"]
+        .as_array()
+        .context("clippy.toml disallowed-methods")?;
+    for path in [
+        "tempfile::NamedTempFile::persist",
+        "tempfile::TempPath::persist",
+        "std::fs::rename",
+        "tokio::fs::rename",
+    ] {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.get("path").and_then(Value::as_str) == Some(path))
+            .with_context(|| format!("clippy.toml must disallow {path}"))?;
+        let reason = entry.get("reason").and_then(Value::as_str).unwrap_or("");
+        assert!(
+            !reason.is_empty(),
+            "clippy.toml entry for {path} needs a reason"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn tidy_checker_flags_violations_and_accepts_clean_code() {
     let dummy = Path::new("sample.rs");
     let bad = format!(
@@ -663,7 +1046,7 @@ fn tidy_checker_flags_violations_and_accepts_clean_code() {
 #[test]
 fn orchestration_caller_uses_constant_time_comparison() -> anyhow::Result<()> {
     // Successful and failed requests alone cannot detect an early-exit comparison.
-    let source = include_str!("../../src/session.rs");
+    let source = include_str!("../src/session.rs");
     let (_, body) = source
         .split_once("async fn caller(")
         .context("Session caller")?;

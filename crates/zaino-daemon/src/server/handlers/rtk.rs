@@ -16,6 +16,8 @@ use tokio::{
 };
 use zaino_protocol::{METHOD_RTK_INSTALL, METHOD_RTK_WIRE, RtkInstallParams, RtkStatus};
 
+const RTK_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 // Reject overlapping installs across connections without blocking Store edits.
 fn reserve_install() -> Result<tokio::sync::MutexGuard<'static, ()>, JsonRpcError> {
     static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -142,9 +144,19 @@ async fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command.args(args);
     let install = args.is_empty();
-    let timeout = Duration::from_secs(if install { 600 } else { 5 });
+    let timeout = if install {
+        zaino_protocol::daemon_timeout(METHOD_RTK_INSTALL)
+            .ok_or_else(|| JsonRpcError::domain_error("rtk.install has no Daemon time limit"))?
+    } else {
+        RTK_PROBE_TIMEOUT
+    };
     let mut child = match command.spawn() {
         Err(e) if !install && e.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result.map_err(|e| JsonRpcError::domain_error(format!("{name}: {e}")))?,

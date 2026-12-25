@@ -3,25 +3,42 @@ use super::{
     Context, DaemonClientError, FocusHandle, SessionGetParams, Window, ZainoShell, colors,
 };
 use gpui::prelude::FluentBuilder as _;
-use gpui::{InteractiveElement as _, ParentElement as _, Styled as _, div};
+use gpui::{InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, div};
 
-pub(super) struct Dialog {
+#[derive(Default)]
+pub(super) struct PinView {
+    dialog: Option<Dialog>,
+}
+
+struct Dialog {
     id: String,
     focus: FocusHandle,
     input: String,
     error: Option<&'static str>,
     pending: bool,
 }
+
 pub(super) enum Change {
     Pin(Option<String>),
     Unpin,
 }
 
-impl ZainoShell {
-    pub(super) fn open_pin(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+/// What a key did in the dialog.
+enum Key {
+    Ignored,
+    Handled,
+    Submit { id: String, ticket: String },
+}
+
+impl PinView {
+    pub(super) fn is_open(&self) -> bool {
+        self.dialog.is_some()
+    }
+
+    fn open(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        self.pin_dialog = Some(Dialog {
+        self.dialog = Some(Dialog {
             id: id.to_owned(),
             focus,
             input: String::new(),
@@ -30,27 +47,76 @@ impl ZainoShell {
         });
         cx.notify();
     }
-    pub(super) fn pin_key(&mut self, key: &str, cx: &mut Context<Self>) {
-        let Some(dialog) = self.pin_dialog.as_mut() else {
-            return;
+
+    pub(super) fn close(&mut self, cx: &mut Context<Self>) {
+        if self.dialog.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn key(&mut self, key: &str, cx: &mut Context<Self>) -> Key {
+        let Some(dialog) = self.dialog.as_mut() else {
+            return Key::Ignored;
         };
+        let mut result = Key::Handled;
         match key {
-            "escape" => self.pin_dialog = None,
+            "escape" => self.dialog = None,
             "enter" if !dialog.pending => {
                 let input = dialog.input.trim().to_owned();
                 if zaino_protocol::parse_ticket_reference(&input).is_none() {
                     dialog.error = Some("Enter #42, owner/repo#42 or a GitHub issue URL");
                 } else {
                     dialog.pending = true;
-                    let id = dialog.id.clone();
-                    self.change_pin(&id, Change::Pin(Some(input)), cx);
+                    result = Key::Submit {
+                        id: dialog.id.clone(),
+                        ticket: input,
+                    };
                 }
             }
-            _ => return,
+            _ => return Key::Ignored,
+        }
+        cx.notify();
+        result
+    }
+
+    /// Ends the wait for a change of `id`. `Err` keeps the dialog open with the message.
+    /// Returns whether the dialog was waiting for it.
+    fn finish(
+        &mut self,
+        id: &str,
+        result: Result<(), &'static str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(dialog) = self.dialog.as_mut().filter(|d| d.id == id && d.pending) else {
+            return false;
+        };
+        match result {
+            Ok(()) => self.dialog = None,
+            Err(message) => {
+                dialog.pending = false;
+                dialog.error = Some(message);
+            }
+        }
+        cx.notify();
+        true
+    }
+}
+
+impl ZainoShell {
+    pub(super) fn open_pin(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.pin_view
+            .update(cx, |view, cx| view.open(id, window, cx));
+    }
+
+    pub(super) fn pin_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        match self.pin_view.update(cx, |view, cx| view.key(key, cx)) {
+            Key::Ignored => return,
+            Key::Handled => {}
+            Key::Submit { id, ticket } => self.change_pin(&id, Change::Pin(Some(ticket)), cx),
         }
         cx.stop_propagation();
-        cx.notify();
     }
+
     pub(super) fn change_pin(&mut self, id: &str, change: Change, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -77,15 +143,11 @@ impl ZainoShell {
         cx.spawn(async move |this, cx| {
             let result = request.await;
             drop(this.update(cx, |shell, cx| {
-                let dialog = shell
-                    .pin_dialog
-                    .as_mut()
-                    .filter(|d| d.id == id && d.pending);
                 match result {
                     Ok(Ok(reply)) => {
-                        if dialog.is_some() {
-                            shell.pin_dialog = None;
-                        }
+                        shell
+                            .pin_view
+                            .update(cx, |view, cx| view.finish(&id, Ok(()), cx));
                         shell.ticket_details.close();
                         if let Some(session) = shell.workspace_shell.model.session(&id) {
                             let mut session = zaino_protocol::SessionDto::clone(session);
@@ -105,25 +167,27 @@ impl ZainoShell {
                         } else {
                             "Could not update Ticket"
                         };
-                        if let Some(d) = dialog {
-                            d.pending = false;
-                            d.error = Some(message);
-                        } else {
+                        let shown = shell
+                            .pin_view
+                            .update(cx, |view, cx| view.finish(&id, Err(message), cx));
+                        if !shown {
                             shell.show_toast(message.to_owned(), true, cx);
                         }
                     }
                 }
+                shell.publish_ticket_details(cx);
                 cx.notify();
             }));
         })
         .detach();
     }
-    pub(super) fn render_pin(
-        &self,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Option<crate::ui::components::Dialog> {
-        let d = self.pin_dialog.as_ref()?;
+}
+
+impl PinView {
+    fn dialog(&self, cx: &Context<Self>) -> Option<crate::ui::components::Dialog> {
+        let d = self.dialog.as_ref()?;
+        crate::ui::count_render!(crate::ui::redraw_budget::View::PinDialog);
+        let view = cx.entity();
         let field = crate::ui::text_input::text_field(
             div()
                 .id("ticket-pin-input")
@@ -140,20 +204,23 @@ impl ZainoShell {
             &d.input,
             "#42, owner/repo#42 or issue URL",
             &d.focus,
-            window,
-            cx,
-            cx.listener(|shell, text: &str, _, cx| {
-                if let Some(d) = shell.pin_dialog.as_mut() {
-                    text.clone_into(&mut d.input);
-                    d.error = None;
+            move |text, _, cx| {
+                let text = text.to_owned();
+                view.update(cx, |view, cx| {
+                    if let Some(d) = view.dialog.as_mut() {
+                        text.clone_into(&mut d.input);
+                        d.error = None;
+                    }
                     cx.notify();
-                }
-            }),
+                });
+            },
         );
         Some(crate::ui::components::Dialog {
             id: "ticket-pin",
             width: 360.,
+            on_scrim: None,
             body: div()
+                .debug_selector(|| "ticket-pin-dialog".into())
                 .flex()
                 .flex_col()
                 .gap(crate::theme::unit(8.))
@@ -176,5 +243,12 @@ impl ZainoShell {
                     )
                 }),
         })
+    }
+}
+
+impl Render for PinView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dialog = self.dialog(cx).map(IntoElement::into_any_element);
+        div().relative().size_full().children(dialog)
     }
 }

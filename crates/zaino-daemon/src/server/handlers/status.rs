@@ -68,6 +68,7 @@ pub(super) async fn handle_initialize(
             sessions: true,
             lineups: true,
             usage: true,
+            list_notifications: true,
             supported_harnesses: HarnessKind::ALL.to_vec(),
         },
     })
@@ -179,6 +180,7 @@ fn convert_effective_report(
         machine: report.machine.as_str().to_owned(),
         role_id: report.role_id,
         role_name: report.role_name,
+        policy_id: Some(report.policy_id),
         harness_installed: report.harness_installed,
         directory_issue: report.directory_issue,
         rows,

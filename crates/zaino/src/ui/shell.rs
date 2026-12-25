@@ -2,25 +2,39 @@
 
 mod context_menu;
 pub(crate) mod daemons;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", debug_assertions)))]
+#[path = "../../tests/fixtures/screenshot_demo.rs"]
+pub(super) mod demo;
 mod lineups;
-mod packages;
+pub(crate) mod packages;
 mod palette;
 mod quit;
+#[cfg(all(test, debug_assertions))]
+mod scale_layout;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod screenshots;
+mod sync_popover;
 mod ticket_pin;
+mod ticket_popover;
 mod toast;
 mod usage;
+mod window_actions;
 mod workspaces;
+pub(crate) use packages::SkillPackagesPage;
+pub(crate) use workspaces::{session_status, session_title, workspace_color};
 
 use crate::ui::KeyboardControl as _;
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, AppContext as _, Bounds, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, Size,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, point, px,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
@@ -28,30 +42,126 @@ use zaino_protocol::{InitializeResult, SessionDto, SessionGetParams, ShownSessio
 
 use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
-use crate::daemon_launcher::{DaemonLaunchConfig, ManagedDaemonProcess, connect_or_launch};
-use crate::model::packages::SkillPackagesViewModel;
+use crate::daemon_launcher::{
+    DaemonLaunchConfig, ManagedDaemonProcess, RESTART_STOP_TIMEOUT, connect_after_restart,
+    connect_or_launch,
+};
+use crate::model::workspaces::Tab;
 use crate::model::{
     AgentConfigMode, ConnectionState, NavRoute, ShellState, SidebarItem, SyncAction, SyncBadge,
-    SyncToast, SyncViewModel,
+    SyncViewModel,
 };
 use crate::theme::{colors, layout, unit};
 use crate::ui::agent_config::AgentConfigFiles;
+use crate::ui::animation_slot::{AnimationSlot, fill as overlay_fill};
+use crate::ui::layers::Layer;
 use crate::ui::pixel_wave::PixelWave;
 use crate::ui::segmented::{SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, highlight_overlay};
-use crate::ui::sidebar::{SidebarFocus, SidebarSlots, render_sidebar};
+use crate::ui::sidebar::{Sidebar, SidebarFocus, SidebarModel};
 use crate::ui::sync_row::PulseRing;
 use crate::ui::title_bar::TitleBar;
 use crate::ui::views::EffectiveConfigView;
 use crate::ui::views::SettingsPage;
 use crate::ui::views::effective_config::EffectiveEvent;
 use crate::ui::views::settings::SettingsEvent;
-use crate::ui::views::skill_packages::{self, SkillPackagesFocus};
 
 gpui::actions!(zaino, [FocusNext, FocusPrev]);
 
 const MODE_SWITCH_WIDTHS: [f32; 2] = [80.0, 80.0];
+/// Minimum width of the scaled Settings page content in design units.
+///
+/// It fits a 1280×800 window at 150 % with the sidebar and no right panel.
+const SETTINGS_SCALED_MIN_WIDTH: f32 = 580.0;
+
+/// Why a connection starts.
+enum Launch {
+    Fresh,
+    /// The Daemon accepted `daemon.restart`. Holds the old child, if this Client started it.
+    AfterRestart(Option<ManagedDaemonProcess>),
+}
+
+/// Initial window bounds and minimum size fitted to a display work area.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowFit {
+    /// Initial window bounds, centred in the work area.
+    pub bounds: Bounds<Pixels>,
+    /// Minimum window size, capped to the work area.
+    pub min_size: Size<Pixels>,
+}
+
+/// Fits the first window bounds and the minimum size into a screen work area.
+///
+/// On a large work area the initial bounds keep `default_size` and are centred
+/// in the work area. On a smaller work area both the initial size and the
+/// minimum size cap at the work area, so the window fits and can still be
+/// resized down to the fit. `work_area` is the display's visible bounds in
+/// logical pixels (the work area without the taskbar or dock).
+pub fn window_fit(
+    work_area: Bounds<Pixels>,
+    default_size: Size<Pixels>,
+    min_size: Size<Pixels>,
+) -> WindowFit {
+    let work_size = work_area_size(work_area);
+    let initial_size = Size::new(
+        default_size.width.clamp(px(0.0), work_size.width),
+        default_size.height.clamp(px(0.0), work_size.height),
+    );
+    WindowFit {
+        bounds: Bounds::centered_at(work_area.center(), initial_size),
+        min_size: min_size_within(work_size, min_size),
+    }
+}
+
+/// Fits window bounds into the current work area and between the minimum size
+/// and the work area.
+///
+/// The origin stays put unless the size changes or `clamp_origin` is true. A
+/// display scale change can move the suggested frame outside the new work area
+/// even when its size fits, so the caller clamps the origin there. On Windows
+/// the bounds are the visible frame, matching `PlatformDisplay::visible_bounds`.
+pub(crate) fn fit_window_bounds(
+    bounds: Bounds<Pixels>,
+    work_area: Bounds<Pixels>,
+    min_size: Size<Pixels>,
+    clamp_origin: bool,
+) -> Bounds<Pixels> {
+    let work_size = work_area_size(work_area);
+    let minimum = min_size_within(work_size, min_size);
+    let width = bounds.size.width.clamp(minimum.width, work_size.width);
+    let height = bounds.size.height.clamp(minimum.height, work_size.height);
+    let size_changed = width != bounds.size.width || height != bounds.size.height;
+    let origin = if size_changed || clamp_origin {
+        let max_x = work_area.origin.x + (work_size.width - width);
+        let max_y = work_area.origin.y + (work_size.height - height);
+        point(
+            bounds.origin.x.clamp(work_area.origin.x, max_x),
+            bounds.origin.y.clamp(work_area.origin.y, max_y),
+        )
+    } else {
+        bounds.origin
+    };
+    Bounds::new(origin, Size::new(width, height))
+}
+
+fn work_area_size(work_area: Bounds<Pixels>) -> Size<Pixels> {
+    Size::new(
+        work_area.size.width.max(px(0.0)),
+        work_area.size.height.max(px(0.0)),
+    )
+}
+
+fn min_size_within(work_size: Size<Pixels>, min_size: Size<Pixels>) -> Size<Pixels> {
+    Size::new(
+        min_size.width.max(px(0.0)).min(work_size.width),
+        min_size.height.max(px(0.0)).min(work_size.height),
+    )
+}
 
 /// Root GPUI view owning shell state, daemon connection, and keyboard focus.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the shell tracks independent quitting, retry, restart and window-fit flags"
+)]
 pub struct ZainoShell {
     tokio_rt: Arc<Runtime>,
     fonts: FontFamilies,
@@ -62,12 +172,18 @@ pub struct ZainoShell {
     selected_remote: Option<gpui::Entity<Self>>,
     state: ShellState,
     workspace_shell: workspaces::WorkspaceShell,
-    sidebar_rows: std::collections::BTreeMap<String, crate::model::progress::SidebarRowMotion>,
-    sidebar_pulses:
-        std::collections::BTreeMap<String, gpui::Entity<crate::ui::sync_row::PulseRing>>,
+    sidebar_model: crate::model::shared::Shared<SidebarModel>,
+    sidebar: gpui::Entity<Sidebar>,
     lineups: lineups::Lineups,
+    lineups_page: gpui::Entity<lineups::LineupsPage>,
     usage: usage::UsageView,
-    connection: ConnectionState,
+    usage_sidebar: gpui::Entity<usage::UsageSidebar>,
+    usage_pin_trigger: gpui::FocusHandle,
+    usage_notice: gpui::Entity<usage::UsageNotice>,
+    offline_bar_view: gpui::Entity<daemons::OfflineBar>,
+    right_panel: gpui::Entity<workspaces::RightPanel>,
+    view_models: ViewModels,
+    connection: crate::model::shared::Shared<ConnectionState>,
     client: Option<Arc<dyn DaemonClient>>,
     managed_daemon: Option<ManagedDaemonProcess>,
     ssh: Option<crate::daemon_client::ws::SshProcess>,
@@ -77,29 +193,64 @@ pub struct ZainoShell {
     effective_view: gpui::Entity<EffectiveConfigView>,
     root_focus: FocusHandle,
     focus_lost: Option<gpui::Subscription>,
+    /// Focus at the last render; a change scrolls the new control into view.
+    scrolled_focus: Option<gpui::WeakFocusHandle>,
+    #[cfg(test)]
+    renders: usize,
     sidebar_focus: SidebarFocus,
-    packages_focus: SkillPackagesFocus,
-    skill_packages: SkillPackagesViewModel,
+    packages: Entity<SkillPackagesPage>,
     retry_focus: FocusHandle,
     retry_focus_pending: bool,
     mode_highlight: SlidingHighlight,
     sync: SyncViewModel,
+    clock: gpui::Entity<super::relative_clock::RelativeClock>,
     sync_pulse: gpui::Entity<PulseRing>,
     applied_scale: crate::model::settings::UiScale,
+    /// Scroll position of each scaled page, keyed by route and open tab.
+    scaled_page_scrolls: HashMap<String, gpui::ScrollHandle>,
+    fit_window_to_work_area: bool,
+    window_fit_observer: Option<gpui::Subscription>,
+    window_scale_factor: Option<f32>,
     settings_page: gpui::Entity<SettingsPage>,
     settings_subscription: Option<gpui::Subscription>,
     effective_subscription: Option<gpui::Subscription>,
-    ui_toast: Option<SyncToast>,
-    ui_toast_seq: u64,
     restart_pending: bool,
-    palette: palette::CommandPalette,
-    context_menu: context_menu::SessionContextMenu,
-    pin_dialog: Option<ticket_pin::Dialog>,
+    palette_view: gpui::Entity<palette::PaletteView>,
+    context_menu_view: gpui::Entity<context_menu::ContextMenuView>,
+    toast_view: gpui::Entity<toast::ToastView>,
+    island_view: gpui::Entity<workspaces::IslandView>,
+    ticket_details_view: gpui::Entity<ticket_popover::TicketPopover>,
+    sync_popover_view: gpui::Entity<sync_popover::SyncPopoverView>,
+    pin_view: gpui::Entity<ticket_pin::PinView>,
+    package_dialog_view: gpui::Entity<packages::PackageDialogView>,
     hold_delete_dialog: Option<gpui::Entity<crate::ui::hold_delete::HoldDeleteDialog>>,
+    hold_delete_subscription: Option<gpui::Subscription>,
     ticket_details: crate::ui::views::ticket_details::TicketDetailsState,
     reported_shown: Option<Vec<String>>,
     pixel_wave: gpui::Entity<PixelWave>,
     wave_visibility: Option<gpui::Subscription>,
+    shell_view: Entity<ShellView>,
+    _shell_observer: Subscription,
+    wake: Entity<OverlayWake>,
+    thinking: Entity<workspaces::session::Thinking>,
+    thinking_bounds: AnimationSlot,
+    wave_bounds: AnimationSlot,
+    animation_generation: Rc<Cell<u64>>,
+    // A cached region that GPUI reuses does not measure its slots again. Each
+    // region therefore ages its own slots, only when it renders.
+    messages_generation: Rc<Cell<u64>>,
+}
+
+/// The content that the shell publishes for the views that only show it.
+#[derive(Default)]
+struct ViewModels {
+    usage_sidebar: crate::model::shared::Shared<Option<usage::UsageSidebarSnapshot>>,
+    usage_table: crate::model::shared::Shared<Option<usage::UsageTableSnapshot>>,
+    sync_popover: crate::model::shared::Shared<Option<sync_popover::SyncPopoverModel>>,
+    ticket_details: crate::model::shared::Shared<Option<ticket_popover::TicketPopoverModel>>,
+    notice: crate::model::shared::Shared<Option<usage::UsageNoticeSnapshot>>,
+    lineups: crate::model::shared::Shared<Option<lineups::LineupsSnapshot>>,
+    right_panel: crate::model::shared::Shared<Option<workspaces::RightPanelModel>>,
 }
 
 impl ZainoShell {
@@ -114,8 +265,9 @@ impl ZainoShell {
         let mut shell = Self::build(tokio_rt, fonts, settings_page, cx);
         shell.state.navigate(NavRoute::Workspace);
         shell.workspace_shell.path = tabs_path;
+        shell.fit_window_to_work_area = true;
         shell.set_remotes(Vec::new(), cx);
-        shell.start_daemon_connection(cx);
+        shell.start_daemon_connection(Launch::Fresh, cx);
         shell
     }
 
@@ -149,14 +301,102 @@ impl ZainoShell {
         ]);
         let reduce_motion = settings_page.read(cx).reduce_motion();
         cx.set_reduce_motion(reduce_motion);
+        let wake = cx.new(|_| OverlayWake);
+        let wake_id = wake.entity_id();
+        let animation_generation = Rc::new(Cell::new(1_u64));
+        let slot = || AnimationSlot::new(wake_id).with_generation(Rc::clone(&animation_generation));
+        let messages_generation = Rc::new(Cell::new(1_u64));
+        // The Lineups page is cached, so it ages this slot itself.
+        let orb_bounds = AnimationSlot::new(wake_id);
+        let thinking_bounds = slot().with_generation(Rc::clone(&messages_generation));
+        let wave_bounds = slot();
+        // The Agent config page is cached, so it ages this slot itself.
+        let pixel_bar_bounds = AnimationSlot::new(wake_id);
+        let thinking = cx.new(|_| workspaces::session::Thinking::new());
         let sync_pulse = cx.new(|_| PulseRing::new("sync-pulse", colors::SUCCESS));
         let files_view = cx.new(|cx| {
-            AgentConfigFiles::new(Arc::clone(&tokio_rt), fonts.clone(), reduce_motion, cx)
+            AgentConfigFiles::new(
+                Arc::clone(&tokio_rt),
+                fonts.clone(),
+                reduce_motion,
+                pixel_bar_bounds,
+                cx,
+            )
         });
         let effective_view = cx.new(|cx| {
             EffectiveConfigView::new(Arc::clone(&tokio_rt), fonts.clone(), reduce_motion, cx)
         });
         let pixel_wave = cx.new(|_| PixelWave::new());
+        let clock = cx.new(super::relative_clock::RelativeClock::new);
+        cx.observe(&clock, |shell, _, cx| {
+            shell.refresh_sync_state(cx);
+            shell.publish_ticket_details(cx);
+            cx.notify();
+        })
+        .detach();
+        let shell_view = {
+            let weak = cx.weak_entity();
+            cx.new(|_| ShellView { shell: weak })
+        };
+        let shell_observer = cx.observe_self(|shell, cx| {
+            shell.shell_view.update(cx, |_, cx| cx.notify());
+            shell.notify_island(cx);
+        });
+        let sidebar_focus = SidebarFocus::new(cx);
+        let shell_weak = cx.weak_entity();
+        let sidebar = cx.new(|_| {
+            Sidebar::new(
+                shell_weak,
+                sidebar_focus.clone(),
+                fonts.clone(),
+                clock.clone(),
+                sync_pulse.clone(),
+                wake_id,
+            )
+        });
+        let shell_entity = cx.entity();
+        let lineups = lineups::Lineups::new(cx, orb_bounds);
+        let usage_table = cx.new(|_| usage::UsageTable::new(&shell_entity, fonts.clone()));
+        let usage_pin_trigger = cx.focus_handle().tab_stop(true);
+        let usage_sidebar =
+            cx.new(|_| usage::UsageSidebar::new(&shell_entity, usage_pin_trigger.clone()));
+        let usage_notice = cx.new(|_| usage::UsageNotice::new(&shell_entity));
+        let lineups_page = cx.new(|_| {
+            lineups::LineupsPage::new(
+                &shell_entity,
+                fonts.clone(),
+                lineups.orb.clone(),
+                lineups.orb_bounds.clone(),
+                lineups.highlight.clone(),
+                usage_table.clone(),
+            )
+        });
+        let offline_bar_view = cx.new(|_| daemons::OfflineBar::new());
+        let right_panel = cx.new(|_| workspaces::RightPanel::new(&shell_entity, fonts.clone()));
+        let shell_weak = cx.weak_entity();
+        let palette_view =
+            cx.new(|cx| palette::PaletteView::new(shell_weak.clone(), reduce_motion, cx));
+        let context_menu_view = cx.new(|_| context_menu::ContextMenuView::new(shell_weak.clone()));
+        let toast_view = cx.new(|_| toast::ToastView::new(shell_weak.clone()));
+        let island_view = cx.new(|_| workspaces::IslandView::new(shell_weak.clone()));
+        let ticket_details_view =
+            cx.new(|_| ticket_popover::TicketPopover::new(shell_weak.clone()));
+        let sync_popover_view =
+            cx.new(|_| sync_popover::SyncPopoverView::new(shell_weak.clone(), fonts.clone()));
+        let pin_view = cx.new(|_| ticket_pin::PinView::default());
+        let packages = cx.new(|cx| {
+            SkillPackagesPage::new(
+                Arc::clone(&tokio_rt),
+                fonts.clone(),
+                settings_page.clone(),
+                cx,
+            )
+        });
+        let package_dialog_view =
+            cx.new(|_| packages::PackageDialogView::new(packages.downgrade()));
+        packages.update(cx, |page, _| {
+            page.set_dialog_view(package_dialog_view.entity_id());
+        });
         let mut shell = Self {
             tokio_rt,
             fonts,
@@ -170,11 +410,18 @@ impl ZainoShell {
                 ..ShellState::default()
             },
             workspace_shell: workspaces::WorkspaceShell::default(),
-            sidebar_rows: std::collections::BTreeMap::new(),
-            sidebar_pulses: std::collections::BTreeMap::new(),
-            lineups: lineups::Lineups::new(cx),
+            sidebar_model: crate::model::shared::Shared::default(),
+            sidebar,
+            lineups,
+            lineups_page,
             usage: usage::UsageView::default(),
-            connection: ConnectionState::Connecting,
+            usage_sidebar,
+            usage_pin_trigger,
+            usage_notice,
+            offline_bar_view,
+            right_panel,
+            view_models: ViewModels::default(),
+            connection: crate::model::shared::Shared::default(),
             client: None,
             managed_daemon: None,
             ssh: None,
@@ -184,30 +431,85 @@ impl ZainoShell {
             effective_view,
             root_focus: cx.focus_handle(),
             focus_lost: None,
-            sidebar_focus: SidebarFocus::new(cx),
-            packages_focus: SkillPackagesFocus::new(cx),
-            skill_packages: SkillPackagesViewModel::new(),
+            scrolled_focus: None,
+            #[cfg(test)]
+            renders: 0,
+            sidebar_focus,
+            packages,
             retry_focus: cx.focus_handle().tab_stop(true),
             retry_focus_pending: false,
-            mode_highlight: SlidingHighlight::new(&MODE_SWITCH_WIDTHS, 0, reduce_motion),
+            mode_highlight: SlidingHighlight::new_at(
+                &MODE_SWITCH_WIDTHS,
+                0,
+                reduce_motion,
+                cx.background_executor().now(),
+            ),
             sync: SyncViewModel::new(),
+            clock,
             sync_pulse,
             applied_scale: crate::model::settings::UiScale::default(),
+            scaled_page_scrolls: HashMap::new(),
+            fit_window_to_work_area: false,
+            window_fit_observer: None,
+            window_scale_factor: None,
             settings_page,
             settings_subscription: None,
             effective_subscription: None,
-            ui_toast: None,
-            ui_toast_seq: 0,
             restart_pending: false,
-            palette: palette::CommandPalette::new(reduce_motion, cx),
-            context_menu: context_menu::SessionContextMenu::default(),
-            pin_dialog: None,
+            palette_view,
+            context_menu_view,
+            toast_view,
+            island_view,
+            ticket_details_view,
+            sync_popover_view,
+            pin_view,
+            package_dialog_view,
             hold_delete_dialog: None,
+            hold_delete_subscription: None,
             ticket_details: crate::ui::views::ticket_details::TicketDetailsState::default(),
             reported_shown: None,
             pixel_wave,
             wave_visibility: None,
+            shell_view,
+            _shell_observer: shell_observer,
+            wake,
+            thinking,
+            thinking_bounds,
+            wave_bounds,
+            animation_generation,
+            messages_generation,
         };
+        shell.publish_models(cx);
+        cx.observe_self(Self::publish_models).detach();
+        shell.attach_view_models(&usage_table, cx);
+        cx.subscribe(&shell.packages, |shell, page, event, cx| {
+            shell.handle_packages_event(&page, event, cx);
+        })
+        .detach();
+        if let (Some(sidebar_model), Some(workspaces), Some(usage_observed)) = (
+            shell.sidebar_model.entity.clone(),
+            shell.workspace_shell.model.entity.clone(),
+            shell.usage.observed.entity.clone(),
+        ) {
+            let usage_view = shell.usage_sidebar.clone().into();
+            shell.sidebar.update(cx, |sidebar, cx| {
+                sidebar.attach_models(&sidebar_model, &workspaces, &usage_observed, usage_view, cx);
+            });
+        }
+        let files_view = shell.files_view.clone();
+        cx.observe(&files_view, |shell, files, cx| {
+            let drift = files.read(cx).drift_count();
+            if shell.state.drift_count != drift {
+                shell.state.drift_count = drift;
+                shell.publish_models(cx);
+            }
+        })
+        .detach();
+        let settings_page = shell.settings_page.clone();
+        cx.observe(&settings_page, |shell, _, cx| {
+            shell.publish_models(cx);
+        })
+        .detach();
         let subscription = cx.subscribe(
             &shell.settings_page,
             |shell, _page, event, cx| match event {
@@ -218,7 +520,7 @@ impl ZainoShell {
                 }
                 SettingsEvent::RestartAccepted => {
                     if shell.connection.is_offline() {
-                        shell.retry_daemon(cx);
+                        shell.reconnect_after_restart(cx);
                     } else {
                         shell.restart_pending = true;
                     }
@@ -227,7 +529,27 @@ impl ZainoShell {
                 SettingsEvent::Toast { text, is_error } => {
                     shell.show_toast(text.clone(), *is_error, cx);
                 }
-                SettingsEvent::ClientSettingsChanged => cx.notify(),
+                SettingsEvent::ClientSettingsChanged => {
+                    if !shell.show_github_tickets(cx) {
+                        shell.pin_view.update(cx, ticket_pin::PinView::close);
+                        shell
+                            .context_menu_view
+                            .update(cx, context_menu::ContextMenuView::hide_ticket_actions);
+                        shell.ticket_details.close();
+                        shell.publish_ticket_details(cx);
+                    }
+                    cx.notify();
+                }
+                SettingsEvent::HoldDelete(request) => {
+                    shell.show_hold_delete(request.clone(), cx);
+                }
+                SettingsEvent::CloseHoldDelete => {
+                    shell.hold_delete_dialog = None;
+                    cx.notify();
+                }
+                SettingsEvent::WorkspaceArchived { workspace_id, name } => {
+                    shell.workspace_archived(workspace_id, name, cx);
+                }
             },
         );
         shell.settings_subscription = Some(subscription);
@@ -255,7 +577,32 @@ impl ZainoShell {
         shell
     }
 
-    fn start_daemon_connection(&mut self, cx: &mut Context<Self>) {
+    /// The page views that talk to the Daemon follow the shell connection.
+    fn set_client(&mut self, client: Option<Arc<dyn DaemonClient>>, cx: &mut Context<Self>) {
+        self.packages
+            .update(cx, |page, _| page.client.clone_from(&client));
+        self.client = client;
+    }
+
+    fn handle_packages_event(
+        &mut self,
+        page: &Entity<SkillPackagesPage>,
+        event: &packages::PackagesEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            packages::PackagesEvent::Changed => {
+                page.read(cx).model.apply_sidebar_hint(&mut self.state);
+            }
+            packages::PackagesEvent::Toast { text, is_error } => {
+                self.show_toast(text.clone(), *is_error, cx);
+            }
+            packages::PackagesEvent::OpenSkill(path) => self.state.open_store_file(path),
+        }
+        cx.notify();
+    }
+
+    fn start_daemon_connection(&mut self, launch: Launch, cx: &mut Context<Self>) {
         let rt = Arc::clone(&self.tokio_rt);
         let previous = self.ssh.take();
         let destination = self.daemon.0.clone();
@@ -278,9 +625,13 @@ impl ZainoShell {
                 .map_err(|err| err.to_string())
             } else {
                 match DaemonLaunchConfig::from_env() {
-                    Ok(config) => connect_or_launch(&config)
-                        .await
-                        .map_err(|err| err.to_string()),
+                    Ok(config) => match launch {
+                        Launch::Fresh => connect_or_launch(&config).await,
+                        Launch::AfterRestart(previous) => {
+                            connect_after_restart(&config, previous, RESTART_STOP_TIMEOUT).await
+                        }
+                    }
+                    .map_err(|err| err.to_string()),
                     Err(err) => Err(err.to_string()),
                 }
             };
@@ -299,7 +650,7 @@ impl ZainoShell {
                         shell.attach_daemon(client, launched.init, launched.process, cx);
                     }
                     Err(reason) => {
-                        tracing::warn!(%reason, "zaino-daemon unavailable; entering offline state");
+                        tracing::warn!("zaino-daemon unavailable; entering offline state");
                         shell.connection.mark_offline(reason);
                         shell.retry_focus_pending = true;
                     }
@@ -334,12 +685,15 @@ impl ZainoShell {
         let paths = init
             .container
             .then(|| Arc::new(std::mem::take(&mut init.host_paths)));
-        self.settings_page
-            .update(cx, |page, _| page.host_paths = paths);
+        self.settings_page.update(cx, |page, cx| {
+            page.host_paths = paths;
+            cx.notify();
+        });
         self.connection.mark_connected(init);
-        self.client = Some(Arc::clone(&client));
+        self.set_client(Some(Arc::clone(&client)), cx);
         self.reported_shown = None;
         self.ticket_details.close();
+        self.publish_ticket_details(cx);
         if process.is_some() {
             self.managed_daemon = process;
         }
@@ -351,6 +705,7 @@ impl ZainoShell {
         self.listen_for_daemon_notifications(cx);
         self.load_usage(None, cx);
         if sessions_supported && !self.quitting {
+            self.workspace_shell.model.mark_reconnected();
             self.watch_workspaces(Arc::clone(&client), cx);
         } else if self.state.route == NavRoute::Workspace {
             self.state.navigate(NavRoute::default());
@@ -358,12 +713,13 @@ impl ZainoShell {
         if self.state.route == NavRoute::SkillPackages {
             self.reload_skill_packages(cx);
         }
-        if self.state.route == NavRoute::Lineups || self.usage.supported {
+        if self.state.route == NavRoute::Lineups || self.usage.observed.is_some() {
             self.update_lineups(None, cx);
         }
         // `connect` takes ownership, so this consumes the last reference.
         self.settings_page
             .update(cx, |page, cx| page.connect(client, cx));
+        self.publish_models(cx);
     }
 
     fn listen_for_daemon_notifications(&self, cx: &mut Context<Self>) {
@@ -385,14 +741,15 @@ impl ZainoShell {
                                 .as_ref()
                                 .is_some_and(|current| client.ptr_eq(&Arc::downgrade(current)))
                             {
-                                shell.session_event(event, cx);
-                                cx.notify();
+                                shell.queue_session_event(event, cx);
                             }
                         });
                         if updated.is_err() {
                             break;
                         }
                     }
+                    // `ListFeed` reads these. They change nothing on screen by themselves.
+                    Ok(DaemonNotification::ListsChanged) => {}
                     Ok(notification) => {
                         let updated = this.update(cx, |shell, cx| {
                             if !shell
@@ -403,18 +760,54 @@ impl ZainoShell {
                                 return;
                             }
                             let was_connected = shell.connection.is_connected();
-                            shell.connection.apply_notification(&notification);
+                            if matches!(&notification, DaemonNotification::ConnectionClosed { .. })
+                            {
+                                shell.connection.apply_notification(&notification);
+                            }
                             if was_connected
-                                && shell.skill_packages.apply_notification(&notification)
+                                && shell.packages.update(cx, |page, _| {
+                                    page.model.apply_notification(&notification)
+                                })
                             {
                                 shell.reload_skill_packages(cx);
                             }
                             shell.sync.apply_notification(&notification);
+                            if let DaemonNotification::ScriptOutput(output) = &notification {
+                                let output = output.clone();
+                                shell.settings_page.update(cx, |page, cx| {
+                                    page.apply_script_output(output, cx);
+                                });
+                            }
+                            if let DaemonNotification::WorkspaceChanged(changed) = &notification {
+                                let changed = changed.clone();
+                                if changed.archived {
+                                    let workspace_id = changed.workspace.as_ref().map_or_else(
+                                        || changed.workspace_id.clone(),
+                                        |workspace| workspace.id.clone(),
+                                    );
+                                    let name = changed
+                                        .workspace
+                                        .as_ref()
+                                        .map_or_default(|workspace| workspace.name.clone());
+                                    shell.workspace_archived(&workspace_id, &name, cx);
+                                    shell.settings_page.update(cx, |page, cx| {
+                                        page.apply_workspace_archived(&workspace_id, cx);
+                                    });
+                                } else {
+                                    shell.settings_page.update(cx, |page, cx| {
+                                        page.reload_workspaces(cx);
+                                    });
+                                }
+                                if let Some(client) = shell.client.clone() {
+                                    shell.workspace_shell.watch = None;
+                                    shell.watch_workspaces(client, cx);
+                                }
+                            }
                             if let DaemonNotification::SyncStatusChanged(changed) = &notification {
                                 let status = changed.status.clone();
                                 shell
                                     .settings_page
-                                    .update(cx, |page, _cx| page.apply_sync_status(status));
+                                    .update(cx, |page, cx| page.apply_sync_status(status, cx));
                             }
                             if let DaemonNotification::CompletePathsDegraded(degraded) =
                                 &notification
@@ -423,17 +816,18 @@ impl ZainoShell {
                             }
                             shell.refresh_sync_state(cx);
                             if was_connected && shell.connection.is_offline() {
-                                shell.client = None;
+                                shell.set_client(None, cx);
                                 shell.reported_shown = None;
-                                shell.pin_dialog = None;
+                                shell.pin_view.update(cx, ticket_pin::PinView::close);
                                 shell.ticket_details.close();
+                                shell.publish_ticket_details(cx);
                                 shell.lineups.set_daemons(Vec::new());
                                 shell.usage.set_supported(false);
                                 shell.workspace_shell.watch = None;
                                 shell.reset_session_streams();
                                 if shell.restart_pending {
                                     shell.restart_pending = false;
-                                    shell.retry_daemon(cx);
+                                    shell.reconnect_after_restart(cx);
                                 } else {
                                     shell.retry_focus_pending = true;
                                 }
@@ -445,7 +839,7 @@ impl ZainoShell {
                             }
                             if shell.connection.is_connected()
                                 && (shell.state.route == NavRoute::Lineups
-                                    || shell.usage.supported
+                                    || shell.usage.observed.is_some()
                                     || shell.creating_session())
                             {
                                 match &notification {
@@ -463,7 +857,9 @@ impl ZainoShell {
                                     _ => {}
                                 }
                             }
-                            cx.notify();
+                            if !matches!(notification, DaemonNotification::UsageChanged) {
+                                cx.notify();
+                            }
                         });
                         if updated.is_err() {
                             break;
@@ -487,9 +883,132 @@ impl ZainoShell {
         .detach();
     }
 
+    fn publish_models(&mut self, cx: &mut Context<Self>) {
+        // A hidden clock leaves a relative label old. Refresh it before the first publish,
+        // because GPUI drops a notification from a draw.
+        if matches!(*self.state.sync, SyncBadge::Clean { .. }) && !self.clock.read(cx).visible {
+            self.refresh_sync_state(cx);
+        }
+        self.state.sync.publish(cx);
+        self.connection.publish(cx);
+        self.workspace_shell.model.publish(cx);
+        self.lineups.daemons.publish(cx);
+        self.usage.observed.publish(cx);
+        self.publish_view_models(cx);
+        self.publish_sidebar_model(cx);
+        let focus = self.workspace_shell.session_focus.clone();
+        self.sidebar
+            .update(cx, |sidebar, _| sidebar.set_session_focus(focus));
+    }
+
+    /// Each view observes its model and never reads the shell.
+    fn publish_view_models(&mut self, cx: &mut Context<Self>) {
+        let reduce_motion = cx.reduce_motion();
+        let usage_sidebar = usage::sidebar_snapshot_from(self, reduce_motion);
+        let usage_table = usage::table_snapshot_from(self, reduce_motion);
+        let notice = usage::notice_snapshot_from(self);
+        let lineups = lineups::lineups_snapshot_from(self, reduce_motion);
+        let panel_key = workspaces::right_panel_key(self);
+        let panel = self.view_models.right_panel.as_ref();
+        if panel.is_none_or(|model| model.key != panel_key) {
+            let snapshot = workspaces::right_panel_snapshot(self, &panel_key);
+            self.view_models
+                .right_panel
+                .replace(Some(workspaces::RightPanelModel {
+                    key: panel_key,
+                    snapshot,
+                }));
+        }
+        let models = &mut self.view_models;
+        models.usage_sidebar.replace(Some(usage_sidebar));
+        models.usage_table.replace(Some(usage_table));
+        models.notice.replace(Some(notice));
+        models.lineups.replace(Some(lineups));
+        models.usage_sidebar.publish(cx);
+        models.usage_table.publish(cx);
+        models.notice.publish(cx);
+        models.lineups.publish(cx);
+        models.right_panel.publish(cx);
+        self.publish_sync_popover(cx);
+        self.publish_ticket_details(cx);
+    }
+
+    fn attach_view_models(
+        &mut self,
+        usage_table: &Entity<usage::UsageTable>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(model) = &self.workspace_shell.model.entity {
+            self.palette_view
+                .update(cx, |view, cx| view.attach(model, cx));
+        }
+        let models = &self.view_models;
+        if let Some(model) = &models.ticket_details.entity {
+            self.ticket_details_view
+                .update(cx, |view, cx| view.attach(model, cx));
+        }
+        if let Some(model) = &models.sync_popover.entity {
+            self.sync_popover_view
+                .update(cx, |view, cx| view.attach(model, cx));
+        }
+        if let Some(model) = &models.usage_sidebar.entity {
+            self.usage_sidebar
+                .update(cx, |view, cx| view.attach(model, cx));
+        }
+        if let Some(model) = &models.usage_table.entity {
+            usage_table.update(cx, |view, cx| view.attach(model, cx));
+        }
+        if let Some(model) = &models.notice.entity {
+            self.usage_notice
+                .update(cx, |view, cx| view.attach(model, cx));
+        }
+        if let Some(model) = &models.lineups.entity {
+            self.lineups_page
+                .update(cx, |view, cx| view.attach(model, cx));
+        }
+        if let Some(model) = &models.right_panel.entity {
+            self.right_panel
+                .update(cx, |view, cx| view.attach(model, cx));
+        }
+    }
+
+    fn publish_sidebar_model(&mut self, cx: &mut Context<Self>) {
+        let show_github_tickets = self.settings_page.read(cx).show_github_tickets();
+        let show_progress = self
+            .settings_page
+            .read(cx)
+            .show_session_progress_in_sidebar();
+        let new_session_active = self.state.route == NavRoute::Workspace
+            && self.workspace_shell.model.active() == Some(&Tab::NewSession);
+        let model = SidebarModel {
+            route: self.state.route,
+            drift_hint: self.state.drift_hint(),
+            update_hint: self.state.update_hint(),
+            connected: self.connection.is_connected(),
+            daemon_count: self.daemon_count,
+            daemon_label: self.daemon_label.clone(),
+            new_session_active,
+            collapsed: self.workspace_shell.collapsed.clone(),
+            show_progress,
+            show_github_tickets,
+            sync: (*self.state.sync).clone(),
+            context_menu_target: self.context_menu_view.read(cx).target().map(str::to_owned),
+            usage_controls: self.usage.sidebar_controls(),
+            usage_height: self
+                .usage
+                .observed
+                .is_some()
+                .then(|| usage::sidebar_height_design(&self.usage)),
+        };
+        self.sidebar_model.replace(model);
+        self.sidebar_model.publish(cx);
+    }
+
     fn refresh_sync_state(&mut self, cx: &mut Context<Self>) {
-        self.state.sync = self.sync.badge();
-        let syncing = matches!(self.state.sync, SyncBadge::Syncing);
+        self.state
+            .sync
+            .replace(self.sync.badge_at(cx.background_executor().now()));
+        let syncing = matches!(*self.state.sync, SyncBadge::Syncing);
         self.sync_pulse.update(cx, |pulse, cx| {
             pulse.configure(syncing, colors::SUCCESS, cx);
         });
@@ -514,6 +1033,7 @@ impl ZainoShell {
                     tracing::warn!(error = %err, "sync.status failed");
                     shell.sync.record_failure(&err);
                     shell.refresh_sync_state(cx);
+                    shell.publish_sync_popover(cx);
                     shell.schedule_toast_clear(cx);
                     cx.notify();
                 }));
@@ -529,6 +1049,7 @@ impl ZainoShell {
                         tracing::warn!(error = %err, "sync.status failed");
                         shell.sync.record_failure(&err);
                         shell.refresh_sync_state(cx);
+                        shell.publish_sync_popover(cx);
                         shell.schedule_toast_clear(cx);
                     }
                 }
@@ -539,15 +1060,20 @@ impl ZainoShell {
     }
 
     fn run_sync(&mut self, cx: &mut Context<Self>) {
-        if !self.sync.begin_sync() {
+        if !self.sync.begin_sync(cx.background_executor().now()) {
             return;
         }
         self.refresh_sync_state(cx);
+        self.publish_sync_popover(cx);
         let Some(client) = self.client.clone() else {
-            self.sync.finish_sync(Err(DaemonClientError::Transport {
-                detail: "Daemon is not connected".to_owned(),
-            }));
+            self.sync.finish_sync(
+                cx.background_executor().now(),
+                Err(DaemonClientError::Transport {
+                    detail: "Daemon is not connected".to_owned(),
+                }),
+            );
             self.refresh_sync_state(cx);
+            self.publish_sync_popover(cx);
             self.schedule_toast_clear(cx);
             cx.notify();
             return;
@@ -566,8 +1092,11 @@ impl ZainoShell {
                 }),
             };
             drop(this.update(cx, |shell, cx| {
-                shell.sync.finish_sync(result);
+                shell
+                    .sync
+                    .finish_sync(cx.background_executor().now(), result);
                 shell.refresh_sync_state(cx);
+                shell.publish_sync_popover(cx);
                 shell.schedule_toast_clear(cx);
                 cx.notify();
             }));
@@ -575,26 +1104,56 @@ impl ZainoShell {
         .detach();
     }
 
-    fn show_toast(&mut self, text: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
-        self.ui_toast_seq = self.ui_toast_seq.wrapping_add(1);
-        let id = self.ui_toast_seq;
-        self.ui_toast = Some(SyncToast {
-            text: text.into(),
-            is_error,
+    fn show_hold_delete(
+        &mut self,
+        request: crate::ui::views::settings::HoldDeleteRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let props = crate::ui::hold_delete::HoldDeleteProps {
+            title: request.title.into(),
+            explanation: request.explanation.into(),
+            item_name: request.item_name.into(),
+            branch: request.branch.into(),
+        };
+        let fonts = self.fonts.clone();
+        let page = self.settings_page.clone();
+        let dialog = cx.new(|cx| {
+            crate::ui::hold_delete::HoldDeleteDialog::new(
+                props,
+                fonts,
+                move |_window, cx| {
+                    page.update(cx, SettingsPage::archive_hold_completed);
+                },
+                cx,
+            )
         });
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(2200))
-                .await;
-            drop(this.update(cx, |shell, cx| {
-                if shell.ui_toast_seq == id {
-                    shell.ui_toast = None;
-                    cx.notify();
+        let subscription = cx.subscribe(
+            &dialog,
+            |shell, closed, event: &crate::ui::hold_delete::HoldDeleteEvent, cx| {
+                if shell.hold_delete_dialog.as_ref() != Some(&closed) {
+                    return;
                 }
-            }));
-        })
-        .detach();
+                shell.hold_delete_dialog = None;
+                if matches!(event, crate::ui::hold_delete::HoldDeleteEvent::Dismissed) {
+                    shell.settings_page.update(cx, SettingsPage::cancel_archive);
+                }
+                cx.notify();
+            },
+        );
+        self.hold_delete_dialog = Some(dialog);
+        self.hold_delete_subscription = Some(subscription);
         cx.notify();
+    }
+
+    pub(in crate::ui::shell) fn show_toast(
+        &mut self,
+        text: impl Into<String>,
+        is_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let text = text.into();
+        self.toast_view
+            .update(cx, |toast, cx| toast.show(&text, is_error, None, cx));
     }
 
     fn schedule_toast_clear(&mut self, cx: &mut Context<Self>) {
@@ -608,21 +1167,42 @@ impl ZainoShell {
         if self.quitting || !self.connection.begin_retry() {
             return;
         }
-        self.retry_focus_pending = false;
-        self.client = None;
         self.managed_daemon = None;
-        self.start_daemon_connection(cx);
+        self.restart_connection(Launch::Fresh, cx);
+    }
+
+    fn reconnect_after_restart(&mut self, cx: &mut Context<Self>) {
+        if self.quitting || !self.connection.begin_retry() {
+            return;
+        }
+        // Keep the old child alive: it must finish its shutdown before a new one starts.
+        let previous = self.managed_daemon.take();
+        self.restart_connection(Launch::AfterRestart(previous), cx);
+    }
+
+    fn restart_connection(&mut self, launch: Launch, cx: &mut Context<Self>) {
+        self.retry_focus_pending = false;
+        self.set_client(None, cx);
+        self.start_daemon_connection(launch, cx);
         cx.notify();
     }
 
-    fn activate_sidebar(&mut self, item: SidebarItem, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn activate_sidebar(
+        &mut self,
+        item: SidebarItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match item {
             SidebarItem::NewSession => self.open_new_session_tab(cx),
             SidebarItem::Search => self.toggle_palette(window, cx),
-            SidebarItem::SyncRow => match self.sync.action() {
+            SidebarItem::SyncRow => match self.sync.action(cx.background_executor().now()) {
                 SyncAction::RunSync => self.run_sync(cx),
                 SyncAction::OpenSettings => self.state.navigate(NavRoute::Settings),
-                SyncAction::OpenConflictPopover => self.sync.toggle_conflict_popover(),
+                SyncAction::OpenConflictPopover => {
+                    self.sync.toggle_conflict_popover();
+                    self.publish_sync_popover(cx);
+                }
                 SyncAction::Ignore => {}
             },
             _ => self.state.activate_sidebar_item(item),
@@ -661,8 +1241,10 @@ impl ZainoShell {
             _ => AgentConfigMode::Files,
         };
         let content: gpui::AnyElement = match mode {
-            AgentConfigMode::Files => self.files_view.clone().into_any_element(),
-            AgentConfigMode::Effective => self.effective_view.clone().into_any_element(),
+            AgentConfigMode::Files => cached_page(self.files_view.clone()).into_any_element(),
+            AgentConfigMode::Effective => {
+                cached_page(self.effective_view.clone()).into_any_element()
+            }
         };
         div()
             .size_full()
@@ -739,24 +1321,39 @@ impl ZainoShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pin_dialog.is_some() {
+        if self.pin_view.read(cx).is_open() {
             self.pin_key(&event.keystroke.key, cx);
             return;
         }
-        if self.skill_packages.add_dialog.is_some() {
+        // Focus can leave the hold button, so Escape also arrives here.
+        if event.keystroke.key == "escape"
+            && !self.palette_view.read(cx).is_open()
+            && let Some(dialog) = self.hold_delete_dialog.clone()
+        {
+            dialog.update(cx, |dialog, cx| dialog.escape(window, cx));
+            cx.stop_propagation();
+            return;
+        }
+        if self.packages.read(cx).model.add_dialog.is_some() {
             match event.keystroke.key.as_str() {
                 "escape" => {
-                    self.skill_packages.close_add_dialog();
-                    cx.notify();
+                    self.packages
+                        .update(cx, SkillPackagesPage::packages_close_dialog);
                 }
-                "enter"
-                    if self.packages_focus.dialog_repo.is_focused(window)
-                        || self.packages_focus.dialog_ref.is_focused(window) =>
-                {
-                    self.packages_dialog_enter(cx);
+                "enter" if self.packages.read(cx).focus.in_field(window) => {
+                    self.packages
+                        .update(cx, SkillPackagesPage::packages_dialog_enter);
                 }
                 _ => {}
             }
+            return;
+        }
+
+        // A text field with a selection handles the key first and stops it here.
+        if crate::ui::text_input::is_primary_shortcut(&event.keystroke, "c")
+            && self.copy_session_selection(cx)
+        {
+            cx.stop_propagation();
             return;
         }
 
@@ -784,6 +1381,7 @@ impl ZainoShell {
         }
         if self.ticket_details.is_open() && event.keystroke.key == "escape" {
             self.ticket_details.dismiss(window, cx);
+            self.publish_ticket_details(cx);
             cx.notify();
             cx.stop_propagation();
             return;
@@ -834,12 +1432,41 @@ impl ZainoShell {
                     self.close_pins(window, cx);
                 } else if self.sync.is_popover_open() {
                     self.dismiss_conflict(window, cx);
-                } else {
+                } else if window.focused(cx).is_some() && !self.root_focus.is_focused(window) {
                     window.blur(cx);
+                } else {
+                    return;
                 }
                 cx.notify();
             }
             _ => {}
+        }
+    }
+
+    fn shows_session(&self) -> bool {
+        self.state.route == NavRoute::Workspace
+            && matches!(
+                self.workspace_shell.model.active(),
+                Some(crate::model::workspaces::Tab::Session(_))
+            )
+    }
+
+    /// Identifies the current scaled page so each page keeps its own scroll position.
+    fn scaled_page_key(&self) -> String {
+        match self.state.route {
+            NavRoute::AgentConfig(AgentConfigMode::Files) => "agent-config-files".to_owned(),
+            NavRoute::AgentConfig(AgentConfigMode::Effective) => {
+                "agent-config-effective".to_owned()
+            }
+            NavRoute::Settings => "settings".to_owned(),
+            NavRoute::Lineups => "lineups".to_owned(),
+            NavRoute::SkillPackages => "packages".to_owned(),
+            NavRoute::Workspace => match self.workspace_shell.model.active() {
+                Some(Tab::Session(session)) => format!("session-{session}"),
+                Some(Tab::NewSession) => "new-session".to_owned(),
+                Some(Tab::Diff { session, path }) => format!("diff-{session}-{path}"),
+                None => "workspace".to_owned(),
+            },
         }
     }
 
@@ -850,7 +1477,7 @@ impl ZainoShell {
         now: Instant,
     ) -> gpui::Div {
         let usage_notice = self.render_usage_notice(window, cx);
-        let content = match &self.connection {
+        let content = match &*self.connection {
             ConnectionState::Connecting | ConnectionState::Retrying => div()
                 .size_full()
                 .flex()
@@ -905,19 +1532,14 @@ impl ZainoShell {
                 .children(self.offline_draft(window, cx, now)),
             ConnectionState::Connected { .. } => match self.state.route {
                 NavRoute::AgentConfig(_) => self.render_agent_config_page(cx, now),
-                NavRoute::Settings => div().size_full().child(self.settings_page.clone()),
+                NavRoute::Settings => cached_page(self.settings_page.clone()),
                 NavRoute::Workspace => self.render_workspace_content(window, cx, now),
                 NavRoute::Lineups => self.render_lineups(window, cx, now),
-                NavRoute::SkillPackages => skill_packages::render_skill_packages_page(
-                    &self.skill_packages,
-                    &self.fonts,
-                    window,
-                    cx,
-                ),
+                NavRoute::SkillPackages => cached_page(self.packages.clone()),
             },
         };
-        let island = self.render_session_island(window, cx, now);
-        let toast = self.render_toast(cx);
+        let island = self.island_view.clone().cached(overlay_style());
+        let toast = self.toast_view.clone().cached(overlay_style());
 
         div()
             .flex_1()
@@ -939,7 +1561,7 @@ impl ZainoShell {
                     .flex()
                     .flex_col()
                     .when(self.connection.is_connected(), |panel| {
-                        panel.child(self.render_tabs(window, cx))
+                        panel.child(self.session_tabs(cx))
                     })
                     .when(!self.connection.is_connected(), |panel| {
                         panel.children(self.offline_bar(cx))
@@ -947,17 +1569,33 @@ impl ZainoShell {
                     .children(usage_notice)
                     // Scroll scaled pages independently of the drawer and tabs.
                     .child(if window.rem_size() > px(crate::theme::BASE_REM) {
-                        crate::ui::scrollbar::scrolled(
-                            "scaled-page",
+                        // A Session reflows, so it needs less width than the other pages
+                        // and fits beside the sidebar without a horizontal scroll.
+                        let min_width = match self.state.route {
+                            NavRoute::Settings => SETTINGS_SCALED_MIN_WIDTH,
+                            _ if self.shows_session() => 590.,
+                            _ => 650.,
+                        };
+                        let page_key = self.scaled_page_key();
+                        let scroll = self
+                            .scaled_page_scrolls
+                            .entry(page_key.clone())
+                            .or_default()
+                            .clone();
+                        let scroll_name = format!("scaled-page-{page_key}");
+                        crate::ui::scrollbar::scrolled_with(
+                            scroll_name.clone(),
+                            scroll,
                             div()
-                                .id("scaled-page")
+                                .id(gpui::SharedString::from(scroll_name))
                                 .flex_1()
                                 .min_h(unit(0.))
                                 .overflow_scroll()
                                 .child(
                                     div()
+                                        .debug_selector(|| "scaled-page-content".into())
                                         .size_full()
-                                        .min_w(unit(650.))
+                                        .min_w(unit(min_width))
                                         .min_h(unit(540.))
                                         .child(content),
                                 ),
@@ -970,119 +1608,16 @@ impl ZainoShell {
                             .child(content)
                             .into_any_element()
                     })
-                    .children(island)
-                    .child(self.pixel_wave.clone())
-                    .children(toast),
+                    .child(Layer::Float.raise(island))
+                    .child(self.wave_bounds.measure().absolute().inset_0().size_full())
+                    .child(Layer::Overlay.raise(toast)),
             )
     }
     fn dismiss_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync.close_conflict_popover();
+        self.publish_sync_popover(cx);
         window.focus(&self.sidebar_focus.sync_row, cx);
         cx.notify();
-    }
-    fn render_conflict_popover(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let files = self.sync.conflict_files().to_vec();
-        let mut card = div()
-            .id("sync-conflict-popover")
-            .debug_selector(|| "sync-conflict-popover".into())
-            .absolute()
-            .left(unit(12.0))
-            .bottom(unit(48.0))
-            .w(unit(320.0))
-            .p(unit(12.0))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|_, _, _, cx| cx.stop_propagation()),
-            )
-            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-            .flex()
-            .flex_col()
-            .gap(unit(6.0))
-            .child(
-                div()
-                    .text_size(unit(12.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(colors::TEXT.to_hsla())
-                    .child("Sync stopped"),
-            );
-        for file in files {
-            card = card.child(
-                div()
-                    .font_family(self.fonts.mono.clone())
-                    .text_size(unit(11.0))
-                    .text_color(colors::TEXT_2.to_hsla())
-                    .child(file),
-            );
-        }
-        card.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .pt(unit(4.0))
-                .child(
-                    div()
-                        .id("sync-open-store")
-                        .px(unit(10.0))
-                        .py(unit(4.0))
-                        .rounded(unit(7.0))
-                        .border_1()
-                        .border_color(colors::BORDER.to_hsla())
-                        .text_size(unit(11.0))
-                        .text_color(colors::TEXT_2.to_hsla())
-                        .map(
-                            |button| match self.settings_page.read(cx).store_editor_disabled() {
-                                Some(reason) => button
-                                    .opacity(0.45)
-                                    .tooltip(crate::ui::sync_row::sync_tooltip(reason.into())),
-                                None => button
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                                    .keyboard_control()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings_page.update(cx, |page, page_cx| {
-                                            page.open_store_in_editor(page_cx);
-                                        });
-                                        cx.notify();
-                                    })),
-                            },
-                        )
-                        .child("Open Store in editor"),
-                )
-                .child(
-                    div()
-                        .id("sync-retry")
-                        .px(unit(8.0))
-                        .py(unit(4.0))
-                        .rounded(unit(7.0))
-                        .text_size(unit(11.0))
-                        .text_color(colors::TEXT_2.to_hsla())
-                        .cursor_pointer()
-                        .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                        .keyboard_control()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sync.resolve_failure();
-                            this.run_sync(cx);
-                        }))
-                        .child("Retry sync"),
-                )
-                .child(
-                    div()
-                        .id("sync-close-popover")
-                        .px(unit(8.0))
-                        .py(unit(4.0))
-                        .rounded(unit(7.0))
-                        .text_size(unit(11.0))
-                        .text_color(colors::TEXT_3.to_hsla())
-                        .cursor_pointer()
-                        .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                        .keyboard_control()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.dismiss_conflict(window, cx);
-                        }))
-                        .child("Close"),
-                ),
-        )
     }
 }
 
@@ -1109,8 +1644,11 @@ impl ZainoShell {
         if !self.show_github_tickets(cx) || !has_binding {
             return;
         }
+        self.clock
+            .update(cx, |clock, cx| clock.resume(cx.background_executor().now()));
         self.ticket_details
             .open(session_id, anchor, position, window, cx);
+        self.publish_ticket_details(cx);
         cx.notify();
     }
 
@@ -1148,6 +1686,7 @@ impl ZainoShell {
                     Ok(Err(err)) => shell.show_toast(err.to_string(), true, cx),
                     Err(err) => shell.show_toast(err.to_string(), true, cx),
                 }
+                shell.publish_ticket_details(cx);
                 cx.notify();
             }));
         })
@@ -1190,89 +1729,6 @@ impl ZainoShell {
             }
         });
     }
-
-    fn render_ticket_details_overlay(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-        now_ms: u64,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
-        if !self.show_github_tickets(cx) {
-            self.pin_dialog = None;
-            self.ticket_details.close();
-            return None;
-        }
-        let (first, session_id, anchor, raw) = self.ticket_details.target()?;
-        let session_id = session_id.to_owned();
-        let session = self.workspace_shell.model.session(&session_id)?;
-        let details = crate::model::progress::TicketDetailsView::from_session(
-            session.progress.as_ref(),
-            session.state,
-            now_ms,
-        )?;
-        let pinned = session.progress.as_ref().is_some_and(|p| p.pinned);
-        let refresh_id = session_id.clone();
-        let card = crate::ui::views::ticket_details::render_ticket_details(
-            &details,
-            first,
-            cx,
-            move |shell, _, cx| shell.refresh_ticket(&refresh_id, cx),
-            pinned,
-            move |shell, remove, window, cx| {
-                shell.ticket_details.close();
-                if remove {
-                    shell.change_pin(&session_id, ticket_pin::Change::Unpin, cx);
-                } else {
-                    shell.open_pin(&session_id, window, cx);
-                }
-            },
-        );
-        let viewport = window.viewport_size();
-        let scaled = |v| f32::from(crate::theme::unit(v).to_pixels(window.rem_size()));
-        let width = scaled(crate::ui::views::ticket_details::TICKET_DETAILS_WIDTH);
-        let height = scaled(crate::ui::views::ticket_details::TICKET_DETAILS_HEIGHT_ESTIMATE);
-        let max_left = (f32::from(viewport.width) - width - scaled(8.0)).max(scaled(8.0));
-        let max_top = (f32::from(viewport.height) - height - scaled(8.0)).max(scaled(8.0));
-        let (left, top) = match anchor {
-            crate::ui::views::ticket_details::TicketDetailsAnchor::Pill => {
-                let left = f32::from(raw.x) - width / 2.0;
-                let top = f32::from(raw.y) - height - scaled(8.0);
-                (
-                    left.clamp(scaled(8.0), max_left),
-                    top.clamp(scaled(8.0), max_top),
-                )
-            }
-            crate::ui::views::ticket_details::TicketDetailsAnchor::Sidebar => {
-                let left = f32::from(raw.x).max(scaled(layout::SIDEBAR_WIDTH) + scaled(8.0));
-                let top = f32::from(raw.y) - scaled(16.0);
-                (
-                    left.clamp(scaled(8.0), max_left),
-                    top.clamp(scaled(8.0), max_top),
-                )
-            }
-        };
-        Some(
-            div()
-                .id("ticket-details-scrim")
-                .debug_selector(|| "ticket-details-scrim".into())
-                .absolute()
-                .inset_0()
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|shell, _, window, cx| {
-                        shell.ticket_details.dismiss(window, cx);
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(left))
-                        .top(px(top))
-                        .child(crate::ui::components::Popover("ticket-entry", card)),
-                ),
-        )
-    }
 }
 
 impl Drop for ZainoShell {
@@ -1284,10 +1740,36 @@ impl Drop for ZainoShell {
     }
 }
 
-impl Render for ZainoShell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(remote) = &self.selected_remote {
-            return div().size_full().child(remote.clone()).into_any_element();
+impl ZainoShell {
+    fn fit_window_to_work_area(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_fullscreen() || window.is_maximized() {
+            return;
+        }
+        let Some(display) = window.display(cx) else {
+            return;
+        };
+        let work_area = display.visible_bounds();
+        let scale_factor = window.scale_factor();
+        // Other bounds changes are the user's, also a window across two monitors.
+        if self.window_scale_factor.replace(scale_factor) == Some(scale_factor) {
+            return;
+        }
+        let min_size = Size::new(px(layout::WINDOW_MIN_WIDTH), px(layout::WINDOW_MIN_HEIGHT)); // fixed-px: window bounds are not UI-scaled
+        let bounds = fit_window_bounds(window.bounds(), work_area, min_size, true);
+        if bounds != window.bounds() {
+            window.set_bounds(bounds, None);
+        }
+    }
+
+    fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.animation_generation
+            .set(self.animation_generation.get() + 1);
+        if self.fit_window_to_work_area && self.window_fit_observer.is_none() {
+            self.window_scale_factor = Some(window.scale_factor());
+            self.window_fit_observer =
+                Some(cx.observe_window_bounds(window, |shell, window, cx| {
+                    shell.fit_window_to_work_area(window, cx);
+                }));
         }
         // Keep shell shortcuts reachable at startup and after the focused control disappears.
         if self.focus_lost.is_none() {
@@ -1306,39 +1788,65 @@ impl Render for ZainoShell {
             });
         }
 
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
+        self.flush_session_events(cx);
         let scale = self.settings_page.read(cx).ui_scale();
-        if self.applied_scale != scale {
+        let scale_changed = self.applied_scale != scale;
+        // Only a moved focus, a new scale or a request from a text field or scroll area may
+        // scroll. Other renders keep the position that the user chose.
+        let focused = window.focused(cx).map(|focus| focus.downgrade());
+        let focus_moved = self.scrolled_focus != focused;
+        self.scrolled_focus = focused;
+        let requested = super::focus_scroll::take_request();
+        super::focus_scroll::begin_frame(focus_moved || scale_changed || requested);
+        if scale_changed {
             window.set_rem_size(scale.rem_size());
             self.remeasure_timelines();
             self.applied_scale = scale;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a UI scale change moves every pixel. It is the one allowed redraw of the whole window"
+            )]
             window.refresh();
         }
         let reduce_motion = self.settings_page.read(cx).reduce_motion();
         if self.state.reduce_motion != reduce_motion {
             self.state.reduce_motion = reduce_motion;
             self.mode_highlight.set_reduce_motion(reduce_motion);
+            self.notify_animations(cx);
         }
         if self.wave_visibility.is_none() {
             let wave = self.pixel_wave.downgrade();
+            let owner = cx.weak_entity();
             self.wave_visibility = Some(window.observe_window_visibility(
                 move |visibility, _window, cx| {
+                    drop(owner.update(cx, |shell, cx| {
+                        if visibility.is_visible() {
+                            cx.notify();
+                        } else {
+                            shell.clock.update(cx, |clock, _| clock.hide());
+                        }
+                    }));
                     drop(wave.update(cx, |wave, cx| {
-                        wave.set_visible(visibility.is_visible(), cx);
+                        wave.set_window_visible(visibility.is_visible(), cx);
                     }));
                 },
             ));
         }
         let window_visible = window.is_visible();
         self.pixel_wave.update(cx, |wave, cx| {
-            wave.set_visible(window_visible, cx);
+            wave.set_window_visible(window_visible, cx);
+            wave.set_page_visible(self.state.route == NavRoute::Workspace, cx);
         });
 
-        let now = Instant::now();
-
+        let now = cx.background_executor().now();
         self.state.drift_count = self.files_view.read(cx).drift_count();
         let editor = self.settings_page.read(cx).editor();
-        self.files_view.update(cx, |view, _| {
-            view.set_reduce_motion(self.state.reduce_motion);
+        self.files_view.update(cx, |view, cx| {
+            view.set_reduce_motion(self.state.reduce_motion, cx);
             view.set_editor(editor.clone());
         });
         self.effective_view.update(cx, |view, _| {
@@ -1348,63 +1856,42 @@ impl Render for ZainoShell {
 
         let lineups_visible = self.state.route == NavRoute::Lineups;
         self.lineups.set_page_visible(lineups_visible, cx);
-        self.usage.set_page_visible(
-            lineups_visible,
-            cx.background_executor().now(),
-            cx.reduce_motion(),
-        );
         let title_bar = TitleBar::new(window, cx);
-        let sidebar_drag = title_bar.drag_area("title-drag-sidebar", window, cx);
-        let workspace_rows = self.render_workspace_rows(window, cx, now);
-        let usage_sidebar = self.render_usage_sidebar(window, cx, now);
-        let sidebar = render_sidebar(
-            &self.state,
-            &self.sidebar_focus,
-            self.connection.is_connected(),
-            &self.sync_pulse,
-            SidebarSlots {
-                workspace_rows,
-                usage: usage_sidebar,
-                top_inset: title_bar.sidebar_inset,
-                drag_area: sidebar_drag,
-            },
-            cx,
-            Self::activate_sidebar,
-        );
+        let new_session_active = self.state.route == NavRoute::Workspace
+            && self.workspace_shell.model.active() == Some(&Tab::NewSession);
+        self.set_new_session_page_visible(new_session_active);
+        if self.state.route != NavRoute::Settings && self.settings_page.read(cx).has_notice() {
+            self.settings_page
+                .update(cx, |page, _| page.leave_settings());
+        }
+        let sidebar_style = gpui::StyleRefinement::default()
+            .relative()
+            .w(unit(layout::SIDEBAR_WIDTH))
+            .h_full()
+            .flex_shrink_0();
+        let sidebar = self.sidebar.clone().cached(sidebar_style);
+        self.refresh_island(cx);
         let main_panel = self.render_main_panel(window, cx, now);
         let right_panel = self.render_right_panel(window, cx, now);
         if !self.state.reduce_motion
             && matches!(self.state.route, NavRoute::AgentConfig(_))
             && self.mode_highlight.active_at(now)
         {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
-        let popover = if self.sync.is_popover_open() {
-            let card = self.render_conflict_popover(cx);
-            Some(
-                div()
-                    .id("sync-popover-scrim")
-                    .absolute()
-                    .top(px(0.0))
-                    .left(px(0.0))
-                    .right(px(0.0))
-                    .bottom(px(0.0))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.dismiss_conflict(window, cx);
-                    }))
-                    .child(crate::ui::components::Popover("sync-entry", card)),
-            )
-        } else {
-            None
-        };
-        let palette = self.render_palette(window, cx, now);
-        let context_menu = self.render_context_menu(window, cx);
-        let ticket_details =
-            self.render_ticket_details_overlay(window, cx, crate::model::progress::now_epoch_ms());
-        let hold_delete_dialog = self
-            .hold_delete_dialog
-            .clone()
-            .map(IntoElement::into_any_element);
+        let updated = self
+            .ticket_details
+            .target()
+            .and_then(|(_, id, _, _)| self.workspace_shell.model.session(id))
+            .and_then(|session| session.progress.as_ref()?.github.last_updated_ms);
+        self.clock.update(cx, |clock, cx| {
+            if window_visible {
+                clock.show(now, self.sync.next_change(now), updated, cx);
+            } else {
+                clock.hide();
+            }
+        });
+        let palette = Layer::Palette.raise(self.palette_view.clone().cached(overlay_style()));
         let content = title_bar.content(main_panel, right_panel, window, cx);
         crate::theme::typography(crate::theme::TextRole::Body)
             .id("zaino-shell-root")
@@ -1418,29 +1905,155 @@ impl Render for ZainoShell {
             .flex()
             .flex_row()
             .on_action(cx.listener(|shell, _: &FocusNext, window, cx| {
-                if shell.pin_dialog.is_some() || shell.hold_delete_dialog.is_some() {
+                if shell.pin_view.read(cx).is_open() || shell.hold_delete_dialog.is_some() {
                     return;
                 }
-                if shell.palette.is_open() {
-                    window.focus(&shell.palette.focus, cx);
-                } else if shell.packages_focus.footer_last.is_focused(window) {
-                    window.focus(&shell.packages_focus.dialog_repo, cx);
+                if shell.palette_view.read(cx).is_open() {
+                    let focus = shell.palette_view.read(cx).focus.clone();
+                    window.focus(&focus, cx);
+                } else if shell.packages.read(cx).focus.footer_last.is_focused(window) {
+                    let repo = shell.packages.read(cx).focus.dialog_repo.clone();
+                    window.focus(&repo, cx);
                 } else {
                     window.focus_next(cx);
                 }
             }))
             .on_action(cx.listener(|shell, _: &FocusPrev, window, cx| {
-                if shell.pin_dialog.is_some() || shell.hold_delete_dialog.is_some() {
+                if shell.pin_view.read(cx).is_open() || shell.hold_delete_dialog.is_some() {
                     return;
                 }
-                if shell.palette.is_open() {
-                    window.focus(&shell.palette.focus, cx);
-                } else if shell.packages_focus.dialog_repo.is_focused(window) {
-                    window.focus(&shell.packages_focus.footer_last, cx);
+                if shell.palette_view.read(cx).is_open() {
+                    let focus = shell.palette_view.read(cx).focus.clone();
+                    window.focus(&focus, cx);
+                } else if shell.packages.read(cx).focus.dialog_repo.is_focused(window) {
+                    let last = shell.packages.read(cx).focus.footer_last.clone();
+                    window.focus(&last, cx);
                 } else {
                     window.focus_prev(cx);
                 }
             }))
+            .child(sidebar)
+            .child(content)
+            .children(title_bar.resize_handles(window))
+            .child(Layer::Overlay.raise(self.sync_popover_view.clone().cached(overlay_style())))
+            .child(Layer::Overlay.raise(self.context_menu_view.clone().cached(overlay_style())))
+            .child(Layer::Overlay.raise(self.ticket_details_view.clone().cached(overlay_style())))
+            .child(Layer::Overlay.raise(self.package_dialog_view.clone().cached(overlay_style())))
+            .child(Layer::Overlay.raise(self.pin_view.clone().cached(overlay_style())))
+            // The palette stays above the deferred popovers of a page.
+            .child(palette)
+            .into_any_element()
+    }
+}
+
+impl ZainoShell {
+    fn notify_animations(&self, cx: &mut Context<Self>) {
+        self.thinking.update(cx, |_, cx| cx.notify());
+        self.lineups.refresh_orb(cx);
+        self.sync_pulse.update(cx, |_, cx| cx.notify());
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.notify_pulses(cx));
+        self.pixel_wave.update(cx, |_, cx| cx.notify());
+        let bar = self
+            .files_view
+            .read_with(cx, |view, _| view.pixel_bar_entity());
+        bar.update(cx, |_, cx| cx.notify());
+    }
+
+    fn render_overlays(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let syncing = matches!(*self.state.sync, SyncBadge::Syncing);
+        let mut overlays = self.sidebar.read(cx).overlays(syncing, cx);
+        if let Some(overlay) = self.render_lineups_overlay(cx) {
+            overlays.push(overlay.into_any_element());
+        }
+        if self.connection.is_connected()
+            && matches!(
+                self.state.route,
+                NavRoute::AgentConfig(AgentConfigMode::Files)
+            )
+        {
+            let visible = self
+                .files_view
+                .read_with(cx, |view, _| view.pixel_bar_visible());
+            if visible {
+                let (bar, slot) = self
+                    .files_view
+                    .read_with(cx, |view, _| view.pixel_bar_overlay());
+                if let Some(overlay) = overlay_entity(&slot, bar) {
+                    overlays.push(overlay);
+                }
+            }
+        }
+        if let Some(overlay) = self.render_thinking_overlay(cx) {
+            overlays.push(overlay.into_any_element());
+        }
+        if self.pixel_wave.read(cx).overlay_active()
+            && let Some(overlay) = overlay_entity(&self.wave_bounds, self.pixel_wave.clone())
+        {
+            overlays.push(overlay);
+        }
+        if let Some(dialog) = &self.hold_delete_dialog {
+            overlays.push(
+                Layer::Overlay
+                    .raise(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(dialog.clone().cached(overlay_fill())),
+                    )
+                    .into_any_element(),
+            );
+        }
+        overlays
+    }
+}
+
+fn overlay_entity<T: Render + 'static>(
+    slot: &AnimationSlot,
+    view: Entity<T>,
+) -> Option<AnyElement> {
+    let element = view.cached(overlay_fill()).into_any_element();
+    crate::ui::animation_slot::overlay(slot, || element).map(IntoElement::into_any_element)
+}
+
+struct ShellView {
+    shell: WeakEntity<ZainoShell>,
+}
+
+impl Render for ShellView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(shell) = self.shell.upgrade() else {
+            return div().into_any_element();
+        };
+        shell.update(cx, |shell, cx| {
+            crate::ui::count_render!(crate::ui::redraw_budget::View::Shell);
+            shell.render_body(window, cx)
+        })
+    }
+}
+
+struct OverlayWake;
+
+impl Render for OverlayWake {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+impl Render for ZainoShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(remote) = &self.selected_remote {
+            self.clock.update(cx, |clock, _| clock.hide());
+            return div().size_full().child(remote.clone()).into_any_element();
+        }
+        let overlays = self.render_overlays(cx);
+        // The overlays are siblings of the shell, so its keys and text style are set here.
+        crate::theme::typography(crate::theme::TextRole::Body)
+            .relative()
+            .size_full()
+            .flex()
+            .font_family(self.fonts.ui.clone())
+            .text_color(colors::TEXT.to_hsla())
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
                 let modifiers = key.modifiers;
@@ -1461,31 +2074,21 @@ impl Render for ZainoShell {
                     .update(cx, |page, cx| page.set_ui_scale(scale, cx));
             }))
             .on_key_down(cx.listener(Self::handle_key_down))
-            .child(sidebar)
-            .child(content)
-            .children(title_bar.resize_handles(window))
-            .when_some(popover, gpui::ParentElement::child)
-            .when_some(context_menu, gpui::ParentElement::child)
-            .when_some(ticket_details, gpui::ParentElement::child)
-            .when_some(
-                skill_packages::render_add_dialog(
-                    &self.skill_packages,
-                    &self.fonts,
-                    &self.packages_focus,
-                    window,
-                    cx,
-                ),
-                gpui::ParentElement::child,
-            )
-            .when_some(self.render_pin(window, cx), gpui::ParentElement::child)
-            .when_some(hold_delete_dialog, gpui::ParentElement::child)
-            // The palette stays above the deferred popovers of a page.
-            .when_some(
-                palette.map(|palette| gpui::deferred(palette).with_priority(1)),
-                gpui::ParentElement::child,
-            )
+            .child(self.shell_view.clone().cached(overlay_fill()))
+            .child(self.wake.clone())
+            .children(overlays)
+            .child(crate::ui::text_input::caret_layer(window, cx))
             .into_any_element()
     }
+}
+
+/// A page view that renders again only when it changes.
+fn cached_page<T: Render>(view: Entity<T>) -> gpui::Div {
+    div().size_full().child(view.cached(overlay_fill()))
+}
+
+fn overlay_style() -> gpui::StyleRefinement {
+    gpui::StyleRefinement::default().absolute().inset_0()
 }
 
 fn mode_switch_cell(
@@ -1521,3 +2124,7 @@ fn mode_switch_cell(
     }
     cell
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/window_fit.rs"]
+mod window_fit_tests;

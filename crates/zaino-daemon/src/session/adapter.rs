@@ -75,26 +75,7 @@ impl SessionHarnessAdapter for BuiltInHarnessAdapter {
 }
 
 fn program_exists(program: &Path) -> bool {
-    fn executable(path: &Path) -> bool {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::metadata(path)
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        }
-        #[cfg(windows)]
-        {
-            path.is_file() || (path.extension().is_none() && path.with_extension("exe").is_file())
-        }
-        #[cfg(not(any(unix, windows)))]
-        path.is_file()
-    }
-
-    if program.is_absolute() || program.components().count() > 1 {
-        return executable(program);
-    }
-    std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| executable(&dir.join(program))))
+    super::program::resolve_program_in_env(program, &BTreeMap::new()).is_some()
 }
 
 /// Test-only Harness adapter driving the scripted `fake-acp-agent` binary.

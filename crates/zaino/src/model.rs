@@ -1,4 +1,5 @@
-//! Pure Client state models (headless, zero GPUI dependencies).
+//! Client state models and GPUI bindings.
+pub(crate) mod shared;
 pub(crate) mod workspaces;
 
 pub mod agent_config;
@@ -22,4 +23,4 @@ pub(crate) use settings::{
     ClientSaveQueue, ClientSettings, EditorPreset, SaveFinish, SaveStart, SettingsField,
     SettingsViewModel, client_settings_path,
 };
-pub(crate) use sync::{SyncAction, SyncToast, SyncViewModel};
+pub(crate) use sync::{SyncAction, SyncViewModel};

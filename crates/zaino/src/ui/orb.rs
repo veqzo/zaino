@@ -43,6 +43,10 @@ impl Orb {
         self.sweep_start.is_some()
     }
 
+    pub(crate) fn selected_role(&self) -> Option<&str> {
+        self.selected_role.as_deref()
+    }
+
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn freeze_for_screenshot(&mut self, angle: f32, sweep: Option<f32>) {
         self.frozen_angle = Some(angle);
@@ -94,9 +98,9 @@ impl Orb {
     }
 
     /// Tells the orb whether the Lineups page is visible.
-    pub(crate) fn set_page_visible(&mut self, visible: bool) {
+    pub(crate) fn set_page_visible(&mut self, visible: bool) -> bool {
         if self.page_visible == visible {
-            return;
+            return false;
         }
         self.page_visible = visible;
         if !visible {
@@ -104,6 +108,7 @@ impl Orb {
             self.previous_roles = None;
             self.sweep_start = None;
         }
+        true
     }
 
     fn ensure_observers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -124,11 +129,12 @@ impl Orb {
 
 impl Render for Orb {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Orb);
         self.ensure_observers(window, cx);
         if self.roles.is_empty() {
             return div().w(unit(BOX_WIDTH)).h(unit(BOX_HEIGHT));
         }
-        let now = Instant::now();
+        let now = cx.background_executor().now();
         let motion = self.page_visible
             && !cx.reduce_motion()
             && window.is_window_active()
@@ -159,6 +165,10 @@ impl Render for Orb {
                     sweep = Some(progress);
                 }
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the orb moves all the time. Only its own view renders, and Reduce motion or a hidden window stops it"
+            )]
             window.request_animation_frame();
             (self.angle, sweep)
         } else {

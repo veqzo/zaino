@@ -7,24 +7,351 @@ use anyhow::Context as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_tungstenite::tungstenite::Message;
 use zaino::daemon_client::{
     DaemonClient, DaemonClientError, DaemonNotification, MockDaemonClient, WsDaemonClient,
 };
-use zaino::daemon_launcher::{DaemonLaunchConfig, DaemonLaunchError, connect_or_launch};
+use zaino::daemon_launcher::{
+    DaemonLaunchConfig, DaemonLaunchError, connect_after_restart, connect_or_launch,
+};
 use zaino::model::ConnectionState;
 use zaino::model::agent_config::FilesModel;
 use zaino_protocol::{
     ConfigCategoryKind, ConfigListParams, ConfigListResult, ConfigReadParams, DaemonAuth,
-    METHOD_INITIALIZE, PROTOCOL_VERSION, StoreEntrySummary,
+    JSONRPC_VERSION, JsonRpcRequest, MAX_FRAME_SIZE_BYTES, METHOD_INITIALIZE,
+    METHOD_SESSION_PROMPT, PROTOCOL_VERSION, RequestId, SessionPromptParams, StoreEntrySummary,
 };
+
+#[test]
+fn client_time_limits_are_longer_than_daemon_limits() {
+    let mut limited = 0;
+    for rule in zaino_protocol::METHOD_RULES {
+        let Some(daemon) = rule.daemon_timeout else {
+            continue;
+        };
+        let client = rule.client_timeout();
+        assert!(
+            client > daemon,
+            "{}: Client limit {client:?} must be longer than Daemon limit {daemon:?}",
+            rule.method
+        );
+        limited += 1;
+    }
+    assert_eq!(limited, 4, "expected four Daemon-limited methods");
+}
+
+#[test]
+fn timeout_message_depends_on_repeat_rule() {
+    let timeout = |method: &str| {
+        DaemonClientError::Timeout {
+            operation: method.to_owned(),
+        }
+        .to_string()
+    };
+    let read = timeout(zaino_protocol::METHOD_SESSION_GET);
+    let idempotent = timeout(zaino_protocol::METHOD_SESSION_CANCEL);
+    let needs_id = timeout(zaino_protocol::METHOD_SESSION_PROMPT);
+    assert!(needs_id.contains("can still run"), "{needs_id}");
+    assert_ne!(read, idempotent);
+    assert_ne!(idempotent, needs_id);
+    assert_ne!(read, needs_id);
+}
 
 #[test]
 fn client_uses_current_protocol_version() {
     assert_eq!(zaino::protocol_version().as_u32(), PROTOCOL_VERSION);
 }
 
+#[tokio::test(start_paused = true)]
+async fn silent_daemon_becomes_offline() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(300), async {
+        let (addr, server) = silent_daemon().await?;
+        let (client, init) = WsDaemonClient::connect_with_token(addr, "client-it-token").await?;
+        let mut state = ConnectionState::default();
+        state.mark_connected(init);
+        let mut notifications = client.subscribe_notifications();
+        let started = tokio::time::Instant::now();
+        let error = client
+            .workspace_archive(zaino_protocol::WorkspaceArchiveParams {
+                workspace_id: "ws-1".to_owned(),
+                force: false,
+            })
+            .await
+            .expect_err("an open request must fail when the Daemon goes silent");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= zaino_protocol::WS_READ_TIMEOUT,
+            "closed before the read limit: {elapsed:?}"
+        );
+        assert!(
+            matches!(error, DaemonClientError::Transport { .. }),
+            "expected a transport error, got {error:?}"
+        );
+        let closed = notifications.recv().await?;
+        state.apply_notification(&closed);
+        let ConnectionState::Offline { reason } = state else {
+            anyhow::bail!("expected Offline state, got {state:?}");
+        };
+        assert!(reason.contains("frame"), "unexpected reason: {reason}");
+        server.abort();
+        anyhow::Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+/// Accepts one connection, answers `initialize`, then sends no more frames.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test WebSocket server accepts raw connections"
+)]
+async fn silent_daemon() -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<anyhow::Result<()>>)>
+{
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        let frame = socket.next().await.context("initialize request")??;
+        let request: Value = serde_json::from_str(frame.to_text()?)?;
+        let nonce: [u8; 32] = serde_json::from_value(request["params"]["nonce"].clone())?;
+        let result = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "daemon_version": "test",
+            "capabilities": {
+                "live_notifications": true, "agent_config": true,
+                "skill_packages": true, "store_sync": true,
+                "supported_harnesses": []
+            },
+            "daemon_proof": DaemonAuth::new("client-it-token").daemon_proof(&nonce),
+        });
+        socket
+            .send(Message::Text(
+                json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        std::future::pending::<()>().await;
+        drop(socket);
+        anyhow::Ok(())
+    });
+    Ok((addr, server))
+}
+
+fn prompt_request(params: &SessionPromptParams, id: i64) -> anyhow::Result<String> {
+    Ok(serde_json::to_string(&JsonRpcRequest {
+        jsonrpc: JSONRPC_VERSION.to_owned(),
+        id: Some(RequestId::Number(id)),
+        method: METHOD_SESSION_PROMPT.to_owned(),
+        params: Some(serde_json::to_value(params)?),
+    })?)
+}
+
+fn prompt_text_with_encoded_request_size(id: i64, size: usize) -> anyhow::Result<String> {
+    let mut params = SessionPromptParams {
+        session_id: "sess-1".to_owned(),
+        text: String::new(),
+        paths: Vec::new(),
+        prompt_id: None,
+    };
+    let base = prompt_request(&params, id)?.len();
+    let encoded_text = size
+        .checked_sub(base)
+        .context("target request size smaller than envelope")?;
+    let mut text = String::new();
+    let mut used = 0;
+    // A quote encodes as `\"` (2 bytes) and `é` as 2 UTF-8 bytes.
+    while used + 4 <= encoded_text {
+        text.push_str("\"é");
+        used += 4;
+    }
+    while used < encoded_text {
+        text.push('a');
+        used += 1;
+    }
+    params.text.clone_from(&text);
+    assert_eq!(prompt_request(&params, id)?.len(), size);
+    assert!(
+        text.chars().count() < MAX_FRAME_SIZE_BYTES,
+        "the limit must count encoded JSON, not characters"
+    );
+    Ok(text)
+}
+
+async fn send_test_frame<S>(sink: &mut S, value: Value) -> anyhow::Result<()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::error::Error + Send + Sync + 'static,
+{
+    sink.send(Message::Text(value.to_string().into())).await?;
+    Ok(())
+}
+
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test WebSocket server accepts raw connections"
+)]
+async fn request_above_the_frame_limit_is_refused_and_keeps_the_connection() -> anyhow::Result<()> {
+    let token = "client-it-token";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        let frame = socket.next().await.context("initialize request")??;
+        let request: Value = serde_json::from_str(frame.to_text()?)?;
+        let nonce: [u8; 32] = serde_json::from_value(request["params"]["nonce"].clone())?;
+        let result = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "daemon_version": "test",
+            "capabilities": {
+                "live_notifications": true, "agent_config": true,
+                "skill_packages": true, "store_sync": true,
+                "supported_harnesses": []
+            },
+            "daemon_proof": DaemonAuth::new(token).daemon_proof(&nonce),
+        });
+        send_test_frame(
+            &mut socket,
+            json!({"jsonrpc": "2.0", "id": request["id"], "result": result}),
+        )
+        .await?;
+
+        let (mut sink, mut stream) = socket.split();
+        let (req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let reader = tokio::spawn(async move {
+            while let Some(frame) = stream.next().await {
+                let frame = frame?;
+                if let Message::Text(text) = frame {
+                    let request: Value = serde_json::from_str(&text)?;
+                    if req_tx.send(request).is_err() {
+                        break;
+                    }
+                }
+            }
+            anyhow::Ok(())
+        });
+
+        let mut open_id = None;
+        let mut released = false;
+        tokio::pin!(release_rx);
+        loop {
+            tokio::select! {
+                result = &mut release_rx, if !released => {
+                    result.context("release sender")?;
+                    released = true;
+                    if let Some(id) = open_id.take() {
+                        send_test_frame(&mut sink, json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"packages": []},
+                        })).await?;
+                    }
+                }
+                request = req_rx.recv() => {
+                    let Some(request) = request else { break };
+                    let id = request["id"].clone();
+                    let method = request["method"].as_str().unwrap_or_default().to_owned();
+                    drop(seen_tx.send(request));
+                    match method.as_str() {
+                        "packages.list" if !released => open_id = Some(id),
+                        "packages.list" => {
+                            send_test_frame(&mut sink, json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"packages": []},
+                            })).await?;
+                        }
+                        "session.prompt" => {
+                            send_test_frame(&mut sink, json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "session": {
+                                        "id": "sess-1",
+                                        "workspace_id": "ws-1",
+                                        "harness": "fake",
+                                        "state": "waiting_for_reply",
+                                        "latest_seq": 1,
+                                        "created_at_ms": 0,
+                                        "updated_at_ms": 0,
+                                    }
+                                },
+                            })).await?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        reader.abort();
+        anyhow::Ok(())
+    });
+
+    let (client, _) = WsDaemonClient::connect_with_token(addr, token).await?;
+    let client = std::sync::Arc::new(client);
+    let open_client = std::sync::Arc::clone(&client);
+    let open = tokio::spawn(async move { open_client.packages_list().await });
+    let first = seen_rx.recv().await.context("open request")?;
+    assert_eq!(first["method"], "packages.list");
+
+    let too_large_text = prompt_text_with_encoded_request_size(3, MAX_FRAME_SIZE_BYTES + 1)?;
+    let error = client
+        .session_prompt(SessionPromptParams {
+            session_id: "sess-1".to_owned(),
+            text: too_large_text,
+            paths: Vec::new(),
+            prompt_id: None,
+        })
+        .await
+        .expect_err("a request above the frame limit must be refused");
+    match error {
+        DaemonClientError::RequestTooLarge {
+            method,
+            size,
+            limit,
+        } => {
+            assert_eq!(method, METHOD_SESSION_PROMPT);
+            assert_eq!(size, MAX_FRAME_SIZE_BYTES + 1);
+            assert_eq!(limit, MAX_FRAME_SIZE_BYTES);
+        }
+        other => anyhow::bail!("expected RequestTooLarge, got {other:?}"),
+    }
+
+    if release_tx.send(()).is_err() {
+        anyhow::bail!("open request finished early");
+    }
+    let open = tokio::time::timeout(Duration::from_secs(5), open).await???;
+    assert_eq!(open.packages.len(), 0);
+
+    let at_limit_text = prompt_text_with_encoded_request_size(4, MAX_FRAME_SIZE_BYTES)?;
+    client
+        .session_prompt(SessionPromptParams {
+            session_id: "sess-1".to_owned(),
+            text: at_limit_text.clone(),
+            paths: Vec::new(),
+            prompt_id: None,
+        })
+        .await?;
+    let next = seen_rx.recv().await.context("prompt at the limit")?;
+    assert_eq!(next["method"], METHOD_SESSION_PROMPT);
+    assert_eq!(next["params"]["text"], at_limit_text);
+
+    drop(client);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test WebSocket server accepts raw connections"
+)]
 async fn client_rejects_missing_or_wrong_nonce_daemon_proof() -> anyhow::Result<()> {
     let token = "synthetic-client-test-key"; // secret-scan:allow
     for include_proof in [false, true] {
@@ -90,6 +417,70 @@ async fn mock_daemon_client_supports_offline_and_notifications() -> anyhow::Resu
     ));
     let notif = rx.recv().await?;
     assert!(matches!(notif, DaemonNotification::ConfigChanged(_)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mock_daemon_client_archives_only_managed_worktrees() -> anyhow::Result<()> {
+    let mock = MockDaemonClient::new();
+    let normal = mock
+        .workspace_add(zaino_protocol::WorkspaceAddParams {
+            path: "/work/normal".into(),
+            confirmed_common_dir: None,
+        })
+        .await?
+        .workspace;
+    let managed = mock.add_managed_worktree("/work/root/wt", "wt", "feature/one");
+    let refused = mock
+        .workspace_archive(zaino_protocol::WorkspaceArchiveParams {
+            workspace_id: normal.id.clone(),
+            force: false,
+        })
+        .await
+        .expect_err("normal workspace archive should fail");
+    assert!(
+        refused
+            .to_string()
+            .contains("not a Daemon-managed worktree")
+    );
+
+    mock.require_workspace_archive_confirmation(
+        &managed.id,
+        "worktree has uncommitted changes; confirmation required",
+    );
+    let refused = mock
+        .workspace_archive(zaino_protocol::WorkspaceArchiveParams {
+            workspace_id: managed.id.clone(),
+            force: false,
+        })
+        .await
+        .expect_err("dirty worktree needs confirmation");
+    assert!(refused.to_string().contains("confirmation required"));
+    assert_eq!(
+        mock.workspace_list().await?.workspaces.len(),
+        2,
+        "refusal keeps the worktree registered"
+    );
+
+    let mut notifications = mock.subscribe_notifications();
+    mock.workspace_archive(zaino_protocol::WorkspaceArchiveParams {
+        workspace_id: managed.id.clone(),
+        force: true,
+    })
+    .await?;
+    let changed = tokio::time::timeout(Duration::from_secs(5), notifications.recv()).await??;
+    assert!(matches!(
+        changed,
+        DaemonNotification::WorkspaceChanged(ref event)
+            if event.archived && event.workspace_id == managed.id
+    ));
+    let listed = mock.workspace_list().await?;
+    assert_eq!(listed.workspaces.len(), 1);
+    assert_eq!(listed.workspaces[0].id, normal.id);
+    assert_eq!(mock.workspace_archive_calls().len(), 3);
+    assert!(!mock.workspace_archive_calls()[0].force);
+    assert!(!mock.workspace_archive_calls()[1].force);
+    assert!(mock.workspace_archive_calls()[2].force);
     Ok(())
 }
 
@@ -336,6 +727,31 @@ async fn ws_daemon_client_auto_starts_live_daemon_and_receives_watch_notificatio
     .await??;
     assert_ne!(notif.paths.len(), 0);
 
+    // This Client and this Daemon both know `lists.changed`.
+    assert!(launched.init.capabilities.list_notifications);
+    let repo = tmp.path().join("repo");
+    anyhow::ensure!(
+        Command::new("git")
+            .args(["init", "-b", "main"])
+            .arg(&repo)
+            .output()?
+            .status
+            .success(),
+        "git init failed"
+    );
+    launched
+        .client
+        .workspace_add(zaino_protocol::WorkspaceAddParams {
+            path: repo.display().to_string(),
+            confirmed_common_dir: None,
+        })
+        .await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rx.recv().await? != DaemonNotification::ListsChanged {}
+        Ok::<_, tokio::sync::broadcast::error::RecvError>(())
+    })
+    .await??;
+
     // Request shutdown and verify the closed transport reaches the offline state.
     assert!(launched.client.daemon_shutdown().await?.accepted);
     let closed = tokio::time::timeout(Duration::from_secs(5), async {
@@ -372,7 +788,219 @@ async fn ws_daemon_client_auto_starts_live_daemon_and_receives_watch_notificatio
     Ok(())
 }
 
-/// Writes a fake `ssh` that records its own PID and runs the local Bridge.
+/// How a fake Daemon treats one accepted connection.
+#[derive(Clone, Copy)]
+enum FakePeer {
+    /// Closes the connection, as a Daemon that is stopping does.
+    Reset,
+    /// Refuses the token.
+    Unauthorized,
+    /// Answers `initialize` with a valid proof for this token.
+    Ready,
+}
+
+/// Serves one connection per entry of `peers`, then releases the port.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test WebSocket server accepts raw connections"
+)]
+async fn fake_daemon(
+    peers: Vec<FakePeer>,
+) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<anyhow::Result<()>>)> {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        for peer in peers {
+            let (mut stream, _) = listener.accept().await?;
+            match peer {
+                // Zero linger makes the close an abortive reset.
+                FakePeer::Reset => stream.set_zero_linger()?,
+                FakePeer::Unauthorized => {
+                    let mut request = [0; 4096];
+                    anyhow::ensure!(stream.read(&mut request).await? > 0, "no upgrade request");
+                    stream
+                        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                        .await?;
+                }
+                FakePeer::Ready => {
+                    let mut socket = tokio_tungstenite::accept_async(stream).await?;
+                    let frame = socket.next().await.context("initialize request")??;
+                    let request: Value = serde_json::from_str(frame.to_text()?)?;
+                    let nonce: [u8; 32] =
+                        serde_json::from_value(request["params"]["nonce"].clone())?;
+                    let result = json!({
+                        "protocol_version": PROTOCOL_VERSION,
+                        "daemon_version": "test",
+                        "capabilities": {
+                            "live_notifications": true, "agent_config": true,
+                            "skill_packages": true, "store_sync": true,
+                            "supported_harnesses": []
+                        },
+                        "daemon_proof": DaemonAuth::new("client-it-token").daemon_proof(&nonce),
+                    });
+                    socket
+                        .send(Message::Text(
+                            json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    });
+    Ok((addr, server))
+}
+
+fn restart_config(dir: &Path, bind_addr: SocketAddr) -> DaemonLaunchConfig {
+    DaemonLaunchConfig {
+        bind_addr,
+        data_dir: dir.join("data"),
+        // A start attempt fails with `Spawn`, which shows when the Client tries one.
+        daemon_bin: Some(dir.join("missing-zaino-daemon")),
+        startup_timeout: Duration::from_millis(50),
+        env_overrides: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn restart_tries_again_while_the_old_daemon_resets_connections() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    write_token(&tmp.path().join("data"))?;
+    let (addr, server) =
+        fake_daemon(vec![FakePeer::Reset, FakePeer::Reset, FakePeer::Ready]).await?;
+
+    let launched = connect_after_restart(
+        &restart_config(tmp.path(), addr),
+        None,
+        Duration::from_secs(20),
+    )
+    .await?;
+
+    assert!(launched.process.is_none());
+    tokio::time::timeout(Duration::from_secs(5), server).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_starts_a_daemon_only_after_the_old_one_released_the_port() -> anyhow::Result<()> {
+    for with_token in [true, false] {
+        let tmp = TempDir::new()?;
+        if with_token {
+            write_token(&tmp.path().join("data"))?;
+        }
+        let (addr, server) = fake_daemon(vec![FakePeer::Reset; 3]).await?;
+
+        let result = connect_after_restart(
+            &restart_config(tmp.path(), addr),
+            None,
+            Duration::from_secs(20),
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(DaemonLaunchError::Spawn { .. })),
+            "{result:?}"
+        );
+        assert!(
+            server.is_finished(),
+            "started before the old Daemon stopped"
+        );
+        server.await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_reports_an_old_daemon_that_does_not_stop() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    // No token file, and a listener that never goes away.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+
+    let result = connect_after_restart(
+        &restart_config(tmp.path(), listener.local_addr()?),
+        None,
+        Duration::from_millis(200),
+    )
+    .await;
+
+    assert!(
+        matches!(result, Err(DaemonLaunchError::RestartTimeout { .. })),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_refuses_a_wrong_token_at_once() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    write_token(&tmp.path().join("data"))?;
+    // A second attempt would find the port closed and end in `Spawn`.
+    let (addr, server) = fake_daemon(vec![FakePeer::Unauthorized]).await?;
+
+    let result = connect_after_restart(
+        &restart_config(tmp.path(), addr),
+        None,
+        Duration::from_secs(20),
+    )
+    .await;
+
+    assert!(
+        matches!(
+            result,
+            Err(DaemonLaunchError::Client(DaemonClientError::Connect { .. }))
+        ),
+        "{result:?}"
+    );
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn twenty_restarts_in_a_row_bring_the_client_back() -> anyhow::Result<()> {
+    let daemon = resolve_or_build_daemon_bin()?;
+    let tmp = TempDir::new()?;
+    let data_dir = tmp.path().join("data");
+    let env = vec![
+        ("ZAINO_HOME".to_owned(), tmp.path().display().to_string()),
+        ("ZAINO_DATA_DIR".to_owned(), data_dir.display().to_string()),
+        (
+            "ZAINO_STORE_DIR".to_owned(),
+            tmp.path().join("store").display().to_string(),
+        ),
+        (
+            "ZAINO_CONFIG_DIR".to_owned(),
+            tmp.path().join("config").display().to_string(),
+        ),
+        ("ZAINO_ROLE".to_owned(), "Default".to_owned()),
+    ];
+    let init = Command::new(&daemon)
+        .args(["init", "--machine", "restart-it"])
+        .envs(env.clone())
+        .output()?;
+    anyhow::ensure!(init.status.success(), "init failed");
+    let config = DaemonLaunchConfig {
+        bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, allocate_free_loopback_port()?)),
+        data_dir,
+        daemon_bin: Some(daemon),
+        startup_timeout: Duration::from_secs(10),
+        env_overrides: env,
+    };
+    let mut launched = connect_or_launch(&config).await?;
+
+    for attempt in 0..20 {
+        assert!(launched.client.daemon_restart().await?.accepted);
+        launched = connect_after_restart(&config, launched.process, Duration::from_secs(30))
+            .await
+            .with_context(|| format!("restart {attempt}"))?;
+        assert!(launched.process.is_some(), "restart {attempt} reused");
+        assert_eq!(launched.init.machine.as_deref(), Some("restart-it"));
+    }
+    Ok(())
+}
+
+/// Writes a fake `ssh` that validates arguments and runs the local Bridge.
 fn write_fake_ssh(dir: &Path) -> anyhow::Result<PathBuf> {
     #[cfg(unix)]
     {
@@ -381,8 +1009,15 @@ fn write_fake_ssh(dir: &Path) -> anyhow::Result<PathBuf> {
         std::fs::write(
             &fake,
             r#"#!/bin/sh
-[ "$#" = 4 ] && [ "$1" = -oBatchMode=yes ] && [ "$2" = user@remote ] && [ "$3" = zaino-daemon ] && [ "$4" = bridge ] || exit 1
-echo $$ > "$PID_FILE"
+[ "$#" = 8 ] || exit 1
+[ "$1" = -T ] || exit 1
+[ "$2" = -oBatchMode=yes ] || exit 1
+[ "$3" = -oServerAliveInterval=15 ] || exit 1
+[ "$4" = -oServerAliveCountMax=3 ] || exit 1
+[ "$5" = -oConnectTimeout=5 ] || exit 1
+[ "$6" = user@remote ] || exit 1
+[ "$7" = zaino-daemon ] || exit 1
+[ "$8" = bridge ] || exit 1
 exec "$DAEMON" bridge
 "#,
         )?;
@@ -391,25 +1026,26 @@ exec "$DAEMON" bridge
     }
     #[cfg(windows)]
     {
-        // A batch file cannot exec, so it records its own PID through its PowerShell child.
-        // That child reads NUL so it cannot consume the handshake from the stdin pipe.
         let fake = dir.join("ssh.cmd");
         std::fs::write(
             &fake,
             "@echo off\r\n\
-if not \"%~1\"==\"-oBatchMode=yes\" exit /b 1\r\n\
-if not \"%~2\"==\"user@remote\" exit /b 1\r\n\
-if not \"%~3\"==\"zaino-daemon\" exit /b 1\r\n\
-if not \"%~4\"==\"bridge\" exit /b 1\r\n\
-if not \"%~5\"==\"\" exit /b 1\r\n\
-for /f \"usebackq\" %%p in (`powershell -NoProfile -Command \"(Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID)).ParentProcessId\" ^<nul`) do >\"%PID_FILE%\" echo %%p\r\n\
+if not \"%~1\"==\"-T\" exit /b 1\r\n\
+if not \"%~2\"==\"-oBatchMode=yes\" exit /b 1\r\n\
+if not \"%~3\"==\"-oServerAliveInterval=15\" exit /b 1\r\n\
+if not \"%~4\"==\"-oServerAliveCountMax=3\" exit /b 1\r\n\
+if not \"%~5\"==\"-oConnectTimeout=5\" exit /b 1\r\n\
+if not \"%~6\"==\"user@remote\" exit /b 1\r\n\
+if not \"%~7\"==\"zaino-daemon\" exit /b 1\r\n\
+if not \"%~8\"==\"bridge\" exit /b 1\r\n\
+if not \"%~9\"==\"\" exit /b 1\r\n\
 \"%DAEMON%\" bridge\r\n",
         )?;
         Ok(fake)
     }
 }
 
-fn process_exists(pid: u32) -> anyhow::Result<bool> {
+pub(super) fn process_exists(pid: u32) -> anyhow::Result<bool> {
     #[cfg(unix)]
     {
         let pid = i32::try_from(pid)?;
@@ -458,14 +1094,13 @@ async fn ssh_bridge_reconnects_and_receives_store_events() -> anyhow::Result<()>
     })
     .await?;
     let fake = write_fake_ssh(tmp.path())?;
-    let pid_path = tmp.path().join("pid");
     for attempt in 0..2 {
         let mut ssh = tokio::process::Command::new(&fake);
         ssh.envs(env.clone())
             .env("DAEMON", &daemon)
-            .env("ZAINO_BIND", addr.to_string())
-            .env("PID_FILE", &pid_path);
+            .env("ZAINO_BIND", addr.to_string());
         let (client, init) = WsDaemonClient::connect_ssh(ssh, "user@remote").await?;
+        let pid = client.ssh_child_pid().context("SSH child pid")?;
         assert_eq!(init.machine.as_deref(), Some("remote"));
         // Settings competes with the other startup requests on the same connection.
         let (sync, usage, workspaces, lineups, status) = tokio::join!(
@@ -489,7 +1124,6 @@ async fn ssh_bridge_reconnects_and_receives_store_events() -> anyhow::Result<()>
             Ok::<_, anyhow::Error>(())
         })
         .await??;
-        let pid: u32 = std::fs::read_to_string(&pid_path)?.trim().parse()?;
         drop(client);
         tokio::time::timeout(Duration::from_secs(5), async {
             while process_exists(pid)? {
@@ -503,6 +1137,117 @@ async fn ssh_bridge_reconnects_and_receives_store_events() -> anyhow::Result<()>
             Some("remote")
         );
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_failing_ssh(
+    dir: &Path,
+    name: &str,
+    stdout_line: Option<&str>,
+    stderr_line: Option<&str>,
+    exit_code: u8,
+) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fake = dir.join(name);
+    let mut script = String::from("#!/bin/sh\n");
+    if let Some(line) = stdout_line {
+        script.push_str("printf '%s\\n' '");
+        script.push_str(line);
+        script.push_str("'\n");
+    }
+    if let Some(line) = stderr_line {
+        script.push_str("printf '%s\\n' '");
+        script.push_str(line);
+        script.push_str("' >&2\n");
+    }
+    script.push_str("exit ");
+    script.push_str(&exit_code.to_string());
+    script.push('\n');
+    std::fs::write(&fake, script)?;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700))?;
+    Ok(fake)
+}
+
+#[cfg(windows)]
+fn write_failing_ssh(
+    dir: &Path,
+    name: &str,
+    stdout_line: Option<&str>,
+    stderr_line: Option<&str>,
+    exit_code: u8,
+) -> anyhow::Result<PathBuf> {
+    let fake = dir.join(format!("{name}.cmd"));
+    let mut script = String::from("@echo off\r\n");
+    if let Some(line) = stdout_line {
+        script.push_str("echo ");
+        script.push_str(line);
+        script.push_str("\r\n");
+    }
+    if let Some(line) = stderr_line {
+        script.push_str("echo ");
+        script.push_str(line);
+        script.push_str(" 1>&2\r\n");
+    }
+    script.push_str("exit /b ");
+    script.push_str(&exit_code.to_string());
+    script.push_str("\r\n");
+    std::fs::write(&fake, script)?;
+    Ok(fake)
+}
+
+#[tokio::test]
+async fn ssh_bridge_error_contains_last_stderr_lines() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let fake = write_failing_ssh(
+        tmp.path(),
+        "ssh-stderr",
+        None,
+        Some("Permission denied (publickey)."),
+        255,
+    )?;
+    let err = WsDaemonClient::connect_ssh(tokio::process::Command::new(fake), "user@remote")
+        .await
+        .err()
+        .context("unexpected SSH success")?;
+    let message = err.to_string();
+    assert!(
+        message.contains("Permission denied (publickey)."),
+        "{message}"
+    );
+    assert!(
+        message.contains("SSH authentication and the host key"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Interactive prompts are disabled"),
+        "{message}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ssh_bridge_error_names_stdout_text_before_the_first_frame() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let fake = write_failing_ssh(
+        tmp.path(),
+        "ssh-stdout",
+        Some("Welcome to remote shell"),
+        None,
+        255,
+    )?;
+    let err = WsDaemonClient::connect_ssh(tokio::process::Command::new(fake), "user@remote")
+        .await
+        .err()
+        .context("unexpected SSH success")?;
+    let message = err.to_string();
+    assert!(message.contains("stdout"), "{message}");
+    assert!(message.contains("Welcome to remote shell"), "{message}");
+    assert!(
+        message.contains("Interactive prompts are disabled"),
+        "{message}"
+    );
     Ok(())
 }
 
@@ -554,17 +1299,59 @@ fn allocate_free_loopback_port() -> anyhow::Result<u16> {
 const DAEMON_BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(super) fn resolve_or_build_daemon_bin() -> anyhow::Result<PathBuf> {
+    if let Some(bin) = resolve_env_bin("ZAINO_DAEMON_BIN")? {
+        return Ok(bin);
+    }
+    let (workspace_root, target_dir) = workspace_and_target_dir()?;
+    build_daemon_binary(&workspace_root)?;
+    resolve_built_bin(
+        &target_dir,
+        if cfg!(windows) {
+            "zaino-daemon.exe"
+        } else {
+            "zaino-daemon"
+        },
+    )
+}
+
+#[cfg(windows)]
+pub(super) fn resolve_or_build_fake_acp_bin() -> anyhow::Result<PathBuf> {
+    if let Some(bin) = resolve_env_bin("ZAINO_FAKE_ACP_BIN")? {
+        return Ok(bin);
+    }
+    let (workspace_root, target_dir) = workspace_and_target_dir()?;
+    build_daemon_binary(&workspace_root)?;
+    resolve_built_bin(
+        &target_dir,
+        if cfg!(windows) {
+            "fake-acp-agent.exe"
+        } else {
+            "fake-acp-agent"
+        },
+    )
+}
+
+fn resolve_env_bin(var_name: &str) -> anyhow::Result<Option<PathBuf>> {
+    let Some(value) = std::env::var_os(var_name) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(!value.is_empty(), "{var_name} is set but empty");
+    let path = PathBuf::from(value);
+    anyhow::ensure!(
+        path.is_file(),
+        "{var_name} points to missing file: {}",
+        path.display()
+    );
+    Ok(Some(path))
+}
+
+fn workspace_and_target_dir() -> anyhow::Result<(PathBuf, PathBuf)> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
         .parent()
         .and_then(Path::parent)
-        .context("workspace root")?;
-    let exe_name = if cfg!(windows) {
-        "zaino-daemon.exe"
-    } else {
-        "zaino-daemon"
-    };
-
+        .context("workspace root")?
+        .to_path_buf();
     let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
         Some(dir) => {
             let dir = PathBuf::from(dir);
@@ -576,18 +1363,20 @@ pub(super) fn resolve_or_build_daemon_bin() -> anyhow::Result<PathBuf> {
         }
         None => workspace_root.join("target"),
     };
+    Ok((workspace_root, target_dir))
+}
 
-    build_daemon_binary(workspace_root)?;
-
+fn resolve_built_bin(target_dir: &Path, exe_name: &str) -> anyhow::Result<PathBuf> {
     let candidate = target_dir.join("debug").join(exe_name);
     anyhow::ensure!(
         candidate.is_file(),
-        "zaino-daemon binary not found at {} after build",
+        "{exe_name} not found at {} after build",
         candidate.display()
     );
     Ok(candidate)
 }
 
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 fn build_daemon_binary(workspace_root: &Path) -> anyhow::Result<()> {
     let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let stderr_file = tempfile::NamedTempFile::new()?;
@@ -600,6 +1389,8 @@ fn build_daemon_binary(workspace_root: &Path) -> anyhow::Result<()> {
             "zaino-daemon",
             "--bin",
             "zaino-daemon",
+            "--bin",
+            "fake-acp-agent",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

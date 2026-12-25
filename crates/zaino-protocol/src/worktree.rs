@@ -12,6 +12,9 @@ pub const METHOD_WORKSPACE_RUN_SCRIPT: &str = "workspace.run_script";
 pub const METHOD_WORKSPACE_CANCEL_OPERATION: &str = "workspace.cancel_operation";
 /// A Workspace was created or archived, or creation failed.
 pub const NOTIFY_WORKSPACE_CHANGED: &str = "workspace.changed";
+/// The result of `workspace.list` or `session.list` changed. No parameters.
+/// A change of only `latest_seq` or `updated_at_ms` is not announced.
+pub const NOTIFY_LISTS_CHANGED: &str = "lists.changed";
 /// An output chunk or the terminal result of a Workspace script.
 pub const NOTIFY_SCRIPT_OUTPUT: &str = "script.output";
 
@@ -52,7 +55,7 @@ pub struct WorkspaceOperation {
 }
 
 /// Lifecycle notification for a Workspace.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceChangedNotification {
     /// Creation operation, when applicable.
     pub operation_id: Option<String>,
@@ -67,7 +70,7 @@ pub struct WorkspaceChangedNotification {
 }
 
 /// Repository script selected by the Daemon.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceScript {
     /// Automatically run after creation.
@@ -77,9 +80,12 @@ pub enum WorkspaceScript {
 }
 
 /// Stream or outcome of a Workspace script.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ScriptOutputEvent {
+    /// The script process started. Sent before any output, so that a silent
+    /// script can be shown and cancelled. Older Daemons do not send it.
+    Started,
     /// Standard output chunk.
     Stdout {
         /// UTF-8 output, with replacement characters for invalid bytes.
@@ -100,7 +106,7 @@ pub enum ScriptOutputEvent {
 }
 
 /// Notification carrying a Workspace script event.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptOutputNotification {
     /// Background operation that owns this script.
     pub operation_id: String,

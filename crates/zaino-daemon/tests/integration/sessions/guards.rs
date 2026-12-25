@@ -309,6 +309,56 @@ async fn approval_limits_other_role() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn refusal_escapes_hook_and_server_paths() -> anyhow::Result<()> {
+    if rerun_without_claude_login("sessions::guards::refusal_escapes_hook_and_server_paths")? {
+        return Ok(());
+    }
+    let (harness, mut ws, mut params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = harness.tmp.path();
+    agy_test_login(home)?;
+    std::fs::write(
+        home.join("config/.env"),
+        "CLAUDE_CODE_OAUTH_TOKEN=synthetic-fixture\n",
+    )?; // secret-scan:allow
+    let store = home.join(".zaino");
+    let name = if cfg!(windows) {
+        "fake\u{202e}        end"
+    } else {
+        "fake\n\x1b\u{202e}        end"
+    };
+    std::fs::create_dir_all(store.join("mcp"))?;
+    std::fs::write(
+        store.join(format!("hooks/{name}.toml")),
+        "event = 'SessionStart'\ncommand = 'echo check'\n",
+    )?;
+    std::fs::write(
+        store.join(format!("mcp/{name}.toml")),
+        "command = 'fixture-command'\n",
+    )?;
+    for (id, kind) in [(2, "claude"), (3, "agy")] {
+        params["harness"] = json!(kind);
+        let refused = send_rpc(&mut ws, id, METHOD_SESSION_CREATE, Some(params.clone())).await?;
+        let error = refused["error"]["message"]
+            .as_str()
+            .context("expected refusal")?;
+        assert!(
+            error.contains("hooks/fake") && error.contains("mcp/fake"),
+            "{error}"
+        );
+        assert!(
+            !error.contains(char::is_control) && !error.contains('\u{202e}'),
+            "{error}"
+        );
+        assert!(
+            !error.contains("        ") && error.contains(r"\u{202e}"),
+            "{error}"
+        );
+    }
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn refusal_escapes_setting_names() -> anyhow::Result<()> {
     if rerun_without_claude_login("sessions::guards::refusal_escapes_setting_names")? {
         return Ok(());
@@ -711,6 +761,112 @@ async fn policy_rules_unenforced_wire_flag_reflects_harness_and_rules() -> anyho
 }
 
 #[tokio::test]
+async fn effective_policy_matches_started_session_for_each_harness_and_role() -> anyhow::Result<()>
+{
+    if rerun_without_claude_login(
+        "sessions::guards::effective_policy_matches_started_session_for_each_harness_and_role",
+    )? {
+        return Ok(());
+    }
+    let program = env!("CARGO_BIN_EXE_fake-acp-agent");
+    let (harness, ws, base_params) = agy_fixture(program).await?;
+    drop(ws);
+    let home = harness.tmp.path();
+    agy_test_login(home)?;
+    std::fs::write(
+        home.join("config/.env"),
+        "CLAUDE_CODE_OAUTH_TOKEN=synthetic-fixture\n", // secret-scan:allow
+    )?;
+    let settings = home.join("config/daemon.toml");
+    let existing = std::fs::read_to_string(&settings)?;
+    let program = toml::Value::String(program.to_owned());
+    std::fs::write(
+        &settings,
+        format!("{existing}\n[programs.claude-agent-acp]\ncommand = {program}\n"),
+    )?;
+    let store = home.join(".zaino");
+    std::fs::write(
+        store.join("roles/asker.toml"),
+        "name = 'Asker'\npolicy = 'ask-writes'\n",
+    )?;
+    std::fs::write(store.join("policies/ask-writes.toml"), "mode = 'plan'\n")?;
+    std::fs::write(
+        store.join("policies/default-writes.toml"),
+        "mode = 'accept_edits'\n",
+    )?;
+    std::fs::write(
+        store.join("settings.toml"),
+        "default_policy = 'default-writes'\n",
+    )?;
+
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    super::initialize_v3(&mut ws, 1).await?;
+    let repo = harness.tmp.path().join("repo");
+    let mut id = 2;
+    for (harness_name, role, policy_id, claude_mode, agy_mode) in [
+        ("claude", Some("asker"), "ask-writes", "plan", "plan"),
+        (
+            "claude",
+            None,
+            "default-writes",
+            "acceptEdits",
+            "accept-edits",
+        ),
+        ("agy", Some("asker"), "ask-writes", "plan", "plan"),
+        ("agy", None, "default-writes", "acceptEdits", "accept-edits"),
+    ] {
+        let effective = send_rpc(
+            &mut ws,
+            id,
+            zaino_protocol::METHOD_EFFECTIVE_COMPUTE,
+            Some(json!({
+                "dir": repo.display().to_string(),
+                "harness": harness_name,
+                "role": role,
+            })),
+        )
+        .await?;
+        id += 1;
+        assert!(effective["error"].is_null(), "{effective}");
+        assert_eq!(effective["result"]["policy_id"], policy_id, "{effective}");
+
+        let mut params = base_params.clone();
+        params["harness"] = json!(harness_name);
+        if let Some(role) = role {
+            params["role"] = json!(role);
+        } else {
+            params
+                .as_object_mut()
+                .context("Session create params")?
+                .remove("role");
+        }
+        let created = send_rpc(&mut ws, id, METHOD_SESSION_CREATE, Some(params)).await?;
+        id += 1;
+        assert!(created["error"].is_null(), "{created}");
+        let config = private_dir(harness.tmp.path(), &created)?;
+        let mode = if harness_name == "claude" {
+            let native: Value =
+                serde_json::from_slice(&std::fs::read(config.join("settings.json"))?)?;
+            native["permissions"]["defaultMode"].clone()
+        } else {
+            let native: Value = serde_json::from_slice(&std::fs::read(
+                config.join("antigravity-cli/settings.json"),
+            )?)?;
+            native["agentMode"].clone()
+        };
+        let expected = if harness_name == "claude" {
+            claude_mode
+        } else {
+            agy_mode
+        };
+        assert_eq!(mode, json!(expected), "{harness_name} {role:?}");
+    }
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn approval_limits_replaces_stale_hook() -> anyhow::Result<()> {
     let (harness, mut ws, params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
     let home = harness.tmp.path();
@@ -740,6 +896,65 @@ async fn approval_limits_replaces_stale_hook() -> anyhow::Result<()> {
     assert_eq!(entries.len(), 2);
     assert!(state.to_string().contains("replacement"));
     assert!(!state.to_string().contains("previous"));
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn agy_session_refuses_tool_change_from_shell_to_edit_until_approved() -> anyhow::Result<()> {
+    let (harness, mut ws, params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = harness.tmp.path();
+    agy_test_login(home)?;
+    let hook_path = home.join(".zaino/hooks/check.toml");
+    std::fs::write(
+        &hook_path,
+        "harnesses = ['agy']\nevent = 'PreToolUse'\ntool = 'shell'\ncommand = 'echo fixture'\n",
+    )?;
+    let generated = daemon_cmd(&harness.tmp).arg("generate").output()?;
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let approved = daemon_cmd(&harness.tmp)
+        .args(["approve", "--all", "--yes"])
+        .output()?;
+    assert!(
+        approved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approved.stderr)
+    );
+
+    // Change tool from shell to edit without approving the new matcher.
+    std::fs::write(
+        &hook_path,
+        "harnesses = ['agy']\nevent = 'PreToolUse'\ntool = 'edit'\ncommand = 'echo fixture'\n",
+    )?;
+    let refused = send_rpc(&mut ws, 2, METHOD_SESSION_CREATE, Some(params.clone())).await?;
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("check.toml")),
+        "{refused}"
+    );
+
+    // Approve the new edit matcher and verify the Session now starts.
+    let approved = daemon_cmd(&harness.tmp)
+        .args(["approve", "--all", "--yes"])
+        .output()?;
+    assert!(
+        approved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approved.stderr)
+    );
+    let started = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert!(started["error"].is_null(), "{started}");
+    let agy_dir = private_dir(home, &started)?;
+    let hooks: Value = serde_json::from_slice(&std::fs::read(agy_dir.join("config/hooks.json"))?)?;
+    assert_eq!(
+        hooks["check"]["PreToolUse"][0]["matcher"],
+        "write_to_file|replace_file_content|multi_replace_file_content|write_file|edit_file"
+    );
     harness.handle.shutdown().await;
     Ok(())
 }

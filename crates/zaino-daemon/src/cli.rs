@@ -30,7 +30,7 @@ use crate::package::{
     PackageAddOptions, PackageError, PackageUpdateOptions, UpstreamStatus, add_package,
     list_packages, remove_package, update_packages,
 };
-use crate::paths::{DaemonPathError, DaemonPaths};
+use crate::paths::{DaemonPathError, DaemonPaths, display_path};
 use crate::server::{ServerError, resolve_bind_addr, run_serve};
 use crate::status::{
     EffectiveConfigRequest, LiveMcpProber, StatusError, evaluate_effective_config,
@@ -379,7 +379,7 @@ fn run_init(
     writeln!(
         out,
         "Initialized store at {} (machine: {})",
-        paths.store_root().as_path().display(),
+        display_path(paths.store_root().as_path()),
         settings.machine
     )?;
     Ok(())
@@ -430,8 +430,9 @@ fn run_approve_all(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), DaemonError> {
-    let mut listed = approve_with_details(paths, &[])?.result.pending_approvals;
-    listed.retain(|entry| !is_workspace_script(entry));
+    let outcome = approve_with_details(paths, &[])?;
+    let mut listed = outcome.result.pending_approvals;
+    listed.retain(|entry| !is_workspace_script(entry) && !outcome.blocked.contains(&entry.id));
     // The list and the question share one stream, so a redirect cannot hide only the list.
     for entry in &listed {
         write_pending_approval(err, entry)?;
@@ -513,7 +514,14 @@ fn write_pending_approval(
         None => "(none identified)".to_owned(),
     };
     writeln!(out, "  Old: {old_text}")?;
-    writeln!(out, "  New: {}", escape_terminal_text(&entry.new))
+    writeln!(out, "  New: {}", escape_terminal_text(&entry.new))?;
+    if !entry.has_complete_preview() {
+        writeln!(
+            out,
+            "  Incomplete preview: parts of this command are redacted or not shown."
+        )?;
+    }
+    Ok(())
 }
 
 fn run_sync_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), DaemonError> {
@@ -532,7 +540,7 @@ fn run_sync_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), Daem
             report.machine
         )?;
         for path in &report.committed_paths {
-            writeln!(out, "  {}", path.display())?;
+            writeln!(out, "  {}", display_path(path))?;
         }
     }
     if report.pulled_rebased {
@@ -565,10 +573,10 @@ fn write_generate_report(
     }
 
     for path in &report.skipped_drifted {
-        writeln!(out, "Skipped drifted file: {}", path.display())?;
+        writeln!(out, "Skipped drifted file: {}", display_path(path))?;
     }
     for path in &report.skipped_unmanaged {
-        writeln!(out, "Skipped unmanaged file: {}", path.display())?;
+        writeln!(out, "Skipped unmanaged file: {}", display_path(path))?;
     }
 
     let mut summary_parts = vec![format!("Generated {} file(s)", report.written_files.len())];
@@ -647,7 +655,7 @@ fn run_import_command(
         writeln!(
             err,
             "conflict: skipped existing Store file {} (pass --force to overwrite)",
-            escape_terminal_text(&conflict.display().to_string())
+            escape_terminal_text(&display_path(conflict))
         )?;
     }
     let mut seen_skipped_files = std::collections::HashSet::new();
@@ -658,7 +666,7 @@ fn run_import_command(
                 writeln!(
                     err,
                     "skipped file {} (contains skipped secret; never written to Store)",
-                    skipped.source_path.display()
+                    display_path(&skipped.source_path)
                 )?;
             }
         } else {
@@ -669,14 +677,14 @@ fn run_import_command(
         writeln!(
             err,
             "omitted {count} secret(s) from {} (secret values not written to Store)",
-            source_path.display()
+            display_path(source_path)
         )?;
     }
 
     let mut summary = vec![format!(
         "Imported {} file(s) into {}",
         report.imported_files.len(),
-        paths.store_root().as_path().display()
+        display_path(paths.store_root().as_path())
     )];
     if !report.skipped_legacy_hooks.is_empty() {
         summary.push(format!(
@@ -880,6 +888,8 @@ mod tests {
 
     fn entry(id: &str) -> PendingApproval {
         PendingApproval {
+            kind: zaino_protocol::ApprovalKind::Hook,
+            redacted: Some(false),
             id: id.to_owned(),
             harness: "fixture".to_owned(),
             store_path: format!("hooks/{id}.toml"),

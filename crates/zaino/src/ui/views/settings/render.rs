@@ -4,6 +4,54 @@ use crate::{theme::unit, ui::components::card};
 
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.approval_refresh.renders += 1;
+        }
+        if self.scripts.is_some() && self.client.is_some() && self.approval_refresh.timer.is_none()
+        {
+            // CLI approvals have no Daemon notification. Check the always-present
+            // Machine field because the shell keeps hidden Settings pages alive.
+            let page = cx.weak_entity();
+            self.approval_refresh.timer = Some(window.spawn(cx, async move |cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    let active = cx.update(|window, cx| {
+                        page.update(cx, |page, cx| {
+                            if page.scripts.is_none() || !page.focus.machine.is_rendered(window) {
+                                page.approval_refresh.timer = None;
+                                return false;
+                            }
+                            page.review_scripts(None, cx);
+                            true
+                        })
+                    });
+                    if !matches!(active, Ok(Ok(true))) {
+                        break;
+                    }
+                }
+            }));
+        }
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Settings);
+        let cards = div()
+            .debug_selector(|| "settings-content".into())
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(unit(12.0))
+            .child(self.render_daemon_card(window, cx))
+            .children(self.render_worktree_cards(window, cx))
+            .child(self.render_machine_card(window, cx))
+            .child(self.render_sync_card(window, cx))
+            .child(self.render_directories_card(window, cx))
+            .child(self.render_editor_card(window, cx))
+            .child(self.render_appearance_card(window, cx))
+            .child(self.render_motion_card(window, cx))
+            .child(self.render_workspaces_card(window, cx))
+            .children(self.render_script_card(window, cx))
+            .child(self.render_rtk_card(window, cx))
+            .child(self.render_scripts(window, cx))
+            .child(self.render_session_progress_card(window, cx));
         let content = crate::ui::scrollbar::scrolled(
             "settings-scroll",
             div()
@@ -13,19 +61,9 @@ impl Render for SettingsPage {
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap(unit(12.0))
-                .child(self.render_daemon_card(window, cx))
-                .child(self.render_machine_card(window, cx))
-                .child(self.render_sync_card(window, cx))
-                .child(self.render_directories_card(window, cx))
-                .child(self.render_editor_card(window, cx))
-                .child(self.render_appearance_card(window, cx))
-                .child(self.render_motion_card(window, cx))
-                .child(self.render_workspaces_card(window, cx))
-                .child(self.render_rtk_card(window, cx))
-                .child(self.render_scripts(window, cx))
-                .child(self.render_session_progress_card(window, cx)),
-        );
+                .child(cards),
+        )
+        .in_right_gutter();
 
         let mut page = div()
             .w_full()
@@ -46,8 +84,10 @@ impl Render for SettingsPage {
             .child(content);
 
         if let Some(error) = self.model.error() {
+            let selector = format!("settings-error-{error}");
             page = page.child(
                 div()
+                    .debug_selector(move || selector.clone())
                     .text_size(unit(12.0))
                     .text_color(colors::DANGER.to_hsla())
                     .child(error.to_owned()),
@@ -70,16 +110,28 @@ impl SettingsPage {
             .flex()
             .items_center()
             .justify_between()
+            .gap(unit(8.0))
             .text_size(unit(12.0))
             .text_color(colors::TEXT_3.to_hsla());
         if let Some(notice) = self.model.notice() {
+            let selector = format!("settings-notice-{notice}");
             bar = bar.child(
                 div()
+                    .debug_selector(move || selector.clone())
+                    .flex_1()
+                    .min_w(unit(0.0))
+                    .truncate()
                     .text_color(colors::SUCCESS.to_hsla())
                     .child(notice.to_owned()),
             );
         } else {
-            bar = bar.child(div().child("Daemon settings stay on this Machine."));
+            bar = bar.child(
+                div()
+                    .flex_1()
+                    .min_w(unit(0.0))
+                    .truncate()
+                    .child("Daemon settings stay on this Machine."),
+            );
         }
         bar.child(
             button(
@@ -89,6 +141,7 @@ impl SettingsPage {
                 window,
                 cx,
             )
+            .debug_selector(|| "settings-save".into())
             .on_click(cx.listener(|this, _, _, cx| this.save_daemon(cx)))
             .child("Save changes"),
         )
@@ -114,14 +167,19 @@ impl SettingsPage {
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(unit(8.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(unit(0.0))
                         .flex()
                         .items_center()
                         .gap(unit(8.0))
-                        .child(div().size(unit(6.0)).rounded_full().bg(dot))
+                        .child(div().flex_none().size(unit(6.0)).rounded_full().bg(dot))
                         .child(
                             div()
+                                .min_w(unit(0.0))
+                                .truncate()
                                 .text_size(unit(13.0))
                                 .text_color(colors::TEXT_2.to_hsla())
                                 .child(text),
@@ -129,16 +187,257 @@ impl SettingsPage {
                 )
                 .child(
                     button("settings-restart", Button::Bordered, true, window, cx)
+                        .debug_selector(|| "settings-restart".into())
                         .on_click(cx.listener(|this, _, _, cx| this.restart_daemon(cx)))
                         .child("Restart"),
                 ),
         )
     }
 
+    fn render_worktree_cards(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
+        self.model
+            .workspaces()
+            .iter()
+            .filter(|workspace| workspace.managed_worktree)
+            .map(|workspace| {
+                let id = workspace.id.clone();
+                let selector = format!("settings-worktree-{id}");
+                let button_selector = format!("settings-archive-{id}");
+                let progress_selector = format!("settings-archive-progress-{id}");
+                let feedback_selector = format!("settings-archive-feedback-{id}");
+                let click_id = id.clone();
+                let busy = self.archive_busy;
+                let feedback = self.archive_feedback(&id).map(str::to_owned);
+                let archiving = busy
+                    && self
+                        .archive
+                        .as_ref()
+                        .is_some_and(|flow| flow.workspace_id == id);
+                let mut card = div()
+                    .debug_selector(move || selector.clone())
+                    .w_full()
+                    .p(unit(14.0))
+                    .rounded(unit(16.0))
+                    .border_1()
+                    .border_color(colors::DANGER_BORDER.to_hsla())
+                    .bg(colors::DANGER_BG.to_hsla())
+                    .flex()
+                    .flex_col()
+                    .gap(unit(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(unit(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(unit(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(unit(2.0))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(unit(13.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(colors::TEXT.to_hsla())
+                                            .child(escape_terminal_text(&workspace.name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(unit(12.0))
+                                            .text_color(colors::TEXT_3.to_hsla())
+                                            .child("Delete this worktree and its sessions"),
+                                    ),
+                            )
+                            .child(
+                                button(
+                                    gpui::SharedString::from(format!("settings-archive-{id}")),
+                                    Button::Bordered,
+                                    !busy,
+                                    window,
+                                    cx,
+                                )
+                                .debug_selector(move || button_selector.clone())
+                                .border_color(colors::DANGER_BORDER.to_hsla())
+                                .text_color(colors::DANGER.to_hsla())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.request_archive(&click_id, cx);
+                                }))
+                                .child("Delete…"),
+                            ),
+                    );
+                if archiving {
+                    card = card.child(
+                        div()
+                            .debug_selector(move || progress_selector.clone())
+                            .text_size(unit(11.0))
+                            .text_color(colors::TEXT_3.to_hsla())
+                            .child("Archiving…"),
+                    );
+                }
+                if let Some(feedback) = feedback {
+                    card = card.child(
+                        div()
+                            .debug_selector(move || feedback_selector.clone())
+                            .text_size(unit(11.0))
+                            .line_height(unit(16.0))
+                            .text_color(colors::DANGER.to_hsla())
+                            .child(feedback),
+                    );
+                }
+                card
+            })
+            .collect()
+    }
+
+    fn render_script_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
+        self.script_runs
+            .iter()
+            .map(|run| self.render_script_run(run, window, cx))
+            .collect()
+    }
+
+    fn render_script_run(
+        &self,
+        run: &ScriptRunView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let workspace_name = self
+            .model
+            .workspaces()
+            .iter()
+            .find(|workspace| workspace.id == run.workspace_id)
+            .map_or_else(
+                || run.workspace_id.clone(),
+                |workspace| workspace.name.clone(),
+            );
+        let workspace_name = escape_terminal_text(&workspace_name);
+        let operation = run.operation_id.clone();
+        let cancel_operation = run.operation_id.clone();
+        let script_label = match run.script {
+            zaino_protocol::WorkspaceScript::Setup => "Setup",
+            zaino_protocol::WorkspaceScript::Check => "Check",
+        };
+        let status = match &run.finished {
+            Some(finished) => match (
+                &finished.exit_code,
+                finished.error.as_deref().map(escape_terminal_text),
+            ) {
+                (Some(code), None) => format!("Exit code {code}"),
+                (Some(code), Some(error)) => format!("Exit code {code} · {error}"),
+                (None, Some(error)) => format!("Stopped: {error}"),
+                (None, None) => "Finished".to_owned(),
+            },
+            None if run.cancel_requested => "Cancelling…".to_owned(),
+            None => "Running…".to_owned(),
+        };
+        let output_selector = "settings-script-output";
+        let status_selector = "settings-script-status";
+        let (head, tail) = if run.output.is_empty() {
+            (String::new(), "(no output yet)".to_owned())
+        } else {
+            visible_script_output(&run.output)
+        };
+        let run_selector = format!("settings-script-run-{operation}");
+        let cancel_selector = format!("settings-script-cancel-{operation}");
+        let end_selector = format!("settings-script-output-end-{operation}");
+        let scroll_name = gpui::SharedString::from(format!("settings-script-output-{operation}"));
+        let output_box = div()
+            .id(scroll_name.clone())
+            .debug_selector(move || output_selector.into())
+            .w_full()
+            .max_h(unit(200.0))
+            .overflow_y_scroll()
+            .track_scroll(&run.scroll)
+            .rounded(unit(8.0))
+            .bg(colors::BG_WINDOW.to_hsla())
+            .p(unit(10.0))
+            .font_family(layout::FONT_MONO)
+            .text_size(unit(11.0))
+            .line_height(unit(16.0))
+            .text_color(colors::TEXT_2.to_hsla())
+            .when(!head.is_empty(), |output| output.child(head))
+            .child(div().debug_selector(move || end_selector).child(tail));
+        let finished = run.finished.is_some();
+        let cancel_enabled = !finished && !run.cancel_requested;
+        let body = div().debug_selector(move || run_selector).child(
+            div()
+                .debug_selector(|| "settings-script-card".into())
+                .flex()
+                .flex_col()
+                .gap(unit(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(unit(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(unit(0.0))
+                                .text_size(unit(12.0))
+                                .text_color(colors::TEXT_2.to_hsla())
+                                .child(format!("{script_label} · {workspace_name}")),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(move || status_selector.into())
+                                .text_size(unit(11.0))
+                                .text_color(colors::TEXT_3.to_hsla())
+                                .child(status.clone()),
+                        )
+                        .child(
+                            div().debug_selector(move || cancel_selector).child(
+                                button(
+                                    gpui::SharedString::from(format!(
+                                        "settings-script-cancel-{operation}"
+                                    )),
+                                    Button::Bordered,
+                                    cancel_enabled,
+                                    window,
+                                    cx,
+                                )
+                                .debug_selector(|| "settings-script-cancel".into())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_script(&cancel_operation, cx);
+                                }))
+                                .child(if run.cancel_requested {
+                                    "Cancelling…"
+                                } else {
+                                    "Cancel"
+                                }),
+                            ),
+                        ),
+                )
+                .child(crate::ui::scrollbar::scrollbars_for(
+                    scroll_name,
+                    crate::ui::scrollbar::ScrollSource::Handle(run.scroll.clone()),
+                    output_box,
+                )),
+        );
+        let mut card = card("Workspace script").child(body);
+        if let Some(error) = &run.cancel_error {
+            card = card.child(
+                div()
+                    .text_size(unit(11.0))
+                    .text_color(colors::DANGER.to_hsla())
+                    .child(format!("Cancel failed: {}", escape_terminal_text(error))),
+            );
+        }
+        card
+    }
+
     fn render_workspaces_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut view = card("Workspaces").child(
             div()
                 .flex()
+                .w_full()
+                .min_w(unit(0.0))
                 .items_center()
                 .gap(unit(8.0))
                 .child(text_field(
@@ -147,11 +446,11 @@ impl SettingsPage {
                     "Add a git repository…",
                     SettingsField::WorkspacePath,
                     &self.focus,
-                    window,
                     cx,
                 ))
                 .child(
                     button("settings-add-workspace", Button::Bordered, true, window, cx)
+                        .debug_selector(|| "settings-add-workspace".into())
                         .on_click(cx.listener(|this, _, _, cx| this.add_workspace(cx)))
                         .child("Add workspace"),
                 ),
@@ -170,18 +469,35 @@ impl SettingsPage {
             if let Some(matched) = lines.matches_workspace {
                 details = details.child(
                     div()
+                        .debug_selector(|| "workspace-confirm-match".into())
                         .w_full()
                         .min_w_0()
+                        .truncate()
                         .text_color(colors::TEXT.to_hsla())
                         .child(matched),
                 );
             }
             details = details
-                .child(div().w_full().min_w_0().child(lines.path))
-                .child(div().w_full().min_w_0().child(lines.common_dir));
+                .child(
+                    div()
+                        .debug_selector(|| "workspace-confirm-path".into())
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .child(lines.path),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "workspace-confirm-common-dir".into())
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .child(lines.common_dir),
+                );
             view = view.child(
                 div()
                     .id("workspace-confirm-card")
+                    .debug_selector(|| "workspace-confirm-card".into())
                     .w_full()
                     .min_w_0()
                     .p(unit(12.0))
@@ -213,6 +529,7 @@ impl SettingsPage {
                             .gap(unit(8.0))
                             .child(
                                 button("workspace-confirm-add", Button::Primary, true, window, cx)
+                                    .debug_selector(|| "workspace-confirm-add".into())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.confirm_workspace_add(cx);
                                     }))
@@ -220,6 +537,7 @@ impl SettingsPage {
                             )
                             .child(
                                 button("workspace-confirm-cancel", Button::Quiet, true, window, cx)
+                                    .debug_selector(|| "workspace-confirm-cancel".into())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cancel_workspace_confirm(cx);
                                     }))
@@ -232,28 +550,46 @@ impl SettingsPage {
     }
 
     fn render_scripts(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let mut button = |label: &'static str, index: usize, ids: Vec<String>| {
-            button((label, index), Button::Bordered, true, window, cx)
-                .on_click(cx.listener(move |page, _, _, cx| page.review_scripts(ids.clone(), cx)))
+        let mut button = |label: &'static str, id: Option<String>| {
+            // A replacement in the same row must not inherit a press in progress.
+            let key =
+                gpui::SharedString::from(format!("approval-{}", id.as_deref().unwrap_or("review")));
+            button(key, Button::Bordered, true, window, cx)
+                .on_click(cx.listener(move |page, _, _, cx| page.review_scripts(id.clone(), cx)))
                 .child(label)
         };
-        let mut view = card("Workspace scripts")
+        let mut view = card("Machine approvals")
             .text_size(unit(13.))
             .text_color(colors::TEXT_2.to_hsla())
-            .child(button("Review pending scripts", 0, Vec::new()));
+            .child(button("Review pending approvals", None));
         if let Some(scripts) = &self.scripts {
             if scripts.is_empty() {
-                return view.child("No scripts pending.");
+                return view.child("No pending approvals.");
             }
             view = view.child(
                 "Approve only trusted checkouts. Commands can run other files in the checkout.",
             );
             for (index, script) in scripts.iter().enumerate() {
+                use zaino_protocol::ApprovalKind;
+                let kind = match script.kind {
+                    ApprovalKind::Hook => "Hook",
+                    ApprovalKind::McpServer => "MCP server",
+                    ApprovalKind::GuardedSetting => "Guarded setting",
+                    ApprovalKind::WorkspaceScript => "Workspace script",
+                    ApprovalKind::Unknown if script.harness == "workspace" => "Workspace script",
+                    ApprovalKind::Unknown => "Unknown kind",
+                };
+                let harness = zaino_protocol::escape_terminal_text(&script.harness);
                 let escaped_path = zaino_protocol::escape_terminal_text(&script.store_path);
                 let selector_path = escaped_path.clone();
                 let escaped_command = zaino_protocol::escape_terminal_text(&script.new);
                 let selector_command = escaped_command.clone();
                 view = view
+                    .child(
+                        div()
+                            .debug_selector(move || format!("approval-kind-{index}-{kind}"))
+                            .child(format!("{kind} · {harness}")),
+                    )
                     .child(
                         div()
                             .debug_selector(move || format!("settings-script-path-{selector_path}"))
@@ -266,7 +602,10 @@ impl SettingsPage {
                             })
                             .child(escaped_command),
                     );
-                if let Some(warning) = script_checkout_path_warning(&script.new) {
+                if script.harness == "workspace"
+                    && let Some(warning) =
+                        script_checkout_path_warning(&approval_command(&script.new))
+                {
                     view = view.child(
                         div()
                             .debug_selector(move || format!("settings-script-path-warning-{index}"))
@@ -275,7 +614,21 @@ impl SettingsPage {
                             .child(warning),
                     );
                 }
-                view = view.child(button("Approve script", index, vec![script.id.clone()]));
+                if script.has_complete_preview() {
+                    view = view.child(
+                        button("Approve", Some(script.id.clone()))
+                            .debug_selector(move || format!("settings-script-approve-{index}")),
+                    );
+                } else {
+                    view = view.child(
+                        div()
+                            .debug_selector(move || format!("settings-script-incomplete-{index}"))
+                            .text_color(colors::WARNING.to_hsla())
+                            .child(
+                                "The command is redacted or incomplete. Approval is unavailable.",
+                            ),
+                    );
+                }
             }
         }
         view
@@ -287,6 +640,7 @@ impl SettingsPage {
         };
         let mut row = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(unit(8.))
             .text_size(unit(13.))
@@ -342,14 +696,13 @@ impl SettingsPage {
         card("Rust Token Killer").child(row)
     }
 
-    fn render_machine_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_machine_card(&self, _: &mut Window, cx: &mut Context<Self>) -> Div {
         card("Machine").child(self.edit_row(
             "settings-machine",
             "Machine name",
             self.model.machine(),
             "workstation",
             SettingsField::Machine,
-            window,
             cx,
         ))
     }
@@ -367,7 +720,6 @@ impl SettingsPage {
                 self.model.remote(),
                 "git@example.com:zaino.git",
                 SettingsField::Remote,
-                window,
                 cx,
             ))
             .child(read_only_row("Branch", branch))
@@ -377,7 +729,12 @@ impl SettingsPage {
                     .items_center()
                     .justify_between()
                     .gap(unit(12.0))
-                    .child(read_only_row("Store path", &store))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(unit(0.0))
+                            .child(read_only_row("Store path", &store)),
+                    )
                     .child(
                         button(
                             "settings-open-store",
@@ -407,12 +764,17 @@ impl SettingsPage {
             card = card.child(
                 div()
                     .flex()
+                    .w_full()
+                    .min_w(unit(0.0))
                     .items_center()
                     .justify_between()
                     .gap(unit(8.0))
                     .child(
                         div()
+                            .debug_selector(move || format!("settings-root-path-{index}"))
                             .flex_1()
+                            .min_w(unit(0.0))
+                            .truncate()
                             .font_family(layout::FONT_MONO)
                             .text_size(unit(11.0))
                             .text_color(colors::TEXT_2.to_hsla())
@@ -436,6 +798,8 @@ impl SettingsPage {
         card.child(
             div()
                 .flex()
+                .w_full()
+                .min_w(unit(0.0))
                 .items_center()
                 .gap(unit(8.0))
                 .child(text_field(
@@ -444,7 +808,6 @@ impl SettingsPage {
                     "Add a search root…",
                     SettingsField::SearchRoot,
                     &self.focus,
-                    window,
                     cx,
                 ))
                 .child(
@@ -457,24 +820,29 @@ impl SettingsPage {
 
     fn render_editor_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut card = card("Editor").child(
-            div().flex().items_center().gap(unit(6.0)).children(
-                EditorPreset::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, preset)| {
-                        let active = self.model.editor_preset() == preset;
-                        chip(
-                            gpui::ElementId::named_usize("editor-preset", index),
-                            active,
-                            window,
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.choose_preset(preset, window, cx);
-                        }))
-                        .child(preset.label())
-                    }),
-            ),
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(unit(6.0))
+                .children(
+                    EditorPreset::ALL
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, preset)| {
+                            let active = self.model.editor_preset() == preset;
+                            chip(
+                                gpui::ElementId::named_usize("editor-preset", index),
+                                active,
+                                window,
+                                cx,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choose_preset(preset, window, cx);
+                            }))
+                            .child(preset.label())
+                        }),
+                ),
         );
         if self.model.editor_preset() == EditorPreset::Custom {
             card = card
@@ -484,7 +852,6 @@ impl SettingsPage {
                     self.model.custom_template(),
                     "{path}:{line}",
                     SettingsField::CustomTemplate,
-                    window,
                     cx,
                 ))
                 .child(self.edit_row(
@@ -493,7 +860,6 @@ impl SettingsPage {
                     &self.model.client_settings().custom_remote_template,
                     "editor {host} {path}:{line}",
                     SettingsField::RemoteTemplate,
-                    window,
                     cx,
                 ));
         }
@@ -544,14 +910,18 @@ impl SettingsPage {
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(unit(8.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(unit(0.0))
                         .text_size(unit(13.0))
                         .text_color(colors::TEXT_2.to_hsla())
                         .child("Reduce motion"),
                 )
                 .child(
                     crate::ui::components::switch("settings-reduce-motion".into(), on, window, cx)
+                        .flex_none()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_reduce_motion(cx);
                         })),
@@ -607,15 +977,20 @@ impl SettingsPage {
             .flex()
             .items_center()
             .justify_between()
+            .gap(unit(8.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w(unit(0.0))
+                    .truncate()
                     .text_size(unit(13.0))
                     .text_color(colors::TEXT_2.to_hsla())
                     .child(label),
             )
             .child(
-                crate::ui::components::switch(id, on, window, cx).on_click(cx.listener(
-                    move |this, _, _, cx| {
+                crate::ui::components::switch(id, on, window, cx)
+                    .flex_none()
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(page) = &target {
                             if page == &cx.entity() {
                                 this.toggle_github_tickets(cx);
@@ -625,15 +1000,10 @@ impl SettingsPage {
                         } else {
                             this.toggle_show_session_progress_in_sidebar(cx);
                         }
-                    },
-                )),
+                    })),
             )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "text field helper groups id, value, placeholder, field kind, focus handle, and render context"
-    )]
     fn edit_row(
         &self,
         id: &'static str,
@@ -641,7 +1011,6 @@ impl SettingsPage {
         value: &str,
         placeholder: &'static str,
         field: SettingsField,
-        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         div()
@@ -654,25 +1023,20 @@ impl SettingsPage {
                     .text_color(colors::TEXT_MUTED.to_hsla())
                     .child(label),
             )
-            .child(text_field(
-                id,
-                value,
-                placeholder,
-                field,
-                &self.focus,
-                window,
-                cx,
-            ))
+            .child(text_field(id, value, placeholder, field, &self.focus, cx))
     }
 }
 
 fn read_only_row(label: &'static str, value: &str) -> Div {
     div()
         .flex()
+        .w_full()
+        .min_w(unit(0.0))
         .items_center()
         .gap(unit(10.0))
         .child(
             div()
+                .flex_none()
                 .w(unit(90.0))
                 .text_size(unit(11.0))
                 .text_color(colors::TEXT_MUTED.to_hsla())
@@ -681,10 +1045,86 @@ fn read_only_row(label: &'static str, value: &str) -> Div {
         .child(
             div()
                 .flex_1()
+                .min_w(unit(0.0))
+                .truncate()
                 .text_size(unit(12.0))
                 .text_color(colors::TEXT_2.to_hsla())
                 .child(value.to_owned()),
         )
+}
+
+/// Splits script output into all lines but the last, and the last line, with
+/// control characters escaped.
+fn visible_script_output(output: &str) -> (String, String) {
+    let mut lines: Vec<String> = output
+        .strip_suffix('\n')
+        .unwrap_or(output)
+        .split('\n')
+        .map(|line| {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            escape_terminal_text(&line.replace('\t', "    "))
+        })
+        .collect();
+    let tail = lines.pop().unwrap_or_default();
+    (lines.join("\n"), tail)
+}
+
+/// Returns the command behind an approval preview of a Workspace script.
+///
+/// The Daemon sends the command as a quoted debug string, with control characters as
+/// escapes and runs of spaces as `\x20{n}`. Other text is returned as it is.
+fn approval_command(shown: &str) -> String {
+    let Some(mut rest) = shown
+        .strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))
+    else {
+        return shown.to_owned();
+    };
+    let mut command = String::new();
+    while let Some((plain, escape)) = rest.split_once('\\') {
+        command.push_str(plain);
+        let mut chars = escape.chars();
+        let Some(kind) = chars.next() else {
+            rest = "\\";
+            break;
+        };
+        rest = chars.as_str();
+        match kind {
+            'n' => command.push('\n'),
+            'r' => command.push('\r'),
+            't' => command.push('\t'),
+            '0' => command.push('\0'),
+            '\\' | '"' | '\'' => command.push(kind),
+            'x' | 'u' => {
+                let prefix = if kind == 'x' { "20{" } else { "{" };
+                let decoded = rest
+                    .strip_prefix(prefix)
+                    .and_then(|body| body.split_once('}'))
+                    .and_then(|(digits, after)| {
+                        let text = if kind == 'x' {
+                            // Bounded by the 64 KiB size limit of `zaino.toml`.
+                            " ".repeat(digits.parse::<usize>().ok()?.min(64 * 1024))
+                        } else {
+                            char::from_u32(u32::from_str_radix(digits, 16).ok()?)?.to_string()
+                        };
+                        Some((text, after))
+                    });
+                if let Some((text, after)) = decoded {
+                    command.push_str(&text);
+                    rest = after;
+                } else {
+                    command.push('\\');
+                    command.push(kind);
+                }
+            }
+            _ => {
+                command.push('\\');
+                command.push(kind);
+            }
+        }
+    }
+    command.push_str(rest);
+    command
 }
 
 /// Script interpreters whose argument is a file inside the checkout.
@@ -809,7 +1249,6 @@ fn text_field(
     placeholder: &'static str,
     field: SettingsField,
     focus: &super::SettingsFocus,
-    window: &Window,
     cx: &mut Context<SettingsPage>,
 ) -> impl IntoElement {
     let focus = focus.handle(field);
@@ -832,8 +1271,38 @@ fn text_field(
         value,
         placeholder,
         focus,
-        window,
-        cx,
         cx.listener(move |view, text: &str, _, cx| view.set_text(field, text.to_owned(), cx)),
     )
+}
+
+#[cfg(test)]
+mod warning_tests {
+    use super::{approval_command, script_checkout_path_warning, visible_script_output};
+
+    // The Daemon sends `{command:?}` with runs of spaces marked.
+    fn warns(shown: &str) -> bool {
+        script_checkout_path_warning(&approval_command(shown)).is_some()
+    }
+
+    #[test]
+    fn checkout_warning_reads_the_command_behind_the_escapes() {
+        assert!(warns(r#""bash\x20{2}check.sh""#));
+        assert!(warns(r#""python\x20{3}check.py""#));
+        assert!(warns(r#"".\\scripts\\check.ps1""#));
+        assert!(!warns(r#""cargo\x20{2}test""#));
+        assert!(!warns(r#""echo\x20{2}ok""#));
+        assert!(!warns(r#""cargo test\ncargo lint""#));
+        assert_eq!(
+            approval_command(r#""a \\x20{2} \u{202e}""#),
+            "a \\x20{2} \u{202e}"
+        );
+    }
+
+    #[test]
+    fn script_output_keeps_lines_and_escapes_controls() {
+        assert_eq!(
+            visible_script_output("a\u{1b}[2J\r\nb\u{202e}\nc\n"),
+            ("a\\u{1b}[2J\nb\\u{202e}".to_owned(), "c".to_owned())
+        );
+    }
 }

@@ -234,3 +234,68 @@ fn atomic_writes_leave_no_temp_files_on_success_or_failed_persist() {
     collect_temp_artifacts(tmp.path(), &mut stray_after_fail);
     assert_eq!(stray_after_fail, Vec::<std::path::PathBuf>::new());
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_replace_retries_while_target_handle_denies_delete() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::time::Duration;
+
+    // FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE.
+    const SHARE_READ_WRITE: u32 = 0x0000_0001 | 0x0000_0002;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_file(&store, "rules/a.md", b"# First\n").expect("write first rule");
+    let first = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("first generate");
+    assert!(first.status.success(), "{}", stderr_text(&first));
+
+    let target = tmp.path().join(".claude").join("rules").join("a.md");
+    let rules_dir = target.parent().expect("rules parent").to_path_buf();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(SHARE_READ_WRITE)
+        .open(&target)
+        .expect("hold target without delete sharing");
+    let release = std::thread::spawn(move || {
+        // Wait for the staging file so this does not depend on process startup time.
+        for _ in 0..1_000 {
+            let staged = fs::read_dir(&rules_dir).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".zaino-tmp-")
+                })
+            });
+            if staged {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        drop(held);
+    });
+
+    write_file(&store, "rules/a.md", b"# Second\n").expect("write second rule");
+    let second = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("second generate");
+    release.join().expect("join target release");
+    assert!(second.status.success(), "{}", stderr_text(&second));
+    assert_eq!(
+        fs::read_to_string(&target).expect("read replaced rule"),
+        "# Second\n"
+    );
+}

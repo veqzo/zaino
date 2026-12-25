@@ -230,6 +230,7 @@ fn pty_generate_approval_persists_a_record_and_writes_the_native_value() -> anyh
 /// Runs `generate` on a real pty, waits for the approval prompt, writes `answer`, and reaps
 /// the child. Every wait has a deadline; on timeout the child is killed and reaped.
 #[cfg(unix)]
+#[expect(clippy::disallowed_methods, reason = "Integration test timing")]
 fn generate_under_pty(home: &TempDir, answer: &[u8]) -> anyhow::Result<std::process::Output> {
     use std::io::{Read as _, Write as _};
     use std::process::Stdio;

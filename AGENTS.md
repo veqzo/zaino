@@ -6,7 +6,7 @@
 
 ## Pre-review gate
 
-Run `cargo fmt --check`, `cargo lint`, and `cargo test` from the workspace root after the final edit. Resolve failures and warnings before review. `cargo lint` checks all workspace targets with `--all-features`. `cargo lint-daemon` omits the GPUI Client. Executable rules live in [Cargo.toml](Cargo.toml), [clippy.toml](clippy.toml), [rustfmt.toml](rustfmt.toml), and [tidy.rs](crates/zaino-daemon/tests/integration/tidy.rs).
+Run `node scripts/check.mjs` from the workspace root after the final edit. It runs `cargo fmt --all --check`, `cargo lint`, `scripts/measure.test.mjs`, the full workspace suite via `cargo nextest run --workspace --locked`, and doctests when any doctest block exists in `crates/`. Use `node scripts/check.mjs --worker` in concurrent worktrees (`test-threads = 4`), or `node scripts/check.mjs --fast` for a quick inner loop. Resolve failures and warnings before review. `cargo lint` checks all workspace targets with `--all-features`. `cargo lint-daemon` omits the GPUI Client. For scoped iteration, run `cargo nextest run --workspace --locked -E 'package(=<crate>)'` to avoid `-p` feature-unification rebuilds. Executable rules live in [Cargo.toml](Cargo.toml), [clippy.toml](clippy.toml), [rustfmt.toml](rustfmt.toml), [.config/nextest.toml](.config/nextest.toml), and [tidy.rs](crates/zaino-daemon/tests/tidy.rs).
 
 Review scope is limited to this file, accepted ADRs, and the ticket's contract. The [Rust baseline](docs/rust-codebase-baseline.md) is historical advice, and [DESIGN.md §16](docs/design/DESIGN.md) records future work.
 
@@ -22,7 +22,7 @@ Review scope is limited to this file, accepted ADRs, and the ticket's contract. 
 - Keep module trees shallow and library facades small. Default to `pub(crate)` and keep internal enums exhaustive. Document public crate items and explain non-obvious invariants and OS or Harness behavior. Record architectural decisions in `ARCHITECTURE.md` or `docs/adr/`.
 - Put Harness-specific code only in that Harness's adapter, so a new Harness is one enum variant plus one adapter module ([ADR 0004](docs/adr/0004-one-adapter-per-harness.md)). Read the ADR before you add a Harness branch or an adapter slot.
 - Use `thiserror` for library domain errors and `anyhow::Result` at application boundaries. Use newtypes and enums for distinct domain values. Prefer owned types unless zero-copy is required.
-- Group integration suites under one `tests/integration/main.rs` per crate. Exercise filesystem and Git behavior with real temporary directories and bare repositories.
+- Group integration suites under one `tests/integration/main.rs` per crate (exception: [crates/zaino-daemon/tests/tidy.rs](crates/zaino-daemon/tests/tidy.rs) runs as its own target). Exercise filesystem and Git behavior with real temporary directories and bare repositories.
 - Offload blocking I/O, subprocess calls, and Markdown or YAML parsing from the GPUI thread. Cache parsed files by content hash. Request frames only during active animation and honor Reduce motion.
 - Pass subprocess arguments directly. Set explicit timeouts and kill and reap children on drop or cancellation. Use `spawn_blocking` for blocking work in async code and propagate cancellation across WebSocket handlers and file watchers.
 - Keep secrets out of logs and Git. Give secret-substituted native files and the Daemon auth token user-only permissions (`0600` on Unix). Validate `Host`, `Origin`, and the token on each WebSocket upgrade.

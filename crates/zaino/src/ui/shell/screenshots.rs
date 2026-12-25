@@ -1,6 +1,4 @@
-#[path = "../../../tests/fixtures/screenshot_demo.rs"]
-mod demo;
-use super::{AgentConfigMode, NavRoute, SidebarItem, ZainoShell};
+use super::{AgentConfigMode, NavRoute, SidebarItem, ZainoShell, demo};
 use crate::model::settings::UiScale;
 use crate::ui::title_bar::TitleBarOs;
 use crate::{
@@ -13,7 +11,7 @@ use crate::{
     ui::views::skill_packages::DialogField,
 };
 use anyhow::Context as _;
-use gpui::{AppContext as _, HeadlessAppContext, px, size};
+use gpui::{AppContext as _, TestAppContext, TestBackgroundExecutorExt as _, px, size};
 use std::{
     path::Path,
     sync::Arc,
@@ -24,6 +22,7 @@ type Setup<'a> = dyn Fn(&mut ZainoShell, &mut gpui::Window, &mut gpui::Context<Z
 
 #[test]
 #[ignore = "#249 requires a headless renderer, run scripts/screenshots.sh"]
+#[expect(clippy::disallowed_methods, reason = "Live screenshot capture timeout")]
 fn capture_client_views() -> anyhow::Result<()> {
     // A direct --ignored run must never load or save the developer's tab layout.
     let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/screenshots");
@@ -53,18 +52,20 @@ fn capture_client_views() -> anyhow::Result<()> {
     init.capabilities.usage = true;
     init.capabilities.supported_harnesses = zaino_protocol::HarnessKind::ALL.into();
     init.machine = Some("local".into());
-    let mut app = HeadlessAppContext::with_platform(
-        Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Figtree")),
-        Arc::new(ZainoAssets),
-        || {
+    let mut app = TestAppContext::builder()
+        .with_text_system(Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new(
+            "Figtree",
+        )))
+        .with_assets(Arc::new(ZainoAssets))
+        .with_renderer_factory(|| {
             gpui_platform::current_headless_renderer().context(if cfg!(target_os = "linux") {
                 "Headless capture requires a Vulkan driver (Mesa lavapipe or hardware)"
             } else {
                 "Headless capture requires Metal"
             })
-        },
-    );
-    app.allow_parking();
+        })
+        .build();
+    app.background_executor().allow_parking();
     // The headless window has system decorations. Draw the buttons as on Windows.
     app.update(|cx| cx.set_global(TitleBarOs::Windows));
     let fonts = register_bundled_fonts(app.text_system(), BundledFonts::embedded())?;
@@ -91,7 +92,7 @@ fn capture_client_views() -> anyhow::Result<()> {
     let remote_session_id = remote_session.session.id.clone();
     let remote_init = runtime.block_on(remote_client.initialize())?;
     let remote_fonts = fonts.clone();
-    let window = app.open_window(size(px(1280.), px(800.)), |_, cx| {
+    let window = app.open_headless_window(size(px(1280.), px(800.)), |_, cx| {
         cx.new(|cx| {
             let mut shell =
                 ZainoShell::new_with_client(runtime.clone(), fonts.clone(), client, init, cx);
@@ -108,10 +109,13 @@ fn capture_client_views() -> anyhow::Result<()> {
             shell
         })
     })?;
-    app.simulate_window_scale_factor_change(window.into(), 1.);
+    app.platform()
+        .window(window.into())
+        .context("the screenshot window is closed")?
+        .simulate_scale_factor_change(1.);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         if window.update(&mut app, |shell, _, _| {
             shell.workspace_shell.model.session(&session).is_some()
         })? {
@@ -128,14 +132,15 @@ fn capture_client_views() -> anyhow::Result<()> {
         // Tokio resolves mock RPCs outside GPUI's simulated clock.
         let until = Instant::now() + Duration::from_millis(300);
         while Instant::now() < until {
-            app.run_until_parked();
+            app.run_until_parked_with_frame();
             runtime.block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
         }
-        app.run_until_parked();
-        app.advance_clock(Duration::from_millis(220));
+        app.run_until_parked_with_frame();
+        app.background_executor()
+            .advance_clock(Duration::from_millis(220));
         window.update(&mut app, |shell, window, cx| {
             if shell.state.route == NavRoute::Lineups {
-                shell.ui_toast = None;
+                shell.toast_view.update(cx, super::toast::ToastView::clear);
                 shell.usage.clear_suggestion_for_screenshot();
                 shell.lineups.settle_highlight_for_screenshot();
             }
@@ -145,19 +150,30 @@ fn capture_client_views() -> anyhow::Result<()> {
                     crate::ui::views::EffectiveConfigView::settle_for_screenshot,
                 );
             }
-            window.refresh();
+            crate::ui::full_redraw(window);
             cx.notify();
         })?;
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         let image = app
             .capture_screenshot(window.into())
             .context("cannot render Client")?;
+        let size = image.size();
+        let mut pixels = image.into_bytes();
+        // GPUI returns BGRA. PNG stores RGBA.
+        pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|pixel| pixel.swap(0, 2));
+        let image =
+            image::RgbaImage::from_raw(size.width.0.try_into()?, size.height.0.try_into()?, pixels)
+                .context("the screenshot buffer does not match its size")?;
         assert_eq!(image.dimensions(), (1280, 800));
         image.save(output.join(format!("{name}.png")))?;
         Ok(())
     };
     shot("01-session", &|s, _, cx| {
-        s.ui_toast = None;
+        s.toast_view.update(cx, super::toast::ToastView::clear);
         s.usage.clear_suggestion_for_screenshot();
         s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
     })?;
@@ -208,7 +224,7 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.open_context_menu(&session, Some(gpui::point(px(160.), px(190.))), w, cx);
     })?;
     shot("bind-ticket", &|s, w, cx| {
-        s.context_menu.close(w, cx);
+        s.close_context_menu(w, cx);
         if let Some(current) = s.workspace_shell.model.session(&session) {
             let mut dto = (**current).clone();
             dto.progress = None;
@@ -217,7 +233,7 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.open_pin(&session, w, cx);
     })?;
     shot("completion", &|s, _, cx| {
-        s.pin_dialog = None;
+        s.pin_view.update(cx, super::ticket_pin::PinView::close);
         s.edit_prompt(&session, "/", 1, cx);
     })?;
     shot("ticket-details", &|s, w, cx| {
@@ -255,7 +271,10 @@ fn capture_client_views() -> anyhow::Result<()> {
     })?;
     shot("sync-conflict", &|s, _, cx| {
         s.ticket_details.close();
-        s.sync.finish_sync(runtime.block_on(sync_client.sync_run()));
+        s.sync.finish_sync(
+            cx.background_executor().now(),
+            runtime.block_on(sync_client.sync_run()),
+        );
         s.sync.clear_toast();
         s.refresh_sync_state(cx);
     })?;
@@ -515,58 +534,82 @@ fn capture_client_views() -> anyhow::Result<()> {
     shot("skill-packages", &|s, w, cx| {
         s.activate_sidebar(SidebarItem::SkillPackages, w, cx);
     })?;
-    shot("skill-packages-update", &|s, _, _| {
-        if let Some(card) = s.skill_packages.packages.first_mut() {
-            card.update = UpdateState::UpdateAvailable {
-                commit: "cafebabe1234567890abcdef1234567890abcdef".into(),
-            };
-        }
+    shot("skill-packages-update", &|s, _, cx| {
+        s.packages.update(cx, |page, cx| {
+            cx.notify();
+            if let Some(card) = page.model.packages.first_mut() {
+                card.update = UpdateState::UpdateAvailable {
+                    commit: "cafebabe1234567890abcdef1234567890abcdef".into(),
+                };
+            }
+        });
     })?;
-    shot("skill-packages-conflict", &|s, _, _| {
-        if let Some(card) = s.skill_packages.packages.first_mut() {
-            card.conflict = Some(ConflictState {
-                files: vec![
-                    "skills/auth-oauth-pkce/SKILL.md".into(),
-                    "skills/release-notes/SKILL.md".into(),
-                ],
-                markers_written: false,
-            });
-        }
+    shot("skill-packages-conflict", &|s, _, cx| {
+        s.packages.update(cx, |page, cx| {
+            cx.notify();
+            if let Some(card) = page.model.packages.first_mut() {
+                card.conflict = Some(ConflictState {
+                    files: vec![
+                        "skills/auth-oauth-pkce/SKILL.md".into(),
+                        "skills/release-notes/SKILL.md".into(),
+                    ],
+                    markers_written: false,
+                });
+            }
+        });
     })?;
-    shot("skill-packages-empty", &|s, _, _| {
-        s.skill_packages.packages.clear();
+    shot("skill-packages-empty", &|s, _, cx| {
+        s.packages.update(cx, |page, cx| {
+            page.model.packages.clear();
+            cx.notify();
+        });
     })?;
     shot("09-search", &|s, w, cx| s.toggle_palette(w, cx))?;
     shot("add-package", &|s, w, cx| {
         s.activate_sidebar(SidebarItem::SkillPackages, w, cx);
         s.toggle_palette(w, cx);
-        s.packages_open_dialog(w, cx);
+        s.packages
+            .update(cx, |page, cx| page.packages_open_dialog(w, cx));
     })?;
     shot("add-package-discovered", &|s, _, cx| {
-        s.packages_set_text(
-            DialogField::Repo,
-            "https://github.com/acme/plugins.git".to_owned(),
-            cx,
-        );
-        s.packages_discover(cx);
+        s.packages.update(cx, |page, cx| {
+            page.packages_set_text(
+                DialogField::Repo,
+                "https://github.com/acme/plugins.git".to_owned(),
+                cx,
+            );
+        });
+        s.packages
+            .update(cx, super::packages::SkillPackagesPage::packages_discover);
     })?;
     shot("add-package-selected", &|s, _, cx| {
-        s.packages_toggle_skill("code-review", cx);
+        s.packages
+            .update(cx, |page, cx| page.packages_toggle_skill("code-review", cx));
     })?;
     let error_client = sync_client.clone();
     shot("add-package-error", &|s, w, cx| {
-        s.packages_close_dialog(cx);
-        s.packages_open_dialog(w, cx);
-        s.packages_set_text(
-            DialogField::Repo,
-            "https://example.invalid/missing.git".to_owned(),
+        s.packages.update(
             cx,
+            super::packages::SkillPackagesPage::packages_close_dialog,
         );
+        s.packages
+            .update(cx, |page, cx| page.packages_open_dialog(w, cx));
+        s.packages.update(cx, |page, cx| {
+            page.packages_set_text(
+                DialogField::Repo,
+                "https://example.invalid/missing.git".to_owned(),
+                cx,
+            );
+        });
         error_client.set_discover_result(Err("repository not reachable".to_owned()));
-        s.packages_discover(cx);
+        s.packages
+            .update(cx, super::packages::SkillPackagesPage::packages_discover);
     })?;
     shot("259-session-tool-open", &|s, _, cx| {
-        s.packages_close_dialog(cx);
+        s.packages.update(
+            cx,
+            super::packages::SkillPackagesPage::packages_close_dialog,
+        );
         s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
         s.screenshot_expand_tool(&session, cx);
     })?;
@@ -627,7 +670,7 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.show_toast("Copied feat/client-design", false, cx);
     })?;
     shot("252-settings-scrollbar", &|s, w, cx| {
-        s.ui_toast = None;
+        s.toast_view.update(cx, super::toast::ToastView::clear);
         s.activate_sidebar(SidebarItem::Settings, w, cx);
     })?;
     shot("252-composer-scrollbar", &|s, _, cx| {
@@ -636,8 +679,8 @@ fn capture_client_views() -> anyhow::Result<()> {
     })?;
     shot("252-offline-notice", &|s, _, cx| {
         s.edit_prompt(&session, "", 0, cx);
-        s.ui_toast = None;
-        s.connection = crate::model::ConnectionState::Offline {
+        s.toast_view.update(cx, super::toast::ToastView::clear);
+        *s.connection = crate::model::ConnectionState::Offline {
             reason: "connection closed".into(),
         };
     })?;

@@ -204,16 +204,19 @@ pub fn sync_status(paths: &DaemonPaths) -> Result<SyncStatusResult, SyncError> {
     let git_remote = git_origin_url(programs, store)?.map(|url| redact_git_arg(&url));
     let remote = git_remote.or(configured_remote);
 
-    let (ahead, behind) = if remote.is_some() {
+    let (ahead, behind, compared) = if remote.is_some() {
         read_ahead_behind(programs, store)
+            .map_or((0, 0, false), |(ahead, behind)| (ahead, behind, true))
     } else {
-        (0, 0)
+        (0, 0, true)
     };
 
     let state = if dirty {
         "dirty"
     } else if remote.is_none() {
         "no_remote"
+    } else if !compared {
+        "unknown"
     } else if ahead > 0 && behind > 0 {
         "diverged"
     } else if ahead > 0 {
@@ -626,29 +629,22 @@ fn current_branch_opt(
     }
 }
 
-fn read_ahead_behind(programs: &ProgramTable, store: &Path) -> (u32, u32) {
-    let Ok(out) = run_git_raw(
+fn read_ahead_behind(programs: &ProgramTable, store: &Path) -> Option<(u32, u32)> {
+    let out = run_git_raw(
         programs,
         Some(store),
         ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
         DEFAULT_GIT_TIMEOUT,
-    ) else {
-        return (0, 0);
-    };
+    )
+    .ok()?;
     if !out.status.success() {
-        return (0, 0);
+        return None;
     }
     let text = out.stdout_lossy();
     let mut parts = text.split_whitespace();
-    let ahead = parts
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-    let behind = parts
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-    (ahead, behind)
+    let ahead = parts.next()?.parse::<u32>().ok()?;
+    let behind = parts.next()?.parse::<u32>().ok()?;
+    Some((ahead, behind))
 }
 
 fn ref_exists(

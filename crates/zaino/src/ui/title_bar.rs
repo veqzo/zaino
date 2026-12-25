@@ -8,12 +8,13 @@ use gpui::{
     App, ClickEvent, CursorStyle, Decorations, Deferred, Div, InteractiveElement as _, MouseButton,
     ParentElement as _, ResizeEdge, Stateful, StatefulInteractiveElement as _, Styled as _,
     TitlebarOptions, Window, WindowControlArea, WindowDecorations, WindowOptions, deferred, div,
-    point, px, svg,
+    point, px,
 };
 
 use crate::assets::IconName;
 use crate::theme::{colors, layout, unit};
 use crate::ui::KeyboardControl as _;
+use crate::ui::components::icon;
 
 #[cfg(all(test, debug_assertions))]
 mod tests;
@@ -29,7 +30,7 @@ pub(crate) enum TitleBarOs {
 impl gpui::Global for TitleBarOs {}
 
 impl TitleBarOs {
-    fn current(cx: &App) -> Self {
+    pub(crate) fn current(cx: &App) -> Self {
         cx.try_global::<Self>()
             .copied()
             .unwrap_or(if cfg!(target_os = "macos") {
@@ -194,7 +195,8 @@ impl TitleBar {
         ]
         .map(|(id, side, cursor)| {
             // Above the dialogs, as a system frame is.
-            deferred(strip(id, side).cursor(cursor)).with_priority(2)
+            deferred(strip(id, side).cursor(cursor))
+                .with_priority(crate::ui::layers::FRAME_PRIORITY)
         })
         .into()
     }
@@ -245,7 +247,7 @@ impl TitleBar {
                                     Window::remove_window,
                                 )),
                         )
-                        .with_priority(2),
+                        .with_priority(crate::ui::layers::FRAME_PRIORITY),
                     ),
             )
             // The panels carry their own top margin. It overlaps the empty strip.
@@ -255,7 +257,7 @@ impl TitleBar {
     fn button(
         self,
         id: &'static str,
-        icon: IconName,
+        name: IconName,
         area: WindowControlArea,
         action: fn(&mut Window),
     ) -> Stateful<Div> {
@@ -265,6 +267,7 @@ impl TitleBar {
             .debug_selector(move || id.into())
             .group(id)
             .w(unit(layout::WINDOW_BUTTON_WIDTH))
+            .flex_shrink_0()
             .h_full()
             .flex()
             .items_center()
@@ -291,10 +294,8 @@ impl TitleBar {
                 }
             })
             .child(
-                svg()
-                    .path(icon.asset_path())
+                icon(name, colors::TEXT_2)
                     .size(unit(16.0))
-                    .text_color(colors::TEXT_2.to_hsla())
                     .group_hover(id, move |style| {
                         style.text_color(if close {
                             colors::WINDOW_CLOSE_ICON.to_hsla()
@@ -343,7 +344,8 @@ fn toggle_maximize(window: &mut Window) {
 
 #[cfg(windows)]
 fn windows_zoom_command(maximized: bool) -> winsafe::co::SW {
-    // GPUI 0.3 zoom always maximizes on Windows. Match its native mouse handler.
+    // GPUI 0.3 zoom only maximized on Windows. The pinned commit toggles, but keep
+    // this native path until a Windows run confirms the toggle.
     if maximized {
         winsafe::co::SW::SHOWNORMAL
     } else {

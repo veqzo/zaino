@@ -1,5 +1,7 @@
 //! JSON-RPC 2.0 envelope types and standard error codes.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -8,6 +10,136 @@ pub const JSONRPC_VERSION: &str = "2.0";
 
 /// Maximum WebSocket message / frame size accepted by the Daemon (1 MiB).
 pub const MAX_FRAME_SIZE_BYTES: usize = 1024 * 1024;
+
+/// WebSocket size limits that every receiver applies in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiverLimits {
+    /// Largest WebSocket message a receiver accepts.
+    pub max_message_size: usize,
+    /// Largest WebSocket frame a receiver accepts.
+    pub max_frame_size: usize,
+}
+
+impl ReceiverLimits {
+    /// Returns true when a receiver with these limits accepts `bytes` bytes.
+    #[must_use]
+    pub const fn accepts(self, bytes: usize) -> bool {
+        bytes <= self.max_message_size && bytes <= self.max_frame_size
+    }
+}
+
+/// Returns the WebSocket message and frame limits shared by every receiver.
+#[must_use]
+pub const fn receiver_limits() -> ReceiverLimits {
+    ReceiverLimits {
+        max_message_size: MAX_FRAME_SIZE_BYTES,
+        max_frame_size: MAX_FRAME_SIZE_BYTES,
+    }
+}
+
+/// An encoded JSON-RPC message larger than [`MAX_FRAME_SIZE_BYTES`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameTooLarge {
+    /// JSON-RPC method name or response label.
+    pub method: String,
+    /// Encoded JSON size in bytes.
+    pub bytes: usize,
+    /// Maximum frame size in bytes.
+    pub limit: usize,
+}
+
+impl fmt::Display for FrameTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "frame for `{}` is too large: {} bytes exceeds the {} byte limit",
+            self.method, self.bytes, self.limit
+        )
+    }
+}
+
+impl std::error::Error for FrameTooLarge {}
+
+/// A JSON-RPC message that fits within [`MAX_FRAME_SIZE_BYTES`].
+///
+/// Only [`Frame::encode`] constructs a value, so every `Frame` passed to a
+/// WebSocket sender has passed the size check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame(String);
+
+impl Frame {
+    /// Encodes `message` as compact JSON and checks it against
+    /// [`MAX_FRAME_SIZE_BYTES`].
+    ///
+    /// `method` names the JSON-RPC method or response in [`FrameTooLarge`].
+    pub fn encode<M: Serialize + ?Sized>(message: &M, method: &str) -> Result<Self, FrameTooLarge> {
+        // Only JSON-RPC messages are valid input. Refuse a value that cannot
+        // encode instead of letting an unchecked frame reach a socket.
+        let Ok(encoded) = serde_json::to_string(message) else {
+            return Err(FrameTooLarge {
+                method: method.to_owned(),
+                bytes: usize::MAX,
+                limit: MAX_FRAME_SIZE_BYTES,
+            });
+        };
+        if encoded.len() > MAX_FRAME_SIZE_BYTES {
+            return Err(FrameTooLarge {
+                method: method.to_owned(),
+                bytes: encoded.len(),
+                limit: MAX_FRAME_SIZE_BYTES,
+            });
+        }
+        Ok(Self(encoded))
+    }
+
+    /// Returns the encoded JSON text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the encoded JSON bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+
+    /// Returns the encoded JSON size in bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns true when the encoded JSON text is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Consumes the frame and returns the encoded JSON text.
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+
+    /// Consumes the frame and returns the encoded JSON bytes.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0.into_bytes()
+    }
+}
+
+impl AsRef<str> for Frame {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for Frame {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
 
 /// JSON-RPC 2.0 Parse error (`-32700`).
 pub const PARSE_ERROR: i32 = -32700;
@@ -317,6 +449,39 @@ impl JsonRpcError {
     }
 }
 
+/// Client notification that stops one of its open requests. `session.create` then
+/// leaves no Session. A Daemon that does not know it ignores it.
+pub const METHOD_REQUEST_CANCEL: &str = "request.cancel";
+
+/// Parameters of [`METHOD_REQUEST_CANCEL`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CancelRequestParams {
+    /// ID of the request to stop.
+    pub id: RequestId,
+}
+
+/// Longest time the Daemon spends on one `session.create`. A Client waits longer.
+pub const SESSION_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Longest time the Daemon spends on one ACP handshake request (`initialize`,
+/// `session/new`, `session/load`, or restoring a stored selection).
+pub const ACP_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Worst-case ACP handshake time for a full Session resume (`initialize`,
+/// `session/load`, and restoring both model and mode). A Client waiting on
+/// `session.prompt` adds headroom above this limit.
+pub const SESSION_RESUME_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(ACP_HANDSHAKE_TIMEOUT.as_secs() * 4);
+
+/// Interval between Daemon WebSocket heartbeat pings.
+pub const WS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Longest time a WebSocket peer may stay quiet before it is closed.
+pub const WS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+// A quiet peer must receive at least one ping before the read limit can close it.
+const _: () = assert!(WS_READ_TIMEOUT.as_secs() >= 2 * WS_PING_INTERVAL.as_secs());
+
 /// Outgoing server-push JSON-RPC 2.0 notification envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JsonRpcNotification {
@@ -337,6 +502,57 @@ impl JsonRpcNotification {
             method: method.into(),
             params: Some(params),
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::{
+        Frame, FrameTooLarge, JsonRpcResponse, MAX_FRAME_SIZE_BYTES, ReceiverLimits, RequestId,
+        receiver_limits,
+    };
+
+    fn response_of_size(bytes: usize) -> JsonRpcResponse {
+        let empty = JsonRpcResponse::ok(RequestId::Number(1), serde_json::json!({"blob": ""}));
+        let base = serde_json::to_string(&empty)
+            .expect("encode empty response")
+            .len();
+        assert!(bytes >= base, "target size smaller than the envelope");
+        JsonRpcResponse::ok(
+            RequestId::Number(1),
+            serde_json::json!({"blob": "a".repeat(bytes - base)}),
+        )
+    }
+
+    #[test]
+    fn frame_encode_accepts_the_limit_and_reports_one_byte_more() {
+        let response = response_of_size(MAX_FRAME_SIZE_BYTES);
+        let frame = Frame::encode(&response, "session.prompt").expect("frame at the limit");
+        assert_eq!(frame.len(), MAX_FRAME_SIZE_BYTES);
+
+        let oversized = response_of_size(MAX_FRAME_SIZE_BYTES + 1);
+        assert_eq!(
+            Frame::encode(&oversized, "session.prompt"),
+            Err(FrameTooLarge {
+                method: "session.prompt".to_owned(),
+                bytes: MAX_FRAME_SIZE_BYTES + 1,
+                limit: MAX_FRAME_SIZE_BYTES,
+            })
+        );
+    }
+
+    #[test]
+    fn receiver_limits_match_the_shared_frame_limit() {
+        let limits = receiver_limits();
+        assert_eq!(
+            limits,
+            ReceiverLimits {
+                max_message_size: MAX_FRAME_SIZE_BYTES,
+                max_frame_size: MAX_FRAME_SIZE_BYTES,
+            }
+        );
+        assert!(limits.accepts(MAX_FRAME_SIZE_BYTES));
+        assert!(!limits.accepts(MAX_FRAME_SIZE_BYTES + 1));
     }
 }
 

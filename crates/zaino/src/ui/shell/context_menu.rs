@@ -1,8 +1,9 @@
 //! Session context menu (`DESIGN.md` §11, §5.2).
 
 use gpui::{
-    ClipboardItem, Context, FocusHandle, InteractiveElement as _, MouseButton, ParentElement as _,
-    Pixels, Point, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
+    ClipboardItem, Context, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Pixels, Point, Render, Stateful, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, Window, div, point, px,
 };
 
 use super::ZainoShell;
@@ -103,29 +104,95 @@ struct OpenMenu {
     return_focus: Option<FocusHandle>,
 }
 
-#[derive(Default)]
-pub(super) struct SessionContextMenu {
+pub(super) struct ContextMenuView {
+    shell: WeakEntity<ZainoShell>,
     open: Option<OpenMenu>,
 }
 
-impl SessionContextMenu {
+/// What a key did in the menu.
+enum Key {
+    NotOpen,
+    Unhandled,
+    Handled,
+    Close,
+    Run(ContextAction, String),
+}
+
+impl ContextMenuView {
+    pub(super) fn new(shell: WeakEntity<ZainoShell>) -> Self {
+        Self { shell, open: None }
+    }
+
     pub(super) fn target(&self) -> Option<&str> {
         self.open.as_ref().map(|menu| menu.session_id.as_str())
     }
 
-    pub(super) fn close(&mut self, window: &mut Window, cx: &mut Context<ZainoShell>) {
+    fn open(&mut self, menu: OpenMenu, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&menu.focus, cx);
+        self.open = Some(menu);
+        cx.notify();
+    }
+
+    /// Returns whether a menu was open.
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(menu) = self.open.take() else {
-            return;
+            return false;
         };
         if let Some(focus) = menu.return_focus {
             window.focus(&focus, cx);
         }
         cx.notify();
+        true
+    }
+
+    /// Removes the Ticket actions when GitHub Tickets are turned off.
+    pub(super) fn hide_ticket_actions(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = self.open.as_mut() {
+            menu.actions.truncate(ContextAction::ALL.len());
+            menu.selected = menu.selected.min(menu.actions.len() - 1);
+            cx.notify();
+        }
+    }
+
+    fn key(&mut self, key: &str, cx: &mut Context<Self>) -> Key {
+        let Some(menu) = &mut self.open else {
+            return Key::NotOpen;
+        };
+        let count = menu.actions.len();
+        match key {
+            "escape" => return Key::Close,
+            "up" => menu.selected = menu.selected.checked_sub(1).unwrap_or(count - 1),
+            "down" => menu.selected = (menu.selected + 1) % count,
+            "enter" => return Key::Run(menu.actions[menu.selected], menu.session_id.clone()),
+            _ => return Key::Unhandled,
+        }
+        cx.notify();
+        Key::Handled
+    }
+}
+
+impl Render for ContextMenuView {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let overlay = self.overlay(window);
+        if overlay.is_some() {
+            crate::ui::count_render!(crate::ui::redraw_budget::View::ContextMenu);
+        }
+        div().relative().size_full().children(overlay)
     }
 }
 
 impl ZainoShell {
-    pub(super) fn open_context_menu(
+    pub(super) fn close_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let closed = self
+            .context_menu_view
+            .update(cx, |menu, cx| menu.close(window, cx));
+        if closed {
+            // The target row changes its highlight in the Sidebar.
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_context_menu(
         &mut self,
         session_id: &str,
         position: Option<Point<Pixels>>,
@@ -154,15 +221,16 @@ impl ZainoShell {
                 actions.push(ContextAction::Refresh);
             }
         }
-        self.context_menu.open = Some(OpenMenu {
+        let menu = OpenMenu {
             actions,
             session_id: session_id.to_owned(),
             position,
             selected: 0,
-            focus: focus.clone(),
+            focus,
             return_focus,
-        });
-        window.focus(&focus, cx);
+        };
+        self.context_menu_view
+            .update(cx, |view, cx| view.open(menu, window, cx));
         cx.notify();
     }
 
@@ -172,37 +240,21 @@ impl ZainoShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(menu) = &mut self.context_menu.open else {
-            return false;
-        };
-        let count = menu.actions.len();
-        match key {
-            "escape" => {
-                self.context_menu.close(window, cx);
+        match self
+            .context_menu_view
+            .update(cx, |menu, cx| menu.key(key, cx))
+        {
+            Key::NotOpen | Key::Unhandled => false,
+            Key::Handled => true,
+            Key::Close => {
+                self.close_context_menu(window, cx);
                 true
             }
-            "up" => {
-                menu.selected = if menu.selected == 0 {
-                    count - 1
-                } else {
-                    menu.selected - 1
-                };
-                cx.notify();
-                true
-            }
-            "down" => {
-                menu.selected = (menu.selected + 1) % count;
-                cx.notify();
-                true
-            }
-            "enter" => {
-                let action = menu.actions[menu.selected];
-                let session_id = menu.session_id.clone();
-                self.context_menu.close(window, cx);
+            Key::Run(action, session_id) => {
+                self.close_context_menu(window, cx);
                 self.run_context_action(action, &session_id, window, cx);
                 true
             }
-            _ => false,
         }
     }
 
@@ -228,7 +280,10 @@ impl ZainoShell {
                     .and_then(|session| self.workspace_shell.model.workspace(&session.workspace_id))
                     .and_then(|workspace| workspace.branch.clone());
                 if let Some(branch) = branch {
-                    cx.write_to_clipboard(ClipboardItem::new_string(branch.clone()));
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        ClipboardItem::new_string(branch.clone()),
+                    );
                     self.show_toast(format!("Copied {branch}"), false, cx);
                 } else {
                     self.show_toast("No branch name", true, cx);
@@ -247,18 +302,11 @@ impl ZainoShell {
             }
         }
     }
+}
 
-    pub(super) fn render_context_menu(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Stateful<gpui::Div>> {
-        let show_tickets = self.show_github_tickets(cx);
-        let menu = self.context_menu.open.as_mut()?;
-        if !show_tickets {
-            menu.actions.truncate(ContextAction::ALL.len());
-            menu.selected = menu.selected.min(menu.actions.len() - 1);
-        }
+impl ContextMenuView {
+    fn overlay(&self, window: &Window) -> Option<Stateful<gpui::Div>> {
+        let menu = self.open.as_ref()?;
         let rem = window.rem_size();
         let menu_width = f32::from(unit(MENU_WIDTH).to_pixels(rem));
         let margin = f32::from(unit(WINDOW_MARGIN).to_pixels(rem));
@@ -292,11 +340,8 @@ impl ZainoShell {
             .top(px(y))
             .w(unit(MENU_WIDTH))
             .p(unit(MENU_PADDING))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_, _, _, cx| cx.stop_propagation()),
-            )
-            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col();
 
@@ -317,6 +362,7 @@ impl ZainoShell {
             let is_selected = idx == selected;
             let id = session_id.clone();
             let selector = action.selector();
+            let shell = self.shell.clone();
             let mut row = div()
                 .id(selector)
                 .debug_selector(move || selector.into())
@@ -334,10 +380,12 @@ impl ZainoShell {
                 }
                 .to_hsla())
                 .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                .on_click(cx.listener(move |shell, _, window, cx| {
-                    shell.context_menu.close(window, cx);
-                    shell.run_context_action(action, &id, window, cx);
-                }))
+                .on_click(move |_, window, cx| {
+                    drop(shell.update(cx, |shell, cx| {
+                        shell.close_context_menu(window, cx);
+                        shell.run_context_action(action, &id, window, cx);
+                    }));
+                })
                 .child(
                     div()
                         .text_size(unit(12.5))
@@ -362,23 +410,18 @@ impl ZainoShell {
             card = card.child(row);
         }
 
+        let close = |shell: WeakEntity<ZainoShell>| {
+            move |_: &gpui::MouseDownEvent, window: &mut Window, cx: &mut gpui::App| {
+                drop(shell.update(cx, |shell, cx| shell.close_context_menu(window, cx)));
+            }
+        };
         Some(
             div()
                 .id("context-menu-scrim")
                 .absolute()
                 .inset_0()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|shell, _, window, cx| {
-                        shell.context_menu.close(window, cx);
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|shell, _, window, cx| {
-                        shell.context_menu.close(window, cx);
-                    }),
-                )
+                .on_mouse_down(MouseButton::Left, close(self.shell.clone()))
+                .on_mouse_down(MouseButton::Right, close(self.shell.clone()))
                 .child(crate::ui::components::Popover("context-entry", card)),
         )
     }

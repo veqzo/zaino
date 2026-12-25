@@ -157,12 +157,25 @@ async fn scripted_progress_session(
     String,
     std::path::PathBuf,
 )> {
+    scripted_progress_session_with(updates, "echo").await
+}
+
+async fn scripted_progress_session_with(
+    updates: &[Value],
+    scenario: &str,
+) -> anyhow::Result<(
+    SessionTestHarness,
+    WsClient,
+    WsClient,
+    String,
+    std::path::PathBuf,
+)> {
     let daemon = SessionTestHarness::start().await?;
     let updates_path = daemon.tmp.path().join("updates.json");
     std::fs::write(&updates_path, serde_json::to_vec(updates)?)?;
     register_fake_harness(
         &daemon.handle,
-        "echo",
+        scenario,
         None,
         vec!["--turn-updates".into(), updates_path.display().to_string()],
     );
@@ -826,6 +839,107 @@ async fn agy_raw_update_steps_replay_normalizes_without_rewriting_log() -> anyho
     assert_eq!(events[0]["event"]["update"], claude_plan_update());
     assert_eq!(std::fs::read_to_string(&path)?, log);
     daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_turn_clears_step_and_stays_idle_after_restart() -> anyhow::Result<()> {
+    let active = plan(
+        "plan",
+        &[
+            ("Read", "completed"),
+            ("Build", "in_progress"),
+            ("Test", "pending"),
+        ],
+    );
+    let (daemon, mut ws, mut watch, id, _) =
+        scripted_progress_session_with(&[active], "hold_open").await?;
+    let prompted = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "hold"})),
+    )
+    .await?;
+    assert!(prompted["error"].is_null(), "{prompted}");
+    wait_for_event(&mut watch, |event| {
+        event["session_id"] == id
+            && event["event"]["kind"] == "progress_changed"
+            && event["event"]["progress"]["step"]["text"] == "Build"
+    })
+    .await?;
+    let get = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(
+        get["result"]["session"]["progress"]["step"]["text"],
+        "Build"
+    );
+
+    let cancelled = send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_CANCEL,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert!(cancelled["error"].is_null(), "cancel failed: {cancelled}");
+    let (_, events) = wait_for_event(&mut watch, |event| {
+        event["session_id"] == id
+            && event["event"]["kind"] == "state_changed"
+            && event["event"]["state"] == "idle"
+    })
+    .await?;
+    assert!(
+        events.iter().any(|event| {
+            event["event"]["kind"] == "turn_completed"
+                && event["event"]["stop_reason"] == "cancelled"
+        }),
+        "{events:?}"
+    );
+    let progress_changes = changes(&events);
+    assert_eq!(progress_changes.len(), 1, "{events:?}");
+    assert!(
+        progress_changes[0]["event"]["progress"]
+            .get("step")
+            .is_none(),
+        "{events:?}"
+    );
+    let get = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert!(
+        get["result"]["session"]["progress"].get("step").is_none(),
+        "{get}"
+    );
+    assert_eq!(get["result"]["session"]["state"], "idle");
+
+    drop(watch);
+    drop(ws);
+    let restarted = daemon.restart().await?;
+    let mut ws = restarted.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let get = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(get["result"]["session"]["state"], "idle");
+    assert!(
+        get["result"]["session"]["progress"].get("step").is_none(),
+        "{get}"
+    );
+    restarted.handle.shutdown().await;
     Ok(())
 }
 

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use zaino_config::MachineName;
 use zaino_protocol::{
@@ -69,7 +69,7 @@ pub(crate) struct ServerState {
     pub(crate) auth: DaemonAuth,
     pub(crate) paths: DaemonPaths,
     pub(crate) env_role: Option<String>,
-    pub(crate) notifications: broadcast::Sender<JsonRpcNotification>,
+    pub(crate) notifications: crate::notify::Notifier,
     pub(crate) shutdown: CancellationToken,
     pub(crate) rtk_probes: Arc<tokio::sync::RwLock<()>>,
     pub(crate) mutation_lock: Arc<Mutex<()>>,
@@ -84,6 +84,7 @@ pub(crate) async fn dispatch_request(
     client: &mut Option<zaino_protocol::ClientCapabilities>,
     req: JsonRpcRequest,
     cancellation: CancellationToken,
+    publishing: &CancellationToken,
 ) -> Option<(JsonRpcResponse, bool)> {
     if req.jsonrpc != JSONRPC_VERSION || req.method.trim().is_empty() {
         return Some((
@@ -148,7 +149,7 @@ pub(crate) async fn dispatch_request(
             .await
         }
         zaino_protocol::METHOD_WORKSPACE_CREATE_WORKTREE => {
-            workspace::create_worktree(state, req.params).await
+            workspace::create_worktree(state, req.params)
         }
         zaino_protocol::METHOD_WORKSPACE_ARCHIVE => {
             workspace::archive(state, req.params, cancellation).await
@@ -157,7 +158,7 @@ pub(crate) async fn dispatch_request(
             workspace::check_script(state, req.params, cancellation).await
         }
         zaino_protocol::METHOD_WORKSPACE_CANCEL_OPERATION => {
-            workspace::cancel_operation(state, req.params).await
+            workspace::cancel_operation(state, req.params)
         }
         METHOD_WORKSPACE_LIST => handle_workspace_list(state, req.params).await,
         METHOD_LINEUP_LIST => lineup::list(state, req.params).await,
@@ -174,7 +175,9 @@ pub(crate) async fn dispatch_request(
         | zaino_protocol::METHOD_RTK_WIRE => {
             rtk::handle(state, &req.method, req.params, cancellation).await
         }
-        METHOD_SESSION_CREATE => handle_session_create(state, req.params).await,
+        METHOD_SESSION_CREATE => {
+            handle_session_create(state, req.params, cancellation, publishing).await
+        }
         METHOD_SESSION_LIST => handle_session_list(state, req.params).await,
         METHOD_SESSION_GET => handle_session_get(state, req.params).await,
         METHOD_SESSION_PROMPT => handle_session_prompt(state, req.params).await,
@@ -287,11 +290,7 @@ fn to_json<T: serde::Serialize>(val: &T) -> Result<Value, JsonRpcError> {
     serde_json::to_value(val).map_err(|err| JsonRpcError::internal_error(err.to_string()))
 }
 
-fn emit_config_changed(
-    tx: &broadcast::Sender<JsonRpcNotification>,
-    paths: Vec<String>,
-    reason: &str,
-) {
+fn emit_config_changed(tx: &crate::notify::Notifier, paths: Vec<String>, reason: &str) {
     if let Ok(payload) = serde_json::to_value(ConfigChangedNotification {
         paths,
         reason: reason.to_owned(),
@@ -300,7 +299,7 @@ fn emit_config_changed(
     }
 }
 
-fn emit_packages_changed(tx: &broadcast::Sender<JsonRpcNotification>, reason: &str) {
+fn emit_packages_changed(tx: &crate::notify::Notifier, reason: &str) {
     if let Ok(payload) = serde_json::to_value(PackagesChangedNotification {
         reason: reason.to_owned(),
     }) {
@@ -309,7 +308,7 @@ fn emit_packages_changed(tx: &broadcast::Sender<JsonRpcNotification>, reason: &s
 }
 
 fn emit_sync_status_changed(
-    tx: &broadcast::Sender<JsonRpcNotification>,
+    tx: &crate::notify::Notifier,
     status: zaino_protocol::SyncStatusResult,
 ) {
     if let Ok(payload) = serde_json::to_value(SyncStatusChangedNotification { status }) {

@@ -280,6 +280,11 @@ pub(crate) fn launch(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
 
     let mut child = command.spawn().map_err(|source| EditorError::Spawn {
         program: executable,
@@ -365,6 +370,7 @@ mod tests {
         Arc, BTreeMap, ClientSettings, Editor, EditorError, build_argv, launch, launch_store_file,
         store_file_path,
     };
+    use crate::test_support::WATCHDOG;
 
     #[test]
     fn zed_remote_url_percent_encodes_path_segments_and_keeps_ascii_safe_unchanged() {
@@ -698,7 +704,7 @@ mod tests {
             launch_store_file(template, store.clone(), relative.to_owned())
                 .await
                 .expect("launch editor");
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::time::timeout(WATCHDOG, async {
                 loop {
                     if std::fs::read(&record).is_ok_and(|contents| contents == relative.as_bytes())
                     {

@@ -16,7 +16,7 @@ use zaino_protocol::{ConfigCategoryKind, ConfigListParams, ConfigReadParams};
 use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, DaemonNotification};
 use crate::editor;
-use crate::model::agent_config::cache::{content_hash, parse_file};
+use crate::model::agent_config::cache::{parse_file_for_path, preview_hash};
 use crate::model::agent_config::frontmatter::FrontmatterView;
 use crate::model::agent_config::markdown::{InlineSpan, ListMarker, MarkdownBlock, MarkdownDoc};
 use crate::model::agent_config::{FileRow, FilesAction, FilesModel, LoadStatus};
@@ -37,6 +37,7 @@ pub struct AgentConfigFiles {
     client: Option<Arc<dyn DaemonClient>>,
     store_root: Option<PathBuf>,
     pixel_bar: Entity<PixelBar>,
+    pixel_bar_bounds: crate::ui::animation_slot::AnimationSlot,
     notify_client: Option<Arc<dyn DaemonClient>>,
     editor_busy: bool,
     editor: editor::Editor,
@@ -48,10 +49,11 @@ impl gpui::EventEmitter<crate::ui::EditorFailure> for AgentConfigFiles {}
 
 impl AgentConfigFiles {
     /// Creates the Files mode view.
-    pub fn new(
+    pub(crate) fn new(
         runtime: Arc<Runtime>,
         fonts: FontFamilies,
         reduce_motion: bool,
+        pixel_bar_bounds: crate::ui::animation_slot::AnimationSlot,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -62,6 +64,7 @@ impl AgentConfigFiles {
             client: None,
             store_root: None,
             pixel_bar: cx.new(|_| PixelBar::new(reduce_motion)),
+            pixel_bar_bounds,
             notify_client: None,
             editor_busy: false,
             editor: editor::Editor::default(),
@@ -97,12 +100,30 @@ impl AgentConfigFiles {
     }
 
     /// Updates the Reduce motion preference for the Regenerate pixel bar.
-    pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
-        self.reduce_motion = reduce_motion;
+    pub(crate) fn set_reduce_motion(&mut self, reduce_motion: bool, cx: &mut Context<Self>) {
+        if self.reduce_motion != reduce_motion {
+            self.reduce_motion = reduce_motion;
+            self.pixel_bar
+                .update(cx, |bar, cx| bar.set_reduce_motion(reduce_motion, cx));
+        }
     }
 
     pub(crate) fn set_editor(&mut self, editor: editor::Editor) {
         self.editor = editor;
+    }
+
+    pub(crate) fn pixel_bar_overlay(
+        &self,
+    ) -> (Entity<PixelBar>, crate::ui::animation_slot::AnimationSlot) {
+        (self.pixel_bar.clone(), self.pixel_bar_bounds.clone())
+    }
+
+    pub(crate) fn pixel_bar_entity(&self) -> Entity<PixelBar> {
+        self.pixel_bar.clone()
+    }
+
+    pub(crate) fn pixel_bar_visible(&self) -> bool {
+        self.model.detail().is_some_and(|detail| detail.row.drifted)
     }
 
     /// Number of drifted files for the sidebar hint slot.
@@ -227,21 +248,22 @@ impl AgentConfigFiles {
         self.load_seq = self.load_seq.wrapping_add(1);
         let seq = self.load_seq;
         let selected = path.to_owned();
+        let read_path = selected.clone();
 
         let task = self.runtime.spawn(async move {
             let read = client
-                .config_read(ConfigReadParams { path: selected })
+                .config_read(ConfigReadParams { path: read_path })
                 .await;
             match read {
                 Ok(result) => {
                     let content = result.content;
                     match tokio::task::spawn_blocking(move || {
-                        let hash = content_hash(&content);
-                        (content, hash)
+                        let hash = preview_hash(&selected, &content);
+                        (selected, content, hash)
                     })
                     .await
                     {
-                        Ok(pair) => Ok(pair),
+                        Ok(parsed) => Ok(parsed),
                         Err(err) => Err(format!("Failed to read Store file: {err}")),
                     }
                 }
@@ -252,7 +274,7 @@ impl AgentConfigFiles {
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             drop(this.update(cx, |view, cx| match outcome {
-                Ok(Ok((content, hash))) => {
+                Ok(Ok((selected, content, hash))) => {
                     if view.load_seq != seq {
                         return;
                     }
@@ -261,7 +283,7 @@ impl AgentConfigFiles {
                         cx.notify();
                         return;
                     }
-                    view.parse_offthread(content, hash, seq, cx);
+                    view.parse_offthread(selected, content, hash, seq, cx);
                 }
                 Ok(Err(reason)) => {
                     if view.load_seq == seq {
@@ -282,9 +304,19 @@ impl AgentConfigFiles {
         .detach();
     }
 
-    fn parse_offthread(&self, content: String, hash: String, seq: u64, cx: &mut Context<Self>) {
+    fn parse_offthread(
+        &self,
+        path: String,
+        content: String,
+        hash: String,
+        seq: u64,
+        cx: &mut Context<Self>,
+    ) {
         let task = self.runtime.spawn(async move {
-            tokio::task::spawn_blocking(move || (hash, Arc::new(parse_file(&content)))).await
+            tokio::task::spawn_blocking(move || {
+                (hash, Arc::new(parse_file_for_path(&path, &content)))
+            })
+            .await
         });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
@@ -703,12 +735,21 @@ impl AgentConfigFiles {
                     .child(reason),
             );
         }
-        card.child(div().mt(unit(2.0)).child(self.pixel_bar.clone()))
+        card.child(
+            div().mt(unit(2.0)).child(
+                self.pixel_bar_bounds
+                    .measure()
+                    .w(unit(crate::ui::pixel_bar::GRID_WIDTH))
+                    .h(unit(crate::ui::pixel_bar::GRID_HEIGHT)),
+            ),
+        )
     }
 }
 
 impl Render for AgentConfigFiles {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::AgentConfig);
+        self.pixel_bar_bounds.age();
         div()
             .size_full()
             .flex()

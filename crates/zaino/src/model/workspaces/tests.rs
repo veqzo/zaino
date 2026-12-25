@@ -5,6 +5,29 @@ use zaino_protocol::{
     WorkspaceAddParams,
 };
 
+#[tokio::test]
+async fn a_change_during_a_read_is_not_lost() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let daemon = MockDaemonClient::new();
+    let mut lists = ListFeed::new(&daemon, true);
+    let wait = Duration::from_millis(20);
+
+    // The next read covers an announcement that is already here.
+    daemon.emit_notification(DaemonNotification::ListsChanged);
+    lists.start_read();
+    assert!(timeout(wait, lists.changed()).await.is_err());
+
+    lists.start_read();
+    daemon.emit_notification(DaemonNotification::ListsChanged);
+    timeout(wait, lists.changed()).await.unwrap();
+
+    let mut older = ListFeed::new(&daemon, false);
+    daemon.emit_notification(DaemonNotification::ListsChanged);
+    assert!(timeout(wait, older.changed()).await.is_err());
+}
+
 #[test]
 fn daemon_scope_keeps_local_tabs_and_separates_remote_files() {
     let local = DaemonId::default().tabs_file();
@@ -90,6 +113,7 @@ async fn workspace_tabs_remember_selection_and_archive_removes_foreign_tabs() {
             session_id: first.clone(),
             text: "Review changes".into(),
             paths: Vec::new(),
+            prompt_id: None,
         })
         .await
         .unwrap();
@@ -155,4 +179,179 @@ async fn workspace_tabs_remember_selection_and_archive_removes_foreign_tabs() {
     assert_eq!(shell.tabs(), &[Tab::Session(first.clone())]);
     assert!(shell.select_workspace(beta));
     assert_eq!(shell.tabs(), []);
+}
+
+#[test]
+fn session_ids_compare_by_number_with_stable_non_numeric_order() {
+    let mut ids = ["sess-10", "zeta", "sess-2", "alpha", "sess-1"];
+    ids.sort_by(|a, b| compare_session_ids(a, b));
+    assert_eq!(ids, ["alpha", "zeta", "sess-1", "sess-2", "sess-10"]);
+}
+
+#[tokio::test]
+async fn sessions_in_orders_daemon_sessions_by_id_number() {
+    let daemon = MockDaemonClient::new();
+    let workspace = daemon
+        .workspace_add(WorkspaceAddParams {
+            path: "/work/numbered".into(),
+            confirmed_common_dir: None,
+        })
+        .await
+        .unwrap()
+        .workspace;
+    for _ in 0..10 {
+        daemon
+            .session_create(SessionCreateParams {
+                workspace_id: workspace.id.clone(),
+                harness: zaino_protocol::HarnessKind::DEFAULT.as_str().to_owned(),
+                role: None,
+                model: None,
+                title: None,
+            })
+            .await
+            .unwrap();
+    }
+    let mut model = Workspaces::default();
+    model.apply(
+        WorkspaceSnapshot::fetch(&daemon, &DaemonId::default())
+            .await
+            .unwrap(),
+    );
+    let ids: Vec<_> = model
+        .sessions_in(&workspace.id)
+        .map(|session| session.id.clone())
+        .collect();
+    let expected: Vec<_> = (1..=10).map(|n| format!("sess-{n}")).collect();
+    assert_eq!(ids, expected);
+}
+
+#[gpui::test]
+fn workspace_notifications(app: &mut gpui::TestAppContext) {
+    let mut changed = Workspaces::default();
+    let mut snapshot = WorkspaceSnapshot::default();
+    snapshot.workspaces.push(OwnedByDaemon {
+        daemon: DaemonId::default(),
+        value: WorkspaceDto {
+            id: "a".into(),
+            path: "/a".into(),
+            name: "a".into(),
+            branch: None,
+            created_at_ms: 0,
+            managed_worktree: false,
+            missing: false,
+        },
+    });
+    assert!(changed.apply(snapshot));
+    crate::model::shared::assert_notifications(app, &changed);
+}
+
+fn test_session(id: &str, latest_seq: u64, state: SessionStateKind) -> SessionDto {
+    SessionDto {
+        progress: None,
+        id: id.into(),
+        workspace_id: "a".into(),
+        harness: "fake".into(),
+        lineup_id: None,
+        role: None,
+        title: None,
+        model: None,
+        mode: None,
+        state,
+        error: None,
+        read_only: false,
+        read_only_reason: None,
+        archived: false,
+        latest_seq,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        policy_rules_unenforced: false,
+    }
+}
+
+fn test_snapshot(daemon: &DaemonId, sessions: Vec<SessionDto>) -> WorkspaceSnapshot {
+    let workspaces = vec![OwnedByDaemon {
+        daemon: daemon.clone(),
+        value: WorkspaceDto {
+            id: "a".into(),
+            path: "/a".into(),
+            name: "a".into(),
+            branch: None,
+            created_at_ms: 0,
+            managed_worktree: false,
+            missing: false,
+        },
+    }];
+    let sessions = sessions
+        .into_iter()
+        .map(|value| {
+            (
+                SessionKey::new(&value.id),
+                OwnedByDaemon {
+                    daemon: daemon.clone(),
+                    value,
+                },
+            )
+        })
+        .collect();
+    WorkspaceSnapshot {
+        workspaces,
+        sessions,
+    }
+}
+
+#[test]
+fn apply_keeps_newer_session_for_same_daemon_and_accepts_after_reconnect() {
+    let local = DaemonId::default();
+    let remote = DaemonId(Some("alice@dev".into()));
+    let mut model = Workspaces::default();
+
+    model.apply(test_snapshot(
+        &local,
+        vec![
+            test_session("sess-1", 7, SessionStateKind::NeedsYou),
+            test_session("sess-2", 3, SessionStateKind::Idle),
+        ],
+    ));
+
+    // Same Daemon: older sess-1 is kept, missing sess-2 is removed, new sess-3 is added.
+    model.apply(test_snapshot(
+        &local,
+        vec![
+            test_session("sess-1", 5, SessionStateKind::Idle),
+            test_session("sess-3", 1, SessionStateKind::Idle),
+        ],
+    ));
+    let s1 = model.session("sess-1").unwrap();
+    assert_eq!(s1.latest_seq, 7);
+    assert_eq!(s1.state, SessionStateKind::NeedsYou);
+    assert!(model.session("sess-2").is_none());
+    assert!(model.session("sess-3").is_some());
+
+    // After a reconnect to the same Daemon, a lower latest_seq is accepted.
+    model.mark_reconnected();
+    model.apply(test_snapshot(
+        &local,
+        vec![test_session("sess-1", 2, SessionStateKind::Idle)],
+    ));
+    let s1 = model.session("sess-1").unwrap();
+    assert_eq!(s1.latest_seq, 2);
+    assert_eq!(s1.state, SessionStateKind::Idle);
+
+    // The reconnect override only applies to the next snapshot.
+    model.apply(test_snapshot(
+        &local,
+        vec![test_session("sess-1", 1, SessionStateKind::Error)],
+    ));
+    let s1 = model.session("sess-1").unwrap();
+    assert_eq!(s1.latest_seq, 2);
+    assert_eq!(s1.state, SessionStateKind::Idle);
+
+    // A different Daemon wins even with a lower latest_seq.
+    model.apply(test_snapshot(
+        &remote,
+        vec![test_session("sess-1", 1, SessionStateKind::Running)],
+    ));
+    let s1 = model.session("sess-1").unwrap();
+    assert_eq!(s1.latest_seq, 1);
+    assert_eq!(s1.state, SessionStateKind::Running);
 }

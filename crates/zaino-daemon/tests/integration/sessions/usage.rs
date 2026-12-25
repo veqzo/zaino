@@ -25,7 +25,7 @@ async fn wait_for_usage(
     harness: &str,
     mut matches: impl FnMut(&Value) -> bool,
 ) -> anyhow::Result<Value> {
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(WATCHDOG, async {
         loop {
             let snapshot = get_usage(ws, harness).await?;
             if matches(&snapshot) {
@@ -37,13 +37,17 @@ async fn wait_for_usage(
     .await?
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test HTTP fixture reads one raw request"
+)]
 async fn accept_usage_request(
     server: &TcpListener,
     status: &str,
     body: &str,
 ) -> anyhow::Result<()> {
     loop {
-        let (stream, _) = tokio::time::timeout(Duration::from_secs(8), server.accept()).await??;
+        let (stream, _) = tokio::time::timeout(WATCHDOG, server.accept()).await??;
         let mut stream = BufReader::new(stream);
         let mut request_line = String::new();
         stream.read_line(&mut request_line).await?;
@@ -82,7 +86,63 @@ async fn accept_usage_request(
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test HTTP fixture accepts raw connections"
+)]
+async fn reads_only_while_a_client_is_connected() -> anyhow::Result<()> {
+    if rerun_without_claude_login("sessions::usage::reads_only_while_a_client_is_connected")? {
+        return Ok(());
+    }
+    let http = TcpListener::bind("127.0.0.1:0").await?;
+    let tmp = usage_home(&format!(
+        "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n",
+        http.local_addr()?
+    ))?;
+    write_synthetic_token(tmp.path())?;
+    let daemon = SessionTestHarness::start_in(tmp, true).await?;
+    // Longer than the interval: an idle Daemon makes no request.
+    let quiet = Duration::from_millis(1500);
+    assert!(
+        tokio::time::timeout(quiet, http.accept()).await.is_err(),
+        "request without a Client"
+    );
+
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    accept_usage_request(&http, "200 OK", r#"{"five_hour":{"utilization":1}}"#).await?;
+    wait_for_usage(&mut ws, "claude", |entry| entry["status"] == "available").await?;
+    ws.close(None).await?;
+    drop(ws);
+
+    // Drain reads that started before the Daemon saw the disconnect.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while tokio::time::timeout(Duration::from_millis(10), http.accept())
+        .await
+        .is_ok()
+    {}
+    assert!(
+        tokio::time::timeout(quiet, http.accept()).await.is_err(),
+        "request after the last Client left"
+    );
+
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    // The limits are older than the interval, so the read starts at once.
+    tokio::time::timeout(Duration::from_millis(900), http.accept())
+        .await
+        .context("no read when a Client connected")??;
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn timer_reads_both_windows_and_clears_failed_reads() -> anyhow::Result<()> {
+    if rerun_without_claude_login(
+        "sessions::usage::timer_reads_both_windows_and_clears_failed_reads",
+    )? {
+        return Ok(());
+    }
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let tmp = usage_home(&format!(
         "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n",
@@ -124,6 +184,92 @@ async fn timer_reads_both_windows_and_clears_failed_reads() -> anyhow::Result<()
         updated_settings.contains("[usage.claude]"),
         "Machine setup discarded the Usage settings"
     );
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test HTTP fixture accepts raw connections"
+)]
+async fn rate_limited_read_clears_windows_and_pauses_both_endpoints() -> anyhow::Result<()> {
+    if rerun_without_claude_login(
+        "sessions::usage::rate_limited_read_clears_windows_and_pauses_both_endpoints",
+    )? {
+        return Ok(());
+    }
+    let http = TcpListener::bind("127.0.0.1:0").await?;
+    let tmp = usage_home(&format!(
+        "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n",
+        http.local_addr()?
+    ))?;
+    write_synthetic_token(tmp.path())?;
+    let daemon = SessionTestHarness::start_in(tmp, true).await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    serve_usage_and_profile(
+        &http,
+        TOKEN,
+        (
+            "200 OK",
+            r#"{"five_hour":{"utilization":83.5},"seven_day":{"utilization":0}}"#,
+        ),
+        Some(("200 OK", r#"{"account":{"email":"synthetic@example.com"}}"#)),
+    )
+    .await?;
+    let usage = wait_for_usage(&mut ws, "claude", |entry| {
+        entry["status"] == "available" && entry["account"] == "synthetic@example.com"
+    })
+    .await?;
+    assert_eq!(usage["windows"][0]["used_percent"], 83.5);
+
+    let private = format!("private reply body {TOKEN}");
+    serve_usage_and_profile_with(
+        &http,
+        TOKEN,
+        (
+            "429 Too Many Requests",
+            private.as_str(),
+            &[("Retry-After", "2")],
+        ),
+        Some((
+            "429 Too Many Requests",
+            private.as_str(),
+            &[("Retry-After", "2")],
+        )),
+    )
+    .await?;
+    let usage = wait_for_usage(&mut ws, "claude", |entry| entry["status"] == "unknown").await?;
+    assert_eq!(usage["windows"], json!([]));
+    let text = usage.to_string();
+    assert!(
+        !text.contains(TOKEN),
+        "usage snapshot contained the bearer token"
+    );
+    assert!(!text.contains("private reply body"));
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1200), http.accept())
+            .await
+            .is_err(),
+        "usage or account read before Retry-After ended"
+    );
+
+    serve_usage_and_profile(
+        &http,
+        TOKEN,
+        ("200 OK", r#"{"five_hour":{"utilization":42.0}}"#),
+        Some(("200 OK", r#"{"account":{"email":"synthetic@example.com"}}"#)),
+    )
+    .await
+    .context("usage did not resume after Retry-After")?;
+    let usage = wait_for_usage(&mut ws, "claude", |entry| {
+        entry["status"] == "available" && entry["windows"][0]["used_percent"] == 42.0
+    })
+    .await?;
+    assert_eq!(usage["account"], "synthetic@example.com");
     daemon.handle.shutdown().await;
     Ok(())
 }
@@ -297,7 +443,7 @@ async fn run_turn(
         Some(json!({"session_id":id,"text":"fixture"})),
     )
     .await?;
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(WATCHDOG, async {
         loop {
             let reply = send_rpc(
                 &mut ws,
@@ -364,14 +510,15 @@ async fn agy_quota_notices_and_nested_errors_report_the_observed_reset() -> anyh
     ] {
         assert_eq!(usage["status"], "limited");
         assert_eq!(usage["windows"], json!([]));
-        let observed = usage["observed_at_epoch_ms"]
+        // The snapshot records the limit event time, not when the test read it.
+        let event = usage["observed_at_epoch_ms"]
             .as_u64()
             .context("missing observation")?
             / 1000;
         let reset = usage["resets_at_epoch_seconds"]
             .as_u64()
             .context("missing reset")?;
-        assert!(reset.abs_diff(observed + seconds) <= 1);
+        assert!(reset.abs_diff(event + seconds) <= 1);
     }
     let unrelated = json!({
         "code":-32603,"message":"Internal error",
@@ -453,7 +600,7 @@ async fn manual_usage_refresh_notifies_other_clients() -> anyhow::Result<()> {
     initialize_v3(&mut ws, 1).await?;
 
     refresh_agy(&mut ws).await?;
-    let notification = tokio::time::timeout(Duration::from_secs(2), async {
+    let notification = tokio::time::timeout(WATCHDOG, async {
         while let Some(frame) = observer.next().await {
             if let Message::Text(payload) = frame? {
                 let message: Value = serde_json::from_str(&payload)?;
@@ -502,17 +649,55 @@ async fn lineup_list_exposes_usage_threshold_and_fallback() -> anyhow::Result<()
     Ok(())
 }
 
+fn http_reply(status: &str, headers: &[(&str, &str)], body: &str) -> String {
+    let mut reply = String::from("HTTP/1.1 ");
+    reply.push_str(status);
+    reply.push_str("\r\n");
+    for (name, value) in headers {
+        reply.push_str(name);
+        reply.push_str(": ");
+        reply.push_str(value);
+        reply.push_str("\r\n");
+    }
+    reply.push_str("Content-Length: ");
+    reply.push_str(&body.len().to_string());
+    reply.push_str("\r\nConnection: close\r\n\r\n");
+    reply.push_str(body);
+    reply
+}
+
+type ReplySpec<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
 async fn serve_usage_and_profile(
     server: &TcpListener,
     expected_token: &str,
     usage_reply: (&str, &str),
     profile_reply: Option<(&str, &str)>,
 ) -> anyhow::Result<Option<tokio::net::TcpStream>> {
+    serve_usage_and_profile_with(
+        server,
+        expected_token,
+        (usage_reply.0, usage_reply.1, &[]),
+        profile_reply.map(|(status, body)| (status, body, &[][..])),
+    )
+    .await
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test HTTP fixture reads raw requests"
+)]
+async fn serve_usage_and_profile_with(
+    server: &TcpListener,
+    expected_token: &str,
+    usage_reply: ReplySpec<'_>,
+    profile_reply: Option<ReplySpec<'_>>,
+) -> anyhow::Result<Option<tokio::net::TcpStream>> {
     let mut saw_usage = false;
     let mut saw_profile = false;
     let mut held_profile = None;
     while !(saw_usage && saw_profile) {
-        let (stream, _) = tokio::time::timeout(Duration::from_secs(8), server.accept()).await??;
+        let (stream, _) = tokio::time::timeout(WATCHDOG, server.accept()).await??;
         let mut stream = BufReader::new(stream);
         let mut request_line = String::new();
         stream.read_line(&mut request_line).await?;
@@ -537,24 +722,20 @@ async fn serve_usage_and_profile(
                 }
             }
         }
-        assert!(authorized, "expected Bearer {expected_token}");
+        assert!(authorized, "expected the synthetic bearer credential");
         assert!(beta_ok, "expected anthropic-beta: oauth-2025-04-20");
 
         if request_line.starts_with("GET /api/oauth/usage HTTP/1.1") {
-            let (status, body) = usage_reply;
-            let reply = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(reply.as_bytes()).await?;
+            let (status, body, headers) = usage_reply;
+            stream
+                .write_all(http_reply(status, headers, body).as_bytes())
+                .await?;
             saw_usage = true;
         } else if request_line.starts_with("GET /api/oauth/profile HTTP/1.1") {
-            if let Some((status, body)) = profile_reply {
-                let reply = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(reply.as_bytes()).await?;
+            if let Some((status, body, headers)) = profile_reply {
+                stream
+                    .write_all(http_reply(status, headers, body).as_bytes())
+                    .await?;
             } else {
                 held_profile = Some(stream.into_inner());
             }
@@ -569,6 +750,11 @@ async fn serve_usage_and_profile(
 #[tokio::test]
 async fn claude_reads_account_with_oauth_token_and_clears_when_token_missing() -> anyhow::Result<()>
 {
+    if rerun_without_claude_login(
+        "sessions::usage::claude_reads_account_with_oauth_token_and_clears_when_token_missing",
+    )? {
+        return Ok(());
+    }
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let tmp = usage_home(&format!(
         "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n",
@@ -611,6 +797,11 @@ async fn claude_reads_account_with_oauth_token_and_clears_when_token_missing() -
 
 #[tokio::test]
 async fn hanging_account_read_does_not_delay_usage_windows() -> anyhow::Result<()> {
+    if rerun_without_claude_login(
+        "sessions::usage::hanging_account_read_does_not_delay_usage_windows",
+    )? {
+        return Ok(());
+    }
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let tmp = usage_home(&format!(
         "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n",
@@ -632,7 +823,7 @@ async fn hanging_account_read_does_not_delay_usage_windows() -> anyhow::Result<(
     )
     .await?;
     let usage = tokio::time::timeout(
-        Duration::from_secs(2),
+        WATCHDOG,
         wait_for_usage(&mut ws, "claude", |entry| {
             entry["status"] == "available" && entry["windows"][0]["used_percent"] == 22.0
         }),
@@ -648,6 +839,11 @@ async fn hanging_account_read_does_not_delay_usage_windows() -> anyhow::Result<(
 
 #[tokio::test]
 async fn failed_account_read_keeps_previous_account_for_same_token() -> anyhow::Result<()> {
+    if rerun_without_claude_login(
+        "sessions::usage::failed_account_read_keeps_previous_account_for_same_token",
+    )? {
+        return Ok(());
+    }
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let tmp = usage_home(&format!(
         "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n",

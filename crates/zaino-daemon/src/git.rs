@@ -7,16 +7,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+use crate::wake::{ExitBackoff, on_cancel};
+
 use crate::programs::{ExternalProgram, ProgramTable};
 
 mod transfer;
-#[cfg(windows)]
-mod windows_job;
 
 #[cfg(test)]
 pub(crate) use transfer::GUARD_EVIDENCE;
@@ -166,19 +167,10 @@ impl ChildGuard {
 
     #[cfg(windows)]
     fn spawn_in_windows_job(cmd: &mut Command) -> std::io::Result<Self> {
-        use std::io;
         use std::os::windows::io::AsRawHandle as _;
 
-        let mut info = win32job::ExtendedLimitInfo::new();
-        info.limit_kill_on_job_close();
-        let job = win32job::Job::create_with_limit_info(&info).map_err(|err| {
-            io::Error::other(format!(
-                "failed to create Windows Job Object: {}",
-                io::Error::from(err)
-            ))
-        })?;
-
-        let (child, job) = windows_job::spawn(cmd, job, |job, child| {
+        let job = crate::windows_job::create_kill_on_close()?;
+        let (child, job) = crate::windows_job::spawn(cmd, job, |job, child| {
             job.assign_process(child.as_raw_handle() as isize)
         })?;
         Ok(Self {
@@ -190,6 +182,18 @@ impl ChildGuard {
 
     pub(crate) fn child_mut(&mut self) -> &mut Child {
         &mut self.child
+    }
+
+    /// Polls the child and disarms the guard once it has been reaped.
+    ///
+    /// After reaping, the child's PID and process group may be reused, so a
+    /// later drop must not signal them.
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let result = self.child.try_wait();
+        if !matches!(result, Ok(None)) {
+            self.disarm();
+        }
+        result
     }
 
     fn disarm(&mut self) {
@@ -364,9 +368,25 @@ impl Default for CaptureLimits<'_> {
     }
 }
 
+/// Why the wait for a Git process woke.
+enum Woke {
+    PipeClosed,
+    Cancelled,
+}
+
+/// Reports the end of a pipe reader, also after a panic.
+struct PipeClosed(mpsc::Sender<Woke>);
+
+impl Drop for PipeClosed {
+    fn drop(&mut self) {
+        drop(self.0.send(Woke::PipeClosed));
+    }
+}
+
 fn capture_pipe(
     pipe: Option<impl Read + Send + 'static>,
     limit: u64,
+    closed: PipeClosed,
 ) -> (
     std::thread::JoinHandle<io::Result<Vec<u8>>>,
     Arc<AtomicBool>,
@@ -374,6 +394,7 @@ fn capture_pipe(
     let exceeded = Arc::new(AtomicBool::new(false));
     let reader_exceeded = Arc::clone(&exceeded);
     let handle = std::thread::spawn(move || {
+        let _closed = closed;
         let Some(pipe) = pipe else {
             return Ok(Vec::new());
         };
@@ -390,6 +411,7 @@ fn capture_pipe(
 /// function returns without joining the readers. This prevents git helper processes
 /// (for example `git-remote-https` or `ssh`) that keep the pipes open from blocking a
 /// timed-out call forever.
+#[expect(clippy::disallowed_methods, reason = "Git process timeout")]
 fn spawn_and_capture(
     mut cmd: Command,
     args_display: String,
@@ -418,10 +440,21 @@ fn spawn_and_capture(
         })
     });
 
-    let (stdout_handle, stdout_exceeded) =
-        capture_pipe(guard.child_mut().stdout.take(), limits.stdout);
-    let (stderr_handle, stderr_exceeded) =
-        capture_pipe(guard.child_mut().stderr.take(), MAX_GIT_STDERR_BYTES);
+    let (wake, woken) = mpsc::channel();
+    let _cancel = cancellation.map(|token| {
+        let wake = wake.clone();
+        on_cancel(token, move || drop(wake.send(Woke::Cancelled)))
+    });
+    let (stdout_handle, stdout_exceeded) = capture_pipe(
+        guard.child_mut().stdout.take(),
+        limits.stdout,
+        PipeClosed(wake.clone()),
+    );
+    let (stderr_handle, stderr_exceeded) = capture_pipe(
+        guard.child_mut().stderr.take(),
+        MAX_GIT_STDERR_BYTES,
+        PipeClosed(wake.clone()),
+    );
 
     let check_output = || {
         for (stream, exceeded, limit) in [
@@ -438,19 +471,22 @@ fn spawn_and_capture(
         }
         Ok(())
     };
+    let mut open_pipes = 2;
+    let mut backoff = ExitBackoff::default();
     let status = loop {
         check_output()?;
-        match guard.child_mut().try_wait() {
-            Ok(Some(status)) if stdout_handle.is_finished() && stderr_handle.is_finished() => {
-                guard.disarm();
-                break status;
-            }
-            Ok(_) => {}
-            Err(source) => {
-                return Err(GitError::Wait {
-                    args: args_display,
-                    source,
-                });
+        // Wait for the pipes before reaping the leader. An unreaped leader
+        // keeps its PID and process group reserved until the group is killed.
+        if open_pipes == 0 {
+            match guard.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(source) => {
+                    return Err(GitError::Wait {
+                        args: args_display,
+                        source,
+                    });
+                }
             }
         }
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -463,7 +499,14 @@ fn spawn_and_capture(
                 timeout_secs: timeout.as_secs(),
             });
         }
-        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        let delay = if open_pipes == 0 {
+            backoff.next_delay().min(remaining)
+        } else {
+            remaining
+        };
+        if matches!(woken.recv_timeout(delay), Ok(Woke::PipeClosed)) {
+            open_pipes -= 1;
+        }
     };
 
     if let Some(handle) = stdin_handle
@@ -599,6 +642,12 @@ where
     let spec = programs.get(ExternalProgram::Git);
     let mut cmd = Command::new(spec.command());
     cmd.args(spec.leading_args());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     for var in GIT_ENV_OVERRIDES_TO_REMOVE {
         cmd.env_remove(var);
     }
@@ -1035,11 +1084,39 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "child guard test deadline")]
+    fn child_guard_disarms_after_reap() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut guard = ChildGuard::spawn(&mut cmd).expect("spawn child");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while guard.try_wait().expect("try_wait child").is_none() {
+            assert!(Instant::now() < deadline, "child did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !guard.armed,
+            "guard stayed armed after the child was reaped"
+        );
+    }
+
+    #[test]
+    fn default_git_timeout_matches_production_value() {
+        assert_eq!(DEFAULT_GIT_TIMEOUT, Duration::from_secs(60));
+    }
+
     #[test]
     fn git_times_out_and_kills_helper_after_leader_exits() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let programs = ProgramTable::default();
         run_git(&programs, Some(tmp.path()), ["init"])?;
+        // Git for Windows can need seconds to start the helper on a busy machine.
+        let timeout = Duration::from_millis(if cfg!(windows) { 8_000 } else { 1_500 });
         let result = run_git_raw(
             &programs,
             Some(tmp.path()),
@@ -1048,7 +1125,7 @@ mod tests {
                 "alias.wait=!(: > helper-started; for i in $(seq 1 200); do if test -f helper-release; then : > helper-escaped; exit; fi; sleep 0.1; done) &",
                 "wait",
             ],
-            Duration::from_secs(8),
+            timeout,
         );
         assert!(
             matches!(result, Err(GitError::Timeout { .. })),
@@ -1056,7 +1133,7 @@ mod tests {
         );
         assert!(tmp.path().join("helper-started").exists());
         std::fs::write(tmp.path().join("helper-release"), b"")?;
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(500));
         assert!(
             !tmp.path().join("helper-escaped").exists(),
             "Git helper survived containment"
@@ -1066,6 +1143,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Git process timeout")]
     fn spawn_and_capture_times_out_when_grandchild_holds_pipes() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
         let pid_file = tmp.path().join("grandchild.pid");

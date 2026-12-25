@@ -544,6 +544,17 @@ pub(crate) fn relative_time(updated_ms: u64, now_ms: u64) -> String {
     }
 }
 
+pub(crate) fn next_relative_change(updated: u64, now: u64) -> Option<std::time::Duration> {
+    let age = now.saturating_sub(updated);
+    let unit = match age {
+        0..3_600_000 => 60_000,
+        3_600_000..86_400_000 => 3_600_000,
+        _ => 86_400_000,
+    };
+    let next = updated.checked_add(age - age % unit)?.checked_add(unit)?;
+    Some(std::time::Duration::from_millis(next - now))
+}
+
 /// Formats the current wall-clock time in Unix milliseconds.
 pub(crate) fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -820,6 +831,33 @@ mod tests {
     }
 
     #[test]
+    fn step_view_stays_for_running_and_finished_turns() {
+        let progress = step(
+            2,
+            vec![
+                entry("Read spec", StepStatus::Done),
+                entry("Add a GPUI test", StepStatus::Current),
+            ],
+        );
+        for state in [SessionStateKind::Running, SessionStateKind::Idle] {
+            let view = ProgressView::from_session(Some(&progress), state);
+            assert!(
+                matches!(&view, ProgressView::Step(step) if step.text == "Add a GPUI test"),
+                "{state:?} kept its Step"
+            );
+        }
+        let finished = SessionProgressView::from_session(
+            Some(&progress),
+            SessionStateKind::Idle,
+            "Review changes",
+            NOW_MS,
+            true,
+        );
+        assert_eq!(finished.sidebar_line().position.as_deref(), Some("2/2"));
+        assert_eq!(finished.sidebar_line().text, "Add a GPUI test");
+    }
+
+    #[test]
     fn plan_with_more_than_twelve_entries_uses_one_bar() {
         let twelve: Vec<_> = (0..MAX_PLAN_SEGMENTS)
             .map(|index| entry(&format!("Step {index}"), StepStatus::Rest))
@@ -884,6 +922,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn step_text_change_crossfades_over_160ms() {
         let t0 = Instant::now();
         let mut fade = StepTextFade::new(false);
@@ -961,6 +1000,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn sidebar_row_height_and_step_text_animate_and_honor_reduce_motion() {
         let t0 = Instant::now();
         let first = SidebarProgressLine {
@@ -1019,6 +1059,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn reduce_motion_disables_step_text_crossfade() {
         let t0 = Instant::now();
         let mut fade = StepTextFade::new(true);

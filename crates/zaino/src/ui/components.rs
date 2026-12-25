@@ -1,9 +1,22 @@
 //! Shared Client controls. Measurements use the window's rem size.
-use crate::theme::{colors, unit};
+use crate::assets::IconName;
+use crate::theme::{ColorToken, colors, unit};
 use crate::{motion::Tween, ui::KeyboardControl as _};
 use gpui::{App, BoxShadow, Pixels, Stateful, StatefulInteractiveElement as _, Window};
 use gpui::{Div, InteractiveElement as _, ParentElement as _, Styled as _, div};
 use std::time::Duration;
+
+/// Paints a registered icon asset with an explicit colour token.
+/// GPUI paints an SVG only when the element has its own colour.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Set the registered path and colour together."
+)]
+pub(crate) fn icon(name: IconName, color: ColorToken) -> gpui::Svg {
+    gpui::svg()
+        .path(name.asset_path())
+        .text_color(color.to_hsla())
+}
 
 /// Shared shadow of the floating surfaces: composer, island, and popovers (`DESIGN.md` §2).
 pub(crate) fn floating_shadow(
@@ -59,7 +72,7 @@ pub(crate) fn presence(
     state.update(cx, |tween, cx| {
         let (progress, active) = transition(tween, shown, now, cx.reduce_motion(), duration);
         if active {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         progress
     })
@@ -89,12 +102,36 @@ pub(crate) struct Dialog {
     pub(crate) id: &'static str,
     pub(crate) width: f32,
     pub(crate) body: Div,
+    /// Runs on a press on the scrim. The body must stop its own presses.
+    pub(crate) on_scrim: Option<ScrimAction>,
 }
+
+const DIALOG_MARGIN: f32 = 12.0;
+pub(crate) type ScrimAction = Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut App)>;
 
 impl gpui::RenderOnce for Dialog {
     fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
+        use gpui::prelude::FluentBuilder as _;
         let progress = entrance(self.id, 200, window, cx);
         let scrim = entrance("dialog-scrim", 140, window, cx);
+        let rem = window.rem_size();
+        let scale = f32::from(unit(1.0).to_pixels(rem));
+        let max_height =
+            (f32::from(window.viewport_size().height) / scale - DIALOG_MARGIN * 2.0).max(200.0);
+        let scroll_name = format!("{}-body", self.id);
+        let body = self
+            .body
+            .id(gpui::ElementId::Name(scroll_name.clone().into()))
+            .w(unit(self.width))
+            .relative()
+            .top(unit(8. * (1. - progress)))
+            .max_h(unit(max_height))
+            .overflow_y_scroll()
+            .rounded(unit(22.))
+            .p(unit(26.))
+            .bg(colors::BG_POPOVER.to_hsla())
+            .border_1()
+            .border_color(colors::BORDER_POPOVER.to_hsla());
         div()
             .id(self.id)
             .absolute()
@@ -103,18 +140,11 @@ impl gpui::RenderOnce for Dialog {
             .items_center()
             .justify_center()
             .occlude()
+            .when_some(self.on_scrim, |scrim, action| {
+                scrim.on_mouse_down(gpui::MouseButton::Left, action)
+            })
             .bg(gpui::black().opacity(0.74 * scrim))
-            .child(
-                self.body
-                    .w(unit(self.width))
-                    .relative()
-                    .top(unit(8. * (1. - progress)))
-                    .rounded(unit(22.))
-                    .p(unit(26.))
-                    .bg(colors::BG_POPOVER.to_hsla())
-                    .border_1()
-                    .border_color(colors::BORDER_POPOVER.to_hsla()),
-            )
+            .child(crate::ui::scrollbar::scrolled(scroll_name, body))
     }
 }
 
@@ -185,7 +215,7 @@ pub(crate) fn switch(id: String, on: bool, window: &mut Window, cx: &mut App) ->
     let progress = slide.update(cx, |slide, cx| {
         let (value, active) = transition(slide, on, now, cx.reduce_motion(), duration);
         if active {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         value
     });
@@ -283,7 +313,7 @@ pub(crate) fn button(
         )
     });
     if active {
-        window.request_animation_frame();
+        crate::ui::next_motion_frame(window);
     }
     let bg = match kind {
         Button::Primary => colors::PRIMARY_BG
@@ -322,6 +352,7 @@ pub(crate) fn chip(
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
 fn hover_reversal_and_reduced_motion_settle_without_a_restart() {
     let now = std::time::Instant::now();
     let mut hover = Tween::settled(0., Duration::from_millis(100), false);
@@ -343,6 +374,7 @@ fn hover_reversal_and_reduced_motion_settle_without_a_restart() {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
 fn settled_controls_never_request_frames_on_the_window_clock() {
     let now = std::time::Instant::now();
     let duration = Duration::from_millis(140);

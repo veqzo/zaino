@@ -7,6 +7,7 @@ mod diff;
 mod harness_kind;
 mod jsonrpc;
 mod lineup;
+mod method_rules;
 mod methods;
 mod progress;
 pub use progress::{
@@ -31,18 +32,26 @@ pub use completion::*;
 pub use diff::*;
 pub use harness_kind::HarnessKind;
 pub use jsonrpc::{
-    DOMAIN_ERROR, INCOMPATIBLE_VERSION, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST,
-    ImportFileErrorData, JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, MAX_FRAME_SIZE_BYTES, METHOD_NOT_FOUND, MatchingWorkspaceRef, NOT_INITIALIZED,
-    PARSE_ERROR, RequestId, SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE, SyncConflictErrorData,
-    SyncRemoteUnreachableErrorData, WorkspaceAddErrorData,
+    ACP_HANDSHAKE_TIMEOUT, CancelRequestParams, DOMAIN_ERROR, Frame, FrameTooLarge,
+    INCOMPATIBLE_VERSION, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, ImportFileErrorData,
+    JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    MAX_FRAME_SIZE_BYTES, METHOD_NOT_FOUND, METHOD_REQUEST_CANCEL, MatchingWorkspaceRef,
+    NOT_INITIALIZED, PARSE_ERROR, ReceiverLimits, RequestId, SESSION_RESUME_TIMEOUT,
+    SESSION_START_TIMEOUT, SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE, SyncConflictErrorData,
+    SyncRemoteUnreachableErrorData, WS_PING_INTERVAL, WS_READ_TIMEOUT, WorkspaceAddErrorData,
+    receiver_limits,
 };
 pub use lineup::{
     LineupActivateParams, LineupAssignmentDto, LineupDto, LineupListResult, METHOD_LINEUP_ACTIVATE,
     METHOD_LINEUP_LIST, NOTIFY_LINEUP_CHANGED,
 };
+pub use method_rules::{
+    HARNESS_CLIENT_HEADROOM, METHOD_RULES, MethodRule, QUICK_CLIENT_TIMEOUT, RTK_INSTALL_TIMEOUT,
+    RepeatRule, SCRIPT_CLIENT_HEADROOM, TimeLimitClass, WORKSPACE_SCRIPT_TIMEOUT, daemon_timeout,
+    method_rule, timeout_message,
+};
 pub use methods::{
-    ClientCapabilities, ConfigAdoptParams, ConfigAdoptResult, ConfigApproveParams,
+    ApprovalKind, ClientCapabilities, ConfigAdoptParams, ConfigAdoptResult, ConfigApproveParams,
     ConfigApproveResult, ConfigCategoryKind, ConfigChangedNotification, ConfigImportFileParams,
     ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
     ConfigRegenerateParams, ConfigRegenerateResult, DaemonCapabilities, DaemonRestartResult,
@@ -65,7 +74,7 @@ pub use methods::{
     PackagesAddResult, PackagesChangedNotification, PackagesCheckUpdatesResult,
     PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams,
     PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult, PendingApproval,
-    PermissionDecision, PermissionOptionDto, SessionArchiveParams, SessionArchiveResult,
+    PermissionDecision, PermissionOptionDto, PromptId, SessionArchiveParams, SessionArchiveResult,
     SessionCancelParams, SessionCancelResult, SessionCreateParams, SessionCreateResult, SessionDto,
     SessionEffectiveConfig, SessionEventEnvelope, SessionEventKind, SessionGetParams,
     SessionGetResult, SessionListParams, SessionListResult, SessionPermissionParams,
@@ -76,7 +85,7 @@ pub use methods::{
     SyncStatusChangedNotification, SyncStatusResult, TokenEstimateDto, UpstreamStatusDto,
     WorkspaceAddParams, WorkspaceAddResult, WorkspaceDto, WorkspaceListResult,
 };
-pub use text::{escape_terminal_text, progress_text};
+pub use text::{escape_terminal_text, permission_text, progress_text};
 
 /// Current integer wire protocol version negotiated during `initialize`.
 pub const PROTOCOL_VERSION: u32 = 3;
@@ -203,7 +212,8 @@ pub use usage::{
 };
 pub use worktree::{
     METHOD_WORKSPACE_ARCHIVE, METHOD_WORKSPACE_CANCEL_OPERATION, METHOD_WORKSPACE_CREATE_WORKTREE,
-    METHOD_WORKSPACE_RUN_SCRIPT, NOTIFY_SCRIPT_OUTPUT, NOTIFY_WORKSPACE_CHANGED, ScriptOutputEvent,
-    ScriptOutputNotification, WorkspaceArchiveParams, WorkspaceChangedNotification,
-    WorkspaceCreateWorktreeParams, WorkspaceOperation, WorkspaceRunScriptParams, WorkspaceScript,
+    METHOD_WORKSPACE_RUN_SCRIPT, NOTIFY_LISTS_CHANGED, NOTIFY_SCRIPT_OUTPUT,
+    NOTIFY_WORKSPACE_CHANGED, ScriptOutputEvent, ScriptOutputNotification, WorkspaceArchiveParams,
+    WorkspaceChangedNotification, WorkspaceCreateWorktreeParams, WorkspaceOperation,
+    WorkspaceRunScriptParams, WorkspaceScript,
 };

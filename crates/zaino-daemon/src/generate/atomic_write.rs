@@ -1,9 +1,13 @@
-//! Atomic filesystem writes that preserve Unix permissions and symlink destinations.
+//! Daemon adapter for the shared atomic file replacement helper.
 
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::time::Duration;
 
-use zaino_harness::FilePermissions;
+use zaino_config::{
+    FilePermissions, RetryClock, write_bytes_atomic as write_atomic,
+    write_bytes_atomic_nofollow as write_atomic_nofollow,
+    write_bytes_atomic_replacing as write_atomic_replacing,
+};
 
 use super::GenerateError;
 
@@ -20,22 +24,12 @@ pub(super) fn write_native_atomic(
     })
 }
 
-fn resolve_atomic_write_target(path: &Path) -> std::io::Result<PathBuf> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path),
-        Ok(_) => Ok(path.to_path_buf()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(path.to_path_buf()),
-        Err(err) => Err(err),
-    }
-}
-
 pub(crate) fn write_bytes_atomic(
     path: &Path,
     contents: &[u8],
     permissions: FilePermissions,
 ) -> std::io::Result<()> {
-    let target = resolve_atomic_write_target(path)?;
-    write_bytes_atomic_inner(&target, contents, permissions)
+    write_atomic(path, contents, permissions, &SystemClock)
 }
 
 /// Atomically writes `contents` to `path` without following symlinks at the destination.
@@ -44,136 +38,37 @@ pub(crate) fn write_bytes_atomic_nofollow(
     contents: &[u8],
     permissions: FilePermissions,
 ) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("refusing to write through symlink `{}`", path.display()),
-            ));
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
-    write_bytes_atomic_inner(path, contents, permissions)
+    write_atomic_nofollow(path, contents, permissions, &SystemClock)
 }
 
-fn write_bytes_atomic_inner(
-    target: &Path,
+/// Atomically writes `contents` to `path`, replacing a symbolic link at `path` itself.
+pub(crate) fn write_bytes_atomic_replacing(
+    path: &Path,
     contents: &[u8],
     permissions: FilePermissions,
 ) -> std::io::Result<()> {
-    use std::io::Write as _;
-
-    let parent = match target.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        Some(_) => Path::new("."),
-        None => {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "target path has no parent directory",
-            ));
-        }
-    };
-
-    #[cfg(unix)]
-    let (create_mode, preserve_mode) = {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let existing_mode = match std::fs::symlink_metadata(target) {
-            Ok(meta) => Some(meta.permissions().mode() & 0o777),
-            Err(err) if err.kind() == ErrorKind::NotFound => None,
-            Err(err) => return Err(err),
-        };
-        match (permissions, existing_mode) {
-            (FilePermissions::UserOnly, _) => (0o600, None),
-            // Keep temp file 0600 while writing, then restore existing mode via fchmod before rename.
-            (FilePermissions::Default, Some(mode)) => (0o600, Some(mode)),
-            (FilePermissions::Default, None) => (0o666, None),
-        }
-    };
-
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".zaino-tmp-");
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        builder.permissions(std::fs::Permissions::from_mode(create_mode));
-    }
-    #[cfg(windows)]
-    if permissions == FilePermissions::UserOnly {
-        return write_windows_user_only(&builder, parent, target, contents);
-    }
-    #[cfg(not(any(unix, windows)))]
-    let _ = permissions;
-    let mut tmp = builder.tempfile_in(parent)?;
-    tmp.as_file_mut().write_all(contents)?;
-    tmp.as_file().sync_all()?;
-    #[cfg(unix)]
-    if let Some(mode) = preserve_mode {
-        use std::os::unix::fs::PermissionsExt as _;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(mode))?;
-    }
-    tmp.persist(target).map_err(|err| err.error)?;
-    Ok(())
+    write_atomic_replacing(path, contents, permissions, &SystemClock)
 }
 
-/// Creates the staging file for a user-only Windows write.
-///
-/// `share_mode(0)` denies read, write and delete access to every other handle
-/// while the file still inherits the parent DACL. Windows only checks access
-/// when a handle is opened, so a handle opened in the gap before the ACL is
-/// restricted would keep read access to the secret bytes written afterwards.
-/// The handle still permits `WRITE_DAC` and `READ_CONTROL`, which the `icacls`
-/// step needs.
-#[cfg(windows)]
-fn create_exclusive_staging_file(
-    builder: &tempfile::Builder,
-    parent: &Path,
-) -> std::io::Result<tempfile::NamedTempFile> {
-    use std::os::windows::fs::OpenOptionsExt as _;
+struct SystemClock;
 
-    builder.make_in(parent, |path| {
-        std::fs::OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(path)
-    })
+impl RetryClock for SystemClock {
+    fn sleep(&self, duration: Duration) {
+        sleep_without_blocking_async_worker(duration);
+    }
 }
 
-#[cfg(windows)]
-fn write_windows_user_only(
-    builder: &tempfile::Builder,
-    parent: &Path,
-    target: &Path,
-    contents: &[u8],
-) -> std::io::Result<()> {
-    use std::io::Write as _;
+/// Sleeps for `duration`. On the Daemon's multi-thread runtime, hands the worker's
+/// tasks to another thread before blocking, so retries do not stall async work.
+fn sleep_without_blocking_async_worker(duration: Duration) {
+    use tokio::runtime::{Handle, RuntimeFlavor};
 
-    let tmp = create_exclusive_staging_file(builder, parent)?;
-    if let Err(error) = restrict_windows_acl(tmp.path()) {
-        // The exclusive handle blocks deletion, so close it before cleanup.
-        if let Err(cleanup_error) = tmp.into_temp_path().close() {
-            tracing::debug!(%cleanup_error, "failed to remove Windows staging file");
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| std::thread::sleep(duration));
         }
-        return Err(error);
+        _ => std::thread::sleep(duration),
     }
-    // The user-only ACL now protects the file. Close the exclusive handle and
-    // reopen with delete sharing so the final rename can replace the target.
-    let temp_path = tmp.into_temp_path();
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&temp_path)?;
-    file.write_all(contents)?;
-    file.sync_all()?;
-    drop(file);
-    temp_path.persist(target).map_err(|err| err.error)?;
-    Ok(())
 }
 
 #[cfg(all(windows, feature = "test-support"))]
@@ -181,103 +76,61 @@ pub(crate) fn probe_windows_staging_file<F>(parent: &Path, probe: F) -> std::io:
 where
     F: FnOnce(&Path),
 {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".zaino-tmp-");
-    let tmp = create_exclusive_staging_file(&builder, parent)?;
-    probe(tmp.path());
-    tmp.into_temp_path().close()
+    zaino_config::probe_windows_staging_file(parent, probe)
 }
 
-#[cfg(windows)]
-fn restrict_windows_acl(path: &Path) -> std::io::Result<()> {
-    use std::sync::OnceLock;
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
-    static USER_GRANT: OnceLock<String> = OnceLock::new();
-    if USER_GRANT.get().is_none() {
-        let output = run_windows_acl_tool("whoami.exe", ["/user", "/fo", "csv", "/nh"])?;
-        // The last field is the SID. The account name may contain non-UTF-8 bytes.
-        let sid = output
-            .rsplit(|byte| *byte == b',')
-            .next()
-            .unwrap_or_default();
-        let sid = std::str::from_utf8(sid).map_err(std::io::Error::other)?;
-        let sid = sid.trim().trim_matches('"');
-        let valid = sid.strip_prefix("S-1-").is_some_and(|suffix| {
-            suffix.split('-').all(|segment| {
-                !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit())
-            })
+    use zaino_config::RetryClock as _;
+
+    use super::{SystemClock, sleep_without_blocking_async_worker};
+
+    #[test]
+    fn replace_wait_does_not_block_async_worker() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_in_task = Arc::clone(&finished);
+        let overlapped = runtime.block_on(async move {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                if started_tx.send(()).is_err() {
+                    return;
+                }
+                let clock = SystemClock;
+                clock.sleep(Duration::from_millis(300));
+                finished_in_task.store(true, Ordering::Release);
+            });
+            started_rx.await.expect("waiter signals start");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let overlapped = !finished.load(Ordering::Acquire);
+            task.await.expect("wait task finishes");
+            overlapped
         });
-        if !valid {
-            return Err(std::io::Error::other(
-                "could not identify the Windows user SID",
-            ));
-        }
-        let _already_initialized = USER_GRANT.set(format!("*{sid}:F"));
+        assert!(overlapped, "the retry wait must let other async tasks run");
     }
-    let grant = USER_GRANT
-        .get()
-        .ok_or_else(|| std::io::Error::other("missing Windows user SID"))?;
 
-    // Apply permissions while the staging file is empty. Reset clears any explicit
-    // entries from the default process DACL. Then remove all inherited ACEs.
-    run_windows_acl_tool(
-        "icacls.exe",
-        [path.as_os_str(), "/reset".as_ref(), "/q".as_ref()],
-    )?;
-    run_windows_acl_tool(
-        "icacls.exe",
-        [
-            path.as_os_str(),
-            "/grant:r".as_ref(),
-            grant.as_ref(),
-            "/inheritance:r".as_ref(),
-            "/q".as_ref(),
-        ],
-    )?;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn run_windows_acl_tool(
-    program: &str,
-    args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
-) -> std::io::Result<Vec<u8>> {
-    use std::os::windows::process::CommandExt as _;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let root = std::env::var_os("SystemRoot")
-        .ok_or_else(|| std::io::Error::other("missing SystemRoot"))?;
-    let executable = PathBuf::from(root).join("System32").join(program);
-    let mut child = Command::new(executable)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let error = loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(child.wait_with_output()?.stdout),
-            Ok(Some(status)) => {
-                return Err(std::io::Error::other(format!(
-                    "{program} failed ({status})"
-                )));
-            }
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-            Ok(None) => {
-                break std::io::Error::new(ErrorKind::TimedOut, format!("{program} timed out"));
-            }
-            Err(error) => break error,
-        }
-    };
-    if let Err(kill_error) = child.kill() {
-        tracing::debug!(%kill_error, program, "failed to stop Windows ACL tool");
+    #[test]
+    fn replace_wait_runs_on_the_blocking_pool() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        runtime
+            .block_on(async {
+                tokio::task::spawn_blocking(|| {
+                    sleep_without_blocking_async_worker(Duration::ZERO);
+                })
+                .await
+            })
+            .expect("blocking wait must not panic");
     }
-    if let Err(wait_error) = child.wait() {
-        tracing::debug!(%wait_error, program, "failed to reap Windows ACL tool");
-    }
-    Err(error)
 }

@@ -12,17 +12,122 @@ a loopback WebSocket and checks the Daemon proof before forwarding results.
 The Client never needs the remote token. Reconnect and quit stop and wait
 for the SSH child. Neither operation shuts down the remote Daemon.
 
+## Request order
+
+The requests of one connection run at the same time. A change keeps its
+arrival order with the other changes of the same thing: the Store, the
+Workspaces, the RTK install or one Session. A read of that thing waits for
+the earlier changes. `session.create` waits for earlier Store and Workspace
+changes, and nothing waits for it. `daemon.shutdown` and `daemon.restart`
+wait for all earlier changes except a Session start.
+`workspace.cancel_operation` waits for nothing. The table is in
+[order.rs](crates/zaino-daemon/src/server/order.rs). A new method that
+changes something needs a row there. The Store mutation lock still orders
+changes between connections.
+
+Notifications wait while a running request can emit its own, so a response
+goes out before the notifications that the request causes. A Session start
+counts from the moment it publishes the Session. A connection holds at most
+65 open requests.
+
+The Daemon ends `session.create` after `SESSION_START_TIMEOUT`, and the
+Client waits longer. On its own timeout the Client sends `request.cancel`.
+A cancel, a disconnect or a failed start stops the Harness and removes the
+`sess-N` directory. A cancel that arrives after the Session was published
+keeps the Session.
+
+## List changes
+
+A Daemon with the `list_notifications` capability sends `lists.changed` after
+each change of `workspace.list` or `session.list`. It sends it only to a Client
+that declares the same capability. A change of only `latest_seq` or
+`updated_at_ms` is not announced, because each event carries both. A
+connection that missed notifications gets one `lists.changed`.
+
+The Client reads both lists after a connection, after an announcement and after
+it missed notifications itself. It asks an older Daemon every two seconds. The
+same tick keeps the diff of the shown Workspace current for both.
+
+A branch switch outside the Daemon arrives through
+[head_watcher.rs](crates/zaino-daemon/src/server/head_watcher.rs). On Linux and
+macOS it watches the `HEAD` of each registered checkout. The Daemon then records
+the new branch in `workspaces.json`.
+
+Windows does not rename a folder while a handle inside it is open. There the
+Daemon keeps no watch in a checkout. It reads each `HEAD` every two seconds
+while a Client is connected. Path completion also adds no watch there and
+rebuilds its index after two seconds.
+
+A Workspace whose folder is renamed, moved or deleted, or holds another
+repository, is `missing` in the list. The flag is not persisted. The `HEAD` watch
+cannot see a rename of the folder or of one of its parents. So the same file
+checks each folder while a Client is connected, at once for a new Client and then
+every four seconds (two on Windows). It starts Git only when the folder or its
+`.git` entry changed, or when the folder is missing. Without a Client there is no
+timer. A new Session and a new prompt check the folder before a Harness starts.
+
 ## Crate Map and Dependency Direction
 
 | Crate | Workspace dependencies | Responsibility |
 | --- | --- | --- |
 | `zaino-protocol` | None | Shared wire types and handshake |
-| `zaino-config` | None | Synchronous Store domain and data formats |
+| `zaino-config` | None | Synchronous Store domain, data formats, and atomic file replacement |
 | `zaino-harness` | `zaino-config` | Synchronous native Harness adapters |
 | `zaino-daemon` | `zaino-protocol`, `zaino-config`, `zaino-harness` | Store and native I/O, CLI, and WebSocket server |
-| `zaino` | `zaino-protocol` | Native GPUI Client for Windows and macOS. Uses official `gpui` and `gpui_platform`, pinned to `=0.3.0` |
+| `zaino` | `zaino-protocol`, `zaino-config` | Native GPUI Client for Windows, macOS and Linux. Uses official `gpui` and `gpui_platform`, pinned to [one Git commit](#gpui-source) |
 
-The Client accesses the Store through the Daemon's wire API. The synchronous core computes plans without an async runtime or process globals. The Daemon owns filesystem writes and subprocesses. Async concurrency stays at the Daemon and Client edges. [Tidy](crates/zaino-daemon/tests/integration/tidy.rs) checks the manifest dependencies.
+The Client accesses the Store through the Daemon's wire API. The synchronous core computes plans without an async runtime or process globals. The Daemon owns filesystem writes and subprocesses. Async concurrency stays at the Daemon and Client edges. File replacement goes through the atomic helper in `zaino-config`; the Client and Daemon supply the retry clock, so a Windows retry wait does not block an async worker. Directory and link moves keep a reasoned `#[expect]` for the raw rename. [Tidy](crates/zaino-daemon/tests/tidy.rs) checks the manifest dependencies.
+
+### GPUI source
+
+The Client takes `gpui`, `gpui_platform` and the test renderer `gpui_renderer_wgpu` from [zed-industries/gpui](https://github.com/zed-industries/gpui) at commit `c267f389bcaee615f712d2dfcd9c6154471852d7`.
+
+- **Reason:** 0.3.0 wakes each window on Windows at every display refresh. The fix for that (upstream #757, frames on demand) and frame records for nested cached views (#648) have no common release.
+- **Allowed sources:** `deny.toml` accepts this repository and its own Git dependencies `Veykril/async-task`, `zed-industries/font-kit` and `zed-industries/xim-rs`. Tidy checks each commit in `Cargo.lock`.
+- **Way back:** when a crates.io release contains #757 and #648, pin that exact version, remove the Git entries from `deny.toml` and remove the Git constants and their test from Tidy.
+
+## Client views and models
+
+The shell (`ui/shell.rs`) places the areas of the window. Each area is a
+cached GPUI view, so it renders only when it changes:
+
+| View | Source of its state |
+| --- | --- |
+| Sidebar | `SidebarModel`, Workspaces and usage models |
+| Settings, Agent config, Effective config | Its own page view |
+| Skill packages page and its dialog | `SkillPackagesPage`, which owns the package model and the dialog focus |
+| Command palette | Its own view; it lists Sessions from the Workspaces model |
+| Context menu, Ticket pin dialog, toast | Its own view |
+| Lineups, usage, usage notice, right panel, sync popover, Ticket details | A model that the shell publishes for that view |
+| Offline bar | The Daemon list, which reads each connection model |
+| Tab bar, messages, composer, Session island | The shell |
+
+A view that observes a model never observes or reads the shell. It keeps a weak
+handle to the shell only to send actions. A click listener that makes the shell
+change the same view updates the shell through that handle, not through
+`cx.listener`, which would hold the view.
+
+The Session timelines, their event subscriptions and the drafts are in the shell.
+The tab bar, messages, composer and island read them there. Moving them needs a
+decision on the owner of the Session streams (#309).
+
+The shared models (`model/shared.rs`) hold the connection, Workspaces and
+Sessions, usage, Lineups, the sync badge and the Client settings. The owner
+publishes a model at the end of its update. A model notifies only when its
+value changed. `RelativeClock` has one timer for the next visible time label.
+
+A page view that talks to the Daemon gets the Client from the shell, and tells
+the shell about toasts and navigation with events. A cached view that measures
+an animation slot ages that slot itself.
+
+Animated views draw at the window root in the measured slot
+(`ui/animation_slot.rs`), so a frame renders only that view.
+
+`clippy.toml` rejects a redraw of the whole window, `Animation::repeat` and
+`request_animation_frame`. Motion that ends calls `ui::next_motion_frame`. A UI
+scale change is the one redraw of the whole window. Each other exception has
+its reason at the call. The redraw budget tests require no render and no frame
+on each page while nothing changes.
 
 ## Key Seams
 
@@ -39,8 +144,75 @@ The two traits serve crate-level boundaries. Local traits can isolate a concrete
    A Skill package cache accepts up to 256 MiB of Git object files, including pack indexes. Git receives a self-contained pack through its smart transport. The receiver reserves space for the index from the pack header and passes the remaining input limit to `git index-pack`. A temporary Git keep marker can use up to 1 KiB during a transfer. Fetch stages metadata and hard-links existing immutable objects on the cache volume. The daemon checks the staged object size before publishing it. Refusal, cancellation and transfer failure discard the staged repository. A failed fetch keeps the previous cache and refs. If a cache swap is interrupted, the next sync restores the previous Git directory from its backup before fetching. The cache uses full-history requests with the `noop` negotiator to avoid appending bases to thin packs. Dumb HTTP transfers are refused because they bypass `index-pack`.
 2. **Explicit Machine identity:** `ZAINO_MACHINE` overrides persisted local settings. Commands requiring Machine identity (`generate`, `sync`) fail clearly when no Machine name is configured.
 3. **Secret and transport safety:** Never commit `.env` files or log secret values. Substituted native files and Daemon auth tokens use user-only permissions (`0600` on Unix). `zaino-daemon serve` binds to `127.0.0.1` by default and validates `Host`, `Origin`, and auth tokens on every upgrade.
-4. **Subprocess and UI-thread discipline:** External commands (`git`, probes, hooks) use explicit argument lists with timeouts and cleanup on drop. An auto-started Daemon dies with the Client: a kill-on-close Windows Job Object, or on Unix a standard-input pipe that the Daemon watches for EOF. GPUI UI threads never run blocking I/O, filesystem walks, subprocess calls, or Markdown/YAML parsing.
-5. **Headless Linux builds:** While the Linux GPUI Client is deferred, GPUI dependencies require desktop XCB/XKB system libraries on Linux; headless VPS builds target the Daemon crates via `cargo lint-daemon`.
+4. **Subprocess and UI-thread discipline:** External commands (`git`, probes, hooks) use explicit argument lists with timeouts and cleanup on drop. On Windows, `git` and Harness subprocesses join a kill-on-close Job Object before they run, so Archive and Daemon death stop their descendants. An auto-started Daemon dies with the Client: a kill-on-close Windows Job Object, or on Unix a standard-input pipe that the Daemon watches for EOF. GPUI UI threads never run blocking I/O, filesystem walks, subprocess calls, or Markdown/YAML parsing.
+5. **Linux builds:** The Client enables the `wayland` and `x11` features of `gpui_platform`. Without them GPUI runs headless, so Tidy checks the resolved features. The Client needs [system libraries](README.md#build-the-linux-client). Headless VPS builds target the Daemon crates via `cargo lint-daemon`.
+
+## Session history
+
+The Daemon reads only `meta.json` at startup. It does not keep events in
+memory. It accepts connections before that metadata load ends: `initialize`
+and reads that do not use Sessions answer at once, and Session requests wait
+for the load, so no list is incomplete and a new Session number cannot repeat
+a loaded one. The load opens each `meta.json` directly and reads a bounded
+number of files at the same time. Each operation that needs the history reads `events.jsonl` again:
+`session.subscribe`, a prompt without a Ticket binding, result delivery to a
+parent and the MCP Session snapshot. `session.subscribe` returns events in
+pages that each fit within `MAX_FRAME_SIZE_BYTES`, setting `has_more` when more
+events follow; the Client reads pages in order using `after_seq`. A single event
+larger than the frame limit is shortened for the wire with a visible
+`[truncated]` mark while `events.jsonl` keeps the full event. Every outbound
+WebSocket text frame in the Daemon and the Client is a `zaino_protocol::Frame`
+that only [`Frame::encode`](crates/zaino-protocol/src/jsonrpc.rs) constructs
+after the encoded JSON size check; each crate converts a `Frame` to its socket
+type in one place. Every WebSocket receiver takes its socket limits from one
+function in `zaino-protocol`. An oversized reply for any other method returns a
+JSON-RPC error naming the method and size and keeps the connection open.
+
+The first read of a log brings the metadata up to date: the latest sequence,
+the Step and a selection that a crash left out. Startup reads a log at once
+only when the metadata says that a turn was open. `session.list` and
+`session.get` read the log of an open Session once, to show its Step.
+
+A damaged log affects only its Session. The Session shows the state `error`
+with the line number, sends no events and refuses a prompt. The Daemon does
+not write to the file. Archive still works and changes only `meta.json`. The
+next open reads the file again, so a repaired log needs no restart. A result
+for or from that Session stays pending. A torn last line is not damage. The
+next append cuts it off.
+
+Damaged Session metadata (`meta.json`) also affects only its Session. The
+Daemon starts, keeps the other Sessions, and shows the damaged Session with
+the state `error` and the path of its file. It does not change or delete the
+file, and the Session ID stays reserved so a new Session does not reuse it.
+A read error has the same result as a parse error. A damaged `workspaces.json`
+still stops the start, with an error that names the file and the next step,
+because an empty list would lose the user's data.
+
+On Linux with glibc, `serve` runs its own program again with
+`MALLOC_ARENA_MAX=1`, so the memory of a long history goes back to the OS
+([arena.rs](crates/zaino-daemon/src/arena.rs)). Harnesses and Workspace
+scripts do not get this variable.
+
+## Session writes
+
+`events.jsonl` stays open while the Session is live. Harness updates that are
+ready together form one batch. The Daemon appends the batch with one write,
+then writes `meta.json` if needed, and only then notifies the Clients. So a
+killed Daemon keeps each event that a Client received. A power loss can lose
+the events of the open turn, because the log is synced only at the end of a
+turn and before a normal stop.
+
+`meta.json` is written on each state change, and when a value changes that the
+log cannot restore. Chunks change only the latest sequence and the update
+time. A read of the log restores both, so the file can be behind the log after
+a crash.
+
+A failed append removes its partial bytes. The events stay in memory, the
+Clients still get them and a replay includes them. The next append writes
+them. If the Daemon stops before an append succeeds, they are lost.
+
+Each notification is serialized once for all Clients
+([notify.rs](crates/zaino-daemon/src/notify.rs)).
 
 ## Usage limits
 
@@ -52,11 +224,19 @@ already in flight keeps the newer turn error. A cancelled manual refresh
 reaps the usage process and keeps the previous observation.
 
 Claude Code polls every five minutes with `CLAUDE_CODE_OAUTH_TOKEN` from the
-Daemon environment or its local secret configuration. `[usage.claude]` in the
+Daemon environment or its local secret configuration. It polls only while a
+Client is connected or a turn runs. A new Client or turn starts a read at once
+when the last one is older than the interval. `[usage.claude]` in the
 Daemon's `daemon.toml` can set `base_url` and `poll_interval_seconds`. The
 Daemon adds `/api/oauth/usage` to the base URL. Custom URLs require HTTPS or a
 literal loopback HTTP address. The reader does not follow redirects or use a
-proxy.
+proxy. After a 429 from either endpoint, neither the usage nor the account
+endpoint is called again before the wait ends. `Retry-After` is honored as seconds or an HTTP date and
+capped at one hour. Without the header, consecutive 429 waits grow from 5 to
+15, 30 and 60 minutes. A new Client connection or a refreshed token does not
+end this wait. After two consecutive 401 or 403 replies for one token,
+automatic reads stop until the token changes. A failed read clears the
+windows. Logs and errors do not contain the token or the reply body.
 
 Each Claude Code poll also reads the account email from
 `/api/oauth/profile`, with the same token, base URL and URL guard as the usage
@@ -70,7 +250,17 @@ table and does not schedule agy reads.
 
 ## Shared Harness logins
 
-A Session config dir shares the main Harness login and never owns a copy (ADR 0003). When an adapter plans a credential link, the Daemon installs a symlink to the main login file and runs a credential relay while the Session process runs (`session/credential_relay.rs`). If the Harness replaces the link with a private file on refresh, the relay publishes it to the main file only when the main file is unchanged since the link was aligned, then restores the link. A changed main file, an invalid copy or an unknown baseline after restart drops the copy. After a changed main file that Session never publishes again. The relay refuses symlinked directories inside the Session. The relay stops with one final pass on process exit, archive and shutdown. Daemon start aligns the links of idle Sessions. The adapter supplies only the link paths and a format check, so the Daemon names no Harness. Today only agy on Linux plans a link; Windows and macOS share the OS keyring.
+A Session config dir shares the main Harness login and never owns a copy (ADR 0003). When an adapter plans a credential link, the Daemon installs a symlink to the main login file and runs a credential relay while the Session process runs (`session/credential_relay.rs`). The relay
+watches the link's directories, and the shared file's directory while a link has
+no baseline. It polls only after a failed pass or while a needed watch is
+missing. If the Harness replaces the link with a private file on refresh, the relay publishes it to the main file only when the main file is unchanged since the link was aligned, then restores the link. A changed main file, an invalid copy or an unknown baseline after restart drops the copy. After a changed main file that Session never publishes again. The relay refuses symlinked directories inside the Session. The relay stops with one final pass on process exit, archive and shutdown. Daemon start aligns the links of idle Sessions. The adapter supplies only the link paths and a format check, so the Daemon names no Harness. Today only agy on Linux plans a link; Windows and macOS share the OS keyring.
+
+## Waits and threads
+
+An idle Daemon has no periodic timer. A wait ends on an event: a filesystem
+change, a closed pipe, a cancel or a time limit (`wake.rs`). A poll that stays
+has a comment with its reason. The Tokio runtime has two worker threads, and
+blocking work runs on its blocking pool.
 
 ## Managed Workspaces
 
@@ -95,13 +285,25 @@ after ten minutes. `script.output` reports output and the terminal result.
 `workspace.cancel_operation` stops a running script and leaves its checkout
 and any files it already wrote in place.
 
+`workspace.archive` removes a managed checkout in steps that a later call can
+continue after an error or a stop of the Daemon. It adds the Workspace to
+`removing_worktrees` in `workspaces.json`, renames `<slot>/checkout` to
+`<slot>/removing`, removes the Git entry and then deletes the files. Windows
+refuses the rename while a file in the folder is open, so nothing is deleted
+then. While Git still lists the worktree, a later call renames it back and
+applies every check again. A checkout without `.git` is deleted only after the
+user confirms it, when it is in a Daemon slot, no part of its path is a link and
+Git lists no other worktree in it.
+
 Worktree archive checks for uncommitted changes before stopping Sessions. A
 refusal or cancellation before Session archival leaves the checkout, registry,
 and Sessions unchanged. Once Session archival begins, the Daemon finishes the
 operation even if the caller disconnects. It keeps Session history and the Git
 branch. A Git removal error leaves the registry entry for a retry, with the
 Sessions already archived. If Git removal succeeds and the registry write
-fails, a retry completes registry cleanup without the checkout.
+fails, a retry completes registry cleanup without the checkout. `workspace.list`
+marks Daemon-managed worktrees with `managed_worktree` so the Client offers
+archive only for those Workspaces.
 
 ## Orchestration MCP
 

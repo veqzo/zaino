@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use serde_json::Value;
-use tokio::sync::Mutex;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zaino_protocol::{
     JsonRpcError, JsonRpcNotification, NOTIFY_SCRIPT_OUTPUT, NOTIFY_WORKSPACE_CHANGED,
@@ -126,7 +126,23 @@ impl WorkspaceJobs {
         self.tracker.wait().await;
     }
 
-    async fn start<F: Future<Output = ()> + Send + 'static>(
+    fn tokens(&self) -> MutexGuard<'_, HashMap<String, CancellationToken>> {
+        self.tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Registers a token until the returned guard is dropped.
+    pub(crate) fn register_token(
+        &self,
+        id: String,
+        token: CancellationToken,
+    ) -> TokenRegistration<'_> {
+        self.tokens().insert(id.clone(), token);
+        TokenRegistration { jobs: self, id }
+    }
+
+    fn start<F: Future<Output = ()> + Send + 'static>(
         state: &ServerState,
         run: impl FnOnce(String, CancellationToken) -> F,
     ) -> Result<Value, JsonRpcError> {
@@ -137,18 +153,30 @@ impl WorkspaceJobs {
             operation_id: id.clone(),
         })?;
         let token = state.shutdown.child_token();
-        jobs.tokens.lock().await.insert(id.clone(), token.clone());
+        jobs.tokens().insert(id.clone(), token.clone());
         let job = run(id.clone(), token);
         let cleanup = jobs.clone();
         jobs.tracker.spawn(async move {
             job.await;
-            cleanup.tokens.lock().await.remove(&id);
+            cleanup.tokens().remove(&id);
         });
         Ok(receipt)
     }
 }
 
-pub(super) async fn create_worktree(
+/// Keeps a cancel token registered until the operation future is dropped or finishes.
+pub(crate) struct TokenRegistration<'a> {
+    jobs: &'a WorkspaceJobs,
+    id: String,
+}
+
+impl Drop for TokenRegistration<'_> {
+    fn drop(&mut self) {
+        self.jobs.tokens().remove(&self.id);
+    }
+}
+
+pub(super) fn create_worktree(
     state: &ServerState,
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
@@ -194,7 +222,6 @@ pub(super) async fn create_worktree(
                 .await;
         }
     })
-    .await
 }
 
 pub(super) async fn archive(
@@ -305,15 +332,14 @@ pub(super) async fn check_script(
         let _lifecycle = lifecycle;
         run_workspace_script(owned, id, workspace, WorkspaceScript::Check, cancel).await;
     })
-    .await
 }
 
-pub(super) async fn cancel_operation(
+pub(super) fn cancel_operation(
     state: &ServerState,
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let operation: WorkspaceOperation = parse_required_params(params)?;
-    let tokens = state.workspace_jobs.tokens.lock().await;
+    let tokens = state.workspace_jobs.tokens();
     let token = tokens
         .get(&operation.operation_id)
         .ok_or_else(|| JsonRpcError::domain_error("Workspace operation is no longer running"))?;

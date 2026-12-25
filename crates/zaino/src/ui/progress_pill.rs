@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use gpui::{
     AnyElement, Div, InteractiveElement as _, IntoElement as _, Length, ParentElement as _,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use zaino_protocol::StepStatus;
 
@@ -15,7 +15,7 @@ use crate::model::progress::{
     TicketPartView,
 };
 use crate::theme::{ColorToken, colors, unit};
-use crate::ui::sync_row::sync_tooltip;
+use crate::ui::relative_clock::TicketTime;
 
 /// Segment width in the pill (`DESIGN.md` §16.3).
 const SEGMENT_WIDTH: f32 = 6.0;
@@ -74,6 +74,7 @@ impl ProgressPillState {
 pub(crate) fn render_progress_pill(
     progress: &SessionProgressView,
     state: &ProgressPillState,
+    time: &TicketTime,
     fonts: &FontFamilies,
     now: Instant,
     window: &Window,
@@ -82,11 +83,11 @@ pub(crate) fn render_progress_pill(
         .debug_selector(|| "session-progress-pill".into())
         .flex_1()
         .min_w(unit(0.0));
-    pill = pill.children(render_ticket_part(&progress.ticket, fonts));
+    pill = pill.children(render_ticket_part(&progress.ticket, fonts, time));
     match &progress.step {
         ProgressView::Step(step) => {
-            if state.active_at(now) {
-                window.request_animation_frame();
+            if state.active_at(now) && window.is_visible() {
+                crate::ui::next_motion_frame(window);
             }
             let position_selector =
                 format!("session-progress-position-{}-{}", step.position, step.count);
@@ -118,7 +119,11 @@ pub(crate) fn render_progress_pill(
     pill
 }
 
-fn render_ticket_part(ticket: &TicketPartView, fonts: &FontFamilies) -> Vec<AnyElement> {
+fn render_ticket_part(
+    ticket: &TicketPartView,
+    fonts: &FontFamilies,
+    time: &TicketTime,
+) -> Vec<AnyElement> {
     match ticket {
         TicketPartView::SessionTitle(title) => {
             let selector = format!("session-progress-ticket-title-{title}");
@@ -141,7 +146,7 @@ fn render_ticket_part(ticket: &TicketPartView, fonts: &FontFamilies) -> Vec<AnyE
         } => {
             let mut part = vec![ticket_number(*number, fonts).into_any_element()];
             if *stale {
-                part.push(stale_dot(stale_tooltip.as_deref()).into_any_element());
+                part.push(stale_dot(stale_tooltip.as_deref(), time).into_any_element());
             }
             part
         }
@@ -193,7 +198,7 @@ fn render_ticket_part(ticket: &TicketPartView, fonts: &FontFamilies) -> Vec<AnyE
             }
             part.push(ticket_number(*number, fonts).into_any_element());
             if *stale {
-                part.push(stale_dot(stale_tooltip.as_deref()).into_any_element());
+                part.push(stale_dot(stale_tooltip.as_deref(), time).into_any_element());
             }
             let title_selector = format!("session-progress-ticket-title-{title}");
             part.push(
@@ -249,7 +254,7 @@ fn ticket_number(number: u64, fonts: &FontFamilies) -> Div {
         .child(format!("#{number}"))
 }
 
-fn stale_dot(tooltip: Option<&str>) -> gpui::Stateful<Div> {
+fn stale_dot(tooltip: Option<&str>, time: &TicketTime) -> gpui::Stateful<Div> {
     let mut dot = div()
         .id("session-progress-ticket-stale")
         .debug_selector(|| "session-progress-ticket-stale".into())
@@ -258,7 +263,7 @@ fn stale_dot(tooltip: Option<&str>) -> gpui::Stateful<Div> {
         .rounded_full()
         .bg(colors::WARNING.to_hsla());
     if let Some(tooltip) = tooltip {
-        dot = dot.tooltip(sync_tooltip(SharedString::from(tooltip.to_owned())));
+        dot = dot.tooltip(time.tooltip(tooltip));
     }
     dot
 }

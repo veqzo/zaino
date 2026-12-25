@@ -2,13 +2,14 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, Div, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div,
+    Context, Div, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div,
 };
 use zaino_protocol::PermissionDecision;
 
 use super::{
-    PERMISSION_BUTTONS, Tab, ZainoShell, motion_enabled, permission_params, timeline::Content,
+    PERMISSION_BUTTONS, Tab, ZainoShell, motion_enabled, one_line, permission_params,
+    timeline::Content,
 };
 use crate::model::NavRoute;
 use crate::motion::Tween;
@@ -21,16 +22,63 @@ type Request = (String, String);
 const ISLAND_MORPH: Duration = Duration::from_millis(280);
 /// Island content fade in and out (`DESIGN.md` §5.2).
 pub(super) const ISLAND_CONTENT_FADE: Duration = Duration::from_millis(160);
+/// The longest command that the island shows in full. A longer one is read in the Session.
+const ISLAND_MAX_LINES: usize = 8;
+const ISLAND_MAX_CHARS: usize = 400;
+
+/// The start of a command that is too long for the island, with a mark at the cut.
+fn cut_command(command: &str) -> Option<String> {
+    if command.lines().count() <= ISLAND_MAX_LINES && command.chars().count() <= ISLAND_MAX_CHARS {
+        return None;
+    }
+    let start: Vec<String> = command
+        .lines()
+        .take(3)
+        .map(|line| line.chars().take(40).collect())
+        .collect();
+    Some(format!("{}…", start.join("\n")))
+}
 
 #[derive(Default)]
 pub(super) struct Island {
     location: Option<(NavRoute, Option<String>, Option<Tab>)>,
+    connected: Option<bool>,
     expanded: Option<Request>,
     size: Option<Tween>,
     content: Option<Tween>,
 }
 
+pub(in crate::ui::shell) struct IslandView {
+    owner: WeakEntity<ZainoShell>,
+}
+
+impl IslandView {
+    pub(in crate::ui::shell) fn new(owner: WeakEntity<ZainoShell>) -> Self {
+        Self { owner }
+    }
+}
+
+impl Render for IslandView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = cx.background_executor().now();
+        let island = self
+            .owner
+            .update(cx, |shell, cx| shell.render_session_island(window, cx, now))
+            .ok()
+            .flatten();
+        div().relative().size_full().children(island)
+    }
+}
+
 impl Island {
+    pub(in crate::ui::shell) fn location_outdated(
+        &self,
+        location: &(NavRoute, Option<String>, Option<Tab>),
+        connected: bool,
+    ) -> bool {
+        self.location.as_ref() != Some(location) || self.connected != Some(connected)
+    }
+
     fn prepare_content(&mut self, expanded: bool, now: Instant, reduce: bool) -> (f32, bool) {
         let target = f32::from(expanded);
         let tween = self
@@ -49,6 +97,26 @@ impl Island {
 }
 
 impl ZainoShell {
+    pub(in crate::ui::shell) fn notify_island(&self, cx: &mut Context<Self>) {
+        gpui::App::notify(cx, self.island_view.entity_id());
+    }
+
+    pub(in crate::ui::shell) fn refresh_island(&mut self, cx: &mut Context<Self>) {
+        let location = (
+            self.state.route,
+            self.workspace_shell.model.current().map(str::to_owned),
+            self.workspace_shell.model.active().cloned(),
+        );
+        if self
+            .workspace_shell
+            .sessions
+            .island
+            .location_outdated(&location, self.connection.is_connected())
+        {
+            self.notify_island(cx);
+        }
+    }
+
     pub(in crate::ui::shell) fn render_session_island(
         &mut self,
         window: &mut Window,
@@ -74,10 +142,12 @@ impl ZainoShell {
             (NavRoute::Workspace, Some(Tab::Session(id))) => Some(id.as_str()),
             _ => None,
         };
+        let connected = self.connection.is_connected();
         let sessions = &mut workspace.sessions;
         let island = &mut sessions.island;
-        if island.location.as_ref() != Some(&location) {
+        if island.location.as_ref() != Some(&location) || island.connected != Some(connected) {
             island.location = Some(location);
+            island.connected = Some(connected);
             island.expanded = None;
         }
         let pending = self
@@ -107,6 +177,7 @@ impl ZainoShell {
             island.content = None;
             return None;
         };
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Island);
         let request = (id.clone(), permission.request_id.clone());
         let expanded = island.expanded.as_ref() == Some(&request);
         let busy = sessions.answering.contains(&request);
@@ -120,9 +191,11 @@ impl ZainoShell {
         };
         let (content_phase, content_active) = island.prepare_content(expanded, now, !animate);
         if size_active || content_active {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
-        let title = session.title.as_deref().unwrap_or(id);
+        let title = one_line(session.title.as_deref().unwrap_or(id));
+        let label = format!("{title} needs you");
+        let selector_label = label.clone();
         let button = div()
             .id("session-island")
             .debug_selector(|| "session-island".into())
@@ -146,15 +219,21 @@ impl ZainoShell {
             .child(
                 div()
                     .min_w(unit(0.0))
+                    .debug_selector(move || format!("session-island-label-{selector_label}"))
                     .truncate()
-                    .child(format!("{title} needs you")),
+                    .child(label),
             )
             .on_click(cx.listener(move |shell, _, _, cx| {
                 shell.workspace_shell.sessions.island.expanded =
                     (!expanded).then(|| request.clone());
-                cx.notify();
+                shell.notify_island(cx);
             }));
         let details = (expanded || content_phase > 0.0).then(|| {
+            let cut = cut_command(&permission.title);
+            let unread = cut.is_some();
+            let command: SharedString = cut.map_or_else(|| permission.title.clone(), Into::into);
+            let selector_command = command.clone();
+            let session_id = id.clone();
             div()
                 .debug_selector(|| "session-island-expanded".into())
                 .px(unit(14.0))
@@ -171,59 +250,90 @@ impl ZainoShell {
                         .bg(colors::BG_CARD.to_hsla())
                         .text_size(unit(12.0))
                         .font_family(self.fonts.mono.clone())
-                        .truncate()
-                        .child(permission.title.clone()),
+                        .debug_selector(move || {
+                            format!("session-island-command-{selector_command}")
+                        })
+                        .child(command),
                 )
-                .child(div().flex().gap(unit(8.0)).children(
-                    PERMISSION_BUTTONS.into_iter().filter_map(|button| {
-                        let params = permission_params(
-                            id,
-                            &permission.request_id,
-                            &permission.options,
-                            button,
-                        )?;
-                        let selector = if button.decision == PermissionDecision::Allow {
-                            "session-island-allow"
-                        } else {
-                            "session-island-deny"
-                        };
-                        let allow = button.decision == PermissionDecision::Allow;
-                        Some(
+                .child(
+                    div()
+                        .pb(unit(14.0))
+                        .flex()
+                        .gap(unit(8.0))
+                        // No one can allow a command that is not on screen in full.
+                        .children(unread.then(|| {
                             div()
-                                .id(selector)
-                                .debug_selector(move || selector.into())
+                                .id("session-island-review")
+                                .debug_selector(|| "session-island-review".into())
                                 .keyboard_control()
                                 .cursor_pointer()
                                 .h(unit(32.0))
-                                .px(unit(12.0))
+                                .flex_1()
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .rounded(unit(10.0))
-                                .when(allow, gpui::Styled::flex_1)
-                                .bg(if allow {
-                                    colors::PRIMARY_BG
-                                } else {
-                                    colors::BG_HOVER
-                                }
-                                .to_hsla())
-                                .text_color(
-                                    if allow {
-                                        colors::PRIMARY_FG
-                                    } else {
-                                        colors::TEXT
-                                    }
-                                    .to_hsla(),
-                                )
-                                .child(button.label)
+                                .bg(colors::PRIMARY_BG.to_hsla())
+                                .text_color(colors::PRIMARY_FG.to_hsla())
+                                .child("Read in Session")
                                 .on_click(cx.listener(move |shell, _, _, cx| {
-                                    if !busy {
-                                        shell.answer_permission(params.clone(), cx);
+                                    shell.change_workspace_tabs(cx, |model| {
+                                        model.open_session(&session_id, false)
+                                    });
+                                }))
+                        }))
+                        .children(PERMISSION_BUTTONS.into_iter().filter_map(|button| {
+                            if unread && button.decision == PermissionDecision::Allow {
+                                return None;
+                            }
+                            let params = permission_params(
+                                id,
+                                &permission.request_id,
+                                &permission.options,
+                                button,
+                            )?;
+                            let selector = if button.decision == PermissionDecision::Allow {
+                                "session-island-allow"
+                            } else {
+                                "session-island-deny"
+                            };
+                            let allow = button.decision == PermissionDecision::Allow;
+                            Some(
+                                div()
+                                    .id(selector)
+                                    .debug_selector(move || selector.into())
+                                    .keyboard_control()
+                                    .cursor_pointer()
+                                    .h(unit(32.0))
+                                    .px(unit(12.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(unit(10.0))
+                                    .when(allow, gpui::Styled::flex_1)
+                                    .bg(if allow {
+                                        colors::PRIMARY_BG
+                                    } else {
+                                        colors::BG_HOVER
                                     }
-                                })),
-                        )
-                    }),
-                ))
+                                    .to_hsla())
+                                    .text_color(
+                                        if allow {
+                                            colors::PRIMARY_FG
+                                        } else {
+                                            colors::TEXT
+                                        }
+                                        .to_hsla(),
+                                    )
+                                    .child(button.label)
+                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                        if !busy {
+                                            shell.answer_permission(params.clone(), cx);
+                                        }
+                                    })),
+                            )
+                        })),
+                )
         });
         Some(
             div()
@@ -238,7 +348,10 @@ impl ZainoShell {
                         .debug_selector(|| "session-island-pill".into())
                         .w(unit(264.0 + phase * 130.0))
                         .max_w_full()
-                        .h(unit(40.0 + phase * 96.0))
+                        // The open island takes the height of its command, so nothing is cut.
+                        .when(!expanded || size_active, |el| {
+                            el.h(unit(40.0 + phase * 96.0))
+                        })
                         .overflow_hidden()
                         .rounded(unit(21.0))
                         .border_1()
@@ -271,8 +384,10 @@ impl ZainoShell {
         };
         let tab = self.workspace_shell.model.active().cloned();
         let workspace = self.workspace_shell.model.current().map(str::to_owned);
+        let connected = self.connection.is_connected();
         let island = &mut self.workspace_shell.sessions.island;
         island.location = Some((self.state.route, workspace, tab));
+        island.connected = Some(connected);
         island.expanded = Some(request);
     }
 }
@@ -293,6 +408,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn island_content_fade_is_160ms_interrupts_and_jumps_under_reduce_motion() {
         assert_eq!(ISLAND_CONTENT_FADE, Duration::from_millis(160));
         assert_eq!(ISLAND_MORPH, Duration::from_millis(280));

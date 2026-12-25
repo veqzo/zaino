@@ -7,7 +7,7 @@ use std::time::Instant;
 use gpui::{
     AnyElement, Context, EventEmitter, FocusHandle, FontWeight, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, relative, svg,
+    StatefulInteractiveElement as _, Styled as _, Window, div, relative,
 };
 use tokio::runtime::Runtime;
 use zaino_protocol::{
@@ -15,7 +15,7 @@ use zaino_protocol::{
     HarnessKind, ImportFileErrorData,
 };
 
-use crate::assets::FontFamilies;
+use crate::assets::{FontFamilies, IconName};
 use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
 use crate::editor;
 use crate::model::RoleChoice;
@@ -25,8 +25,8 @@ use crate::model::effective::{
     SourceKind, bar_category, category_color, row_action, source_kind, source_note_color,
     source_pill, suggestion_origin_label, token_hint, token_label,
 };
-use crate::theme::{ColorToken, colors, unit};
-use crate::ui::components::{Popover, section_label, surface};
+use crate::theme::{ColorToken, colors, tabular_figures, unit};
+use crate::ui::components::{Popover, icon, section_label, surface};
 use crate::ui::segmented::{
     SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, StackedBar, highlight_overlay,
     segment_fractions,
@@ -154,7 +154,12 @@ impl EffectiveConfigView {
             role_open: false,
             editor: editor::Editor::default(),
             count_up: TokenCountUp::new(reduce_motion),
-            harness_highlight: SlidingHighlight::new(&HARNESS_WIDTHS, 0, reduce_motion),
+            harness_highlight: SlidingHighlight::new_at(
+                &HARNESS_WIDTHS,
+                0,
+                reduce_motion,
+                cx.background_executor().now(),
+            ),
             category_bar: StackedBar::new(reduce_motion),
         }
     }
@@ -578,18 +583,13 @@ impl EffectiveConfigView {
         }
         cx.notify();
     }
-    fn render_control_row(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-        now: Instant,
-    ) -> AnyElement {
+    fn render_control_row(&mut self, cx: &mut Context<Self>, now: Instant) -> AnyElement {
         let mut row = div()
             .relative()
             .flex()
             .items_start()
             .gap(unit(8.0))
-            .child(self.render_directory_field(window, cx))
+            .child(self.render_directory_field(cx))
             .child(self.render_harness_control(cx, now))
             .child(self.render_role_control(cx));
         if self.model.suggestions_open() {
@@ -598,7 +598,7 @@ impl EffectiveConfigView {
         row.into_any_element()
     }
 
-    fn render_directory_field(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_directory_field(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let input = div()
             .id("effective-directory")
             .debug_selector(|| "effective-directory".into())
@@ -626,8 +626,6 @@ impl EffectiveConfigView {
             self.model.dir(),
             "Pick a directory…",
             &self.dir_focus,
-            window,
-            cx,
             cx.listener(|view, text: &str, _, cx| view.set_directory_text(text.to_owned(), cx)),
         )
         .into_any_element()
@@ -644,22 +642,15 @@ impl EffectiveConfigView {
             return div().into_any_element();
         }
         let selected = self.model.suggestion_index();
-        let mut popover = div()
-            .id("effective-suggestions")
-            .on_mouse_down_out(cx.listener(|view, _, window, cx| view.dismiss_popover(window, cx)))
-            .debug_selector(|| "effective-suggestions".into())
-            .absolute()
-            .top(unit(36.0))
-            .left(unit(0.0))
-            .w(unit(430.0))
-            .p(unit(5.0))
+        let mut list = div()
+            .id("effective-suggestions-list")
             .flex()
             .flex_col()
             .gap(unit(1.0));
         for (index, entry) in visible.into_iter().enumerate() {
             let path = entry.path.clone();
             let active = selected == Some(index);
-            popover = popover.child(
+            list = list.child(
                 div()
                     .id(gpui::ElementId::named_usize("effective-suggestion", index))
                     .h(unit(30.0))
@@ -700,7 +691,24 @@ impl EffectiveConfigView {
                     ),
             );
         }
-        gpui::deferred(Popover("directory-entry", popover)).into_any_element()
+        let popover = div()
+            .id("effective-suggestions")
+            .on_mouse_down_out(cx.listener(|view, _, window, cx| view.dismiss_popover(window, cx)))
+            .debug_selector(|| "effective-suggestions".into())
+            .absolute()
+            .top(unit(36.0))
+            .left(unit(0.0))
+            .w(unit(430.0))
+            .p(unit(5.0))
+            .flex()
+            .flex_col()
+            .child(crate::ui::scrollbar::scrolled(
+                "effective-suggestions-list",
+                list.max_h(unit(240.0)).overflow_y_scroll(),
+            ));
+        crate::ui::layers::Layer::Popover
+            .raise(Popover("directory-entry", popover))
+            .into_any_element()
     }
 
     fn render_harness_control(&mut self, cx: &mut Context<Self>, now: Instant) -> AnyElement {
@@ -716,36 +724,39 @@ impl EffectiveConfigView {
         let mut cells = Vec::with_capacity(HARNESS_WIDTHS.len());
         for (harness, width) in HarnessKind::ALL.into_iter().zip(HARNESS_WIDTHS) {
             let active = selected == harness;
-            let mut cell =
-                div()
-                    .id(SharedString::from(format!(
-                        "effective-harness-{}",
-                        harness.as_str()
-                    )))
-                    .w(unit(width))
-                    .h(unit(SEGMENT_HEIGHT))
-                    .flex_shrink_0()
-                    .rounded(unit(SEGMENT_RADIUS))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(unit(6.0))
-                    .whitespace_nowrap()
-                    .text_size(unit(11.0))
-                    .text_color(if active {
-                        colors::TEXT.to_hsla()
-                    } else {
-                        colors::TEXT_3.to_hsla()
-                    })
-                    .cursor_pointer()
-                    .keyboard_control()
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.select_harness(harness, cx);
-                    }))
-                    .child(svg().path(harness.icon_path()).size(unit(14.0)).text_color(
-                        crate::theme::ColorToken::opaque(harness.identity_rgb()).to_hsla(),
-                    ))
-                    .child(harness.display_name());
+            let mut cell = div()
+                .id(SharedString::from(format!(
+                    "effective-harness-{}",
+                    harness.as_str()
+                )))
+                .w(unit(width))
+                .h(unit(SEGMENT_HEIGHT))
+                .flex_shrink_0()
+                .rounded(unit(SEGMENT_RADIUS))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(unit(6.0))
+                .whitespace_nowrap()
+                .text_size(unit(11.0))
+                .text_color(if active {
+                    colors::TEXT.to_hsla()
+                } else {
+                    colors::TEXT_3.to_hsla()
+                })
+                .cursor_pointer()
+                .keyboard_control()
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.select_harness(harness, cx);
+                }))
+                .child(
+                    icon(
+                        IconName::Harness(harness),
+                        ColorToken::opaque(harness.identity_rgb()),
+                    )
+                    .size(unit(14.0)),
+                )
+                .child(harness.display_name());
             if !active {
                 cell = cell.hover(|style| style.bg(colors::BG_HOVER.to_hsla()));
             }
@@ -809,7 +820,35 @@ impl EffectiveConfigView {
                 ),
         );
         if self.role_open {
-            let mut popover = div()
+            let mut list = div()
+                .id("effective-role-options")
+                .flex()
+                .flex_col()
+                .gap(unit(1.0));
+            let default_active = self.model.is_default_active();
+            list = list.child(role_item(
+                "effective-role-default",
+                "Default",
+                None,
+                default_active,
+                cx.listener(|view, _, _, cx| view.select_role(None, cx)),
+            ));
+            let roles = self.model.roles().to_vec();
+            for (index, role) in roles.into_iter().enumerate() {
+                let active = self.model.is_role_active(&role);
+                let label = role.name.clone();
+                let selected = role.clone();
+                list = list.child(role_item(
+                    gpui::ElementId::named_usize("effective-role-item", index),
+                    &label,
+                    Some("preview"),
+                    active,
+                    cx.listener(move |view, _, _, cx| {
+                        view.select_role(Some(selected.clone()), cx);
+                    }),
+                ));
+            }
+            let popover = div()
                 .id("effective-role-popover")
                 .on_mouse_down_out(
                     cx.listener(|view, _, window, cx| view.dismiss_popover(window, cx)),
@@ -822,31 +861,12 @@ impl EffectiveConfigView {
                 .p(unit(5.0))
                 .flex()
                 .flex_col()
-                .gap(unit(1.0));
-            let default_active = self.model.is_default_active();
-            popover = popover.child(role_item(
-                "effective-role-default",
-                "Default",
-                None,
-                default_active,
-                cx.listener(|view, _, _, cx| view.select_role(None, cx)),
-            ));
-            let roles = self.model.roles().to_vec();
-            for (index, role) in roles.into_iter().enumerate() {
-                let active = self.model.is_role_active(&role);
-                let label = role.name.clone();
-                let selected = role.clone();
-                popover = popover.child(role_item(
-                    gpui::ElementId::named_usize("effective-role-item", index),
-                    &label,
-                    Some("preview"),
-                    active,
-                    cx.listener(move |view, _, _, cx| {
-                        view.select_role(Some(selected.clone()), cx);
-                    }),
+                .child(crate::ui::scrollbar::scrolled(
+                    "effective-role-options",
+                    list.max_h(unit(220.0)).overflow_y_scroll(),
                 ));
-            }
-            control = control.child(gpui::deferred(Popover("role-entry", popover)));
+            control = control
+                .child(crate::ui::layers::Layer::Popover.raise(Popover("role-entry", popover)));
         }
         control.into_any_element()
     }
@@ -1148,7 +1168,7 @@ impl EffectiveConfigView {
                     .child(
                         div()
                             .debug_selector(|| "effective-total".into())
-                            .font_features(gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+                            .font_features(tabular_figures())
                             .text_size(unit(34.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(colors::TEXT.to_hsla())
@@ -1326,7 +1346,7 @@ impl EffectiveConfigView {
         let token_label_text = token_label(row);
         let token = div()
             .font_family(self.fonts.mono.clone())
-            .font_features(gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+            .font_features(tabular_figures())
             .text_size(unit(11.0))
             .text_color(colors::TEXT_3.to_hsla())
             .child(token_label_text);
@@ -1375,19 +1395,20 @@ impl EffectiveConfigView {
 
 impl Render for EffectiveConfigView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::EffectiveConfig);
         let now = cx.background_executor().now();
         let ready = matches!(self.model.state(), EffectiveState::Ready);
         if ready {
             self.count_up.step();
         }
-        let control_row = self.render_control_row(window, cx, now);
+        let control_row = self.render_control_row(cx, now);
         let body = self.render_body(cx, now);
         if !self.reduce_motion
             && window.is_visible()
             && (self.harness_highlight.active_at(now)
                 || (ready && (self.count_up.active() || self.category_bar.active_at(now))))
         {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
         div()
             .id("effective-view-root")

@@ -33,6 +33,7 @@ const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 fn sigkill_of_the_parent_stops_the_auto_started_daemon_and_removes_its_token() -> anyhow::Result<()>
 {
     let daemon_bin = super::client::resolve_or_build_daemon_bin()?;
@@ -196,6 +197,7 @@ impl Drop for Cleanup {
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 fn wait_for_ready(path: &Path, helper: &mut Child) -> anyhow::Result<u32> {
     let deadline = Instant::now() + READY_TIMEOUT;
     loop {
@@ -247,6 +249,10 @@ fn child_pids(parent: u32) -> Vec<u32> {
         .collect()
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Test publishes the ready marker through a temporary file"
+)]
 fn write_ready(path: &Path, daemon_pid: u32) -> std::io::Result<()> {
     let part = path.with_extension("part");
     let mut file = std::fs::File::create(&part)?;

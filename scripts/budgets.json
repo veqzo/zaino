@@ -1,0 +1,20 @@
+{
+  "linux-x64-headless": {
+    "daemon.bytes": 12024352,
+    "client.bytes": 29411056,
+    "idle.daemon.reply_ms": 37,
+    "idle.daemon.cpu_ms": 0,
+    "idle.daemon.rss_MiB": 12,
+    "idle.daemon.wakeups_proxy": 0,
+    "idle.daemon.threads": 7,
+    "turn.daemon.cpu_ms": 0,
+    "turn.daemon.rss_MiB": 12,
+    "turn.daemon.wakeups_proxy": 0,
+    "turn.daemon.threads": 7,
+    "archives.daemon.reply_ms": 40,
+    "archives.daemon.cpu_ms": 0,
+    "archives.daemon.rss_MiB": 11,
+    "archives.daemon.wakeups_proxy": 0,
+    "archives.daemon.threads": 7
+  }
+}

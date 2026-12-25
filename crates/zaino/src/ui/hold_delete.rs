@@ -6,7 +6,7 @@ use gpui::{
     App, Bounds, Context, EventEmitter, FocusHandle, InteractiveElement as _, IntoElement,
     KeyDownEvent, KeyUpEvent, MouseButton, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div, fill, point,
-    px, relative, size, svg,
+    px, relative, size,
 };
 
 use crate::assets::{FontFamilies, IconName};
@@ -15,7 +15,7 @@ use crate::motion::hold_delete::{
 };
 use crate::theme::{colors, unit};
 use crate::ui::KeyboardControl as _;
-use crate::ui::components::Dialog;
+use crate::ui::components::{Dialog, icon};
 
 const DIALOG_WIDTH: f32 = 460.0;
 const HEADER_GAP: f32 = 16.0;
@@ -49,6 +49,8 @@ pub struct HoldDeleteProps {
 pub enum HoldDeleteEvent {
     /// The 900 ms completion display ended and the host can drop the dialog.
     Closed,
+    /// The developer closed the dialog without deleting.
+    Dismissed,
 }
 
 impl EventEmitter<HoldDeleteEvent> for HoldDeleteDialog {}
@@ -64,9 +66,11 @@ type CompletionAction = Box<dyn FnOnce(&mut Window, &mut App)>;
 /// Dialog that runs its completion action only after a full 1.6 s hold.
 ///
 /// Holding the mouse button, Space or Enter fills the pixel bar in 1600 ms. Releasing
-/// drains it in 350 ms. Escape, pointer exit and loss of window focus count as a release
+/// drains it in 350 ms. Escape during a hold, pointer exit and loss of window focus count as a release
 /// (`DESIGN.md` §4.12, §5.4 B). The completion action runs once on completion, and the
 /// dialog emits [`HoldDeleteEvent::Closed`] after the 900 ms completion display.
+/// Escape without an active hold, and a press on the scrim, emit
+/// [`HoldDeleteEvent::Dismissed`] and drop the completion action.
 pub struct HoldDeleteDialog {
     props: HoldDeleteProps,
     fonts: FontFamilies,
@@ -77,6 +81,7 @@ pub struct HoldDeleteDialog {
     completion: Option<CompletionAction>,
     observers: Option<Vec<Subscription>>,
     initial_focus_done: bool,
+    previous_focus: Option<FocusHandle>,
     frozen: Option<(f32, bool)>,
 }
 
@@ -98,6 +103,7 @@ impl HoldDeleteDialog {
             completion: Some(Box::new(on_complete)),
             observers: None,
             initial_focus_done: false,
+            previous_focus: None,
             frozen: None,
         }
     }
@@ -123,10 +129,11 @@ impl HoldDeleteDialog {
                 dialog.release_hold(window, cx);
             }
         });
+        let visibility = cx.observe_window_visibility(window, |_, _, _, cx| cx.notify());
         let blur = cx.on_blur(&self.focus, window, |dialog, window, cx| {
             dialog.release_hold(window, cx);
         });
-        self.observers = Some(vec![activation, blur]);
+        self.observers = Some(vec![activation, visibility, blur]);
     }
 
     fn advance_to(&mut self, now: Instant, window: &mut Window, cx: &mut Context<Self>) {
@@ -191,6 +198,27 @@ impl HoldDeleteDialog {
         }
     }
 
+    /// Handles Escape: releases an active hold, or else closes the dialog.
+    pub(crate) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input.is_some() {
+            self.release_hold(window, cx);
+        } else {
+            self.dismiss(window, cx);
+        }
+    }
+
+    /// Closes the dialog without deleting. A completed hold cannot be undone.
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.is_complete() || self.completion.take().is_none() {
+            return;
+        }
+        self.input = None;
+        if let Some(previous) = self.previous_focus.take() {
+            window.focus(&previous, cx);
+        }
+        cx.emit(HoldDeleteEvent::Dismissed);
+    }
+
     fn release_input(&mut self, input: HoldInput, window: &mut Window, cx: &mut Context<Self>) {
         if self.input == Some(input) {
             self.release_hold(window, cx);
@@ -230,9 +258,11 @@ impl Render for HoldDeleteDialog {
         reason = "fixed 81x12 bar grid indices fit exactly in f32"
     )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::HoldDelete);
         self.ensure_observers(window, cx);
         if !self.initial_focus_done {
             self.initial_focus_done = true;
+            self.previous_focus = window.focused(cx);
             window.focus(&self.focus, cx);
         }
         let now = cx.background_executor().now();
@@ -253,7 +283,7 @@ impl Render for HoldDeleteDialog {
         let animate = frozen.is_none()
             && (self.state.is_active() || (self.state.is_complete() && !self.state.is_closed()));
         if animate && window.is_visible() {
-            window.request_animation_frame();
+            crate::ui::next_motion_frame(window);
         }
 
         let reduce_motion = cx.reduce_motion();
@@ -352,7 +382,7 @@ impl Render for HoldDeleteDialog {
                     }
                     "escape" => {
                         cx.stop_propagation();
-                        dialog.release_hold(window, cx);
+                        dialog.escape(window, cx);
                     }
                     _ => {}
                 }
@@ -400,12 +430,7 @@ impl Render for HoldDeleteDialog {
                     .bg(colors::DANGER_BG.to_hsla())
                     .border_1()
                     .border_color(colors::DANGER_BORDER.to_hsla())
-                    .child(
-                        svg()
-                            .path(IconName::Trash.asset_path())
-                            .size(unit(ICON_SIZE))
-                            .text_color(colors::DANGER.to_hsla()),
-                    ),
+                    .child(icon(IconName::Trash, colors::DANGER).size(unit(ICON_SIZE))),
             )
             .child(
                 div()
@@ -482,6 +507,7 @@ impl Render for HoldDeleteDialog {
 
         let body = div()
             .debug_selector(|| "hold-delete-dialog".into())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .w_full()
             .flex()
             .flex_col()
@@ -494,6 +520,9 @@ impl Render for HoldDeleteDialog {
             id: "hold-delete",
             width: DIALOG_WIDTH,
             body,
+            on_scrim: Some(Box::new(cx.listener(|dialog, _, window, cx| {
+                dialog.dismiss(window, cx);
+            }))),
         }
         .into_any_element()
     }
@@ -503,6 +532,8 @@ impl Render for HoldDeleteDialog {
 mod tests {
     use super::*;
     use crate::assets::FontFamilies;
+    use crate::ui::test_frames::DrawnBounds as _;
+    use gpui::TestBackgroundExecutorExt as _;
     use gpui::{
         AppContext as _, Bounds, Entity, KeyUpEvent, Modifiers, MouseButton, Pixels, PlatformInput,
         Render, Subscription, TestAppContext, VisualTestContext, div, px,
@@ -522,21 +553,21 @@ mod tests {
         }
     }
 
-    struct Fx<'a> {
+    struct Fx {
         host: Entity<Host>,
-        view: &'a mut VisualTestContext,
+        view: VisualTestContext,
         completed: Rc<Cell<usize>>,
         closed: Rc<Cell<usize>>,
     }
 
-    impl<'a> Fx<'a> {
-        fn open(app: &'a mut TestAppContext, reduce_motion: bool) -> Self {
+    impl Fx {
+        fn open(app: &mut TestAppContext, reduce_motion: bool) -> Self {
             app.update(|cx| cx.set_reduce_motion(reduce_motion));
             let completed = Rc::new(Cell::new(0));
             let closed = Rc::new(Cell::new(0));
             let action_count = completed.clone();
             let closed_count = closed.clone();
-            let (host, view) = app.add_window_view(|_, cx| {
+            let (host, mut view) = app.add_window_view(|_, cx| {
                 let fonts = FontFamilies {
                     ui: ".SystemUIFont".into(),
                     mono: ".SystemUIFont".into(),
@@ -567,9 +598,10 @@ mod tests {
                     _closed: subscription,
                 }
             });
+            let view = &mut view;
             Self {
                 host,
-                view,
+                view: view.clone(),
                 completed,
                 closed,
             }
@@ -577,19 +609,20 @@ mod tests {
 
         fn dialog(&self) -> Entity<HoldDeleteDialog> {
             self.host
-                .read_with(self.view, |host, _| host.dialog.clone())
+                .read_with(&self.view, |host, _| host.dialog.clone())
         }
 
         fn progress(&mut self) -> f32 {
             self.dialog()
-                .read_with(self.view, |dialog, _| dialog.state.progress())
+                .read_with(&self.view, |dialog, _| dialog.state.progress())
         }
 
+        #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
         fn wait(&mut self, selector: &'static str) -> Bounds<Pixels> {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                self.view.run_until_parked();
-                if let Some(bounds) = self.view.debug_bounds(selector) {
+                self.view.run_until_parked_with_frame();
+                if let Some(bounds) = self.view.drawn_bounds(selector) {
                     return bounds;
                 }
                 assert!(Instant::now() < deadline, "Missing {selector}");
@@ -611,18 +644,19 @@ mod tests {
 
         fn advance(&mut self, millis: u64) {
             self.view
-                .background_executor
+                .background_executor()
                 .advance_clock(Duration::from_millis(millis));
-            self.view.update(|window, _| window.refresh());
-            self.view.run_until_parked();
+            self.view.update(|window, _| crate::ui::full_redraw(window));
+            self.view.run_until_parked_with_frame();
         }
 
         fn drain_frame(&mut self) -> usize {
-            let count = self.view.update(gpui::Window::simulate_next_frame);
-            self.view.run_until_parked();
+            let count = self.view.update(gpui::Window::run_next_frame_callbacks);
+            self.view.run_until_parked_with_frame();
             count
         }
 
+        #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
         fn settle_frames(&mut self) {
             let deadline = Instant::now() + Duration::from_secs(1);
             loop {
@@ -633,8 +667,16 @@ mod tests {
             }
         }
 
-        fn press_key(&mut self, key: &str) {
-            self.view.simulate_keystrokes(key);
+        // A keystroke also releases its key. A hold needs the key down alone.
+        fn press_key(&mut self, key: &'static str) {
+            let Ok(keystroke) = gpui::Keystroke::parse(key) else {
+                return;
+            };
+            self.view.simulate_event(gpui::KeyDownEvent {
+                keystroke,
+                is_held: false,
+                prefer_character_input: false,
+            });
         }
 
         fn release_key(&mut self, key: &'static str) {
@@ -644,12 +686,12 @@ mod tests {
             self.view.update(|window, cx| {
                 window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
             });
-            self.view.run_until_parked();
+            self.view.run_until_parked_with_frame();
         }
 
         fn activate(&mut self) {
             self.view.update(|window, _| window.activate_window());
-            self.view.run_until_parked();
+            self.view.run_until_parked_with_frame();
         }
     }
 
@@ -694,9 +736,9 @@ mod tests {
         f.advance(699);
         f.drain_frame();
         assert_eq!(f.closed.get(), 0);
-        assert!(f.view.debug_bounds("hold-delete-dialog").is_some());
+        assert!(f.view.drawn_bounds("hold-delete-dialog").is_some());
         f.advance(1);
-        assert!(f.view.debug_bounds("hold-delete-dialog").is_none());
+        assert!(f.view.drawn_bounds("hold-delete-dialog").is_none());
         f.drain_frame();
         assert_eq!(f.closed.get(), 1);
         f.settle_frames();
@@ -716,6 +758,8 @@ mod tests {
             window.focus(&focus, cx);
             focus
         });
+        // The next frame tells the dialog that it lost focus.
+        f.view.run_until_parked_with_frame();
         f.advance(1000);
         f.view.update(|window, _| assert!(other.is_focused(window)));
         f.drain_frame();
@@ -734,7 +778,7 @@ mod tests {
         f.settle_frames();
         let focus = f
             .dialog()
-            .read_with(f.view, |dialog, _| dialog.focus.clone());
+            .read_with(&f.view, |dialog, _| dialog.focus.clone());
         f.view
             .update(|window, _| assert!(focus.is_focused(window), "hold button takes focus"));
 
@@ -762,7 +806,7 @@ mod tests {
         assert!(f.progress().abs() <= f32::EPSILON);
         assert_eq!(f.completed.get(), 0);
         assert!(
-            f.view.debug_bounds("hold-delete-dialog").is_some(),
+            f.view.drawn_bounds("hold-delete-dialog").is_some(),
             "release keeps the dialog open"
         );
     }
@@ -780,7 +824,7 @@ mod tests {
 
         f.click_hold();
         f.wait("hold-delete-bar-flat");
-        assert!(f.view.debug_bounds("hold-delete-bar-wave").is_none());
+        assert!(f.view.drawn_bounds("hold-delete-bar-wave").is_none());
         f.advance(1599);
         assert_eq!(f.completed.get(), 0);
         f.advance(1);
@@ -811,9 +855,9 @@ mod tests {
             f.view.simulate_resize(gpui::size(px(width), px(height)));
             f.view.update(|window, _| {
                 window.set_rem_size(px(base));
-                window.refresh();
+                crate::ui::full_redraw(window);
             });
-            f.view.run_until_parked();
+            f.view.run_until_parked_with_frame();
             let dialog = f.wait("hold-delete-dialog");
             let button = f.wait("hold-delete-button");
             let item = f.wait("hold-delete-item");

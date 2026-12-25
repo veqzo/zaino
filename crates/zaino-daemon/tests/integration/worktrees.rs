@@ -50,6 +50,9 @@ check = "echo check-started; sleep 60; touch too-late"
     let workspace = &changed["workspace"];
     let mut stdout = String::new();
     let mut stderr = String::new();
+    let first = notification(&mut ws, "script.output").await?;
+    assert_eq!(first["kind"], "started");
+    assert_eq!(first["operation_id"], created["result"]["operation_id"]);
     loop {
         let event = notification(&mut ws, "script.output").await?;
         assert_eq!(event["operation_id"], created["result"]["operation_id"]);
@@ -76,6 +79,10 @@ check = "echo check-started; sleep 60; touch too-late"
     )
     .await?;
     assert!(check["error"].is_null(), "{check}");
+    assert_eq!(
+        notification(&mut ws, "script.output").await?["kind"],
+        "started"
+    );
     let started = notification(&mut ws, "script.output").await?;
     assert_eq!(started["text"], "check-started\n");
     // Archive waits for the running check. Disconnect before it acquires the lock.
@@ -137,6 +144,103 @@ fn commit(repo: &Path) -> anyhow::Result<()> {
             "fixture",
         ],
     )
+}
+
+#[tokio::test]
+async fn workspace_list_marks_managed_worktrees_and_archive_preserves_branch() -> anyhow::Result<()>
+{
+    let harness = SessionTestHarness::start().await?;
+    register_fake_harness(&harness.handle, "slow_reply", None, vec![]);
+    let root = harness.tmp.path();
+    let seed = root.join("seed");
+    init_git_repo(&seed)?;
+    git(
+        &seed,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+    )?;
+    git(root, &["clone", "--bare", "seed", "remote.git"])?;
+    git(root, &["clone", "remote.git", "source"])?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": root.join("source")})),
+    )
+    .await?;
+    let normal_id = added["result"]["workspace"]["id"]
+        .as_str()
+        .context("normal workspace id")?;
+    let created = send_rpc(
+        &mut ws,
+        3,
+        "workspace.create_worktree",
+        Some(json!({
+            "workspace_id": normal_id,
+            "branch": "feature/marked",
+            "new_branch": true,
+        })),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "{created}");
+    let changed = notification(&mut ws, "workspace.changed").await?;
+    assert_eq!(changed["workspace"]["managed_worktree"], true, "{changed}");
+    let id = changed["workspace"]["id"]
+        .as_str()
+        .context("worktree id")?
+        .to_owned();
+    let listed = send_rpc(&mut ws, 4, METHOD_WORKSPACE_LIST, None).await?;
+    let entries = listed["result"]["workspaces"]
+        .as_array()
+        .context("workspaces")?;
+    let normal = entries
+        .iter()
+        .find(|entry| entry["id"] == normal_id)
+        .context("normal workspace")?;
+    assert!(
+        !normal
+            .as_object()
+            .context("normal workspace object")?
+            .contains_key("managed_worktree"),
+        "{normal}"
+    );
+    let managed = entries
+        .iter()
+        .find(|entry| entry["id"] == id)
+        .context("managed workspace")?;
+    assert_eq!(managed["managed_worktree"], true, "{managed}");
+    let archived = send_rpc(
+        &mut ws,
+        5,
+        "workspace.archive",
+        Some(json!({"workspace_id": id, "force": true})),
+    )
+    .await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    git(
+        root.join("source").as_path(),
+        &["show-ref", "--verify", "refs/heads/feature/marked"],
+    )?;
+    let listed = send_rpc(&mut ws, 6, METHOD_WORKSPACE_LIST, None).await?;
+    assert_eq!(
+        listed["result"]["workspaces"]
+            .as_array()
+            .context("workspaces")?
+            .len(),
+        1
+    );
+    harness.handle.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -995,6 +1099,10 @@ async fn add_accepts_plain_repo_linked_worktree_submodule_and_separate_git_dir()
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test moves a linked worktree folder"
+)]
 async fn add_refuses_moved_linked_worktree_and_mentions_repair() -> anyhow::Result<()> {
     let harness = SessionTestHarness::start().await?;
     let repo = harness.tmp.path().join("repo");
@@ -1746,6 +1854,10 @@ async fn add_requires_confirmation_for_reclaimed_worktree_of_registered_repo() -
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test moves a worktree folder aside"
+)]
 async fn readd_checks_the_live_common_dir_without_changing_the_pin() -> anyhow::Result<()> {
     let harness = SessionTestHarness::start().await?;
     let path = harness.tmp.path().join("repo-a");
@@ -2461,4 +2573,737 @@ async fn workspace_registry_loads_legacy_and_preserves_foreign_fields() -> anyho
 
     harness.handle.shutdown().await;
     Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn silent_script_announces_itself_and_can_be_cancelled() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    std::fs::write(repo.join("zaino.toml"), "[scripts]\ncheck = 'sleep 30'\n")?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo})),
+    )
+    .await?;
+    let run = send_rpc(
+        &mut ws,
+        3,
+        "workspace.run_script",
+        Some(json!({"workspace_id": added["result"]["workspace"]["id"]})),
+    )
+    .await?;
+    let started = notification(&mut ws, "script.output").await?;
+    assert_eq!(started["kind"], "started");
+    assert_eq!(started["operation_id"], run["result"]["operation_id"]);
+    let cancelled = send_rpc(
+        &mut ws,
+        4,
+        "workspace.cancel_operation",
+        Some(run["result"].clone()),
+    )
+    .await?;
+    assert!(cancelled["error"].is_null(), "{cancelled}");
+    let finished = notification(&mut ws, "script.output").await?;
+    assert_eq!(finished["error"], "Workspace script cancelled");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_refusal_names_submodules_and_uncommitted_changes() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    // A gitlink without a checkout is enough for the submodule check.
+    git(
+        &repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000,1111111111111111111111111111111111111111,libs/sub",
+        ],
+    )?;
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "gitlink",
+        ],
+    )?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo})),
+    )
+    .await?;
+    send_rpc(
+        &mut ws,
+        3,
+        "workspace.create_worktree",
+        Some(json!({
+            "workspace_id": added["result"]["workspace"]["id"],
+            "branch": "with-gitlink", "new_branch": true,
+        })),
+    )
+    .await?;
+    let changed = notification(&mut ws, "workspace.changed").await?;
+    let workspace = &changed["workspace"];
+    let path = Path::new(workspace["path"].as_str().context("worktree path")?);
+    let params = json!({"workspace_id": workspace["id"]});
+    let clean = send_rpc(&mut ws, 4, "workspace.archive", Some(params.clone())).await?;
+    let message = clean["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("submodules"), "{clean}");
+    assert!(!message.contains("uncommitted changes"), "{clean}");
+    std::fs::write(path.join("pending"), "preserve this edit")?;
+    let dirty = send_rpc(&mut ws, 5, "workspace.archive", Some(params)).await?;
+    let message = dirty["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("submodules"), "{dirty}");
+    assert!(message.contains("uncommitted changes"), "{dirty}");
+    assert!(message.contains("confirmation required"), "{dirty}");
+    assert!(path.join("pending").is_file());
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+/// A managed worktree with one tracked file, made through the Daemon.
+struct Managed {
+    harness: SessionTestHarness,
+    ws: WsClient,
+    source: std::path::PathBuf,
+    id: String,
+    checkout: std::path::PathBuf,
+    next_request: i64,
+}
+
+impl Managed {
+    async fn create() -> anyhow::Result<Self> {
+        let harness = SessionTestHarness::start().await?;
+        let source = harness.tmp.path().join("repo");
+        init_git_repo(&source)?;
+        std::fs::write(source.join("tracked"), "tracked\n")?;
+        git(&source, &["add", "tracked"])?;
+        commit(&source)?;
+        let mut ws = harness.connect().await?;
+        initialize_v3(&mut ws, 1).await?;
+        let added = send_rpc(
+            &mut ws,
+            2,
+            METHOD_WORKSPACE_ADD,
+            Some(json!({"path": source})),
+        )
+        .await?;
+        send_rpc(
+            &mut ws,
+            3,
+            "workspace.create_worktree",
+            Some(json!({
+                "workspace_id": added["result"]["workspace"]["id"],
+                "branch": "feature/kept", "new_branch": true,
+            })),
+        )
+        .await?;
+        let changed = notification(&mut ws, "workspace.changed").await?;
+        let id = changed["workspace"]["id"]
+            .as_str()
+            .context("worktree id")?
+            .to_owned();
+        let checkout = std::path::PathBuf::from(
+            changed["workspace"]["path"]
+                .as_str()
+                .context("worktree path")?,
+        );
+        Ok(Self {
+            harness,
+            ws,
+            source,
+            id,
+            checkout,
+            next_request: 10,
+        })
+    }
+
+    /// Restarts the Daemon after `edit` changed its persisted Workspace registry.
+    async fn restart(mut self, edit: impl FnOnce(&mut Value, &str)) -> anyhow::Result<Self> {
+        let path = self.harness.tmp.path().join("data/workspaces.json");
+        let tmp = self.harness.tmp;
+        self.harness.handle.shutdown().await;
+        let mut registry: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        edit(&mut registry, &self.id);
+        std::fs::write(&path, serde_json::to_vec_pretty(&registry)?)?;
+        self.harness = SessionTestHarness::start_in(tmp, false).await?;
+        self.ws = self.harness.connect().await?;
+        initialize_v3(&mut self.ws, 1).await?;
+        Ok(self)
+    }
+
+    async fn archive(&mut self, force: bool) -> anyhow::Result<Value> {
+        self.next_request += 1;
+        send_rpc(
+            &mut self.ws,
+            self.next_request,
+            "workspace.archive",
+            Some(json!({"workspace_id": self.id, "force": force})),
+        )
+        .await
+    }
+
+    fn staged(&self) -> std::path::PathBuf {
+        self.checkout.with_file_name("removing")
+    }
+
+    fn git_lists_checkout(&self) -> anyhow::Result<bool> {
+        let output = std::process::Command::new("git")
+            .current_dir(&self.source)
+            .args(["worktree", "list", "--porcelain", "-z"])
+            .output()?;
+        anyhow::ensure!(output.status.success(), "git worktree list failed");
+        Ok(String::from_utf8(output.stdout)?.split('\0').any(|line| {
+            line.strip_prefix("worktree ")
+                .is_some_and(|entry| Path::new(entry) == self.checkout)
+        }))
+    }
+
+    async fn assert_archived(mut self) -> anyhow::Result<()> {
+        assert!(!self.checkout.exists());
+        assert!(!self.staged().exists());
+        assert!(!self.checkout.parent().context("slot")?.exists());
+        assert!(!self.git_lists_checkout()?);
+        git(
+            &self.source,
+            &["show-ref", "--verify", "refs/heads/feature/kept"],
+        )?;
+        let listed = send_rpc(&mut self.ws, 900, METHOD_WORKSPACE_LIST, None).await?;
+        let listed = listed["result"]["workspaces"]
+            .as_array()
+            .context("workspaces")?;
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        let registry = read_workspace_registry(&self.harness)?;
+        assert!(registry.get("removing_worktrees").is_none(), "{registry}");
+        self.harness.handle.shutdown().await;
+        Ok(())
+    }
+}
+
+fn error_text(response: &Value) -> &str {
+    response["error"]["message"].as_str().unwrap_or_default()
+}
+
+fn mark_removing(registry: &mut Value, id: &str) {
+    registry["removing_worktrees"] = json!([id]);
+}
+
+/// A read-only slot makes the rename fail, as an open file does on Windows.
+#[cfg(unix)]
+#[tokio::test]
+async fn archive_whose_rename_fails_deletes_nothing_and_finishes_later() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut managed = Managed::create().await?;
+    let slot = managed.checkout.parent().context("slot")?.to_owned();
+    std::fs::write(managed.checkout.join("untracked"), "untracked")?;
+    std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o500))?;
+    let failed = managed.archive(true).await;
+    std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o700))?;
+    let failed = failed?;
+
+    let message = error_text(&failed);
+    assert!(message.contains("Sessions archived"), "{failed}");
+    assert!(message.contains("Nothing was deleted"), "{failed}");
+    assert!(
+        message.contains(managed.checkout.to_str().context("UTF-8")?),
+        "{failed}"
+    );
+    assert!(managed.checkout.join(".git").is_file());
+    assert!(managed.checkout.join("tracked").is_file());
+    assert!(managed.checkout.join("untracked").is_file());
+    assert!(managed.git_lists_checkout()?);
+
+    let mut managed = managed.restart(|_, _| {}).await?;
+    let archived = managed.archive(true).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn archive_with_an_open_file_deletes_nothing_and_finishes_later() -> anyhow::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let mut managed = Managed::create().await?;
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(managed.checkout.join("tracked"))?;
+    let failed = managed.archive(true).await?;
+    assert!(
+        error_text(&failed).contains("Nothing was deleted"),
+        "{failed}"
+    );
+    assert!(managed.checkout.join(".git").is_file());
+    assert!(managed.git_lists_checkout()?);
+    drop(held);
+    let archived = managed.archive(true).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}
+
+/// The Daemon stopped after the rename: Git still lists the worktree, so
+/// nothing is deleted yet and every check of the archive applies again.
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test simulates an interrupted worktree archive"
+)]
+async fn archive_interrupted_after_the_rename_checks_the_worktree_again() -> anyhow::Result<()> {
+    let managed = Managed::create().await?;
+    std::fs::write(managed.checkout.join("untracked"), "untracked")?;
+    std::fs::rename(&managed.checkout, managed.staged())?;
+    let mut managed = managed.restart(mark_removing).await?;
+    let refused = managed.archive(false).await?;
+    assert!(
+        error_text(&refused).contains("uncommitted changes; confirmation required"),
+        "{refused}"
+    );
+    assert!(managed.checkout.join("untracked").is_file());
+    let archived = managed.archive(true).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test simulates an interrupted worktree archive"
+)]
+async fn archive_interrupted_while_deleting_finishes() -> anyhow::Result<()> {
+    let managed = Managed::create().await?;
+    std::fs::rename(&managed.checkout, managed.staged())?;
+    git(&managed.source, &["worktree", "prune", "--expire", "now"])?;
+    std::fs::remove_file(managed.staged().join(".git"))?;
+    let mut managed = managed.restart(mark_removing).await?;
+    let archived = managed.archive(false).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}
+
+#[tokio::test]
+async fn archive_interrupted_before_the_rename_or_after_the_delete_finishes() -> anyhow::Result<()>
+{
+    let mut managed = Managed::create().await?.restart(mark_removing).await?;
+    let archived = managed.archive(false).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await?;
+
+    let managed = Managed::create().await?;
+    std::fs::remove_dir_all(&managed.checkout)?;
+    git(&managed.source, &["worktree", "prune", "--expire", "now"])?;
+    let mut managed = managed.restart(mark_removing).await?;
+    let archived = managed.archive(false).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}
+
+/// `git worktree remove` stopped on an open file: `.git` and the Git entry are gone.
+#[tokio::test]
+async fn archive_of_a_worktree_without_git_data_needs_confirmation() -> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    std::fs::remove_file(managed.checkout.join(".git"))?;
+    git(&managed.source, &["worktree", "prune", "--expire", "now"])?;
+    let outside = managed.harness.tmp.path().join("outside");
+    std::fs::create_dir(&outside)?;
+    std::fs::write(outside.join("keep"), "keep")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, managed.checkout.join("link"))?;
+    #[cfg(windows)]
+    anyhow::ensure!(
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(managed.checkout.join("link"))
+            .arg(&outside)
+            .status()?
+            .success(),
+        "mklink failed"
+    );
+
+    let refused = managed.archive(false).await?;
+    assert!(
+        error_text(&refused).contains("Git data is missing"),
+        "{refused}"
+    );
+    assert!(
+        error_text(&refused).contains("confirmation required"),
+        "{refused}"
+    );
+    assert!(managed.checkout.join("tracked").is_file());
+    let archived = managed.archive(true).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    assert_eq!(std::fs::read_to_string(outside.join("keep"))?, "keep");
+    managed.assert_archived().await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test moves a worktree slot behind a link"
+)]
+async fn archive_refuses_a_folder_without_git_data_behind_a_link() -> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    std::fs::remove_file(managed.checkout.join(".git"))?;
+    git(&managed.source, &["worktree", "prune", "--expire", "now"])?;
+    let slot = managed.checkout.parent().context("slot")?.to_owned();
+    let moved = managed.harness.tmp.path().join("moved");
+    std::fs::rename(&slot, &moved)?;
+    std::os::unix::fs::symlink(&moved, &slot)?;
+    let refused = managed.archive(true).await?;
+    assert!(
+        error_text(&refused).contains("path has changed"),
+        "{refused}"
+    );
+    assert!(moved.join("checkout/tracked").is_file());
+    managed.harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_refuses_a_folder_without_git_data_that_holds_another_worktree()
+-> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    std::fs::remove_file(managed.checkout.join(".git"))?;
+    git(&managed.source, &["worktree", "prune", "--expire", "now"])?;
+    let inner = managed.checkout.join("inner");
+    git(
+        &managed.source,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "inner",
+            inner.to_str().context("UTF-8")?,
+        ],
+    )?;
+    let refused = managed.archive(true).await?;
+    assert!(
+        error_text(&refused).contains("Git lists another worktree"),
+        "{refused}"
+    );
+    assert!(inner.join("tracked").is_file());
+    assert!(managed.checkout.join("tracked").is_file());
+    managed.harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_refuses_a_checkout_that_holds_an_ignored_nested_worktree() -> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    std::fs::write(managed.checkout.join(".gitignore"), ".worktrees/\n")?;
+    git(&managed.checkout, &["add", ".gitignore"])?;
+    commit(&managed.checkout)?;
+
+    let inner = managed.checkout.join(".worktrees/b");
+    git(
+        &managed.checkout,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "nested-ignored",
+            inner.to_str().context("UTF-8")?,
+        ],
+    )?;
+    let draft = inner.join("draft.txt");
+    std::fs::write(&draft, "uncommitted nested work\n")?;
+
+    let status = std::process::Command::new("git")
+        .current_dir(&managed.checkout)
+        .args(["status", "--porcelain=v1", "--untracked-files=all"])
+        .output()?;
+    anyhow::ensure!(status.status.success(), "git status failed");
+    assert!(
+        status.stdout.is_empty(),
+        "outer checkout must be clean: {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+
+    for force in [false, true] {
+        let refused = managed.archive(force).await?;
+        assert!(
+            error_text(&refused).contains("Git lists another worktree"),
+            "force={force}: {refused}"
+        );
+        assert!(
+            error_text(&refused).contains("nothing was deleted"),
+            "force={force}: {refused}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&draft)?,
+            "uncommitted nested work\n",
+            "force={force}: nested draft must stay on disk"
+        );
+        assert!(
+            inner.join("tracked").is_file(),
+            "force={force}: nested checkout must stay on disk"
+        );
+        assert!(
+            managed.checkout.join("tracked").is_file(),
+            "force={force}: outer checkout must stay on disk"
+        );
+        assert!(
+            managed.git_lists_checkout()?,
+            "force={force}: Git must still list the outer checkout"
+        );
+    }
+
+    managed.harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn archive_whose_delete_stops_part_way_names_the_rest_and_finishes_later()
+-> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut managed = Managed::create().await?;
+    let sealed = managed.checkout.join("sealed");
+    std::fs::create_dir(&sealed)?;
+    std::fs::write(sealed.join("file"), "sealed")?;
+    std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o500))?;
+    let failed = managed.archive(true).await;
+    let staged = managed.staged();
+    std::fs::set_permissions(
+        staged.join("sealed"),
+        std::fs::Permissions::from_mode(0o700),
+    )?;
+    let failed = failed?;
+
+    assert!(
+        error_text(&failed).contains("Sessions archived"),
+        "{failed}"
+    );
+    assert!(
+        error_text(&failed).contains(staged.to_str().context("UTF-8")?),
+        "{failed}"
+    );
+    assert!(staged.join("sealed/file").is_file());
+    assert!(!managed.git_lists_checkout()?);
+
+    let mut managed = managed.restart(|_, _| {}).await?;
+    let archived = managed.archive(false).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}
+
+/// Reads the Workspace list until the entry has this `missing` state.
+async fn wait_for_missing(ws: &mut WsClient, missing: bool) -> anyhow::Result<()> {
+    // The ticket allows 5 s. The request ID is new for each read.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for request in 1000.. {
+            let listed = send_rpc(ws, request, METHOD_WORKSPACE_LIST, None).await?;
+            let entry = &listed["result"]["workspaces"][0];
+            if entry["missing"].as_bool().unwrap_or(false) == missing {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::bail!("out of request IDs")
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("missing = {missing} did not appear"))?
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test renames the Workspace folder"
+)]
+#[cfg_attr(
+    not(windows),
+    expect(
+        clippy::unused_async,
+        reason = "Windows retries asynchronously with tokio::time::sleep"
+    )
+)]
+async fn rename_dir_for_test(from: &Path, to: &Path) -> anyhow::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        // On Windows, head_watcher polls Git on a short timer in this test, and
+        // Windows refuses to rename a directory while a child git.exe uses it as CWD
+        // (os error 32) or a transient handle denies access (os error 5).
+        let mut remaining = Duration::from_secs(2);
+        let mut delay = Duration::from_millis(25);
+        loop {
+            match std::fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(5 | 32 | 33))
+                        && !remaining.is_zero() =>
+                {
+                    let wait = delay.min(remaining);
+                    tokio::time::sleep(wait).await;
+                    remaining = remaining.saturating_sub(wait);
+                    delay = (delay * 2).min(Duration::from_millis(100));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_renamed_folder_is_missing_until_it_is_back() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start_with_head_intervals(
+        Duration::from_millis(150),
+        Duration::from_millis(200),
+    )
+    .await?;
+    register_fake_harness(&harness.handle, "slow_reply", None, vec![]);
+    let root = dunce::canonicalize(harness.tmp.path())?;
+    let repo = root.join("repo");
+    let moved = root.join("renamed");
+    init_git_repo(&repo)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo})),
+    )
+    .await?;
+    let id = added["result"]["workspace"]["id"].clone();
+    let create = json!({"workspace_id": id, "harness": "fake"});
+    let session = send_rpc(&mut ws, 3, "session.create", Some(create.clone())).await?;
+    let session_id = session["result"]["session"]["id"].clone();
+    assert!(session_id.is_string(), "{session}");
+    let registry = harness.tmp.path().join("data/workspaces.json");
+    let registered = std::fs::read(&registry)?;
+
+    // End the fake agent through Daemon shutdown so no process holds the folder as its
+    // working directory: Windows refuses to rename a folder that is an open process CWD.
+    drop(ws);
+    let harness = harness.restart().await?;
+    register_fake_harness(&harness.handle, "slow_reply", None, vec![]);
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    rename_dir_for_test(&repo, &moved).await?;
+    wait_for_missing(&mut ws, true).await?;
+
+    let refused = send_rpc(&mut ws, 4, "session.create", Some(create.clone())).await?;
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert_eq!(message, format!("Folder not found: {}", repo.display()));
+    let prompt = json!({"session_id": session_id, "text": "hello"});
+    let refused = send_rpc(&mut ws, 5, "session.prompt", Some(prompt)).await?;
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert_eq!(message, format!("Folder not found: {}", repo.display()));
+    let listed = send_rpc(&mut ws, 6, "session.list", Some(json!({}))).await?;
+    assert_eq!(listed["result"]["sessions"][0]["id"], session_id);
+    assert_eq!(listed["result"]["sessions"][0]["archived"], false);
+    assert_eq!(std::fs::read(&registry)?, registered, "nothing changes");
+    assert!(!repo.exists());
+
+    rename_dir_for_test(&moved, &repo).await?;
+    wait_for_missing(&mut ws, false).await?;
+
+    // A new Client learns the state at once.
+    ws.close(None).await?;
+    while ws.next().await.is_some() {}
+    rename_dir_for_test(&repo, &moved).await?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    tokio::time::timeout(Duration::from_secs(1), wait_for_missing(&mut ws, true)).await??;
+    rename_dir_for_test(&moved, &repo).await?;
+    wait_for_missing(&mut ws, false).await?;
+
+    // Another repository at the same path is not the registered one.
+    rename_dir_for_test(&repo, &moved).await?;
+    init_git_repo(&repo)?;
+    std::fs::remove_dir_all(repo.join(".git"))?;
+    let elsewhere = root.join("elsewhere.git");
+    git(
+        &repo,
+        &[
+            "init",
+            "--quiet",
+            "--separate-git-dir",
+            &elsewhere.display().to_string(),
+        ],
+    )?;
+    wait_for_missing(&mut ws, true).await?;
+    let refused = send_rpc(&mut ws, 7, "session.create", Some(create)).await?;
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains(&repo.display().to_string()), "{refused}");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Integration test replaces the repository Git directory"
+)]
+async fn a_replaced_git_directory_is_watched_again() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start_with_head_intervals(
+        Duration::from_millis(150),
+        Duration::from_millis(200),
+    )
+    .await?;
+    let repo = dunce::canonicalize(harness.tmp.path())?.join("repo");
+    init_git_repo(&repo)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo})),
+    )
+    .await?;
+    // The first folder check records the directory that is there now.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // The same repository in a new directory, for example from a backup.
+    let copied = Command::new("cp")
+        .current_dir(&repo)
+        .args(["-R", ".git", ".git.new"])
+        .status()?;
+    anyhow::ensure!(copied.success(), "cp failed");
+    std::fs::rename(repo.join(".git"), repo.join(".git.old"))?;
+    std::fs::rename(repo.join(".git.new"), repo.join(".git"))?;
+    // 5x the 200 ms folder check interval so the replaced .git directory is re-watched.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+
+    git(&repo, &["symbolic-ref", "HEAD", "refs/heads/other"])?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for request in 1000.. {
+            let listed = send_rpc(&mut ws, request, METHOD_WORKSPACE_LIST, None).await?;
+            if listed["result"]["workspaces"][0]["branch"] == "other" {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::bail!("out of request IDs")
+    })
+    .await?
 }

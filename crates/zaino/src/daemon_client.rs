@@ -26,7 +26,7 @@ use zaino_protocol::{
     SessionSetModelParams, SessionSetModelResult, SessionSubscribeParams, SessionSubscribeResult,
     SettingsGetResult, SettingsUpdateParams, ShownSessionsParams, SyncRunResult,
     SyncStatusChangedNotification, SyncStatusResult, WorkspaceAddParams, WorkspaceAddResult,
-    WorkspaceListResult,
+    WorkspaceArchiveParams, WorkspaceChangedNotification, WorkspaceListResult,
 };
 /// Settings actions for the optional RTK executable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +65,12 @@ pub enum DaemonNotification {
     UsageChanged,
     /// A Session produced a live sequenced event (`session.event`).
     SessionEvent(SessionEventEnvelope),
+    /// The Workspace list or the Session list changed (`lists.changed`).
+    ListsChanged,
+    /// A Workspace was created or archived, or creation failed (`workspace.changed`).
+    WorkspaceChanged(WorkspaceChangedNotification),
+    /// A Workspace script emitted output or finished (`script.output`).
+    ScriptOutput(zaino_protocol::ScriptOutputNotification),
     /// A Workspace's file-completion watch entered degraded mode (`complete.paths.degraded`).
     CompletePathsDegraded(CompletePathsDegradedNotification),
     /// The WebSocket transport closed; the Client must enter the offline state.
@@ -132,10 +138,16 @@ pub enum DaemonClientError {
         expected: u32,
     },
     /// WebSocket connection or RPC call timed out.
-    #[error("Daemon RPC `{operation}` timed out")]
+    #[error("{}", timeout_message(.operation))]
     Timeout {
         /// Operation name.
         operation: String,
+    },
+    /// Client called a method that has no rule in the protocol table.
+    #[error("unknown Daemon RPC method `{method}`")]
+    UnknownMethod {
+        /// RPC method name.
+        method: String,
     },
     /// Underlying WebSocket transport closed or failed.
     #[error("Daemon WebSocket transport error: {detail}")]
@@ -162,6 +174,23 @@ pub enum DaemonClientError {
         /// Method name.
         method: String,
     },
+    /// The encoded JSON request is larger than the WebSocket frame limit.
+    #[error("request `{method}` is too large: {size} bytes exceeds the {limit} byte frame limit")]
+    RequestTooLarge {
+        /// RPC method name.
+        method: String,
+        /// Encoded JSON request size in bytes.
+        size: usize,
+        /// Maximum WebSocket frame size in bytes.
+        limit: usize,
+    },
+}
+
+fn timeout_message(operation: &str) -> String {
+    match zaino_protocol::timeout_message(operation) {
+        Some(note) => format!("Daemon RPC `{operation}` timed out. {note}"),
+        None => format!("Daemon RPC `{operation}` timed out"),
+    }
 }
 
 /// Async transport boundary between Zaino Client view models and `zaino-daemon`.
@@ -290,6 +319,15 @@ pub trait DaemonClient: Send + Sync {
 
     /// Lists registered Workspaces via `workspace.list`.
     fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult>;
+
+    /// Archives a managed worktree Workspace via `workspace.archive`.
+    fn workspace_archive(&self, params: WorkspaceArchiveParams) -> ClientFuture<'_, ()>;
+
+    /// Cancels an accepted Workspace script operation via `workspace.cancel_operation`.
+    fn workspace_cancel_operation(
+        &self,
+        params: zaino_protocol::WorkspaceOperation,
+    ) -> ClientFuture<'_, ()>;
 
     /// Creates and starts a Session via `session.create`.
     fn session_create(&self, params: SessionCreateParams) -> ClientFuture<'_, SessionCreateResult>;

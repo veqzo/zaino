@@ -328,13 +328,29 @@ fn plan_hooks(
             expanded_res.inline_substituted_vars,
         );
 
+        let event_name = agy_hook_event_name(hook.event);
+        let approval_matcher = match (&hook.matcher, hook.event) {
+            (_, HookEvent::SessionStart | HookEvent::SessionEnd) => None,
+            // The Session matcher adds only the ACP names of the same edit tools,
+            // so one approval covers both generate and agy Sessions.
+            (Some(HookMatcher::Tool(tool)), HookEvent::PreToolUse | HookEvent::PostToolUse) => {
+                hook_matcher(*tool)
+            }
+            (Some(HookMatcher::Raw(raw)), HookEvent::PreToolUse | HookEvent::PostToolUse)
+                if !raw.is_empty() =>
+            {
+                Some(raw.as_str())
+            }
+            _ => Some(agy_matcher.as_str()),
+        };
+
         if !allow(PlannedCommand {
             harness: Harness::Agy,
             store_path: &hook.store_path,
             name: &hook.name,
             kind: CommandKind::Hook {
-                event: "",
-                matcher: None,
+                event: event_name,
+                matcher: approval_matcher,
                 script_hash: expanded_res.script_hash.as_deref(),
             },
             value: &agy_hook_handler(expanded_res.template, ctx.platform, hook.timeout),
@@ -439,6 +455,15 @@ fn agy_hook_handler(
         handler.insert("timeout".to_owned(), Value::from(timeout));
     }
     Value::Object(handler)
+}
+
+fn agy_hook_event_name(event: HookEvent) -> &'static str {
+    match event {
+        HookEvent::SessionStart => "SessionStart",
+        HookEvent::SessionEnd => "Stop",
+        HookEvent::PreToolUse => "PreToolUse",
+        HookEvent::PostToolUse => "PostToolUse",
+    }
 }
 
 fn translate_agy_matcher(
@@ -702,7 +727,8 @@ fn session_plan(
         true,
         &mut generation,
         &mut |command| {
-            let path = command.store_path.to_owned();
+            let path =
+                crate::visible_approval_spaces(&command.store_path.escape_debug().to_string());
             if allow(command) {
                 true
             } else {
@@ -1044,7 +1070,7 @@ pub(crate) fn visit_native_guards<'a>(
         return;
     }
     for (name, spec) in crate::plan::json_entries(value) {
-        for (_, groups) in crate::plan::json_entries(spec) {
+        for (event, groups) in crate::plan::json_entries(spec) {
             for group in groups.as_array().into_iter().flatten() {
                 for handler in
                     std::iter::once(group).chain(group["hooks"].as_array().into_iter().flatten())
@@ -1054,8 +1080,8 @@ pub(crate) fn visit_native_guards<'a>(
                         store_path: "",
                         name,
                         kind: CommandKind::Hook {
-                            event: "",
-                            matcher: None,
+                            event,
+                            matcher: group["matcher"].as_str(),
                             script_hash: None,
                         },
                         value: handler,

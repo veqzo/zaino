@@ -560,3 +560,57 @@ fn repeated_markers_have_monotone_and_linear_scan_work() {
         );
     }
 }
+
+#[test]
+fn search_by_value_depends_on_the_length_of_the_value() {
+    // (name, value, text, redacted text)
+    let cases = [
+        ("DB_PIN", "4821", "login 4821", "login [redacted]"),
+        ("DB_PIN", "4821", "port 48210", "port 48210"),
+        ("DB_PIN", "4821", "a4821 4821_ é4821", "a4821 4821_ é4821"),
+        ("DB_PIN", "4821", "'4821', 4821", "'[redacted]', [redacted]"),
+        (
+            "API_TOKEN",
+            "synthetic-value",
+            "xsynthetic-valuex",
+            "x[redacted]x",
+        ),
+        ("COREPACK_ENABLE_AUTO_PIN", "0", "port 8080", "port 8080"),
+        ("DB_PIN", "80", "port 8080 80", "port 8080 80"),
+        ("DB_PIN", "s3cr3t", "-p s3cr3t", "-p [redacted]"),
+        // Characters count, not bytes.
+        ("DB_PIN", "äöü", "is äöü", "is äöü"),
+        ("DB_PIN", "äöüß", "is äöüß", "is [redacted]"),
+        ("DB_PIN", "ééééééé", "xééééééé", "xééééééé"),
+        ("DB_PIN", "éééééééé", "xéééééééé", "x[redacted]"),
+        // A rejected match must not hide a later one that overlaps it.
+        ("DB_PIN", "a-a-a", "xa-a-a-a", "xa-[redacted]"),
+        // Each line follows the rule for its own length.
+        (
+            "DB_PIN",
+            "synthetic-long-line\r\nwxyz\nab",
+            "xsynthetic-long-linex wxyz wxyzq ab",
+            "x[redacted]x [redacted] wxyzq ab",
+        ),
+    ];
+    for (name, value, text, redacted) in cases {
+        let mut process = SecretMap::new();
+        process.insert_env(name.to_owned(), value.to_owned());
+        let mut dotenv = SecretMap::new();
+        dotenv.insert_dotenv(name.to_owned(), value.to_owned());
+        let hidden = text != redacted;
+        for secrets in [process, dotenv] {
+            assert_eq!(secrets.redact_approval(text), redacted, "{name}: {text}");
+            assert_eq!(
+                secrets.contains_private_value_line_in(text),
+                hidden,
+                "{name}: {text}"
+            );
+            assert_eq!(
+                secrets.contains_value_line_in(text),
+                hidden,
+                "{name}: {text}"
+            );
+        }
+    }
+}

@@ -16,6 +16,16 @@ use crate::daemon_client::{DaemonClient, DaemonClientError, RtkAction};
 use crate::model::settings::UiScale;
 use crate::model::workspaces::DaemonId;
 
+#[derive(Default)]
+struct ApprovalRefresh {
+    timer: Option<gpui::Task<()>>,
+    #[cfg(test)]
+    renders: usize,
+    #[cfg(test)]
+    requests: usize,
+    busy: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingWorkspaceConfirm {
     daemon: DaemonId,
@@ -72,8 +82,56 @@ use crate::model::{
     SettingsViewModel,
 };
 use crate::theme::{colors, layout};
+use zaino_protocol::escape_terminal_text;
 
 mod render;
+
+/// Text and item the shell shows in the hold-to-delete overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HoldDeleteRequest {
+    pub(crate) title: String,
+    pub(crate) explanation: String,
+    pub(crate) item_name: String,
+    pub(crate) branch: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArchiveFlow {
+    workspace_id: String,
+    path: String,
+    name: String,
+    branch: String,
+    force: bool,
+}
+
+/// What the Settings page shows after a refused, cancelled or failed archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArchiveFeedback {
+    workspace_id: String,
+    text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScriptFinished {
+    exit_code: Option<i32>,
+    error: Option<String>,
+}
+
+/// Finished script runs kept on the page. Running ones are always kept.
+const FINISHED_SCRIPT_RUNS: usize = 5;
+
+#[derive(Debug, Clone)]
+struct ScriptRunView {
+    operation_id: String,
+    workspace_id: String,
+    script: zaino_protocol::WorkspaceScript,
+    output: String,
+    finished: Option<ScriptFinished>,
+    cancel_requested: bool,
+    cancel_error: Option<String>,
+    /// Scroll position of the output box.
+    scroll: gpui::ScrollHandle,
+}
 
 /// Events sent from the Settings page to the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +148,17 @@ pub(crate) enum SettingsEvent {
     },
     /// Per-device Client settings changed; the shell re-reads them on render.
     ClientSettingsChanged,
+    /// Show or replace the shell's hold-to-delete dialog.
+    HoldDelete(HoldDeleteRequest),
+    /// Dismiss the shell's hold-to-delete dialog.
+    CloseHoldDelete,
+    /// The Daemon archived a worktree Workspace; update the sidebar and tabs.
+    WorkspaceArchived {
+        /// Archived Workspace identifier.
+        workspace_id: String,
+        /// Display name used in the toast.
+        name: String,
+    },
 }
 
 impl EventEmitter<SettingsEvent> for SettingsPage {}
@@ -142,6 +211,10 @@ impl SettingsFocus {
 }
 
 /// GPUI entity that owns the Settings view model and its local text-field focus.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Settings page holds independent device and request busy flags"
+)]
 pub(crate) struct SettingsPage {
     pub(crate) host_paths: Option<Arc<std::collections::BTreeMap<String, String>>>,
     // The Local page owns the device settings and serializes all writes.
@@ -159,6 +232,13 @@ pub(crate) struct SettingsPage {
     workspace_add_seq: u64,
     workspace_add_busy: bool,
     workspace_confirm: Option<PendingWorkspaceConfirm>,
+    archive: Option<ArchiveFlow>,
+    archive_busy: bool,
+    archive_seq: u64,
+    archive_feedback: Option<ArchiveFeedback>,
+    /// One entry per script operation, oldest first.
+    script_runs: Vec<ScriptRunView>,
+    approval_refresh: ApprovalRefresh,
     scripts: Option<Vec<zaino_protocol::PendingApproval>>,
     rtk: RtkView,
     rtk_status: Option<tokio::task::AbortHandle>,
@@ -240,13 +320,17 @@ impl SettingsPage {
     }
 
     fn build(rt: Arc<Runtime>, settings_path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+        let mut model = SettingsViewModel::new(ClientSettings::default());
+        model.client.publish(cx);
+        cx.observe_self(|page, cx| page.model.client.publish(cx))
+            .detach();
         Self {
             local: None,
             host_paths: None,
             connections: None,
             progress_subscriptions: Vec::new(),
             rt,
-            model: SettingsViewModel::new(ClientSettings::default()),
+            model,
             focus: SettingsFocus::new(cx),
             client: None,
             settings_path,
@@ -256,7 +340,13 @@ impl SettingsPage {
             workspace_add_seq: 0,
             workspace_add_busy: false,
             workspace_confirm: None,
+            archive: None,
+            archive_busy: false,
+            archive_seq: 0,
+            archive_feedback: None,
+            script_runs: Vec::new(),
             rtk: RtkView::Pending("Disconnected"),
+            approval_refresh: ApprovalRefresh::default(),
             scripts: None,
             rtk_status: None,
             save_queue: ClientSaveQueue::default(),
@@ -264,8 +354,18 @@ impl SettingsPage {
     }
 
     /// Returns the Reduce motion preference loaded from local Client settings.
-    pub const fn reduce_motion(&self) -> bool {
+    pub fn reduce_motion(&self) -> bool {
         self.model.reduce_motion()
+    }
+
+    /// Returns whether a notice is currently displayed.
+    pub(crate) fn has_notice(&self) -> bool {
+        self.model.notice().is_some()
+    }
+
+    /// Clears a stale notice after the developer leaves the Settings page.
+    pub(crate) fn leave_settings(&mut self) {
+        self.model.clear_notice();
     }
 
     /// Whether the initial local Client settings load has completed.
@@ -289,7 +389,7 @@ impl SettingsPage {
     }
 
     /// Returns whether sidebar Session rows show the Session Progress line.
-    pub const fn show_session_progress_in_sidebar(&self) -> bool {
+    pub fn show_session_progress_in_sidebar(&self) -> bool {
         self.model.show_session_progress_in_sidebar()
     }
 
@@ -314,37 +414,68 @@ impl SettingsPage {
 
     /// Connects the page to the Daemon and loads its values.
     pub fn connect(&mut self, client: Arc<dyn DaemonClient>, cx: &mut Context<Self>) {
+        self.approval_refresh.timer = None;
+        self.approval_refresh.busy = false;
         self.scripts = None;
         self.workspace_confirm = None;
         self.workspace_add_busy = false;
         self.workspace_add_seq = self.workspace_add_seq.wrapping_add(1);
+        self.archive = None;
+        self.archive_busy = false;
+        self.archive_seq = self.archive_seq.wrapping_add(1);
+        self.archive_feedback = None;
+        self.script_runs.clear();
         self.client = Some(client);
         self.run_rtk(RtkAction::Status, cx);
         self.reload(cx);
     }
 
     /// Applies a `sync.status` payload to the read-only branch row.
-    pub fn apply_sync_status(&mut self, status: zaino_protocol::SyncStatusResult) {
+    pub fn apply_sync_status(
+        &mut self,
+        status: zaino_protocol::SyncStatusResult,
+        cx: &mut Context<Self>,
+    ) {
         self.model.apply_sync_status(status);
+        cx.notify();
     }
 
     fn request_rtk_install(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
         self.rtk = RtkView::Confirm;
         cx.notify();
     }
 
     fn confirm_rtk_install(&mut self, cx: &mut Context<Self>) {
         if matches!(self.rtk, RtkView::Confirm) {
+            self.model.clear_status();
             self.run_rtk(RtkAction::InstallConfirmed, cx);
         }
     }
 
-    fn review_scripts(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+    fn review_scripts(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.approval_refresh.busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
+        self.model.clear_status();
         let target = client.clone();
-        let task = self.rt.spawn(async move { target.approve(ids).await });
+        self.approval_refresh.busy = true;
+        #[cfg(test)]
+        {
+            self.approval_refresh.requests += 1;
+        }
+        let task = self.rt.spawn(async move {
+            let response = target.approve(id.iter().cloned().collect()).await;
+            if id.is_some() && response.is_err() {
+                // A stale ID must never be retried with its replacement.
+                (target.approve(Vec::new()).await, true)
+            } else {
+                (response, false)
+            }
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             drop(this.update(cx, |page, cx| {
@@ -355,21 +486,22 @@ impl SettingsPage {
                 {
                     return;
                 }
-                if let Ok(Ok(response)) = result {
-                    page.scripts = Some(
-                        response
-                            .pending_approvals
-                            .into_iter()
-                            .filter(|p| p.harness == "workspace")
-                            .collect(),
-                    );
+                page.approval_refresh.busy = false;
+                let (pending, failed) = if let Ok((Ok(response), rejected)) = result {
+                    (Some(response.pending_approvals), rejected)
                 } else {
+                    (None, true)
+                };
+                if page.scripts != pending {
+                    page.scripts = pending;
+                    cx.notify();
+                }
+                if failed {
                     cx.emit(SettingsEvent::Toast {
-                        text: "Cannot update script approvals. Refresh and retry.".into(),
+                        text: "Cannot confirm approvals. Review the pending entries again.".into(),
                         is_error: true,
                     });
                 }
-                cx.notify();
             }));
         })
         .detach();
@@ -379,6 +511,7 @@ impl SettingsPage {
         let Some(client) = self.client.clone() else {
             return;
         };
+        self.model.clear_status();
         self.rtk = RtkView::Pending(match action {
             RtkAction::Status => "Checking RTK…",
             RtkAction::InstallConfirmed => "Installing RTK…",
@@ -581,6 +714,7 @@ impl SettingsPage {
     }
 
     fn choose_preset(&mut self, preset: EditorPreset, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.clear_status();
         self.model.set_editor_preset(preset);
         self.persist_client_settings(cx);
         if preset == EditorPreset::Custom {
@@ -589,7 +723,7 @@ impl SettingsPage {
         cx.notify();
     }
 
-    pub(crate) const fn ui_scale(&self) -> UiScale {
+    pub(crate) fn ui_scale(&self) -> UiScale {
         self.model.client_settings().ui_scale
     }
 
@@ -597,6 +731,7 @@ impl SettingsPage {
         if self.ui_scale() == scale {
             return;
         }
+        self.model.clear_status();
         let mut settings = self.model.client_settings().clone();
         settings.ui_scale = scale;
         self.model.set_client_settings(settings);
@@ -606,6 +741,7 @@ impl SettingsPage {
     }
 
     fn toggle_reduce_motion(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
         let reduce = !self.model.reduce_motion();
         self.model.set_reduce_motion(reduce);
         cx.set_reduce_motion(reduce);
@@ -614,21 +750,22 @@ impl SettingsPage {
     }
 
     fn toggle_show_session_progress_in_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
         let show = !self.model.show_session_progress_in_sidebar();
         self.set_show_session_progress_in_sidebar(show, cx);
         self.persist_client_settings(cx);
     }
 
     fn add_root(&mut self, cx: &mut Context<Self>) {
-        if self.model.add_new_root() {
-            cx.notify();
-        }
+        self.model.clear_status();
+        self.model.add_new_root();
+        cx.notify();
     }
 
     fn remove_root(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.model.remove_search_root(index) {
-            cx.notify();
-        }
+        self.model.clear_status();
+        self.model.remove_search_root(index);
+        cx.notify();
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -682,6 +819,7 @@ impl SettingsPage {
         if self.busy {
             return;
         }
+        self.model.clear_status();
         if !self.model.daemon_fields_dirty() {
             self.model.set_notice("No changes to save");
             cx.notify();
@@ -698,6 +836,7 @@ impl SettingsPage {
         if self.busy {
             return;
         }
+        self.model.clear_status();
         self.send_update(
             zaino_protocol::SettingsUpdateParams {
                 show_github_tickets: Some(!self.show_github_tickets()),
@@ -717,6 +856,7 @@ impl SettingsPage {
         let Some(client) = self.client.clone() else {
             return;
         };
+        self.model.clear_status();
         self.busy = true;
         let sent = self.model.draft();
         let (tx, rx) = oneshot::channel();
@@ -766,6 +906,7 @@ impl SettingsPage {
         if self.busy {
             return;
         }
+        self.model.clear_status();
         self.busy = true;
         let (tx, rx) = oneshot::channel();
         self.rt.spawn(async move {
@@ -813,6 +954,8 @@ impl SettingsPage {
     }
 
     pub fn open_store_in_editor(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
+        cx.notify();
         let Some(store) = self.model.store_path().map(str::to_owned) else {
             self.model.set_error("Store path is unavailable");
             return;
@@ -890,6 +1033,7 @@ impl SettingsPage {
     }
 
     fn set_text(&mut self, field: SettingsField, text: String, cx: &mut Context<Self>) {
+        self.model.clear_status();
         self.model.set_text(field, text);
         if field == SettingsField::WorkspacePath {
             self.workspace_confirm = None;
@@ -905,8 +1049,10 @@ impl SettingsPage {
     }
 
     fn add_workspace(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
         let path = self.model.workspace_path().trim().to_owned();
         if path.is_empty() {
+            cx.notify();
             return;
         }
         self.send_workspace_add(path, None, cx);
@@ -925,10 +1071,355 @@ impl SettingsPage {
     }
 
     fn cancel_workspace_confirm(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
         self.workspace_confirm = None;
         self.workspace_add_busy = false;
         self.workspace_add_seq = self.workspace_add_seq.wrapping_add(1);
         cx.notify();
+    }
+
+    /// Opens the hold-to-delete dialog for a managed worktree Workspace.
+    pub(crate) fn request_archive(&mut self, workspace_id: &str, cx: &mut Context<Self>) {
+        if self.archive_busy {
+            return;
+        }
+        let Some(workspace) = self
+            .model
+            .workspaces()
+            .iter()
+            .find(|workspace| workspace.id == workspace_id && workspace.managed_worktree)
+            .cloned()
+        else {
+            return;
+        };
+        let branch = workspace
+            .branch
+            .clone()
+            .unwrap_or_else(|| "detached HEAD".to_owned());
+        let flow = ArchiveFlow {
+            workspace_id: workspace.id.clone(),
+            path: workspace.path.clone(),
+            name: workspace.name.clone(),
+            branch: branch.clone(),
+            force: false,
+        };
+        let request = HoldDeleteRequest {
+            title: "Delete worktree".to_owned(),
+            explanation: delete_explanation(&flow.name, &flow.branch),
+            item_name: escape_terminal_text(&flow.name),
+            branch: escape_terminal_text(&branch),
+        };
+        self.archive = Some(flow);
+        self.archive_feedback = None;
+        cx.emit(SettingsEvent::HoldDelete(request));
+        cx.notify();
+    }
+
+    /// Forgets the pending archive after the developer closed the dialog.
+    pub(crate) fn cancel_archive(&mut self, cx: &mut Context<Self>) {
+        if !self.archive_busy && self.archive.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Starts the Daemon archive after a completed hold-to-delete action.
+    pub(crate) fn archive_hold_completed(&mut self, cx: &mut Context<Self>) {
+        if self.archive_busy {
+            return;
+        }
+        let Some(flow) = self.archive.clone() else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            self.archive = None;
+            self.archive_feedback = Some(ArchiveFeedback {
+                workspace_id: flow.workspace_id.clone(),
+                text: format!(
+                    "Daemon is not connected. The worktree {} and its sessions stay on disk. The branch {} stays.",
+                    escape_terminal_text(&flow.path),
+                    escape_terminal_text(&flow.branch)
+                ),
+            });
+            cx.emit(SettingsEvent::CloseHoldDelete);
+            cx.emit(SettingsEvent::Toast {
+                text: "Daemon is not connected".to_owned(),
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        };
+        self.archive_busy = true;
+        self.archive_seq = self.archive_seq.wrapping_add(1);
+        let seq = self.archive_seq;
+        let daemon = self.daemon.clone();
+        let params = zaino_protocol::WorkspaceArchiveParams {
+            workspace_id: flow.workspace_id.clone(),
+            force: flow.force,
+        };
+        let target = client.clone();
+        let task = self
+            .rt
+            .spawn(async move { target.workspace_archive(params).await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            drop(this.update(cx, |page, cx| {
+                if page.archive_seq != seq
+                    || page.daemon != daemon
+                    || !page
+                        .client
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &client))
+                {
+                    tracing::debug!(seq, "ignored stale workspace.archive response");
+                    return;
+                }
+                page.archive_busy = false;
+                match result {
+                    Ok(Ok(())) => {
+                        page.archive = None;
+                        page.archive_feedback = None;
+                        page.model.remove_workspace(&flow.workspace_id);
+                        cx.emit(SettingsEvent::WorkspaceArchived {
+                            workspace_id: flow.workspace_id,
+                            name: flow.name,
+                        });
+                    }
+                    Ok(Err(error)) => {
+                        let message = daemon_error_message(&error);
+                        if !flow.force && message.contains("confirmation required") {
+                            if let Some(active) = page.archive.as_mut() {
+                                active.force = true;
+                            }
+                            let request = HoldDeleteRequest {
+                                title: "Delete worktree".to_owned(),
+                                explanation: confirmation_explanation(&message, &flow.branch),
+                                item_name: escape_terminal_text(&flow.name),
+                                branch: escape_terminal_text(&flow.branch),
+                            };
+                            page.archive_feedback = Some(ArchiveFeedback {
+                                workspace_id: flow.workspace_id,
+                                text: archive_failure_text(&message, &flow.path, &flow.branch),
+                            });
+                            cx.emit(SettingsEvent::HoldDelete(request));
+                        } else {
+                            page.archive = None;
+                            page.archive_feedback = Some(ArchiveFeedback {
+                                workspace_id: flow.workspace_id,
+                                text: archive_failure_text(&message, &flow.path, &flow.branch),
+                            });
+                            cx.emit(SettingsEvent::CloseHoldDelete);
+                            cx.emit(SettingsEvent::Toast {
+                                text: "Worktree archive failed".to_owned(),
+                                is_error: true,
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        let message =
+                            format!("Workspace archive task stopped unexpectedly: {error}");
+                        page.archive = None;
+                        page.archive_feedback = Some(ArchiveFeedback {
+                            workspace_id: flow.workspace_id,
+                            text: archive_failure_text(&message, &flow.path, &flow.branch),
+                        });
+                        cx.emit(SettingsEvent::CloseHoldDelete);
+                        cx.emit(SettingsEvent::Toast {
+                            text: "Worktree archive failed".to_owned(),
+                            is_error: true,
+                        });
+                    }
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    /// Removes an archived Workspace after a `workspace.changed` notification.
+    pub(crate) fn apply_workspace_archived(&mut self, workspace_id: &str, cx: &mut Context<Self>) {
+        let removed = self.model.remove_workspace(workspace_id);
+        if !self.archive_busy
+            && self
+                .archive
+                .as_ref()
+                .is_some_and(|flow| flow.workspace_id == workspace_id)
+        {
+            self.archive = None;
+        }
+        if removed {
+            cx.notify();
+        }
+    }
+
+    /// Refreshes the Workspace list after a `workspace.changed` notification.
+    pub(crate) fn reload_workspaces(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let target = client.clone();
+        let task = self.rt.spawn(async move { target.workspace_list().await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            drop(this.update(cx, |page, cx| {
+                if !page
+                    .client
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &client))
+                {
+                    return;
+                }
+                if let Ok(Ok(list)) = result
+                    && page.model.workspaces() != list.workspaces.as_slice()
+                {
+                    page.model.set_workspaces(list.workspaces);
+                    cx.notify();
+                }
+            }));
+        })
+        .detach();
+    }
+
+    pub(crate) fn archive_feedback(&self, workspace_id: &str) -> Option<&str> {
+        self.archive_feedback
+            .as_ref()
+            .filter(|feedback| feedback.workspace_id == workspace_id)
+            .map(|feedback| feedback.text.as_str())
+    }
+
+    /// Returns whether the Settings page awaits the confirmation hold.
+    #[cfg(test)]
+    pub(crate) fn archive_confirmation_pending(&self) -> bool {
+        !self.archive_busy && self.archive.as_ref().is_some_and(|flow| flow.force)
+    }
+
+    /// Returns the exit code of the latest finished Workspace script.
+    #[cfg(test)]
+    pub(crate) fn script_finished_exit_code(&self) -> Option<i32> {
+        self.script_runs
+            .iter()
+            .rev()
+            .find_map(|run| run.finished.as_ref()?.exit_code)
+    }
+
+    /// Applies one `script.output` notification to the card of its operation.
+    pub(crate) fn apply_script_output(
+        &mut self,
+        notification: zaino_protocol::ScriptOutputNotification,
+        cx: &mut Context<Self>,
+    ) {
+        let index = self
+            .script_runs
+            .iter()
+            .position(|run| run.operation_id == notification.operation_id)
+            .unwrap_or_else(|| {
+                self.script_runs.push(ScriptRunView {
+                    operation_id: notification.operation_id.clone(),
+                    workspace_id: notification.workspace_id.clone(),
+                    script: notification.script,
+                    output: String::new(),
+                    finished: None,
+                    cancel_requested: false,
+                    cancel_error: None,
+                    scroll: gpui::ScrollHandle::new(),
+                });
+                self.script_runs.len() - 1
+            });
+        let Some(view) = self.script_runs.get_mut(index) else {
+            return;
+        };
+        view.workspace_id.clone_from(&notification.workspace_id);
+        view.script = notification.script;
+        match notification.event {
+            zaino_protocol::ScriptOutputEvent::Started => {}
+            zaino_protocol::ScriptOutputEvent::Stdout { text }
+            | zaino_protocol::ScriptOutputEvent::Stderr { text } => {
+                // Follow the end unless the developer scrolled up.
+                let at_end = view.scroll.offset().y <= gpui::px(1.0) - view.scroll.max_offset().y;
+                append_script_output(&mut view.output, &text);
+                if at_end {
+                    view.scroll.scroll_to_bottom();
+                }
+            }
+            zaino_protocol::ScriptOutputEvent::Finished { exit_code, error } => {
+                view.finished = Some(ScriptFinished { exit_code, error });
+                view.cancel_requested = false;
+                self.drop_old_script_runs();
+            }
+        }
+        cx.notify();
+    }
+
+    fn drop_old_script_runs(&mut self) {
+        let finished = self
+            .script_runs
+            .iter()
+            .filter(|run| run.finished.is_some())
+            .count();
+        let mut excess = finished.saturating_sub(FINISHED_SCRIPT_RUNS);
+        self.script_runs.retain(|run| {
+            let drop_run = excess > 0 && run.finished.is_some();
+            if drop_run {
+                excess -= 1;
+            }
+            !drop_run
+        });
+    }
+
+    fn script_run_mut(&mut self, operation_id: &str) -> Option<&mut ScriptRunView> {
+        self.script_runs
+            .iter_mut()
+            .find(|run| run.operation_id == operation_id)
+    }
+
+    /// Requests cancellation of one Workspace script operation.
+    pub(crate) fn cancel_script(&mut self, operation_id: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(run) = self.script_run_mut(operation_id) else {
+            return;
+        };
+        if run.finished.is_some() || run.cancel_requested {
+            return;
+        }
+        run.cancel_requested = true;
+        run.cancel_error = None;
+        let operation_id = run.operation_id.clone();
+        let target = client.clone();
+        let params = zaino_protocol::WorkspaceOperation {
+            operation_id: operation_id.clone(),
+        };
+        let task = self
+            .rt
+            .spawn(async move { target.workspace_cancel_operation(params).await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            drop(this.update(cx, |page, cx| {
+                if !page
+                    .client
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &client))
+                {
+                    return;
+                }
+                if let Some(run) = page.script_run_mut(&operation_id) {
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            run.cancel_requested = false;
+                            run.cancel_error = Some(daemon_error_message(&error));
+                        }
+                        Err(error) => {
+                            run.cancel_requested = false;
+                            run.cancel_error =
+                                Some(format!("Workspace cancel task stopped: {error}"));
+                        }
+                    }
+                    cx.notify();
+                }
+            }));
+        })
+        .detach();
     }
 
     fn send_workspace_add(
@@ -952,7 +1443,7 @@ impl SettingsPage {
         self.workspace_add_seq = self.workspace_add_seq.wrapping_add(1);
         let seq = self.workspace_add_seq;
         let daemon = self.daemon.clone();
-        self.model.clear_error();
+        self.model.clear_status();
         cx.notify();
 
         let target = client.clone();
@@ -993,13 +1484,10 @@ impl SettingsPage {
                     Ok(added) => {
                         page.workspace_confirm = None;
                         page.model.clear_workspace_path();
-                        page.model
-                            .set_notice(format!("Added workspace {}", added.workspace.name));
-                        Self::emit_toast(
-                            format!("Added workspace {}", added.workspace.name),
-                            false,
-                            cx,
-                        );
+                        let name = added.workspace.name.clone();
+                        page.model.upsert_workspace(added.workspace);
+                        page.model.set_notice(format!("Added workspace {name}"));
+                        Self::emit_toast(format!("Added workspace {name}"), false, cx);
                     }
                     Err(err) => {
                         if let Some(pending) = workspace_add_confirmation(&daemon, &err) {
@@ -1015,6 +1503,85 @@ impl SettingsPage {
             }));
         })
         .detach();
+    }
+}
+
+fn append_script_output(output: &mut String, text: &str) {
+    const LIMIT: usize = 64 * 1024;
+    if text.len() >= LIMIT {
+        let start = text.len() - LIMIT;
+        let start = text.floor_char_boundary(start);
+        output.clear();
+        output.push_str(&text[start..]);
+        return;
+    }
+    output.push_str(text);
+    if output.len() > LIMIT {
+        let mut start = output.len() - LIMIT;
+        while !output.is_char_boundary(start) {
+            start += 1;
+        }
+        output.drain(..start);
+    }
+}
+
+fn delete_explanation(name: &str, branch: &str) -> String {
+    let (name, branch) = (escape_terminal_text(name), escape_terminal_text(branch));
+    format!(
+        "This removes {name} and archives its sessions. Ignored files in the worktree are deleted too. It can’t be undone. The branch {branch} stays."
+    )
+}
+
+fn confirmation_explanation(message: &str, branch: &str) -> String {
+    let branch = escape_terminal_text(branch);
+    let submodules = message.contains("submodule");
+    let uncommitted = message.contains("uncommitted changes");
+    // This message also names uncommitted changes, so test for it first.
+    if message.contains("Git data is missing") {
+        return format!(
+            "The Git data of this worktree is missing. Zaino cannot check for uncommitted changes. Holding deletes all files in the folder. It can’t be undone. The branch {branch} stays."
+        );
+    }
+    let reason = match (submodules, uncommitted) {
+        (true, true) => "This worktree contains submodules and has uncommitted changes. Holding discards those changes and deletes it and its submodules.".to_owned(),
+        (true, false) => "This worktree contains submodules. Holding deletes it and its submodules, with any uncommitted changes inside them.".to_owned(),
+        (false, true) => "This worktree has uncommitted changes. Holding discards those changes.".to_owned(),
+        (false, false) => format!(
+            "The Daemon asked for confirmation: {}.",
+            escape_terminal_text(message)
+        ),
+    };
+    format!(
+        "{reason} Ignored files are deleted too. It can’t be undone. The branch {branch} stays."
+    )
+}
+
+fn archive_failure_text(message: &str, path: &str, branch: &str) -> String {
+    let (path, branch) = (escape_terminal_text(path), escape_terminal_text(branch));
+    let shown = escape_terminal_text(message);
+    if message.starts_with("Sessions archived, worktree archive incomplete") {
+        format!(
+            "Sessions are archived and keep their history. The worktree archive is incomplete for {path}: {shown}. The branch {branch} stays. Use Delete… again to retry cleanup."
+        )
+    } else if message.contains("archive cancelled") {
+        format!(
+            "Archive cancelled. The worktree {path} and its sessions stay on disk. The branch {branch} stays."
+        )
+    } else if message.contains("confirmation required") {
+        format!(
+            "Archive refused: {shown}. The worktree {path} and its sessions stay on disk. The branch {branch} stays."
+        )
+    } else {
+        format!(
+            "Archive failed: {shown}. The Client removed no files. Check {path}; the branch {branch} stays."
+        )
+    }
+}
+
+fn daemon_error_message(error: &DaemonClientError) -> String {
+    match error {
+        DaemonClientError::Rpc { message, .. } => message.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -1050,6 +1617,8 @@ fn workspace_add_confirmation(
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::test_frames::DrawnBounds as _;
+    use gpui::TestBackgroundExecutorExt as _;
     use std::time::{Duration, Instant};
 
     use gpui::{AppContext as _, TestAppContext};
@@ -1057,8 +1626,66 @@ mod tests {
 
     use super::*;
     use crate::model::settings::CLIENT_SETTINGS_FILE;
+    use crate::test_support;
+
+    fn approval_poll_counts(app: &mut TestAppContext, hide: bool) -> (usize, usize) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let view = &mut view;
+        page.update(view, |page, cx| {
+            page.client = Some(Arc::new(crate::daemon_client::MockDaemonClient::new()));
+            cx.notify();
+        });
+        view.run_until_parked_with_frame();
+        view.background_executor()
+            .advance_clock(Duration::from_secs(5));
+        view.run_until_parked_with_frame();
+        page.update(view, |page, cx| {
+            assert_eq!(page.approval_refresh.requests, 0, "closed review");
+            page.scripts = Some(Vec::new());
+            cx.notify();
+        });
+        view.run_until_parked_with_frame();
+        if hide {
+            view.update(|window, cx| {
+                window.replace_root(cx, |_, _| gpui::Empty);
+            });
+            view.run_until_parked_with_frame();
+        }
+        let before = page.read_with(view, |page, _| page.approval_refresh.renders);
+        for _ in 0..3 {
+            view.background_executor()
+                .advance_clock(Duration::from_secs(5));
+            view.run_until_parked_with_frame();
+            rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+            view.run_until_parked_with_frame();
+        }
+        page.read_with(view, |page, _| {
+            assert!(!page.approval_refresh.busy);
+            (
+                page.approval_refresh.requests,
+                page.approval_refresh.renders - before,
+            )
+        })
+    }
 
     #[gpui::test]
+    fn unchanged_approval_polls_do_not_render(app: &mut TestAppContext) {
+        assert_eq!(approval_poll_counts(app, false), (3, 0));
+    }
+
+    #[gpui::test]
+    fn hidden_settings_stop_approval_polls(app: &mut TestAppContext) {
+        assert_eq!(approval_poll_counts(app, true), (0, 0));
+    }
+
+    #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn local_motion_change_preserves_remote_editor(app: &mut TestAppContext) {
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()
@@ -1071,11 +1698,11 @@ mod tests {
         let local =
             app.update(|cx| cx.new(|cx| SettingsPage::new(rt.clone(), Some(path.clone()), cx)));
         let wait = |app: &mut TestAppContext, ready: &dyn Fn(&mut TestAppContext) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = test_support::deadline();
             while !ready(app) {
                 assert!(Instant::now() < deadline);
                 rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
-                app.run_until_parked();
+                app.run_until_parked_with_frame();
             }
         };
         wait(app, &|app| {
@@ -1109,6 +1736,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn sidebar_progress_switch_persists_with_other_client_settings(app: &mut TestAppContext) {
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()
@@ -1121,11 +1749,11 @@ mod tests {
         let page =
             app.update(|cx| cx.new(|cx| SettingsPage::new(rt.clone(), Some(path.clone()), cx)));
         let wait = |app: &mut TestAppContext, ready: &dyn Fn(&mut TestAppContext) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = test_support::deadline();
             while !ready(app) {
                 assert!(Instant::now() < deadline);
                 rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
-                app.run_until_parked();
+                app.run_until_parked_with_frame();
             }
         };
         wait(app, &|app| {
@@ -1168,7 +1796,7 @@ mod tests {
         remote_page.update(app, |page, cx| page.connect(remote.clone(), cx));
         let drain = |app: &mut TestAppContext| {
             rt.block_on(tokio::task::yield_now());
-            app.run_until_parked();
+            app.run_until_parked_with_frame();
         };
         drain(app);
         remote_page.update(app, SettingsPage::request_rtk_install);
@@ -1209,7 +1837,7 @@ mod tests {
             page.request_rtk_install(cx);
             page.confirm_rtk_install(cx);
         });
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         app.update(|cx| {
             assert!(matches!(
                 page.read(cx).rtk,
@@ -1237,22 +1865,23 @@ mod tests {
         let installs = || mock.install_calls.load(std::sync::atomic::Ordering::SeqCst);
         page.update(app, SettingsPage::confirm_rtk_install);
         rt.block_on(tokio::task::yield_now());
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         assert_eq!(installs(), 0);
 
         page.update(app, SettingsPage::request_rtk_install);
         rt.block_on(tokio::task::yield_now());
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         app.update(|cx| assert!(matches!(page.read(cx).rtk, RtkView::Confirm)));
         assert_eq!(installs(), 0);
 
         page.update(app, SettingsPage::confirm_rtk_install);
         rt.block_on(tokio::task::yield_now());
-        app.run_until_parked();
+        app.run_until_parked_with_frame();
         assert_eq!(installs(), 1);
     }
 
     #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     async fn settings_save_completion_starts_the_queued_write(app: &mut TestAppContext) {
         tokio::task::yield_now().await;
         let rt = Arc::new(
@@ -1280,7 +1909,13 @@ mod tests {
                 workspace_add_seq: 0,
                 workspace_add_busy: false,
                 workspace_confirm: None,
+                archive: None,
+                archive_busy: false,
+                archive_seq: 0,
+                archive_feedback: None,
+                script_runs: Vec::new(),
                 rtk: RtkView::Pending("Disconnected"),
+                approval_refresh: ApprovalRefresh::default(),
                 scripts: None,
                 rtk_status: None,
                 save_queue: ClientSaveQueue::default(),
@@ -1306,12 +1941,12 @@ mod tests {
             });
         });
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = test_support::deadline();
         loop {
             rt.block_on(async {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             });
-            app.run_until_parked();
+            app.run_until_parked_with_frame();
             if ClientSettings::load_from_path(&path)
                 .is_ok_and(|settings| settings.custom_local_template == "first-queued")
             {
@@ -1326,10 +1961,10 @@ mod tests {
 
     use gpui::{ClipboardItem, Entity, VisualTestContext};
 
-    fn focused_machine_field<'a>(
-        cx: &'a mut TestAppContext,
+    fn focused_machine_field(
+        cx: &mut TestAppContext,
         value: &str,
-    ) -> (Entity<SettingsPage>, &'a mut VisualTestContext) {
+    ) -> (Entity<SettingsPage>, VisualTestContext) {
         let rt = Arc::new(Runtime::new().expect("runtime"));
         cx.add_window_view(|window, cx| {
             let focus = SettingsFocus::new(cx);
@@ -1352,7 +1987,13 @@ mod tests {
                 workspace_add_seq: 0,
                 workspace_add_busy: false,
                 workspace_confirm: None,
+                archive: None,
+                archive_busy: false,
+                archive_seq: 0,
+                archive_feedback: None,
+                script_runs: Vec::new(),
                 rtk: RtkView::Pending("Disconnected"),
+                approval_refresh: ApprovalRefresh::default(),
                 scripts: None,
                 rtk_status: None,
                 save_queue: ClientSaveQueue::default(),
@@ -1362,7 +2003,7 @@ mod tests {
 
     #[gpui::test]
     fn typing_follows_caret_movement(cx: &mut TestAppContext) {
-        let (page, cx) = focused_machine_field(cx, "abcd");
+        let (page, mut cx) = focused_machine_field(cx, "abcd");
 
         cx.simulate_keystrokes("left");
         cx.simulate_input("x");
@@ -1370,42 +2011,47 @@ mod tests {
         cx.simulate_input("y");
         cx.simulate_keystrokes("end");
         cx.simulate_input("z");
-        page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "aybcxdz"));
+        page.read_with(&cx, |page, _| assert_eq!(page.model.machine(), "aybcxdz"));
     }
 
     #[gpui::test]
     fn editing_preserves_line_breaks_in_a_loaded_value(cx: &mut TestAppContext) {
-        let (page, cx) = focused_machine_field(cx, "a\r\nb");
+        let (page, mut cx) = focused_machine_field(cx, "a\r\nb");
         cx.simulate_keystrokes("left");
         cx.simulate_input("x");
-        page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "a\r\nxb"));
+        page.read_with(&cx, |page, _| assert_eq!(page.model.machine(), "a\r\nxb"));
     }
 
     #[gpui::test]
     fn delete_removes_the_character_after_the_caret(cx: &mut TestAppContext) {
-        let (page, cx) = focused_machine_field(cx, "ae\u{301}b");
+        let (page, mut cx) = focused_machine_field(cx, "ae\u{301}b");
         cx.simulate_keystrokes("home right delete");
-        page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "ab"));
+        page.read_with(&cx, |page, _| assert_eq!(page.model.machine(), "ab"));
     }
 
     #[gpui::test]
     fn shift_arrows_extend_and_shrink_the_selection(cx: &mut TestAppContext) {
-        let (page, cx) = focused_machine_field(cx, "abcd");
+        let (page, mut cx) = focused_machine_field(cx, "abcd");
         cx.simulate_keystrokes("left shift-left shift-left shift-right");
         cx.simulate_input("x");
-        page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "abxd"));
+        page.read_with(&cx, |page, _| assert_eq!(page.model.machine(), "abxd"));
     }
 
     #[gpui::test]
     fn select_all_paste_and_backspace_edit_the_field(cx: &mut TestAppContext) {
-        let (page, cx) = focused_machine_field(cx, "abcd");
-        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("a\nb".to_owned())));
+        let (page, mut cx) = focused_machine_field(cx, "abcd");
+        cx.update(|_, cx| {
+            cx.write_clipboard(
+                gpui::ClipboardKind::Standard,
+                ClipboardItem::new_string("a\nb".to_owned()),
+            );
+        });
         cx.simulate_keystrokes(if cfg!(target_os = "macos") {
             "cmd-a cmd-v backspace"
         } else {
             "ctrl-a ctrl-v backspace"
         });
-        page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "a"));
+        page.read_with(&cx, |page, _| assert_eq!(page.model.machine(), "a"));
     }
 
     #[cfg(debug_assertions)]
@@ -1413,9 +2059,9 @@ mod tests {
     fn dragging_past_the_field_edge_keeps_the_selection(cx: &mut TestAppContext) {
         use gpui::{Modifiers, MouseButton, point, px};
 
-        let (page, cx) = focused_machine_field(cx, "abcd");
+        let (page, mut cx) = focused_machine_field(cx, "abcd");
         let bounds = cx
-            .debug_bounds("settings-machine")
+            .drawn_bounds("settings-machine")
             .expect("machine field bounds");
         let start = point(bounds.right() - px(3.0), bounds.center().y);
         let end = point(bounds.left() - px(5.0), bounds.center().y);
@@ -1424,10 +2070,11 @@ mod tests {
         cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
         cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
         cx.simulate_input("x");
-        page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "x"));
+        page.read_with(&cx, |page, _| assert_eq!(page.model.machine(), "x"));
     }
 
     #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn workspace_add_confirmation_card_cancel_and_confirm_send_exact_common_dir(
         app: &mut TestAppContext,
     ) {
@@ -1444,11 +2091,12 @@ mod tests {
             "/tmp/repo-b/.git/worktrees/wt-unseen",
         );
 
-        let (page, view) = app.add_window_view(|_, cx| {
+        let (page, mut view) = app.add_window_view(|_, cx| {
             let mut page = SettingsPage::new(rt.clone(), None, cx);
             page.connect(client.clone(), cx);
             page
         });
+        let view = &mut view;
 
         page.update(view, |page, cx| {
             page.set_text(
@@ -1459,10 +2107,10 @@ mod tests {
             page.add_workspace(cx);
         });
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = test_support::deadline();
         loop {
             rt.block_on(tokio::task::yield_now());
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             if page.read_with(view, |page, _| page.workspace_confirm.is_some()) {
                 break;
             }
@@ -1480,7 +2128,7 @@ mod tests {
 
         // Cancel clears the card and registers nothing.
         page.update(view, SettingsPage::cancel_workspace_confirm);
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
         page.read_with(view, |page, _| assert!(page.workspace_confirm.is_none()));
         assert_eq!(client.workspace_add_calls().len(), 1);
         assert_eq!(
@@ -1493,10 +2141,10 @@ mod tests {
 
         // Retry and click Add: sends the exact shown common dir.
         page.update(view, SettingsPage::add_workspace);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = test_support::deadline();
         loop {
             rt.block_on(tokio::task::yield_now());
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             if page.read_with(view, |page, _| page.workspace_confirm.is_some()) {
                 break;
             }
@@ -1507,10 +2155,10 @@ mod tests {
         }
 
         page.update(view, SettingsPage::confirm_workspace_add);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = test_support::deadline();
         loop {
             rt.block_on(tokio::task::yield_now());
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             if page.read_with(view, |page, _| {
                 page.workspace_confirm.is_none() && !page.workspace_add_busy
             }) {
@@ -1536,6 +2184,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn workspace_add_shows_changed_pin_error_without_confirmation(app: &mut TestAppContext) {
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()
@@ -1545,15 +2194,16 @@ mod tests {
         );
         let client = Arc::new(crate::daemon_client::MockDaemonClient::new());
         let response = client.hold_workspace_add();
-        let (page, view) = app.add_window_view(|_, cx| {
+        let (page, mut view) = app.add_window_view(|_, cx| {
             let mut page = SettingsPage::new(rt.clone(), None, cx);
             page.connect(client.clone(), cx);
             page
         });
-        let loaded = Instant::now() + Duration::from_secs(5);
+        let view = &mut view;
+        let loaded = test_support::deadline();
         while page.read_with(view, |page, _| page.busy) {
             rt.block_on(tokio::task::yield_now());
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             assert!(Instant::now() < loaded, "Settings load timed out");
         }
         page.update(view, |page, cx| {
@@ -1570,10 +2220,10 @@ mod tests {
                 }))
                 .is_ok()
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = test_support::deadline();
         while page.read_with(view, |page, _| page.workspace_add_busy) {
             rt.block_on(tokio::task::yield_now());
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             assert!(Instant::now() < deadline, "Workspace add timed out");
         }
         page.read_with(view, |page, _| {
@@ -1601,11 +2251,12 @@ mod tests {
         let held_path = client_one.hold_workspace_add();
         let held_daemon = client_one.hold_workspace_add();
 
-        let (page, view) = app.add_window_view(|_, cx| {
+        let (page, mut view) = app.add_window_view(|_, cx| {
             let mut page = SettingsPage::new(rt.clone(), None, cx);
             page.connect(client_one.clone(), cx);
             page
         });
+        let view = &mut view;
 
         let stale_err = || DaemonClientError::Rpc {
             code: zaino_protocol::DOMAIN_ERROR,
@@ -1630,7 +2281,7 @@ mod tests {
         });
         drop(held_path.send(Err(stale_err())));
         rt.block_on(tokio::task::yield_now());
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
         page.read_with(view, |page, _| assert!(page.workspace_confirm.is_none()));
 
         // 2. Switching Daemon/client while a request is in flight invalidates the stale response.
@@ -1641,11 +2292,12 @@ mod tests {
         });
         drop(held_daemon.send(Err(stale_err())));
         rt.block_on(tokio::task::yield_now());
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
         page.read_with(view, |page, _| assert!(page.workspace_confirm.is_none()));
     }
 
     #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn workspace_add_confirmation_card_shows_matching_workspace_and_escapes_controls(
         app: &mut TestAppContext,
     ) {
@@ -1668,21 +2320,22 @@ mod tests {
             },
         );
 
-        let (page, view) = app.add_window_view(|_, cx| {
+        let (page, mut view) = app.add_window_view(|_, cx| {
             let mut page = SettingsPage::new(rt.clone(), None, cx);
             page.connect(client.clone(), cx);
             page
         });
+        let view = &mut view;
 
         page.update(view, |page, cx| {
             page.set_text(SettingsField::WorkspacePath, crafted_path.to_owned(), cx);
             page.add_workspace(cx);
         });
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = test_support::deadline();
         loop {
             rt.block_on(tokio::task::yield_now());
-            view.run_until_parked();
+            view.run_until_parked_with_frame();
             if page.read_with(view, |page, _| page.workspace_confirm.is_some()) {
                 break;
             }
@@ -1714,7 +2367,8 @@ mod tests {
                 .build()
                 .expect("runtime"),
         );
-        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let view = &mut view;
 
         let ascii_path = "/tmp/repo/zaino";
         let cyrillic_user_path = "/home/\u{0418}\u{0432}\u{0430}\u{043d}/repo";
@@ -1723,6 +2377,8 @@ mod tests {
         page.update(view, |page, cx| {
             page.scripts = Some(vec![
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-ascii".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: ascii_path.to_owned(),
@@ -1731,6 +2387,8 @@ mod tests {
                     new: "cargo test".to_owned(),
                 },
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-cyrillic-user".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: cyrillic_user_path.to_owned(),
@@ -1739,6 +2397,8 @@ mod tests {
                     new: "cargo test".to_owned(),
                 },
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-cyrillic".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: cyrillic_path.to_owned(),
@@ -1749,20 +2409,20 @@ mod tests {
             ]);
             cx.notify();
         });
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
 
         assert!(
-            view.debug_bounds("settings-script-path-/tmp/repo/zaino")
+            view.drawn_bounds("settings-script-path-/tmp/repo/zaino")
                 .is_some(),
             "ASCII store_path should render unchanged"
         );
         assert!(
-            view.debug_bounds("settings-script-path-/home/\u{0418}\u{0432}\u{0430}\u{043d}/repo")
+            view.drawn_bounds("settings-script-path-/home/\u{0418}\u{0432}\u{0430}\u{043d}/repo")
                 .is_some(),
             "fully Cyrillic segment store_path should render unchanged"
         );
         assert!(
-            view.debug_bounds("settings-script-path-/tmp/r\\u{435}po/zain\\u{43e}")
+            view.drawn_bounds("settings-script-path-/tmp/r\\u{435}po/zain\\u{43e}")
                 .is_some(),
             "mixed-script Cyrillic-lookalike store_path should render escaped"
         );
@@ -1776,12 +2436,15 @@ mod tests {
                 .build()
                 .expect("runtime"),
         );
-        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let view = &mut view;
 
         page.update(view, |page, cx| {
             page.scripts = Some(vec![
                 // Must trigger: names a relative path inside the checkout.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-path".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1791,6 +2454,8 @@ mod tests {
                 },
                 // Nearest command that must not trigger: bare tool + subcommand with no path separator.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-bare".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1801,15 +2466,15 @@ mod tests {
             ]);
             cx.notify();
         });
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
 
         assert!(
-            view.debug_bounds("settings-script-path-warning-0")
+            view.drawn_bounds("settings-script-path-warning-0")
                 .is_some(),
             "relative checkout path command should show a warning"
         );
         assert!(
-            view.debug_bounds("settings-script-path-warning-1")
+            view.drawn_bounds("settings-script-path-warning-1")
                 .is_none(),
             "nearest non-path command (`cargo test`) should not show a warning"
         );
@@ -1823,12 +2488,15 @@ mod tests {
                 .build()
                 .expect("runtime"),
         );
-        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let view = &mut view;
 
         page.update(view, |page, cx| {
             page.scripts = Some(vec![
                 // Must trigger: an interpreter runs a checkout-relative script without a separator.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-bash".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1837,6 +2505,8 @@ mod tests {
                     new: "bash check.sh".to_owned(),
                 },
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-python".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1846,6 +2516,8 @@ mod tests {
                 },
                 // Nearest non-script subcommand: must not trigger.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-cargo".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1856,20 +2528,20 @@ mod tests {
             ]);
             cx.notify();
         });
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
 
         assert!(
-            view.debug_bounds("settings-script-path-warning-0")
+            view.drawn_bounds("settings-script-path-warning-0")
                 .is_some(),
             "`bash check.sh` runs a checkout-relative script and should show a warning"
         );
         assert!(
-            view.debug_bounds("settings-script-path-warning-1")
+            view.drawn_bounds("settings-script-path-warning-1")
                 .is_some(),
             "`python check.py` runs a checkout-relative script and should show a warning"
         );
         assert!(
-            view.debug_bounds("settings-script-path-warning-2")
+            view.drawn_bounds("settings-script-path-warning-2")
                 .is_none(),
             "`cargo test` names no script and should not show a warning"
         );
@@ -1883,12 +2555,15 @@ mod tests {
                 .build()
                 .expect("runtime"),
         );
-        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let view = &mut view;
 
         page.update(view, |page, cx| {
             page.scripts = Some(vec![
                 // Must not trigger: Windows absolute path outside the checkout.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-drive".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1898,6 +2573,8 @@ mod tests {
                 },
                 // Must not trigger: home-relative path outside the checkout.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-home".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1907,6 +2584,8 @@ mod tests {
                 },
                 // Must not trigger: interpreter runs an absolute script outside the checkout.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-interpreter-outside".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1917,20 +2596,20 @@ mod tests {
             ]);
             cx.notify();
         });
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
 
         assert!(
-            view.debug_bounds("settings-script-path-warning-0")
+            view.drawn_bounds("settings-script-path-warning-0")
                 .is_none(),
             r"`C:\tools\lint.exe` is outside the checkout and should not show a warning"
         );
         assert!(
-            view.debug_bounds("settings-script-path-warning-1")
+            view.drawn_bounds("settings-script-path-warning-1")
                 .is_none(),
             "`~/bin/x` is outside the checkout and should not show a warning"
         );
         assert!(
-            view.debug_bounds("settings-script-path-warning-2")
+            view.drawn_bounds("settings-script-path-warning-2")
                 .is_none(),
             "`bash /tmp/check.sh` runs a file outside the checkout and should not show a warning"
         );
@@ -1944,12 +2623,15 @@ mod tests {
                 .build()
                 .expect("runtime"),
         );
-        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let view = &mut view;
 
         page.update(view, |page, cx| {
             page.scripts = Some(vec![
                 // Must not trigger: inline code body is not a script path.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-bash-inline".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1959,6 +2641,8 @@ mod tests {
                 },
                 // Must not trigger: node eval body is not a script path.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-node-inline".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1968,6 +2652,8 @@ mod tests {
                 },
                 // Must not trigger: `-m` selects a module, and its trailing argument is not a script.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-python-module".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1977,6 +2663,8 @@ mod tests {
                 },
                 // Must still trigger: an interpreter runs a checkout-relative script.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-bash-file".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1987,7 +2675,7 @@ mod tests {
             ]);
             cx.notify();
         });
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
 
         for (selector, command) in [
             ("settings-script-path-warning-0", r#"bash -c "echo hi""#),
@@ -1997,20 +2685,150 @@ mod tests {
             ),
         ] {
             assert!(
-                view.debug_bounds(selector).is_none(),
+                view.drawn_bounds(selector).is_none(),
                 "`{command}` uses inline code and should not show a warning"
             );
         }
         assert!(
-            view.debug_bounds("settings-script-path-warning-2")
+            view.drawn_bounds("settings-script-path-warning-2")
                 .is_none(),
             "`python -m http.server 8000` selects a module and should not show a warning"
         );
         assert!(
-            view.debug_bounds("settings-script-path-warning-3")
+            view.drawn_bounds("settings-script-path-warning-3")
                 .is_some(),
             "`bash check.sh` runs a checkout-relative script and should show a warning"
         );
+    }
+
+    #[gpui::test]
+    fn native_approvals_refresh_after_replacement_and_cli_approval(app: &mut TestAppContext) {
+        use zaino_protocol::ApprovalKind;
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let client = Arc::new(crate::daemon_client::MockDaemonClient::new());
+        let entry = |kind, id: &str| zaino_protocol::PendingApproval {
+            kind,
+            id: id.into(),
+            harness: "fixture".into(),
+            store_path: "hooks/test.toml".into(),
+            new: format!("echo {id}"),
+            redacted: Some(false),
+            old: None,
+            old_not_compared: false,
+        };
+        *client.pending.lock().unwrap() = vec![
+            entry(ApprovalKind::Hook, "old"),
+            entry(ApprovalKind::McpServer, "server"),
+            entry(ApprovalKind::GuardedSetting, "setting"),
+            zaino_protocol::PendingApproval {
+                redacted: Some(true),
+                ..entry(ApprovalKind::Hook, "hidden")
+            },
+        ];
+        let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let view = &mut view;
+        page.update(view, |page, cx| {
+            page.client = Some(client.clone());
+            page.review_scripts(None, cx);
+        });
+        let pump = |view: &mut gpui::VisualTestContext| {
+            view.run_until_parked_with_frame();
+            rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+            view.run_until_parked_with_frame();
+        };
+        pump(view);
+        for selector in [
+            "approval-kind-0-Hook",
+            "approval-kind-1-MCP server",
+            "approval-kind-2-Guarded setting",
+            "settings-script-path-hooks/test.toml",
+            "settings-script-command-echo old",
+            "settings-script-approve-0",
+            "settings-script-approve-1",
+            "settings-script-approve-2",
+            "settings-script-incomplete-3",
+        ] {
+            assert!(view.drawn_bounds(selector).is_some(), "{selector}");
+        }
+        assert!(view.drawn_bounds("settings-script-approve-3").is_none());
+        client.pending.lock().unwrap()[0] = entry(ApprovalKind::Hook, "changed");
+        page.update(view, |page, cx| page.review_scripts(Some("old".into()), cx));
+        pump(view);
+        assert!(
+            view.drawn_bounds("settings-script-command-echo changed")
+                .is_some()
+        );
+        assert_eq!(client.pending.lock().unwrap().len(), 4);
+        page.update(view, |page, cx| {
+            page.review_scripts(Some("changed".into()), cx);
+        });
+        pump(view);
+        assert_eq!(client.pending.lock().unwrap().len(), 3);
+        assert!(
+            view.drawn_bounds("settings-script-command-echo changed")
+                .is_none()
+        );
+        rt.block_on(client.approve(vec!["server".into()])).unwrap();
+        view.background_executor()
+            .advance_clock(Duration::from_secs(5));
+        pump(view);
+        assert!(
+            view.drawn_bounds("settings-script-command-echo server")
+                .is_none()
+        );
+        assert!(
+            view.drawn_bounds("settings-script-command-echo setting")
+                .is_some()
+        );
+    }
+
+    #[gpui::test]
+    fn incomplete_script_has_warning_and_no_approval(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let view = &mut view;
+        page.update(view, |page, cx| {
+            let legacy = serde_json::json!({
+                "id":"old", "harness":"workspace", "store_path":"zaino.toml",
+                "old":null, "new":"echo old"
+            });
+            let mut hidden = legacy.clone();
+            hidden["kind"] = serde_json::json!("workspace_script");
+            hidden["redacted"] = serde_json::json!(true);
+            hidden["new"] = serde_json::json!("echo [redacted]");
+            let mut visible = hidden.clone();
+            visible["redacted"] = serde_json::json!(false);
+            visible["new"] = serde_json::json!("echo ok");
+            let mut native = legacy.clone();
+            native["harness"] = serde_json::json!("fixture");
+            let mut empty = legacy.clone();
+            empty["new"] = serde_json::json!("  ");
+            page.scripts = Some(
+                serde_json::from_value(serde_json::json!([legacy, hidden, visible, native, empty]))
+                    .expect("scripts"),
+            );
+            cx.notify();
+        });
+        view.run_until_parked_with_frame();
+        assert!(view.drawn_bounds("settings-script-incomplete-0").is_none());
+        assert!(view.drawn_bounds("settings-script-incomplete-1").is_some());
+        assert!(view.drawn_bounds("settings-script-approve-0").is_some());
+        assert!(view.drawn_bounds("settings-script-approve-1").is_none());
+        assert!(view.drawn_bounds("settings-script-approve-2").is_some());
+        assert!(view.drawn_bounds("settings-script-approve-3").is_none());
+        assert!(view.drawn_bounds("settings-script-approve-4").is_none());
+        assert!(view.drawn_bounds("settings-script-incomplete-3").is_some());
+        assert!(view.drawn_bounds("settings-script-incomplete-4").is_some());
     }
 
     #[gpui::test]
@@ -2021,12 +2839,15 @@ mod tests {
                 .build()
                 .expect("runtime"),
         );
-        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let view = &mut view;
 
         page.update(view, |page, cx| {
             page.scripts = Some(vec![
                 // Must catch: synthetic bidi-override (U+202E) in pending command.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-bidi".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -2036,6 +2857,8 @@ mod tests {
                 },
                 // Nearest safe value: plain ASCII command must stay unchanged.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-ascii".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -2046,17 +2869,471 @@ mod tests {
             ]);
             cx.notify();
         });
-        view.run_until_parked();
+        view.run_until_parked_with_frame();
 
         assert!(
-            view.debug_bounds("settings-script-command-echo \\u{202e}evil")
+            view.drawn_bounds("settings-script-command-echo \\u{202e}evil")
                 .is_some(),
             "bidi-override pending command should render escaped"
         );
         assert!(
-            view.debug_bounds("settings-script-command-cargo test")
+            view.drawn_bounds("settings-script-command-cargo test")
                 .is_some(),
             "ASCII pending command should render unchanged"
         );
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+    fn wait_loaded(
+        rt: &Arc<Runtime>,
+        page: &gpui::Entity<SettingsPage>,
+        view: &mut gpui::VisualTestContext,
+        workspaces: usize,
+    ) {
+        let deadline = test_support::deadline();
+        loop {
+            rt.block_on(tokio::task::yield_now());
+            view.run_until_parked_with_frame();
+            if page.read_with(view, |page, _| {
+                page.model.workspaces().len() == workspaces && !page.busy
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Settings load timed out");
+        }
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+    fn wait_archive_idle(
+        rt: &Arc<Runtime>,
+        page: &gpui::Entity<SettingsPage>,
+        view: &mut gpui::VisualTestContext,
+    ) {
+        let deadline = test_support::deadline();
+        loop {
+            rt.block_on(tokio::task::yield_now());
+            view.run_until_parked_with_frame();
+            if page.read_with(view, |page, _| !page.archive_busy) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Workspace archive timed out");
+        }
+    }
+
+    #[test]
+    fn delete_and_confirmation_explanations_name_the_reason_and_keep_branch() {
+        let delete = delete_explanation("wt-demo", "feat/demo");
+        assert!(delete.contains("wt-demo"));
+        assert!(delete.contains("The branch feat/demo stays."));
+        assert!(delete.contains("Ignored files in the worktree are deleted too."));
+        let hostile = delete_explanation("wt\u{202e}x", "feat/\u{1b}[2J");
+        assert!(!hostile.contains(['\u{202e}', '\u{1b}']), "{hostile}");
+        let both = confirmation_explanation(
+            "worktree contains submodules and has uncommitted changes; confirmation required",
+            "feat/demo",
+        );
+        assert!(both.contains("submodules"), "{both}");
+        assert!(both.contains("uncommitted changes"), "{both}");
+
+        let dirty = confirmation_explanation(
+            "worktree has uncommitted changes; confirmation required",
+            "feat/demo",
+        );
+        assert!(dirty.contains("uncommitted changes"));
+        assert!(dirty.contains("The branch feat/demo stays."));
+
+        let submodules = confirmation_explanation(
+            "worktree contains submodules; confirmation required",
+            "feat/demo",
+        );
+        assert!(submodules.contains("submodules"));
+        assert!(submodules.contains("The branch feat/demo stays."));
+
+        let broken = confirmation_explanation(
+            "worktree Git data is missing and Zaino cannot check for uncommitted changes; confirmation required",
+            "feat/demo",
+        );
+        assert!(
+            broken.contains("Git data of this worktree is missing"),
+            "{broken}"
+        );
+        assert!(
+            broken.contains("cannot check for uncommitted changes"),
+            "{broken}"
+        );
+        assert!(broken.contains("The branch feat/demo stays."));
+    }
+
+    #[gpui::test]
+    fn only_managed_worktrees_offer_archive_and_refusal_needs_a_second_hold(
+        app: &mut TestAppContext,
+    ) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let client = Arc::new(crate::daemon_client::MockDaemonClient::new());
+        let normal = rt
+            .block_on(client.workspace_add(zaino_protocol::WorkspaceAddParams {
+                path: "/work/normal".to_owned(),
+                confirmed_common_dir: None,
+            }))
+            .expect("normal workspace")
+            .workspace;
+        let managed = client.add_managed_worktree("/work/root/checkout", "wt-demo", "feat/demo");
+        client.require_workspace_archive_confirmation(
+            &managed.id,
+            "worktree has uncommitted changes; confirmation required",
+        );
+        let session = rt
+            .block_on(client.session_create(zaino_protocol::SessionCreateParams {
+                workspace_id: managed.id.clone(),
+                title: Some("Work".to_owned()),
+                harness: zaino_protocol::HarnessKind::DEFAULT.as_str().to_owned(),
+                role: None,
+                model: None,
+            }))
+            .expect("session")
+            .session;
+        let (page, mut view) = app.add_window_view(|_, cx| {
+            let mut page = SettingsPage::new(rt.clone(), None, cx);
+            page.connect(client.clone(), cx);
+            page
+        });
+        let view = &mut view;
+        wait_loaded(&rt, &page, view, 2);
+
+        let normal_archive: &'static str = format!("settings-archive-{}", normal.id).leak();
+        let managed_card: &'static str = format!("settings-worktree-{}", managed.id).leak();
+        let managed_archive: &'static str = format!("settings-archive-{}", managed.id).leak();
+        let feedback_selector: &'static str =
+            format!("settings-archive-feedback-{}", managed.id).leak();
+        assert!(view.drawn_bounds(normal_archive).is_none());
+        assert!(view.drawn_bounds(managed_card).is_some());
+        let archive_bounds = view.drawn_bounds(managed_archive).expect("archive button");
+        view.simulate_click(archive_bounds.center(), gpui::Modifiers::default());
+        view.run_until_parked_with_frame();
+        page.read_with(view, |page, _| {
+            assert!(!page.archive.as_ref().expect("archive flow").force);
+            assert!(page.archive_feedback.is_none());
+        });
+
+        page.update(view, SettingsPage::archive_hold_completed);
+        wait_archive_idle(&rt, &page, view);
+        page.read_with(view, |page, _| {
+            assert_eq!(page.archive.as_ref().map(|flow| flow.force), Some(true));
+            let feedback = page.archive_feedback.as_ref().expect("refusal feedback");
+            assert_eq!(feedback.workspace_id, managed.id);
+            assert!(feedback.text.contains("worktree has uncommitted changes"));
+            assert!(
+                feedback
+                    .text
+                    .contains("The worktree /work/root/checkout and its sessions stay on disk.")
+            );
+            assert!(feedback.text.contains("The branch feat/demo stays."));
+            assert!(page.model.workspaces().iter().any(|ws| ws.id == managed.id));
+        });
+        assert!(view.drawn_bounds(feedback_selector).is_some());
+        let calls = client.workspace_archive_calls();
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].force);
+
+        page.update(view, SettingsPage::archive_hold_completed);
+        wait_archive_idle(&rt, &page, view);
+        page.read_with(view, |page, _| {
+            assert!(page.archive.is_none());
+            assert!(page.archive_feedback.is_none());
+            assert!(!page.model.workspaces().iter().any(|ws| ws.id == managed.id));
+        });
+        assert!(view.drawn_bounds(managed_card).is_none());
+        let calls = client.workspace_archive_calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].force);
+        assert!(
+            !rt.block_on(client.workspace_list())
+                .expect("list")
+                .workspaces
+                .iter()
+                .any(|ws| ws.id == managed.id)
+        );
+        let sessions = rt
+            .block_on(client.session_list(zaino_protocol::SessionListParams {
+                workspace_id: Some(managed.id.clone()),
+                include_archived: true,
+            }))
+            .expect("sessions")
+            .sessions;
+        assert!(
+            sessions
+                .iter()
+                .any(|entry| entry.id == session.id && entry.archived)
+        );
+    }
+
+    #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+    fn refused_cancelled_and_partial_archive_show_what_stays_on_disk(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let client = Arc::new(crate::daemon_client::MockDaemonClient::new());
+        let managed = client.add_managed_worktree("/work/root/checkout", "wt-demo", "feat/demo");
+        let (page, mut view) = app.add_window_view(|_, cx| {
+            let mut page = SettingsPage::new(rt.clone(), None, cx);
+            page.connect(client.clone(), cx);
+            page
+        });
+        let view = &mut view;
+        wait_loaded(&rt, &page, view, 1);
+        let feedback_selector: &'static str =
+            format!("settings-archive-feedback-{}", managed.id).leak();
+
+        for (index, (message, expected)) in [
+            (
+                "Sessions archived, worktree archive incomplete: worktree is locked",
+                "Sessions are archived and keep their history.",
+            ),
+            ("archive cancelled", "Archive cancelled."),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let expected_calls = index + 1;
+            let response = client.hold_workspace_archive();
+            page.update(view, |page, cx| {
+                page.request_archive(&managed.id, cx);
+                page.archive_hold_completed(cx);
+            });
+            let deadline = test_support::deadline();
+            while client.workspace_archive_calls().len() < expected_calls {
+                rt.block_on(tokio::task::yield_now());
+                view.run_until_parked_with_frame();
+                assert!(Instant::now() < deadline, "archive request did not start");
+            }
+            assert!(
+                response
+                    .send(Err(crate::daemon_client::DaemonClientError::Rpc {
+                        code: zaino_protocol::DOMAIN_ERROR,
+                        message: message.to_owned(),
+                        data: None,
+                    }))
+                    .is_ok()
+            );
+            wait_archive_idle(&rt, &page, view);
+            page.read_with(view, |page, _| {
+                let feedback = page
+                    .archive_feedback(&managed.id)
+                    .expect("failure feedback");
+                assert!(feedback.contains(expected), "{feedback}");
+                assert!(feedback.contains("/work/root/checkout"), "{feedback}");
+                assert!(
+                    feedback.contains("The branch feat/demo stays."),
+                    "{feedback}"
+                );
+                assert!(page.model.workspaces().iter().any(|ws| ws.id == managed.id));
+            });
+            assert!(view.drawn_bounds(feedback_selector).is_some());
+            assert!(
+                rt.block_on(client.workspace_list())
+                    .expect("list")
+                    .workspaces
+                    .iter()
+                    .any(|ws| ws.id == managed.id)
+            );
+        }
+    }
+
+    fn script_event(
+        operation: &str,
+        event: zaino_protocol::ScriptOutputEvent,
+    ) -> zaino_protocol::ScriptOutputNotification {
+        zaino_protocol::ScriptOutputNotification {
+            operation_id: operation.to_owned(),
+            workspace_id: "ws\u{202e}".to_owned(),
+            script: zaino_protocol::WorkspaceScript::Check,
+            event,
+        }
+    }
+
+    #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+    fn parallel_and_silent_scripts_keep_their_own_card_and_cancel(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let client = Arc::new(crate::daemon_client::MockDaemonClient::new());
+        let (page, mut view) = app.add_window_view(|_, cx| {
+            let mut page = SettingsPage::new(rt.clone(), None, cx);
+            page.connect(client.clone(), cx);
+            page
+        });
+        let view = &mut view;
+        view.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(4000.0)));
+        page.update(view, |page, cx| {
+            use zaino_protocol::ScriptOutputEvent::{Started, Stdout};
+            page.apply_script_output(script_event("op-silent", Started), cx);
+            page.apply_script_output(script_event("op-loud", Started), cx);
+            for text in ["one\n", "two\u{1b}[2J\r\n"] {
+                let event = Stdout {
+                    text: text.to_owned(),
+                };
+                page.apply_script_output(script_event("op-loud", event), cx);
+            }
+        });
+        view.run_until_parked_with_frame();
+        assert!(view.drawn_bounds("settings-script-run-op-silent").is_some());
+        assert!(view.drawn_bounds("settings-script-run-op-loud").is_some());
+        let cancel = view
+            .drawn_bounds("settings-script-cancel-op-silent")
+            .expect("cancel silent script");
+        view.simulate_click(cancel.center(), gpui::Modifiers::default());
+        let deadline = test_support::deadline();
+        while client.workspace_cancel_calls().is_empty() {
+            rt.block_on(tokio::task::yield_now());
+            view.run_until_parked_with_frame();
+            assert!(Instant::now() < deadline, "cancel request did not run");
+        }
+        assert_eq!(client.workspace_cancel_calls()[0].operation_id, "op-silent");
+        page.read_with(view, |page, _| {
+            let outputs: Vec<_> = page
+                .script_runs
+                .iter()
+                .map(|run| (run.output.as_str(), run.cancel_requested))
+                .collect();
+            assert_eq!(outputs, [("", true), ("one\ntwo\u{1b}[2J\r\n", false)]);
+        });
+    }
+
+    #[gpui::test]
+    fn script_output_scrolls_and_follows_the_last_line(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        let view = &mut view;
+        view.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(4000.0)));
+        for chunk in 0..3 {
+            page.update(view, |page, cx| {
+                let text = (0..40).fold(String::new(), |text, line| {
+                    format!("{text}{chunk}:{line}\n")
+                });
+                let event = zaino_protocol::ScriptOutputEvent::Stdout { text };
+                page.apply_script_output(script_event("op", event), cx);
+            });
+            view.run_until_parked_with_frame();
+            view.update(|window, _| crate::ui::full_redraw(window));
+            view.run_until_parked_with_frame();
+            let output = view
+                .drawn_bounds("settings-script-output")
+                .expect("output box");
+            let last = view
+                .drawn_bounds("settings-script-output-end-op")
+                .expect("last line");
+            assert!(output.size.height <= gpui::px(200.0));
+            assert!(
+                last.top() >= output.top() && last.bottom() <= output.bottom(),
+                "last line {last:?} is outside {output:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+    fn running_workspace_script_shows_output_exit_code_and_cancel(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let client = Arc::new(crate::daemon_client::MockDaemonClient::new());
+        let workspace = rt
+            .block_on(client.workspace_add(zaino_protocol::WorkspaceAddParams {
+                path: "/work/repo".to_owned(),
+                confirmed_common_dir: None,
+            }))
+            .expect("workspace")
+            .workspace;
+        let (page, mut view) = app.add_window_view(|_, cx| {
+            let mut page = SettingsPage::new(rt.clone(), None, cx);
+            page.connect(client.clone(), cx);
+            page
+        });
+        let view = &mut view;
+        wait_loaded(&rt, &page, view, 1);
+
+        page.update(view, |page, cx| {
+            page.apply_script_output(
+                zaino_protocol::ScriptOutputNotification {
+                    operation_id: "workspace-op-1".to_owned(),
+                    workspace_id: workspace.id.clone(),
+                    script: zaino_protocol::WorkspaceScript::Check,
+                    event: zaino_protocol::ScriptOutputEvent::Stdout {
+                        text: "check-started\n".to_owned(),
+                    },
+                },
+                cx,
+            );
+        });
+        view.run_until_parked_with_frame();
+        assert!(view.drawn_bounds("settings-script-card").is_some());
+        assert!(view.drawn_bounds("settings-script-output").is_some());
+        assert!(view.drawn_bounds("settings-script-status").is_some());
+        let cancel = view
+            .drawn_bounds("settings-script-cancel")
+            .expect("cancel button");
+        view.simulate_click(cancel.center(), gpui::Modifiers::default());
+        let deadline = test_support::deadline();
+        while client.workspace_cancel_calls().is_empty() {
+            rt.block_on(tokio::task::yield_now());
+            view.run_until_parked_with_frame();
+            assert!(Instant::now() < deadline, "cancel request did not run");
+        }
+        assert_eq!(
+            client.workspace_cancel_calls()[0].operation_id,
+            "workspace-op-1"
+        );
+        page.read_with(view, |page, _| {
+            let run = page.script_runs.first().expect("script run");
+            assert_eq!(run.output, "check-started\n");
+            assert!(
+                page.script_runs
+                    .first()
+                    .is_some_and(|run| run.cancel_requested)
+            );
+        });
+
+        page.update(view, |page, cx| {
+            page.apply_script_output(
+                zaino_protocol::ScriptOutputNotification {
+                    operation_id: "workspace-op-1".to_owned(),
+                    workspace_id: workspace.id.clone(),
+                    script: zaino_protocol::WorkspaceScript::Check,
+                    event: zaino_protocol::ScriptOutputEvent::Finished {
+                        exit_code: Some(7),
+                        error: None,
+                    },
+                },
+                cx,
+            );
+        });
+        view.run_until_parked_with_frame();
+        page.read_with(view, |page, _| {
+            let run = page.script_runs.first().expect("script run");
+            let finished = run.finished.as_ref().expect("finished");
+            assert_eq!(finished.exit_code, Some(7));
+            assert!(!run.cancel_requested);
+        });
     }
 }

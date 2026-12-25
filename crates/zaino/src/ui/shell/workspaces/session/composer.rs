@@ -3,16 +3,19 @@ use std::time::Instant;
 
 use gpui::{
     Context, Div, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div, svg,
+    Styled as _, Window, div,
 };
-use zaino_protocol::{SessionCancelParams, SessionDto, SessionPromptParams, SessionStateKind};
+use zaino_protocol::{
+    PromptId, SessionCancelParams, SessionDto, SessionPromptParams, SessionStateKind,
+};
 
 use super::motion_enabled;
 use super::timeline::HarnessCommand;
 use super::{ZainoShell, harness_display_name};
+use crate::assets::IconName;
 use crate::model::progress::SessionProgressView;
 use crate::theme::{colors, unit};
-use crate::ui::components::{Button, button as shared_button, context_chip, floating_shadow};
+use crate::ui::components::{Button, button as shared_button, context_chip, floating_shadow, icon};
 use crate::ui::{KeyboardControl as _, progress_pill, text_input::session_composer_field};
 
 const ZAINO_COMMANDS: &[(&str, &str)] = &[
@@ -38,6 +41,12 @@ pub(super) struct Draft {
     text: String,
     sending: bool,
     cancelling: bool,
+    /// Client-generated ID for the current draft. Kept across retries of the
+    /// same text and cleared when the text changes or the prompt is accepted.
+    prompt_id: Option<PromptId>,
+    /// True after a send ended with a timeout or lost connection, so a late
+    /// `PromptSubmitted` event without a `prompt_id` can still clear the draft.
+    delivery_unknown: bool,
     paths: Vec<zaino_protocol::PromptPath>,
     suggestions: Vec<CompletionItem>,
     fragment: std::ops::Range<usize>,
@@ -52,8 +61,34 @@ impl Draft {
         self.suggestions.clear();
     }
 
+    #[cfg(test)]
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(super) fn clear_sent(&mut self) {
+        self.stop_completion();
+        self.paths.clear();
+        self.text.clear();
+        self.prompt_id = None;
+        self.delivery_unknown = false;
+        self.sending = false;
+    }
+
+    pub(super) fn clear_if_confirmed(&mut self, text: &str, prompt_id: Option<&PromptId>) {
+        let same_id = prompt_id.is_some() && self.prompt_id.as_ref() == prompt_id;
+        let legacy_match = prompt_id.is_none() && self.delivery_unknown;
+        if (same_id || legacy_match) && self.text == text {
+            self.clear_sent();
+        }
+    }
+
     fn edit(&mut self, text: &str, caret: usize) {
         self.stop_completion();
+        if text != self.text {
+            self.prompt_id = None;
+            self.delivery_unknown = false;
+        }
         // Keep links outside the edit, adjusting byte offsets after insertions.
         let prefix = self
             .text
@@ -119,6 +154,7 @@ impl ZainoShell {
         cx: &mut Context<Self>,
         now: Instant,
     ) -> Div {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Composer);
         let dock = div()
             .w_full()
             .max_w(unit(620.0))
@@ -165,8 +201,6 @@ impl ZainoShell {
                 .text_size(unit(13.0)),
             &draft.text,
             focus,
-            window,
-            cx,
             move |text, caret, _, cx| {
                 drop(change_shell.update(cx, |shell, cx| {
                     shell.edit_prompt(&change_id, text, caret, cx);
@@ -222,14 +256,15 @@ impl ZainoShell {
             .p(unit(0.0))
             .child(
                 div().debug_selector(|| "session-send-icon".into()).child(
-                    svg().path("icons/send.svg").size(unit(16.0)).text_color(
+                    icon(
+                        IconName::Send,
                         if enabled {
                             colors::PRIMARY_FG
                         } else {
                             colors::TEXT_MUTED
-                        }
-                        .to_hsla(),
-                    ),
+                        },
+                    )
+                    .size(unit(16.0)),
                 ),
             )
             .on_click(cx.listener(move |shell, _, _, cx| {
@@ -267,7 +302,7 @@ impl ZainoShell {
             session.progress.as_ref(),
             session.state,
             &title,
-            crate::model::progress::now_epoch_ms(),
+            self.clock.read(cx).millis(now),
             self.show_github_tickets(cx),
         );
         let animate = motion_enabled(window, cx);
@@ -278,6 +313,13 @@ impl ZainoShell {
         let pill = progress_pill::render_progress_pill(
             &view,
             &self.workspace_shell.sessions.progress_pill,
+            &crate::ui::relative_clock::TicketTime(
+                self.clock.clone(),
+                session
+                    .progress
+                    .as_ref()
+                    .and_then(|p| p.github.last_updated_ms),
+            ),
             &self.fonts,
             now,
             window,
@@ -337,12 +379,7 @@ impl ZainoShell {
                         .text_color(color)
                         .child(initial),
                 )
-                .child(
-                    svg()
-                        .path("icons/branch.svg")
-                        .size(unit(12.0))
-                        .text_color(colors::TEXT_MUTED.to_hsla()),
-                )
+                .child(icon(IconName::Branch, colors::TEXT_MUTED).size(unit(12.0)))
                 .child(
                     div()
                         .font_family(self.fonts.mono.clone())
@@ -360,14 +397,16 @@ impl ZainoShell {
         caret: usize,
         cx: &mut Context<Self>,
     ) {
-        let fragment = {
+        let (fragment, resize) = {
             let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
                 return;
             };
+            let resize = !draft.suggestions.is_empty()
+                || draft.text.split('\n').take(5).count() != text.split('\n').take(5).count();
             draft.edit(text, caret);
-            draft.fragment.clone()
+            (draft.fragment.clone(), resize)
         };
-        cx.notify();
+        self.notify_composer(resize, cx);
         if let Some(query) = text[fragment.clone()].strip_prefix('/') {
             let Some(session) = self.workspace_shell.model.session(id) else {
                 return;
@@ -388,7 +427,7 @@ impl ZainoShell {
                 .collect();
             if let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) {
                 draft.suggestions = suggestions;
-                cx.notify();
+                self.notify_composer(true, cx);
             }
             return;
         }
@@ -426,7 +465,7 @@ impl ZainoShell {
                         .is_some_and(|handle| handle.id() == task_id)
                 {
                     draft.suggestions = reply.paths.into_iter().map(CompletionItem::Path).collect();
-                    cx.notify();
+                    shell.notify_composer(true, cx);
                 }
             }));
         })
@@ -452,7 +491,7 @@ impl ZainoShell {
         draft: &Draft,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<crate::ui::scrollbar::Scrollbars> {
+    ) -> Option<gpui::Deferred> {
         if draft.suggestions.is_empty() {
             return None;
         }
@@ -578,11 +617,13 @@ impl ZainoShell {
             .use_keyed_state("path-menu-scroll", cx, |_, _| gpui::ScrollHandle::new())
             .read(cx)
             .clone();
-        Some(crate::ui::scrollbar::scrollbars_for(
-            "path-menu",
-            crate::ui::scrollbar::ScrollSource::Handle(scroll.clone()),
-            crate::ui::components::Popover("completion-entry", menu.track_scroll(&scroll)),
-        ))
+        Some(
+            crate::ui::layers::Layer::Popover.raise(crate::ui::scrollbar::scrollbars_for(
+                "path-menu",
+                crate::ui::scrollbar::ScrollSource::Handle(scroll.clone()),
+                crate::ui::components::Popover("completion-entry", menu.track_scroll(&scroll)),
+            )),
+        )
     }
 
     fn send_prompt(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -605,12 +646,18 @@ impl ZainoShell {
         }
         draft.stop_completion();
         draft.sending = true;
+        draft.delivery_unknown = false;
+        if draft.prompt_id.is_none() {
+            draft.prompt_id = generate_prompt_id();
+        }
+        let prompt_id = draft.prompt_id.clone();
         let id = id.to_owned();
         let sent = draft.text.clone();
         let params = SessionPromptParams {
             session_id: id.clone(),
             text: sent.clone(),
             paths: draft.paths.clone(),
+            prompt_id,
         };
         let request = self
             .tokio_rt
@@ -621,15 +668,17 @@ impl ZainoShell {
             drop(this.update(cx, |shell, cx| {
                 if let Some(draft) = shell.workspace_shell.sessions.drafts.get_mut(&id) {
                     draft.sending = false;
-                    if matches!(&result, Ok(Ok(_))) && draft.text == sent {
-                        draft.stop_completion();
-                        draft.paths.clear();
-                        draft.text.clear();
+                    match &result {
+                        Ok(Ok(_)) if draft.text == sent => draft.clear_sent(),
+                        Ok(Err(err)) if is_unknown_delivery(err) && draft.text == sent => {
+                            draft.delivery_unknown = true;
+                        }
+                        _ => {}
                     }
                 }
                 match result {
                     Ok(Ok(reply)) => shell.workspace_shell.model.refresh_session(reply.session),
-                    Ok(Err(err)) => shell.show_toast(err.to_string(), true, cx),
+                    Ok(Err(err)) => shell.show_toast(prompt_error(err), true, cx),
                     Err(err) => shell.show_toast(err.to_string(), true, cx),
                 }
                 cx.notify();
@@ -675,6 +724,50 @@ impl ZainoShell {
             }));
         })
         .detach();
+    }
+}
+
+fn generate_prompt_id() -> Option<PromptId> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0u8; 16];
+    if let Err(err) = getrandom::fill(&mut bytes) {
+        tracing::warn!(%err, "failed to generate prompt ID");
+        return None;
+    }
+    let mut hex = String::with_capacity(32);
+    for byte in bytes {
+        hex.push(HEX[(byte >> 4) as usize] as char);
+        hex.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    PromptId::new(hex)
+}
+
+fn is_unknown_delivery(error: &crate::daemon_client::DaemonClientError) -> bool {
+    matches!(
+        error,
+        crate::daemon_client::DaemonClientError::Timeout { .. }
+            | crate::daemon_client::DaemonClientError::Transport { .. }
+    )
+}
+
+fn prompt_error(error: crate::daemon_client::DaemonClientError) -> String {
+    match error {
+        crate::daemon_client::DaemonClientError::RequestTooLarge { size, limit, .. } => {
+            format!("The message is too large ({size} bytes; the limit is {limit} bytes).")
+        }
+        crate::daemon_client::DaemonClientError::Timeout { operation } => {
+            match zaino_protocol::method_rule(&operation) {
+                Some(rule) => format!(
+                    "Timed out waiting for a reply. {}",
+                    rule.repeat.timeout_message()
+                ),
+                None => "Timed out waiting for a reply.".to_owned(),
+            }
+        }
+        crate::daemon_client::DaemonClientError::Transport { .. } => {
+            "Connection lost before a reply arrived. The prompt may already be running. Check the Session before sending again.".to_owned()
+        }
+        other => other.to_string(),
     }
 }
 

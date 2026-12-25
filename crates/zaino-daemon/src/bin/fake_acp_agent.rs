@@ -1,5 +1,9 @@
 //! Scripted fake ACP agent binary used by `zaino-daemon` integration tests.
 
+#[path = "fake_acp_agent/bad_behavior.rs"]
+mod bad_behavior;
+
+use bad_behavior::BadBehavior;
 use std::collections::BTreeSet;
 use std::io::{BufRead as _, BufReader};
 use std::path::PathBuf;
@@ -47,6 +51,10 @@ fn record_launch() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Saves a synthetic refreshed login like the native CLI does: it writes a new
 /// file and renames it over the path, which replaces a symlink at that path.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Fake agent models the native CLI saving a login over the path"
+)]
 fn replace_login() -> std::io::Result<()> {
     let dir = std::env::args_os()
         .skip_while(|arg| arg != "--gemini-dir")
@@ -93,6 +101,32 @@ fn send_update(
     )
 }
 
+fn write_oversized_line(
+    stdout: &mut impl std::io::Write,
+    prefix: &str,
+    suffix: &str,
+) -> std::io::Result<()> {
+    let mut line = Vec::with_capacity(8 * 1024 * 1024 + prefix.len() + suffix.len() + 1);
+    line.extend_from_slice(prefix.as_bytes());
+    line.resize(8 * 1024 * 1024 + 1, b'x');
+    line.extend_from_slice(suffix.as_bytes());
+    line.push(b'\n');
+    stdout.write_all(&line)?;
+    stdout.flush()
+}
+
+#[cfg(unix)]
+fn close_stdout() -> std::io::Result<()> {
+    nix::unistd::close(1).map_err(std::io::Error::other)
+}
+
+#[cfg(not(unix))]
+fn close_stdout() -> std::io::Result<()> {
+    Err(std::io::Error::other(
+        "close_stdout scenario is only implemented on Unix",
+    ))
+}
+
 fn extract_prompt_text(params: Option<&Value>) -> String {
     params
         .and_then(|p| p.get("prompt"))
@@ -115,7 +149,37 @@ fn config_options(current: &str) -> Value {
     }])
 }
 
+fn model_selection(current: &str, available: &[(&str, &str)]) -> Value {
+    let available: Vec<Value> = available
+        .iter()
+        .map(|(id, name)| json!({"modelId": id, "name": name}))
+        .collect();
+    json!({"currentModelId": current, "availableModels": available})
+}
+
+fn mode_selection(current: &str) -> Value {
+    json!({
+        "currentModeId": current,
+        "availableModes": [
+            {"id": "default", "name": "Default"},
+            {"id": "plan", "name": "Plan"}
+        ]
+    })
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Fake agent fixture timing and stdin protocol lines"
+)]
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    if std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == "--background-child-sleep")
+    {
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
     record_launch()?;
     if std::env::args_os()
         .nth(1)
@@ -184,6 +248,18 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     {
         return fake_account_command(&args, output);
     }
+    // A slow or failing start: `initialize` and `session/new` wait this long.
+    let start_delay = args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--start-delay-ms").then(|| pair[1].to_str()?.parse().ok())?)
+        .map(Duration::from_millis);
+    let fail_start = args.iter().any(|arg| arg == "--fail-start");
+    if let Some(path) = args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--pid-file").then_some(&pair[1]))
+    {
+        std::fs::write(path, std::process::id().to_string())?;
+    }
     let turn_error = args
         .windows(2)
         .find_map(|pair| (pair[0] == "--turn-error").then_some(&pair[1]));
@@ -191,11 +267,24 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let turn_updates = args
         .windows(2)
         .find_map(|pair| (pair[0] == "--turn-updates").then_some(&pair[1]));
+    let turn_delay = args
+        .windows(2)
+        .find_map(|pair| {
+            (pair[0] == "--turn-delay-ms")
+                .then(|| pair[1].to_str()?.parse().ok())
+                .flatten()
+        })
+        .map(Duration::from_millis);
     let scenario = std::env::args()
         .skip_while(|arg| arg != "--scenario")
         .nth(1)
         .or_else(|| std::env::var("ZAINO_FAKE_ACP_SCENARIO").ok())
         .unwrap_or_else(|| "echo".to_owned());
+    let bad_behavior = BadBehavior::from_id(&scenario);
+    let ignore_stdin_eof = bad_behavior == Some(BadBehavior::IgnoresStdinEof)
+        || args.iter().any(|arg| arg == "--ignore-stdin-eof");
+    let ignore_cancel =
+        scenario == "ignore_cancel" || args.iter().any(|arg| arg == "--ignore-cancel");
     let (tx, rx) = mpsc::channel::<Option<Value>>();
 
     std::thread::spawn(move || {
@@ -214,12 +303,22 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 Err(_) => break,
             }
         }
+        if ignore_stdin_eof {
+            // Hold the channel open so the agent keeps running without an owner.
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
         drop(tx.send(None));
     });
 
     let stdout_handle = std::io::stdout();
     let mut stdout = stdout_handle.lock();
     let session_id = "fake-session-1".to_owned();
+    let mut current_model = "fast".to_owned();
+    let mut current_mode = "default".to_owned();
+    let mut loaded = false;
+    let mut bad_done = false;
 
     while let Ok(Some(msg)) = rx.recv() {
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
@@ -227,6 +326,24 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         };
         let id = msg.get("id").cloned();
         let params = msg.get("params");
+        if matches!(method, "initialize" | "session/new")
+            && let Some(delay) = start_delay
+        {
+            std::thread::sleep(delay);
+        }
+        if method == "session/new" && fail_start {
+            if let Some(req_id) = id {
+                send_json(
+                    &mut stdout,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32000, "message": "synthetic start failure"}
+                    }),
+                )?;
+            }
+            continue;
+        }
 
         match method {
             "initialize" => {
@@ -269,21 +386,15 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         result["configOptions"] = config_options("fast");
                     }
                     if scenario == "model_mode" {
-                        result["models"] = json!({
-                            "currentModelId": "fast",
-                            "availableModels": [
-                                {"modelId": "fast", "name": "Fast"},
-                                {"modelId": "deep", "name": "Deep"},
-                                {"modelId": "unavailable", "name": "Unavailable"}
-                            ]
-                        });
-                        result["modes"] = json!({
-                            "currentModeId": "default",
-                            "availableModes": [
-                                {"id": "default", "name": "Default"},
-                                {"id": "plan", "name": "Plan"}
-                            ]
-                        });
+                        result["models"] = model_selection(
+                            &current_model,
+                            &[
+                                ("fast", "Fast"),
+                                ("deep", "Deep"),
+                                ("unavailable", "Unavailable"),
+                            ],
+                        );
+                        result["modes"] = mode_selection(&current_mode);
                     }
                     send_json(
                         &mut stdout,
@@ -306,6 +417,17 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     });
                     let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
                     if accepted {
+                        if method == "session/set_model" {
+                            if let Some(selected) =
+                                params.and_then(|params| params["modelId"].as_str())
+                            {
+                                selected.clone_into(&mut current_model);
+                            }
+                        } else if let Some(selected) =
+                            params.and_then(|params| params["modeId"].as_str())
+                        {
+                            selected.clone_into(&mut current_mode);
+                        }
                         reply["result"] = json!({});
                     } else {
                         reply["error"] =
@@ -316,13 +438,16 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             "session/set_config_option" if scenario == "config_options" => {
                 if let Some(req_id) = id {
+                    let selected = params.and_then(|params| {
+                        (params["sessionId"] == session_id && params["configId"] == "agent-model")
+                            .then(|| params["value"].as_str())
+                            .flatten()
+                            .filter(|value| matches!(*value, "fast" | "deep"))
+                    });
                     let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
-                    if params.is_some_and(|p| {
-                        p["sessionId"] == session_id
-                            && p["configId"] == "agent-model"
-                            && p["value"] == "deep"
-                    }) {
-                        reply["result"] = json!({"configOptions": config_options("deep")});
+                    if let Some(selected) = selected {
+                        selected.clone_into(&mut current_model);
+                        reply["result"] = json!({"configOptions": config_options(selected)});
                     } else {
                         reply["error"] =
                             json!({"code": -32602, "message": "invalid config option"});
@@ -331,6 +456,10 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             }
             "session/load" => {
+                if bad_behavior == Some(BadBehavior::ExitsDuringLoad) && take_once_marker(&args) {
+                    return Ok(ExitCode::from(18));
+                }
+                loaded = true;
                 if let Some(req_id) = id {
                     if scenario == "no_load_session" {
                         send_json(
@@ -348,12 +477,33 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         if scenario == "replay_on_load" {
                             send_update(&mut stdout, &session_id, "echo:original")?;
                         }
+                        let mut result = json!({});
+                        match scenario.as_str() {
+                            "config_options" => {
+                                result["configOptions"] = config_options(&current_model);
+                            }
+                            "model_mode" => {
+                                result["models"] = model_selection(
+                                    &current_model,
+                                    &[
+                                        ("fast", "Fast"),
+                                        ("deep", "Deep"),
+                                        ("unavailable", "Unavailable"),
+                                    ],
+                                );
+                                result["modes"] = mode_selection(&current_mode);
+                            }
+                            "fast_only_resume" => {
+                                result["models"] = model_selection("fast", &[("fast", "Fast")]);
+                            }
+                            _ => {}
+                        }
                         send_json(
                             &mut stdout,
                             &json!({
                                 "jsonrpc": "2.0",
                                 "id": req_id,
-                                "result": {}
+                                "result": result
                             }),
                         )?;
                     }
@@ -379,6 +529,197 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let Some(req_id) = id else {
                     continue;
                 };
+                if let Some(behavior) = bad_behavior {
+                    let echo = format!("echo:{prompt_text}");
+                    let stop_reason = match behavior {
+                        BadBehavior::IgnoresCancel if !loaded => {
+                            send_update(&mut stdout, &session_id, "holding open")?;
+                            // Wait for the Daemon to stop this process. Cancels are ignored.
+                            while let Ok(Some(_message)) = rx.recv() {}
+                            return Ok(ExitCode::SUCCESS);
+                        }
+                        BadBehavior::WaitsForPermissionAfterCancel if !bad_done => {
+                            bad_done = true;
+                            send_update(&mut stdout, &session_id, "requesting permission")?;
+                            send_permission_request(
+                                &mut stdout,
+                                &session_id,
+                                9001,
+                                "tc-1",
+                                "Run shell command",
+                            )?;
+                            let decision = wait_for_permission_reply(&rx, 9001);
+                            send_update(
+                                &mut stdout,
+                                &session_id,
+                                &format!("permission:{decision}"),
+                            )?;
+                            if decision == "cancelled" {
+                                "cancelled"
+                            } else {
+                                "end_turn"
+                            }
+                        }
+                        BadBehavior::SendsUnknownRequest if !bad_done => {
+                            bad_done = true;
+                            let update = match check_acp_requests(
+                                &mut stdout,
+                                &rx,
+                                &session_id,
+                                "unknown_request",
+                            ) {
+                                Ok(()) => "acp-check:ok".to_owned(),
+                                Err(detail) => format!("acp-check:fail:{detail}"),
+                            };
+                            send_update(&mut stdout, &session_id, &update)?;
+                            "end_turn"
+                        }
+                        BadBehavior::SendsInvalidUtf8Line => {
+                            if !bad_done {
+                                bad_done = true;
+                                std::io::Write::write_all(
+                                    &mut stdout,
+                                    b"\xff\xfe invalid-utf8-line-marker\n",
+                                )?;
+                                std::io::Write::flush(&mut stdout)?;
+                            }
+                            send_update(&mut stdout, &session_id, &echo)?;
+                            "end_turn"
+                        }
+                        BadBehavior::SendsLineAboveLimit => {
+                            if bad_done {
+                                send_update(&mut stdout, &session_id, &echo)?;
+                            } else {
+                                bad_done = true;
+                                let prefix = format!(
+                                    r#"{{"jsonrpc":"2.0","id":7701,"method":"session/request_permission","params":{{"sessionId":"{session_id}","options":[{{"optionId":"allow_once","name":"Allow once"}}],"padding":""#
+                                );
+                                write_oversized_line(&mut stdout, &prefix, r#""}}"#)?;
+                                let reply = next_check_reply(&rx, Duration::from_secs(5)).and_then(
+                                    |reply| expect_error_reply(&reply, &json!(7701), -32600),
+                                );
+                                let update = match reply {
+                                    Ok(()) => "oversized-reply:-32600".to_owned(),
+                                    Err(detail) => format!("oversized-reply:fail:{detail}"),
+                                };
+                                send_update(&mut stdout, &session_id, &update)?;
+                            }
+                            "end_turn"
+                        }
+                        BadBehavior::ClosesStdoutAndLives => {
+                            if !bad_done && !loaded {
+                                close_stdout()?;
+                                loop {
+                                    std::thread::sleep(Duration::from_secs(60));
+                                }
+                            }
+                            send_update(&mut stdout, &session_id, &echo)?;
+                            "end_turn"
+                        }
+                        BadBehavior::ExitsDuringTurn => {
+                            if !bad_done && !loaded {
+                                return Ok(ExitCode::from(17));
+                            }
+                            send_update(&mut stdout, &session_id, &echo)?;
+                            "end_turn"
+                        }
+                        BadBehavior::SendsUpdateAfterTurnEnd if !bad_done => {
+                            bad_done = true;
+                            send_update(&mut stdout, &session_id, "before end")?;
+                            send_json(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": {"stopReason": "end_turn"}
+                                }),
+                            )?;
+                            send_update(&mut stdout, &session_id, "after end")?;
+                            continue;
+                        }
+                        BadBehavior::IgnoresCancel
+                        | BadBehavior::WaitsForPermissionAfterCancel
+                        | BadBehavior::SendsUnknownRequest
+                        | BadBehavior::ExitsDuringLoad
+                        | BadBehavior::SendsUpdateAfterTurnEnd
+                        | BadBehavior::IgnoresStdinEof => {
+                            send_update(&mut stdout, &session_id, &echo)?;
+                            "end_turn"
+                        }
+                    };
+                    send_json(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"stopReason": stop_reason}
+                        }),
+                    )?;
+                    continue;
+                }
+                match scenario.as_str() {
+                    "invalid_utf8_line" => {
+                        use std::io::Write as _;
+                        stdout.write_all(b"\xff\xfe invalid-utf8-line-marker\n")?;
+                        stdout.flush()?;
+                    }
+                    "oversized_line" => {
+                        write_oversized_line(
+                            &mut stdout,
+                            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"oversized-marker"#,
+                            r#""}}}}"#,
+                        )?;
+                    }
+                    "oversized_request" => {
+                        let prefix = format!(
+                            r#"{{"jsonrpc":"2.0","id":7701,"method":"session/request_permission","params":{{"sessionId":"{session_id}","options":[{{"optionId":"allow_once","name":"Allow once"}}],"padding":""#
+                        );
+                        write_oversized_line(&mut stdout, &prefix, r#""}}"#)?;
+                        let reply = next_check_reply(&rx, Duration::from_secs(5))?;
+                        expect_error_reply(&reply, &json!(7701), -32600)?;
+                        send_update(&mut stdout, &session_id, "oversized-reply:-32600")?;
+                        send_json(
+                            &mut stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {"stopReason": "end_turn"}
+                            }),
+                        )?;
+                        continue;
+                    }
+                    "oversized_response" => {
+                        let prefix = format!(
+                            r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{"stopReason":"end_turn","padding":""#
+                        );
+                        write_oversized_line(&mut stdout, &prefix, r#""}}"#)?;
+                        // Keep running so only the dropped response settles the prompt.
+                        while let Ok(Some(_message)) = rx.recv() {}
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "oversized_response_unknown" => {
+                        let prefix = format!(
+                            r#"{{"jsonrpc":"2.0","id":"unknown-{req_id}","result":{{"stopReason":"end_turn","padding":""#
+                        );
+                        write_oversized_line(&mut stdout, &prefix, r#""}}"#)?;
+                        // Keep running so only the closed connection ends the Session.
+                        while let Ok(Some(_message)) = rx.recv() {}
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    _ => {}
+                }
+                if ignore_cancel && !loaded {
+                    send_update(&mut stdout, &session_id, "holding open")?;
+                    // Wait for the Daemon to stop this process. Cancels are ignored.
+                    while let Ok(Some(_message)) = rx.recv() {}
+                    return Ok(ExitCode::SUCCESS);
+                }
+                if scenario == "background_child" {
+                    spawn_background_child(&args)?;
+                }
+                if let Some(delay) = turn_delay {
+                    std::thread::sleep(delay);
+                }
                 if let Some(path) = turn_error {
                     let error: Value = serde_json::from_slice(&std::fs::read(path)?)?;
                     send_json(
@@ -408,7 +749,27 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         send_update(&mut stdout, &session_id, "login replaced")?;
                         "end_turn"
                     }
+                    "clean_exit" => {
+                        use std::io::Write as _;
+                        writeln!(std::io::stderr(), "clean diagnostic")?;
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "close_stdout" => {
+                        close_stdout()?;
+                        loop {
+                            std::thread::sleep(Duration::from_secs(60));
+                        }
+                    }
                     "crash" => {
+                        use std::io::Write as _;
+                        let mut stderr = std::io::stderr().lock();
+                        for _ in 0..256 {
+                            stderr.write_all(&[b'x'; 4096])?;
+                        }
+                        writeln!(stderr, "discarded suffix")?;
+                        writeln!(stderr, "{}", std::env::var("ZAINO_FAKE_TEST_ENV_KEY")?)?;
+                        writeln!(stderr, "Bearer synthetic123456789")?;
+                        writeln!(stderr, "connection refused\x1b")?;
                         send_update(&mut stdout, &session_id, "about to crash")?;
                         return Ok(ExitCode::from(42));
                     }
@@ -426,7 +787,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         }
                     }
                     "hold_open" | "orchestration"
-                        if scenario == "hold_open"
+                        if (scenario == "hold_open" && !(ignore_cancel && loaded))
                             || matches!(
                                 prompt_text.as_str(),
                                 "wait for child" | "fail after child"
@@ -452,32 +813,12 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     "permission_allow_deny" => {
                         send_update(&mut stdout, &session_id, "requesting permission")?;
                         let perm_id = 9001;
-                        send_json(
+                        send_permission_request(
                             &mut stdout,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": perm_id,
-                                "method": "session/request_permission",
-                                "params": {
-                                    "sessionId": session_id,
-                                    "toolCall": {
-                                        "toolCallId": "tc-1",
-                                        "title": "Run shell command"
-                                    },
-                                    "options": [
-                                        {
-                                            "optionId": "allow_once",
-                                            "name": "Allow once",
-                                            "kind": "allow_once"
-                                        },
-                                        {
-                                            "optionId": "reject_once",
-                                            "name": "Deny",
-                                            "kind": "reject_once"
-                                        }
-                                    ]
-                                }
-                            }),
+                            &session_id,
+                            perm_id,
+                            "tc-1",
+                            "Run shell command",
                         )?;
 
                         let decision = wait_for_permission_reply(&rx, perm_id);
@@ -491,6 +832,87 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                             )?;
                             "end_turn"
                         }
+                    }
+                    "permission_answer" => {
+                        send_update(&mut stdout, &session_id, "requesting permission")?;
+                        let perm_id = 9001;
+                        send_permission_request(
+                            &mut stdout,
+                            &session_id,
+                            perm_id,
+                            "tc-1",
+                            "Run shell command",
+                        )?;
+                        let (decision, replies, order) =
+                            wait_for_permission_and_cancel(&rx, perm_id);
+                        send_update(
+                            &mut stdout,
+                            &session_id,
+                            &format!("permission:{decision} replies:{replies} order:{order}"),
+                        )?;
+                        if decision == "cancelled" {
+                            "cancelled"
+                        } else {
+                            "end_turn"
+                        }
+                    }
+                    "permission_after_cancel" => {
+                        send_update(&mut stdout, &session_id, "holding open")?;
+                        while let Ok(Some(next_msg)) = rx.recv() {
+                            if next_msg.get("method").and_then(Value::as_str)
+                                == Some("session/cancel")
+                            {
+                                break;
+                            }
+                        }
+                        send_permission_request(
+                            &mut stdout,
+                            &session_id,
+                            9001,
+                            "tc-1",
+                            "Run shell command",
+                        )?;
+                        let decision = wait_for_permission_reply(&rx, 9001);
+                        send_update(&mut stdout, &session_id, &format!("permission:{decision}"))?;
+                        "cancelled"
+                    }
+                    "permission_then_end_turn" | "permission_then_fail_turn" => {
+                        send_update(&mut stdout, &session_id, "requesting permission")?;
+                        send_permission_request(
+                            &mut stdout,
+                            &session_id,
+                            9001,
+                            "tc-1",
+                            "Run shell command",
+                        )?;
+                        "end_turn"
+                    }
+                    "flood" => {
+                        for idx in 1..=1000 {
+                            send_update(&mut stdout, &session_id, &format!("chunk-{idx}"))?;
+                        }
+                        // `hold` keeps the turn open for a test that stops the Daemon.
+                        if prompt_text.ends_with("hold") {
+                            while let Ok(Some(next_msg)) = rx.recv() {
+                                if next_msg.get("method").and_then(Value::as_str)
+                                    == Some("session/cancel")
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        "end_turn"
+                    }
+                    scenario @ ("unknown_request"
+                    | "unknown_notification"
+                    | "invalid_permission") => {
+                        let update =
+                            match check_acp_requests(&mut stdout, &rx, &session_id, scenario) {
+                                Ok(()) => "acp-check:ok".to_owned(),
+                                Err(detail) => format!("acp-check:fail:{detail}"),
+                            };
+                        send_update(&mut stdout, &session_id, &update)?;
+                        "end_turn"
                     }
                     "multi_chunk" => {
                         for idx in 1..=5 {
@@ -510,21 +932,48 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         "end_turn"
                     }
                     _ => {
-                        send_update(&mut stdout, &session_id, &format!("echo:{prompt_text}"))?;
+                        let reply = match scenario.as_str() {
+                            "model_mode" => format!(
+                                "echo:{prompt_text} model={current_model} mode={current_mode}"
+                            ),
+                            "config_options" | "fast_only_resume" => {
+                                format!("echo:{prompt_text} model={current_model}")
+                            }
+                            _ => format!("echo:{prompt_text}"),
+                        };
+                        send_update(&mut stdout, &session_id, &reply)?;
                         "end_turn"
                     }
                 };
 
-                send_json(
-                    &mut stdout,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "stopReason": stop_reason
-                        }
-                    }),
-                )?;
+                if scenario == "permission_then_fail_turn" {
+                    send_json(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32603, "message": "turn failed"}
+                        }),
+                    )?;
+                } else {
+                    send_json(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "stopReason": stop_reason
+                            }
+                        }),
+                    )?;
+                }
+                if matches!(
+                    scenario.as_str(),
+                    "permission_then_end_turn" | "permission_then_fail_turn"
+                ) {
+                    let decision = wait_for_permission_reply(&rx, 9001);
+                    send_update(&mut stdout, &session_id, &format!("permission:{decision}"))?;
+                }
                 if scenario == "permission_after_turn" {
                     send_json(
                         &mut stdout,
@@ -559,6 +1008,39 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+/// Spawns a detached background grandchild and records its PID for a containment test.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Fake agent publishes the background child PID through a temporary file"
+)]
+fn spawn_background_child(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::{Command, Stdio};
+
+    let pid_path = match args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--background-pid").then_some(pair[1].clone()))
+        .or_else(|| std::env::var_os("ZAINO_FAKE_ACP_BACKGROUND_PID"))
+    {
+        Some(path) => PathBuf::from(path),
+        None => return Err(std::io::Error::other("missing --background-pid").into()),
+    };
+    let child = Command::new(std::env::current_exe()?)
+        .arg("--background-child-sleep")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let pid = child.id().to_string();
+    if let Some(parent) = pid_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temp = pid_path.with_extension("tmp");
+    std::fs::write(&temp, pid)?;
+    std::fs::rename(&temp, &pid_path)?;
+    drop(child);
+    Ok(())
 }
 
 fn fake_usage_command(
@@ -596,6 +1078,133 @@ fn fake_account_command(
     Ok(ExitCode::SUCCESS)
 }
 
+fn send_check(stdout: &mut impl std::io::Write, value: &Value) -> Result<(), String> {
+    send_json(stdout, value).map_err(|err| err.to_string())
+}
+
+#[expect(clippy::disallowed_methods, reason = "Fake agent process timing")]
+fn next_check_reply(
+    rx: &mpsc::Receiver<Option<Value>>,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("timed out waiting for daemon reply".to_owned());
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(Some(msg)) if msg.get("method").is_none() => return Ok(msg),
+            Ok(Some(_)) => {}
+            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("connection closed before reply".to_owned());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err("timed out waiting for daemon reply".to_owned());
+            }
+        }
+    }
+}
+
+fn expect_error_reply(
+    reply: &Value,
+    expected_id: &Value,
+    expected_code: i64,
+) -> Result<(), String> {
+    if reply.get("id") != Some(expected_id) {
+        return Err(format!("expected reply id {expected_id}, got {reply}"));
+    }
+    let code = reply.pointer("/error/code").and_then(Value::as_i64);
+    if code != Some(expected_code) {
+        return Err(format!("expected error code {expected_code}, got {reply}"));
+    }
+    Ok(())
+}
+
+fn check_acp_requests(
+    stdout: &mut impl std::io::Write,
+    rx: &mpsc::Receiver<Option<Value>>,
+    session_id: &str,
+    scenario: &str,
+) -> Result<(), String> {
+    let timeout = Duration::from_secs(5);
+    match scenario {
+        "unknown_request" => {
+            send_check(
+                stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 7001,
+                    "method": "fs/read_text_file",
+                    "params": {
+                        "sessionId": session_id,
+                        "path": "/do-not-log-params-marker"
+                    }
+                }),
+            )?;
+            let reply = next_check_reply(rx, timeout)?;
+            expect_error_reply(&reply, &json!(7001), -32601)?;
+
+            send_check(
+                stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "string-request-id",
+                    "method": "terminal/create",
+                    "params": {"sessionId": session_id}
+                }),
+            )?;
+            let reply = next_check_reply(rx, timeout)?;
+            expect_error_reply(&reply, &json!("string-request-id"), -32601)?;
+        }
+        "unknown_notification" => {
+            send_check(
+                stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "fs/did_change",
+                    "params": {
+                        "sessionId": session_id,
+                        "marker": "notification-param"
+                    }
+                }),
+            )?;
+            send_check(
+                stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 7101,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": session_id,
+                        "options": "not-an-array"
+                    }
+                }),
+            )?;
+            let reply = next_check_reply(rx, timeout)?;
+            expect_error_reply(&reply, &json!(7101), -32602)?;
+        }
+        "invalid_permission" => {
+            send_check(
+                stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 7201,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": session_id,
+                        "options": "not-an-array"
+                    }
+                }),
+            )?;
+            let reply = next_check_reply(rx, timeout)?;
+            expect_error_reply(&reply, &json!(7201), -32602)?;
+        }
+        other => return Err(format!("unknown ACP check scenario: {other}")),
+    }
+    Ok(())
+}
+
+#[expect(clippy::disallowed_methods, reason = "Fake agent process timing")]
 fn wait_or_cancel(rx: &mpsc::Receiver<Option<Value>>, duration: Duration) -> bool {
     let deadline = Instant::now() + duration;
     loop {
@@ -614,27 +1223,143 @@ fn wait_or_cancel(rx: &mpsc::Receiver<Option<Value>>, duration: Duration) -> boo
     }
 }
 
-fn wait_for_permission_reply(rx: &mpsc::Receiver<Option<Value>>, expected_id: i64) -> String {
+fn send_permission_request(
+    stdout: &mut impl std::io::Write,
+    session_id: &str,
+    request_id: i64,
+    tool_call_id: &str,
+    title: &str,
+) -> std::io::Result<()> {
+    send_json(
+        stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "toolCall": {
+                    "toolCallId": tool_call_id,
+                    "title": title
+                },
+                "options": [
+                    {
+                        "optionId": "allow_once",
+                        "name": "Allow once",
+                        "kind": "allow_once"
+                    },
+                    {
+                        "optionId": "reject_once",
+                        "name": "Deny",
+                        "kind": "reject_once"
+                    }
+                ]
+            }
+        }),
+    )
+}
+
+fn permission_outcome(msg: &Value, expected_id: i64) -> Option<String> {
+    if msg.get("id").and_then(Value::as_i64) != Some(expected_id) {
+        return None;
+    }
+    let outcome = msg.get("result").and_then(|r| r.get("outcome"));
+    if let Some(option_id) = outcome
+        .and_then(|o| o.get("optionId"))
+        .and_then(Value::as_str)
+    {
+        return Some(option_id.to_owned());
+    }
+    Some(
+        outcome
+            .and_then(|o| o.get("outcome"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned(),
+    )
+}
+
+#[expect(clippy::disallowed_methods, reason = "Fake agent process timing")]
+fn wait_for_permission_and_cancel(
+    rx: &mpsc::Receiver<Option<Value>>,
+    expected_id: i64,
+) -> (String, usize, &'static str) {
+    let mut decision = None;
+    let mut replies = 0_usize;
+    let mut cancelled = false;
+    let mut first = None;
     while let Ok(Some(msg)) = rx.recv() {
         if msg.get("method").and_then(Value::as_str) == Some("session/cancel") {
-            return "cancelled".to_owned();
-        }
-        if msg.get("id").and_then(Value::as_i64) == Some(expected_id) {
-            let outcome = msg.get("result").and_then(|r| r.get("outcome"));
-            if let Some(option_id) = outcome
-                .and_then(|o| o.get("optionId"))
-                .and_then(Value::as_str)
-            {
-                return option_id.to_owned();
+            cancelled = true;
+            if first.is_none() {
+                first = Some("cancel_before_permission");
             }
-            return outcome
-                .and_then(|o| o.get("outcome"))
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned();
+            if decision.is_some() {
+                break;
+            }
+            continue;
+        }
+        if let Some(outcome) = permission_outcome(&msg, expected_id) {
+            replies += 1;
+            if decision.is_none() {
+                decision = Some(outcome);
+                if first.is_none() {
+                    first = Some("permission_before_cancel");
+                }
+            }
+            if cancelled {
+                break;
+            }
+        }
+    }
+    // Give a duplicate answer a chance to arrive after both messages.
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        match rx.recv_timeout(remaining) {
+            Ok(Some(msg)) => {
+                if permission_outcome(&msg, expected_id).is_some() {
+                    replies += 1;
+                }
+            }
+            Ok(None)
+            | Err(mpsc::RecvTimeoutError::Disconnected | mpsc::RecvTimeoutError::Timeout) => {
+                break;
+            }
+        }
+    }
+    let order = if cancelled && decision.is_some() {
+        first.unwrap_or("unknown")
+    } else {
+        "missing"
+    };
+    (
+        decision.unwrap_or_else(|| "disconnected".to_owned()),
+        replies,
+        order,
+    )
+}
+
+fn wait_for_permission_reply(rx: &mpsc::Receiver<Option<Value>>, expected_id: i64) -> String {
+    while let Ok(Some(msg)) = rx.recv() {
+        if let Some(outcome) = permission_outcome(&msg, expected_id) {
+            return outcome;
         }
     }
     "disconnected".to_owned()
+}
+
+fn take_once_marker(args: &[std::ffi::OsString]) -> bool {
+    let Some(path) = args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--once-marker").then_some(&pair[1]))
+    else {
+        return true;
+    };
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .is_ok()
 }
 
 fn main() -> ExitCode {

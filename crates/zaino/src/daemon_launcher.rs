@@ -1,11 +1,9 @@
 //! On-demand local `zaino-daemon` launcher and lifecycle guard.
 
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -18,16 +16,17 @@ use thiserror::Error;
 use zaino_protocol::InitializeResult;
 
 use crate::daemon_client::{DaemonClient, DaemonClientError, WsDaemonClient};
+use crate::stderr_tail::StderrTail;
 
 /// Environment variable overriding the `zaino-daemon` executable path.
 pub const ENV_DAEMON_BIN: &str = "ZAINO_DAEMON_BIN";
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
-const STDERR_TAIL_LINES: usize = 40;
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const GRACEFUL_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
-type StderrTail = Arc<Mutex<VecDeque<String>>>;
+/// Time limit for an old Daemon to stop after it accepted `daemon.restart`.
+pub const RESTART_STOP_TIMEOUT: Duration = GRACEFUL_SHUTDOWN_GRACE;
 
 /// Configuration for connecting to or auto-starting the local `zaino-daemon`.
 #[derive(Debug, Clone)]
@@ -116,6 +115,14 @@ pub enum DaemonLaunchError {
         last_error: String,
         /// Tail of the child's stderr, formatted for display.
         stderr: String,
+    },
+    /// The Daemon that accepted `daemon.restart` did not stop in time.
+    #[error("the old zaino-daemon on {addr} did not stop after the restart ({last_error})")]
+    RestartTimeout {
+        /// Target bind address.
+        addr: SocketAddr,
+        /// Last observation of the old Daemon.
+        last_error: String,
     },
     /// Failed to connect to an already-running Daemon.
     #[error(transparent)]
@@ -226,6 +233,14 @@ impl ManagedDaemonProcess {
         completion
     }
 
+    /// Waits for a child that is already stopping, and kills it after `grace`.
+    /// This blocks and must run off the UI thread.
+    fn wait_for_exit(mut self, grace: Duration) {
+        if let Some(child) = self.child.take() {
+            wait_or_kill(child, grace);
+        }
+    }
+
     /// Requests shutdown and reaps the child, retaining its parent-death guard until it exits.
     /// This blocks and must run off the UI thread.
     pub(crate) fn stop_gracefully(mut self, client: Option<Arc<dyn DaemonClient>>) {
@@ -280,6 +295,7 @@ fn try_graceful_shutdown(client: &Arc<dyn DaemonClient>) -> Duration {
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "Daemon process timeout")]
 fn wait_or_kill(mut child: Child, grace: Duration) {
     let deadline = Instant::now() + grace;
     loop {
@@ -320,6 +336,7 @@ pub struct LaunchedDaemon {
 }
 
 /// Connects to an already-running local `zaino-daemon`, or spawns one on demand.
+#[expect(clippy::disallowed_methods, reason = "Daemon process timeout")]
 pub async fn connect_or_launch(
     config: &DaemonLaunchConfig,
 ) -> Result<LaunchedDaemon, DaemonLaunchError> {
@@ -334,9 +351,7 @@ pub async fn connect_or_launch(
                     process: None,
                 });
             }
-            Err(DaemonClientError::ConnectIo { source, .. })
-                if source.kind() == std::io::ErrorKind::ConnectionRefused =>
-            {
+            Err(err) if is_refused(&err) => {
                 tracing::debug!(
                     addr = %config.bind_addr,
                     "no zaino-daemon listening; auto-starting"
@@ -368,7 +383,7 @@ pub async fn connect_or_launch(
         .child
         .as_mut()
         .and_then(|child| child.stderr.take())
-        .map_or_else(StderrTail::default, capture_stderr_tail);
+        .map_or_else(StderrTail::default, StderrTail::capture_blocking);
 
     let deadline = Instant::now() + config.startup_timeout;
     let mut last_error = String::from("auth-token not created yet");
@@ -413,39 +428,95 @@ pub async fn connect_or_launch(
     })
 }
 
-fn capture_stderr_tail(stderr: ChildStderr) -> StderrTail {
-    let tail: StderrTail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
-    let sink = Arc::clone(&tail);
-
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines() {
-            let Ok(line) = line else {
-                break;
-            };
-            let mut guard = sink
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.len() == STDERR_TAIL_LINES {
-                guard.pop_front();
-            }
-            guard.push_back(line);
+/// Connects after the Daemon accepted `daemon.restart`.
+///
+/// Waits until the old Daemon has stopped before it starts a new one: first for the exit of
+/// `previous`, the child this Client started, then until the old Daemon no longer serves the
+/// bind address. A Daemon that some other program already started again is reused.
+///
+/// Only errors that a stopping Daemon causes are tried again, until `stop_timeout`. A refused
+/// token or a wrong Daemon proof fails at once.
+#[expect(clippy::disallowed_methods, reason = "Daemon process timeout")]
+pub async fn connect_after_restart(
+    config: &DaemonLaunchConfig,
+    previous: Option<ManagedDaemonProcess>,
+    stop_timeout: Duration,
+) -> Result<LaunchedDaemon, DaemonLaunchError> {
+    let deadline = Instant::now() + stop_timeout;
+    if let Some(previous) = previous {
+        let wait = tokio::task::spawn_blocking(move || previous.wait_for_exit(stop_timeout));
+        if let Err(err) = wait.await {
+            tracing::warn!(%err, "waiting for the old zaino-daemon failed");
         }
-    });
+    }
 
-    tail
+    let token_path = config.token_path();
+    loop {
+        let last_error = if token_path.exists() {
+            match WsDaemonClient::connect_with_token_file(config.bind_addr, &token_path).await {
+                Ok((client, init)) => {
+                    return Ok(LaunchedDaemon {
+                        client,
+                        init,
+                        process: None,
+                    });
+                }
+                Err(err) if is_refused(&err) => break,
+                Err(err) if is_from_stopping_daemon(&err) => err.to_string(),
+                Err(err) => return Err(DaemonLaunchError::Client(err)),
+            }
+        } else {
+            // The old Daemon removes its token file before it releases the port.
+            match tokio::net::TcpStream::connect(config.bind_addr).await {
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                Err(err) => err.to_string(),
+                Ok(_) => "the port is still in use".to_owned(),
+            }
+        };
+        if Instant::now() >= deadline {
+            return Err(DaemonLaunchError::RestartTimeout {
+                addr: config.bind_addr,
+                last_error,
+            });
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+
+    connect_or_launch(config).await
+}
+
+fn is_refused(err: &DaemonClientError) -> bool {
+    matches!(
+        err,
+        DaemonClientError::ConnectIo { source, .. }
+            if source.kind() == std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+fn is_from_stopping_daemon(err: &DaemonClientError) -> bool {
+    use std::io::ErrorKind;
+
+    match err {
+        DaemonClientError::ConnectIo { source, .. } => matches!(
+            source.kind(),
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::NotConnected
+        ),
+        DaemonClientError::ReadToken { source, .. } => {
+            // Windows reports a file with a pending delete as access denied.
+            source.kind() == ErrorKind::NotFound
+                || (cfg!(windows) && source.kind() == ErrorKind::PermissionDenied)
+        }
+        DaemonClientError::Transport { .. } | DaemonClientError::Timeout { .. } => true,
+        _ => false,
+    }
 }
 
 fn format_stderr_tail(tail: &StderrTail) -> String {
-    let guard = tail
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.is_empty() {
-        return String::new();
-    }
-    format!(
-        "\nDaemon stderr:\n{}",
-        guard.iter().cloned().collect::<Vec<_>>().join("\n")
-    )
+    tail.format("Daemon stderr")
 }
 
 fn resolve_daemon_binary(explicit: Option<&Path>) -> PathBuf {
@@ -510,6 +581,7 @@ mod windows_job {
 
     pub(super) fn spawn(cmd: &mut Command) -> io::Result<(Child, Job)> {
         const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         let mut info = win32job::ExtendedLimitInfo::new();
         info.limit_kill_on_job_close();
@@ -520,7 +592,9 @@ mod windows_job {
             ))
         })?;
 
-        let mut child = cmd.creation_flags(CREATE_SUSPENDED).spawn()?;
+        let mut child = cmd
+            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
+            .spawn()?;
         let started = job
             .assign_process(child.as_raw_handle() as isize)
             .map_err(|err| {
@@ -551,6 +625,7 @@ mod windows_job {
 mod tests {
     #[cfg(windows)]
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Daemon process timeout")]
     fn windows_job_kills_the_daemon_when_its_handle_closes() {
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
@@ -595,6 +670,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Daemon process timeout")]
     fn unix_parent_pipe_reaches_eof_when_the_client_closes_it() {
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};

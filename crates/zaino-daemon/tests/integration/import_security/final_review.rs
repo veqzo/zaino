@@ -21,6 +21,7 @@ fn synthetic_jwt() -> String {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "Integration test timing")]
 fn auth_repeated_unclosed_placeholders_finish_in_linear_time() -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     write_audit_skill(home.path())?;

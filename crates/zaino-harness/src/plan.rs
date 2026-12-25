@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 use zaino_config::{
-    ConditionalError, FrontmatterError, HookEntry, HookTool, MachineName, McpServerEntry,
-    McpTransport, RoleEntry, RoutingFilter, RuleEntry, SecretError, SecretMap, SkillEntry,
-    StoreRoot, StoreSnapshot,
+    ConditionalError, FilePermissions, FrontmatterError, HookEntry, HookTool, MachineName,
+    McpServerEntry, McpTransport, RoleEntry, RoutingFilter, RuleEntry, SecretError, SecretMap,
+    SkillEntry, StoreRoot, StoreSnapshot,
 };
 
 use crate::Harness;
@@ -35,16 +35,6 @@ impl TargetPlatform {
             Self::Unix
         }
     }
-}
-
-/// Filesystem permission policy applied when writing generated native targets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FilePermissions {
-    /// Standard OS permissions (`0644` / umask default).
-    #[default]
-    Default,
-    /// User-only read/write permissions (`0600` on Unix) when `${VAR}` values were substituted.
-    UserOnly,
 }
 
 /// Pure inputs required to plan native Harness generation without filesystem I/O.
@@ -481,9 +471,9 @@ pub enum CommandKind<'a> {
     GuardedSetting,
     /// A hook entry.
     Hook {
-        /// Native hook event name, or empty when the native entry has its own name.
+        /// Native hook event name used for approval identity and preview.
         event: &'a str,
-        /// Native hook matcher used to match approval records, when one applies.
+        /// Native hook matcher used for approval identity and preview, when one applies.
         matcher: Option<&'a str>,
         /// SHA-256 of the referenced Store script bytes when the hook runs a
         /// script, or `None` when the hook runs an inline command.
@@ -629,4 +619,24 @@ pub(crate) fn json_entries(
         .into_iter()
         .flatten()
         .map(|(key, value)| (key.as_str(), value))
+}
+
+/// Make repeated spaces visible in single-line approval displays.
+pub fn visible_approval_spaces(escaped: &str) -> String {
+    let mut out = String::new();
+    let mut chars = escaped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == ' ' && chars.peek() == Some(&' ') {
+            let mut count = 1;
+            while chars.next_if_eq(&' ').is_some() {
+                count += 1;
+            }
+            out.push_str(r"\x20{");
+            out.push_str(&count.to_string());
+            out.push('}');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }

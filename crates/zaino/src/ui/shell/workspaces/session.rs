@@ -4,39 +4,61 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, AppContext as _, BoxShadow, Context, Div, Hsla,
-    InteractiveElement as _, IntoElement as _, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, WeakEntity, Window, div, list, px,
+    Animation, AnimationExt as _, AnyElement, BoxShadow, Context, Div, Hsla,
+    InteractiveElement as _, IntoElement as _, ParentElement as _, Role,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, list, px,
 };
 use zaino_protocol::{
     PermissionDecision, PermissionOptionDto, SessionArchiveParams, SessionDto,
-    SessionEventEnvelope, SessionEventKind, SessionPermissionParams, SessionSubscribeParams,
+    SessionEventEnvelope, SessionEventKind, SessionPermissionParams, SessionStateKind,
+    SessionSubscribeParams, permission_text,
 };
 
 mod composer;
-mod effective;
-mod island;
+pub(super) mod island;
 mod motion;
+mod selecting;
 mod timeline;
+mod views;
 
 use self::motion::{
     ColorTransition, DECK_FAN_DURATION, PERMISSION_BORDER_DURATION, PERMISSION_BUTTONS_DURATION,
     PLAN_COLOR_DURATION, TOOL_OUTPUT_DURATION,
 };
 use self::timeline::{
-    Content, Permission, PermissionStatus, PreparedEvent, StepStatus, Timeline, ToolStatus,
+    Content, Permission, PermissionStatus, PreparedEvent, ResultKind, StepStatus, Timeline, Tool,
+    ToolStatus,
 };
 use super::{Tab, ZainoShell};
 use crate::theme::{ColorToken, colors, layout, unit};
 use crate::ui::KeyboardControl as _;
 use crate::ui::pixel_wave::PixelWave;
+use crate::ui::selection::{Part, SelectableText, Selection};
 
 const REPLAY_BATCH: usize = 128;
+
+/// A Session can wait for a permission during an active turn or at the prompt.
+fn waits_for_permission(state: SessionStateKind) -> bool {
+    matches!(
+        state,
+        SessionStateKind::Running | SessionStateKind::WaitingForReply | SessionStateKind::NeedsYou
+    )
+}
 
 struct RowRender<'a> {
     window: &'a mut Window,
     now: Instant,
     reduce: bool,
+    row: u64,
+    selection: Option<Selection>,
+    painted: crate::ui::selection::Painted,
+}
+
+impl RowRender<'_> {
+    /// The text at `part` of this row, as [`Content::parts`] lists it.
+    fn text(&self, part: usize, shown: Part) -> SelectableText {
+        SelectableText::new(self.row, part, shown, self.selection, self.painted.clone())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -79,13 +101,22 @@ pub(super) fn permission_params(
     })
 }
 
+/// Shows agent text in a place that has one line.
+pub(super) fn one_line(text: &str) -> String {
+    permission_text(text).replace('\n', "\\n")
+}
+
 pub(super) fn motion_enabled(window: &gpui::Window, cx: &gpui::App) -> bool {
     !cx.reduce_motion() && window.is_window_active() && window.is_visible()
 }
 
 #[derive(Default)]
 pub(in crate::ui::shell) struct Sessions {
-    timelines: HashMap<String, Timeline>,
+    views: views::Views,
+    pending: Vec<PreparedEvent>,
+    /// Live events that arrived before both Daemon lists applied.
+    deferred: Vec<PreparedEvent>,
+    pub(in crate::ui::shell) timelines: HashMap<String, Timeline>,
     answering: HashSet<(String, String)>,
     drafts: HashMap<String, composer::Draft>,
     pub(super) progress_pill: crate::ui::progress_pill::ProgressPillState,
@@ -93,6 +124,7 @@ pub(in crate::ui::shell) struct Sessions {
     degraded_completion_workspaces: HashSet<String>,
     island: island::Island,
     archiving: HashSet<String>,
+    selecting: selecting::State,
 }
 
 impl Sessions {
@@ -114,6 +146,11 @@ impl Sessions {
 
     pub(in crate::ui::shell) fn draft_focus(&self, id: &str) -> Option<gpui::FocusHandle> {
         self.drafts.get(id).and_then(|draft| draft.focus.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn draft_text(&self, id: &str) -> Option<&str> {
+        self.drafts.get(id).map(composer::Draft::text)
     }
 }
 
@@ -196,8 +233,6 @@ impl ZainoShell {
                     Ok(Ok(_)) => {
                         sessions.timelines.remove(&id);
                         sessions.drafts.remove(&id);
-                        shell.sidebar_rows.remove(&id);
-                        shell.sidebar_pulses.remove(&id);
                         shell.workspace_shell.model.remove_archived_session(&id);
                         shell.save_workspace_tabs();
                         shell.watch_selected_session(cx);
@@ -207,6 +242,8 @@ impl ZainoShell {
                     Ok(Err(err)) => shell.show_toast(err.to_string(), true, cx),
                     Err(err) => shell.show_toast(err.to_string(), true, cx),
                 }
+                shell.notify_island(cx);
+                shell.publish_ticket_details(cx);
                 cx.notify();
             }));
         })
@@ -226,12 +263,84 @@ impl ZainoShell {
         }
     }
 
-    pub(in crate::ui::shell) fn session_event(
+    pub(in crate::ui::shell) fn queue_session_event(
         &mut self,
-        envelope: PreparedEvent,
+        event: PreparedEvent,
         cx: &mut Context<Self>,
     ) {
+        if !self.workspace_shell.model.lists_loaded() {
+            self.workspace_shell.sessions.deferred.push(event);
+            return;
+        }
+        let visible = self.visible_session_id() == Some(&event.session_id);
+        let sessions = &mut self.workspace_shell.sessions;
+        if visible
+            // The root draws the Thinking overlay before a batched chunk reaches the
+            // timeline, so the chunk that ends a thought takes the direct path.
+            && !sessions
+                .timelines
+                .get(&event.session_id)
+                .is_some_and(|timeline| timeline.thinking)
+            && matches!(
+                event.wire(),
+                Some(SessionEventKind::AgentMessageChunk { .. })
+            )
+            && let Some(view) = &sessions.views.messages
+        {
+            if sessions.pending.is_empty() {
+                gpui::App::notify(cx, view.entity_id());
+            }
+            sessions.pending.push(event);
+        } else {
+            self.flush_session_events(cx);
+            self.session_event(event, cx);
+            self.notify_island(cx);
+            self.publish_ticket_details(cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::ui::shell) fn flush_session_events(&mut self, cx: &mut Context<Self>) {
+        let sessions = &mut self.workspace_shell.sessions;
+        let pending = std::mem::take(&mut sessions.pending);
+        if let Some(first) = pending.first()
+            && pending
+                .iter()
+                .all(|event| event.session_id == first.session_id)
+            && let Some(timeline) = sessions.timelines.get_mut(&first.session_id)
+            && timeline.ingest_chunks(&pending)
+        {
+            return;
+        }
+        for event in pending {
+            self.session_event(event, cx);
+        }
+    }
+
+    /// Applies live events that arrived before the Daemon lists.
+    pub(super) fn flush_deferred_session_events(&mut self, cx: &mut Context<Self>) {
+        if !self.workspace_shell.model.lists_loaded() {
+            return;
+        }
+        let deferred = std::mem::take(&mut self.workspace_shell.sessions.deferred);
+        if deferred.is_empty() {
+            return;
+        }
+        for event in deferred {
+            self.session_event(event, cx);
+        }
+        self.notify_island(cx);
+        self.publish_ticket_details(cx);
+        cx.notify();
+    }
+
+    fn session_event(&mut self, envelope: PreparedEvent, cx: &mut Context<Self>) {
         let id = envelope.session_id.clone();
+        if let Some(SessionEventKind::PromptSubmitted { text, prompt_id }) = envelope.wire()
+            && let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(&id)
+        {
+            draft.clear_if_confirmed(text, prompt_id.as_ref());
+        }
         let model = &mut self.workspace_shell.model;
         if let Some(session) = model
             .session(&id)
@@ -243,6 +352,15 @@ impl ZainoShell {
                     session.state = *state;
                     session.error.clone_from(error);
                     true
+                }
+                Some(SessionEventKind::TurnCompleted { stop_reason })
+                    if stop_reason.eq_ignore_ascii_case("cancelled")
+                        || stop_reason.eq_ignore_ascii_case("canceled") =>
+                {
+                    session
+                        .progress
+                        .as_mut()
+                        .is_some_and(|progress| progress.step.take().is_some())
                 }
                 Some(SessionEventKind::ModelModeChanged { model, mode }) => {
                     session.model.clone_from(model);
@@ -260,21 +378,57 @@ impl ZainoShell {
                 model.refresh_session(session);
             }
         }
-        if matches!(
+        let request = matches!(
             envelope.wire(),
             Some(SessionEventKind::PermissionRequested { .. })
-        ) {
+        );
+        let session_state = model
+            .session(&id)
+            .map(|session| (session.state, session.latest_seq));
+        let waits = session_state.is_some_and(|(state, _)| waits_for_permission(state));
+        let state_seq = session_state.map(|(_, seq)| seq);
+        let stale_request = request && state_seq.is_some_and(|seq| !waits && seq >= envelope.seq);
+        let background = !model.has_session_tab(&id);
+        if background && let Some(session) = model.session(&id) {
+            // A request blocks its Session, so each one counts. A result counts only
+            // for a Session that the user opened in this run.
+            let message = match envelope.wire() {
+                Some(SessionEventKind::PermissionRequested { .. }) if !stale_request => {
+                    Some("needs you")
+                }
+                Some(SessionEventKind::TurnCompleted { .. }) if model.opened_session(&id) => {
+                    Some("finished")
+                }
+                _ => None,
+            };
+            if let Some(message) = message {
+                let title = one_line(&super::session_title(session));
+                self.show_toast(format!("{title} {message}"), false, cx);
+            }
+        }
+        if request {
             self.workspace_shell
                 .sessions
                 .timelines
                 .entry(id.clone())
-                .or_default();
+                .or_insert_with(|| {
+                    let mut timeline = Timeline::default();
+                    if background {
+                        // A live request is actionable without fetching the closed tab's history.
+                        timeline.background = true;
+                        timeline.seq = envelope.seq.saturating_sub(1);
+                    }
+                    timeline
+                });
         }
         let (moment, needs_replay) = {
             let Some(timeline) = self.workspace_shell.sessions.timelines.get_mut(&id) else {
                 return;
             };
             let moment = timeline.ingest(envelope);
+            if let Some(state_seq) = state_seq.filter(|_| !waits) {
+                timeline.expire_permissions_through(state_seq);
+            }
             (moment, !timeline.waiting.is_empty())
         };
         if needs_replay {
@@ -314,6 +468,7 @@ impl ZainoShell {
 
     pub(in crate::ui::shell) fn reset_session_streams(&mut self) {
         self.workspace_shell.sessions.completion_workspace = None;
+        self.workspace_shell.sessions.deferred.clear();
         self.workspace_shell
             .sessions
             .degraded_completion_workspaces
@@ -323,19 +478,34 @@ impl ZainoShell {
         }
         for timeline in self.workspace_shell.sessions.timelines.values_mut() {
             timeline.subscribed = false;
-            timeline.replaying = false;
+            timeline.replay = None;
             timeline.commands.clear();
         }
     }
 
     pub(in crate::ui::shell) fn watch_selected_session(&mut self, cx: &mut Context<Self>) {
         self.watch_diff(cx);
+        let shown = match self.workspace_shell.model.active() {
+            Some(Tab::Session(id)) => Some(id.as_str()),
+            _ => None,
+        };
+        self.workspace_shell.sessions.selecting.keep_only(shown);
         let model = &self.workspace_shell.model;
         let active = match model.active() {
             Some(Tab::Session(id)) => model.session(id),
             _ => None,
         };
         let sessions = &mut self.workspace_shell.sessions;
+        sessions.timelines.retain(|id, timeline| {
+            if model.has_session_tab(id) {
+                timeline.reopen();
+                return true;
+            }
+            if !timeline.background {
+                timeline.release_history();
+            }
+            timeline.replay.is_some() || timeline.pending_permissions().next().is_some()
+        });
         for (id, draft) in &mut sessions.drafts {
             if active.is_none_or(|s| s.id != *id) {
                 draft.stop_completion();
@@ -371,14 +541,34 @@ impl ZainoShell {
             self.replay_session(&id, cx);
         }
         let model = &self.workspace_shell.model;
-        let needs_you: Vec<_> = model
+        let mut expired = false;
+        for (id, timeline) in &mut self.workspace_shell.sessions.timelines {
+            if let Some(session) = model.session(id)
+                && !waits_for_permission(session.state)
+            {
+                expired |= timeline.expire_permissions_through(session.latest_seq);
+            }
+        }
+        if expired {
+            self.notify_island(cx);
+            cx.notify();
+        }
+        let model = &self.workspace_shell.model;
+        let timelines = &self.workspace_shell.sessions.timelines;
+        // A retained request without a subscription can have its answer in the unread history.
+        let unread_or_needs_you: Vec<_> = model
             .workspaces()
             .iter()
             .flat_map(|workspace| model.sessions_in(&workspace.id))
-            .filter(|session| session.state == zaino_protocol::SessionStateKind::NeedsYou)
+            .filter(|session| {
+                session.state == zaino_protocol::SessionStateKind::NeedsYou
+                    || timelines
+                        .get(&session.id)
+                        .is_some_and(|timeline| timeline.background && !timeline.subscribed)
+            })
             .map(|session| session.id.clone())
             .collect();
-        for id in needs_you {
+        for id in unread_or_needs_you {
             self.replay_session(&id, cx);
         }
     }
@@ -398,77 +588,104 @@ impl ZainoShell {
             .timelines
             .entry(id.to_owned())
             .or_default();
-        if timeline.replaying
+        timeline.background = !self.workspace_shell.model.has_session_tab(id);
+        if timeline.replay.is_some()
             || (timeline.subscribed && timeline.waiting.is_empty() && timeline.seq >= latest_seq)
         {
             return;
         }
-        timeline.replaying = true;
+        let previous_progress = self
+            .workspace_shell
+            .model
+            .session(id)
+            .and_then(|session| session.progress.clone());
+        let generation = Arc::new(());
+        timeline.replay = Some(generation.clone());
         let initial = !timeline.subscribed && timeline.seq == 0;
-        let params = SessionSubscribeParams {
-            session_id: id.to_owned(),
-            after_seq: Some(timeline.seq),
-        };
+        let mut after_seq = Some(timeline.seq);
         let source = client.clone();
-        let request = self
-            .tokio_rt
-            .spawn(async move { client.session_subscribe(params).await });
         let id = id.to_owned();
         let runtime = self.tokio_rt.clone();
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let result = match request.await {
-                Ok(Ok(reply)) => {
-                    let mut events = reply.events.into_iter().peekable();
-                    while events.peek().is_some() {
-                        let batch: Vec<_> = events.by_ref().take(REPLAY_BATCH).collect();
-                        let batch = executor
-                            .spawn(async move {
-                                batch
-                                    .into_iter()
-                                    .map(PreparedEvent::replayed)
-                                    .collect::<Vec<_>>()
+            let result = loop {
+                let params = SessionSubscribeParams {
+                    session_id: id.clone(),
+                    after_seq,
+                };
+                let page_client = client.clone();
+                let request =
+                    runtime.spawn(async move { page_client.session_subscribe(params).await });
+                let reply = match request.await {
+                    Ok(Ok(reply)) => reply,
+                    Ok(Err(err)) => break Err(err.to_string()),
+                    Err(err) => break Err(err.to_string()),
+                };
+                let has_more = reply.has_more;
+                let last_seq = reply.events.last().map(|ev| ev.seq);
+                let mut events = reply.events.into_iter().peekable();
+                while events.peek().is_some() {
+                    let batch: Vec<_> = events.by_ref().take(REPLAY_BATCH).collect();
+                    let batch = executor
+                        .spawn(async move {
+                            batch
+                                .into_iter()
+                                .map(PreparedEvent::replayed)
+                                .collect::<Vec<_>>()
+                        })
+                        .await;
+                    let updated = this.update(cx, |shell, cx| {
+                        if !shell
+                            .client
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &source))
+                        {
+                            return false;
+                        }
+                        let Some(timeline) = shell.workspace_shell.sessions.timelines.get_mut(&id)
+                        else {
+                            return false;
+                        };
+                        if timeline
+                            .replay
+                            .as_ref()
+                            .is_none_or(|current| !Arc::ptr_eq(&generation, current))
+                        {
+                            return false;
+                        }
+                        for event in batch {
+                            let _moment = timeline.ingest(event);
+                        }
+                        shell.notify_island(cx);
+                        cx.notify();
+                        true
+                    });
+                    if !matches!(updated, Ok(true)) {
+                        return;
+                    }
+                    if events.peek().is_some() || has_more {
+                        // Let GPUI handle input between batches and pages of a long replay.
+                        if runtime
+                            .spawn(async {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
                             })
-                            .await;
-                        let updated = this.update(cx, |shell, cx| {
-                            if !shell
-                                .client
-                                .as_ref()
-                                .is_some_and(|current| Arc::ptr_eq(current, &source))
-                            {
-                                return false;
-                            }
-                            let Some(timeline) =
-                                shell.workspace_shell.sessions.timelines.get_mut(&id)
-                            else {
-                                return false;
-                            };
-                            for event in batch {
-                                let _moment = timeline.ingest(event);
-                            }
-                            cx.notify();
-                            true
-                        });
-                        if !matches!(updated, Ok(true)) {
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
-                        if events.peek().is_some() {
-                            // Let GPUI handle input between batches of a long replay.
-                            if runtime
-                                .spawn(async {
-                                    tokio::time::sleep(Duration::from_millis(1)).await;
-                                })
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
                     }
-                    Ok((reply.session, reply.effective_config))
                 }
-                Ok(Err(err)) => Err(err.to_string()),
-                Err(err) => Err(err.to_string()),
+                if !has_more {
+                    break Ok((reply.session, reply.effective_config));
+                }
+                let Some(next_seq) = last_seq else {
+                    break Ok((reply.session, reply.effective_config));
+                };
+                if after_seq.is_some_and(|prev| next_seq <= prev) {
+                    break Ok((reply.session, reply.effective_config));
+                }
+                after_seq = Some(next_seq);
             };
             drop(this.update(cx, |shell, cx| {
                 if !shell
@@ -481,11 +698,24 @@ impl ZainoShell {
                 let Some(timeline) = shell.workspace_shell.sessions.timelines.get_mut(&id) else {
                     return;
                 };
-                timeline.replaying = false;
+                if timeline
+                    .replay
+                    .as_ref()
+                    .is_none_or(|current| !Arc::ptr_eq(&generation, current))
+                {
+                    return;
+                }
+                timeline.replay = None;
                 let mut newly_subscribed = false;
                 match result {
                     Ok((session, config)) => {
-                        timeline.config = config;
+                        if !waits_for_permission(session.state) {
+                            timeline.expire_permissions_through(session.latest_seq);
+                        }
+                        if timeline.config != config {
+                            timeline.config = config;
+                            timeline.config_revision = timeline.config_revision.wrapping_add(1);
+                        }
                         if initial {
                             // Give offscreen rows an estimate until the virtual list measures them.
                             timeline.list.reset_with_uniform_height(
@@ -495,13 +725,27 @@ impl ZainoShell {
                         }
                         newly_subscribed = !timeline.subscribed;
                         timeline.subscribed = true;
-                        shell.workspace_shell.model.refresh_session(session);
+                        let model = &mut shell.workspace_shell.model;
+                        // Ticket progress can change while the same event sequence replays.
+                        if model.session(&id).is_some_and(|current| {
+                            current.latest_seq < session.latest_seq
+                                || current.progress == previous_progress
+                        }) {
+                            model.refresh_session(session);
+                        }
                     }
                     Err(err) => shell.show_toast(err, true, cx),
+                }
+                // A Session without a tab keeps only its unanswered requests.
+                if let Some(timeline) = shell.workspace_shell.sessions.timelines.get_mut(&id)
+                    && timeline.background
+                {
+                    timeline.release_history();
                 }
                 if newly_subscribed {
                     shell.report_shown_sessions();
                 }
+                shell.notify_island(cx);
                 cx.notify();
             }));
         })
@@ -537,6 +781,8 @@ impl ZainoShell {
                     Ok(Err(err)) => shell.show_toast(err.to_string(), true, cx),
                     Err(err) => shell.show_toast(err.to_string(), true, cx),
                 }
+                shell.notify_island(cx);
+                shell.publish_ticket_details(cx);
                 cx.notify();
             }));
         })
@@ -552,9 +798,10 @@ impl ZainoShell {
     pub(super) fn render_session_timeline(
         &self,
         session: &SessionDto,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Session);
         let mut column = div()
             .debug_selector(|| "session-column".into())
             .flex()
@@ -576,6 +823,12 @@ impl ZainoShell {
                     .flex_1()
                     .min_h(unit(0.0))
                     .w_full()
+                    .relative()
+                    // Painted first: the rows of this frame record their texts anew.
+                    .child({
+                        let painted = self.workspace_shell.sessions.selecting.painted.clone();
+                        gpui::canvas(|_, _, _| {}, move |_, (), _, _| painted.clear()).absolute()
+                    })
                     .child(crate::ui::scrollbar::scrollbars_for(
                         "session-timeline",
                         crate::ui::scrollbar::ScrollSource::List(timeline.list.clone()),
@@ -586,7 +839,8 @@ impl ZainoShell {
                                 return div().into_any_element();
                             };
                             let shell = shell.read(cx);
-                            let row = &shell.workspace_shell.sessions.timelines[&id].rows[index];
+                            let sessions = &shell.workspace_shell.sessions;
+                            let row = &sessions.timelines[&id].rows[index];
                             shell.render_timeline_row(
                                 &id,
                                 index,
@@ -596,14 +850,37 @@ impl ZainoShell {
                                     window,
                                     now,
                                     reduce,
+                                    row: row.id,
+                                    selection: sessions.selecting.selection(&id),
+                                    painted: sessions.selecting.painted.clone(),
                                 },
                             )
                         })
                         .size_full(),
+                    ))
+                    .child(selecting::listener(
+                        session.id.clone(),
+                        timeline.list.clone(),
+                        cx.weak_entity(),
                     )),
             );
             if timeline.thinking {
-                column = column.child(thinking(window, cx));
+                column = column.child(
+                    div()
+                        .relative()
+                        .pb(unit(14.0))
+                        .flex()
+                        .text_size(unit(12.0))
+                        .line_height(gpui::relative(1.5))
+                        .child(div().opacity(0.0).child("Thinking…"))
+                        .child(
+                            self.thinking_bounds
+                                .measure()
+                                .absolute()
+                                .inset_0()
+                                .size_full(),
+                        ),
+                );
             }
         }
         column
@@ -628,7 +905,7 @@ impl ZainoShell {
             .borrow_mut()
             .progress(fresh, render.now, render.reduce);
         if rise_active {
-            render.window.request_animation_frame();
+            crate::ui::next_motion_frame(render.window);
         }
         let toggle = |label: &'static str| {
             let id = id.to_owned();
@@ -638,8 +915,11 @@ impl ZainoShell {
                 .debug_selector(move || format!("session-{label}-{seq}"))
                 .keyboard_control()
                 .cursor_pointer()
-                .on_click(move |_, _, cx| {
+                .on_click(move |event, _, cx| {
                     drop(shell.update(cx, |shell, cx| {
+                        if shell.click_selected_text(event) {
+                            return;
+                        }
                         if let Some(timeline) =
                             shell.workspace_shell.sessions.timelines.get_mut(&id)
                         {
@@ -658,19 +938,26 @@ impl ZainoShell {
                     .px(unit(15.0))
                     .py(unit(10.0))
                     .line_height(gpui::relative(1.6))
-                    .child(text.clone()),
+                    .child(render.text(0, Part::new(text.clone()))),
             ),
             Content::ChildResult(text) => div().child(
                 marked("child-result", seq)
                     .line_height(gpui::relative(1.6))
                     .text_color(colors::TEXT_2.to_hsla())
-                    .child(text.clone()),
+                    .child(render.text(0, Part::new(text.clone()))),
             ),
-            Content::Agent(text) => div().child(
-                marked("agent", seq)
-                    .line_height(gpui::relative(1.6))
-                    .child(text.clone()),
-            ),
+            Content::Agent(text) => {
+                #[cfg(all(test, debug_assertions))]
+                crate::ui::redraw_budget::MESSAGE_BYTES
+                    .with(|bytes| bytes.set(bytes.get() + text.len()));
+                let line = timeline::agent_line(text);
+                div().child(
+                    marked("agent", seq)
+                        .line_height(gpui::relative(1.6))
+                        .when(line.is_empty(), |row| row.h(unit(13.0 * 1.6)))
+                        .child(render.text(0, Part::new(line.to_owned()))),
+                )
+            }
             Content::Permission(permission) => {
                 self.render_permission(id, index, seq, permission, shell, &mut render)
             }
@@ -698,7 +985,7 @@ impl ZainoShell {
                     }
                     bar.truncate(steps.len());
                     if active {
-                        render.window.request_animation_frame();
+                        crate::ui::next_motion_frame(render.window);
                     }
                     segments
                 };
@@ -767,27 +1054,27 @@ impl ZainoShell {
                     TOOL_OUTPUT_DURATION,
                 );
                 if output_active {
-                    render.window.request_animation_frame();
+                    crate::ui::next_motion_frame(render.window);
                 }
+                let appearance = tool_appearance(&tool.status);
                 let mut tool_row = div()
                     .font_family(self.fonts.mono.clone())
                     .text_size(unit(12.0))
-                    .text_color(colors::TEXT_3.to_hsla());
+                    .text_color(appearance.row.to_hsla());
                 tool_row = tool_row.child(
                     toggle("tool")
+                        .role(Role::Button)
+                        .aria_label(tool_accessible_label(tool))
+                        .aria_expanded(tool.expanded)
                         .px(unit(4.0))
                         .py(unit(2.0))
                         .rounded(unit(7.0))
                         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                        .child(format!(
-                            "{} {}{}",
-                            if tool.expanded { "▾" } else { "▸" },
-                            tool.title,
-                            tool.duration
-                                .map_or_else(String::new, |ms| format!(" · {ms}ms"))
-                        )),
+                        .child(render.text(0, tool.title_part())),
                 );
                 if output > 0.0 && !tool.output.is_empty() {
+                    // The output parts follow the title part.
+                    let mut part = 0;
                     let lines: usize = tool
                         .output
                         .iter()
@@ -802,22 +1089,29 @@ impl ZainoShell {
                                 div()
                                     .mt(unit(6.0))
                                     .border_l(unit(2.0))
-                                    .border_color(colors::TREE_LINE.to_hsla())
+                                    .border_color(appearance.rule.to_hsla())
                                     .pl(unit(12.0))
                                     .py(unit(4.0))
                                     .text_size(unit(11.5))
                                     .line_height(unit(17.0))
-                                    .text_color(colors::TEXT_2.to_hsla())
-                                    .children(
-                                        tool.output
-                                            .iter()
-                                            .flat_map(|text| text.lines())
-                                            .map(|line| div().child(line.to_owned())),
-                                    ),
+                                    .text_color(appearance.output.to_hsla())
+                                    .children(tool.output_lines().map(|line| {
+                                        part += 1;
+                                        div().child(render.text(part, Part::new(line.to_owned())))
+                                    })),
                             ),
                     );
                 }
+                let mut part = if tool.expanded {
+                    tool.output_lines().count()
+                } else {
+                    0
+                };
                 for (index, diff) in tool.diffs.iter().enumerate() {
+                    let mut text = |shown: Part| {
+                        part += 1;
+                        render.text(part, shown)
+                    };
                     tool_row = tool_row.child(
                         div()
                             .id(("diff", index))
@@ -837,7 +1131,7 @@ impl ZainoShell {
                                     .bg(colors::BG_INPUT.to_hsla())
                                     .flex()
                                     .justify_between()
-                                    .child(diff.path.clone())
+                                    .child(text(Part::new(diff.path.clone())))
                                     .child(format!("+{} −{}", diff.added, diff.removed)),
                             )
                             .when(diff.removed > 0, |el| {
@@ -846,7 +1140,7 @@ impl ZainoShell {
                                         .px(unit(14.0))
                                         .py(unit(3.0))
                                         .bg(colors::DIFF_REMOVED.to_hsla())
-                                        .child(diff.before.clone()),
+                                        .child(text(Part::new(diff.before.clone()))),
                                 )
                             })
                             .when(diff.added > 0, |el| {
@@ -855,7 +1149,7 @@ impl ZainoShell {
                                         .px(unit(14.0))
                                         .py(unit(3.0))
                                         .bg(colors::DIFF_ADDED.to_hsla())
-                                        .child(diff.after.clone()),
+                                        .child(text(Part::new(diff.after.clone()))),
                                 )
                             }),
                     );
@@ -870,7 +1164,7 @@ impl ZainoShell {
                     DECK_FAN_DURATION,
                 );
                 if fan_active {
-                    render.window.request_animation_frame();
+                    crate::ui::next_motion_frame(render.window);
                 }
                 let tools = &deck.tools;
                 let stack = tools.len().min(3);
@@ -934,7 +1228,7 @@ impl ZainoShell {
                                     div()
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .truncate()
-                                        .child(tool.title.clone()),
+                                        .child(tool.title.replace('\n', "\\n")),
                                 )
                                 .when_some(subtitle, |el, subtitle| {
                                     el.child(
@@ -960,12 +1254,15 @@ impl ZainoShell {
             }
         };
         div()
-            .id(("timeline-row", seq))
+            .id(("timeline-row", index))
             .relative()
             .top(unit(8.0 * (1.0 - rise)))
             .opacity(rise)
             .w_full()
-            .pb(unit(14.0))
+            .when(
+                !matches!(&row.content, Content::Agent(text) if text.ends_with('\n')),
+                |row| row.pb(unit(14.0)),
+            )
             .text_size(unit(13.0))
             .line_height(gpui::relative(1.5))
             .text_color(colors::TEXT_BODY.to_hsla())
@@ -999,7 +1296,7 @@ impl ZainoShell {
             let color = anim.color_at(now);
             drop(border_anim);
             if active {
-                render.window.request_animation_frame();
+                crate::ui::next_motion_frame(render.window);
             }
             color
         };
@@ -1011,7 +1308,7 @@ impl ZainoShell {
             PERMISSION_BUTTONS_DURATION,
         );
         if actions_active {
-            render.window.request_animation_frame();
+            crate::ui::next_motion_frame(render.window);
         }
         let mut card = div()
             .debug_selector(move || format!("session-permission-card-{seq}"))
@@ -1025,9 +1322,12 @@ impl ZainoShell {
             .bg(colors::PERMISSION_BG.to_hsla());
         let (title, expandable) = match row.status {
             PermissionStatus::Pending => ("Permission required".to_owned(), false),
-            PermissionStatus::Answered(decision) => {
-                answered_permission_title(decision, row.progress.as_deref(), row.result.as_deref())
-            }
+            PermissionStatus::Answered(decision) => answered_permission_title_for(
+                decision,
+                row.progress.as_deref(),
+                row.result.as_deref(),
+                row.result_kind,
+            ),
             PermissionStatus::Expired => ("Permission expired".to_owned(), false),
         };
         let selector_title = title.clone();
@@ -1044,37 +1344,40 @@ impl ZainoShell {
             .min_w(unit(0.0))
             .child(title_text);
         let mut title_row = div().flex().items_center().justify_between().gap(unit(8.0));
-        title_row =
-            match row.status {
-                PermissionStatus::Answered(_) => {
-                    let mut answered = marked("permission-answered", seq)
-                        .flex()
-                        .flex_1()
-                        .min_w(unit(0.0))
-                        .child(title_line);
-                    if expandable {
-                        let id = id.to_owned();
-                        let shell = shell.clone();
-                        answered = answered.keyboard_control().cursor_pointer().on_click(
-                            move |_, _, cx| {
-                                drop(shell.update(cx, |shell, cx| {
-                                    if let Some(timeline) =
-                                        shell.workspace_shell.sessions.timelines.get_mut(&id)
-                                    {
-                                        timeline.toggle(index);
-                                        cx.notify();
-                                    }
-                                }));
-                            },
-                        );
-                    }
-                    title_row.child(answered)
+        title_row = match row.status {
+            PermissionStatus::Answered(_) => {
+                let mut answered = marked("permission-answered", seq)
+                    .flex()
+                    .flex_1()
+                    .min_w(unit(0.0))
+                    .child(title_line);
+                if expandable {
+                    // A drag over the title opens nothing.
+                    let id = id.to_owned();
+                    let shell = shell.clone();
+                    answered = answered.keyboard_control().cursor_pointer().on_click(
+                        move |event, _, cx| {
+                            drop(shell.update(cx, |shell, cx| {
+                                if shell.click_selected_text(event) {
+                                    return;
+                                }
+                                if let Some(timeline) =
+                                    shell.workspace_shell.sessions.timelines.get_mut(&id)
+                                {
+                                    timeline.toggle(index);
+                                    cx.notify();
+                                }
+                            }));
+                        },
+                    );
                 }
-                PermissionStatus::Expired => {
-                    title_row.child(marked("permission-expired", seq).child(title_line))
-                }
-                PermissionStatus::Pending => title_row.child(title_line),
-            };
+                title_row.child(answered)
+            }
+            PermissionStatus::Expired => {
+                title_row.child(marked("permission-expired", seq).child(title_line))
+            }
+            PermissionStatus::Pending => title_row.child(title_line),
+        };
         if !row.policy_files.is_empty() {
             let policy_label = row
                 .policy_files
@@ -1082,6 +1385,7 @@ impl ZainoShell {
                 .map(AsRef::as_ref)
                 .collect::<Vec<_>>()
                 .join(", ");
+            let policy_selector = format!("session-permission-policy-{seq}-{policy_label}");
             title_row = title_row.child(
                 div()
                     .debug_selector(move || format!("session-permission-policy-{seq}"))
@@ -1089,11 +1393,16 @@ impl ZainoShell {
                     .text_size(unit(11.0))
                     .text_color(colors::TEXT_MUTED.to_hsla())
                     .font_family(self.fonts.mono.clone())
-                    .child(policy_label),
+                    .child(
+                        div()
+                            .debug_selector(move || policy_selector.clone())
+                            .child(policy_label),
+                    ),
             );
         }
         card = card.child(title_row).child(
             div()
+                .debug_selector(move || format!("session-permission-command-{seq}"))
                 .mt(unit(8.0))
                 .px(unit(12.0))
                 .py(unit(9.0))
@@ -1102,7 +1411,7 @@ impl ZainoShell {
                 .font_family(self.fonts.mono.clone())
                 .text_size(unit(12.0))
                 .text_color(colors::TEXT.to_hsla())
-                .child(row.title.clone()),
+                .child(render.text(0, Part::new(row.title.clone()))),
         );
         if self
             .workspace_shell
@@ -1134,7 +1443,9 @@ impl ZainoShell {
                     .text_size(unit(11.5))
                     .line_height(unit(17.0))
                     .text_color(colors::TEXT_2.to_hsla())
-                    .children(result.lines().map(|line| div().child(line.to_owned()))),
+                    .children((1..).zip(result.lines()).map(|(part, line)| {
+                        div().child(render.text(part, Part::new(line.to_owned())))
+                    })),
             );
         }
         if pending && matches!(row.status, PermissionStatus::Pending) {
@@ -1213,19 +1524,26 @@ fn permission_border(status: PermissionStatus, has_result: bool) -> ColorToken {
     }
 }
 
+#[cfg(test)]
 fn answered_permission_title(
     decision: PermissionDecision,
     progress: Option<&str>,
     result: Option<&str>,
 ) -> (String, bool) {
+    answered_permission_title_for(decision, progress, result, ResultKind::Success)
+}
+
+fn answered_permission_title_for(
+    decision: PermissionDecision,
+    progress: Option<&str>,
+    result: Option<&str>,
+    kind: ResultKind,
+) -> (String, bool) {
     match decision {
         PermissionDecision::Deny => ("Denied · skipped".to_owned(), false),
         PermissionDecision::Allow => {
             if let Some(result) = result {
-                let title = short_result(result).map_or_else(
-                    || "Allowed".to_owned(),
-                    |short| format!("Allowed · {short}"),
-                );
+                let title = permission_result_title(short_result(result), kind);
                 return (title, true);
             }
             match progress
@@ -1239,13 +1557,35 @@ fn answered_permission_title(
     }
 }
 
+fn permission_result_title(short: Option<String>, kind: ResultKind) -> String {
+    match kind {
+        ResultKind::Success => short.map_or_else(
+            || "Allowed".to_owned(),
+            |short| format!("Allowed · {short}"),
+        ),
+        ResultKind::Failed => match short {
+            Some(short)
+                if short == "failed" || short.to_ascii_lowercase().starts_with("failed:") =>
+            {
+                format!("Allowed · {short}")
+            }
+            Some(short) => format!("Allowed · failed: {short}"),
+            None => "Allowed · failed".to_owned(),
+        },
+        ResultKind::Cancelled => "Allowed · cancelled".to_owned(),
+    }
+}
+
 fn short_result(result: &str) -> Option<String> {
     let trimmed = result.trim();
+    if is_raw_json(trimmed) {
+        return None;
+    }
     let line = trimmed
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())?;
-    if line.starts_with('{') || line.starts_with('[') {
+        .rfind(|line| !line.is_empty())?;
+    if line.starts_with('{') || line.starts_with('[') || matches!(line, "}" | "]" | "{" | "[") {
         return None;
     }
     let count = line.chars().count();
@@ -1255,6 +1595,10 @@ fn short_result(result: &str) -> Option<String> {
     let mut short: String = line.chars().take(SHORT_RESULT_CHARS - 1).collect();
     short.push('…');
     Some(short)
+}
+
+fn is_raw_json(text: &str) -> bool {
+    (text.starts_with('{') && text.ends_with('}')) || (text.starts_with('[') && text.ends_with(']'))
 }
 
 fn marked(label: &'static str, seq: u64) -> gpui::Stateful<Div> {
@@ -1284,6 +1628,42 @@ fn step_text_color(status: StepStatus) -> ColorToken {
         StepStatus::Done => colors::TEXT_MUTED,
         StepStatus::Current | StepStatus::Pending => colors::TEXT_BODY,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ToolAppearance {
+    row: ColorToken,
+    output: ColorToken,
+    rule: ColorToken,
+}
+
+fn tool_appearance(status: &ToolStatus) -> ToolAppearance {
+    if status.is_failed() {
+        ToolAppearance {
+            row: colors::DANGER,
+            output: colors::DANGER,
+            rule: colors::DANGER,
+        }
+    } else {
+        ToolAppearance {
+            row: colors::TEXT_3,
+            output: colors::TEXT_2,
+            rule: colors::TREE_LINE,
+        }
+    }
+}
+
+fn tool_accessible_label(tool: &Tool) -> String {
+    let mut label = tool.title.to_string();
+    if tool.status.is_failed() {
+        label.push_str(" · failed");
+    }
+    if let Some(ms) = tool.duration {
+        label.push_str(" · ");
+        label.push_str(&ms.to_string());
+        label.push_str("ms");
+    }
+    label
 }
 
 fn subagent_state(status: &ToolStatus) -> (String, ColorToken) {
@@ -1321,6 +1701,7 @@ impl ZainoShell {
                     permission.status = PermissionStatus::Answered(PermissionDecision::Allow);
                     permission.progress = None;
                     permission.result = Some("1 passed".into());
+                    permission.result_kind = ResultKind::Success;
                     permission.result_expanded = true;
                     timeline.list.remeasure_items(index..index + 1);
                 }
@@ -1342,86 +1723,170 @@ impl ZainoShell {
     }
 }
 
-struct Thinking {
-    _visibility: gpui::Subscription,
-    _activation: gpui::Subscription,
+#[derive(Default)]
+pub(crate) struct Thinking {
+    observers: Option<Vec<gpui::Subscription>>,
 }
-fn thinking(window: &mut Window, cx: &mut gpui::App) -> AnyElement {
-    // use_state observes its entity from the parent, forwarding every frame.
-    window.with_global_id("thinking-wave".into(), |id, window| {
-        window.with_element_state(id, |state: Option<gpui::Entity<Thinking>>, window| {
-            let wave = state.unwrap_or_else(|| {
-                cx.new(|cx| Thinking {
-                    _visibility: cx.observe_window_visibility(window, |_, _, _, cx| cx.notify()),
-                    _activation: cx.observe_window_activation(window, |_, _, cx| cx.notify()),
-                })
-            });
-            (wave.clone().into_any_element(), wave)
-        })
-    })
+
+impl Thinking {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn ensure_observers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.observers.is_some() {
+            return;
+        }
+        let visibility = cx.observe_window_visibility(window, |_, _, _, cx| cx.notify());
+        let activation = cx.observe_window_activation(window, |_, _, cx| cx.notify());
+        self.observers = Some(vec![visibility, activation]);
+    }
 }
+
 impl gpui::Render for Thinking {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Thinking);
+        self.ensure_observers(window, cx);
         let animate = motion_enabled(window, cx);
         let text = div()
             .id("session-thinking")
             .debug_selector(|| "session-thinking".into())
             .pb(unit(14.0))
             .flex()
+            .line_height(gpui::relative(1.5))
             .text_size(unit(12.0))
             .text_color(colors::ACCENT_TEXT.to_hsla());
         if !animate {
             return text.child("Thinking…").into_any_element();
         }
-        text.children((0_u16..).zip("Thinking…".chars()).map(|(index, letter)| {
-            div().child(letter.to_string()).with_animation(
-                ("thinking-letter", u64::from(index)),
-                Animation::new(Duration::from_millis(1200)).repeat(),
-                move |el, phase| {
-                    let phase = (phase + 1.0 - f32::from(index) * 0.07 / 1.2).fract();
-                    el.opacity(0.3 + 0.7 * (1.0 - (phase * 2.0 - 1.0).abs()))
-                },
-            )
-        }))
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the wave runs while the Session thinks. Only its own view renders, and Reduce motion or a hidden window stops it"
+        )]
+        let wave = Animation::new(Duration::from_millis(1200)).repeat();
+        text.child(
+            div()
+                .flex()
+                .with_animation("thinking-wave", wave, move |el, phase| {
+                    el.children((0_u16..).zip("Thinking…".chars()).map(|(index, letter)| {
+                        let letter_phase = (phase + 1.0 - f32::from(index) * 0.07 / 1.2).fract();
+                        div()
+                            .child(letter.to_string())
+                            .opacity(0.3 + 0.7 * (1.0 - (letter_phase * 2.0 - 1.0).abs()))
+                    }))
+                }),
+        )
         .into_any_element()
     }
 }
+
+impl ZainoShell {
+    pub(in crate::ui::shell) fn render_thinking_overlay(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        // An offline page replaces the cached Session view without rendering it.
+        if self.state.route != crate::model::NavRoute::Workspace || !self.connection.is_connected()
+        {
+            return None;
+        }
+        let id = self.visible_session_id()?;
+        if !self.workspace_shell.sessions.timelines.get(id)?.thinking {
+            return None;
+        }
+        let view = self
+            .thinking
+            .clone()
+            .cached(crate::ui::animation_slot::fill())
+            .into_any_element();
+        let _ = cx;
+        crate::ui::animation_slot::overlay(&self.thinking_bounds, || view)
+    }
+}
+
 #[gpui::test]
 fn thinking_frames_leave_parent_idle(app: &mut gpui::TestAppContext) {
-    struct Host;
+    use gpui::AppContext as _;
+    struct Host {
+        thinking: gpui::Entity<Thinking>,
+    }
     impl gpui::Render for Host {
         fn render(
             &mut self,
-            window: &mut Window,
-            cx: &mut Context<Self>,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
         ) -> impl gpui::IntoElement {
-            div().child(thinking(window, cx))
+            div().child(self.thinking.clone())
         }
     }
-    let (parent, view) = app.add_window_view(|_, _| Host);
+    let (parent, mut view) = app.add_window_view(|_, cx| Host {
+        thinking: cx.new(|_| Thinking::new()),
+    });
+    let view = &mut view;
     view.update(|window, _| window.activate_window());
-    view.run_until_parked();
+    view.run_until_parked_with_frame();
     let notified = std::rc::Rc::new(std::cell::Cell::new(false));
     let flag = notified.clone();
     let _observer = view.update(|_, cx| cx.observe(&parent, move |_, _| flag.set(true)));
-    assert!(view.update(Window::simulate_next_frame) > 0);
+    assert!(view.update(gpui::Window::run_next_frame_callbacks) > 0);
     assert!(!notified.get(), "thinking frames notified the parent");
     view.update(|window, cx| {
         cx.set_reduce_motion(true);
-        window.refresh();
+        crate::ui::full_redraw(window);
     });
-    view.run_until_parked();
-    view.update(Window::simulate_next_frame);
-    view.run_until_parked();
-    assert_eq!(view.update(Window::simulate_next_frame), 0);
+    view.run_until_parked_with_frame();
+    view.update(gpui::Window::run_next_frame_callbacks);
+    view.run_until_parked_with_frame();
+    assert_eq!(view.update(gpui::Window::run_next_frame_callbacks), 0);
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        PermissionStatus, answered_permission_title, colors, permission_border, short_result,
+        PermissionStatus, ResultKind, ToolAppearance, answered_permission_title,
+        answered_permission_title_for, colors, permission_border, short_result,
+        tool_accessible_label, tool_appearance,
     };
     use zaino_protocol::PermissionDecision;
+
+    #[test]
+    fn failed_tool_rows_use_danger_and_other_statuses_keep_todays_colors() {
+        assert_eq!(
+            tool_appearance(&super::ToolStatus::Failed),
+            ToolAppearance {
+                row: colors::DANGER,
+                output: colors::DANGER,
+                rule: colors::DANGER,
+            }
+        );
+        for status in [
+            super::ToolStatus::default(),
+            super::ToolStatus::Pending,
+            super::ToolStatus::InProgress,
+            super::ToolStatus::Completed,
+            super::ToolStatus::Other("cancelled".into()),
+        ] {
+            assert_eq!(
+                tool_appearance(&status),
+                ToolAppearance {
+                    row: colors::TEXT_3,
+                    output: colors::TEXT_2,
+                    rule: colors::TREE_LINE,
+                },
+                "{status:?}"
+            );
+        }
+
+        let mut failed = super::Tool::default();
+        failed.title = "cargo test".into();
+        failed.status = super::ToolStatus::Failed;
+        failed.duration = Some(42);
+        assert_eq!(tool_accessible_label(&failed), "cargo test · failed · 42ms");
+        let mut statusless = super::Tool::default();
+        statusless.title = "cargo test".into();
+        statusless.duration = Some(42);
+        assert_eq!(tool_accessible_label(&statusless), "cargo test · 42ms");
+    }
 
     #[test]
     fn permission_card_uses_its_surface_and_status_border_colours() {
@@ -1472,5 +1937,49 @@ mod tests {
         assert!(expandable);
         assert!(title.chars().count() <= 64);
         assert_eq!(short_result("[1,2,3]"), None);
+    }
+
+    #[test]
+    fn permission_result_titles_show_outcome_and_real_last_line() {
+        assert_eq!(
+            answered_permission_title_for(
+                PermissionDecision::Allow,
+                None,
+                Some("{\n  \"session\": \"sess-1\"\n}"),
+                ResultKind::Success,
+            ),
+            ("Allowed".to_owned(), true)
+        );
+        assert_eq!(
+            short_result("compiling\n1 passed"),
+            Some("1 passed".to_owned())
+        );
+        assert_eq!(
+            answered_permission_title_for(
+                PermissionDecision::Allow,
+                None,
+                Some("1 passed"),
+                ResultKind::Failed,
+            ),
+            ("Allowed · failed: 1 passed".to_owned(), true)
+        );
+        assert_eq!(
+            answered_permission_title_for(
+                PermissionDecision::Allow,
+                None,
+                Some("failed: exit 1"),
+                ResultKind::Failed,
+            ),
+            ("Allowed · failed: exit 1".to_owned(), true)
+        );
+        assert_eq!(
+            answered_permission_title_for(
+                PermissionDecision::Allow,
+                None,
+                Some("1 passed"),
+                ResultKind::Cancelled,
+            ),
+            ("Allowed · cancelled".to_owned(), true)
+        );
     }
 }

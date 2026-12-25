@@ -6,10 +6,11 @@ use gpui::{FollowMode, ListAlignment, ListState, SharedString, px};
 use serde_json::Value;
 use zaino_protocol::{
     PermissionDecision, PermissionOptionDto, SessionEventEnvelope, SessionEventKind,
-    SessionStateKind,
+    SessionStateKind, permission_text,
 };
 
 use super::motion::{CollapseState, ColorTransition, RiseState};
+use crate::ui::selection::Part;
 
 pub(in crate::ui::shell) struct PreparedEvent {
     pub(super) session_id: String,
@@ -69,9 +70,9 @@ impl PreparedEvent {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ContextUsage {
-    pub(super) used: u64,
-    pub(super) size: u64,
+pub(in crate::ui::shell::workspaces) struct ContextUsage {
+    pub(in crate::ui::shell::workspaces) used: u64,
+    pub(in crate::ui::shell::workspaces) size: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,16 +100,20 @@ struct ToolUpdate {
     diffs: Option<Vec<Diff>>,
 }
 
-pub(super) struct Timeline {
+pub(in crate::ui::shell) struct Timeline {
     pub(super) seq: u64,
     pub(super) waiting: BTreeMap<u64, PreparedEvent>,
-    pub(super) replaying: bool,
-    pub(super) subscribed: bool,
-    pub(super) usage: Option<ContextUsage>,
-    pub(super) config: Option<zaino_protocol::SessionEffectiveConfig>,
+    pub(super) background: bool,
+    // Identifies the current replay even if a tab closes and reopens between batches.
+    pub(super) replay: Option<std::sync::Arc<()>>,
+    pub(in crate::ui::shell::workspaces) subscribed: bool,
+    pub(in crate::ui::shell::workspaces) usage: Option<ContextUsage>,
+    pub(in crate::ui::shell::workspaces) config: Option<zaino_protocol::SessionEffectiveConfig>,
+    pub(in crate::ui::shell::workspaces) config_revision: u64,
     pub(super) commands: Vec<HarnessCommand>,
     pub(super) list: ListState,
     pub(super) rows: Vec<Row>,
+    next_row: u64,
     permissions: BTreeMap<String, usize>,
     permission_tools: HashMap<String, Vec<usize>>,
     tools: HashMap<String, usize>,
@@ -131,13 +136,16 @@ impl Default for Timeline {
         Self {
             seq: 0,
             waiting: BTreeMap::new(),
-            replaying: false,
+            background: false,
+            replay: None,
             subscribed: false,
             usage: None,
             config: None,
+            config_revision: 0,
             commands: Vec::new(),
             list,
             rows: Vec::new(),
+            next_row: 0,
             permissions: BTreeMap::new(),
             permission_tools: HashMap::new(),
             tools: HashMap::new(),
@@ -150,6 +158,8 @@ impl Default for Timeline {
 }
 
 pub(super) struct Row {
+    /// Grows with the row order and never changes, so a selection stays on its text.
+    pub(super) id: u64,
     pub(super) seq: u64,
     pub(super) content: Content,
     pub(super) fresh: Cell<bool>,
@@ -166,6 +176,38 @@ pub(super) enum Content {
     Deck(Deck),
 }
 
+impl Content {
+    /// The selectable texts, in the order and form that the row shows.
+    pub(super) fn parts(&self) -> Vec<Part> {
+        match self {
+            Self::User(text) | Self::ChildResult(text) => vec![Part::new(text.clone())],
+            Self::Agent(text) => vec![Part::new(agent_line(text).to_owned())],
+            Self::Permission(permission) => {
+                let result = permission
+                    .result
+                    .as_ref()
+                    .filter(|_| permission.result_expanded);
+                std::iter::once(Part::new(permission.title.clone()))
+                    .chain(
+                        result
+                            .into_iter()
+                            .flat_map(|text| text.lines())
+                            .map(|line| Part::new(line.to_owned())),
+                    )
+                    .collect()
+            }
+            Self::Tool(tool) => tool.parts(),
+            // Status cards, not message or tool output text.
+            Self::Plan(_) | Self::Deck(_) => Vec::new(),
+        }
+    }
+}
+
+/// A hard line without the break that ends it.
+pub(super) fn agent_line(text: &str) -> &str {
+    text.strip_suffix('\n').unwrap_or(text)
+}
+
 pub(super) struct Permission {
     pub(super) request_id: String,
     pub(super) title: SharedString,
@@ -174,9 +216,17 @@ pub(super) struct Permission {
     pub(super) status: PermissionStatus,
     pub(super) progress: Option<SharedString>,
     pub(super) result: Option<SharedString>,
+    pub(super) result_kind: ResultKind,
     pub(super) result_expanded: bool,
     pub(super) buttons_anim: RefCell<CollapseState>,
     pub(super) border_anim: RefCell<Option<ColorTransition>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResultKind {
+    Success,
+    Failed,
+    Cancelled,
 }
 
 pub(super) struct Plan {
@@ -236,11 +286,16 @@ impl ToolStatus {
     }
 
     fn is_terminal(&self) -> bool {
-        matches!(self, Self::Completed | Self::Failed)
+        matches!(self, Self::Completed | Self::Failed) || self.is_cancelled()
     }
 
-    fn is_failed(&self) -> bool {
+    pub(super) fn is_failed(&self) -> bool {
         matches!(self, Self::Failed)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Other(label)
+            if label.eq_ignore_ascii_case("cancelled") || label.eq_ignore_ascii_case("canceled"))
     }
 }
 
@@ -279,6 +334,51 @@ pub(super) struct Diff {
 }
 
 impl Timeline {
+    // Only the island needs unanswered requests after the last tab closes.
+    pub(super) fn release_history(&mut self) {
+        let old = std::mem::replace(
+            self,
+            Self {
+                background: true,
+                ..Self::default()
+            },
+        );
+        self.seq = old.seq;
+        self.next_row = old.next_row;
+        // A cancelled replay leaves the rest of its history unread.
+        self.subscribed = old.subscribed && old.replay.is_none();
+        self.waiting = old.waiting;
+        for row in old.rows {
+            if let Content::Permission(permission) = &row.content
+                && matches!(permission.status, PermissionStatus::Pending)
+            {
+                self.permissions
+                    .insert(permission.request_id.clone(), self.rows.len());
+                self.rows.push(row);
+            }
+        }
+        self.list.reset(self.rows.len());
+    }
+
+    pub(super) fn reopen(&mut self) {
+        if self.background {
+            // A contiguous prefix of pending requests is already complete.
+            if self.seq == self.rows.len() as u64 && self.replay.is_none() {
+                self.background = false;
+                self.subscribed = false;
+            } else {
+                *self = Self::default();
+            }
+        }
+    }
+
+    /// The last applied sequence number and the counts of unanswered requests and rows.
+    #[cfg(test)]
+    pub(in crate::ui::shell) fn replay_state(&self) -> (u64, usize, usize) {
+        let pending = self.pending_permissions().count();
+        (self.seq, pending, self.rows.len())
+    }
+
     pub(super) fn pending_permissions(&self) -> impl Iterator<Item = &Row> {
         self.permissions.values().map(|&index| &self.rows[index])
     }
@@ -298,6 +398,37 @@ impl Timeline {
         moment
     }
 
+    // The usual case is a contiguous burst. Preserve the first sequence
+    // number for the row and consume the rest with one list invalidation.
+    // Gaps and replay overlap use the normal ordered ingestion path.
+    pub(super) fn ingest_chunks(&mut self, events: &[PreparedEvent]) -> bool {
+        if !self.waiting.is_empty()
+            || !events.iter().zip(self.seq + 1..).all(|(event, seq)| {
+                event.seq == seq
+                    && matches!(
+                        event.wire(),
+                        Some(SessionEventKind::AgentMessageChunk { .. })
+                    )
+            })
+        {
+            return false;
+        }
+        let Some(first) = events.first() else {
+            return true;
+        };
+        let mut text = String::new();
+        for event in events {
+            if let Some(SessionEventKind::AgentMessageChunk { text: part }) = event.wire() {
+                text.push_str(part);
+            }
+        }
+        self.thinking = false;
+        self.seq = first.seq;
+        self.append_message(&text, first.live);
+        self.seq = events.last().map_or(first.seq, |event| event.seq);
+        true
+    }
+
     fn note_start(&mut self, live: bool) -> Option<WaveMoment> {
         if self.session_start == SessionStart::Started {
             return None;
@@ -307,6 +438,19 @@ impl Timeline {
     }
 
     fn apply(&mut self, envelope: PreparedEvent) -> Option<WaveMoment> {
+        if self.background
+            && !matches!(
+                envelope.wire(),
+                Some(
+                    SessionEventKind::PermissionRequested { .. }
+                        | SessionEventKind::PermissionResolved { .. }
+                        | SessionEventKind::TurnCompleted { .. }
+                        | SessionEventKind::StateChanged { .. }
+                )
+            )
+        {
+            return None;
+        }
         let live = envelope.live;
         let event = match envelope.kind {
             PreparedKind::Wire(event) => event,
@@ -328,7 +472,7 @@ impl Timeline {
                     return self.note_start(live);
                 }
             }
-            SessionEventKind::PromptSubmitted { text } => {
+            SessionEventKind::PromptSubmitted { text, .. } => {
                 self.plan = None;
                 self.deck = None;
                 self.push(Content::User(text.into()), live);
@@ -341,17 +485,7 @@ impl Timeline {
             }
             SessionEventKind::AgentMessageChunk { text } => {
                 self.thinking = false;
-                let index = self.rows.len().saturating_sub(1);
-                if let Some(Row {
-                    content: Content::Agent(existing),
-                    ..
-                }) = self.rows.last_mut()
-                {
-                    existing.push_str(&text);
-                    self.list.remeasure_items(index..index + 1);
-                } else {
-                    self.push(Content::Agent(text), live);
-                }
+                self.append_message(&text, live);
             }
             SessionEventKind::PermissionRequested {
                 request_id,
@@ -372,12 +506,23 @@ impl Timeline {
                 self.push(
                     Content::Permission(Permission {
                         request_id,
-                        title: title.into(),
-                        policy_files: policy_files.into_iter().map(Into::into).collect(),
-                        options,
+                        title: permission_text(&title).into(),
+                        policy_files: policy_files
+                            .iter()
+                            .map(|file| permission_text(file).into())
+                            .collect(),
+                        // Only the shown name changes. The answer uses the ID and the kind.
+                        options: options
+                            .into_iter()
+                            .map(|option| PermissionOptionDto {
+                                name: permission_text(&option.name),
+                                ..option
+                            })
+                            .collect(),
                         status: PermissionStatus::Pending,
                         progress: None,
                         result: None,
+                        result_kind: ResultKind::Success,
                         result_expanded: false,
                         buttons_anim: RefCell::new(CollapseState::default()),
                         border_anim: RefCell::new(None),
@@ -403,9 +548,33 @@ impl Timeline {
         None
     }
 
+    // A hard line break is a shaping boundary. Retain the delimiter in the
+    // preceding row so concatenating the rows always returns the wire text.
+    fn append_message(&mut self, text: &str, live: bool) {
+        let mut index = if matches!(
+            self.rows.last().map(|row| &row.content),
+            Some(Content::Agent(_))
+        ) {
+            self.rows.len() - 1
+        } else {
+            self.push(Content::Agent(String::new()), live)
+        };
+        self.list.remeasure_items(index..index + 1);
+        for part in text.split_inclusive('\n') {
+            if let Content::Agent(line) = &mut self.rows[index].content {
+                line.push_str(part);
+            }
+            if part.ends_with('\n') {
+                index = self.push(Content::Agent(String::new()), false);
+            }
+        }
+    }
+
     fn push(&mut self, content: Content, fresh: bool) -> usize {
         let index = self.rows.len();
+        self.next_row += 1;
         self.rows.push(Row {
+            id: self.next_row,
             seq: self.seq,
             content,
             fresh: Cell::new(fresh),
@@ -416,6 +585,20 @@ impl Timeline {
     }
 
     pub(super) fn resolve(&mut self, request_id: &str, decision: PermissionDecision) {
+        if self.background {
+            if let Some(index) = self.permissions.remove(request_id) {
+                self.rows.swap_remove(index);
+                if let Some(Row {
+                    content: Content::Permission(moved),
+                    ..
+                }) = self.rows.get(index)
+                {
+                    self.permissions.insert(moved.request_id.clone(), index);
+                }
+                self.list.reset(self.rows.len());
+            }
+            return;
+        }
         if let Some(index) = self.permissions.remove(request_id)
             && let Content::Permission(permission) = &mut self.rows[index].content
         {
@@ -424,13 +607,65 @@ impl Timeline {
         }
     }
 
-    fn expire_permissions(&mut self) {
-        for (_, index) in std::mem::take(&mut self.permissions) {
-            if let Content::Permission(permission) = &mut self.rows[index].content {
+    pub(super) fn expire_permissions(&mut self) -> bool {
+        self.expire_permissions_through(u64::MAX)
+    }
+
+    /// Expires pending requests whose sequence is not newer than `state_seq`.
+    pub(super) fn expire_permissions_through(&mut self, state_seq: u64) -> bool {
+        if self.background {
+            let old_rows = std::mem::take(&mut self.rows);
+            self.permissions.clear();
+            let mut changed = false;
+            for row in old_rows {
+                let expired = row.seq <= state_seq
+                    && matches!(
+                        &row.content,
+                        Content::Permission(permission)
+                            if matches!(permission.status, PermissionStatus::Pending)
+                    );
+                if expired {
+                    changed = true;
+                    continue;
+                }
+                let Content::Permission(permission) = &row.content else {
+                    continue;
+                };
+                if matches!(permission.status, PermissionStatus::Pending) {
+                    let index = self.rows.len();
+                    self.permissions
+                        .insert(permission.request_id.clone(), index);
+                    self.rows.push(row);
+                }
+            }
+            if changed {
+                self.list.reset(self.rows.len());
+            }
+            return changed;
+        }
+        let permissions = std::mem::take(&mut self.permissions);
+        let mut remaining = BTreeMap::new();
+        let mut expired = Vec::new();
+        for (request_id, index) in permissions {
+            let Some(row) = self.rows.get(index) else {
+                continue;
+            };
+            if row.seq > state_seq {
+                remaining.insert(request_id, index);
+                continue;
+            }
+            if let Content::Permission(permission) = &mut self.rows[index].content
+                && matches!(permission.status, PermissionStatus::Pending)
+            {
                 permission.status = PermissionStatus::Expired;
-                self.list.remeasure_items(index..index + 1);
+                expired.push(index);
             }
         }
+        self.permissions = remaining;
+        for index in &expired {
+            self.list.remeasure_items(*index..*index + 1);
+        }
+        !expired.is_empty()
     }
 
     pub(super) fn toggle(&mut self, index: usize) {
@@ -568,10 +803,11 @@ impl Timeline {
                 permission.progress = Some(progress.clone());
                 row_changed = true;
             }
-            if let Some(result) = result.as_ref()
-                && permission.result.as_ref() != Some(result)
+            if let Some((result, kind)) = result.as_ref()
+                && (permission.result.as_ref() != Some(result) || permission.result_kind != *kind)
             {
                 permission.result = Some(result.clone());
+                permission.result_kind = *kind;
                 row_changed = true;
             }
             if row_changed {
@@ -605,6 +841,40 @@ impl Timeline {
 }
 
 impl Tool {
+    /// The clickable title line. Its arrow is a marker.
+    pub(super) fn title_part(&self) -> Part {
+        let marker = if self.expanded { "▾ " } else { "▸ " };
+        let duration = self
+            .duration
+            .map_or_else(String::new, |ms| format!(" · {ms}ms"));
+        Part {
+            text: format!("{marker}{}{duration}", self.title).into(),
+            skip: marker.len(),
+        }
+    }
+
+    /// The output lines that an open row shows.
+    pub(super) fn output_lines(&self) -> impl Iterator<Item = &str> {
+        self.output.iter().flat_map(|text| text.lines())
+    }
+
+    fn parts(&self) -> Vec<Part> {
+        let mut parts = vec![self.title_part()];
+        if self.expanded {
+            parts.extend(self.output_lines().map(|line| Part::new(line.to_owned())));
+        }
+        for diff in &self.diffs {
+            parts.push(Part::new(diff.path.clone()));
+            if diff.removed > 0 {
+                parts.push(Part::new(diff.before.clone()));
+            }
+            if diff.added > 0 {
+                parts.push(Part::new(diff.after.clone()));
+            }
+        }
+        parts
+    }
+
     /// Secondary line shown on a Sub-agent card.
     pub(super) fn subtitle(&self) -> Option<SharedString> {
         if let Some(command) = self
@@ -613,10 +883,13 @@ impl Tool {
             .map(str::trim)
             .filter(|command| !command.is_empty())
         {
-            return Some(command.lines().next().unwrap_or(command).to_owned().into());
+            let mut lines = command.lines();
+            let first = permission_text(lines.next().unwrap_or(command));
+            let cut = if lines.next().is_some() { " …" } else { "" };
+            return Some(format!("{first}{cut}").into());
         }
         if let Some(path) = self.diffs.first() {
-            return Some(path.path.clone());
+            return Some(permission_text(&path.path).into());
         }
         None
     }
@@ -626,23 +899,30 @@ impl Tool {
             .then(|| self.title.clone())
     }
 
-    fn result(&self) -> Option<SharedString> {
+    fn result(&self) -> Option<(SharedString, ResultKind)> {
         if !self.status.is_terminal() {
             return None;
         }
-        let line = self
+        let output = self
             .output
             .iter()
-            .rev()
-            .flat_map(|text| text.lines().rev())
-            .map(str::trim)
-            .find(|line| !line.is_empty());
-        let text: SharedString = match line {
-            Some(line) if self.status.is_failed() => format!("failed: {line}").into(),
-            Some(line) => SharedString::from(line),
-            None => self.status.to_string().into(),
+            .map(|text| text.trim_matches('\n'))
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text: SharedString = if output.trim().is_empty() {
+            permission_text(&self.status.to_string()).into()
+        } else {
+            permission_text(&output).into()
         };
-        Some(text)
+        let kind = if self.status.is_failed() {
+            ResultKind::Failed
+        } else if self.status.is_cancelled() {
+            ResultKind::Cancelled
+        } else {
+            ResultKind::Success
+        };
+        Some((text, kind))
     }
 
     fn apply(&mut self, update: ToolUpdate, timestamp: u64) {
@@ -739,7 +1019,11 @@ impl ToolUpdate {
             for entry in items(update, "content") {
                 match field(entry, "type") {
                     Some("content") => {
-                        text.extend(field(&entry["content"], "text").map(SharedString::from));
+                        text.extend(
+                            field(&entry["content"], "text")
+                                .map(clean_tool_output)
+                                .map(SharedString::from),
+                        );
                     }
                     Some("diff") => patches.extend(Diff::from_update(entry)),
                     _ => {}
@@ -748,11 +1032,11 @@ impl ToolUpdate {
             output = Some(text);
             diffs = Some(patches);
         } else if let Some(raw) = field(update, "rawOutput") {
-            output = Some(vec![raw.into()]);
+            output = Some(vec![clean_tool_output(raw).into()]);
         }
         Some(Self {
             id,
-            title: field(update, "title").map(SharedString::from),
+            title: field(update, "title").map(|title| permission_text(title).into()),
             status: field(update, "status").map(ToolStatus::parse),
             sub_agent: field(update, "kind") == Some("subagent")
                 || update["_meta"]["subagent"] == true,
@@ -775,7 +1059,7 @@ impl Diff {
         let before = field(entry, "oldText").unwrap_or_default();
         let after = field(entry, "newText").unwrap_or_default();
         Some(Self {
-            path: field(entry, "path")?.into(),
+            path: permission_text(field(entry, "path")?).into(),
             before: before.into(),
             after: after.into(),
             removed: before.lines().count(),
@@ -928,6 +1212,59 @@ fn is_env_assignment(token: &str) -> bool {
         })
 }
 
+/// Some ACP adapters wrap tool output in one Markdown code fence.
+/// Remove that wrapper so the tool row and result show the command output.
+fn clean_tool_output(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut start = 0;
+    while start < lines.len() && lines[start].trim().is_empty() {
+        start += 1;
+    }
+    let mut end = lines.len();
+    while end > start && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    if end.saturating_sub(start) < 2 {
+        return text.to_owned();
+    }
+    let Some((marker, opener_len)) = fence_open(lines[start]) else {
+        return text.to_owned();
+    };
+    let Some(closer_len) = fence_close(lines[end - 1], marker) else {
+        return text.to_owned();
+    };
+    if closer_len < opener_len {
+        return text.to_owned();
+    }
+    lines[start + 1..end - 1].join("\n")
+}
+
+fn fence_open(line: &str) -> Option<(char, usize)> {
+    let line = line.trim();
+    let marker = line.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let len = line.chars().take_while(|&ch| ch == marker).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &line[len..];
+    if info.contains(marker) {
+        return None;
+    }
+    Some((marker, len))
+}
+
+fn fence_close(line: &str, marker: char) -> Option<usize> {
+    let line = line.trim();
+    if line.is_empty() || !line.chars().all(|ch| ch == marker) {
+        return None;
+    }
+    let count = line.chars().count();
+    (count >= 3).then_some(count)
+}
+
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str()
 }
@@ -942,7 +1279,179 @@ fn items<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_test_command;
+    use super::{ResultKind, Tool, ToolStatus, clean_tool_output, is_test_command};
+
+    #[test]
+    fn chunk_boundaries_preserve_text_and_sequence() {
+        let mut timeline = super::Timeline::default();
+        let parts = ["α", "\r", "\n\n", "line\n", "🙂", "\n"];
+        let events: Vec<_> = (1..)
+            .zip(parts)
+            .map(|(seq, text)| {
+                super::PreparedEvent::from_wire(super::SessionEventEnvelope {
+                    session_id: "s".into(),
+                    seq,
+                    timestamp_ms: 0,
+                    event: super::SessionEventKind::AgentMessageChunk { text: text.into() },
+                })
+            })
+            .collect();
+        assert!(timeline.ingest_chunks(&events));
+        assert_eq!(timeline.seq, 6);
+        assert!(
+            timeline
+                .rows
+                .iter()
+                .all(|row| matches!(row.content, super::Content::Agent(_)))
+        );
+        let text: String = timeline
+            .rows
+            .iter()
+            .map(|row| match &row.content {
+                super::Content::Agent(text) => text.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(text, parts.concat());
+    }
+
+    #[test]
+    fn permission_rows_show_hidden_characters_and_keep_the_wire_answer() {
+        let hostile = format!("a \u{202e}\u{1b}\u{200b}\nb{}c", " ".repeat(200));
+        let shown = "a \\u{202e}\\u{1b}\\u{200b}\nb\\x20{200}c";
+        let mut timeline = super::Timeline::default();
+        let mut ingest = |seq, event| {
+            timeline.ingest(super::PreparedEvent::from_wire(
+                super::SessionEventEnvelope {
+                    session_id: "s".into(),
+                    seq,
+                    timestamp_ms: 0,
+                    event,
+                },
+            ))
+        };
+        ingest(
+            1,
+            super::SessionEventKind::PermissionRequested {
+                request_id: "r".into(),
+                tool_call_id: Some("t".into()),
+                title: hostile.clone(),
+                policy_files: vec![hostile.clone()],
+                options: vec![super::PermissionOptionDto {
+                    option_id: "once\u{200b}".into(),
+                    name: hostile.clone(),
+                    kind: "allow_once".into(),
+                }],
+            },
+        );
+        ingest(
+            2,
+            super::SessionEventKind::AgentUpdate {
+                update: serde_json::json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "t",
+                    "title": hostile,
+                    "status": "completed",
+                    "rawOutput": hostile,
+                }),
+            },
+        );
+        let card = match &timeline.rows[0].content {
+            super::Content::Permission(card) => Some(card),
+            _ => None,
+        }
+        .unwrap();
+        let tool = match &timeline.rows[1].content {
+            super::Content::Tool(tool) => Some(tool),
+            _ => None,
+        }
+        .unwrap();
+        assert_eq!(card.title.as_ref(), shown);
+        assert_eq!(card.policy_files[0].as_ref(), shown);
+        assert_eq!(card.options[0].name, shown);
+        assert_eq!(card.options[0].option_id, "once\u{200b}");
+        assert_eq!(card.result.as_deref(), Some(shown));
+        assert_eq!(tool.title.as_ref(), shown);
+    }
+
+    #[test]
+    fn sub_agent_subtitle_escapes_the_command_and_marks_a_cut() {
+        let tool = Tool {
+            command: Some("ls \u{202e}x\nrm y".into()),
+            ..Tool::default()
+        };
+        assert_eq!(tool.subtitle().unwrap().as_ref(), "ls \\u{202e}x …");
+    }
+
+    #[test]
+    fn diff_path_and_tool_subtitle_escape_hidden_characters() {
+        let raw = "file \u{202e}fdp.exe";
+        let shown = "file \\u{202e}fdp.exe";
+        let diff = super::Diff::from_update(&serde_json::json!({
+            "type": "diff",
+            "path": raw,
+            "oldText": "a",
+            "newText": "b",
+        }))
+        .unwrap();
+        assert_eq!(diff.path.as_ref(), shown);
+
+        let tool = Tool {
+            diffs: vec![super::Diff {
+                path: raw.into(),
+                before: "".into(),
+                after: "".into(),
+                removed: 0,
+                added: 0,
+            }],
+            ..Tool::default()
+        };
+        assert_eq!(tool.subtitle().as_deref(), Some(shown));
+    }
+
+    #[test]
+    fn tool_output_strips_one_adapter_code_fence() {
+        assert_eq!(
+            clean_tool_output("```text\ncompiling\n1 passed\n```"),
+            "compiling\n1 passed"
+        );
+        assert_eq!(clean_tool_output("~~~\nok\n~~~\n"), "ok");
+        assert_eq!(clean_tool_output("plain text\n"), "plain text\n");
+        assert_eq!(
+            clean_tool_output("```\nouter\n````\ninner\n````\n```"),
+            "outer\n````\ninner\n````"
+        );
+        assert_eq!(clean_tool_output("```\nnot closed"), "```\nnot closed");
+    }
+
+    #[test]
+    fn tool_result_keeps_outcome_when_output_ends_with_a_misleading_line() {
+        let failed = Tool {
+            status: ToolStatus::Failed,
+            output: vec!["1 passed".into()],
+            ..Tool::default()
+        };
+        let (text, kind) = failed.result().unwrap();
+        assert_eq!(text.as_ref(), "1 passed");
+        assert_eq!(kind, ResultKind::Failed);
+
+        let cancelled = Tool {
+            status: ToolStatus::Other("cancelled".into()),
+            output: vec!["1 passed".into()],
+            ..Tool::default()
+        };
+        let (_, kind) = cancelled.result().unwrap();
+        assert_eq!(kind, ResultKind::Cancelled);
+
+        let success = Tool {
+            status: ToolStatus::Completed,
+            output: vec!["1 passed".into()],
+            ..Tool::default()
+        };
+        let (text, kind) = success.result().unwrap();
+        assert_eq!(text.as_ref(), "1 passed");
+        assert_eq!(kind, ResultKind::Success);
+    }
 
     #[test]
     fn test_command_rule_catches_runners_and_ignores_prefix_collisions() {

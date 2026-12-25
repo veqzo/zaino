@@ -7,4 +7,25 @@ exceptions = [
     { name = "cbindgen", allow = ["MPL-2.0"] },
     { name = "dwrote", allow = ["MPL-2.0"] },
     { name = "option-ext", allow = ["MPL-2.0"] },
+    { name = "xxhash-rust", allow = ["BSL-1.0"] },
+]
+
+# Only crates.io, the pinned GPUI commit and its own Git dependencies.
+# Tidy checks the commits. See ARCHITECTURE.md for the reason and the way back.
+[sources]
+unknown-git = "deny"
+unknown-registry = "deny"
+required-git-spec = "rev"
+allow-git = [
+    "https://github.com/zed-industries/gpui",
+    "https://github.com/Veykril/async-task",
+    "https://github.com/zed-industries/font-kit",
+    "https://github.com/zed-industries/xim-rs.git",
+]
+
+# Each ignored advisory needs a reason and a follow-up issue.
+[advisories]
+ignore = [
+    # Issue #313: remove this when GPUI no longer uses ttf-parser.
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained and comes only through GPUI; check again at each GPUI update (issue #313)" },
 ]

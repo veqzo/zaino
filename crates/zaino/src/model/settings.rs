@@ -3,14 +3,16 @@
 //! Daemon-persisted values go through `settings.get` / `settings.update`; editor and motion
 //! preferences stay on this device in a small JSON file outside the Store.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zaino_config::{FilePermissions, RetryClock, write_bytes_atomic_replacing};
 use zaino_protocol::{
-    DaemonStatusResult, SettingsGetResult, SettingsUpdateParams, SyncStatusResult,
+    DaemonStatusResult, SettingsGetResult, SettingsUpdateParams, SyncStatusResult, WorkspaceDto,
 };
 
 use crate::daemon_client::{DaemonClient, DaemonClientError};
@@ -179,6 +181,27 @@ pub(crate) fn load_client_json<T: Default + serde::de::DeserializeOwned>(
     }
 }
 
+struct ClientClock;
+
+impl RetryClock for ClientClock {
+    fn sleep(&self, duration: Duration) {
+        sleep_without_blocking_async_worker(duration);
+    }
+}
+
+/// Sleeps for `duration`. On the Client's multi-thread runtime, hands the worker's
+/// tasks to another thread before blocking, so retries do not stall async work.
+fn sleep_without_blocking_async_worker(duration: Duration) {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| std::thread::sleep(duration));
+        }
+        _ => std::thread::sleep(duration),
+    }
+}
+
 pub(crate) fn save_client_json<T: Serialize>(
     value: &T,
     path: &Path,
@@ -190,74 +213,27 @@ pub(crate) fn save_client_json<T: Serialize>(
         })?;
     }
     let raw = serde_json::to_string_pretty(value).map_err(ClientSettingsError::Serialize)?;
-    let temporary = path.with_extension("json.tmp");
-    match std::fs::symlink_metadata(&temporary) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(ClientSettingsError::Write {
-                path: temporary,
-                source: std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "refusing symlink at settings temp path",
-                ),
-            });
-        }
-        Ok(_) => {
-            std::fs::remove_file(&temporary).map_err(|source| ClientSettingsError::Write {
-                path: temporary.clone(),
-                source,
-            })?;
-        }
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
-        Err(source) => {
-            return Err(ClientSettingsError::Write {
-                path: temporary,
-                source,
-            });
-        }
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temporary)
-        .map_err(|source| ClientSettingsError::Write {
-            path: temporary.clone(),
+    // Unix needs `0600`. On Windows the user folder already protects the file, and
+    // `UserOnly` would start ACL tools for each save on the calling thread.
+    let permissions = if cfg!(windows) {
+        FilePermissions::Default
+    } else {
+        FilePermissions::UserOnly
+    };
+    // Serialize in-process replaces so concurrent saves do not fight for the target.
+    // The OS retry still covers contention from other processes.
+    let _replace_guard = CLIENT_SETTINGS_REPLACE_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    write_bytes_atomic_replacing(path, raw.as_bytes(), permissions, &ClientClock).map_err(
+        |source| ClientSettingsError::Write {
+            path: path.to_path_buf(),
             source,
-        })?;
-    if let Err(source) = file
-        .write_all(raw.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
-        drop(file);
-        drop(std::fs::remove_file(&temporary));
-        return Err(ClientSettingsError::Write {
-            path: temporary,
-            source,
-        });
-    }
-    drop(file);
-    let mut attempt = 0;
-    loop {
-        match std::fs::rename(&temporary, path) {
-            Ok(()) => return Ok(()),
-            Err(source) if source.kind() == std::io::ErrorKind::PermissionDenied && attempt < 2 => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(source) => {
-                drop(std::fs::remove_file(&temporary));
-                return Err(ClientSettingsError::Write {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
-        }
-    }
+        },
+    )
 }
+
+static CLIENT_SETTINGS_REPLACE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Resolves the per-device Client settings path.
 pub(crate) fn client_settings_path() -> Result<PathBuf, ClientSettingsError> {
@@ -436,13 +412,14 @@ pub(crate) struct SettingsSnapshot {
     daemon: DaemonStatusResult,
     settings: SettingsGetResult,
     sync: SyncStatusResult,
+    workspaces: Vec<WorkspaceDto>,
 }
 
 /// Pure view model for the Settings page.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SettingsViewModel {
     pub(crate) show_github_tickets: Option<bool>,
-    client: ClientSettings,
+    pub(crate) client: super::shared::Shared<ClientSettings>,
     daemon: Option<DaemonStatusResult>,
     sync: Option<SyncStatusResult>,
     machine: String,
@@ -450,6 +427,7 @@ pub(crate) struct SettingsViewModel {
     search_roots: Vec<String>,
     new_root: String,
     workspace_path: String,
+    workspaces: Vec<WorkspaceDto>,
     saved: DaemonDraft,
     error: Option<String>,
     notice: Option<String>,
@@ -458,19 +436,18 @@ pub(crate) struct SettingsViewModel {
 impl SettingsViewModel {
     /// Creates a model from already loaded per-device settings.
     pub fn new(client: ClientSettings) -> Self {
-        Self {
-            client,
-            ..Self::default()
-        }
+        let mut model = Self::default();
+        model.set_client_settings(client);
+        model
     }
 
     /// Replaces the per-device Client settings.
     pub fn set_client_settings(&mut self, client: ClientSettings) {
-        self.client = client;
+        self.client.replace(client);
     }
 
     /// Returns the per-device Client settings.
-    pub const fn client_settings(&self) -> &ClientSettings {
+    pub fn client_settings(&self) -> &ClientSettings {
         &self.client
     }
 
@@ -513,12 +490,19 @@ impl SettingsViewModel {
         self.sync = Some(status);
     }
 
-    /// Fetches Daemon status, local settings, and sync branch without mutating the model.
+    /// Fetches Daemon status, local settings, sync branch and Workspaces without mutating the model.
     pub async fn fetch(client: &dyn DaemonClient) -> Result<SettingsSnapshot, DaemonClientError> {
+        let (daemon, settings, sync, workspaces) = tokio::try_join!(
+            client.daemon_status(),
+            client.settings_get(),
+            client.sync_status(),
+            client.workspace_list(),
+        )?;
         Ok(SettingsSnapshot {
-            daemon: client.daemon_status().await?,
-            settings: client.settings_get().await?,
-            sync: client.sync_status().await?,
+            daemon,
+            settings,
+            sync,
+            workspaces: workspaces.workspaces,
         })
     }
 
@@ -527,7 +511,38 @@ impl SettingsViewModel {
         self.apply_daemon_status(snapshot.daemon);
         self.apply_server_settings(&snapshot.settings, true);
         self.apply_sync_status(snapshot.sync);
+        self.workspaces = snapshot.workspaces;
         self.error = None;
+    }
+
+    /// Returns the Workspaces known to the Settings page.
+    pub fn workspaces(&self) -> &[WorkspaceDto] {
+        &self.workspaces
+    }
+
+    /// Replaces the Workspace list from a fresh `workspace.list` response.
+    pub fn set_workspaces(&mut self, workspaces: Vec<WorkspaceDto>) {
+        self.workspaces = workspaces;
+    }
+
+    /// Adds or updates one Workspace after a successful mutation.
+    pub fn upsert_workspace(&mut self, workspace: WorkspaceDto) {
+        if let Some(existing) = self
+            .workspaces
+            .iter_mut()
+            .find(|entry| entry.id == workspace.id)
+        {
+            *existing = workspace;
+        } else {
+            self.workspaces.push(workspace);
+        }
+    }
+
+    /// Removes one Workspace after the Daemon archived it.
+    pub fn remove_workspace(&mut self, id: &str) -> bool {
+        let before = self.workspaces.len();
+        self.workspaces.retain(|workspace| workspace.id != id);
+        self.workspaces.len() != before
     }
 
     /// Loads Daemon status, local settings, and sync branch from the Daemon.
@@ -751,8 +766,14 @@ impl SettingsViewModel {
         self.workspace_path.clear();
     }
 
-    /// Clears any displayed error message.
-    pub fn clear_error(&mut self) {
+    /// Clears any displayed notice message.
+    pub fn clear_notice(&mut self) {
+        self.notice = None;
+    }
+
+    /// Clears old notices and errors before the developer starts a new action.
+    pub fn clear_status(&mut self) {
+        self.notice = None;
         self.error = None;
     }
 
@@ -803,7 +824,7 @@ impl SettingsViewModel {
     }
 
     /// Returns the editor preset.
-    pub const fn editor_preset(&self) -> EditorPreset {
+    pub fn editor_preset(&self) -> EditorPreset {
         self.client.editor_preset
     }
 
@@ -813,12 +834,12 @@ impl SettingsViewModel {
     }
 
     /// Returns the Reduce motion preference.
-    pub const fn reduce_motion(&self) -> bool {
+    pub fn reduce_motion(&self) -> bool {
         self.client.reduce_motion
     }
 
     /// Returns whether sidebar Session rows show the Session Progress line.
-    pub const fn show_session_progress_in_sidebar(&self) -> bool {
+    pub fn show_session_progress_in_sidebar(&self) -> bool {
         self.client.show_session_progress_in_sidebar
     }
 }
@@ -831,10 +852,11 @@ mod tests {
     };
 
     use super::{
-        CLIENT_SETTINGS_FILE, ClientSettings, EditorPreset, SettingsViewModel,
+        CLIENT_SETTINGS_FILE, ClientClock, ClientSettings, EditorPreset, SettingsViewModel,
         client_settings_path_for,
     };
     use crate::daemon_client::MockDaemonClient;
+    use zaino_config::RetryClock as _;
 
     fn daemon_status() -> DaemonStatusResult {
         DaemonStatusResult {
@@ -999,7 +1021,13 @@ mod tests {
         settings.save_to_path(&path).expect("overwrite");
         let loaded = ClientSettings::load_from_path(&path).expect("reload");
         assert!(!loaded.reduce_motion);
-        assert!(!path.with_extension("json.tmp").exists());
+        assert_eq!(
+            std::fs::read_dir(tmp.path())
+                .expect("read dir")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect::<Vec<_>>(),
+            vec![std::ffi::OsString::from("client-settings.json")]
+        );
     }
 
     #[test]
@@ -1142,6 +1170,7 @@ mod tests {
                 behind: 0,
                 state: "idle".to_owned(),
             },
+            workspaces: Vec::new(),
         });
 
         assert!(model.reduce_motion());
@@ -1167,6 +1196,7 @@ mod tests {
                 behind: 0,
                 state: "idle".to_owned(),
             },
+            workspaces: Vec::new(),
         });
 
         assert_eq!(model.machine(), "desktop");
@@ -1242,7 +1272,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_settings_are_private_and_refuse_a_symlink_temp_file() {
+    fn saved_settings_are_private_and_replace_a_symlink_at_the_target() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
         let path = tmp.path().join(CLIENT_SETTINGS_FILE);
         let settings = ClientSettings::default();
@@ -1263,34 +1293,211 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600, "settings mode was {mode:o}");
 
-            let temporary = path.with_extension("json.tmp");
             let victim = tmp.path().join("victim.json");
             std::fs::write(&victim, "do not touch").expect("write victim");
-            std::os::unix::fs::symlink(&victim, &temporary).expect("symlink temp path");
-            let err = settings
+            std::fs::remove_file(&path).expect("remove settings file");
+            std::os::unix::fs::symlink(&victim, &path).expect("symlink target path");
+
+            let updated = ClientSettings {
+                reduce_motion: true,
+                ..ClientSettings::default()
+            };
+            updated
                 .save_to_path(&path)
-                .expect_err("symlink temp path must be refused");
-            assert!(matches!(err, super::ClientSettingsError::Write { .. }));
+                .expect("save over target symlink");
+            assert!(
+                !std::fs::symlink_metadata(&path)
+                    .expect("settings metadata")
+                    .file_type()
+                    .is_symlink(),
+                "the target must become a regular file"
+            );
             assert_eq!(
                 std::fs::read_to_string(&victim).expect("read victim"),
                 "do not touch"
+            );
+            assert_eq!(
+                ClientSettings::load_from_path(&path).expect("load updated settings"),
+                updated
             );
         }
     }
 
     #[test]
-    fn stale_settings_temp_file_does_not_block_saving() {
+    fn stale_settings_temp_file_is_preserved_and_does_not_block_saving() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
         let path = tmp.path().join(CLIENT_SETTINGS_FILE);
-        let temporary = path.with_extension("json.tmp");
-        std::fs::write(&temporary, "stale").expect("write stale temp");
+        let stale = path.with_extension("json.tmp");
+        std::fs::write(&stale, "stale").expect("write stale temp");
+        let foreign = tmp.path().join("foreign.txt");
+        std::fs::write(&foreign, "foreign").expect("write foreign file");
         let settings = ClientSettings::default();
         settings.save_to_path(&path).expect("save settings");
 
-        assert!(!temporary.exists());
+        assert_eq!(
+            std::fs::read_to_string(&stale).expect("read stale temp"),
+            "stale"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&foreign).expect("read foreign file"),
+            "foreign"
+        );
         assert_eq!(
             ClientSettings::load_from_path(&path).expect("load settings"),
             settings
+        );
+        let mut entries = std::fs::read_dir(tmp.path())
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<Vec<_>>();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![
+                std::ffi::OsString::from("client-settings.json"),
+                std::ffi::OsString::from("client-settings.json.tmp"),
+                std::ffi::OsString::from("foreign.txt"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_preserves_a_symlink_at_a_legacy_temp_path() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join(CLIENT_SETTINGS_FILE);
+        let legacy_temp = path.with_extension("json.tmp");
+        let victim = tmp.path().join("victim.json");
+        std::fs::write(&victim, "do not touch").expect("write victim");
+        std::os::unix::fs::symlink(&victim, &legacy_temp).expect("symlink legacy temp path");
+
+        let settings = ClientSettings::default();
+        settings.save_to_path(&path).expect("save settings");
+
+        assert!(
+            std::fs::symlink_metadata(&legacy_temp)
+                .expect("legacy temp metadata")
+                .file_type()
+                .is_symlink(),
+            "the legacy temp path is not this write's temporary file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("read victim"),
+            "do not touch"
+        );
+        assert_eq!(
+            ClientSettings::load_from_path(&path).expect("load settings"),
+            settings
+        );
+    }
+
+    #[test]
+    fn failed_save_removes_its_own_temp_file_and_no_other_file() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join(CLIENT_SETTINGS_FILE);
+        std::fs::create_dir(&path).expect("target directory");
+        let foreign = tmp.path().join("foreign.txt");
+        std::fs::write(&foreign, "foreign").expect("write foreign file");
+
+        let error = ClientSettings::default()
+            .save_to_path(&path)
+            .expect_err("target directory refuses file replacement");
+        assert!(matches!(error, super::ClientSettingsError::Write { .. }));
+        assert!(path.is_dir(), "the target directory is unchanged");
+        assert_eq!(
+            std::fs::read_to_string(&foreign).expect("read foreign file"),
+            "foreign"
+        );
+        let mut entries = std::fs::read_dir(tmp.path())
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<Vec<_>>();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![
+                std::ffi::OsString::from("client-settings.json"),
+                std::ffi::OsString::from("foreign.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn settings_replace_wait_does_not_block_async_worker() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_in_task = Arc::clone(&finished);
+        let overlapped = runtime.block_on(async move {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                if started_tx.send(()).is_err() {
+                    return;
+                }
+                ClientClock.sleep(std::time::Duration::from_millis(300));
+                finished_in_task.store(true, Ordering::Release);
+            });
+            started_rx.await.expect("waiter signals start");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let overlapped = !finished.load(Ordering::Acquire);
+            task.await.expect("wait task finishes");
+            overlapped
+        });
+        assert!(overlapped, "the retry wait must let other async tasks run");
+    }
+
+    #[test]
+    fn concurrent_saves_leave_one_valid_file_and_no_temporary_files() {
+        use std::sync::{Arc, Barrier};
+
+        const WORKERS: usize = 8;
+        const SAVES: usize = 50;
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join(CLIENT_SETTINGS_FILE);
+        ClientSettings::default()
+            .save_to_path(&path)
+            .expect("initial save");
+
+        let barrier = Arc::new(Barrier::new(WORKERS));
+        std::thread::scope(|scope| {
+            for worker in 0..WORKERS {
+                let path = path.clone();
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for iteration in 0..SAVES {
+                        let settings = ClientSettings {
+                            custom_local_template: format!("writer-{worker}-{iteration}"),
+                            reduce_motion: (worker + iteration) % 2 == 0,
+                            ..ClientSettings::default()
+                        };
+                        settings.save_to_path(&path).expect("concurrent save");
+                        let raw = std::fs::read_to_string(&path).expect("read settings file");
+                        let parsed: ClientSettings =
+                            serde_json::from_str(&raw).expect("settings file is valid JSON");
+                        assert!(parsed.custom_local_template.starts_with("writer-"));
+                    }
+                });
+            }
+        });
+
+        let final_settings = ClientSettings::load_from_path(&path).expect("load final settings");
+        assert!(final_settings.custom_local_template.starts_with("writer-"));
+        let mut entries = std::fs::read_dir(tmp.path())
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<Vec<_>>();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("client-settings.json")],
+            "no temporary file is left"
         );
     }
 }

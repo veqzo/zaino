@@ -4,10 +4,32 @@ use proptest::prelude::*;
 use serde_json::json;
 use zaino_protocol::{BindAddrError, DEFAULT_DAEMON_PORT, resolve_bind_addr};
 use zaino_protocol::{
-    ClientCapabilities, DaemonAuth, EffectiveComputeParams, HarnessKind, InitializeParams,
-    JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, METHOD_INITIALIZE,
-    NOTIFY_CONFIG_CHANGED, PROTOCOL_VERSION, ProtocolVersion, RequestId, StoreRelativePath,
+    ClientCapabilities, DaemonAuth, DaemonCapabilities, EffectiveComputeParams, Frame, HarnessKind,
+    InitializeParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    MAX_FRAME_SIZE_BYTES, METHOD_INITIALIZE, NOTIFY_CONFIG_CHANGED, PROTOCOL_VERSION,
+    ProtocolVersion, RequestId, StoreRelativePath, receiver_limits,
 };
+
+#[test]
+fn an_older_peer_has_no_list_notifications() {
+    let client: ClientCapabilities =
+        serde_json::from_value(json!({"live_notifications": true})).expect("older Client");
+    assert!(!client.list_notifications);
+    assert_eq!(
+        serde_json::to_value(&client).expect("serialize"),
+        json!({"live_notifications": true})
+    );
+
+    let daemon: DaemonCapabilities = serde_json::from_value(json!({
+        "live_notifications": true,
+        "agent_config": true,
+        "skill_packages": true,
+        "store_sync": true,
+        "supported_harnesses": [],
+    }))
+    .expect("older Daemon");
+    assert!(!daemon.list_notifications);
+}
 
 #[test]
 fn harness_metadata_matches_wire_ids_and_client_assets() {
@@ -65,6 +87,46 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig {
+        rng_seed: proptest::test_runner::RngSeed::Fixed(7433),
+        cases: 32,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn frame_encode_succeeds_exactly_when_the_receiver_accepts_the_bytes(
+        delta in -8_i64..=8,
+        method_len in 0_usize..=32,
+    ) {
+        let method = format!("test.method{}", "m".repeat(method_len));
+        let limit = i64::try_from(MAX_FRAME_SIZE_BYTES).expect("frame limit fits in i64");
+        let target = usize::try_from(limit + delta).expect("size near the frame limit");
+        let empty = JsonRpcResponse::ok(RequestId::Number(1), json!({"blob": ""}));
+        let base = serde_json::to_string(&empty).expect("encode empty response").len();
+        let response = JsonRpcResponse::ok(
+            RequestId::Number(1),
+            json!({"blob": "a".repeat(target - base)}),
+        );
+        prop_assert_eq!(serde_json::to_string(&response).expect("encode response").len(), target);
+
+        let result = Frame::encode(&response, &method);
+        let accepted = receiver_limits().accepts(target);
+        prop_assert_eq!(result.is_ok(), accepted);
+        match result {
+            Ok(frame) => {
+                prop_assert_eq!(frame.len(), target);
+                prop_assert_eq!(frame.as_str().len(), target);
+            }
+            Err(err) => {
+                prop_assert_eq!(err.method, method);
+                prop_assert_eq!(err.bytes, target);
+                prop_assert_eq!(err.limit, MAX_FRAME_SIZE_BYTES);
+            }
+        }
+    }
+}
+
 #[test]
 fn auth_credential_is_bound_to_the_upgrade_and_debug_redacts_the_key() {
     let token = "synthetic-protocol-test-key"; // secret-scan:allow
@@ -101,6 +163,7 @@ fn jsonrpc_envelopes_and_phase1_schemas_round_trip() {
         capabilities: ClientCapabilities {
             session_progress: true,
             live_notifications: true,
+            list_notifications: true,
         },
     };
     let req = JsonRpcRequest {
@@ -208,4 +271,31 @@ fn permission_requested_deserializes_legacy_events_and_policy_files() {
     let roundtrip: zaino_protocol::SessionEventKind =
         serde_json::from_value(encoded).expect("roundtrip permission_requested");
     assert_eq!(roundtrip, with_policies);
+}
+
+/// The Workspace fields of a Client that does not know `missing`.
+#[derive(serde::Deserialize)]
+struct OldWorkspace {
+    id: String,
+}
+
+#[test]
+fn workspace_missing_is_optional_for_old_peers() -> Result<(), serde_json::Error> {
+    // An older Daemon sends no field.
+    let old = serde_json::json!({
+        "id": "ws-1", "path": "/repo", "name": "repo", "created_at_ms": 1
+    });
+    let workspace: zaino_protocol::WorkspaceDto = serde_json::from_value(old.clone())?;
+    assert!(!workspace.missing);
+    assert_eq!(serde_json::to_value(&workspace)?, old);
+
+    // An older Client ignores the field of a newer Daemon.
+    let missing = zaino_protocol::WorkspaceDto {
+        missing: true,
+        ..workspace
+    };
+    let wire = serde_json::to_value(&missing)?;
+    assert_eq!(wire["missing"], true);
+    assert_eq!(serde_json::from_value::<OldWorkspace>(wire)?.id, "ws-1");
+    Ok(())
 }

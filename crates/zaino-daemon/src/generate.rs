@@ -106,8 +106,13 @@ pub enum GenerateError {
         path: PathBuf,
     },
     /// The caller requested an ID outside the current pending list.
-    #[error("unknown pending approval ID; list pending approvals again")]
+    #[error(
+        "unknown pending approval ID: the entry changed or is gone; list pending approvals again"
+    )]
     UnknownApproval,
+    /// The source of a requested entry cannot be read.
+    #[error("this entry cannot be approved while its source file cannot be read")]
+    UnreadableApproval,
     /// The terminal failed during an approval prompt.
     #[error("command approval prompt failed: {0}")]
     ApprovalPrompt(std::io::Error),

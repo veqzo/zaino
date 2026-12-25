@@ -19,6 +19,8 @@ use crate::paths::DaemonPaths;
 use super::atomic_write::write_bytes_atomic_nofollow;
 use super::{GenerateError, read_optional_bytes};
 
+mod current;
+
 #[derive(Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Record {
@@ -180,6 +182,14 @@ pub(crate) fn record_refusals(
     Ok(())
 }
 
+fn workspace_script_id(cwd: &str, name: &str, text: &str) -> String {
+    sha256_hex(
+        json!(["workspace-script-v1", cwd, name, text])
+            .to_string()
+            .as_bytes(),
+    )
+}
+
 /// Propose the exact command without initializing any native approvals.
 pub(crate) fn workspace_script(
     paths: &DaemonPaths,
@@ -187,11 +197,7 @@ pub(crate) fn workspace_script(
     name: &str,
     text: &str,
 ) -> Result<bool, GenerateError> {
-    let id = sha256_hex(
-        json!(["workspace-script-v1", cwd, name, text])
-            .to_string()
-            .as_bytes(),
-    );
+    let id = workspace_script_id(cwd, name, text);
     let _lock = lock_record(paths)?;
     let mut record = load(paths)?.unwrap_or_else(|| Record {
         awaiting_first_generate: true,
@@ -243,6 +249,8 @@ pub(crate) fn remove_workspace_pending(
 pub(crate) struct ApproveOutcome {
     pub(crate) result: ConfigApproveResult,
     pub(crate) approved_entries: Vec<PendingApproval>,
+    /// Pending IDs whose source cannot be read.
+    pub(crate) blocked: BTreeSet<String>,
 }
 
 pub(crate) fn approve(
@@ -252,39 +260,44 @@ pub(crate) fn approve(
     approve_with_details(paths, ids).map(|outcome| outcome.result)
 }
 
+/// Lists the pending entries that still exist and approves the requested ones.
 pub(crate) fn approve_with_details(
     paths: &DaemonPaths,
     ids: &[String],
 ) -> Result<ApproveOutcome, GenerateError> {
     let _lock = lock_record(paths)?;
     let mut record = load(paths)?.unwrap_or_default();
+    let (mut listed, blocked) = current::current(paths, &record.pending);
     if ids
         .iter()
-        .any(|id| !record.pending.iter().any(|entry| &entry.id == id))
+        .any(|id| !listed.iter().any(|entry| &entry.id == id))
     {
         return Err(GenerateError::UnknownApproval);
     }
-    let mut approved_entries = Vec::new();
-    let mut retained = Vec::with_capacity(record.pending.len());
-    for entry in record.pending.drain(..) {
-        if ids.contains(&entry.id) {
-            record.approved.insert(entry.id.clone());
-            approved_entries.push(entry);
-        } else {
-            retained.push(entry);
-        }
+    if ids.iter().any(|id| blocked.contains(id)) {
+        return Err(GenerateError::UnreadableApproval);
     }
-    record.pending = retained;
+    let approved_entries: Vec<_> = listed
+        .iter()
+        .filter(|entry| ids.contains(&entry.id))
+        .cloned()
+        .collect();
+    listed.retain(|entry| !ids.contains(&entry.id));
     let approved = approved_entries.len();
     if approved > 0 {
+        record.pending.retain(|entry| !ids.contains(&entry.id));
+        record
+            .approved
+            .extend(approved_entries.iter().map(|entry| entry.id.clone()));
         save(paths, &record)?;
     }
     Ok(ApproveOutcome {
         result: ConfigApproveResult {
             approved,
-            pending_approvals: record.pending,
+            pending_approvals: listed,
         },
         approved_entries,
+        blocked,
     })
 }
 

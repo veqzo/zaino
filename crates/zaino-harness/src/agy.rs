@@ -328,15 +328,24 @@ fn plan_hooks(
             expanded_res.inline_substituted_vars,
         );
 
+        let event_name = agy_hook_event_name(hook.event);
+        let approval_matcher = match (&hook.matcher, hook.event) {
+            (_, HookEvent::SessionStart | HookEvent::SessionEnd) => None,
+            (Some(HookMatcher::Raw(raw)), HookEvent::PreToolUse | HookEvent::PostToolUse)
+                if !raw.is_empty() =>
+            {
+                Some(raw.as_str())
+            }
+            _ => Some(agy_matcher.as_str()),
+        };
+
         if !allow(PlannedCommand {
             harness: Harness::Agy,
             store_path: &hook.store_path,
             name: &hook.name,
             kind: CommandKind::Hook {
-                event: "",
-                matcher: None,
-                display_event: Some(agy_hook_event_name(hook.event)),
-                display_matcher: agy_hook_display_matcher(hook.event, hook.matcher.as_ref()),
+                event: event_name,
+                matcher: approval_matcher,
                 script_hash: expanded_res.script_hash.as_deref(),
             },
             value: &agy_hook_handler(expanded_res.template, ctx.platform, hook.timeout),
@@ -449,19 +458,6 @@ fn agy_hook_event_name(event: HookEvent) -> &'static str {
         HookEvent::SessionEnd => "Stop",
         HookEvent::PreToolUse => "PreToolUse",
         HookEvent::PostToolUse => "PostToolUse",
-    }
-}
-
-fn agy_hook_display_matcher(event: HookEvent, matcher: Option<&HookMatcher>) -> Option<&str> {
-    if matches!(event, HookEvent::SessionStart | HookEvent::SessionEnd) {
-        return None;
-    }
-    match matcher {
-        Some(HookMatcher::Tool(HookTool::Shell)) => Some("shell"),
-        Some(HookMatcher::Tool(HookTool::Edit)) => Some("edit"),
-        Some(HookMatcher::Tool(HookTool::Subagent)) => Some("subagent"),
-        Some(HookMatcher::Raw(raw)) => (!raw.is_empty()).then_some(raw.as_str()),
-        None => Some("*"),
     }
 }
 
@@ -1079,10 +1075,8 @@ pub(crate) fn visit_native_guards<'a>(
                         store_path: "",
                         name,
                         kind: CommandKind::Hook {
-                            event: "",
-                            matcher: None,
-                            display_event: (!event.is_empty()).then_some(event),
-                            display_matcher: group["matcher"].as_str().filter(|m| !m.is_empty()),
+                            event,
+                            matcher: group["matcher"].as_str(),
                             script_hash: None,
                         },
                         value: handler,

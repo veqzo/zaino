@@ -471,14 +471,10 @@ pub enum CommandKind<'a> {
     GuardedSetting,
     /// A hook entry.
     Hook {
-        /// Native hook event name used for approval identity, or empty when the native entry has its own name.
+        /// Native hook event name used for approval identity and preview.
         event: &'a str,
-        /// Native hook matcher used to match approval records, when one applies.
+        /// Native hook matcher used for approval identity and preview, when one applies.
         matcher: Option<&'a str>,
-        /// Event name shown in the approval preview when `event` is empty.
-        display_event: Option<&'a str>,
-        /// Matcher shown in the approval preview when `matcher` is `None`.
-        display_matcher: Option<&'a str>,
         /// SHA-256 of the referenced Store script bytes when the hook runs a
         /// script, or `None` when the hook runs an inline command.
         script_hash: Option<&'a str>,

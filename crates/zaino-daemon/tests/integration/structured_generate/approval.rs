@@ -166,7 +166,7 @@ fn hook_preview_shows_event_and_matcher() -> anyhow::Result<()> {
 }
 
 #[test]
-fn agy_hook_preview_shows_event_and_tool_and_keeps_id() -> anyhow::Result<()> {
+fn agy_hook_preview_shows_event_and_tool_and_scopes_id() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     write_file(
         &tmp.path().join(".zaino"),
@@ -186,15 +186,358 @@ fn agy_hook_preview_shows_event_and_tool_and_keeps_id() -> anyhow::Result<()> {
         serde_json::from_value(record["pending"][0].take())?;
     let shown: Value = serde_json::from_str(&entry.new)?;
     assert_eq!(shown["event"], "PreToolUse");
-    assert_eq!(shown["matcher"], "shell");
+    assert_eq!(shown["matcher"], "run_command");
     assert!(entry.has_complete_preview());
     #[cfg(unix)]
     assert_eq!(
         entry.id,
         zaino_config::sha256_hex(
-            br#"["native-command-v1","agy","check",["",null],"echo ok",[],null,null,[]]"#
+            br#"["native-command-v1","agy","check",["PreToolUse","run_command"],"echo ok",[],null,null,[]]"#
         )
     );
+    Ok(())
+}
+
+#[test]
+fn agy_hook_event_change_requires_new_approval_and_carries_over_old_entry() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = tmp.path().join(".zaino");
+    let hooks_path = tmp.path().join(".gemini/config/hooks.json");
+    write_file(
+        &store,
+        "hooks/check.toml",
+        b"harnesses = ['agy']\nevent = 'PreToolUse'\ntool = 'shell'\ncommand = 'echo ok'\n",
+    )?;
+    let out = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .arg("generate")
+        .output()?;
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let out = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .args(["approve", "--all", "--yes"])
+        .output()?;
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let out = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .arg("generate")
+        .output()?;
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let installed: Value = serde_json::from_str(&fs::read_to_string(&hooks_path)?)?;
+    assert!(
+        installed["check"].get("PreToolUse").is_some(),
+        "{installed}"
+    );
+    assert!(
+        installed["check"].get("PostToolUse").is_none(),
+        "{installed}"
+    );
+
+    write_file(
+        &store,
+        "hooks/check.toml",
+        b"harnesses = ['agy']\nevent = 'PostToolUse'\ntool = 'shell'\ncommand = 'echo ok'\n",
+    )?;
+    let out = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .arg("generate")
+        .output()?;
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let record: Value = serde_json::from_str(&fs::read_to_string(
+        tmp.path().join("data/command-approvals.json"),
+    )?)?;
+    assert_eq!(
+        record["pending"].as_array().map(Vec::len),
+        Some(1),
+        "{record}"
+    );
+    let installed: Value = serde_json::from_str(&fs::read_to_string(&hooks_path)?)?;
+    assert!(
+        installed["check"].get("PreToolUse").is_some(),
+        "{installed}"
+    );
+    assert!(
+        installed["check"].get("PostToolUse").is_none(),
+        "{installed}"
+    );
+
+    let out = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .args(["approve", "--all", "--yes"])
+        .output()?;
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let out = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .arg("generate")
+        .output()?;
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let installed: Value = serde_json::from_str(&fs::read_to_string(&hooks_path)?)?;
+    assert!(
+        installed["check"].get("PostToolUse").is_some(),
+        "{installed}"
+    );
+    assert!(
+        installed["check"].get("PreToolUse").is_none(),
+        "{installed}"
+    );
+
+    let out = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .arg("generate")
+        .output()?;
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let record: Value = serde_json::from_str(&fs::read_to_string(
+        tmp.path().join("data/command-approvals.json"),
+    )?)?;
+    assert_eq!(
+        record["pending"].as_array().map(Vec::len),
+        Some(0),
+        "{record}"
+    );
+    Ok(())
+}
+
+#[test]
+fn agy_hook_matcher_change_requires_new_approval_and_carries_over_old_entry() -> anyhow::Result<()>
+{
+    let tmp = TempDir::new()?;
+    let store = tmp.path().join(".zaino");
+    let hooks_path = tmp.path().join(".gemini/config/hooks.json");
+    write_file(
+        &store,
+        "hooks/check.toml",
+        b"harnesses = ['agy']\nevent = 'PreToolUse'\ntool = 'shell'\ncommand = 'echo ok'\n",
+    )?;
+    for args in [
+        &["generate"][..],
+        &["approve", "--all", "--yes"][..],
+        &["generate"][..],
+    ] {
+        let out = daemon_cmd(&tmp)
+            .env(ENV_MACHINE, "office")
+            .args(args)
+            .output()?;
+        assert!(out.status.success(), "{}", stderr_text(&out));
+    }
+
+    write_file(
+        &store,
+        "hooks/check.toml",
+        b"harnesses = ['agy']\nevent = 'PreToolUse'\ntool = 'edit'\ncommand = 'echo ok'\n",
+    )?;
+    let out = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .arg("generate")
+        .output()?;
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let record: Value = serde_json::from_str(&fs::read_to_string(
+        tmp.path().join("data/command-approvals.json"),
+    )?)?;
+    assert_eq!(
+        record["pending"].as_array().map(Vec::len),
+        Some(1),
+        "{record}"
+    );
+    let installed: Value = serde_json::from_str(&fs::read_to_string(&hooks_path)?)?;
+    assert_eq!(
+        installed["check"]["PreToolUse"][0]["matcher"],
+        "run_command"
+    );
+
+    for args in [&["approve", "--all", "--yes"][..], &["generate"][..]] {
+        let out = daemon_cmd(&tmp)
+            .env(ENV_MACHINE, "office")
+            .args(args)
+            .output()?;
+        assert!(out.status.success(), "{}", stderr_text(&out));
+    }
+    let installed: Value = serde_json::from_str(&fs::read_to_string(&hooks_path)?)?;
+    assert_eq!(
+        installed["check"]["PreToolUse"][0]["matcher"],
+        "write_to_file|replace_file_content|multi_replace_file_content"
+    );
+
+    write_file(
+        &store,
+        "hooks/check.toml",
+        b"harnesses = ['agy']\nevent = 'PreToolUse'\ncommand = 'echo ok'\n",
+    )?;
+    let out = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .arg("generate")
+        .output()?;
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let record: Value = serde_json::from_str(&fs::read_to_string(
+        tmp.path().join("data/command-approvals.json"),
+    )?)?;
+    assert_eq!(
+        record["pending"].as_array().map(Vec::len),
+        Some(1),
+        "{record}"
+    );
+    let installed: Value = serde_json::from_str(&fs::read_to_string(&hooks_path)?)?;
+    assert_eq!(
+        installed["check"]["PreToolUse"][0]["matcher"],
+        "write_to_file|replace_file_content|multi_replace_file_content"
+    );
+
+    for args in [&["approve", "--all", "--yes"][..], &["generate"][..]] {
+        let out = daemon_cmd(&tmp)
+            .env(ENV_MACHINE, "office")
+            .args(args)
+            .output()?;
+        assert!(out.status.success(), "{}", stderr_text(&out));
+    }
+    let installed: Value = serde_json::from_str(&fs::read_to_string(&hooks_path)?)?;
+    assert_eq!(installed["check"]["PreToolUse"][0]["matcher"], "*");
+
+    let out = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .arg("generate")
+        .output()?;
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let record: Value = serde_json::from_str(&fs::read_to_string(
+        tmp.path().join("data/command-approvals.json"),
+    )?)?;
+    assert_eq!(
+        record["pending"].as_array().map(Vec::len),
+        Some(0),
+        "{record}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_hook_bootstrap_approves_matching_native_hooks_and_fails_closed_on_damaged_event()
+-> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = tmp.path().join(".zaino");
+    let native_hooks = serde_json::json!({
+        "check": {
+            "PreToolUse": [{
+                "matcher": "run_command",
+                "hooks": [{ "type": "command", "command": "echo check" }]
+            }]
+        },
+        "any": {
+            "PreToolUse": [{
+                "matcher": "*",
+                "hooks": [{ "type": "command", "command": "echo any" }]
+            }]
+        },
+        "start": {
+            "SessionStart": [{ "type": "command", "command": "echo start" }]
+        },
+        "bad": {
+            "": [{ "type": "command", "command": "echo bad" }]
+        }
+    });
+    write_file(
+        tmp.path(),
+        ".gemini/config/hooks.json",
+        serde_json::to_string_pretty(&native_hooks)?.as_bytes(),
+    )?;
+    write_file(
+        &store,
+        "hooks/check.toml",
+        b"harnesses = ['agy']\nevent = 'PreToolUse'\ntool = 'shell'\ncommand = 'echo check'\n",
+    )?;
+    write_file(
+        &store,
+        "hooks/any.toml",
+        b"harnesses = ['agy']\nevent = 'PreToolUse'\ncommand = 'echo any'\n",
+    )?;
+    write_file(
+        &store,
+        "hooks/start.toml",
+        b"harnesses = ['agy']\nevent = 'SessionStart'\ncommand = 'echo start'\n",
+    )?;
+    write_file(
+        &store,
+        "hooks/bad.toml",
+        b"harnesses = ['agy']\nevent = 'PreToolUse'\ncommand = 'echo bad'\n",
+    )?;
+
+    let out = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .args([
+            "generate",
+            "--overwrite",
+            tmp.path()
+                .join(".gemini/config/hooks.json")
+                .to_str()
+                .expect("utf8 path"),
+        ])
+        .output()?;
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let record: Value = serde_json::from_str(&fs::read_to_string(
+        tmp.path().join("data/command-approvals.json"),
+    )?)?;
+    let pending = record["pending"].as_array().expect("pending array");
+    assert_eq!(pending.len(), 1, "{record}");
+    assert_eq!(pending[0]["store_path"], "hooks/bad.toml");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_agy_hook_approval_becomes_pending_while_other_ids_stay_pinned() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = tmp.path().join(".zaino");
+    let legacy_agy_id = zaino_config::sha256_hex(
+        br#"["native-command-v1","agy","check",["",null],"echo ok",[],null,null,[]]"#,
+    );
+    let claude_hook_id = zaino_config::sha256_hex(
+        br#"["native-command-v1","claude","",["PreToolUse","Bash|PowerShell"],"echo ok",[],null,null,[]]"#,
+    );
+    let mcp_id = zaino_config::sha256_hex(
+        br#"["native-command-v1","claude","fixture",null,"echo",["ok"],null,null,[]]"#,
+    );
+    let setting_id =
+        zaino_config::sha256_hex(br#"["claude-setting-v1","autoUpdatesChannel","latest"]"#);
+    let record = serde_json::json!({
+        "approved": [legacy_agy_id, claude_hook_id, mcp_id, setting_id],
+        "pending": []
+    });
+    write_file(
+        tmp.path(),
+        "data/command-approvals.json",
+        serde_json::to_string_pretty(&record)?.as_bytes(),
+    )?;
+    write_file(
+        &store,
+        "hooks/check.toml",
+        b"harnesses = ['agy']\nevent = 'PreToolUse'\ntool = 'shell'\ncommand = 'echo ok'\n",
+    )?;
+    write_file(
+        &store,
+        "hooks/claude_check.toml",
+        b"harnesses = ['claude']\nevent = 'PreToolUse'\ntool = 'shell'\ncommand = 'echo ok'\n",
+    )?;
+    write_file(
+        &store,
+        "mcp/fixture.toml",
+        b"harnesses = ['claude']\ncommand = 'echo'\nargs = ['ok']\n",
+    )?;
+    write_file(
+        &store,
+        "settings.toml",
+        b"[claude]\nautoUpdatesChannel = 'latest'\n",
+    )?;
+
+    let out = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .arg("generate")
+        .output()?;
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let record: Value = serde_json::from_str(&fs::read_to_string(
+        tmp.path().join("data/command-approvals.json"),
+    )?)?;
+    let pending = record["pending"].as_array().expect("pending array");
+    assert_eq!(pending.len(), 1, "{record}");
+    assert_eq!(pending[0]["harness"], "agy");
+    assert_eq!(pending[0]["store_path"], "hooks/check.toml");
     Ok(())
 }
 

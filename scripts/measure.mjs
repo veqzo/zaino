@@ -6,11 +6,14 @@ import { loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { setTimeout as wait } from "node:timers/promises";
-import { snapshot, visible } from "./measure-process.mjs";
+import {
+  cpuResolutionMs, evaluateMeasurement, platformKey, snapshot, warmup, windowFailure, windowState,
+} from "./measure-process.mjs";
 
 const windows = process.platform === "win32";
 const desktop = process.platform !== "linux" || Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
-const platform = `${process.platform}-${process.arch}-${desktop ? "desktop" : "headless"}`;
+const platform = platformKey(process.platform, process.arch, desktop);
+const cpuStepMs = cpuResolutionMs();
 const budgets = JSON.parse(readFileSync(new URL("./budgets.json", import.meta.url)))[platform] ?? {};
 const cargo = args => execFileSync("cargo", args, { encoding: "utf8" });
 const target = JSON.parse(cargo(["metadata", "--no-deps", "--format-version=1"])).target_directory;
@@ -24,11 +27,9 @@ const fake = binary("fake-acp-agent");
 const rows = {};
 function record(key, value) {
   const budget = budgets[key];
-  const measured = Number.isFinite(value) && value >= 0;
-  const over = measured && Number.isFinite(budget) && value > budget;
+  const {measured, over, result} = evaluateMeasurement(key, value, budget, cpuStepMs);
   if (over) process.exitCode = 1;
-  rows[key] = {value: measured ? value : "not measured", budget: budget ?? "—",
-    result: !measured ? "not measured" : over ? "over" : budget == null ? "no budget" : "pass"};
+  rows[key] = {value: measured ? value : "not measured", budget: budget ?? "—", result};
 }
 
 function archives(home) {
@@ -51,6 +52,33 @@ function archives(home) {
 const abort = new AbortController();
 for (const signal of ["SIGINT","SIGTERM"]) process.on(signal, () => abort.abort());
 const pause = ms => wait(ms, undefined, {signal:abort.signal});
+let windowProbe = true;
+let permissionReported = false;
+
+async function waitForWindow(pid, deadline) {
+  let last = {state:"missing"};
+  while (performance.now() < deadline) {
+    last = windowState(pid);
+    if (last.state === "shown" || last.state === "minimized" || last.state === "unavailable") return last;
+    if (performance.now() < deadline) await pause(30);
+  }
+  return last.state === "missing" && last.reason
+    ? last
+    : {state:"missing", reason:"window was not found within 10 s"};
+}
+
+function reportWindowCheck(observation) {
+  if (observation.permission) {
+    windowProbe = false;
+    if (!permissionReported) {
+      console.error(observation.message);
+      permissionReported = true;
+    }
+    return true;
+  }
+  return false;
+}
+
 async function sample(scenario, processes) {
   console.error(scenario, "load (1/5/15 min)", windows ? "unavailable" : loadavg());
   const before = processes.map(p => p && snapshot(p.pid));
@@ -124,29 +152,41 @@ async function run(archived) {
     if (desktop) {
       const launch = performance.now();
       app = spawn(client,[],options);
-      let shown = false, windowError;
-      const deadline = launch + 10000;
-      while (performance.now() < deadline && !shown) {
-        try { shown = visible(app.pid); }
-        catch (error) { windowError = error; }
-        if (!shown && performance.now() < deadline) await pause(30);
+      let shown = false;
+      if (windowProbe) {
+        const observation = await waitForWindow(app.pid, launch + 10000);
+        shown = observation.state === "shown";
+        if (!shown) {
+          if (!reportWindowCheck(observation))
+            console.error(windowFailure(label + ".client.window_ms", "shown", observation));
+        }
       }
-      if (!shown && windowError)
-        console.error(label + ".client.window_ms error:", windowError.message);
       record(label+".client.window_ms",shown ? Math.ceil(performance.now()-launch) : undefined);
       input = createInterface({input:process.stdin,output:process.stderr});
       input.on("SIGINT", () => abort.abort());
     } else record(label+".client.window_ms");
-    async function measure(name, instruction) {
+    async function measure(name, instruction, expected = "shown") {
       if (app) {
         await input.question(instruction+" Press Enter, then return to the requested state within 2 s. ",{signal:abort.signal});
         await pause(2000);
+        if (windowProbe) {
+          const observation = windowState(app.pid);
+          const failure = windowFailure(name + ".client", expected, observation);
+          if (failure && !reportWindowCheck(observation)) {
+            console.error(failure);
+            await sample(name,[server]);
+            return;
+          }
+        }
+      } else {
+        await sample(name,[server]);
+        return;
       }
       await sample(name,[server,app]);
     }
     await measure(label,"Leave the Client idle.");
     if (archived) return;
-    if (app) await measure("minimized","Minimize the Client.");
+    if (app) await measure("minimized","Minimize the Client.","minimized");
     else await sample("minimized",[]);
     command(probe,"turn");
     if (app) {
@@ -168,8 +208,11 @@ async function run(archived) {
 }
 
 console.error(platform);
+console.error(`CPU resolution: ${cpuStepMs} ms`);
 record("daemon.bytes",statSync(daemon).size);
 record("client.bytes",statSync(client).size);
+if (windows) console.error("Warming PowerShell");
+warmup();
 await run(false);
 await run(true);
 console.table(rows);

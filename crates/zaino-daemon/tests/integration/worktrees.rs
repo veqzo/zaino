@@ -3127,11 +3127,49 @@ async fn wait_for_missing(ws: &mut WsClient, missing: bool) -> anyhow::Result<()
     .map_err(|_| anyhow::anyhow!("missing = {missing} did not appear"))?
 }
 
-#[tokio::test]
 #[expect(
     clippy::disallowed_methods,
     reason = "Integration test renames the Workspace folder"
 )]
+#[cfg_attr(
+    not(windows),
+    expect(
+        clippy::unused_async,
+        reason = "Windows retries asynchronously with tokio::time::sleep"
+    )
+)]
+async fn rename_dir_for_test(from: &Path, to: &Path) -> anyhow::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        // On Windows, head_watcher polls Git on a short timer in this test, and
+        // Windows refuses to rename a directory while a child git.exe uses it as CWD
+        // (os error 32) or a transient handle denies access (os error 5).
+        let mut remaining = Duration::from_secs(2);
+        let mut delay = Duration::from_millis(25);
+        loop {
+            match std::fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(5 | 32 | 33))
+                        && !remaining.is_zero() =>
+                {
+                    let wait = delay.min(remaining);
+                    tokio::time::sleep(wait).await;
+                    remaining = remaining.saturating_sub(wait);
+                    delay = (delay * 2).min(Duration::from_millis(100));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_renamed_folder_is_missing_until_it_is_back() -> anyhow::Result<()> {
     let harness = SessionTestHarness::start_with_head_intervals(
         Duration::from_millis(150),
@@ -3168,7 +3206,7 @@ async fn a_renamed_folder_is_missing_until_it_is_back() -> anyhow::Result<()> {
     let mut ws = harness.connect().await?;
     initialize_v3(&mut ws, 1).await?;
 
-    std::fs::rename(&repo, &moved)?;
+    rename_dir_for_test(&repo, &moved).await?;
     wait_for_missing(&mut ws, true).await?;
 
     let refused = send_rpc(&mut ws, 4, "session.create", Some(create.clone())).await?;
@@ -3184,21 +3222,21 @@ async fn a_renamed_folder_is_missing_until_it_is_back() -> anyhow::Result<()> {
     assert_eq!(std::fs::read(&registry)?, registered, "nothing changes");
     assert!(!repo.exists());
 
-    std::fs::rename(&moved, &repo)?;
+    rename_dir_for_test(&moved, &repo).await?;
     wait_for_missing(&mut ws, false).await?;
 
     // A new Client learns the state at once.
     ws.close(None).await?;
     while ws.next().await.is_some() {}
-    std::fs::rename(&repo, &moved)?;
+    rename_dir_for_test(&repo, &moved).await?;
     let mut ws = harness.connect().await?;
     initialize_v3(&mut ws, 1).await?;
     tokio::time::timeout(Duration::from_secs(1), wait_for_missing(&mut ws, true)).await??;
-    std::fs::rename(&moved, &repo)?;
+    rename_dir_for_test(&moved, &repo).await?;
     wait_for_missing(&mut ws, false).await?;
 
     // Another repository at the same path is not the registered one.
-    std::fs::rename(&repo, &moved)?;
+    rename_dir_for_test(&repo, &moved).await?;
     init_git_repo(&repo)?;
     std::fs::remove_dir_all(repo.join(".git"))?;
     let elsewhere = root.join("elsewhere.git");

@@ -453,7 +453,11 @@ mod tests {
                 error: None,
             },
         };
-        let path = dir.path().join("sessions/sess-1/events.jsonl");
+        let path = dir
+            .path()
+            .join("sessions")
+            .join("sess-1")
+            .join("events.jsonl");
         let line = format!("{}\n", serde_json::to_string(&envelope)?);
         store.open_log("sess-1")?.append(line.as_bytes())?;
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
@@ -510,7 +514,7 @@ mod tests {
             applied_policies: Vec::new(),
         };
         store.save_meta(&meta)?;
-        let path = dir.path().join("sessions/sess-1/meta.json");
+        let path = dir.path().join("sessions").join("sess-1").join("meta.json");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -592,8 +596,11 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = SessionDiskStore::new(dir.path());
         write_meta(dir.path(), "sess-1")?;
-        fs::write(dir.path().join("sessions/plain-file"), b"not a Session")?;
-        fs::create_dir(dir.path().join("sessions/empty-dir"))?;
+        fs::write(
+            dir.path().join("sessions").join("plain-file"),
+            b"not a Session",
+        )?;
+        fs::create_dir(dir.path().join("sessions").join("empty-dir"))?;
         let loaded = store.load_all()?;
         assert_eq!(loaded.len(), 1);
         let Some(Ok(meta)) = loaded.into_iter().next() else {
@@ -607,7 +614,7 @@ mod tests {
     fn load_reports_damaged_meta_with_its_path() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let store = SessionDiskStore::new(dir.path());
-        let session_dir = dir.path().join("sessions/sess-1");
+        let session_dir = dir.path().join("sessions").join("sess-1");
         fs::create_dir_all(&session_dir)?;
         let path = session_dir.join("meta.json");
         fs::write(&path, b"{not json")?;

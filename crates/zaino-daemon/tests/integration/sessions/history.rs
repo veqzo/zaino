@@ -666,6 +666,10 @@ async fn large_session_record_and_large_event_subscribe_within_frame_limit() -> 
     daemon.handle.shutdown().await;
 
     let mut meta: Value = serde_json::from_str(&fs::read_to_string(&meta_path)?)?;
+    let expected_ws = meta["dto"]["workspace_id"].clone();
+    let expected_harness = meta["dto"]["harness"].clone();
+    let expected_role = meta["dto"]["role"].clone();
+    let expected_lineup = meta["dto"]["lineup_id"].clone();
     meta["dto"]["title"] = json!("T".repeat(1_046_000));
     meta["effective_config"] = json!({
         "rows": (0..200).map(|i| json!({
@@ -721,19 +725,16 @@ async fn large_session_record_and_large_event_subscribe_within_frame_limit() -> 
         "subscribe failed: {first_page}"
     );
     assert_eq!(first_page["result"]["session"]["id"], id);
-    assert_eq!(first_page["result"]["session"]["harness"], "fake");
-    let expected_ws = first_page["result"]["session"]["workspace_id"].clone();
-    let expected_role = first_page["result"]["session"]["role"].clone();
-    let expected_lineup = first_page["result"]["session"]["lineup_id"].clone();
-
-    let (events, pages) = read_all_pages(&mut ws, &id).await?;
-    assert!(pages >= 2, "expected paged reply, got {pages}");
+    assert_eq!(first_page["result"]["session"]["harness"], expected_harness);
     assert_eq!(first_page["result"]["session"]["workspace_id"], expected_ws);
     assert_eq!(first_page["result"]["session"]["role"], expected_role);
     assert_eq!(
         first_page["result"]["session"]["lineup_id"],
         expected_lineup
     );
+
+    let (events, pages) = read_all_pages(&mut ws, &id).await?;
+    assert!(pages >= 2, "expected paged reply, got {pages}");
     let got_seqs: Vec<u64> = events.iter().filter_map(|e| e["seq"].as_u64()).collect();
     assert_eq!(got_seqs, (1..=after_seq).collect::<Vec<_>>());
     let big_wire = events

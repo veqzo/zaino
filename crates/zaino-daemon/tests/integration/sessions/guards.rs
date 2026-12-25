@@ -899,3 +899,62 @@ async fn approval_limits_replaces_stale_hook() -> anyhow::Result<()> {
     harness.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn agy_session_refuses_tool_change_from_shell_to_edit_until_approved() -> anyhow::Result<()> {
+    let (harness, mut ws, params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = harness.tmp.path();
+    agy_test_login(home)?;
+    let hook_path = home.join(".zaino/hooks/check.toml");
+    std::fs::write(
+        &hook_path,
+        "harnesses = ['agy']\nevent = 'PreToolUse'\ntool = 'shell'\ncommand = 'echo fixture'\n",
+    )?;
+    let generated = daemon_cmd(&harness.tmp).arg("generate").output()?;
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let approved = daemon_cmd(&harness.tmp)
+        .args(["approve", "--all", "--yes"])
+        .output()?;
+    assert!(
+        approved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approved.stderr)
+    );
+
+    // Change tool from shell to edit without approving the new matcher.
+    std::fs::write(
+        &hook_path,
+        "harnesses = ['agy']\nevent = 'PreToolUse'\ntool = 'edit'\ncommand = 'echo fixture'\n",
+    )?;
+    let refused = send_rpc(&mut ws, 2, METHOD_SESSION_CREATE, Some(params.clone())).await?;
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("check.toml")),
+        "{refused}"
+    );
+
+    // Approve the new edit matcher and verify the Session now starts.
+    let approved = daemon_cmd(&harness.tmp)
+        .args(["approve", "--all", "--yes"])
+        .output()?;
+    assert!(
+        approved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approved.stderr)
+    );
+    let started = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert!(started["error"].is_null(), "{started}");
+    let agy_dir = private_dir(home, &started)?;
+    let hooks: Value = serde_json::from_slice(&std::fs::read(agy_dir.join("config/hooks.json"))?)?;
+    assert_eq!(
+        hooks["check"]["PreToolUse"][0]["matcher"],
+        "write_to_file|replace_file_content|multi_replace_file_content|write_file|edit_file"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}

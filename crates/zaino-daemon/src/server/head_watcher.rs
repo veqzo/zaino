@@ -119,6 +119,32 @@ enum Heads {
     Timer(BTreeMap<String, Option<PathBuf>>),
 }
 
+impl Heads {
+    fn source(&self) -> HeadSource {
+        match self {
+            Self::Watch(_) => HeadSource::Watch,
+            Self::Timer(_) => HeadSource::Timer,
+        }
+    }
+}
+
+/// Builds the `HEAD` source. A watch that cannot start becomes the timer source.
+fn heads_for(source: HeadSource, sender: HeadEventSender, create: HeadWatcherFactory) -> Heads {
+    match source {
+        HeadSource::Timer => Heads::Timer(BTreeMap::new()),
+        HeadSource::Watch => match create(sender) {
+            Ok(watcher) => Heads::Watch(Watches {
+                watcher,
+                watched: BTreeMap::new(),
+            }),
+            Err(err) => {
+                tracing::warn!(%err, "cannot watch Git HEAD; using the timer source");
+                Heads::Timer(BTreeMap::new())
+            }
+        },
+    }
+}
+
 /// One timer pass. It reads the `HEAD` of each checkout and keeps no file open.
 fn read_heads(
     dirs: &mut BTreeMap<String, Option<PathBuf>>,
@@ -236,6 +262,21 @@ fn changed_heads(event: &Event) -> Vec<Option<PathBuf>> {
         .collect()
 }
 
+type HeadEventSender = mpsc::UnboundedSender<Option<PathBuf>>;
+type HeadWatcherFactory = fn(HeadEventSender) -> notify::Result<RecommendedWatcher>;
+
+fn create_watch(sender: HeadEventSender) -> notify::Result<RecommendedWatcher> {
+    notify::recommended_watcher(move |event: notify::Result<Event>| {
+        let Ok(event) = event else {
+            return;
+        };
+        for dir in changed_heads(&event) {
+            // The receiver is gone only when the Daemon stops.
+            drop(sender.send(dir));
+        }
+    })
+}
+
 pub(super) fn spawn(
     workspaces: Arc<WorkspaceManager>,
     programs: ProgramTable,
@@ -243,34 +284,29 @@ pub(super) fn spawn(
     shutdown: CancellationToken,
     source: HeadSource,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_with(
+        workspaces,
+        programs,
+        notifications,
+        shutdown,
+        source,
+        create_watch,
+    )
+}
+
+fn spawn_with(
+    workspaces: Arc<WorkspaceManager>,
+    programs: ProgramTable,
+    notifications: Notifier,
+    shutdown: CancellationToken,
+    source: HeadSource,
+    create: HeadWatcherFactory,
+) -> tokio::task::JoinHandle<()> {
     // Subscribe here, so no change between this call and the task gets lost.
     let mut registry = workspaces.subscribe_changes();
     let mut clients = notifications.clients();
     let (sender, mut heads_changed) = mpsc::unbounded_channel();
-    let heads = match source {
-        HeadSource::Watch => {
-            notify::recommended_watcher(move |event: notify::Result<Event>| {
-                let Ok(event) = event else {
-                    return;
-                };
-                for dir in changed_heads(&event) {
-                    // The receiver is gone only when the Daemon stops.
-                    drop(sender.send(dir));
-                }
-            })
-            .inspect_err(|err| {
-                tracing::warn!(%err, "cannot watch Git HEAD; branch names can be old");
-            })
-            .ok()
-            .map(|watcher| {
-                Heads::Watch(Watches {
-                    watcher,
-                    watched: BTreeMap::new(),
-                })
-            })
-        }
-        HeadSource::Timer => Some(Heads::Timer(BTreeMap::new())),
-    };
+    let heads = heads_for(source, sender, create);
     tokio::spawn(async move {
         let mut heads = heads;
         let mut seen = BTreeMap::new();
@@ -284,7 +320,7 @@ pub(super) fn spawn(
                     }
                     notifications.lists_changed();
                     // The timer picks up a new checkout with its next pass.
-                    if let Some(Heads::Timer(dirs)) = &mut heads {
+                    if let Heads::Timer(dirs) = &mut heads {
                         dirs.retain(|_, dir| dir.is_some());
                         continue;
                     }
@@ -292,8 +328,8 @@ pub(super) fn spawn(
                 }
                 Ok(()) = clients.changed() => {
                     // The first tick of a new timer serves a new Client at once.
-                    timer = timer_for(*clients.borrow_and_update(), source);
-                    if let Some(Heads::Timer(dirs)) = &mut heads {
+                    timer = timer_for(*clients.borrow_and_update(), heads.source());
+                    if let Heads::Timer(dirs) = &mut heads {
                         dirs.retain(|_, dir| dir.is_some());
                     }
                     continue;
@@ -301,7 +337,7 @@ pub(super) fn spawn(
                 () = tick(&mut timer) => Wake::Tick,
                 Some(dir) = heads_changed.recv() => Wake::Head(dir),
             };
-            let mut current = heads.take();
+            let mut current = std::mem::replace(&mut heads, Heads::Timer(BTreeMap::new()));
             let mut stamps = std::mem::take(&mut seen);
             let workspaces = Arc::clone(&workspaces);
             let programs = programs.clone();
@@ -314,10 +350,10 @@ pub(super) fn spawn(
                     Wake::Head(_) => Vec::new(),
                 };
                 match (&mut current, wake) {
-                    (Some(Heads::Watch(watches)), Wake::Head(dir)) => {
+                    (Heads::Watch(watches), Wake::Head(dir)) => {
                         watches.head_changed(&workspaces, &programs, dir.as_deref());
                     }
-                    (Some(Heads::Watch(watches)), wake) => {
+                    (Heads::Watch(watches), wake) => {
                         for id in &replaced {
                             watches.unwatch(id);
                         }
@@ -326,18 +362,22 @@ pub(super) fn spawn(
                             watches.sync(&workspaces, &programs);
                         }
                     }
-                    (Some(Heads::Timer(dirs)), _) => {
+                    (Heads::Timer(dirs), _) => {
                         dirs.retain(|id, _| !replaced.contains(id));
                         read_heads(dirs, &workspaces, &programs);
                     }
-                    (None, _) => {}
                 }
                 (current, stamps)
             })
             .await;
             match done {
-                Ok((current, stamps)) => (heads, seen) = (current, stamps),
-                Err(err) => tracing::warn!(%err, "Git HEAD watcher task failed"),
+                Ok((current, stamps)) => {
+                    heads = current;
+                    seen = stamps;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "Git HEAD watcher task failed; using the timer source");
+                }
             }
         }
     })
@@ -345,15 +385,87 @@ pub(super) fn spawn(
 
 #[cfg(test)]
 mod tests {
-    use notify::event::Flag;
-    use notify::{Event, EventKind};
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
 
-    use super::changed_heads;
+    use notify::event::Flag;
+    use notify::{Event, EventKind, RecommendedWatcher};
+    use tokio_util::sync::CancellationToken;
+
+    use super::{HeadEventSender, HeadSource, changed_heads, spawn_with};
+    use crate::notify::Notifier;
+    use crate::programs::ProgramTable;
+    use crate::workspace::WorkspaceManager;
+
+    fn failing_watcher(_sender: HeadEventSender) -> notify::Result<RecommendedWatcher> {
+        Err(notify::Error::generic("no inotify instances available"))
+    }
+
+    fn git(repo: &Path, args: &[&str]) -> anyhow::Result<()> {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .status()?;
+        anyhow::ensure!(status.success(), "git {args:?} failed");
+        Ok(())
+    }
 
     #[test]
     fn a_queue_overflow_reads_all_checkouts_again() {
         let overflow = Event::new(EventKind::Other).set_flag(Flag::Rescan);
         assert_eq!(changed_heads(&overflow), [None]);
         assert_eq!(changed_heads(&Event::new(EventKind::Other)).len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_head_watcher_uses_the_timer_for_a_connected_client_only() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo)?;
+        git(&repo, &["init", "--quiet"])?;
+        git(&repo, &["symbolic-ref", "HEAD", "refs/heads/first"])?;
+
+        let programs = ProgramTable::default();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir(&data_dir)?;
+        let workspaces = Arc::new(WorkspaceManager::load_or_new(&data_dir)?);
+        let workspace = workspaces.add(&programs, &repo.to_string_lossy(), None)?;
+
+        let notifications = Notifier::default();
+        let shutdown = CancellationToken::new();
+        let task = spawn_with(
+            Arc::clone(&workspaces),
+            programs,
+            notifications.clone(),
+            shutdown.clone(),
+            HeadSource::Watch,
+            failing_watcher,
+        );
+
+        git(&repo, &["symbolic-ref", "HEAD", "refs/heads/second"])?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            workspaces.get(&workspace.id)?.branch.as_deref(),
+            Some("first"),
+            "no timer without a Client"
+        );
+
+        let _client = notifications.connected_client();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if workspaces.get(&workspace.id)?.branch.as_deref() == Some("second") {
+                    break anyhow::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await??;
+
+        shutdown.cancel();
+        task.await?;
+        Ok(())
     }
 }

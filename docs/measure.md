@@ -54,8 +54,10 @@ the table. The JSON object is keyed by the platform key, for example
 `linux-x64-headless`, `win32-x64-desktop` or `darwin-arm64-desktop`, also when a
 window value is not measured. Record OS, architecture, display Hz, load and
 commit separately. Review values before adding them to scripts/budgets.json.
-Never raise an existing limit. Over-budget values return exit code 1. Missing
-counters and missing budgets cannot pass. Compare only like platforms.
+Raise an existing limit only when a wanted change needs the space. State the old
+value, the new value and the reason in the commit message. Over-budget values
+return exit code 1. Missing counters and missing budgets cannot pass. Compare
+only like platforms.
 
 Run `node --test scripts/measure.test.mjs` for the script's unit tests.
 

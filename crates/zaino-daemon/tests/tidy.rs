@@ -1054,3 +1054,193 @@ fn orchestration_caller_uses_constant_time_comparison() -> anyhow::Result<()> {
     assert!(caller.contains(".ct_eq("));
     Ok(())
 }
+
+// Files under `crates/zaino/src/ui/views/` must not depend on `ui/shell` or
+// `ZainoShell`. Each entry is a file that still does; delete the entry when the file
+// stops referencing the shell, so the list only shrinks.
+// `crates/zaino/src/ui/sidebar.rs:35` stays a known exception until #314 (outside views/).
+const VIEW_SHELL_ALLOWLIST: [&str; 2] = [
+    "zaino/src/ui/views/settings.rs",
+    "zaino/src/ui/views/skill_packages.rs",
+];
+
+#[derive(Default)]
+struct ViewShellPaths {
+    violations: Vec<String>,
+}
+
+impl ViewShellPaths {
+    fn check(&mut self, segments: &[String]) {
+        let forbidden = segments.iter().any(|segment| segment == "ZainoShell")
+            || segments.iter().enumerate().any(|(index, segment)| {
+                segment == "shell"
+                    && segments[..index]
+                        .last()
+                        .is_some_and(|part| part == "ui" || part == "super")
+            });
+        if forbidden {
+            self.violations.push(segments.join("::"));
+        }
+    }
+
+    fn check_import(&mut self, tree: &syn::UseTree, segments: &mut Vec<String>) {
+        match tree {
+            syn::UseTree::Path(path) => {
+                segments.push(path.ident.to_string());
+                self.check_import(&path.tree, segments);
+                segments.pop();
+            }
+            syn::UseTree::Group(group) => {
+                for item in &group.items {
+                    self.check_import(item, segments);
+                }
+            }
+            leaf => {
+                let name = match leaf {
+                    syn::UseTree::Name(name) => name.ident.to_string(),
+                    syn::UseTree::Rename(rename) => rename.ident.to_string(),
+                    syn::UseTree::Glob(_) => "*".to_owned(),
+                    _ => unreachable!("path and group handled above"),
+                };
+                let adds_segment = name != "self";
+                if adds_segment {
+                    segments.push(name);
+                }
+                self.check(segments);
+                if adds_segment {
+                    segments.pop();
+                }
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for ViewShellPaths {
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        self.check_import(&item.tree, &mut Vec::new());
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        self.check(&path_segments(path));
+        visit::visit_path(self, path);
+    }
+}
+
+fn view_shell_references(src: &str) -> syn::Result<Vec<String>> {
+    let mut check = ViewShellPaths::default();
+    check.visit_file(&syn::parse_file(src)?);
+    Ok(check.violations)
+}
+
+fn check_views_for_shell(
+    files: &[(&str, &str)],
+    allowlist: &[&str],
+) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let mut stale = allowlist
+        .iter()
+        .map(|allowed| (*allowed).to_owned())
+        .collect::<Vec<_>>();
+    let mut violations = Vec::new();
+    for (path, src) in files {
+        let found = view_shell_references(src).with_context(|| format!("parse {path}"))?;
+        if found.is_empty() {
+            continue;
+        }
+        if let Some(position) = stale.iter().position(|allowed| allowed == path) {
+            stale.remove(position);
+        } else {
+            violations.extend(found.into_iter().map(|found| format!("{path}: {found}")));
+        }
+    }
+    Ok((violations, stale))
+}
+
+#[test]
+fn views_do_not_reference_shell() -> anyhow::Result<()> {
+    let crates_dir = workspace_root().join("crates");
+    let mut paths = Vec::new();
+    collect_rs_files(&crates_dir.join("zaino/src/ui/views"), &mut paths).expect("walk views");
+    paths.sort();
+    let mut files = Vec::new();
+    for path in paths {
+        let relative = path
+            .strip_prefix(&crates_dir)
+            .context("view under crates/")?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let src = fs::read_to_string(&path).expect("read view source");
+        files.push((relative, src));
+    }
+    let borrowed = files
+        .iter()
+        .map(|(path, src)| (path.as_str(), src.as_str()))
+        .collect::<Vec<_>>();
+    let (violations, stale) = check_views_for_shell(&borrowed, &VIEW_SHELL_ALLOWLIST)?;
+    assert!(
+        stale.is_empty(),
+        "remove stale view shell allowlist entries: {stale:?}"
+    );
+    assert!(
+        violations.is_empty(),
+        "views must not reference ui::shell or ZainoShell:\n{}",
+        violations.join("\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn views_shell_guard_catches_paths_imports_reexports_and_stale_allowlist() -> anyhow::Result<()> {
+    let cases = [
+        (
+            "crate::ui::shell import",
+            "use crate::ui::shell::SkillPackagesPage;",
+        ),
+        (
+            "super::...::shell import",
+            "use super::super::shell::daemons::Connections;",
+        ),
+        (
+            "grouped import",
+            "use crate::ui::{components::icon, shell};",
+        ),
+        ("re-export import", "use crate::ui::ZainoShell;"),
+        (
+            "path reference",
+            "fn render(connections: crate::ui::shell::daemons::Connections) {}",
+        ),
+    ];
+    for (label, src) in cases {
+        let (violations, stale) =
+            check_views_for_shell(&[("zaino/src/ui/views/new.rs", src)], &[])?;
+        assert!(!violations.is_empty(), "{label} must be caught: {src}");
+        assert!(stale.is_empty(), "{label}: no allowlist entries");
+    }
+
+    let unrelated = "use crate::ui::sidebar::Sidebar;\nuse crate::ui::components::icon;";
+    let (violations, stale) =
+        check_views_for_shell(&[("zaino/src/ui/views/new.rs", unrelated)], &[])?;
+    assert!(
+        violations.is_empty(),
+        "unrelated import flagged: {violations:?}"
+    );
+    assert_eq!(stale, Vec::<String>::new());
+
+    let allowed = "use crate::ui::shell::daemons::Connections;";
+    let (violations, stale) = check_views_for_shell(
+        &[("zaino/src/ui/views/settings.rs", allowed)],
+        &["zaino/src/ui/views/settings.rs"],
+    )?;
+    assert!(
+        violations.is_empty(),
+        "allowlisted file flagged: {violations:?}"
+    );
+    assert!(stale.is_empty(), "used allowlist entry reported stale");
+
+    let (violations, stale) = check_views_for_shell(
+        &[("zaino/src/ui/views/new.rs", "fn render() {}")],
+        &["zaino/src/ui/views/settings.rs"],
+    )?;
+    assert_eq!(violations, Vec::<String>::new());
+    assert_eq!(stale, ["zaino/src/ui/views/settings.rs"]);
+    Ok(())
+}

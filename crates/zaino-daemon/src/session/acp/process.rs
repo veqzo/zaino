@@ -150,6 +150,198 @@ fn reap(child: &mut Child, _state: &StdMutex<AcpProcessState>) -> std::io::Resul
     child.wait()
 }
 
+fn respond_to_request(
+    request: AcpRequest,
+    reader_pending: &SharedPendingResponses,
+    in_tx: &mpsc::UnboundedSender<AcpIncoming>,
+) {
+    let AcpRequest {
+        method,
+        params,
+        reply,
+    } = request;
+    if method == "session/request_permission" {
+        if let Err(detail) = validate_permission_request(&params) {
+            tracing::debug!(
+                method = %method,
+                detail,
+                "rejecting invalid ACP request"
+            );
+            if let Err(err) = reply.error(-32602, "Invalid params") {
+                tracing::debug!(?err, "failed to reject invalid ACP request");
+            }
+        } else {
+            let in_turn = reader_pending
+                .lock()
+                .is_ok_and(|pending| pending.any_method("session/prompt"));
+            let message = AcpIncoming::PermissionRequest {
+                reply,
+                params,
+                in_turn,
+            };
+            if let Err(err) = in_tx.send(message)
+                && let AcpIncoming::PermissionRequest { reply, .. } = err.0
+                && let Err(err) = reply.error(-32603, "Internal error")
+            {
+                tracing::debug!(?err, "failed to answer undelivered ACP request");
+            }
+        }
+    } else {
+        tracing::debug!(method = %method, "rejecting unknown ACP request");
+        if let Err(err) = reply.error(-32601, "Method not found") {
+            tracing::debug!(?err, "failed to reject unknown ACP request");
+        }
+    }
+}
+fn forward_notification(
+    notification: AcpNotification,
+    harness: Option<Harness>,
+    reader_pending: &SharedPendingResponses,
+    in_tx: &mpsc::UnboundedSender<AcpIncoming>,
+) {
+    let AcpNotification { method, mut params } = notification;
+    if method == "session/update" {
+        // The Daemon already replays history from its event log. Bound
+        // ACP replay by the response on this same ordered stdout stream.
+        if matches!(
+            params["update"]["sessionUpdate"].as_str(),
+            Some(
+                "user_message_chunk"
+                    | "agent_message_chunk"
+                    | "agent_thought_chunk"
+                    | "tool_call"
+                    | "tool_call_update"
+                    | "plan"
+            )
+        ) && reader_pending
+            .lock()
+            .is_ok_and(|pending| pending.any_method("session/load"))
+        {
+            return;
+        }
+        if let Some(harness) = harness
+            && let Some(update) = params.get_mut("update")
+        {
+            harness.normalize_acp_update(update);
+        }
+        drop(in_tx.send(AcpIncoming::Update(params)));
+    } else {
+        tracing::debug!(method = %method, "ignoring unknown ACP notification");
+    }
+}
+fn resolve_response(
+    response: AcpResponse,
+    harness: Option<Harness>,
+    reader_pending: &SharedPendingResponses,
+    in_tx: &mpsc::UnboundedSender<AcpIncoming>,
+    secrets: Option<&zaino_config::SecretMap>,
+    launch: &zaino_config::SecretMap,
+) {
+    let AcpResponse { id, payload } = response;
+    if let Some(resp_id) = id
+        && let Ok(mut guard) = reader_pending.lock()
+        && let PendingResponses::Open(requests) = &mut *guard
+        && let Some(PendingResponse {
+            reply, selection, ..
+        }) = requests.remove(&resp_id)
+    {
+        if let Some(err_obj) = payload.get("error") {
+            let code = err_obj
+                .get("code")
+                .and_then(Value::as_i64)
+                .unwrap_or(-32603);
+            let message = public_error_message(
+                err_obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ACP error"),
+                &err_obj["data"],
+                secrets,
+                launch,
+            );
+            let message = harness
+                .and_then(|harness| harness.auth_error_message(code, &message))
+                .map_or(message, str::to_owned);
+            let limit = harness
+                .and_then(|harness| harness.limit_signal(code, &err_obj["data"]))
+                .map(Box::new);
+            drop(reply.send(Err(RejectedRequest {
+                code,
+                message,
+                limit,
+            })));
+        } else {
+            send_result(&payload, selection, reply, in_tx);
+        }
+    }
+}
+fn send_result(
+    payload: &Value,
+    selection: Option<SelectionChange>,
+    reply: oneshot::Sender<Result<Value, RejectedRequest>>,
+    in_tx: &mpsc::UnboundedSender<AcpIncoming>,
+) {
+    let result = payload.get("result").cloned().unwrap_or(Value::Null);
+    if let Some(mut selection) = selection {
+        if let SelectionUpdate::ConfigOptions(options) = &mut selection.update {
+            *options = result["configOptions"].clone();
+            if !options.is_array() {
+                drop(reply.send(Err(RejectedRequest {
+                    code: -32603,
+                    message: "missing ACP configOptions".into(),
+                    limit: None,
+                })));
+                return;
+            }
+        }
+        drop(in_tx.send(AcpIncoming::SelectionChanged(selection)));
+    }
+    drop(reply.send(Ok(result)));
+}
+enum InputLine {
+    Text(String),
+    Skip,
+    Stop,
+}
+fn classify_line(
+    event: lines::Line,
+    reader_pending: &SharedPendingResponses,
+    reply_outbound: &mpsc::UnboundedSender<String>,
+) -> InputLine {
+    match event {
+        lines::Line::Text(line) => InputLine::Text(line),
+        lines::Line::InvalidUtf8 { bytes } => {
+            tracing::warn!(bytes, "skipping invalid UTF-8 line from ACP agent");
+            InputLine::Skip
+        }
+        lines::Line::TooLong { frame, bytes } => {
+            if settle_oversized_line(frame, bytes, reader_pending, reply_outbound) {
+                InputLine::Stop
+            } else {
+                InputLine::Skip
+            }
+        }
+    }
+}
+fn decode_frame(
+    line: &str,
+    input_limit: Option<usize>,
+    reply_outbound: &mpsc::UnboundedSender<String>,
+) -> Option<AcpFrame> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+        tracing::debug!("ignoring non-JSON line from ACP agent");
+        return None;
+    };
+    let Some(frame) = parse_frame(msg, input_limit, reply_outbound) else {
+        tracing::debug!("ignoring non-object JSON-RPC message from ACP agent");
+        return None;
+    };
+    Some(frame)
+}
 impl AcpClient {
     /// Spawns the ACP subprocess described by `spec` in `cwd` and starts its stdio pumps.
     pub(crate) fn spawn(
@@ -250,164 +442,29 @@ impl AcpClient {
         tokio::spawn(async move {
             let mut lines = lines::Lines::new(BufReader::new(stdout));
             while let Ok(Some(event)) = lines.next_event().await {
-                let line = match event {
-                    lines::Line::Text(line) => line,
-                    lines::Line::InvalidUtf8 { bytes } => {
-                        tracing::warn!(bytes, "skipping invalid UTF-8 line from ACP agent");
-                        continue;
-                    }
-                    lines::Line::TooLong { frame, bytes } => {
-                        if settle_oversized_line(frame, bytes, &reader_pending, &reply_outbound) {
-                            break;
-                        }
-                        continue;
-                    }
+                let line = match classify_line(event, &reader_pending, &reply_outbound) {
+                    InputLine::Text(line) => line,
+                    InputLine::Skip => continue,
+                    InputLine::Stop => break,
                 };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                    tracing::debug!("ignoring non-JSON line from ACP agent");
+                let Some(frame) = decode_frame(&line, input_limit, &reply_outbound) else {
                     continue;
                 };
-                let Some(frame) = parse_frame(msg, input_limit, &reply_outbound) else {
-                    tracing::debug!("ignoring non-object JSON-RPC message from ACP agent");
-                    continue;
-                };
-
                 match frame {
                     AcpFrame::Request(request) => {
-                        let AcpRequest {
-                            method,
-                            params,
-                            reply,
-                        } = request;
-                        if method == "session/request_permission" {
-                            if let Err(detail) = validate_permission_request(&params) {
-                                tracing::debug!(
-                                    method = %method,
-                                    detail,
-                                    "rejecting invalid ACP request"
-                                );
-                                if let Err(err) = reply.error(-32602, "Invalid params") {
-                                    tracing::debug!(?err, "failed to reject invalid ACP request");
-                                }
-                            } else {
-                                let in_turn = reader_pending
-                                    .lock()
-                                    .is_ok_and(|pending| pending.any_method("session/prompt"));
-                                let message = AcpIncoming::PermissionRequest {
-                                    reply,
-                                    params,
-                                    in_turn,
-                                };
-                                if let Err(err) = in_tx.send(message)
-                                    && let AcpIncoming::PermissionRequest { reply, .. } = err.0
-                                    && let Err(err) = reply.error(-32603, "Internal error")
-                                {
-                                    tracing::debug!(
-                                        ?err,
-                                        "failed to answer undelivered ACP request"
-                                    );
-                                }
-                            }
-                        } else {
-                            tracing::debug!(method = %method, "rejecting unknown ACP request");
-                            if let Err(err) = reply.error(-32601, "Method not found") {
-                                tracing::debug!(?err, "failed to reject unknown ACP request");
-                            }
-                        }
+                        respond_to_request(request, &reader_pending, &in_tx);
                     }
                     AcpFrame::Notification(notification) => {
-                        let AcpNotification { method, mut params } = notification;
-                        if method == "session/update" {
-                            // The Daemon already replays history from its event log. Bound
-                            // ACP replay by the response on this same ordered stdout stream.
-                            if matches!(
-                                params["update"]["sessionUpdate"].as_str(),
-                                Some(
-                                    "user_message_chunk"
-                                        | "agent_message_chunk"
-                                        | "agent_thought_chunk"
-                                        | "tool_call"
-                                        | "tool_call_update"
-                                        | "plan"
-                                )
-                            ) && reader_pending
-                                .lock()
-                                .is_ok_and(|pending| pending.any_method("session/load"))
-                            {
-                                continue;
-                            }
-                            if let Some(harness) = harness
-                                && let Some(update) = params.get_mut("update")
-                            {
-                                harness.normalize_acp_update(update);
-                            }
-                            drop(in_tx.send(AcpIncoming::Update(params)));
-                        } else {
-                            tracing::debug!(method = %method, "ignoring unknown ACP notification");
-                        }
+                        forward_notification(notification, harness, &reader_pending, &in_tx);
                     }
-                    AcpFrame::Response(response) => {
-                        let AcpResponse { id, payload } = response;
-                        if let Some(resp_id) = id
-                            && let Ok(mut guard) = reader_pending.lock()
-                            && let PendingResponses::Open(requests) = &mut *guard
-                            && let Some(PendingResponse {
-                                reply, selection, ..
-                            }) = requests.remove(&resp_id)
-                        {
-                            if let Some(err_obj) = payload.get("error") {
-                                let code = err_obj
-                                    .get("code")
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(-32603);
-                                let message = public_error_message(
-                                    err_obj
-                                        .get("message")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("ACP error"),
-                                    &err_obj["data"],
-                                    secrets.as_ref(),
-                                    &launch,
-                                );
-                                let message = harness
-                                    .and_then(|harness| harness.auth_error_message(code, &message))
-                                    .map_or(message, str::to_owned);
-                                let limit = harness
-                                    .and_then(|harness| {
-                                        harness.limit_signal(code, &err_obj["data"])
-                                    })
-                                    .map(Box::new);
-                                drop(reply.send(Err(RejectedRequest {
-                                    code,
-                                    message,
-                                    limit,
-                                })));
-                            } else {
-                                let result = payload.get("result").cloned().unwrap_or(Value::Null);
-                                if let Some(mut selection) = selection {
-                                    if let SelectionUpdate::ConfigOptions(options) =
-                                        &mut selection.update
-                                    {
-                                        *options = result["configOptions"].clone();
-                                        if !options.is_array() {
-                                            drop(reply.send(Err(RejectedRequest {
-                                                code: -32603,
-                                                message: "missing ACP configOptions".into(),
-                                                limit: None,
-                                            })));
-                                            continue;
-                                        }
-                                    }
-                                    drop(in_tx.send(AcpIncoming::SelectionChanged(selection)));
-                                }
-                                drop(reply.send(Ok(result)));
-                            }
-                        }
-                    }
+                    AcpFrame::Response(response) => resolve_response(
+                        response,
+                        harness,
+                        &reader_pending,
+                        &in_tx,
+                        secrets.as_ref(),
+                        &launch,
+                    ),
                 }
             }
 

@@ -99,8 +99,10 @@ pub(super) fn plan_settings_json(
 
     plan_claude_hooks(ctx, &mut settings, plan, allow)?;
 
-    if let Some(resolved) = resolved_settings {
-        for (key, val) in resolved.settings_with_guards {
+    if let Some(section) =
+        resolved_settings.and_then(|mut s| s.harnesses.remove(Harness::Claude.as_str()))
+    {
+        for (key, val) in section {
             if key == "env" {
                 if let Some(env_obj) = val.as_object() {
                     let mut valid_env = Map::new();

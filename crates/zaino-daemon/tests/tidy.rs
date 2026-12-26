@@ -836,30 +836,6 @@ const STORE_FORMAT_HARNESS_NAMES: &[(&str, &str)] = &[
         "zaino-config/src/structured_store/settings.rs",
         r#"const GUARDED_SECTION: &str = "claude";"#,
     ),
-    (
-        "zaino-config/src/structured_store/settings.rs",
-        r#"#[serde(default, rename = "claude")]"#,
-    ),
-    (
-        "zaino-config/src/structured_store/settings.rs",
-        r#"#[serde(default, rename = "agy")]"#,
-    ),
-    (
-        "zaino-config/src/structured_store/settings.rs",
-        r#"#[serde(default, rename = "claude")]"#,
-    ),
-    (
-        "zaino-config/src/structured_store/settings.rs",
-        r#"#[serde(default, rename = "agy")]"#,
-    ),
-    (
-        "zaino-daemon/src/import/structured/settings.rs",
-        r#"#[serde(default, rename = "claude", skip_serializing_if = "BTreeMap::is_empty")]"#,
-    ),
-    (
-        "zaino-daemon/src/import/structured/settings.rs",
-        r#"#[serde(default, rename = "agy", skip_serializing_if = "BTreeMap::is_empty")]"#,
-    ),
 ];
 
 fn harness_name_lines(src: &str) -> impl Iterator<Item = usize> + '_ {

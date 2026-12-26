@@ -17,10 +17,8 @@ const GUARDED_SECTION: &str = "claude";
 pub struct MachineSettingsOverride {
     /// Optional Machine-specific override for `default_policy`.
     pub default_policy: Option<String>,
-    /// Native settings with separate policy and hook ownership.
-    pub settings_with_guards: BTreeMap<String, Value>,
-    /// Native settings without embedded guards.
-    pub standalone_settings: BTreeMap<String, Value>,
+    /// Native settings keyed by Harness ID.
+    pub harnesses: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
 /// Parsed `~/.zaino/settings.toml` configuration.
@@ -28,10 +26,8 @@ pub struct MachineSettingsOverride {
 pub struct StoreSettings {
     /// Active `default_policy` name (for example `"standard-dev"`).
     pub default_policy: Option<String>,
-    /// Native settings with separate policy and hook ownership.
-    pub settings_with_guards: BTreeMap<String, Value>,
-    /// Native settings without embedded guards.
-    pub standalone_settings: BTreeMap<String, Value>,
+    /// Native settings keyed by Harness ID.
+    pub harnesses: BTreeMap<String, BTreeMap<String, Value>>,
     /// Per-Machine overrides keyed by validated Machine name string.
     pub machines: BTreeMap<String, MachineSettingsOverride>,
 }
@@ -41,10 +37,8 @@ pub struct StoreSettings {
 pub struct ResolvedSettings {
     /// Resolved `default_policy` identifier, if configured.
     pub default_policy: Option<String>,
-    /// Native settings with separate policy and hook ownership.
-    pub settings_with_guards: BTreeMap<String, Value>,
-    /// Native settings without embedded guards.
-    pub standalone_settings: BTreeMap<String, Value>,
+    /// Native settings keyed by Harness ID.
+    pub harnesses: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
 impl StoreSettings {
@@ -56,52 +50,71 @@ impl StoreSettings {
             .or(self.default_policy.as_ref())
             .cloned();
 
-        let settings_with_guards = merge_settings_section(
-            &self.settings_with_guards,
-            machine_override.map(|ov| &ov.settings_with_guards),
-        );
-        let standalone_settings = merge_settings_section(
-            &self.standalone_settings,
-            machine_override.map(|ov| &ov.standalone_settings),
-        );
-
+        let mut harnesses = self.harnesses.clone();
+        if let Some(overrides) = machine_override {
+            for (id, section) in &overrides.harnesses {
+                let base = harnesses.entry(id.clone()).or_default();
+                let mut merged = std::mem::take(base).into_iter().collect();
+                merge_json_objects(&mut merged, section);
+                *base = merged.into_iter().collect();
+            }
+        }
         ResolvedSettings {
             default_policy,
-            settings_with_guards,
-            standalone_settings,
+            harnesses,
         }
     }
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawStoreSettings {
-    default_policy: Option<String>,
-    #[serde(default, rename = "claude")]
-    settings_with_guards: toml::map::Map<String, toml::Value>,
-    #[serde(default, rename = "agy")]
-    standalone_settings: toml::map::Map<String, toml::Value>,
     #[serde(default)]
     machines: BTreeMap<String, RawMachineSettingsOverride>,
+    #[serde(flatten)]
+    base: RawMachineSettingsOverride,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawMachineSettingsOverride {
     default_policy: Option<String>,
-    #[serde(default, rename = "claude")]
-    settings_with_guards: toml::map::Map<String, toml::Value>,
-    #[serde(default, rename = "agy")]
-    standalone_settings: toml::map::Map<String, toml::Value>,
+    #[serde(flatten)]
+    harnesses: BTreeMap<String, toml::Table>,
 }
 
-pub(super) fn parse_settings_toml(raw: &str) -> Result<StoreSettings, StructuredStoreError> {
-    let parsed: RawStoreSettings = toml::from_str(raw)?;
-    let default_policy = normalize_optional_policy(parsed.default_policy)?;
-    let settings_with_guards =
-        convert_guarded_section(GUARDED_SECTION, parsed.settings_with_guards)?;
-    let standalone_settings = convert_toml_table(parsed.standalone_settings)?;
+impl RawMachineSettingsOverride {
+    fn validate(
+        self,
+        ids: &[&str],
+        prefix: &str,
+    ) -> Result<MachineSettingsOverride, StructuredStoreError> {
+        let default_policy = normalize_optional_policy(self.default_policy)?;
+        let mut harnesses = BTreeMap::new();
+        for (id, table) in self.harnesses {
+            if !ids.contains(&id.as_str()) {
+                return Err(StructuredStoreError::UnknownSettingsSection(format!(
+                    "{prefix}{id}"
+                )));
+            }
+            let section = if id == GUARDED_SECTION {
+                convert_guarded_section(&format!("{prefix}{id}"), table)?
+            } else {
+                convert_toml_table(table)?
+            };
+            harnesses.insert(id, section);
+        }
+        Ok(MachineSettingsOverride {
+            default_policy,
+            harnesses,
+        })
+    }
+}
 
+pub(super) fn parse_settings_toml(
+    raw: &str,
+    ids: &[&str],
+) -> Result<StoreSettings, StructuredStoreError> {
+    let parsed: RawStoreSettings = toml::from_str(raw)?;
+    let base = parsed.base.validate(ids, "")?;
     let mut machines = BTreeMap::new();
     for (machine_key, ov) in parsed.machines {
         let validated = MachineName::new(&machine_key).map_err(|source| {
@@ -110,24 +123,16 @@ pub(super) fn parse_settings_toml(raw: &str) -> Result<StoreSettings, Structured
                 source,
             }
         })?;
-        let machine_policy = normalize_optional_policy(ov.default_policy)?;
-        let guarded_section = format!("machines.{}.{GUARDED_SECTION}", validated.as_str());
-        let guarded_override = convert_guarded_section(&guarded_section, ov.settings_with_guards)?;
-        let standalone_override = convert_toml_table(ov.standalone_settings)?;
+        let name = validated.as_str();
         machines.insert(
-            validated.as_str().to_owned(),
-            MachineSettingsOverride {
-                default_policy: machine_policy,
-                settings_with_guards: guarded_override,
-                standalone_settings: standalone_override,
-            },
+            name.to_owned(),
+            ov.validate(ids, &format!("machines.{name}."))?,
         );
     }
 
     Ok(StoreSettings {
-        default_policy,
-        settings_with_guards,
-        standalone_settings,
+        default_policy: base.default_policy,
+        harnesses: base.harnesses,
         machines,
     })
 }
@@ -212,18 +217,6 @@ fn toml_to_json(key: &str, value: toml::Value) -> Result<Value, StructuredStoreE
             Ok(Value::Object(out))
         }
     }
-}
-
-fn merge_settings_section(
-    base: &BTreeMap<String, Value>,
-    machine_override: Option<&BTreeMap<String, Value>>,
-) -> BTreeMap<String, Value> {
-    let Some(override_map) = machine_override else {
-        return base.clone();
-    };
-    let mut dst: Map<String, Value> = base.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    merge_json_objects(&mut dst, override_map);
-    dst.into_iter().collect()
 }
 
 fn merge_json_objects<'a>(

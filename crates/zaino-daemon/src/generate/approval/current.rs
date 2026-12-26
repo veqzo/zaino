@@ -244,8 +244,12 @@ fn file_ids(paths: &DaemonPaths, store_path: &str) -> FileIds {
             error.lines().next().unwrap_or_default()
         )
     };
-    let mut structured =
-        load_command_file(paths.store_root(), store_path).map_err(|error| unreadable(&error))?;
+    let mut structured = load_command_file(
+        paths.store_root(),
+        store_path,
+        &Harness::ALL.map(Harness::as_str),
+    )
+    .map_err(|error| unreadable(&error))?;
     // Role, Machine and `enabled` select what runs here, not what the Store contains.
     let unrouted = |routing: &mut RoutingFilter| {
         routing.roles = None;

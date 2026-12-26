@@ -170,8 +170,8 @@ impl DaemonPaths {
         };
 
         let store_root = match &overrides.store_dir {
-            Some(store) => StoreRoot::new(store.clone()),
-            None => StoreRoot::new(home_dir.join(".zaino")),
+            Some(store) => zaino_harness::Harness::store_root(store.clone()),
+            None => zaino_harness::Harness::store_root(home_dir.join(".zaino")),
         };
 
         let (default_config, default_data) = if overrides.home_dir.is_some() {

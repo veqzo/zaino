@@ -83,7 +83,8 @@ pub(crate) fn discover_project_items(
                     (false, true) => ProjectMcpTrust::OptedIn,
                     (false, false) => ProjectMcpTrust::Untrusted,
                 };
-                discover_mcp_json(
+                discover_project_mcp(
+                    harness,
                     &canonical_path,
                     cache,
                     prober,
@@ -452,7 +453,8 @@ enum ProjectMcpTrust {
     Untrusted,
 }
 
-fn discover_mcp_json(
+fn discover_project_mcp(
+    harness: Harness,
     path: &Path,
     cache: &mut McpSchemaCache,
     prober: &dyn McpProber,
@@ -463,13 +465,10 @@ fn discover_mcp_json(
     let Some(content) = read_optional_string(path) else {
         return;
     };
-    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&content) else {
+    let Ok(servers) = harness.parse_native_mcp(content.as_bytes()) else {
         return;
     };
-    let Some(Value::Object(servers)) = root.get("mcpServers") else {
-        return;
-    };
-    for (server_name, server_val) in servers {
+    for (server_name, server_val) in &servers {
         discovery.project_mcp.insert(server_name.clone());
         let tokens = match (trust, probe_target_from_json(server_val)) {
             (ProjectMcpTrust::Store, _) => TokenEstimate::Unknown {
@@ -651,6 +650,7 @@ pub(crate) fn discover_unmanaged_items(
     }
 
     collect_unmanaged_mcp_entries(
+        harness,
         &layout.mcp_config,
         managed_entry(manifest, &layout.mcp_config),
         cache,
@@ -675,6 +675,7 @@ pub(super) fn managed_entry<'a>(
 }
 
 fn collect_unmanaged_mcp_entries(
+    harness: Harness,
     path: &Path,
     manifest_entry: Option<&zaino_config::ManifestEntry>,
     cache: &mut McpSchemaCache,
@@ -685,15 +686,12 @@ fn collect_unmanaged_mcp_entries(
     let Some(content) = read_optional_string(path) else {
         return;
     };
-    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&content) else {
-        return;
-    };
-    let Some(Value::Object(servers)) = root.get("mcpServers") else {
+    let Ok(servers) = harness.parse_native_mcp(content.as_bytes()) else {
         return;
     };
     let managed_names: BTreeSet<&str> = manifest_entry
         .and_then(|entry| entry.owned_sub_entries.as_ref())
-        .and_then(|subs| subs.get("mcpServers"))
+        .and_then(|subs| subs.get(harness.mcp_section()))
         .map_or_default(|map| map.keys().map(String::as_str).collect());
     let whole_section_managed = manifest_entry.is_some_and(|e| !e.is_partial_json());
 
@@ -701,7 +699,7 @@ fn collect_unmanaged_mcp_entries(
         return;
     }
 
-    for (server_name, server_val) in servers {
+    for (server_name, server_val) in &servers {
         if managed_names.contains(server_name.as_str()) {
             continue;
         }

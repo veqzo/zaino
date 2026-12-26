@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use zaino_config::{
     ConditionContext, ConditionalError, Frontmatter, FrontmatterError, MarkdownDocument,
-    StoreError, StoreLoadError, StoreRoot, init_store, is_valid_var_name, load_markdown_routing,
+    StoreError, StoreLoadError, init_store, is_valid_var_name, load_markdown_routing,
     merge_conditional_body, parse_markdown_document, read_bounded, splice_markdown_body,
 };
 use zaino_harness::{
@@ -883,7 +883,7 @@ fn resolve_store_rule_target(
 ) -> Result<Option<PathBuf>, ImportError> {
     let manifest_source = manifest_source(paths, native_path)?;
     let (rules, _) = load_markdown_routing(
-        &StoreRoot::new(store_root.to_path_buf()),
+        &zaino_harness::Harness::store_root(store_root.to_path_buf()),
         MAX_STORE_FILE_BYTES,
     )?;
     let matches: Vec<_> = rules
@@ -939,7 +939,7 @@ pub(crate) fn resolve_store_skill_dir(
     let default_dir = store_root.join("skills").join(skill_name);
     let manifest_source = manifest_source(paths, native_path)?;
     let (_, skills) = load_markdown_routing(
-        &StoreRoot::new(store_root.to_path_buf()),
+        &zaino_harness::Harness::store_root(store_root.to_path_buf()),
         MAX_STORE_FILE_BYTES,
     )?;
     let matches: Vec<_> = skills

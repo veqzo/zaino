@@ -7,7 +7,9 @@ use std::{
 };
 
 use crate::import::PathClassification;
-use crate::{ClaudePaths, GenerationContext, GenerationPlan, HarnessGenerationError, agy, claude};
+use crate::{
+    GenerationContext, GenerationPlan, HarnessGenerationError, NativeOverridePaths, agy, claude,
+};
 use serde::{Deserialize, Serialize};
 use zaino_config::{Frontmatter, HookTool};
 use zaino_protocol::HarnessKind;
@@ -113,7 +115,7 @@ impl Harness {
 
     /// Returns whether a routed skill is supported by this native format.
     pub fn supports_skill(self, skill: &zaino_config::SkillEntry) -> bool {
-        (self.adapter().supports_skill)(skill)
+        self.adapter().native_skills.includes(self.as_str(), skill)
     }
 
     /// Returns whether the native MCP format supports the provided transport.
@@ -122,7 +124,7 @@ impl Harness {
     }
 
     /// Returns the native configuration root, including the machine override.
-    pub fn native_root(self, home: &Path, paths: &ClaudePaths) -> PathBuf {
+    pub fn native_root(self, home: &Path, paths: &NativeOverridePaths) -> PathBuf {
         match self {
             Self::Claude => paths.root_dir.clone(),
             Self::Agy => agy::root_dir(home),
@@ -142,19 +144,6 @@ impl Harness {
         match self {
             Self::Claude => None,
             Self::Agy => agy::decode_hook_preview(command),
-        }
-    }
-
-    /// Visits commands that are embedded in native hooks or settings.
-    pub fn visit_native_guards<'a>(
-        self,
-        kind: &crate::NativeTargetKind,
-        value: &'a serde_json::Value,
-        visit: &mut dyn FnMut(crate::PlannedCommand<'a>),
-    ) {
-        match self {
-            Self::Claude => claude::visit_native_guards(kind, value, visit),
-            Self::Agy => agy::visit_native_guards(kind, value, visit),
         }
     }
 
@@ -314,7 +303,7 @@ impl fmt::Debug for AcpLaunchSpec {
     }
 }
 
-type NativePaths = fn(&Path, &ClaudePaths) -> Vec<PathBuf>;
+type NativePaths = fn(&Path, &NativeOverridePaths) -> Vec<PathBuf>;
 type RuleFrontmatter = fn(&Frontmatter, Option<&[String]>, Option<&str>, &str, &str) -> Frontmatter;
 
 pub(crate) struct Adapter {
@@ -324,9 +313,16 @@ pub(crate) struct Adapter {
         &mut crate::plan::CommandFilter<'_>,
     ) -> Result<(), HarnessGenerationError>,
     // InsideRoot claims the root, even for an unrecognized file under that root.
-    pub(crate) classify: fn(&Path, &ClaudePaths, &Path) -> PathClassification,
+    pub(crate) classify: fn(&Path, &NativeOverridePaths, &Path) -> PathClassification,
     pub(crate) cleanup_boundaries: NativePaths,
     pub(crate) partial_json_targets: NativePaths,
+    pub(crate) mcp_section: &'static str,
+    pub(crate) parse_mcp: crate::mcp::ParseMcp,
+    pub(crate) hook_section: Option<&'static str>,
+    pub(crate) parse_guards: fn(&[u8]) -> Result<serde_json::Value, serde_json::Error>,
+    pub(crate) visit_guards: crate::import::VisitGuards,
+    pub(crate) native_hooks: fn(&serde_json::Value) -> Vec<crate::NativeHook<'_>>,
+    pub(crate) passthrough_targets: fn(&NativeOverridePaths) -> Vec<PathBuf>,
     pub(crate) scan_files: NativePaths,
     pub(crate) scan_dirs: NativePaths,
     pub(crate) rule_frontmatter: RuleFrontmatter,
@@ -335,9 +331,9 @@ pub(crate) struct Adapter {
     pub(crate) import_policy_mode: Option<fn(&str) -> Option<zaino_config::PolicyMode>>,
     pub(crate) import_hook_event: fn(&str) -> Option<zaino_config::HookEvent>,
     pub(crate) root_instruction_name: &'static str,
-    pub(crate) import_layout: fn(&Path, &ClaudePaths) -> crate::import::ImportLayout,
+    pub(crate) import_layout: fn(&Path, &NativeOverridePaths) -> crate::import::ImportLayout,
     pub(crate) supports_mcp: fn(&zaino_config::McpServerConfig) -> bool,
-    pub(crate) supports_skill: fn(&zaino_config::SkillEntry) -> bool,
+    pub(crate) native_skills: zaino_config::NativeSkills,
     pub(crate) import_frontmatter: fn(Frontmatter, bool) -> Frontmatter,
     pub(crate) rtk_processor: Option<&'static str>,
     pub(crate) hook_matcher: fn(HookTool) -> Option<&'static str>,

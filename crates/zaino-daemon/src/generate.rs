@@ -93,6 +93,9 @@ pub struct GenerateReport {
 /// Errors returned while generating native Agent config files from the Store.
 #[derive(Debug, Error)]
 pub enum GenerateError {
+    /// A native command source could not be inspected for approval.
+    #[error("cannot scan native file `{0}` for command approval")]
+    InvalidNativeCommands(PathBuf),
     /// Machine-local approval state could not be opened or saved.
     #[error("cannot access command approvals at `{path}`: {source}")]
     ApprovalIo {

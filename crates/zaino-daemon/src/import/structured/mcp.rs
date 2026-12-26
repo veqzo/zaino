@@ -12,7 +12,7 @@ use super::super::markdown::read_optional_utf8;
 use super::super::{
     ImportError, ImportReport, ImportSource, OverwriteMode, SecretPrompter, write_store_file,
 };
-use super::parse_json_config;
+
 use super::sanitize_filename_stem;
 use super::secrets::{resolve_secret_string, resolve_secret_string_map};
 
@@ -76,7 +76,7 @@ pub(super) fn import_all_mcp(
     for (harness, layout) in imports {
         let path = &layout.mcp_config;
         let entries = match read_optional_utf8(path)? {
-            Some(raw) => parse_mcp_servers_json(path, &raw, *harness, prompter, report)?,
+            Some(raw) => parse_mcp_servers(path, &raw, *harness, prompter, report)?,
             None => BTreeMap::new(),
         };
         groups.push((*harness, entries));
@@ -131,7 +131,7 @@ pub(in crate::import) fn import_mcp_file(
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let raw = source.text()?;
-    let servers = parse_mcp_servers_json(source.path, raw, harness, prompter, report)?;
+    let servers = parse_mcp_servers(source.path, raw, harness, prompter, report)?;
     let mut used_stems = HashSet::new();
     for (name, mcp) in servers {
         write_single_mcp_toml(store_root, &name, mcp, harness, &mut used_stems, report)?;
@@ -157,20 +157,26 @@ fn mcp_toml_configs_equal(left: &McpTomlFile, right: &McpTomlFile) -> bool {
         && left.headers == right.headers
 }
 
-fn parse_mcp_servers_json(
+fn parse_mcp_servers(
     source_path: &Path,
     raw: &str,
     harness: Harness,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<BTreeMap<String, ImportedMcp>, ImportError> {
-    let parsed = parse_json_config(source_path, raw)?;
-    let Some(servers_obj) = parsed.get("mcpServers").and_then(Value::as_object) else {
+    if raw.trim().is_empty() {
         return Ok(BTreeMap::new());
-    };
+    }
+    let servers_obj =
+        harness
+            .parse_native_mcp(raw.as_bytes())
+            .map_err(|source| ImportError::ParseJson {
+                path: source_path.to_path_buf(),
+                source,
+            })?;
 
     let mut out = BTreeMap::new();
-    for (name, entry_val) in servers_obj {
+    for (name, entry_val) in &servers_obj {
         let Some(obj) = entry_val.as_object() else {
             continue;
         };
@@ -189,11 +195,12 @@ fn parse_single_mcp(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<Option<ImportedMcp>, ImportError> {
+    let section = harness.mcp_section();
     let explicit_type = obj.get("type").and_then(Value::as_str);
     if let Some(raw_cmd) = obj.get("command").and_then(Value::as_str) {
         let Some(command) = resolve_secret_string(
             source_path,
-            &format!("mcpServers.{name}.command"),
+            &format!("{section}.{name}.command"),
             name,
             Some("COMMAND"),
             raw_cmd,
@@ -209,7 +216,7 @@ fn parse_single_mcp(
             let mut prev_secret_flag: Option<&str> = None;
             for (idx, item) in raw_args.iter().enumerate() {
                 if let Some(arg_str) = item.as_str() {
-                    let field_path = format!("mcpServers.{name}.args[{idx}]");
+                    let field_path = format!("{section}.{name}.args[{idx}]");
                     if let Some((flag, value)) = arg_str.split_once('=')
                         && is_secret_cli_flag(flag)
                     {
@@ -262,7 +269,7 @@ fn parse_single_mcp(
 
         let env = resolve_secret_string_map(
             source_path,
-            &format!("mcpServers.{name}.env"),
+            &format!("{section}.{name}.env"),
             name,
             obj.get("env").and_then(Value::as_object),
             prompter,
@@ -283,7 +290,7 @@ fn parse_single_mcp(
     if let Some(raw_url) = obj.get("url").and_then(Value::as_str) {
         let Some(url) = resolve_secret_string(
             source_path,
-            &format!("mcpServers.{name}.url"),
+            &format!("{section}.{name}.url"),
             name,
             Some("URL"),
             raw_url,
@@ -296,7 +303,7 @@ fn parse_single_mcp(
 
         let headers = resolve_secret_string_map(
             source_path,
-            &format!("mcpServers.{name}.headers"),
+            &format!("{section}.{name}.headers"),
             name,
             obj.get("headers").and_then(Value::as_object),
             prompter,

@@ -224,7 +224,7 @@ pub fn load_markdown_store(root: &StoreRoot) -> Result<MarkdownStore, StoreLoadE
 
     let rules = load_rules(&root_path.join("rules"), None)?;
     let skills = load_skills(&root_path.join("skills"), None)?;
-    check_native_collisions(&rules, &skills)?;
+    check_native_collisions(&root.native_targets, &rules, &skills)?;
     let commands = load_markdown_dir(root_path, "commands", None)?
         .into_iter()
         .map(|entry| CommandEntry {
@@ -257,11 +257,12 @@ pub fn load_markdown_routing(
     root: &StoreRoot,
     max_bytes: u64,
 ) -> Result<(Vec<RuleEntry>, Vec<SkillEntry>), StoreLoadError> {
+    let targets = &root.native_targets;
     let root = root.as_path();
     ensure_store_root_exists(root)?;
     let rules = load_rules(&root.join("rules"), Some(max_bytes))?;
     let skills = load_skills(&root.join("skills"), Some(max_bytes))?;
-    check_native_collisions(&rules, &skills)?;
+    check_native_collisions(targets, &rules, &skills)?;
     Ok((rules, skills))
 }
 
@@ -611,11 +612,11 @@ pub(crate) fn path_to_posix(rel: &Path) -> Result<String, StoreLoadError> {
 }
 
 fn check_native_collisions(
+    targets: &[(&str, crate::NativeSkills)],
     rules: &[RuleEntry],
     skills: &[SkillEntry],
 ) -> Result<(), StoreLoadError> {
-    // Match the native collision rules for the two settings formats this Store version supports.
-    for (harness, needs_implicit_invocation) in [("claude", false), ("agy", true)] {
+    for &(harness, support) in targets {
         check_group_collisions(
             harness,
             rules
@@ -634,8 +635,7 @@ fn check_native_collisions(
             skills
                 .iter()
                 .filter(|skill| {
-                    skill.doc.routing.matches_harness(harness)
-                        && (!needs_implicit_invocation || skill.allows_implicit_invocation(harness))
+                    skill.doc.routing.matches_harness(harness) && support.includes(harness, skill)
                 })
                 .map(|skill| {
                     (

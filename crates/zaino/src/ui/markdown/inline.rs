@@ -242,22 +242,18 @@ struct LinkHoverState {
     layout: Rc<RefCell<Option<TextLayout>>>,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "renders a single SelectableText with per-span fonts, inline highlights, and clickable links"
-)]
-fn render_selectable_inline(
-    id: &str,
+struct InlineRuns {
+    text: String,
+    runs: Vec<TextRun>,
+    links: Vec<(Range<usize>, InlineLink)>,
+}
+
+fn build_inline_runs(
     spans: &[InlineSpan],
     fonts: &FontFamilies,
-    base_size: f32,
     weight: FontWeight,
     color: gpui::Hsla,
-    line_height: f32,
-    selection: &MarkdownSelection,
-    part: usize,
-    actions: &MarkdownActions,
-) -> AnyElement {
+) -> InlineRuns {
     let link_color = colors::ACCENT_TEXT.to_hsla();
     let mut text = String::new();
     let mut runs: Vec<TextRun> = Vec::with_capacity(spans.len());
@@ -323,6 +319,26 @@ fn render_selectable_inline(
             links.push((start..end, InlineLink::File(file_ref)));
         }
     }
+    InlineRuns { text, runs, links }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders a single SelectableText with per-span fonts, inline highlights, and clickable links"
+)]
+fn render_selectable_inline(
+    id: &str,
+    spans: &[InlineSpan],
+    fonts: &FontFamilies,
+    base_size: f32,
+    weight: FontWeight,
+    color: gpui::Hsla,
+    line_height: f32,
+    selection: &MarkdownSelection,
+    part: usize,
+    actions: &MarkdownActions,
+) -> AnyElement {
+    let InlineRuns { text, runs, links } = build_inline_runs(spans, fonts, weight, color);
 
     let hover_state = (!links.is_empty()).then(|| LinkHoverState {
         layout: Rc::new(RefCell::new(None::<TextLayout>)),

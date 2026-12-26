@@ -149,7 +149,6 @@ fn capture_client_views() -> anyhow::Result<()> {
         window.update(&mut app, |shell, window, cx| {
             if shell.state.route == NavRoute::Lineups {
                 shell.toast_view.update(cx, super::toast::ToastView::clear);
-                shell.usage.clear_suggestion_for_screenshot();
                 shell.lineups.settle_highlight_for_screenshot();
             }
             if shell.state.route == NavRoute::AgentConfig(AgentConfigMode::Effective) {
@@ -182,7 +181,6 @@ fn capture_client_views() -> anyhow::Result<()> {
     };
     shot("01-session", &|s, _, cx| {
         s.toast_view.update(cx, super::toast::ToastView::clear);
-        s.usage.clear_suggestion_for_screenshot();
         s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
     })?;
     for scale in [UiScale::Large, UiScale::Largest, UiScale::Normal] {
@@ -206,7 +204,7 @@ fn capture_client_views() -> anyhow::Result<()> {
             s.workspace_shell.collapsed.insert(workspace.id.clone());
         }
     })?;
-    shot("usage-pins", &|s, _, cx| {
+    shot("usage-popover", &|s, _, cx| {
         s.screenshot_close_panel(cx);
         s.workspace_shell.collapsed.clear();
         s.usage.pins_open = true;

@@ -115,6 +115,9 @@ pub(crate) struct ClientSettings {
     /// Reduce motion preference (`DESIGN.md` §5.1).
     pub reduce_motion: bool,
     pub(crate) ui_scale: UiScale,
+    /// Harnesses whose Usage values show in the Sidebar; `None` means no saved choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) usage_pins: Option<Vec<String>>,
 }
 
 impl Default for ClientSettings {
@@ -126,6 +129,7 @@ impl Default for ClientSettings {
             custom_remote_template: String::new(),
             reduce_motion: false,
             ui_scale: UiScale::Normal,
+            usage_pins: None,
         }
     }
 }
@@ -1047,6 +1051,66 @@ mod tests {
             ClientSettings::load_from_path(&path).expect("reload settings"),
             loaded
         );
+    }
+
+    #[test]
+    fn client_settings_usage_pins_keep_no_choice_apart_from_an_empty_choice() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join("client-settings.json");
+        let default = ClientSettings::default();
+        assert_eq!(default.usage_pins, None);
+        default.save_to_path(&path).expect("save defaults");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        assert!(
+            saved.get("usage_pins").is_none(),
+            "no saved choice must not write a pins value: {saved}"
+        );
+
+        let mut chosen = ClientSettings {
+            usage_pins: Some(Vec::new()),
+            ..ClientSettings::default()
+        };
+        chosen.save_to_path(&path).expect("save empty choice");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        assert_eq!(saved["usage_pins"], serde_json::json!([]));
+        let loaded = ClientSettings::load_from_path(&path).expect("reload empty choice");
+        assert_eq!(loaded.usage_pins, Some(Vec::new()));
+
+        chosen.usage_pins = Some(vec!["alpha".into(), "beta".into()]);
+        chosen.save_to_path(&path).expect("save pins");
+        let loaded = ClientSettings::load_from_path(&path).expect("reload pins");
+        assert_eq!(loaded.usage_pins, Some(vec!["alpha".into(), "beta".into()]));
+
+        std::fs::write(
+            &path,
+            r#"{"reduce_motion":true,"editor_preset":"zed","custom_local_template":"my-editor {path}"}"#,
+        )
+        .expect("write old settings");
+        let loaded = ClientSettings::load_from_path(&path).expect("load old settings");
+        assert_eq!(loaded.usage_pins, None);
+        assert!(loaded.reduce_motion);
+        assert_eq!(loaded.editor_preset, EditorPreset::Zed);
+    }
+
+    #[test]
+    fn client_settings_unknown_usage_pin_keeps_other_settings() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join("client-settings.json");
+        std::fs::write(
+            &path,
+            r#"{"usage_pins":["alpha","future-harness"],"reduce_motion":true,"editor_preset":"cursor","ui_scale":"110"}"#,
+        )
+        .expect("write settings");
+        let loaded = ClientSettings::load_from_path(&path).expect("load settings");
+        assert_eq!(
+            loaded.usage_pins,
+            Some(vec!["alpha".into(), "future-harness".into()])
+        );
+        assert!(loaded.reduce_motion);
+        assert_eq!(loaded.editor_preset, EditorPreset::Cursor);
+        assert_eq!(loaded.ui_scale, UiScale::Medium);
     }
 
     #[test]

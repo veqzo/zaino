@@ -116,6 +116,68 @@ fn local_motion_change_preserves_remote_editor(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+fn pin_change_saves_at_once_without_writing_settings_drafts(app: &mut TestAppContext) {
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap(),
+    );
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join(CLIENT_SETTINGS_FILE);
+    let client = Arc::new(crate::daemon_client::MockDaemonClient::new());
+    let page = app.update(|cx| cx.new(|cx| SettingsPage::new(rt.clone(), Some(path.clone()), cx)));
+    let wait = |app: &mut TestAppContext, ready: &dyn Fn(&mut TestAppContext) -> bool| {
+        let deadline = test_support::deadline();
+        while !ready(app) {
+            assert!(Instant::now() < deadline);
+            rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+            app.run_until_parked_with_frame();
+        }
+    };
+    wait(app, &|app| {
+        app.update(|cx| page.read(cx).client_settings_writable)
+    });
+    app.update(|cx| {
+        page.update(cx, |page, _| {
+            page.client = Some(client.clone());
+        });
+        page.update(cx, |page, _| {
+            page.model.set_machine("draft-machine");
+        });
+        page.update(cx, |page, cx| {
+            page.set_usage_pins(vec!["alpha".into()], cx);
+        });
+    });
+    wait(app, &|_| {
+        ClientSettings::load_from_path(&path)
+            .is_ok_and(|settings| settings.usage_pins == Some(vec!["alpha".into()]))
+    });
+    assert_eq!(client.settings_update_count(), 0);
+    app.update(|cx| {
+        let page = page.read(cx);
+        assert!(page.model.daemon_fields_dirty());
+        assert_eq!(page.model.machine(), "draft-machine");
+    });
+
+    // A later Settings save keeps the pins.
+    app.update(|cx| {
+        page.update(cx, |page, cx| {
+            page.model.set_reduce_motion(true);
+            page.persist_client_settings(cx);
+        });
+    });
+    wait(app, &|_| {
+        ClientSettings::load_from_path(&path)
+            .is_ok_and(|settings| settings.reduce_motion && settings.usage_pins.is_some())
+    });
+    let loaded = ClientSettings::load_from_path(&path).unwrap();
+    assert_eq!(loaded.usage_pins, Some(vec!["alpha".into()]));
+    assert!(loaded.reduce_motion);
+}
+
+#[gpui::test]
 async fn remote_rtk_actions_use_the_remote_daemon(app: &mut TestAppContext) {
     use crate::daemon_client::MockDaemonClient;
 

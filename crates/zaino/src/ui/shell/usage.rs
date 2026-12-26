@@ -1,14 +1,13 @@
-//! Sidebar, notice, and Lineups table for Daemon Usage limits.
+//! Sidebar Usage line, pins popover, and Lineups table for Daemon Usage limits.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, Div, Entity, Hsla, InteractiveElement as _, ParentElement as _, Render,
+    Context, Div, Entity, InteractiveElement as _, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div,
 };
-use std::sync::Arc;
 use zaino_protocol::{
     HarnessKind, UsageGetResult, UsageRefreshParams, UsageSnapshot, UsageStatus, UsageWindowDto,
 };
@@ -21,22 +20,32 @@ use crate::ui::KeyboardControl as _;
 use crate::ui::components::{
     Button, button as shared_button, icon, section_label as shared_section_label, surface,
 };
-use crate::ui::segmented::SlidingHighlight;
 
 use super::ZainoShell;
-use super::lineups::Lineups;
 
-pub(super) use suggestions::{UsageNotice, UsageNoticeSnapshot, notice_snapshot_from};
+pub(super) use suggestions::{QuietSuggestion, render_quiet_suggestion};
 
+pub(super) mod line;
 mod rows;
-pub(super) mod suggestions;
-use suggestions::{LastSwitch, Notice, NoticeKey, Suggestion};
+pub(crate) mod suggestions;
+pub(super) use line::UsageLineEntry;
+
+use super::lineups::Lineups;
+use suggestions::LastSwitch;
 const WARNING_PERCENT: f64 = 80.0;
 /// Fits `100%` in Figtree with tabular figures at every supported UI scale.
 const PERCENT_COLUMN_WIDTH: f32 = 36.0;
-const PERIOD_WIDTHS: [f32; 2] = [42.0; 2];
-const USAGE_BAR_DURATION: Duration = Duration::from_millis(320);
 const FILL_DURATION: Duration = Duration::from_millis(600);
+const USAGE_LINE_13: f32 = 19.5;
+const USAGE_LINE_11_5: f32 = 17.0;
+const USAGE_LINE_11: f32 = 16.5;
+const USAGE_LINE_10_5: f32 = 15.5;
+const USAGE_ROW_MIN: f32 = 46.0;
+const USAGE_LINE_HEIGHT: f32 = 16.5;
+const USAGE_LINE_GAP: f32 = 3.0;
+const USAGE_LINE_PADDING: f32 = 4.0;
+/// Puts the icons on the same left edge as the Sync and Settings rows.
+const USAGE_LINE_INSET: f32 = 12.0;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Period {
@@ -55,24 +64,10 @@ impl Period {
         }
     }
 
-    const fn label(self) -> &'static str {
-        match self {
-            Self::FiveHours => "5h",
-            Self::Week => "Week",
-        }
-    }
-
     const fn title(self) -> &'static str {
         match self {
             Self::FiveHours => "5-hour",
             Self::Week => "Weekly",
-        }
-    }
-
-    const fn index(self) -> usize {
-        match self {
-            Self::FiveHours => 0,
-            Self::Week => 1,
         }
     }
 }
@@ -133,90 +128,20 @@ enum RefreshState {
 #[derive(Default)]
 pub(super) struct UsageView {
     pub(super) observed: crate::model::shared::Shared<Option<UsageGetResult>>,
-    period: Period,
-    hidden: BTreeSet<HarnessKind>,
     pub(super) pins_open: bool,
+    pub(super) pin_selected: usize,
     task: Option<gpui::Task<()>>,
     pending: bool,
     refresh: RefreshState,
-    suggestion: Option<Suggestion>,
-    shown_notice: Option<Notice>,
-    dismissed: Vec<NoticeKey>,
     last_switch: Option<LastSwitch>,
     #[cfg(test)]
     frozen_fill: Option<f32>,
 }
 
-struct BarMotion {
-    width: Tween,
-    tint_progress: Tween,
-    from_tint: Hsla,
-    to_tint: Hsla,
-}
-
-impl BarMotion {
-    fn new(ratio: f32, tint: Hsla, reduce_motion: bool, now: Instant) -> Self {
-        Self {
-            width: Tween::settled_at(ratio, USAGE_BAR_DURATION, reduce_motion, now),
-            tint_progress: Tween::settled_at(1.0, USAGE_BAR_DURATION, reduce_motion, now),
-            from_tint: tint,
-            to_tint: tint,
-        }
-    }
-
-    fn prepare(&mut self, ratio: f32, tint: Hsla, reduce_motion: bool, now: Instant) {
-        self.width.set_reduce_motion(reduce_motion);
-        self.tint_progress.set_reduce_motion(reduce_motion);
-        self.width.retarget_at(ratio, now);
-        if self.to_tint != tint {
-            self.from_tint = self.tint_at(now);
-            self.to_tint = tint;
-            self.tint_progress = Tween::settled_at(0.0, USAGE_BAR_DURATION, reduce_motion, now);
-            self.tint_progress.retarget_at(1.0, now);
-        }
-    }
-
-    fn active_at(&self, now: Instant) -> bool {
-        self.width.active_at(now) || self.tint_progress.active_at(now)
-    }
-
-    fn width_at(&self, now: Instant) -> f32 {
-        self.width.value_at(now)
-    }
-
-    fn tint_at(&self, now: Instant) -> Hsla {
-        mix_hsla(
-            self.from_tint,
-            self.to_tint,
-            self.tint_progress.value_at(now),
-        )
-    }
-}
-
-fn mix_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
-    let t = t.clamp(0.0, 1.0);
-    Hsla {
-        h: from.h + (to.h - from.h) * t,
-        s: from.s + (to.s - from.s) * t,
-        l: from.l + (to.l - from.l) * t,
-        a: from.a + (to.a - from.a) * t,
-    }
-}
-
 impl UsageView {
-    /// The usage controls shown inside the Sidebar.
-    pub(crate) fn sidebar_controls(&self) -> (usize, BTreeSet<HarnessKind>, bool) {
-        (self.period.index(), self.hidden.clone(), self.pins_open)
-    }
-
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn freeze_fill_for_screenshot(&mut self, progress: Option<f32>) {
         self.frozen_fill = progress;
-    }
-
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-    pub(super) fn clear_suggestion_for_screenshot(&mut self) {
-        self.suggestion = None;
     }
 
     pub(super) fn lineup_selected(&mut self, active: Option<&str>) {
@@ -233,9 +158,7 @@ impl UsageView {
         self.observed
             .replace(supported.then(UsageGetResult::default));
         *self = Self {
-            period: self.period,
             observed: std::mem::take(&mut self.observed),
-            hidden: std::mem::take(&mut self.hidden),
             ..Self::default()
         };
     }
@@ -245,19 +168,10 @@ impl UsageView {
     }
 }
 
-const USAGE_LINE_13: f32 = 19.5;
-const USAGE_LINE_11_5: f32 = 17.0;
-const USAGE_LINE_11: f32 = 16.5;
-const USAGE_LINE_10_5: f32 = 15.5;
-const USAGE_ROW_MIN: f32 = 46.0;
-
-pub(super) fn sidebar_height_design(usage: &UsageView) -> f32 {
-    let visible = HarnessKind::ALL
-        .into_iter()
-        .filter(|harness| !usage.hidden.contains(harness))
-        .count();
-    let visible = u16::try_from(visible).unwrap_or(u16::MAX);
-    33.0 + 35.5 * f32::from(visible)
+pub(super) fn sidebar_height_design(entries: usize) -> f32 {
+    let rows = entries.div_ceil(2).max(1);
+    let rows = f32::from(u16::try_from(rows).unwrap_or(u16::MAX));
+    USAGE_LINE_PADDING * 2.0 + USAGE_LINE_HEIGHT * rows + USAGE_LINE_GAP * (rows - 1.0)
 }
 
 pub(super) fn table_height_design(usage: &UsageView) -> Option<f32> {
@@ -349,9 +263,10 @@ pub(super) fn table_height_design(usage: &UsageView) -> Option<f32> {
 #[derive(Clone, PartialEq)]
 pub(super) struct UsageSidebarSnapshot {
     observed: Arc<Option<UsageGetResult>>,
-    period: Period,
-    hidden: BTreeSet<HarnessKind>,
+    pins: Option<Vec<String>>,
     pins_open: bool,
+    pin_selected: usize,
+    now_epoch_seconds: u64,
     reduce_motion: bool,
 }
 
@@ -365,33 +280,38 @@ fn observed_ref(observed: &Arc<Option<UsageGetResult>>) -> Option<&UsageGetResul
 pub(super) struct UsageSidebar {
     shell: WeakEntity<ZainoShell>,
     snapshot: Option<UsageSidebarSnapshot>,
-    period_highlight: Option<SlidingHighlight>,
-    bars: BTreeMap<HarnessKind, BarMotion>,
     pin_trigger: gpui::FocusHandle,
+    popover_focus: gpui::FocusHandle,
     model: Option<Subscription>,
 }
 
 pub(super) fn sidebar_snapshot_from(
     shell: &ZainoShell,
     reduce_motion: bool,
+    pins: Option<Vec<String>>,
+    now_epoch_seconds: u64,
 ) -> UsageSidebarSnapshot {
     UsageSidebarSnapshot {
         observed: shell.usage.observed.arc(),
-        period: shell.usage.period,
-        hidden: shell.usage.hidden.clone(),
+        pins,
         pins_open: shell.usage.pins_open,
+        pin_selected: shell.usage.pin_selected,
+        now_epoch_seconds,
         reduce_motion,
     }
 }
 
 impl UsageSidebar {
-    pub(super) fn new(shell: &Entity<ZainoShell>, pin_trigger: gpui::FocusHandle) -> Self {
+    pub(super) fn new(
+        shell: &Entity<ZainoShell>,
+        pin_trigger: gpui::FocusHandle,
+        popover_focus: gpui::FocusHandle,
+    ) -> Self {
         Self {
             shell: shell.downgrade(),
             snapshot: None,
-            period_highlight: None,
-            bars: BTreeMap::new(),
             pin_trigger,
+            popover_focus,
             model: None,
         }
     }
@@ -422,7 +342,6 @@ impl UsageSidebar {
 #[derive(Clone, PartialEq)]
 pub(super) struct UsageTableSnapshot {
     observed: Arc<Option<UsageGetResult>>,
-    period: Period,
     refresh: RefreshState,
     task_busy: bool,
     reduce_motion: bool,
@@ -442,7 +361,6 @@ pub(super) struct UsageTable {
 pub(super) fn table_snapshot_from(shell: &ZainoShell, reduce_motion: bool) -> UsageTableSnapshot {
     UsageTableSnapshot {
         observed: shell.usage.observed.arc(),
-        period: shell.usage.period,
         refresh: shell.usage.refresh,
         task_busy: shell.usage.task.is_some(),
         reduce_motion,
@@ -541,7 +459,6 @@ impl ZainoShell {
                 if std::mem::take(&mut usage.pending) {
                     shell.load_usage(None, cx);
                 }
-                shell.refresh_suggestion(cx);
                 cx.notify();
             }));
         }));
@@ -550,15 +467,70 @@ impl ZainoShell {
         }
     }
 
+    pub(super) fn open_pins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.usage.pins_open = true;
+        self.usage.pin_selected = 0;
+        window.focus(&self.usage_popover_focus, cx);
+        cx.notify();
+    }
+
     pub(super) fn close_pins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.usage.pins_open = false;
         window.focus(&self.usage_pin_trigger, cx);
         cx.notify();
     }
+
+    pub(super) fn toggle_pins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.usage.pins_open {
+            self.close_pins(window, cx);
+        } else {
+            self.open_pins(window, cx);
+        }
+    }
+
+    pub(super) fn handle_pins_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.usage.pins_open {
+            return false;
+        }
+        match key {
+            "escape" => self.close_pins(window, cx),
+            "up" => {
+                let last = HarnessKind::ALL.len() - 1;
+                self.usage.pin_selected = self.usage.pin_selected.checked_sub(1).unwrap_or(last);
+                cx.notify();
+            }
+            "down" => {
+                self.usage.pin_selected = (self.usage.pin_selected + 1) % HarnessKind::ALL.len();
+                cx.notify();
+            }
+            "enter" | "space" => {
+                let index = self.usage.pin_selected.min(HarnessKind::ALL.len() - 1);
+                self.usage.pin_selected = index;
+                let harness = HarnessKind::ALL[index];
+                self.toggle_usage_pin(harness, cx);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn toggle_usage_pin(&mut self, harness: HarnessKind, cx: &mut Context<Self>) {
+        let observed = self.usage.observed.as_ref();
+        let pins = self.settings_page.read(cx).usage_pins();
+        let next = line::toggled_pins(observed, pins.as_deref(), harness);
+        self.settings_page
+            .update(cx, |page, cx| page.set_usage_pins(next, cx));
+        cx.notify();
+    }
 }
 
 impl Render for UsageSidebar {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         crate::ui::count_render!(crate::ui::redraw_budget::View::UsageSidebar);
         let Some(snapshot) = self.snapshot.clone() else {
             return div();
@@ -566,96 +538,41 @@ impl Render for UsageSidebar {
         let Some(observed) = observed_ref(&snapshot.observed) else {
             return div();
         };
-        let now = cx.background_executor().now();
-        let reduce_motion = snapshot.reduce_motion;
-        let period = snapshot.period;
-        let highlight = self.period_highlight.get_or_insert_with(|| {
-            SlidingHighlight::new_at(&PERIOD_WIDTHS, period.index(), reduce_motion, now)
-        });
-        highlight.set_reduce_motion(reduce_motion);
-        highlight.retarget_at(&PERIOD_WIDTHS, period.index(), now);
-        if highlight.active_at(now) && window.is_visible() {
-            crate::ui::next_motion_frame(window);
-        }
-        let span = highlight.span_at(now);
-        let highlight = div()
-            .absolute()
-            .left(unit(span.left))
-            .top_0()
-            .w(unit(span.width))
-            .h(unit(20.0))
-            .rounded(unit(7.0))
-            .bg(colors::BG_SEGMENT.to_hsla());
-        let tabs = Period::ALL
-            .into_iter()
-            .map(|choice| {
-                let shell = self.shell.clone();
-                button(choice.id(), choice.label())
-                    .w(unit(42.0))
-                    .relative()
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        if let Some(shell) = shell.upgrade() {
-                            shell.update(cx, |shell, cx| {
-                                shell.usage.period = choice;
-                                cx.notify();
-                            });
-                        }
-                    }))
-            })
-            .collect::<Vec<_>>();
-        let pins_shell = self.shell.clone();
-        let pins_button = cx.listener(move |_, _, _, cx| {
-            if let Some(shell) = pins_shell.upgrade() {
-                shell.update(cx, |shell, cx| {
-                    shell.usage.pins_open = !shell.usage.pins_open;
-                    cx.notify();
-                });
-            }
-        });
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(section_label("USAGE"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(unit(4.0))
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .rounded(unit(7.0))
-                            .bg(colors::BG_RAISED.to_hsla())
-                            .child(highlight)
-                            .children(tabs),
-                    )
-                    .child(
-                        button("usage-pins", "+")
-                            .track_focus(&self.pin_trigger)
-                            .w(unit(20.0))
-                            .on_click(pins_button),
-                    ),
-            );
-
-        let rows = self.harness_rows(&snapshot, observed, now, window, cx);
-        let pins = snapshot.pins_open.then(|| self.pin_menu(&snapshot, cx));
-        div()
-            .debug_selector(|| "usage-sidebar".into())
+        let entries = line::line_entries(Some(observed), snapshot.pins.as_deref());
+        let line = div()
+            .id("usage-line")
+            .debug_selector(|| "usage-line".into())
+            .track_focus(&self.pin_trigger)
+            .tab_stop(true)
+            .keyboard_control()
+            .cursor_pointer()
             .size_full()
-            .relative()
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(colors::BORDER_FAINT.to_hsla())
-            .p(unit(6.0))
             .flex()
             .flex_col()
-            .gap(unit(3.0))
+            .justify_center()
+            .gap(unit(USAGE_LINE_GAP))
+            .pl(unit(USAGE_LINE_INSET))
+            .pr(unit(USAGE_LINE_PADDING))
             .text_size(unit(11.0))
-            .child(header)
-            .children(rows)
-            .children(pins)
+            .whitespace_nowrap()
+            .rounded(unit(7.0))
+            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(shell) = this.shell.upgrade() {
+                    shell.update(cx, |shell, cx| shell.toggle_pins(window, cx));
+                }
+            }))
+            .children(UsageSidebar::entry_rows(&entries));
+        div()
+            .debug_selector(|| "usage-sidebar".into())
+            .relative()
+            .size_full()
+            .child(line)
+            .children(
+                snapshot
+                    .pins_open
+                    .then(|| self.pins_popover(&snapshot, observed, cx)),
+            )
     }
 }
 
@@ -785,61 +702,11 @@ impl Render for UsageTable {
     }
 }
 
-fn section_label(label: &'static str) -> Div {
-    div()
-        .text_size(unit(10.5))
-        .text_color(colors::TEXT_MUTED.to_hsla())
-        .child(label)
-}
-
-pub(super) fn button(
-    id: impl Into<gpui::SharedString>,
-    label: impl Into<gpui::SharedString>,
-) -> gpui::Stateful<Div> {
-    let id = id.into();
-    div()
-        .id(id.clone())
-        .debug_selector(|| id.to_string())
-        .tab_stop(true)
-        .keyboard_control()
-        .cursor_pointer()
-        .flex_shrink_0()
-        .h(unit(20.0))
-        .px(unit(6.0))
-        .rounded(unit(6.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(unit(11.0))
-        .text_color(colors::TEXT.to_hsla())
-        .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-        .child(label.into())
-}
-
-fn harness_label(harness: HarnessKind) -> Div {
-    let look = harness_look(harness);
-    div()
-        .flex()
-        .items_center()
-        .gap(unit(5.0))
-        .text_color(colors::TEXT.to_hsla())
-        .child(icon(look.icon, look.icon_color).size(unit(11.0)))
-        .child(harness.display_name())
-}
-
 fn usage_text_color(value: Option<f64>) -> crate::theme::ColorToken {
     match value {
         Some(pct) if pct >= WARNING_PERCENT => colors::WARNING,
         Some(_) => colors::TEXT_2,
         None => colors::TEXT_MUTED,
-    }
-}
-
-fn bar_color(harness: HarnessKind, value: Option<f64>) -> gpui::Hsla {
-    match value {
-        Some(pct) if pct >= WARNING_PERCENT => colors::WARNING.to_hsla(),
-        Some(_) => harness_look(harness).color.to_hsla(),
-        None => colors::TEXT_MUTED.to_hsla(),
     }
 }
 
@@ -859,14 +726,6 @@ mod sidebar_color_tests {
 
 fn percent_label(value: Option<f64>, unknown: &str) -> String {
     value.map_or_else(|| unknown.to_owned(), |value| format!("{value:.0}%"))
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a normalized percentage fits in f32"
-)]
-fn percent_ratio(percent: f64) -> f32 {
-    (percent.clamp(0.0, 100.0) / 100.0) as f32
 }
 
 fn tick_bar(

@@ -227,4 +227,27 @@ impl SettingsPage {
         self.persist_client_settings(cx);
         cx.notify();
     }
+
+    /// The saved Sidebar Usage pins; `None` before the user saves a choice.
+    pub(crate) fn usage_pins(&self) -> Option<Vec<String>> {
+        self.model.client_settings().usage_pins.clone()
+    }
+
+    /// Saves the Usage pins at once without touching Daemon settings drafts.
+    pub(crate) fn set_usage_pins(&mut self, pins: Vec<String>, cx: &mut Context<Self>) {
+        if let Some(local) = self.local.clone() {
+            local.update(cx, |page, cx| page.set_usage_pins(pins, cx));
+            return;
+        }
+        let mut settings = self.model.client_settings().clone();
+        if settings.usage_pins.as_deref() == Some(pins.as_slice()) {
+            return;
+        }
+        settings.usage_pins = Some(pins);
+        self.model.set_client_settings(settings);
+        self.model.clear_status();
+        self.persist_client_settings(cx);
+        cx.emit(SettingsEvent::ClientSettingsChanged);
+        cx.notify();
+    }
 }

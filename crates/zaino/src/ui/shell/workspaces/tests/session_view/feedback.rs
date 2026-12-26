@@ -1,4 +1,4 @@
-//! Toasts, the usage notice, the offline bar and overlay scrollbars (#252).
+//! Toasts, the offline bar and overlay scrollbars (#252).
 use super::*;
 use crate::daemon_client::{DaemonClientError, DaemonNotification};
 use crate::model::ConnectionState;
@@ -64,34 +64,6 @@ async fn a_new_sync_toast_replaces_the_current_toast(app: &mut TestAppContext) {
     });
     fixture.view.run_until_parked_with_frame();
     assert!(fixture.wait("ui-toast").size.width < long.size.width);
-}
-
-#[gpui::test]
-async fn usage_notice_has_a_badge_and_collapses(app: &mut TestAppContext) {
-    let mut fixture = Fixture::new(app).await.unwrap();
-    show_usage_notice(&mut fixture);
-    settle(&mut fixture);
-    fixture.wait("usage-badge");
-    assert_eq!(fixture.wait("usage-notice").size.height, px(40.0));
-
-    fixture.click("usage-dismiss");
-    fixture.advance(50);
-    let mid = fixture.wait("usage-notice").size.height;
-    assert!(mid > px(0.0) && mid < px(40.0), "{mid:?}");
-    settle(&mut fixture);
-    assert!(fixture.view.drawn_bounds("usage-notice").is_none());
-    assert!(!fixture.requests_frames());
-}
-
-#[gpui::test]
-async fn usage_notice_jumps_shut_under_reduce_motion(app: &mut TestAppContext) {
-    let mut fixture = Fixture::new(app).await.unwrap();
-    show_usage_notice(&mut fixture);
-    fixture.freeze_motion();
-    assert_eq!(fixture.wait("usage-notice").size.height, px(40.0));
-    fixture.click("usage-dismiss");
-    fixture.view.run_until_parked_with_frame();
-    assert!(fixture.view.drawn_bounds("usage-notice").is_none());
 }
 
 #[gpui::test]

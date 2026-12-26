@@ -974,7 +974,7 @@ async fn lineups_animations_jump_under_reduce_motion_without_idle_frames(app: &m
     );
 }
 
-/// Opens Lineups with a visible usage notice that offers a switch to "two".
+/// Lineups whose active Lineup is near a Usage limit and offers a switch to "two".
 fn limited_fixtures() -> (LineupListResult, UsageGetResult) {
     let mut fixture = orb_fixture();
     if let Some(lineup) = fixture.lineups.first_mut() {
@@ -1015,12 +1015,16 @@ fn click_across_an_orb_frame(
 }
 
 #[gpui::test]
-async fn usage_dismiss_reacts_across_an_orb_frame(app: &mut TestAppContext) {
+async fn usage_suggestion_is_one_quiet_line_without_a_dismiss_button(app: &mut TestAppContext) {
     let (fixture, usage) = limited_fixtures();
     let (runtime, _client, shell, mut view) = open_lineups_with_usage(app, fixture, usage).await;
     let view = &mut view;
-    click_across_an_orb_frame(&runtime, view, "usage-dismiss");
-    assert!(!shell.read_with(view, |shell, _| shell.usage.has_notice(&shell.lineups)));
+    let _ = wait_for(&runtime, view, "usage-suggestion");
+    let _ = wait_for(&runtime, view, "usage-switch");
+    assert!(view.drawn_bounds("usage-dismiss").is_none());
+    assert!(view.drawn_bounds("usage-notice").is_none());
+    assert!(shell.read_with(view, |shell, cx| shell.toast_view.read(cx).text().is_none()));
+    assert!(shell.read_with(view, |shell, _| shell.usage.has_suggestion(&shell.lineups)));
 }
 
 #[gpui::test]

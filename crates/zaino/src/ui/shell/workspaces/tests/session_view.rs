@@ -6955,61 +6955,9 @@ async fn composer_fits_the_supported_window_sizes(app: &mut TestAppContext) {
     }
 }
 
-fn show_usage_notice(fixture: &mut Fixture) {
-    fixture.client.set_lineups(
-        zaino_protocol::LineupListResult {
-            machine: Some("mock-machine".into()),
-            active_id: Some("main".into()),
-            lineups: [zaino_protocol::LineupDto {
-                id: "main".into(),
-                name: "Main".into(),
-                description: String::new(),
-                thresholds: std::collections::BTreeMap::new(),
-                fallback: None,
-                roles: [(
-                    "implementer".to_owned(),
-                    zaino_protocol::LineupAssignmentDto {
-                        harness: PRIMARY.as_str().into(),
-                        model: None,
-                    },
-                )]
-                .into(),
-            }]
-            .into(),
-        },
-        None,
-    );
-    fixture.client.set_usage(zaino_protocol::UsageGetResult {
-        harnesses: [(
-            PRIMARY.as_str().into(),
-            zaino_protocol::UsageSnapshot {
-                status: zaino_protocol::UsageStatus::Available,
-                default_thresholds: [("5h".into(), 80)].into(),
-                windows: [zaino_protocol::UsageWindowDto {
-                    id: "5h".into(),
-                    label: "5-hour".into(),
-                    duration_seconds: Some(18_000),
-                    used_percent: Some(86.0),
-                    resets_at_epoch_seconds: None,
-                }]
-                .into(),
-                ..Default::default()
-            },
-        )]
-        .into(),
-    });
-    fixture.root_shell.update(&mut fixture.view, |shell, cx| {
-        shell.usage.set_supported(true);
-        shell.update_lineups(None, cx);
-        shell.load_usage(None, cx);
-    });
-    fixture.wait("usage-notice");
-}
-
 #[gpui::test]
-async fn island_sits_8px_below_diff_header_with_usage_notice(app: &mut TestAppContext) {
+async fn island_sits_8px_below_diff_header(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
-    show_usage_notice(&mut fixture);
     fixture.client.set_diff(small_diff());
     fixture.open_session();
     fixture.wait("session-composer");

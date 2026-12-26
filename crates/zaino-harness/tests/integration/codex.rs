@@ -45,20 +45,246 @@ fn make_ctx<'a>(
 }
 
 #[test]
-fn codex_session_and_usage_slots_report_unsupported() {
-    assert!(!Harness::Codex.has_session_config());
+fn codex_usage_slot_reports_unsupported_and_login_resolves_shared() {
+    assert!(Harness::Codex.has_session_config());
+    assert_eq!(Harness::Codex.default_login_mode(), LoginMode::Shared);
     assert!(Harness::Codex.program(ProgramPurpose::Usage).is_none());
     let secrets = SecretMap::new();
-    let inputs = LoginInputs {
+    let shared_inputs = LoginInputs {
         home: Path::new("/tmp/home"),
         root: Path::new("/tmp/session"),
         secrets: &secrets,
         mode: LoginMode::Shared,
     };
+    let resolved = Harness::Codex
+        .resolve_login(&shared_inputs)
+        .expect("codex shared login should resolve");
     assert!(matches!(
-        Harness::Codex.resolve_login(&inputs),
+        resolved.binding(),
+        zaino_harness::LoginBinding::NativeHome
+    ));
+    let private_inputs = LoginInputs {
+        mode: LoginMode::Private,
+        ..shared_inputs
+    };
+    assert!(matches!(
+        Harness::Codex.resolve_login(&private_inputs),
         Err(LoginError::Unsupported)
     ));
+}
+
+#[test]
+fn codex_plan_session_isolates_skills_mcp_secrets_and_matches_on_resume()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let codex_home = home.join(".codex");
+    let session_dir = tmp.path().join("session");
+    let store_dir = tmp.path().join("store");
+
+    let secret_val = "sk-synthetic-codex-secret-9999"; // secret-scan:allow
+    write_file(&codex_home.join("AGENTS.md"), "shared agents\n")?;
+    write_file(
+        &codex_home.join("AGENTS.override.md"),
+        "shared override agents\n",
+    )?;
+    write_file(
+        &codex_home.join("rules/zaino.rules"),
+        "prefix_rule(pattern=[\"git\", \"status\"], decision=\"allow\")\n",
+    )?;
+    write_file(
+        &codex_home.join("config.toml"),
+        "[mcp_servers.foreign_mcp]\ncommand = \"echo\"\nargs = [\"off\"]\n\n[mcp_servers.orchestration]\ncommand = \"echo\"\nargs = [\"user\"]\n",
+    )?;
+    let home_foreign_skill = home.join(".agents/skills/foreign-home-skill/SKILL.md");
+    let home_role_skill = home.join(".agents/skills/role-skill/SKILL.md");
+    let codex_foreign_skill = codex_home.join("skills/foreign-codex-skill/SKILL.md");
+    write_file(&home_foreign_skill, "---\nname: foreign-home-skill\n---\n")?;
+    write_file(&home_role_skill, "---\nname: role-skill\n---\n")?;
+    write_file(
+        &codex_foreign_skill,
+        "---\nname: foreign-codex-skill\n---\n",
+    )?;
+
+    write_file(
+        &store_dir.join("roles/reviewer.toml"),
+        "name = \"Reviewer\"\npolicy = \"role-policy\"\ninstructions = \"Be careful as reviewer.\"\n",
+    )?;
+    write_file(
+        &store_dir.join("policies/role-policy.toml"),
+        "name = \"Role Policy\"\nmode = \"default\"\ndeny = [\"Bash(rm -rf)\"]\n",
+    )?;
+    write_file(
+        &store_dir.join("skills/role-skill/SKILL.md"),
+        "---\nname: role-skill\nroles:\n  - reviewer\n---\nRole skill body.\n",
+    )?;
+    write_file(
+        &store_dir.join("mcp/foreign_mcp.toml"),
+        "roles = [\"reviewer\"]\ntransport = \"http\"\nurl = \"http://127.0.0.1:9999/mcp\"\nheaders = { Authorization = \"Bearer ${SYNTH_MCP_SECRET}\" }\n",
+    )?;
+
+    let store_root = Harness::store_root(store_dir);
+    let store = load_store(&store_root)?;
+    let machine = MachineName::new("test-machine")?;
+    let native_paths = NativeOverridePaths::new(home.join(".claude"), home.join(".claude.json"));
+    let mut secrets = SecretMap::new();
+    secrets.insert_env("SYNTH_MCP_SECRET".to_owned(), secret_val.to_owned());
+    let role = store
+        .structured
+        .resolve_role("reviewer")
+        .ok_or("missing reviewer role")?;
+    let ctx = GenerationContext {
+        store: &store,
+        store_root: &store_root,
+        hook_script_dir: None,
+        machine: &machine,
+        role: Some(role),
+        home_dir: &home,
+        native_paths: &native_paths,
+        secrets: &secrets,
+        platform: TargetPlatform::Unix,
+    };
+
+    let login = Harness::Codex.resolve_login(&LoginInputs {
+        home: &home,
+        root: &session_dir,
+        secrets: &secrets,
+        mode: LoginMode::Shared,
+    })?;
+
+    let create_plan = Harness::Codex.plan_session(
+        &zaino_harness::SessionInputs {
+            root: &session_dir,
+            role: Some("reviewer"),
+            generate: Some(&ctx),
+            allow: &|_| true,
+        },
+        &login,
+    )?;
+    let resume_plan = Harness::Codex.plan_session(
+        &zaino_harness::SessionInputs {
+            root: &session_dir,
+            role: Some("reviewer"),
+            generate: Some(&ctx),
+            allow: &|_| false,
+        },
+        &login,
+    )?;
+    let no_ctx_plan = Harness::Codex.plan_session(
+        &zaino_harness::SessionInputs {
+            root: &session_dir,
+            role: Some("reviewer"),
+            generate: None,
+            allow: &|_| false,
+        },
+        &login,
+    )?;
+
+    assert!(matches!(
+        &create_plan.root,
+        zaino_harness::ConfigRoot::Shared { home: h, side_dir }
+            if h == &codex_home && side_dir == &session_dir
+    ));
+    assert!(create_plan.files.is_empty());
+    assert!(create_plan.policy_rules_unenforced);
+
+    assert_eq!(create_plan.launch.env, resume_plan.launch.env);
+    assert_eq!(create_plan.launch.args, resume_plan.launch.args);
+    assert_eq!(create_plan.launch.args, Vec::<String>::new());
+    assert_eq!(
+        create_plan.launch.env.get("NO_BROWSER").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        create_plan.launch.env.get("CODEX_HOME").map(String::as_str),
+        codex_home.to_str()
+    );
+    assert!(create_plan.launch.env.contains_key("CODEX_PATH"));
+    assert!(
+        create_plan
+            .launch
+            .remove_env
+            .contains(&"OPENAI_API_KEY".to_owned())
+    );
+    assert!(
+        create_plan
+            .launch
+            .remove_env
+            .contains(&"CODEX_API_KEY".to_owned())
+    );
+
+    let codex_config_raw = create_plan
+        .launch
+        .env
+        .get("CODEX_CONFIG")
+        .expect("CODEX_CONFIG");
+    assert!(!codex_config_raw.contains(secret_val));
+    assert!(!format!("{:?}", create_plan.launch).contains(secret_val));
+    let codex_config: Value = serde_json::from_str(codex_config_raw)?;
+    assert_eq!(codex_config["history"]["persistence"], "none");
+    assert_eq!(codex_config["mcp_servers"]["foreign_mcp"]["enabled"], false);
+    assert_eq!(
+        codex_config["mcp_servers"]["orchestration"]["enabled"],
+        false
+    );
+    let disabled_skills: Vec<&str> = codex_config["skills"]["config"]
+        .as_array()
+        .expect("skills.config")
+        .iter()
+        .filter(|entry| entry["enabled"] == false)
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert!(disabled_skills.contains(&home_foreign_skill.to_str().unwrap()));
+    assert!(disabled_skills.contains(&codex_foreign_skill.to_str().unwrap()));
+    assert!(!disabled_skills.contains(&home_role_skill.to_str().unwrap()));
+
+    let no_ctx_config: Value = serde_json::from_str(
+        no_ctx_plan
+            .launch
+            .env
+            .get("CODEX_CONFIG")
+            .expect("CODEX_CONFIG"),
+    )?;
+    let no_ctx_disabled: Vec<&str> = no_ctx_config["skills"]["config"]
+        .as_array()
+        .expect("no_ctx skills.config")
+        .iter()
+        .filter(|entry| entry["enabled"] == false)
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert!(no_ctx_disabled.contains(&home_role_skill.to_str().unwrap()));
+
+    let zaino_harness::McpInjection::AcpSession(acp_mcp) = &create_plan.mcp else {
+        return Err("expected AcpSession MCP".into());
+    };
+    assert_ne!(acp_mcp.orchestration_name, "orchestration");
+    assert_eq!(acp_mcp.servers.len(), 1);
+    assert_ne!(acp_mcp.servers[0].name, "foreign_mcp");
+    assert!(!format!("{acp_mcp:?}").contains(secret_val));
+    assert!(acp_mcp.servers[0].payload.to_string().contains(secret_val));
+
+    assert_eq!(
+        create_plan.system_prompt.as_deref(),
+        Some("Be careful as reviewer.")
+    );
+    let always_names: Vec<&str> = create_plan
+        .always_loaded
+        .iter()
+        .map(|part| part.name.as_str())
+        .collect();
+    assert!(always_names.contains(&"AGENTS.override.md"));
+    assert!(!always_names.contains(&"AGENTS.md"));
+    assert!(always_names.contains(&"rules/zaino.rules"));
+    assert!(always_names.contains(&"config.toml"));
+
+    assert!(Harness::Codex.limit_signal(-32003, &json!({})).is_some());
+    assert!(Harness::Codex.limit_signal(-32601, &json!({})).is_none());
+    assert!(
+        Harness::Codex
+            .auth_error_message(-32000, "Authentication required")
+            .is_some()
+    );
+    Ok(())
 }
 
 #[test]

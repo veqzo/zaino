@@ -27,6 +27,9 @@ pub(super) struct PreparedLaunch {
     pub(super) authorization: Option<String>,
     pub(super) spec: AcpLaunchSpec,
     pub(super) metadata: Value,
+    pub(super) system_prompt: Option<String>,
+    pub(super) native_program_env: Option<&'static str>,
+    pub(super) mcp_servers: Vec<Value>,
     pub(super) role: Option<String>,
     pub(super) effective_config: Option<zaino_protocol::SessionEffectiveConfig>,
     pub(super) applied_policies: Option<Vec<String>>,
@@ -87,13 +90,24 @@ pub(super) fn prepare(
     ),
 ) -> anyhow::Result<PreparedLaunch> {
     let resume = previous.is_some();
-    let login_mode = previous.map_or(zaino_harness::LoginMode::Private, |(_, mode)| mode);
+    let login_mode = previous.map_or_else(
+        || {
+            adapter.config_harness().map_or(
+                zaino_harness::LoginMode::Private,
+                zaino_harness::Harness::default_login_mode,
+            )
+        },
+        |(_, mode)| mode,
+    );
     let previous = previous.map(|(enabled, _)| enabled);
     let mut launch = PreparedLaunch {
         login_mode,
         authorization: None,
         spec: adapter.launch_spec(cwd),
         metadata: Value::Null,
+        system_prompt: None,
+        native_program_env: None,
+        mcp_servers: Vec::new(),
         role,
         effective_config: None,
         applied_policies: None,
@@ -133,7 +147,7 @@ pub(super) fn prepare(
         validate_location(paths, root)?;
         // A resumed Harness needs its native conversation data in the original directory.
         let mut enabled = previous.unwrap_or(false);
-        let mut plan = if config_exists {
+        let plan = if config_exists && login_mode != zaino_harness::LoginMode::Shared {
             harness.plan_session(
                 &zaino_harness::SessionInputs {
                     root,
@@ -263,23 +277,47 @@ pub(super) fn prepare(
                     })?;
             }
         }
-        if enabled {
-            launch.authorization = match plan.mcp {
-                zaino_harness::McpInjection::JsonFile(native) => {
-                    configure_server(root, &native, endpoint, config_exists)?
+        match plan.mcp {
+            zaino_harness::McpInjection::JsonFile(native) => {
+                if enabled {
+                    launch.authorization =
+                        configure_server(root, &native, endpoint, config_exists)?;
                 }
-                zaino_harness::McpInjection::LaunchArgs(args) => {
+            }
+            zaino_harness::McpInjection::AcpSession(acp_mcp) => {
+                launch.mcp_servers = acp_mcp
+                    .servers
+                    .into_iter()
+                    .map(|server| server.payload)
+                    .collect();
+                if enabled {
                     let auth = authorization()?;
-                    plan.launch
-                        .args
-                        .extend(args(format!("http://{endpoint}/mcp"), auth.clone()));
-                    Some(auth)
+                    launch.mcp_servers.push(serde_json::json!({
+                        "type": "http",
+                        "name": acp_mcp.orchestration_name,
+                        "url": format!("http://{endpoint}/mcp"),
+                        "headers": [{ "name": "Authorization", "value": auth.clone() }],
+                    }));
+                    launch.authorization = Some(auth);
                 }
-            };
+            }
         }
         launch.spec = plan.launch;
         launch.metadata = plan.metadata;
+        launch.system_prompt = plan.system_prompt;
+        launch.native_program_env = plan.native_program_env;
         launch.secrets = Some(secrets);
+    }
+    if let Some(harness) = adapter.config_harness()
+        && let Some(env_var) = launch.native_program_env
+        && let Some(program) = paths
+            .programs()
+            .resolve(harness, zaino_harness::ProgramPurpose::Native)
+    {
+        launch
+            .spec
+            .env
+            .insert(env_var.to_owned(), program.command().display().to_string());
     }
     if let Some(program) = adapter.config_harness().and_then(|h| {
         paths

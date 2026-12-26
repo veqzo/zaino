@@ -624,6 +624,7 @@ pub(crate) fn acp_launch_spec() -> crate::AcpLaunchSpec {
         program: PathBuf::from("agy"),
         args: vec!["acp".to_owned()],
         env: BTreeMap::new(),
+        remove_env: Vec::new(),
     }
 }
 
@@ -997,6 +998,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     secret_env_vars: &[],
     account_reader: None,
     limit_signal: failures::limit_signal,
+    auth_error_message: |_, _| None,
     turn_failure: failures::turn_failure,
     normalize_acp_update,
     cleanup_boundaries: |home, _| cleanup_boundaries(home),
@@ -1045,6 +1047,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     acp_launch_spec,
     session_login_requires_program: true,
     session_config: Some(crate::harness::SessionConfigSlot {
+        default_login_mode: crate::LoginMode::Private,
         login: |input| match input.mode {
             crate::LoginMode::Private => Ok(crate::LoginBinding::LinkedFiles(
                 session_credential_links(input.home, input.root),

@@ -19,6 +19,7 @@ pub(super) const LOGIN_VAR: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 const SESSION_SETTINGS: &str = "session-settings.json";
 
 pub(super) const CONFIG_SLOT: SessionConfigSlot = SessionConfigSlot {
+    default_login_mode: crate::LoginMode::Private,
     login: |input| match input.mode {
         crate::LoginMode::Private => Ok(crate::LoginBinding::SecretEnv(LOGIN_VAR)),
         crate::LoginMode::Shared => Err(crate::LoginError::Unsupported),

@@ -171,6 +171,11 @@ impl Harness {
         (self.adapter().limit_signal)(code, data)
     }
 
+    /// Maps a Harness-specific authentication error to a login message.
+    pub fn auth_error_message(self, code: i64, message: &str) -> Option<&'static str> {
+        (self.adapter().auth_error_message)(code, message)
+    }
+
     /// Identifies a standalone failure notice sent as a text chunk during a turn.
     pub fn turn_failure(self, text: &str) -> Option<crate::TurnFailure> {
         (self.adapter().turn_failure)(text)
@@ -286,6 +291,7 @@ type PlanSession = fn(
 ) -> Result<SessionConfigFiles, SessionConfigError>;
 
 pub(crate) struct SessionConfigSlot {
+    pub(crate) default_login_mode: crate::LoginMode,
     pub(crate) login: fn(&crate::LoginInputs<'_>) -> Result<crate::LoginBinding, crate::LoginError>,
     pub(crate) launch: fn(
         &crate::SessionInputs<'_>,
@@ -304,6 +310,8 @@ pub struct AcpLaunchSpec {
     pub args: Vec<String>,
     /// Additional environment variables required by the Harness adapter.
     pub env: BTreeMap<String, String>,
+    /// Environment variable names removed from the child process environment.
+    pub remove_env: Vec<String>,
 }
 
 impl fmt::Debug for AcpLaunchSpec {
@@ -313,6 +321,7 @@ impl fmt::Debug for AcpLaunchSpec {
             .field("program", &self.program)
             .field("argument_count", &self.args.len())
             .field("env_names", &self.env.keys().collect::<Vec<_>>())
+            .field("remove_env", &self.remove_env)
             .finish()
     }
 }
@@ -358,6 +367,7 @@ pub(crate) struct Adapter {
     pub(crate) secret_env_vars: &'static [&'static str],
     pub(crate) account_reader: Option<crate::AccountReader>,
     pub(crate) limit_signal: crate::usage::ParseLimitSignal,
+    pub(crate) auth_error_message: fn(i64, &str) -> Option<&'static str>,
     pub(crate) turn_failure: fn(&str) -> Option<crate::TurnFailure>,
     pub(crate) normalize_acp_update: fn(&mut serde_json::Value),
     pub(crate) native_program: &'static str,

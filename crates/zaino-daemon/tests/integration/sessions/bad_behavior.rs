@@ -726,7 +726,7 @@ fn configure_login(harness: Harness, home: &Path) -> anyhow::Result<()> {
             home,
             root: home,
             secrets: &secrets,
-            mode: zaino_harness::LoginMode::Private,
+            mode: harness.default_login_mode(),
         })
     {
         let path = home.join("config/.env");

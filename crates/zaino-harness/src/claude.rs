@@ -134,6 +134,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     secret_env_vars: &[session::LOGIN_VAR],
     account_reader: Some(usage::ACCOUNT_READER),
     limit_signal: usage::limit_signal,
+    auth_error_message: |_, _| None,
     turn_failure: |_| None,
     normalize_acp_update,
     cleanup_boundaries: |_, paths| cleanup_boundaries(paths),
@@ -201,6 +202,7 @@ pub(crate) fn acp_launch_spec() -> crate::AcpLaunchSpec {
         program: PathBuf::from("claude-agent-acp"),
         args: Vec::new(),
         env: BTreeMap::new(),
+        remove_env: Vec::new(),
     }
 }
 

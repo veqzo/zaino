@@ -77,11 +77,21 @@ fn resolve_login_rejects_empty_secret() {
 #[test]
 fn agy_usage_labels_describe_the_consumed_share() -> Result<(), &'static str> {
     use serde_json::json;
-    use zaino_harness::UsageReader;
+    use zaino_harness::{LoginInputs, LoginMode, UsageSource};
 
-    let UsageReader::Command(reader) = Harness::Agy.usage_reader() else {
+    let secrets = zaino_config::SecretMap::new();
+    let login = Harness::Agy
+        .resolve_login(&LoginInputs {
+            home: Path::new("home"),
+            root: Path::new("private"),
+            secrets: &secrets,
+            mode: LoginMode::Private,
+        })
+        .map_err(|_| "agy login should resolve")?;
+    let UsageSource::Command(reader) = Harness::Agy.usage_source(&login) else {
         return Err("agy usage requires a manual command");
     };
+    assert_eq!(reader.refusal_limit, 2);
     let group = |name: &str, short: f64, week: f64| {
         json!({
             "name": name,
@@ -203,4 +213,31 @@ fn agy_update_steps_fixture_maps_to_claude_plan_and_unknown_shapes_stay_unchange
         Harness::Agy.normalize_acp_update(&mut update);
         assert_eq!(update, original);
     }
+}
+
+#[test]
+fn harnesses_declare_secret_env_vars_and_usage_refusal_limits() -> Result<(), &'static str> {
+    use zaino_harness::{LoginInputs, LoginMode, UsageSource};
+
+    assert_eq!(
+        Harness::Claude.secret_env_vars(),
+        &["CLAUDE_CODE_OAUTH_TOKEN"]
+    );
+    assert_eq!(Harness::Agy.secret_env_vars(), [] as [&str; 0]);
+
+    let mut secrets = zaino_config::SecretMap::new();
+    secrets.insert_env("CLAUDE_CODE_OAUTH_TOKEN".into(), "synthetic-value".into());
+    let login = Harness::Claude
+        .resolve_login(&LoginInputs {
+            home: Path::new("home"),
+            root: Path::new("private"),
+            secrets: &secrets,
+            mode: LoginMode::Private,
+        })
+        .map_err(|_| "claude login resolves")?;
+    let UsageSource::Http(reader) = Harness::Claude.usage_source(&login) else {
+        return Err("claude usage source must be Http");
+    };
+    assert_eq!(reader.refusal_limit, 2);
+    Ok(())
 }

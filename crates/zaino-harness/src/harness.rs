@@ -41,10 +41,7 @@ impl Harness {
         match purpose {
             ProgramPurpose::Native => Some(self.adapter().native_program.into()),
             ProgramPurpose::Acp => Some(self.acp_launch_spec().program),
-            ProgramPurpose::Usage => match self.usage_reader() {
-                crate::UsageReader::Http(_) => None,
-                crate::UsageReader::Command(reader) => Some(reader.program.into()),
-            },
+            ProgramPurpose::Usage => self.adapter().usage_program.map(PathBuf::from),
         }
     }
 
@@ -147,9 +144,14 @@ impl Harness {
         }
     }
 
-    /// Supplies the sessionless Usage limit reader and its refresh rule.
-    pub const fn usage_reader(self) -> &'static crate::UsageReader {
-        &self.adapter().usage_reader
+    /// Supplies the sessionless Usage source for the resolved Machine login.
+    pub fn usage_source(self, login: &crate::ResolvedLogin<'_>) -> crate::UsageSource {
+        (self.adapter().usage_source)(login)
+    }
+
+    /// Declares secret environment variable names owned by this Harness.
+    pub const fn secret_env_vars(self) -> &'static [&'static str] {
+        self.adapter().secret_env_vars
     }
 
     /// Supplies the sessionless command that reports the active account, if supported.
@@ -338,7 +340,9 @@ pub(crate) struct Adapter {
     pub(crate) rtk_processor: Option<&'static str>,
     pub(crate) hook_matcher: fn(HookTool) -> Option<&'static str>,
     pub(crate) carry_over_hooks: Option<crate::json_merge::CarryOverHooks>,
-    pub(crate) usage_reader: crate::UsageReader,
+    pub(crate) usage_source: fn(&crate::ResolvedLogin<'_>) -> crate::UsageSource,
+    pub(crate) usage_program: Option<&'static str>,
+    pub(crate) secret_env_vars: &'static [&'static str],
     pub(crate) account_reader: Option<crate::AccountReader>,
     pub(crate) limit_signal: crate::usage::ParseLimitSignal,
     pub(crate) turn_failure: fn(&str) -> Option<crate::TurnFailure>,

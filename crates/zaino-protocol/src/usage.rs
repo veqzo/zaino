@@ -38,13 +38,15 @@ pub struct UsageWindowDto {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UsageStatus {
-    /// No observation yet, or the last read failed.
+    /// No observation yet, or the last read failed with no prior windows.
     #[default]
     Unknown,
     /// The reader returned account Usage limit windows.
     Available,
     /// A running Session reported a Usage limit hit.
     Limited,
+    /// The current Machine login does not support Usage limit reads.
+    Unsupported,
 }
 
 /// Latest observation for one Harness.
@@ -58,6 +60,9 @@ pub struct UsageSnapshot {
     pub default_thresholds: BTreeMap<String, u8>,
     /// Availability of Usage limit data.
     pub status: UsageStatus,
+    /// True when the last read failed and any displayed windows are from an earlier observation.
+    #[serde(default)]
+    pub stale: bool,
     /// Account label reported by the Harness, when available.
     #[serde(default)]
     pub account: Option<String>,
@@ -93,5 +98,19 @@ mod tests {
         )
         .expect("deserialize with account");
         assert_eq!(with_account.account.as_deref(), Some("user@example.com"));
+    }
+
+    #[test]
+    fn usage_status_unsupported_and_stale_round_trip() {
+        let snapshot = UsageSnapshot {
+            status: UsageStatus::Unsupported,
+            stale: true,
+            ..UsageSnapshot::default()
+        };
+        let encoded = serde_json::to_string(&snapshot).expect("serialize");
+        assert!(encoded.contains(r#""status":"unsupported""#));
+        assert!(encoded.contains(r#""stale":true"#));
+        let decoded: UsageSnapshot = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, snapshot);
     }
 }

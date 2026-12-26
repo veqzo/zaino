@@ -175,8 +175,9 @@ async fn timer_reads_both_windows_and_clears_failed_reads() -> anyhow::Result<()
     assert!(usage["observed_at_epoch_ms"].is_u64());
 
     accept_usage_request(&http, "503 Unavailable", TOKEN).await?;
-    let usage = wait_for_usage(&mut ws, "claude", |entry| entry["status"] == "unknown").await?;
-    assert_eq!(usage["windows"], json!([]));
+    let usage = wait_for_usage(&mut ws, "claude", |entry| entry["stale"] == true).await?;
+    assert_eq!(usage["status"], "available");
+    assert_eq!(usage["windows"][0]["used_percent"], 83.5);
     assert!(usage["observed_at_epoch_ms"].is_u64());
     assert!(!usage.to_string().contains(TOKEN));
     let updated_settings = std::fs::read_to_string(daemon.tmp.path().join("config/daemon.toml"))?;
@@ -241,8 +242,9 @@ async fn rate_limited_read_clears_windows_and_pauses_both_endpoints() -> anyhow:
         )),
     )
     .await?;
-    let usage = wait_for_usage(&mut ws, "claude", |entry| entry["status"] == "unknown").await?;
-    assert_eq!(usage["windows"], json!([]));
+    let usage = wait_for_usage(&mut ws, "claude", |entry| entry["stale"] == true).await?;
+    assert_eq!(usage["status"], "available");
+    assert_eq!(usage["windows"][0]["used_percent"], 83.5);
     let text = usage.to_string();
     assert!(
         !text.contains(TOKEN),

@@ -21,6 +21,7 @@ pub(crate) fn reset_timestamp(value: &serde_json::Value) -> Option<u64> {
 }
 
 /// Sessionless HTTP usage read with a recurring refresh.
+#[derive(Clone, Copy)]
 pub struct HttpUsageReader {
     /// Default service origin.
     pub base_url: &'static str,
@@ -34,21 +35,72 @@ pub struct HttpUsageReader {
     pub interval_seconds: u64,
     /// Thresholds for the Client to use when the active Lineup supplies no override.
     pub default_thresholds: &'static [(&'static str, u8)],
+    /// Consecutive 401 or 403 refusals for one login that stop automatic reads.
+    pub refusal_limit: u32,
     /// Translates service JSON to normalized windows.
     pub parse: fn(&serde_json::Value) -> Vec<UsageWindow>,
 }
 
 /// Sessionless command run only on a manual refresh.
+#[derive(Clone, Copy)]
 pub struct CommandUsageReader {
     /// External program name.
     pub program: &'static str,
     /// Fixed arguments placed after any Daemon override arguments.
     pub args: &'static [&'static str],
+    /// Consecutive 401 or 403 refusals for one login that stop automatic reads.
+    pub refusal_limit: u32,
     /// Translates command JSON to normalized windows.
     pub parse: fn(&serde_json::Value) -> Vec<UsageWindow>,
 }
 
+/// Classification of a JSON-RPC error returned by an app-server Usage reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageErrorKind {
+    /// Authentication or authorization refusal counted against `refusal_limit`.
+    Refused,
+    /// Temporary rate limit response.
+    RateLimited,
+    /// Any other failure (including unknown method or transport error).
+    Failed,
+}
+
+/// Persistent app-server Usage reader supplied as pure adapter data.
+#[derive(Clone, Copy)]
+pub struct AppServerUsageReader {
+    /// External program name.
+    pub program: &'static str,
+    /// Fixed arguments placed after any Daemon override arguments.
+    pub args: &'static [&'static str],
+    /// JSON-RPC method used to read current rate limits.
+    pub read_method: &'static str,
+    /// Builds the JSON-RPC parameters sent with each `read_method` request.
+    pub read_params: fn() -> serde_json::Value,
+    /// JSON-RPC notification method carrying updated rate limits.
+    pub update_method: &'static str,
+    /// Merges a partial `update_method` notification into the last full reply.
+    pub merge: fn(&mut serde_json::Value, &serde_json::Value),
+    /// Translates a full or merged payload to normalized windows.
+    pub parse: fn(&serde_json::Value) -> Vec<UsageWindow>,
+    /// Classifies a JSON-RPC `error` object returned for a read or handshake request.
+    pub classify_error: fn(&serde_json::Value) -> UsageErrorKind,
+    /// Consecutive refusals for one login that stop automatic reads.
+    pub refusal_limit: u32,
+}
+
+/// Why the current Machine login exposes no sessionless Usage reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsupportedReason {
+    /// The Harness adapter has no sessionless Usage source.
+    NoSource,
+    /// The selected login mode does not expose Usage limits.
+    LoginMode,
+    /// A required credential is not configured on this Machine.
+    MissingCredential,
+}
+
 /// Sessionless HTTP account read using the Harness's bearer credential.
+#[derive(Clone, Copy)]
 pub struct AccountReader {
     /// Default service origin.
     pub base_url: &'static str,
@@ -62,12 +114,17 @@ pub struct AccountReader {
     pub parse: fn(&serde_json::Value) -> Option<String>,
 }
 
-/// The transport and refresh rule supplied by a Harness adapter.
-pub enum UsageReader {
-    /// Read on a timer.
+/// The transport and refresh rule supplied by a Harness adapter for a resolved login.
+#[derive(Clone, Copy)]
+pub enum UsageSource {
+    /// Read on a timer over HTTP.
     Http(HttpUsageReader),
-    /// Read only on user request.
+    /// Read only on user request via a short-lived command.
     Command(CommandUsageReader),
+    /// Read via a persistent JSON-RPC app-server process.
+    AppServer(AppServerUsageReader),
+    /// The current Machine login does not support Usage limit reads.
+    Unsupported(UnsupportedReason),
 }
 
 /// A Harness can report a failed turn as an ordinary ACP message before `end_turn`.

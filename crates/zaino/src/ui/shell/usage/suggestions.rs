@@ -260,11 +260,10 @@ fn harness_limit(lineup: &LineupDto, harness: &str, usage: &UsageGetResult) -> H
     let Some(entry) = usage.harnesses.get(harness) else {
         return HarnessLimit::None;
     };
-    if entry.status == UsageStatus::Unknown {
-        return HarnessLimit::None;
-    }
-    if entry.status == UsageStatus::Limited {
-        return HarnessLimit::Limited;
+    match entry.status {
+        UsageStatus::Unknown | UsageStatus::Unsupported => return HarnessLimit::None,
+        UsageStatus::Limited => return HarnessLimit::Limited,
+        UsageStatus::Available => {}
     }
     if entry
         .windows
@@ -348,7 +347,10 @@ impl UsageView {
             let Some(entry) = self.snapshot(harness) else {
                 continue;
             };
-            if entry.status == UsageStatus::Unknown {
+            if matches!(
+                entry.status,
+                UsageStatus::Unknown | UsageStatus::Unsupported
+            ) {
                 continue;
             }
             let mut crossed = entry

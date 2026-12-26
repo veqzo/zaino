@@ -17,8 +17,6 @@ pub(super) const PERMISSION_BUTTONS_DURATION: Duration = Duration::from_millis(2
 pub(super) const PERMISSION_BORDER_DURATION: Duration = Duration::from_millis(200);
 /// Plan segment colour change (`DESIGN.md` §5.2).
 pub(super) const PLAN_COLOR_DURATION: Duration = Duration::from_millis(350);
-/// Sub-agent deck fan (`DESIGN.md` §5.2).
-pub(super) const DECK_FAN_DURATION: Duration = Duration::from_millis(260);
 
 fn advance(
     tween: &mut Tween,
@@ -145,8 +143,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        CollapseState, ColorTransition, DECK_FAN_DURATION, MESSAGE_RISE_DURATION,
-        PERMISSION_BUTTONS_DURATION, PLAN_COLOR_DURATION, RiseState, TOOL_OUTPUT_DURATION,
+        CollapseState, ColorTransition, MESSAGE_RISE_DURATION, PERMISSION_BUTTONS_DURATION,
+        PLAN_COLOR_DURATION, RiseState, TOOL_OUTPUT_DURATION,
     };
     use crate::theme::colors;
 
@@ -159,7 +157,6 @@ mod tests {
         assert!(PERMISSION_BUTTONS_DURATION <= Duration::from_millis(200));
         assert!(PLAN_COLOR_DURATION >= Duration::from_millis(300));
         assert!(PLAN_COLOR_DURATION <= Duration::from_millis(400));
-        assert_eq!(DECK_FAN_DURATION, Duration::from_millis(260));
     }
 
     #[test]

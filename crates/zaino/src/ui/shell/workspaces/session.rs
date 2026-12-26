@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, BoxShadow, Context, Div, Hsla,
-    InteractiveElement as _, IntoElement as _, ParentElement as _, Role,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, list, px,
+    Animation, AnimationExt as _, AnyElement, Context, Div, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _, WeakEntity,
+    Window, div, list,
 };
 use zaino_protocol::{
     PermissionDecision, PermissionOptionDto, SessionArchiveParams, SessionDto,
@@ -20,15 +20,16 @@ mod motion;
 mod rows;
 mod selecting;
 mod timeline;
+mod tool_parsing;
 mod views;
+mod work_lines;
+mod work_rows;
 
 use self::motion::{
-    ColorTransition, DECK_FAN_DURATION, PERMISSION_BORDER_DURATION, PERMISSION_BUTTONS_DURATION,
-    PLAN_COLOR_DURATION, TOOL_OUTPUT_DURATION,
+    ColorTransition, PERMISSION_BORDER_DURATION, PERMISSION_BUTTONS_DURATION, PLAN_COLOR_DURATION,
 };
 use self::timeline::{
-    Content, Permission, PermissionStatus, PreparedEvent, ResultKind, StepStatus, Timeline, Tool,
-    ToolStatus,
+    Content, Permission, PermissionStatus, PreparedEvent, ResultKind, StepStatus, Timeline,
 };
 use super::{Tab, ZainoShell};
 use crate::theme::{ColorToken, colors, layout, unit};
@@ -858,39 +859,16 @@ impl ZainoShell {
         if rise_active {
             crate::ui::next_motion_frame(render.window);
         }
-        let toggle = |label: &'static str| {
-            let id = id.to_owned();
-            let shell = shell.clone();
-            div()
-                .id((label, seq))
-                .debug_selector(move || format!("session-{label}-{seq}"))
-                .keyboard_control()
-                .cursor_pointer()
-                .on_click(move |event, _, cx| {
-                    drop(shell.update(cx, |shell, cx| {
-                        if shell.click_selected_text(event) {
-                            return;
-                        }
-                        if let Some(timeline) =
-                            shell.workspace_shell.sessions.timelines.get_mut(&id)
-                        {
-                            timeline.toggle(index);
-                            cx.notify();
-                        }
-                    }));
-                })
-        };
         let body = match &row.content {
-            Content::User(text) => div().flex().justify_end().child(
-                marked("user", seq)
-                    .max_w(gpui::relative(0.82))
-                    .rounded(unit(14.0))
-                    .bg(colors::USER_MESSAGE.to_hsla())
-                    .px(unit(15.0))
-                    .py(unit(10.0))
-                    .line_height(gpui::relative(1.6))
-                    .child(render.text(0, Part::new(text.clone()))),
-            ),
+            Content::User(text) => {
+                let expanded = self
+                    .workspace_shell
+                    .sessions
+                    .timelines
+                    .get(id)
+                    .is_some_and(|timeline| timeline.expanded_user.contains(&seq));
+                Self::render_user_message(id, index, seq, text, expanded, shell, &render)
+            }
             Content::ChildResult(text) => div().child(
                 marked("child-result", seq)
                     .line_height(gpui::relative(1.6))
@@ -913,9 +891,18 @@ impl ZainoShell {
                 self.render_permission(id, index, seq, permission, shell, &mut render)
             }
             Content::Plan(plan) => Self::plan_row(plan, seq, &mut render),
-            Content::Tool(tool) => self.tool_row(tool, seq, toggle, &mut render),
-            Content::Deck(deck) => self.deck_row(deck, seq, toggle, &mut render),
+            Content::WorkGroup(group) => {
+                let timeline = &self.workspace_shell.sessions.timelines[id];
+                let ctx = work_rows::WorkRowContext {
+                    id,
+                    index,
+                    list: &timeline.list,
+                    shell,
+                };
+                self.work_group_row(ctx, seq, group, &timeline.opened_work, &mut render)
+            }
         };
+        let is_work = matches!(&row.content, Content::WorkGroup(_));
         div()
             .id(("timeline-row", index))
             .relative()
@@ -924,7 +911,10 @@ impl ZainoShell {
             .w_full()
             .when(
                 !matches!(&row.content, Content::Agent(text) if text.ends_with('\n')),
-                |row| row.pb(unit(14.0)),
+                |row| {
+                    let gap = if is_work { 4.0 } else { 14.0 };
+                    row.pb(unit(gap))
+                },
             )
             .text_size(unit(13.0))
             .line_height(gpui::relative(1.5))
@@ -1217,62 +1207,35 @@ fn step_text_color(status: StepStatus) -> ColorToken {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ToolAppearance {
-    row: ColorToken,
-    output: ColorToken,
-    rule: ColorToken,
-}
-
-fn tool_appearance(status: &ToolStatus) -> ToolAppearance {
-    if status.is_failed() {
-        ToolAppearance {
-            row: colors::DANGER,
-            output: colors::DANGER,
-            rule: colors::DANGER,
-        }
-    } else {
-        ToolAppearance {
-            row: colors::TEXT_3,
-            output: colors::TEXT_2,
-            rule: colors::TREE_LINE,
-        }
-    }
-}
-
-fn tool_accessible_label(tool: &Tool) -> String {
-    let mut label = tool.title.to_string();
-    if tool.status.is_failed() {
-        label.push_str(" · failed");
-    }
-    if let Some(ms) = tool.duration {
-        label.push_str(" · ");
-        label.push_str(&ms.to_string());
-        label.push_str("ms");
-    }
-    label
-}
-
-fn subagent_state(status: &ToolStatus) -> (String, ColorToken) {
-    match status {
-        ToolStatus::InProgress => ("Running".to_owned(), colors::SUCCESS),
-        ToolStatus::Completed => ("Done".to_owned(), colors::ACCENT_TEXT),
-        ToolStatus::Failed => ("Failed".to_owned(), colors::DANGER),
-        ToolStatus::Other(label) if !label.is_empty() => (label.to_string(), colors::TEXT_3),
-        ToolStatus::Pending | ToolStatus::Other(_) => ("Queued".to_owned(), colors::TEXT_3),
-    }
-}
-
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 impl ZainoShell {
     pub(crate) fn screenshot_expand_tool(&mut self, session_id: &str, cx: &mut Context<Self>) {
         if let Some(timeline) = self.workspace_shell.sessions.timelines.get_mut(session_id) {
             for index in 0..timeline.rows.len() {
-                if let Content::Tool(tool) = &mut timeline.rows[index].content {
-                    tool.expanded = true;
+                if let Content::WorkGroup(group) = &timeline.rows[index].content {
+                    timeline.opened_work.insert(group.key.clone());
+                    for tool in &group.tools {
+                        timeline.opened_work.insert(format!("tool:{}", tool.id));
+                    }
                     timeline.list.remeasure_items(index..index + 1);
                 }
             }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn screenshot_set_open_work(
+        &mut self,
+        session_id: &str,
+        keys: &[&str],
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(timeline) = self.workspace_shell.sessions.timelines.get_mut(session_id) {
+            timeline.opened_work.clear();
+            for key in keys {
+                timeline.opened_work.insert((*key).to_owned());
+            }
+            timeline.list.remeasure_items(0..timeline.rows.len());
         }
         cx.notify();
     }
@@ -1290,18 +1253,6 @@ impl ZainoShell {
                     permission.result = Some("1 passed".into());
                     permission.result_kind = ResultKind::Success;
                     permission.result_expanded = true;
-                    timeline.list.remeasure_items(index..index + 1);
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn screenshot_expand_deck(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if let Some(timeline) = self.workspace_shell.sessions.timelines.get_mut(session_id) {
-            for index in 0..timeline.rows.len() {
-                if let Content::Deck(deck) = &mut timeline.rows[index].content {
-                    deck.expanded = true;
                     timeline.list.remeasure_items(index..index + 1);
                 }
             }
@@ -1431,50 +1382,10 @@ fn thinking_frames_leave_parent_idle(app: &mut gpui::TestAppContext) {
 #[cfg(test)]
 mod tests {
     use super::{
-        PermissionStatus, ResultKind, ToolAppearance, answered_permission_title,
-        answered_permission_title_for, colors, permission_border, short_result,
-        tool_accessible_label, tool_appearance,
+        PermissionStatus, ResultKind, answered_permission_title, answered_permission_title_for,
+        colors, permission_border, short_result,
     };
     use zaino_protocol::PermissionDecision;
-
-    #[test]
-    fn failed_tool_rows_use_danger_and_other_statuses_keep_todays_colors() {
-        assert_eq!(
-            tool_appearance(&super::ToolStatus::Failed),
-            ToolAppearance {
-                row: colors::DANGER,
-                output: colors::DANGER,
-                rule: colors::DANGER,
-            }
-        );
-        for status in [
-            super::ToolStatus::default(),
-            super::ToolStatus::Pending,
-            super::ToolStatus::InProgress,
-            super::ToolStatus::Completed,
-            super::ToolStatus::Other("cancelled".into()),
-        ] {
-            assert_eq!(
-                tool_appearance(&status),
-                ToolAppearance {
-                    row: colors::TEXT_3,
-                    output: colors::TEXT_2,
-                    rule: colors::TREE_LINE,
-                },
-                "{status:?}"
-            );
-        }
-
-        let mut failed = super::Tool::default();
-        failed.title = "cargo test".into();
-        failed.status = super::ToolStatus::Failed;
-        failed.duration = Some(42);
-        assert_eq!(tool_accessible_label(&failed), "cargo test · failed · 42ms");
-        let mut statusless = super::Tool::default();
-        statusless.title = "cargo test".into();
-        statusless.duration = Some(42);
-        assert_eq!(tool_accessible_label(&statusless), "cargo test · 42ms");
-    }
 
     #[test]
     fn permission_card_uses_its_surface_and_status_border_colours() {

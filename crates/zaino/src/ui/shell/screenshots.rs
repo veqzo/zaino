@@ -45,6 +45,7 @@ fn capture_client_views() -> anyhow::Result<()> {
     let client = Arc::new(MockDaemonClient::new());
     let diff_client = client.clone();
     let (session, subagents) = runtime.block_on(demo::populate(&client))?;
+    let (work_closed, work_folded) = runtime.block_on(work_lines::populate_work_lines(&client))?;
     client.set_suggestions(zaino_protocol::DirectoriesSuggestResult {
         directories: vec![zaino_protocol::SuggestedDirectory {
             path: "/work/zaino".into(),
@@ -647,9 +648,32 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.change_workspace_tabs(cx, |m| m.open_session(&subagents, false));
     })?;
     shot("04-subagents", &|s, _, cx| {
-        s.screenshot_expand_deck(&subagents, cx);
+        s.screenshot_expand_tool(&subagents, cx);
+    })?;
+    shot("438-work-lines-closed", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&work_closed, false));
+        s.screenshot_set_open_work(&work_closed, &[], cx);
+    })?;
+    shot("438-work-group-open", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&work_closed, false));
+        s.screenshot_set_open_work(&work_closed, &["group:cmd-1", "tool:cmd-1"], cx);
+    })?;
+    shot("438-work-diff-open", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&work_closed, false));
+        s.screenshot_set_open_work(&work_closed, &["group:edit-1"], cx);
+    })?;
+    shot("438-user-message-folded", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&work_folded, false));
+    })?;
+    shot("438-work-lines-150pct", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&work_closed, false));
+        s.screenshot_set_open_work(&work_closed, &[], cx);
+        s.settings_page
+            .update(cx, |page, cx| page.set_ui_scale(UiScale::Largest, cx));
     })?;
     shot("05-island-collapsed", &|s, _, cx| {
+        s.settings_page
+            .update(cx, |page, cx| page.set_ui_scale(UiScale::Normal, cx));
         s.screenshot_close_panel(cx);
         s.change_workspace_tabs(cx, |m| m.open_session(&subagents, false));
     })?;
@@ -761,3 +785,5 @@ fn capture_client_views() -> anyhow::Result<()> {
     })?;
     Ok(())
 }
+
+mod work_lines;

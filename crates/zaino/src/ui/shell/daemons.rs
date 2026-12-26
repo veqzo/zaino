@@ -255,22 +255,30 @@ impl Connections {
         models
     }
 
-    fn activate(&mut self, index: usize, cx: &mut Context<Self>) -> Option<Entity<ZainoShell>> {
+    fn activate(
+        &mut self,
+        index: usize,
+        session: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ZainoShell>> {
         let target = self.rows.get(index)?.1.upgrade()?;
         if index != self.selected
             && let Some(old) = self.rows[self.selected].1.upgrade()
         {
             let group = cx.weak_entity();
-            if old.update(cx, |shell, cx| {
-                shell.ask_leave(
-                    move |cx| {
-                        if let Some(group) = group.upgrade() {
-                            group.update(cx, |group, cx| group.select(index, cx));
-                        }
-                    },
-                    cx,
-                )
-            }) {
+            let destination = session.map(|id| (target.read(cx).daemon.0.clone(), id.to_owned()));
+            let resume = move |cx: &mut gpui::App| {
+                let Some(group) = group.upgrade() else {
+                    return;
+                };
+                group.update(cx, |group, cx| match destination {
+                    Some((daemon, id)) => {
+                        group.open_session(daemon.as_deref(), &id, cx);
+                    }
+                    None => group.select(index, cx),
+                });
+            };
+            if old.update(cx, |shell, cx| shell.ask_leave(resume, cx)) {
                 return None;
             }
         }
@@ -293,7 +301,7 @@ impl Connections {
     }
 
     pub(crate) fn select(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(target) = self.activate(index, cx) {
+        if let Some(target) = self.activate(index, None, cx) {
             target.update(cx, |shell, cx| {
                 shell.state.navigate(NavRoute::Settings);
                 shell.settings_page.update(cx, |page, cx| {
@@ -315,7 +323,7 @@ impl Connections {
             weak.upgrade()
                 .is_some_and(|shell| shell.read(cx).daemon.0.as_deref() == daemon)
         })?;
-        let target = self.activate(index, cx)?;
+        let target = self.activate(index, Some(session_id), cx)?;
         let session_id = session_id.to_owned();
         target.update(cx, |shell, cx| {
             shell.change_workspace_tabs(cx, |model| model.open_session(&session_id, false));
@@ -534,17 +542,15 @@ mod tests {
         rt.block_on(tokio::task::yield_now());
         view.run_until_parked_with_frame();
         let click = |view: &mut gpui::VisualTestContext, id: &'static str| {
-            let bounds = view
-                .drawn_bounds(id)
-                .unwrap_or_else(|| panic!("missing {id}"));
+            let bounds = view.drawn_bounds(id).expect(id);
             view.simulate_click(bounds.center(), Modifiers::default());
             view.run_until_parked_with_frame();
         };
         click(&mut view, "ui-scale-125");
         view.update(|window, cx| {
             root.update(cx, |shell, cx| {
-                shell.activate_sidebar(SidebarItem::SkillPackages, window, cx)
-            })
+                shell.activate_sidebar(SidebarItem::SkillPackages, window, cx);
+            });
         });
         view.run_until_parked_with_frame();
         click(&mut view, "settings-stay");
@@ -565,7 +571,21 @@ mod tests {
         connections.update(&mut view, |group, cx| group.select(1, cx));
         view.run_until_parked_with_frame();
         assert_eq!(view.update(|_, cx| connections.read(cx).selected()), 0);
+        click(&mut view, "settings-stay");
+        let remote = view.update(|_, cx| root.read(cx).remotes[0].clone());
+        remote.update(&mut view, |shell, _| {
+            shell.daemon = DaemonId(Some("build".into()));
+            shell.state.navigate(NavRoute::Workspace);
+        });
+        connections.update(&mut view, |group, cx| {
+            group.open_session(Some("build"), "removed-session", cx);
+        });
+        view.run_until_parked_with_frame();
         click(&mut view, "settings-leave-discard");
+        assert_eq!(
+            view.update(|_, cx| remote.read(cx).state.route),
+            NavRoute::Workspace
+        );
         assert_eq!(view.update(|_, cx| connections.read(cx).selected()), 1);
     }
     #[gpui::test]

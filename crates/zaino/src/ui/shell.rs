@@ -1243,17 +1243,7 @@ impl ZainoShell {
                 .children(self.offline_draft(window, cx, now)),
             ConnectionState::Connected { .. } => match self.state.route {
                 NavRoute::AgentConfig(_) => self.render_agent_config_page(cx, now),
-                NavRoute::Settings => {
-                    let compact = self.drawer_open()
-                        && window.viewport_size().width / window.rem_size() < 75.;
-                    if self.settings_page.read(cx).compact != compact {
-                        self.settings_page.update(cx, |page, cx| {
-                            page.compact = compact;
-                            cx.notify();
-                        });
-                    }
-                    cached_page(self.settings_page.clone())
-                }
+                NavRoute::Settings => self.render_settings(window, cx),
                 NavRoute::Workspace => self.render_workspace_content(window, cx, now),
                 NavRoute::Lineups => self.render_lineups(window, cx, now),
                 NavRoute::SkillPackages => cached_page(self.packages.clone()),

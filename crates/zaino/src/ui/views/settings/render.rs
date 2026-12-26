@@ -15,43 +15,7 @@ impl Render for SettingsPage {
         }
         self.schedule_approval_refresh(window, cx);
         crate::ui::count_render!(crate::ui::redraw_budget::View::Settings);
-        let cards = div()
-            .debug_selector(|| "settings-content".into())
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(unit(12.0));
-        let cards = match self.section {
-            Section::General => cards
-                .child(self.render_appearance_card(window, cx))
-                .child(self.render_motion_card(window, cx))
-                .child(self.render_editor_card(window, cx)),
-            Section::Workspaces => cards
-                .child(self.render_session_progress_card(window, cx))
-                .child(self.render_workspaces_card(window, cx))
-                .children(self.render_worktree_cards(window, cx))
-                .children(self.render_script_card(window, cx)),
-            Section::Approvals => cards.child(self.render_scripts(window, cx)),
-            Section::Daemons => cards.children(self.daemon_rows(cx)),
-            Section::Daemon(index) => {
-                let target = self.page_at(index, cx);
-                let detail = if target == cx.entity() {
-                    self.detail(index, window, cx)
-                } else {
-                    target.update(cx, |page, cx| page.detail(index, window, cx))
-                };
-                cards
-                    .child(
-                        button("settings-back", Button::Bordered, true, window, cx)
-                            .on_click(cx.listener(|page, _, _, cx| {
-                                page.section = Section::Daemons;
-                                cx.notify();
-                            }))
-                            .child("‹ Daemons"),
-                    )
-                    .child(detail)
-            }
-        };
+        let cards = self.section_cards(window, cx);
         let compact = self.compact;
         let sections = div()
             .flex()
@@ -171,6 +135,46 @@ impl Render for SettingsPage {
 }
 
 impl SettingsPage {
+    fn section_cards(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let cards = div()
+            .debug_selector(|| "settings-content".into())
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(unit(12.0));
+        match self.section {
+            Section::General => cards
+                .child(self.render_appearance_card(window, cx))
+                .child(self.render_motion_card(window, cx))
+                .child(self.render_editor_card(window, cx)),
+            Section::Workspaces => cards
+                .child(self.render_session_progress_card(window, cx))
+                .child(self.render_workspaces_card(window, cx))
+                .children(self.render_worktree_cards(window, cx))
+                .children(self.render_script_card(window, cx)),
+            Section::Approvals => cards.child(self.render_scripts(window, cx)),
+            Section::Daemons => cards.children(self.daemon_rows(cx)),
+            Section::Daemon(index) => {
+                let target = self.page_at(index, cx);
+                let detail = if target == cx.entity() {
+                    self.detail(index, window, cx)
+                } else {
+                    target.update(cx, |page, cx| page.detail(index, window, cx))
+                };
+                cards
+                    .child(
+                        button("settings-back", Button::Bordered, true, window, cx)
+                            .on_click(cx.listener(|page, _, _, cx| {
+                                page.section = Section::Daemons;
+                                cx.notify();
+                            }))
+                            .child("‹ Daemons"),
+                    )
+                    .child(detail)
+            }
+        }
+    }
+
     fn render_save_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let enabled = !self.saving(cx);
         div()

@@ -79,7 +79,7 @@ impl ZainoShell {
             ssh: None,
             connecting: None,
             quitting: false,
-            leave: Default::default(),
+            leave: leave::Leave::default(),
             files_view: views.files_view,
             effective_view: views.effective_view,
             root_focus: cx.focus_handle(),

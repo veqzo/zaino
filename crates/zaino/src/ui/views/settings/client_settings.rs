@@ -191,16 +191,16 @@ impl SettingsPage {
                         superseded,
                     } => (superseded, Some((generation, path))),
                 };
-                if result.is_ok() {
-                    page.saved_general = written;
-                }
+
                 if next.is_none() {
                     page.saving_general = None;
                 }
-                if let Err(error) = result {
-                    if superseded {
+                match result {
+                    Ok(()) => page.saved_general = written,
+                    Err(error) if superseded => {
                         tracing::warn!(error, "superseded Client settings save failed");
-                    } else {
+                    }
+                    Err(error) => {
                         tracing::warn!(error, "failed to save Client settings");
                         page.model.set_error(error.clone());
                         Self::emit_toast(format!("Client settings: {error}"), true, cx);

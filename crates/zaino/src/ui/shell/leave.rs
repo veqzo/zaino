@@ -11,6 +11,16 @@ pub(super) struct Leave {
     saving: bool,
 }
 impl ZainoShell {
+    pub(super) fn render_settings(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let compact = self.drawer_open() && window.viewport_size().width / window.rem_size() < 75.;
+        if self.settings_page.read(cx).compact != compact {
+            self.settings_page.update(cx, |page, cx| {
+                page.compact = compact;
+                cx.notify();
+            });
+        }
+        cached_page(self.settings_page.clone())
+    }
     pub(super) fn ask_leave(
         &mut self,
         action: impl FnOnce(&mut gpui::App) + 'static,

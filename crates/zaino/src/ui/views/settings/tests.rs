@@ -150,7 +150,7 @@ fn local_motion_change_preserves_remote_editor(app: &mut TestAppContext) {
         local.update(cx, |page, cx| {
             page.toggle_reduce_motion(cx);
             page.save_general(cx);
-        })
+        });
     });
     assert!(app.update(|cx| remote.read(cx).reduce_motion()));
     wait(app, &|_| {

@@ -1,6 +1,8 @@
 use super::{AgentConfigMode, NavRoute, SidebarItem, ZainoShell, demo};
 use crate::model::settings::UiScale;
 use crate::ui::title_bar::TitleBarOs;
+use crate::ui::views::SettingsPage;
+use crate::ui::views::settings::Section;
 use crate::{
     assets::{BundledFonts, ZainoAssets, register_bundled_fonts},
     daemon_client::{DaemonClient, MockDaemonClient},
@@ -150,7 +152,6 @@ fn capture_client_views() -> anyhow::Result<()> {
         window.update(&mut app, |shell, window, cx| {
             if shell.state.route == NavRoute::Lineups {
                 shell.toast_view.update(cx, super::toast::ToastView::clear);
-                shell.usage.clear_suggestion_for_screenshot();
                 shell.lineups.settle_highlight_for_screenshot();
             }
             if shell.state.route == NavRoute::AgentConfig(AgentConfigMode::Effective) {
@@ -183,7 +184,6 @@ fn capture_client_views() -> anyhow::Result<()> {
     };
     shot("01-session", &|s, _, cx| {
         s.toast_view.update(cx, super::toast::ToastView::clear);
-        s.usage.clear_suggestion_for_screenshot();
         s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
     })?;
     for scale in [UiScale::Large, UiScale::Largest, UiScale::Normal] {
@@ -207,7 +207,7 @@ fn capture_client_views() -> anyhow::Result<()> {
             s.workspace_shell.collapsed.insert(workspace.id.clone());
         }
     })?;
-    shot("usage-pins", &|s, _, cx| {
+    shot("usage-popover", &|s, _, cx| {
         s.screenshot_close_panel(cx);
         s.workspace_shell.collapsed.clear();
         s.usage.pins_open = true;
@@ -471,7 +471,26 @@ fn capture_client_views() -> anyhow::Result<()> {
                 .update(cx, |page, cx| page.set_ui_scale(scale, cx));
         })?;
     }
+    for (name, section) in [
+        ("444-general", Section::General),
+        ("444-daemons", Section::Daemons),
+        ("444-daemon", Section::Daemon(0)),
+        ("444-approvals", Section::Approvals),
+        ("444-workspaces", Section::Workspaces),
+    ] {
+        shot(name, &|s, _, cx| {
+            s.settings_page.update(cx, |page, cx| {
+                page.section = section;
+                cx.notify();
+            });
+        })?;
+    }
+    shot("444-save-bar", &|s, _, cx| {
+        s.settings_page
+            .update(cx, SettingsPage::toggle_reduce_motion);
+    })?;
     shot("11-hold-to-delete", &|s, w, cx| {
+        s.settings_page.update(cx, SettingsPage::discard_all);
         let fonts = s.fonts.clone();
         let dialog =
             cx.new(|cx| {

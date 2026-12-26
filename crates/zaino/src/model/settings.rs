@@ -115,6 +115,9 @@ pub(crate) struct ClientSettings {
     /// Reduce motion preference (`DESIGN.md` §5.1).
     pub reduce_motion: bool,
     pub(crate) ui_scale: UiScale,
+    /// Harnesses whose Usage values show in the Sidebar; `None` means no saved choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) usage_pins: Option<Vec<String>>,
 }
 
 impl Default for ClientSettings {
@@ -126,6 +129,7 @@ impl Default for ClientSettings {
             custom_remote_template: String::new(),
             reduce_motion: false,
             ui_scale: UiScale::Normal,
+            usage_pins: None,
         }
     }
 }
@@ -299,6 +303,7 @@ pub(crate) enum SettingsField {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct DaemonDraft {
+    tickets: Option<bool>,
     machine: String,
     remote: String,
     search_roots: Vec<String>,
@@ -339,27 +344,15 @@ pub(crate) enum SaveFinish {
     },
 }
 
-/// Pure save queue and debounce state for per-device Client settings.
+/// Pure save queue for per-device Client settings.
 #[derive(Debug, Default)]
 pub(crate) struct ClientSaveQueue {
-    debounce: u64,
     sequence: u64,
     in_flight: Option<u64>,
     queued_path: Option<PathBuf>,
 }
 
 impl ClientSaveQueue {
-    /// Advances the debounce counter and returns the new generation.
-    pub fn next_debounce(&mut self) -> u64 {
-        self.debounce = self.debounce.wrapping_add(1);
-        self.debounce
-    }
-
-    /// Returns whether `generation` is still the newest debounce generation.
-    pub const fn is_current_debounce(&self, generation: u64) -> bool {
-        self.debounce == generation
-    }
-
     /// Requests a save, queueing it when another save is in flight.
     pub fn request(&mut self, path: PathBuf) -> SaveStart {
         self.sequence = self.sequence.wrapping_add(1);
@@ -398,6 +391,7 @@ impl ClientSaveQueue {
 /// Live draft captured when a `settings.update` request starts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SettingsDraft {
+    tickets: Option<bool>,
     machine: String,
     remote: String,
     search_roots: Vec<String>,
@@ -460,7 +454,9 @@ impl SettingsViewModel {
     }
 
     fn apply_server_settings(&mut self, settings: &SettingsGetResult, keep_changes: bool) {
-        self.show_github_tickets = Some(settings.show_github_tickets);
+        if !keep_changes || self.show_github_tickets == self.saved.tickets {
+            self.show_github_tickets = Some(settings.show_github_tickets);
+        }
         let server_machine = settings.machine.clone().unwrap_or_default();
         let server_remote = settings.remote.clone().unwrap_or_default();
         let machine_changed = keep_changes && self.machine.trim() != self.saved.machine;
@@ -476,6 +472,7 @@ impl SettingsViewModel {
             self.search_roots.clone_from(&settings.search_roots);
         }
         self.saved = DaemonDraft {
+            tickets: Some(settings.show_github_tickets),
             machine: server_machine,
             remote: server_remote,
             search_roots: settings.search_roots.clone(),
@@ -550,9 +547,18 @@ impl SettingsViewModel {
         Ok(())
     }
 
+    pub(crate) fn discard_daemon(&mut self) {
+        self.show_github_tickets = self.saved.tickets;
+        self.machine.clone_from(&self.saved.machine);
+        self.remote.clone_from(&self.saved.remote);
+        self.search_roots.clone_from(&self.saved.search_roots);
+        self.clear_status();
+    }
+
     /// Returns whether Daemon-persisted fields differ from the loaded values.
     pub fn daemon_fields_dirty(&self) -> bool {
-        self.machine.trim() != self.saved.machine
+        self.show_github_tickets != self.saved.tickets
+            || self.machine.trim() != self.saved.machine
             || self.remote.trim() != self.saved.remote
             || self.search_roots != self.saved.search_roots
     }
@@ -572,7 +578,9 @@ impl SettingsViewModel {
             },
             search_roots: (self.search_roots != self.saved.search_roots)
                 .then(|| self.search_roots.clone()),
-            show_github_tickets: None,
+            show_github_tickets: self
+                .show_github_tickets
+                .filter(|_| self.saved.tickets != self.show_github_tickets),
             recent_directories: None,
         }
     }
@@ -580,6 +588,7 @@ impl SettingsViewModel {
     /// Captures the live draft before a `settings.update` request.
     pub fn draft(&self) -> SettingsDraft {
         SettingsDraft {
+            tickets: self.show_github_tickets,
             machine: self.machine.clone(),
             remote: self.remote.clone(),
             search_roots: self.search_roots.clone(),
@@ -588,7 +597,9 @@ impl SettingsViewModel {
 
     /// Applies a `settings.update` result without discarding edits made while it was in flight.
     pub fn apply_saved(&mut self, result: &SettingsGetResult, sent: &SettingsDraft) {
-        self.show_github_tickets = Some(result.show_github_tickets);
+        if self.show_github_tickets == sent.tickets {
+            self.show_github_tickets = Some(result.show_github_tickets);
+        }
         let server_machine = result.machine.clone().unwrap_or_default();
         let server_remote = result.remote.clone().unwrap_or_default();
         if self.machine == sent.machine {
@@ -601,6 +612,7 @@ impl SettingsViewModel {
             self.search_roots.clone_from(&result.search_roots);
         }
         self.saved = DaemonDraft {
+            tickets: Some(result.show_github_tickets),
             machine: server_machine,
             remote: server_remote,
             search_roots: result.search_roots.clone(),
@@ -858,6 +870,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ticket_draft_tracks_each_daemon_independently() {
+        let mut first = SettingsViewModel::new(ClientSettings::default());
+        let mut second = SettingsViewModel::new(ClientSettings::default());
+        for model in [&mut first, &mut second] {
+            model.apply_settings(&settings_get());
+            model.show_github_tickets = Some(false);
+            assert!(model.daemon_fields_dirty());
+            assert_eq!(
+                model.daemon_update_params().show_github_tickets,
+                Some(false)
+            );
+        }
+        let mut saved = settings_get();
+        saved.show_github_tickets = false;
+        first.apply_saved(&saved, &first.draft());
+        second.set_error("offline");
+        assert!(!first.daemon_fields_dirty());
+        assert!(second.daemon_fields_dirty());
+        assert_eq!(
+            second.daemon_update_params().show_github_tickets,
+            Some(false)
+        );
+    }
     fn settings_get() -> SettingsGetResult {
         SettingsGetResult {
             machine: Some("laptop".to_owned()),
@@ -1050,6 +1086,66 @@ mod tests {
     }
 
     #[test]
+    fn client_settings_usage_pins_keep_no_choice_apart_from_an_empty_choice() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join("client-settings.json");
+        let default = ClientSettings::default();
+        assert_eq!(default.usage_pins, None);
+        default.save_to_path(&path).expect("save defaults");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        assert!(
+            saved.get("usage_pins").is_none(),
+            "no saved choice must not write a pins value: {saved}"
+        );
+
+        let mut chosen = ClientSettings {
+            usage_pins: Some(Vec::new()),
+            ..ClientSettings::default()
+        };
+        chosen.save_to_path(&path).expect("save empty choice");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        assert_eq!(saved["usage_pins"], serde_json::json!([]));
+        let loaded = ClientSettings::load_from_path(&path).expect("reload empty choice");
+        assert_eq!(loaded.usage_pins, Some(Vec::new()));
+
+        chosen.usage_pins = Some(vec!["alpha".into(), "beta".into()]);
+        chosen.save_to_path(&path).expect("save pins");
+        let loaded = ClientSettings::load_from_path(&path).expect("reload pins");
+        assert_eq!(loaded.usage_pins, Some(vec!["alpha".into(), "beta".into()]));
+
+        std::fs::write(
+            &path,
+            r#"{"reduce_motion":true,"editor_preset":"zed","custom_local_template":"my-editor {path}"}"#,
+        )
+        .expect("write old settings");
+        let loaded = ClientSettings::load_from_path(&path).expect("load old settings");
+        assert_eq!(loaded.usage_pins, None);
+        assert!(loaded.reduce_motion);
+        assert_eq!(loaded.editor_preset, EditorPreset::Zed);
+    }
+
+    #[test]
+    fn client_settings_unknown_usage_pin_keeps_other_settings() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join("client-settings.json");
+        std::fs::write(
+            &path,
+            r#"{"usage_pins":["alpha","future-harness"],"reduce_motion":true,"editor_preset":"cursor","ui_scale":"110"}"#,
+        )
+        .expect("write settings");
+        let loaded = ClientSettings::load_from_path(&path).expect("load settings");
+        assert_eq!(
+            loaded.usage_pins,
+            Some(vec!["alpha".into(), "future-harness".into()])
+        );
+        assert!(loaded.reduce_motion);
+        assert_eq!(loaded.editor_preset, EditorPreset::Cursor);
+        assert_eq!(loaded.ui_scale, UiScale::Medium);
+    }
+
+    #[test]
     fn missing_client_settings_file_returns_defaults() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
         let loaded =
@@ -1184,7 +1280,7 @@ mod tests {
     }
 
     #[test]
-    fn client_save_queue_serializes_in_flight_queued_and_debounced_saves() {
+    fn client_save_queue_serializes_in_flight_and_queued_saves() {
         let mut queue = super::ClientSaveQueue::default();
         let tmp = tempfile::TempDir::new().expect("temp dir");
         let path = tmp.path().join(CLIENT_SETTINGS_FILE);
@@ -1192,10 +1288,6 @@ mod tests {
         model.set_editor_preset(EditorPreset::Custom);
         model.set_text(super::SettingsField::CustomTemplate, "first".to_owned());
         let first = model.client_settings().clone();
-        let first_debounce = queue.next_debounce();
-        let second_debounce = queue.next_debounce();
-        assert!(!queue.is_current_debounce(first_debounce));
-        assert!(queue.is_current_debounce(second_debounce));
 
         assert_eq!(
             queue.request(path.clone()),
@@ -1224,8 +1316,7 @@ mod tests {
             super::SettingsField::CustomTemplate,
             "first-queued-final".to_owned(),
         );
-        let final_debounce = queue.next_debounce();
-        assert!(queue.is_current_debounce(final_debounce));
+
         assert_eq!(queue.finish(1), super::SaveFinish::Stale);
         assert_eq!(
             queue.request(path.clone()),

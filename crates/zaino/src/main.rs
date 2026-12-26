@@ -78,10 +78,11 @@ fn main() -> anyhow::Result<()> {
 
             cx.spawn(async move |cx| {
                 let open_result = cx
-                    .open_window(options, move |_, cx| {
+                    .open_window(options, move |window, cx| {
                         let shell =
                             cx.new(|cx| ZainoShell::new(Arc::clone(&rt), fonts.clone(), cx));
                         ZainoShell::register_quit(&shell, cx);
+                        ZainoShell::guard_window(&shell, window, cx);
                         shell
                     })
                     .await;

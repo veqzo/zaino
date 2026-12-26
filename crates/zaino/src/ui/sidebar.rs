@@ -19,7 +19,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
     div,
 };
-use zaino_protocol::{HarnessKind, SessionStateKind, UsageGetResult};
+use zaino_protocol::{SessionStateKind, UsageGetResult};
 
 use crate::assets::{FontFamilies, IconName};
 use crate::model::workspaces::{Tab, Workspaces};
@@ -72,7 +72,6 @@ pub(crate) struct SidebarModel {
     pub(crate) show_github_tickets: bool,
     pub(crate) sync: SyncBadge,
     pub(crate) context_menu_target: Option<String>,
-    pub(crate) usage_controls: (usize, BTreeSet<HarnessKind>, bool),
     /// Height of the usage view. `None` while there is no usage to show.
     pub(crate) usage_height: Option<f32>,
 }

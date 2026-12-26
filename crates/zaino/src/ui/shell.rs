@@ -5,11 +5,12 @@ pub(crate) mod daemons;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", debug_assertions)))]
 #[path = "../../tests/fixtures/screenshot_demo.rs"]
 pub(super) mod demo;
+mod leave;
 mod lineups;
 mod offline;
 pub(crate) mod packages;
 mod palette;
-mod quit;
+pub(crate) mod quit;
 #[cfg(all(test, debug_assertions))]
 mod scale_layout;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -181,7 +182,7 @@ pub struct ZainoShell {
     usage: usage::UsageView,
     usage_sidebar: gpui::Entity<usage::UsageSidebar>,
     usage_pin_trigger: gpui::FocusHandle,
-    usage_notice: gpui::Entity<usage::UsageNotice>,
+    usage_popover_focus: gpui::FocusHandle,
     offline_bar_view: gpui::Entity<daemons::OfflineBar>,
     right_panel: gpui::Entity<workspaces::RightPanel>,
     view_models: ViewModels,
@@ -191,6 +192,7 @@ pub struct ZainoShell {
     ssh: Option<crate::daemon_client::ws::SshProcess>,
     connecting: Option<gpui::Task<()>>,
     pub(crate) quitting: bool,
+    leave: leave::Leave,
     files_view: gpui::Entity<AgentConfigFiles>,
     effective_view: gpui::Entity<EffectiveConfigView>,
     root_focus: FocusHandle,
@@ -249,7 +251,6 @@ struct ViewModels {
     usage_table: crate::model::shared::Shared<Option<usage::UsageTableSnapshot>>,
     sync_popover: crate::model::shared::Shared<Option<sync_popover::SyncPopoverModel>>,
     ticket_details: crate::model::shared::Shared<Option<ticket_popover::TicketPopoverModel>>,
-    notice: crate::model::shared::Shared<Option<usage::UsageNoticeSnapshot>>,
     lineups: crate::model::shared::Shared<Option<lineups::LineupsSnapshot>>,
     right_panel: crate::model::shared::Shared<Option<workspaces::RightPanelModel>>,
 }
@@ -622,9 +623,11 @@ impl ZainoShell {
     /// Each view observes its model and never reads the shell.
     fn publish_view_models(&mut self, cx: &mut Context<Self>) {
         let reduce_motion = cx.reduce_motion();
-        let usage_sidebar = usage::sidebar_snapshot_from(self, reduce_motion);
+        let pins = self.settings_page.read(cx).usage_pins();
+        let now_epoch_seconds = self.clock.read(cx).millis(cx.background_executor().now()) / 1000;
+        let usage_sidebar =
+            usage::sidebar_snapshot_from(self, reduce_motion, pins, now_epoch_seconds);
         let usage_table = usage::table_snapshot_from(self, reduce_motion);
-        let notice = usage::notice_snapshot_from(self);
         let lineups = lineups::lineups_snapshot_from(self, reduce_motion);
         let panel_key = workspaces::right_panel_key(self);
         let panel = self.view_models.right_panel.as_ref();
@@ -640,11 +643,9 @@ impl ZainoShell {
         let models = &mut self.view_models;
         models.usage_sidebar.replace(Some(usage_sidebar));
         models.usage_table.replace(Some(usage_table));
-        models.notice.replace(Some(notice));
         models.lineups.replace(Some(lineups));
         models.usage_sidebar.publish(cx);
         models.usage_table.publish(cx);
-        models.notice.publish(cx);
         models.lineups.publish(cx);
         models.right_panel.publish(cx);
         self.publish_sync_popover(cx);
@@ -673,10 +674,6 @@ impl ZainoShell {
         if let Some(model) = &models.usage_table.entity {
             usage_table.update(cx, |view, cx| view.attach(model, cx));
         }
-        if let Some(model) = &models.notice.entity {
-            self.usage_notice
-                .update(cx, |view, cx| view.attach(model, cx));
-        }
         if let Some(model) = &models.lineups.entity {
             self.lineups_page
                 .update(cx, |view, cx| view.attach(model, cx));
@@ -691,6 +688,11 @@ impl ZainoShell {
         let show_github_tickets = self.settings_page.read(cx).show_github_tickets();
         let new_session_active = self.state.route == NavRoute::Workspace
             && self.workspace_shell.model.active() == Some(&Tab::NewSession);
+        let pins = self.settings_page.read(cx).usage_pins();
+        let usage_height = self.usage.observed.as_ref().map(|observed| {
+            let entries = usage::line::line_entries(Some(observed), pins.as_deref()).len();
+            usage::sidebar_height_design(entries)
+        });
         let model = SidebarModel {
             route: self.state.route,
             drift_hint: self.state.drift_hint(),
@@ -703,12 +705,7 @@ impl ZainoShell {
             show_github_tickets,
             sync: (*self.state.sync).clone(),
             context_menu_target: self.context_menu_view.read(cx).target().map(str::to_owned),
-            usage_controls: self.usage.sidebar_controls(),
-            usage_height: self
-                .usage
-                .observed
-                .is_some()
-                .then(|| usage::sidebar_height_design(&self.usage)),
+            usage_height,
         };
         self.sidebar_model.replace(model);
         self.sidebar_model.publish(cx);
@@ -863,7 +860,7 @@ impl ZainoShell {
     ) {
         let text = text.into();
         self.toast_view
-            .update(cx, |toast, cx| toast.show(&text, is_error, None, cx));
+            .update(cx, |toast, cx| toast.show(&text, is_error, cx));
     }
 
     fn schedule_toast_clear(&mut self, cx: &mut Context<Self>) {
@@ -1035,6 +1032,10 @@ impl ZainoShell {
             self.pin_key(&event.keystroke.key, cx);
             return;
         }
+        if self.usage.pins_open && self.handle_pins_key(&event.keystroke.key, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         // Focus can leave the hold button, so Escape also arrives here.
         if event.keystroke.key == "escape"
             && !self.palette_view.read(cx).is_open()
@@ -1138,8 +1139,6 @@ impl ZainoShell {
             "escape" => {
                 if self.dismiss_new_session_menu(window, cx) {
                     cx.notify();
-                } else if self.usage.pins_open {
-                    self.close_pins(window, cx);
                 } else if self.sync.is_popover_open() {
                     self.dismiss_conflict(window, cx);
                 } else if window.focused(cx).is_some() && !self.root_focus.is_focused(window) {
@@ -1186,7 +1185,6 @@ impl ZainoShell {
         cx: &mut Context<Self>,
         now: Instant,
     ) -> gpui::Div {
-        let usage_notice = self.render_usage_notice(window, cx);
         let connection = (*self.connection).clone();
         let content = match connection {
             ConnectionState::Connecting | ConnectionState::Retrying => div()
@@ -1205,7 +1203,7 @@ impl ZainoShell {
             }
             ConnectionState::Connected { .. } => match self.state.route {
                 NavRoute::AgentConfig(_) => self.render_agent_config_page(cx, now),
-                NavRoute::Settings => cached_page(self.settings_page.clone()),
+                NavRoute::Settings => self.render_settings(window, cx),
                 NavRoute::Workspace => self.render_workspace_content(window, cx, now),
                 NavRoute::Lineups => self.render_lineups(window, cx, now),
                 NavRoute::SkillPackages => cached_page(self.packages.clone()),
@@ -1239,7 +1237,6 @@ impl ZainoShell {
                     .when(!self.connection.is_connected(), |panel| {
                         panel.children(self.offline_bar(cx))
                     })
-                    .children(usage_notice)
                     // Scroll scaled pages independently of the drawer and tabs.
                     .child(
                         if window.rem_size() > px(crate::theme::BASE_REM) && !self.shows_session() {
@@ -1723,6 +1720,7 @@ impl Render for ZainoShell {
             self.clock.update(cx, |clock, _| clock.hide());
             return div().size_full().child(remote.clone()).into_any_element();
         }
+        self.guard_route(cx);
         let overlays = self.render_overlays(cx);
         // The overlays are siblings of the shell, so its keys and text style are set here.
         crate::theme::typography(crate::theme::TextRole::Body)
@@ -1754,6 +1752,7 @@ impl Render for ZainoShell {
             .child(self.shell_view.clone().cached(overlay_fill()))
             .child(self.wake.clone())
             .children(overlays)
+            .children(self.leave_dialog(window, cx))
             .child(crate::ui::text_input::caret_layer(window, cx))
             .into_any_element()
     }

@@ -166,6 +166,38 @@ impl ZainoShell {
 }
 
 impl Connections {
+    pub(crate) fn last_sync(&self, daemon: &DaemonId, cx: &gpui::App) -> String {
+        self.rows
+            .iter()
+            .filter_map(|(_, weak)| weak.upgrade())
+            .find(|shell| &shell.read(cx).daemon == daemon)
+            .map_or_else(
+                || "Unknown".into(),
+                |shell| {
+                    shell
+                        .read(cx)
+                        .sync
+                        .last_sync_label(cx.background_executor().now())
+                },
+            )
+    }
+    pub(crate) fn name(&self, index: usize) -> &str {
+        &self.rows[index].0
+    }
+    pub(crate) fn offline(&self, index: usize, cx: &gpui::App) -> Option<String> {
+        let source = self.sources[index].as_ref()?;
+        match &**source.read(cx) {
+            ConnectionState::Connected { .. } => None,
+            ConnectionState::Offline { reason } => Some(reason.clone()),
+            _ => Some("Connecting…".into()),
+        }
+    }
+    pub(crate) fn reconnect_at(&self, index: usize, cx: &mut gpui::App) {
+        if let Some(shell) = self.rows[index].1.upgrade() {
+            shell.update(cx, ZainoShell::reconnect);
+        }
+    }
+
     fn bar_height_design(&self, cx: &gpui::App) -> f32 {
         let mut height = 13.0;
         for (index, source) in self.sources.iter().enumerate() {
@@ -227,8 +259,33 @@ impl Connections {
         models
     }
 
-    fn activate(&mut self, index: usize, cx: &mut Context<Self>) -> Option<Entity<ZainoShell>> {
+    fn activate(
+        &mut self,
+        index: usize,
+        session: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ZainoShell>> {
         let target = self.rows.get(index)?.1.upgrade()?;
+        if index != self.selected
+            && let Some(old) = self.rows[self.selected].1.upgrade()
+        {
+            let group = cx.weak_entity();
+            let destination = session.map(|id| (target.read(cx).daemon.0.clone(), id.to_owned()));
+            let resume = move |cx: &mut gpui::App| {
+                let Some(group) = group.upgrade() else {
+                    return;
+                };
+                group.update(cx, |group, cx| match destination {
+                    Some((daemon, id)) => {
+                        group.open_session(daemon.as_deref(), &id, cx);
+                    }
+                    None => group.select(index, cx),
+                });
+            };
+            if old.update(cx, |shell, cx| shell.ask_leave(resume, cx)) {
+                return None;
+            }
+        }
         if let Some(old) = self.rows.get(self.selected).and_then(|row| row.1.upgrade()) {
             old.update(cx, |shell, cx| {
                 shell.focus_lost = None;
@@ -247,10 +304,14 @@ impl Connections {
         Some(target)
     }
 
-    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(target) = self.activate(index, cx) {
+    pub(crate) fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(target) = self.activate(index, None, cx) {
             target.update(cx, |shell, cx| {
                 shell.state.navigate(NavRoute::Settings);
+                shell.settings_page.update(cx, |page, cx| {
+                    page.section = crate::ui::views::settings::Section::Daemons;
+                    cx.notify();
+                });
                 cx.notify();
             });
         }
@@ -266,7 +327,7 @@ impl Connections {
             weak.upgrade()
                 .is_some_and(|shell| shell.read(cx).daemon.0.as_deref() == daemon)
         })?;
-        let target = self.activate(index, cx)?;
+        let target = self.activate(index, Some(session_id), cx)?;
         let session_id = session_id.to_owned();
         target.update(cx, |shell, cx| {
             shell.change_workspace_tabs(cx, |model| model.open_session(&session_id, false));
@@ -384,9 +445,14 @@ mod tests {
         rt.block_on(tokio::task::yield_now());
         view.run_until_parked_with_frame();
         assert!(view.drawn_bounds("settings-github-tickets-1").is_none());
-        let button = view.drawn_bounds("daemon-reconnect-1").unwrap();
+        for id in ["Daemons", "settings-daemon-1"] {
+            let bounds = view.drawn_bounds(id).unwrap();
+            view.simulate_click(bounds.center(), Modifiers::default());
+            view.run_until_parked_with_frame();
+        }
+        let button = view.drawn_bounds("settings-reconnect").unwrap();
         assert_eq!(button.size.height, px(30.));
-        assert!(button.right() < view.drawn_bounds("Daemon").unwrap().right());
+        assert!(button.right() < view.drawn_bounds("Offline").unwrap().right());
         view.simulate_click(button.center(), Modifiers::default());
         view.update(|_, cx| {
             let local = root.read(cx);
@@ -434,17 +500,110 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn remote_settings_detail_and_partial_save(app: &mut TestAppContext) {
+        let (rt, root, mut view) = settings_window(app).await;
+        rt.block_on(tokio::task::yield_now());
+        view.run_until_parked_with_frame();
+        let click = |view: &mut gpui::VisualTestContext, id: &'static str| {
+            let bounds = view.drawn_bounds(id).unwrap();
+            view.simulate_click(bounds.center(), Modifiers::default());
+            view.run_until_parked_with_frame();
+        };
+        click(&mut view, "Daemons");
+        click(&mut view, "settings-daemon-1");
+        assert!(view.drawn_bounds("settings-machine").is_some());
+        assert!(view.drawn_bounds("settings-last-sync").is_some());
+        click(&mut view, "settings-machine");
+        view.simulate_input("build");
+        view.run_until_parked_with_frame();
+        assert!(view.drawn_bounds("settings-save").is_some());
+        click(&mut view, "settings-discard");
+        assert!(view.drawn_bounds("settings-save").is_none());
+        click(&mut view, "Workspaces");
+        click(&mut view, "settings-github-tickets-0");
+        click(&mut view, "settings-github-tickets-1");
+        let peer = view.update(|_, cx| root.read(cx).remotes[0].clone());
+        peer.update(&mut view, |shell, cx| {
+            *shell.connection = ConnectionState::Offline {
+                reason: "Lost connection".into(),
+            };
+            shell.set_client(None, cx);
+            cx.notify();
+        });
+        view.run_until_parked_with_frame();
+        click(&mut view, "settings-save");
+        rt.block_on(tokio::task::yield_now());
+        view.run_until_parked_with_frame();
+        assert!(view.drawn_bounds("settings-failed-Build").is_some());
+        click(&mut view, "settings-discard");
+        view.update(|_, cx| {
+            assert!(!root.read(cx).show_github_tickets(cx));
+            assert!(peer.read(cx).show_github_tickets(cx));
+        });
+    }
+
+    #[gpui::test]
+    async fn settings_leave_asks_before_navigation_and_close(app: &mut TestAppContext) {
+        let (rt, root, mut view) = settings_window(app).await;
+        rt.block_on(tokio::task::yield_now());
+        view.run_until_parked_with_frame();
+        let click = |view: &mut gpui::VisualTestContext, id: &'static str| {
+            let bounds = view.drawn_bounds(id).expect(id);
+            view.simulate_click(bounds.center(), Modifiers::default());
+            view.run_until_parked_with_frame();
+        };
+        click(&mut view, "ui-scale-125");
+        view.update(|window, cx| {
+            root.update(cx, |shell, cx| {
+                shell.activate_sidebar(SidebarItem::SkillPackages, window, cx);
+            });
+        });
+        view.run_until_parked_with_frame();
+        click(&mut view, "settings-stay");
+        assert_eq!(
+            view.update(|_, cx| root.read(cx).state.route),
+            NavRoute::Settings
+        );
+        view.update(|_, cx| ZainoShell::register_quit(&root, cx));
+        view.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-q"
+        } else {
+            "ctrl-q"
+        });
+        view.run_until_parked_with_frame();
+        assert!(!view.update(|_, cx| root.read(cx).quitting));
+        click(&mut view, "settings-stay");
+        let connections = view.update(|_, cx| connections_of(root.read(cx), cx).unwrap());
+        connections.update(&mut view, |group, cx| group.select(1, cx));
+        view.run_until_parked_with_frame();
+        assert_eq!(view.update(|_, cx| connections.read(cx).selected()), 0);
+        click(&mut view, "settings-stay");
+        let remote = view.update(|_, cx| root.read(cx).remotes[0].clone());
+        remote.update(&mut view, |shell, _| {
+            shell.daemon = DaemonId(Some("build".into()));
+            shell.state.navigate(NavRoute::Workspace);
+        });
+        connections.update(&mut view, |group, cx| {
+            group.open_session(Some("build"), "removed-session", cx);
+        });
+        view.run_until_parked_with_frame();
+        click(&mut view, "settings-leave-discard");
+        assert_eq!(
+            view.update(|_, cx| remote.read(cx).state.route),
+            NavRoute::Workspace
+        );
+        assert_eq!(view.update(|_, cx| connections.read(cx).selected()), 1);
+    }
+    #[gpui::test]
     async fn settings_column_scales(app: &mut TestAppContext) {
         let (_rt, _root, mut view) = settings_window(app).await;
         let view = &mut view;
-        for (width, height, base, expected) in [
-            (1024., 700., 16., 600.),
-            (1280., 800., 16., 600.),
-            (1920., 1080., 20., 750.),
-            // Below the design width at 150 %, Settings keeps its 580-unit
-            // scrollable minimum (798 = 580 * 1.5 - 2 * 24 * 1.5 padding).
-            (1024., 700., 24., 798.),
-            (1280., 800., 24., 828.),
+        for (width, height, base) in [
+            (1024., 700., 16.),
+            (1280., 800., 16.),
+            (1920., 1080., 20.),
+            (1024., 700., 24.),
+            (1280., 800., 24.),
         ] {
             view.simulate_resize(gpui::size(px(width), px(height)));
             view.update(|window, _| {
@@ -453,16 +612,19 @@ mod tests {
             });
             view.run_until_parked_with_frame();
             let column = view.drawn_bounds("settings-panel").unwrap();
-            let card = view.drawn_bounds("Daemon").unwrap();
-            assert_eq!(card.size.width, px(expected));
-            assert_eq!(card.center().x, column.center().x);
+            let card = view.drawn_bounds("Appearance").unwrap();
+            let nav = view.drawn_bounds("General").unwrap();
+            let scale = base / 16.;
+            assert_eq!(nav.size.width, px(150. * scale));
+            assert_eq!(card.left() - nav.right(), px(36. * scale));
+            assert_eq!(
+                card.size.width,
+                (column.size.width - px(234. * scale)).min(px(624. * scale))
+            );
+            assert!(((card.right() + nav.left()) / 2. - column.center().x).abs() <= px(1.));
             assert_eq!(
                 view.drawn_bounds("Editor").unwrap().size.width,
                 card.size.width
-            );
-            assert_eq!(
-                view.drawn_bounds("settings-machine").unwrap().left() - card.left(),
-                px(1. + base)
             );
         }
     }
@@ -472,6 +634,9 @@ mod tests {
     async fn remote_switch_reverses_during_slide(app: &mut TestAppContext) {
         let (rt, root, mut view) = settings_window(app).await;
         let view = &mut view;
+        let bounds = view.drawn_bounds("Workspaces").unwrap();
+        view.simulate_click(bounds.center(), Modifiers::default());
+        view.run_until_parked_with_frame();
         view.simulate_resize(gpui::size(px(1200.), px(3000.)));
         rt.block_on(tokio::task::yield_now());
         view.run_until_parked_with_frame();
@@ -523,6 +688,9 @@ mod tests {
     async fn github_switch_tracks_remote_settings_and_connection(app: &mut TestAppContext) {
         let (rt, root, mut view) = settings_window(app).await;
         let view = &mut view;
+        let bounds = view.drawn_bounds("Workspaces").unwrap();
+        view.simulate_click(bounds.center(), Modifiers::default());
+        view.run_until_parked_with_frame();
         assert!(
             view.drawn_bounds("settings-session-progress-sidebar")
                 .is_none(),
@@ -605,6 +773,9 @@ mod tests {
             shell
         });
         let view = &mut view;
+        let list = view.drawn_bounds("Daemons").unwrap();
+        view.simulate_click(list.center(), gpui::Modifiers::default());
+        view.run_until_parked_with_frame();
         let button = view.drawn_bounds("daemon-select-1").unwrap();
         view.simulate_click(button.center(), Modifiers::default());
         let deadline = Instant::now() + Duration::from_secs(5);

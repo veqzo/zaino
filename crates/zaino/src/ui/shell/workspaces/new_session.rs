@@ -7,6 +7,7 @@ use crate::harness_look::harness_look;
 use crate::model::ConnectionState;
 use crate::theme::ColorToken;
 use crate::ui::components::icon;
+use crate::ui::shell::usage;
 use crate::ui::text_input::text_field;
 use gpui::prelude::FluentBuilder as _;
 use zaino_protocol::{HarnessKind, LineupDto};
@@ -407,12 +408,23 @@ impl ZainoShell {
             .flex()
             .flex_col()
             .gap(unit(14.))
-            .text_size(unit(13.))
-            .child(
-                crate::theme::typography(crate::theme::TextRole::NewSession)
-                    .debug_selector(|| "new-session-title".into())
-                    .child("New session"),
-            );
+            .text_size(unit(13.));
+        if let Some(suggestion) = self.usage.suggestion(&self.lineups) {
+            let key = suggestion.key().clone();
+            let target = suggestion.target();
+            column = column.child(usage::render_quiet_suggestion(
+                &suggestion,
+                cx.listener(move |shell, _, _, cx| {
+                    shell.confirm_suggestion(&key, &target, cx);
+                    cx.notify();
+                }),
+            ));
+        }
+        column = column.child(
+            crate::theme::typography(crate::theme::TextRole::NewSession)
+                .debug_selector(|| "new-session-title".into())
+                .child("New session"),
+        );
         let lineup_label = self
             .active_lineup()
             .map_or("Select Lineup", |l| l.name.as_str())

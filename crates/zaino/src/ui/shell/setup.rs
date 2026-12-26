@@ -7,7 +7,7 @@ struct ShellViews {
     lineups_page: gpui::Entity<lineups::LineupsPage>,
     usage_sidebar: gpui::Entity<usage::UsageSidebar>,
     usage_pin_trigger: gpui::FocusHandle,
-    usage_notice: gpui::Entity<usage::UsageNotice>,
+    usage_popover_focus: gpui::FocusHandle,
     offline_bar_view: gpui::Entity<daemons::OfflineBar>,
     right_panel: gpui::Entity<workspaces::RightPanel>,
     files_view: gpui::Entity<AgentConfigFiles>,
@@ -69,7 +69,7 @@ impl ZainoShell {
             usage: usage::UsageView::default(),
             usage_sidebar: views.usage_sidebar,
             usage_pin_trigger: views.usage_pin_trigger,
-            usage_notice: views.usage_notice,
+            usage_popover_focus: views.usage_popover_focus,
             offline_bar_view: views.offline_bar_view,
             right_panel: views.right_panel,
             view_models: ViewModels::default(),
@@ -79,6 +79,7 @@ impl ZainoShell {
             ssh: None,
             connecting: None,
             quitting: false,
+            leave: leave::Leave::default(),
             files_view: views.files_view,
             effective_view: views.effective_view,
             root_focus: cx.focus_handle(),
@@ -199,9 +200,14 @@ impl ZainoShell {
         let lineups = lineups::Lineups::new(cx, orb_bounds);
         let usage_table = cx.new(|_| usage::UsageTable::new(&shell_entity, fonts.clone()));
         let usage_pin_trigger = cx.focus_handle().tab_stop(true);
-        let usage_sidebar =
-            cx.new(|_| usage::UsageSidebar::new(&shell_entity, usage_pin_trigger.clone()));
-        let usage_notice = cx.new(|_| usage::UsageNotice::new(&shell_entity));
+        let usage_popover_focus = cx.focus_handle().tab_stop(true);
+        let usage_sidebar = cx.new(|_| {
+            usage::UsageSidebar::new(
+                &shell_entity,
+                usage_pin_trigger.clone(),
+                usage_popover_focus.clone(),
+            )
+        });
         let lineups_page = cx.new(|_| {
             lineups::LineupsPage::new(
                 &shell_entity,
@@ -218,7 +224,7 @@ impl ZainoShell {
         let palette_view =
             cx.new(|cx| palette::PaletteView::new(shell_weak.clone(), reduce_motion, cx));
         let context_menu_view = cx.new(|_| context_menu::ContextMenuView::new(shell_weak.clone()));
-        let toast_view = cx.new(|_| toast::ToastView::new(shell_weak.clone()));
+        let toast_view = cx.new(|_| toast::ToastView::new());
         let island_view = cx.new(|_| workspaces::IslandView::new(shell_weak.clone()));
         let ticket_details_view =
             cx.new(|_| ticket_popover::TicketPopover::new(shell_weak.clone()));
@@ -245,7 +251,7 @@ impl ZainoShell {
             lineups_page,
             usage_sidebar,
             usage_pin_trigger,
-            usage_notice,
+            usage_popover_focus,
             offline_bar_view,
             right_panel,
             files_view,
@@ -308,6 +314,7 @@ impl ZainoShell {
         .detach();
         let settings_page = shell.settings_page.clone();
         cx.observe(&settings_page, |shell, _, cx| {
+            shell.finish_leave(cx);
             shell.publish_models(cx);
         })
         .detach();

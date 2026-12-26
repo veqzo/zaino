@@ -1,4 +1,4 @@
-//! Toasts, the usage notice, the offline bar and overlay scrollbars (#252).
+//! Toasts, the offline bar and overlay scrollbars (#252).
 use super::*;
 use crate::daemon_client::{DaemonClientError, DaemonNotification};
 use crate::model::ConnectionState;
@@ -67,34 +67,6 @@ async fn a_new_sync_toast_replaces_the_current_toast(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn usage_notice_has_a_badge_and_collapses(app: &mut TestAppContext) {
-    let mut fixture = Fixture::new(app).await.unwrap();
-    show_usage_notice(&mut fixture);
-    settle(&mut fixture);
-    fixture.wait("usage-badge");
-    assert_eq!(fixture.wait("usage-notice").size.height, px(40.0));
-
-    fixture.click("usage-dismiss");
-    fixture.advance(50);
-    let mid = fixture.wait("usage-notice").size.height;
-    assert!(mid > px(0.0) && mid < px(40.0), "{mid:?}");
-    settle(&mut fixture);
-    assert!(fixture.view.drawn_bounds("usage-notice").is_none());
-    assert!(!fixture.requests_frames());
-}
-
-#[gpui::test]
-async fn usage_notice_jumps_shut_under_reduce_motion(app: &mut TestAppContext) {
-    let mut fixture = Fixture::new(app).await.unwrap();
-    show_usage_notice(&mut fixture);
-    fixture.freeze_motion();
-    assert_eq!(fixture.wait("usage-notice").size.height, px(40.0));
-    fixture.click("usage-dismiss");
-    fixture.view.run_until_parked_with_frame();
-    assert!(fixture.view.drawn_bounds("usage-notice").is_none());
-}
-
-#[gpui::test]
 async fn offline_bar_stays_inside_the_rounded_panel(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.wait("main-panel");
@@ -137,6 +109,8 @@ async fn scrollbar_appears_only_for_long_content_and_follows_the_wheel(app: &mut
         .simulate_resize(gpui::size(px(1280.0), px(3000.0)));
     fixture.view.run_until_parked_with_frame();
     fixture.wait("settings-panel");
+    fixture.click("Daemons");
+    fixture.click("settings-daemon-0");
     assert!(
         fixture
             .view
@@ -169,11 +143,22 @@ async fn settings_scrollbar_stays_clear_of_cards_at_each_supported_width(app: &m
     fixture.freeze_motion();
     fixture.click("nav-settings");
     fixture.wait("settings-panel");
+    fixture.click("Daemons");
+    fixture.click("settings-daemon-0");
     for (width, height) in [(1024.0, 700.0), (1280.0, 800.0), (1920.0, 1080.0)] {
         fixture
             .view
             .simulate_resize(gpui::size(px(width), px(height)));
         fixture.view.run_until_parked_with_frame();
+        if fixture
+            .view
+            .drawn_bounds("scrollbar-settings-scroll")
+            .is_none()
+        {
+            let content = fixture.wait("settings-content");
+            assert!(content.bottom() <= fixture.wait("main-panel").bottom());
+            continue;
+        }
         let thumb = fixture.wait("scrollbar-settings-scroll");
         let card = fixture.wait("Daemon");
         let main = fixture.wait("main-panel");

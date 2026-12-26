@@ -233,12 +233,7 @@ impl ZainoShell {
         now: Instant,
     ) -> Option<Div> {
         let diff_tab = matches!(self.workspace_shell.model.active(), Some(Tab::Diff { .. }));
-        let top = if diff_tab {
-            let notice = self.usage.has_notice(&self.lineups);
-            unit(98.0 + if notice { 40.0 } else { 0.0 })
-        } else {
-            unit(56.0)
-        };
+        let top = if diff_tab { unit(98.0) } else { unit(56.0) };
         let animate = motion_enabled(window, cx);
         let workspace = &mut self.workspace_shell;
         let tab = workspace.model.active();

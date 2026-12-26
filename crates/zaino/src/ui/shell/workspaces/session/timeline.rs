@@ -119,7 +119,10 @@ pub(in crate::ui::shell) struct Timeline {
     pub(super) commands: Vec<HarnessCommand>,
     pub(super) list: ListState,
     pub(super) rows: Vec<Row>,
-    next_row: u64,
+    pub(super) next_row: u64,
+    pub(super) next_agent_msg: u64,
+    pub(super) agent_stream: Option<AgentStreamState>,
+    pub(super) agent_messages: HashMap<u64, String>,
     permissions: BTreeMap<String, usize>,
     permission_tools: HashMap<String, Vec<usize>>,
     tools: HashMap<String, usize>,
@@ -155,6 +158,9 @@ impl Default for Timeline {
             list,
             rows: Vec::new(),
             next_row: 0,
+            next_agent_msg: 0,
+            agent_stream: None,
+            agent_messages: HashMap::new(),
             permissions: BTreeMap::new(),
             permission_tools: HashMap::new(),
             tools: HashMap::new(),
@@ -179,10 +185,26 @@ pub(super) struct Row {
 pub(super) enum Content {
     User(SharedString),
     ChildResult(SharedString),
-    Agent(String),
+    AgentBlock(AgentBlockRow),
     Permission(Permission),
     Plan(Plan),
     WorkGroup(WorkGroupRow),
+}
+
+pub(super) struct AgentBlockRow {
+    pub(super) msg_id: u64,
+    pub(super) block: std::sync::Arc<crate::model::agent_config::markdown::MarkdownBlock>,
+    pub(super) block_index: usize,
+    pub(super) is_first: bool,
+}
+
+pub(super) struct AgentStreamState {
+    pub(super) msg_id: u64,
+    pub(super) msg_seq: u64,
+    pub(super) stream: crate::model::agent_config::markdown_streaming::StreamingMarkdown,
+    pub(super) finished_rows: usize,
+    pub(super) open_start: usize,
+    pub(super) open_count: usize,
 }
 
 impl Content {
@@ -190,7 +212,7 @@ impl Content {
     pub(super) fn parts(&self, opened_work: &HashSet<String>) -> Vec<Part> {
         match self {
             Self::User(text) | Self::ChildResult(text) => vec![Part::new(text.clone())],
-            Self::Agent(text) => vec![Part::new(agent_line(text).to_owned())],
+            Self::AgentBlock(block_row) => super::agent_markdown::block_parts(&block_row.block),
             Self::Permission(permission) => {
                 let result = permission
                     .result
@@ -210,11 +232,6 @@ impl Content {
             Self::Plan(_) => Vec::new(),
         }
     }
-}
-
-/// A hard line without the break that ends it.
-pub(super) fn agent_line(text: &str) -> &str {
-    text.strip_suffix('\n').unwrap_or(text)
 }
 
 pub(super) struct Permission {
@@ -610,29 +627,8 @@ impl Timeline {
         None
     }
 
-    // A hard line break is a shaping boundary. Retain the delimiter in the
-    // preceding row so concatenating the rows always returns the wire text.
-    fn append_message(&mut self, text: &str, live: bool) {
-        let mut index = if matches!(
-            self.rows.last().map(|row| &row.content),
-            Some(Content::Agent(_))
-        ) {
-            self.rows.len() - 1
-        } else {
-            self.push(Content::Agent(String::new()), live)
-        };
-        self.list.remeasure_items(index..index + 1);
-        for part in text.split_inclusive('\n') {
-            if let Content::Agent(line) = &mut self.rows[index].content {
-                line.push_str(part);
-            }
-            if part.ends_with('\n') {
-                index = self.push(Content::Agent(String::new()), false);
-            }
-        }
-    }
-
     fn push(&mut self, content: Content, fresh: bool) -> usize {
+        self.finish_agent_stream();
         let index = self.rows.len();
         self.next_row += 1;
         self.rows.push(Row {
@@ -1213,17 +1209,16 @@ mod tests {
             timeline
                 .rows
                 .iter()
-                .all(|row| matches!(row.content, super::Content::Agent(_)))
+                .all(|row| matches!(row.content, super::Content::AgentBlock(_)))
         );
-        let text: String = timeline
-            .rows
-            .iter()
-            .map(|row| match &row.content {
-                super::Content::Agent(text) => text.as_str(),
-                _ => "",
-            })
-            .collect();
-        assert_eq!(text, parts.concat());
+        let msg_id = match &timeline.rows[0].content {
+            super::Content::AgentBlock(block) => block.msg_id,
+            _ => 0,
+        };
+        assert_eq!(
+            timeline.agent_message_raw(msg_id),
+            Some(parts.concat().as_str())
+        );
     }
 
     #[test]

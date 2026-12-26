@@ -1,0 +1,207 @@
+//! Safe web URL validation, editor file reference parsing, and inline file linkification.
+
+use super::markdown::{FileRef, InlineSpan, MarkdownBlock, append_span_to};
+
+/// Returns whether `url` is safe to open in the system browser.
+///
+/// Allows only `http://`, `https://`, and `mailto:` with no control characters.
+#[must_use]
+pub fn is_allowed_web_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    {
+        return !rest.is_empty() && !rest.starts_with(char::is_whitespace);
+    }
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        return !rest.is_empty() && !rest.starts_with(char::is_whitespace);
+    }
+    false
+}
+
+/// Parses a relative or absolute file link with an optional `:line` suffix.
+///
+/// Rejects URL schemes, control characters, parent traversal, and paths starting with `-`.
+#[must_use]
+pub fn parse_file_ref(target: &str) -> Option<FileRef> {
+    if target.is_empty()
+        || target.chars().any(char::is_control)
+        || target.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    if target.starts_with('-') {
+        return None;
+    }
+    let (raw_path, line) = split_line_suffix(target);
+    if raw_path.is_empty() || raw_path.starts_with('-') {
+        return None;
+    }
+    let is_windows_drive = matches!(
+        raw_path.as_bytes(),
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()
+    );
+    if !is_windows_drive && raw_path.contains(':') {
+        return None;
+    }
+    if raw_path.split(['/', '\\']).any(|segment| segment == "..") {
+        return None;
+    }
+    if !looks_like_file_path(raw_path, is_windows_drive) {
+        return None;
+    }
+    Some(FileRef {
+        path: raw_path.to_owned(),
+        line,
+    })
+}
+
+fn split_line_suffix(target: &str) -> (&str, Option<u32>) {
+    let Some((prefix, suffix)) = target.rsplit_once(':') else {
+        return (target, None);
+    };
+    if !prefix.is_empty()
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(line) = suffix.parse::<u32>()
+        && line >= 1
+    {
+        return (prefix, Some(line));
+    }
+    (target, None)
+}
+
+fn looks_like_file_path(path: &str, is_windows_drive: bool) -> bool {
+    if is_windows_drive || path.contains('/') || path.contains('\\') {
+        return true;
+    }
+    if let Some((stem, ext)) = path.rsplit_once('.') {
+        return !stem.is_empty()
+            && !ext.is_empty()
+            && ext.len() <= 10
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric());
+    }
+    false
+}
+
+pub(super) fn linkify_block_file_refs(block: &mut MarkdownBlock) {
+    match block {
+        MarkdownBlock::Heading { spans, .. }
+        | MarkdownBlock::Paragraph(spans)
+        | MarkdownBlock::ListItem { spans, .. } => {
+            *spans = linkify_spans(spans);
+        }
+        MarkdownBlock::Table { headers, rows } => {
+            for cell in headers {
+                *cell = linkify_spans(cell);
+            }
+            for row in rows {
+                for cell in row {
+                    *cell = linkify_spans(cell);
+                }
+            }
+        }
+        MarkdownBlock::BlockQuote(blocks) => {
+            for inner in blocks {
+                linkify_block_file_refs(inner);
+            }
+        }
+        MarkdownBlock::CodeBlock { .. } | MarkdownBlock::Rule => {}
+    }
+}
+
+fn linkify_spans(spans: &[InlineSpan]) -> Vec<InlineSpan> {
+    let mut out = Vec::with_capacity(spans.len());
+    for span in spans {
+        if span.link.is_some() || span.file_link.is_some() || span.code {
+            out.push(span.clone());
+            continue;
+        }
+        let mut cursor = 0;
+        let text = span.text.as_str();
+        for (start, token) in word_tokens(text) {
+            let candidate = token.trim_end_matches([',', '.', ';', ')', ']', '!', '?']);
+            if let Some(file_ref) = candidate_file_ref(candidate) {
+                if start > cursor {
+                    append_span_to(
+                        &mut out,
+                        InlineSpan {
+                            text: text[cursor..start].to_owned(),
+                            bold: span.bold,
+                            italic: span.italic,
+                            code: false,
+                            link: None,
+                            file_link: None,
+                        },
+                    );
+                }
+                let end = start + candidate.len();
+                append_span_to(
+                    &mut out,
+                    InlineSpan {
+                        text: candidate.to_owned(),
+                        bold: span.bold,
+                        italic: span.italic,
+                        code: true,
+                        link: None,
+                        file_link: Some(file_ref),
+                    },
+                );
+                cursor = end;
+            }
+        }
+        if cursor < text.len() {
+            append_span_to(
+                &mut out,
+                InlineSpan {
+                    text: text[cursor..].to_owned(),
+                    bold: span.bold,
+                    italic: span.italic,
+                    code: false,
+                    link: None,
+                    file_link: None,
+                },
+            );
+        }
+    }
+    out
+}
+
+fn word_tokens(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut index = 0;
+    std::iter::from_fn(move || {
+        while index < text.len() {
+            let rest = &text[index..];
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            if ch.is_whitespace() || matches!(ch, '(' | '[' | '"' | '\'') {
+                index += ch.len_utf8();
+                continue;
+            }
+            let start = index;
+            while index < text.len() {
+                let next = text[index..].chars().next()?;
+                if next.is_whitespace() {
+                    break;
+                }
+                index += next.len_utf8();
+            }
+            return Some((start, &text[start..index]));
+        }
+        None
+    })
+}
+
+/// Detects inline bare file references like `tab_bar.rs:142` or `src/main.rs:10`.
+fn candidate_file_ref(token: &str) -> Option<FileRef> {
+    let file_ref = parse_file_ref(token)?;
+    if file_ref.line.is_some() || file_ref.path.contains('/') {
+        return Some(file_ref);
+    }
+    None
+}

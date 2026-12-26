@@ -23,6 +23,10 @@ type Setup<'a> = dyn Fn(&mut ZainoShell, &mut gpui::Window, &mut gpui::Context<Z
 #[test]
 #[ignore = "#249 requires a headless renderer, run scripts/screenshots.sh"]
 #[expect(clippy::disallowed_methods, reason = "Live screenshot capture timeout")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The screenshot fixture documents the full capture sequence in order"
+)]
 fn capture_client_views() -> anyhow::Result<()> {
     // A direct --ignored run must never load or save the developer's tab layout.
     let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/screenshots");

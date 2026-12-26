@@ -559,6 +559,10 @@ mod tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "This integration test follows one focused field across overlapping RPC completions"
+    )]
     async fn package_rpc_completions_keep_the_edited_field_focused(app: &mut TestAppContext) {
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()

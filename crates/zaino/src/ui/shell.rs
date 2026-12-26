@@ -13,6 +13,7 @@ mod quit;
 mod scale_layout;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod screenshots;
+mod setup;
 mod sync_popover;
 mod ticket_pin;
 mod ticket_popover;
@@ -241,7 +242,6 @@ pub struct ZainoShell {
     messages_generation: Rc<Cell<u64>>,
 }
 
-/// The content that the shell publishes for the views that only show it.
 #[derive(Default)]
 struct ViewModels {
     usage_sidebar: crate::model::shared::Shared<Option<usage::UsageSidebarSnapshot>>,
@@ -286,294 +286,6 @@ impl ZainoShell {
         let settings_page = cx.new(|cx| SettingsPage::in_memory(Arc::clone(&tokio_rt), cx));
         let mut shell = Self::build(tokio_rt, fonts, settings_page, cx);
         shell.attach_daemon(client, init, None, cx);
-        shell
-    }
-
-    fn build(
-        tokio_rt: Arc<Runtime>,
-        fonts: FontFamilies,
-        settings_page: gpui::Entity<SettingsPage>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        cx.bind_keys([
-            gpui::KeyBinding::new("tab", FocusNext, None),
-            gpui::KeyBinding::new("shift-tab", FocusPrev, None),
-        ]);
-        let reduce_motion = settings_page.read(cx).reduce_motion();
-        cx.set_reduce_motion(reduce_motion);
-        let wake = cx.new(|_| OverlayWake);
-        let wake_id = wake.entity_id();
-        let animation_generation = Rc::new(Cell::new(1_u64));
-        let slot = || AnimationSlot::new(wake_id).with_generation(Rc::clone(&animation_generation));
-        let messages_generation = Rc::new(Cell::new(1_u64));
-        // The Lineups page is cached, so it ages this slot itself.
-        let orb_bounds = AnimationSlot::new(wake_id);
-        let thinking_bounds = slot().with_generation(Rc::clone(&messages_generation));
-        let wave_bounds = slot();
-        // The Agent config page is cached, so it ages this slot itself.
-        let pixel_bar_bounds = AnimationSlot::new(wake_id);
-        let thinking = cx.new(|_| workspaces::session::Thinking::new());
-        let sync_pulse = cx.new(|_| PulseRing::new("sync-pulse", colors::SUCCESS));
-        let files_view = cx.new(|cx| {
-            AgentConfigFiles::new(
-                Arc::clone(&tokio_rt),
-                fonts.clone(),
-                reduce_motion,
-                pixel_bar_bounds,
-                cx,
-            )
-        });
-        let effective_view = cx.new(|cx| {
-            EffectiveConfigView::new(Arc::clone(&tokio_rt), fonts.clone(), reduce_motion, cx)
-        });
-        let pixel_wave = cx.new(|_| PixelWave::new());
-        let clock = cx.new(super::relative_clock::RelativeClock::new);
-        cx.observe(&clock, |shell, _, cx| {
-            shell.refresh_sync_state(cx);
-            shell.publish_ticket_details(cx);
-            cx.notify();
-        })
-        .detach();
-        let shell_view = {
-            let weak = cx.weak_entity();
-            cx.new(|_| ShellView { shell: weak })
-        };
-        let shell_observer = cx.observe_self(|shell, cx| {
-            shell.shell_view.update(cx, |_, cx| cx.notify());
-            shell.notify_island(cx);
-        });
-        let sidebar_focus = SidebarFocus::new(cx);
-        let shell_weak = cx.weak_entity();
-        let sidebar = cx.new(|_| {
-            Sidebar::new(
-                shell_weak,
-                sidebar_focus.clone(),
-                fonts.clone(),
-                clock.clone(),
-                sync_pulse.clone(),
-                wake_id,
-            )
-        });
-        let shell_entity = cx.entity();
-        let lineups = lineups::Lineups::new(cx, orb_bounds);
-        let usage_table = cx.new(|_| usage::UsageTable::new(&shell_entity, fonts.clone()));
-        let usage_pin_trigger = cx.focus_handle().tab_stop(true);
-        let usage_sidebar =
-            cx.new(|_| usage::UsageSidebar::new(&shell_entity, usage_pin_trigger.clone()));
-        let usage_notice = cx.new(|_| usage::UsageNotice::new(&shell_entity));
-        let lineups_page = cx.new(|_| {
-            lineups::LineupsPage::new(
-                &shell_entity,
-                fonts.clone(),
-                lineups.orb.clone(),
-                lineups.orb_bounds.clone(),
-                lineups.highlight.clone(),
-                usage_table.clone(),
-            )
-        });
-        let offline_bar_view = cx.new(|_| daemons::OfflineBar::new());
-        let right_panel = cx.new(|_| workspaces::RightPanel::new(&shell_entity, fonts.clone()));
-        let shell_weak = cx.weak_entity();
-        let palette_view =
-            cx.new(|cx| palette::PaletteView::new(shell_weak.clone(), reduce_motion, cx));
-        let context_menu_view = cx.new(|_| context_menu::ContextMenuView::new(shell_weak.clone()));
-        let toast_view = cx.new(|_| toast::ToastView::new(shell_weak.clone()));
-        let island_view = cx.new(|_| workspaces::IslandView::new(shell_weak.clone()));
-        let ticket_details_view =
-            cx.new(|_| ticket_popover::TicketPopover::new(shell_weak.clone()));
-        let sync_popover_view =
-            cx.new(|_| sync_popover::SyncPopoverView::new(shell_weak.clone(), fonts.clone()));
-        let pin_view = cx.new(|_| ticket_pin::PinView::default());
-        let packages = cx.new(|cx| {
-            SkillPackagesPage::new(
-                Arc::clone(&tokio_rt),
-                fonts.clone(),
-                settings_page.clone(),
-                cx,
-            )
-        });
-        let package_dialog_view =
-            cx.new(|_| packages::PackageDialogView::new(packages.downgrade()));
-        packages.update(cx, |page, _| {
-            page.set_dialog_view(package_dialog_view.entity_id());
-        });
-        let mut shell = Self {
-            tokio_rt,
-            fonts,
-            daemon: crate::model::workspaces::DaemonId::default(),
-            daemon_count: 1,
-            daemon_label: None,
-            remotes: Vec::new(),
-            selected_remote: None,
-            state: ShellState {
-                reduce_motion,
-                ..ShellState::default()
-            },
-            workspace_shell: workspaces::WorkspaceShell::default(),
-            sidebar_model: crate::model::shared::Shared::default(),
-            sidebar,
-            lineups,
-            lineups_page,
-            usage: usage::UsageView::default(),
-            usage_sidebar,
-            usage_pin_trigger,
-            usage_notice,
-            offline_bar_view,
-            right_panel,
-            view_models: ViewModels::default(),
-            connection: crate::model::shared::Shared::default(),
-            client: None,
-            managed_daemon: None,
-            ssh: None,
-            connecting: None,
-            quitting: false,
-            files_view,
-            effective_view,
-            root_focus: cx.focus_handle(),
-            focus_lost: None,
-            scrolled_focus: None,
-            #[cfg(test)]
-            renders: 0,
-            sidebar_focus,
-            packages,
-            retry_focus: cx.focus_handle().tab_stop(true),
-            retry_focus_pending: false,
-            mode_highlight: SlidingHighlight::new_at(
-                &MODE_SWITCH_WIDTHS,
-                0,
-                reduce_motion,
-                cx.background_executor().now(),
-            ),
-            sync: SyncViewModel::new(),
-            clock,
-            sync_pulse,
-            applied_scale: crate::model::settings::UiScale::default(),
-            scaled_page_scrolls: HashMap::new(),
-            fit_window_to_work_area: false,
-            window_fit_observer: None,
-            window_scale_factor: None,
-            settings_page,
-            settings_subscription: None,
-            effective_subscription: None,
-            restart_pending: false,
-            palette_view,
-            context_menu_view,
-            toast_view,
-            island_view,
-            ticket_details_view,
-            sync_popover_view,
-            pin_view,
-            package_dialog_view,
-            hold_delete_dialog: None,
-            hold_delete_subscription: None,
-            ticket_details: crate::ui::views::ticket_details::TicketDetailsState::default(),
-            reported_shown: None,
-            pixel_wave,
-            wave_visibility: None,
-            shell_view,
-            _shell_observer: shell_observer,
-            wake,
-            thinking,
-            thinking_bounds,
-            wave_bounds,
-            animation_generation,
-            messages_generation,
-        };
-        shell.publish_models(cx);
-        cx.observe_self(Self::publish_models).detach();
-        shell.attach_view_models(&usage_table, cx);
-        cx.subscribe(&shell.packages, |shell, page, event, cx| {
-            shell.handle_packages_event(&page, event, cx);
-        })
-        .detach();
-        if let (Some(sidebar_model), Some(workspaces), Some(usage_observed)) = (
-            shell.sidebar_model.entity.clone(),
-            shell.workspace_shell.model.entity.clone(),
-            shell.usage.observed.entity.clone(),
-        ) {
-            let usage_view = shell.usage_sidebar.clone().into();
-            shell.sidebar.update(cx, |sidebar, cx| {
-                sidebar.attach_models(&sidebar_model, &workspaces, &usage_observed, usage_view, cx);
-            });
-        }
-        let files_view = shell.files_view.clone();
-        cx.observe(&files_view, |shell, files, cx| {
-            let drift = files.read(cx).drift_count();
-            if shell.state.drift_count != drift {
-                shell.state.drift_count = drift;
-                shell.publish_models(cx);
-            }
-        })
-        .detach();
-        let settings_page = shell.settings_page.clone();
-        cx.observe(&settings_page, |shell, _, cx| {
-            shell.publish_models(cx);
-        })
-        .detach();
-        let subscription = cx.subscribe(
-            &shell.settings_page,
-            |shell, _page, event, cx| match event {
-                SettingsEvent::Destinations(entries) => {
-                    if shell.daemon.0.is_none() && shell.remotes.is_empty() && !shell.quitting {
-                        shell.start_remotes(entries, cx);
-                    }
-                }
-                SettingsEvent::RestartAccepted => {
-                    if shell.connection.is_offline() {
-                        shell.reconnect_after_restart(cx);
-                    } else {
-                        shell.restart_pending = true;
-                    }
-                    cx.notify();
-                }
-                SettingsEvent::Toast { text, is_error } => {
-                    shell.show_toast(text.clone(), *is_error, cx);
-                }
-                SettingsEvent::ClientSettingsChanged => {
-                    if !shell.show_github_tickets(cx) {
-                        shell.pin_view.update(cx, ticket_pin::PinView::close);
-                        shell
-                            .context_menu_view
-                            .update(cx, context_menu::ContextMenuView::hide_ticket_actions);
-                        shell.ticket_details.close();
-                        shell.publish_ticket_details(cx);
-                    }
-                    cx.notify();
-                }
-                SettingsEvent::HoldDelete(request) => {
-                    shell.show_hold_delete(request.clone(), cx);
-                }
-                SettingsEvent::CloseHoldDelete => {
-                    shell.hold_delete_dialog = None;
-                    cx.notify();
-                }
-                SettingsEvent::WorkspaceArchived { workspace_id, name } => {
-                    shell.workspace_archived(workspace_id, name, cx);
-                }
-            },
-        );
-        shell.settings_subscription = Some(subscription);
-        let effective_subscription = cx.subscribe(
-            &shell.effective_view,
-            |shell, _view, event, cx| match event {
-                EffectiveEvent::OpenStoreFile(path) => shell.open_store_file(path, cx),
-            },
-        );
-        shell.effective_subscription = Some(effective_subscription);
-        cx.subscribe(
-            &shell.files_view,
-            |shell, _, error: &crate::ui::EditorFailure, cx| {
-                shell.show_toast(error.0.clone(), true, cx);
-            },
-        )
-        .detach();
-        cx.subscribe(
-            &shell.effective_view,
-            |shell, _, error: &crate::ui::EditorFailure, cx| {
-                shell.show_toast(error.0.clone(), true, cx);
-            },
-        )
-        .detach();
         shell
     }
 
@@ -759,107 +471,7 @@ impl ZainoShell {
                             {
                                 return;
                             }
-                            let was_connected = shell.connection.is_connected();
-                            if matches!(&notification, DaemonNotification::ConnectionClosed { .. })
-                            {
-                                shell.connection.apply_notification(&notification);
-                            }
-                            if was_connected
-                                && shell.packages.update(cx, |page, _| {
-                                    page.model.apply_notification(&notification)
-                                })
-                            {
-                                shell.reload_skill_packages(cx);
-                            }
-                            shell.sync.apply_notification(&notification);
-                            if let DaemonNotification::ScriptOutput(output) = &notification {
-                                let output = output.clone();
-                                shell.settings_page.update(cx, |page, cx| {
-                                    page.apply_script_output(output, cx);
-                                });
-                            }
-                            if let DaemonNotification::WorkspaceChanged(changed) = &notification {
-                                let changed = changed.clone();
-                                if changed.archived {
-                                    let workspace_id = changed.workspace.as_ref().map_or_else(
-                                        || changed.workspace_id.clone(),
-                                        |workspace| workspace.id.clone(),
-                                    );
-                                    let name = changed
-                                        .workspace
-                                        .as_ref()
-                                        .map_or_default(|workspace| workspace.name.clone());
-                                    shell.workspace_archived(&workspace_id, &name, cx);
-                                    shell.settings_page.update(cx, |page, cx| {
-                                        page.apply_workspace_archived(&workspace_id, cx);
-                                    });
-                                } else {
-                                    shell.settings_page.update(cx, |page, cx| {
-                                        page.reload_workspaces(cx);
-                                    });
-                                }
-                                if let Some(client) = shell.client.clone() {
-                                    shell.workspace_shell.watch = None;
-                                    shell.watch_workspaces(client, cx);
-                                }
-                            }
-                            if let DaemonNotification::SyncStatusChanged(changed) = &notification {
-                                let status = changed.status.clone();
-                                shell
-                                    .settings_page
-                                    .update(cx, |page, cx| page.apply_sync_status(status, cx));
-                            }
-                            if let DaemonNotification::CompletePathsDegraded(degraded) =
-                                &notification
-                            {
-                                shell.mark_completion_degraded(degraded.workspace_id.clone());
-                            }
-                            shell.refresh_sync_state(cx);
-                            if was_connected && shell.connection.is_offline() {
-                                shell.set_client(None, cx);
-                                shell.reported_shown = None;
-                                shell.pin_view.update(cx, ticket_pin::PinView::close);
-                                shell.ticket_details.close();
-                                shell.publish_ticket_details(cx);
-                                shell.lineups.set_daemons(Vec::new());
-                                shell.usage.set_supported(false);
-                                shell.workspace_shell.watch = None;
-                                shell.reset_session_streams();
-                                if shell.restart_pending {
-                                    shell.restart_pending = false;
-                                    shell.reconnect_after_restart(cx);
-                                } else {
-                                    shell.retry_focus_pending = true;
-                                }
-                            }
-                            if shell.connection.is_connected()
-                                && matches!(notification, DaemonNotification::UsageChanged)
-                            {
-                                shell.load_usage(None, cx);
-                            }
-                            if shell.connection.is_connected()
-                                && (shell.state.route == NavRoute::Lineups
-                                    || shell.usage.observed.is_some()
-                                    || shell.creating_session())
-                            {
-                                match &notification {
-                                    DaemonNotification::LineupChanged => {
-                                        shell.update_lineups(None, cx);
-                                    }
-                                    DaemonNotification::ConfigChanged(changed)
-                                        if changed.paths.is_empty()
-                                            || changed.paths.iter().any(|path| {
-                                                path == "lineups" || path.starts_with("lineups/")
-                                            }) =>
-                                    {
-                                        shell.update_lineups(None, cx);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if !matches!(notification, DaemonNotification::UsageChanged) {
-                                cx.notify();
-                            }
+                            shell.apply_daemon_notification(&notification, cx);
                         });
                         if updated.is_err() {
                             break;
@@ -881,6 +493,111 @@ impl ZainoShell {
             }
         })
         .detach();
+    }
+
+    fn apply_daemon_notification(
+        &mut self,
+        notification: &DaemonNotification,
+        cx: &mut Context<Self>,
+    ) {
+        let was_connected = self.connection.is_connected();
+        if matches!(notification, DaemonNotification::ConnectionClosed { .. }) {
+            self.connection.apply_notification(notification);
+        }
+        if was_connected
+            && self
+                .packages
+                .update(cx, |page, _| page.model.apply_notification(notification))
+        {
+            self.reload_skill_packages(cx);
+        }
+        self.sync.apply_notification(notification);
+        if let DaemonNotification::ScriptOutput(output) = notification {
+            let output = output.clone();
+            self.settings_page.update(cx, |page, cx| {
+                page.apply_script_output(output, cx);
+            });
+        }
+        if let DaemonNotification::WorkspaceChanged(changed) = notification {
+            let changed = changed.clone();
+            if changed.archived {
+                let workspace_id = changed.workspace.as_ref().map_or_else(
+                    || changed.workspace_id.clone(),
+                    |workspace| workspace.id.clone(),
+                );
+                let name = changed
+                    .workspace
+                    .as_ref()
+                    .map_or_default(|workspace| workspace.name.clone());
+                self.workspace_archived(&workspace_id, &name, cx);
+                self.settings_page.update(cx, |page, cx| {
+                    page.apply_workspace_archived(&workspace_id, cx);
+                });
+            } else {
+                self.settings_page.update(cx, |page, cx| {
+                    page.reload_workspaces(cx);
+                });
+            }
+            if let Some(client) = self.client.clone() {
+                self.workspace_shell.watch = None;
+                self.watch_workspaces(client, cx);
+            }
+        }
+        if let DaemonNotification::SyncStatusChanged(changed) = notification {
+            let status = changed.status.clone();
+            self.settings_page
+                .update(cx, |page, cx| page.apply_sync_status(status, cx));
+        }
+        if let DaemonNotification::CompletePathsDegraded(degraded) = notification {
+            self.mark_completion_degraded(degraded.workspace_id.clone());
+        }
+        self.refresh_sync_state(cx);
+        if was_connected && self.connection.is_offline() {
+            self.set_client(None, cx);
+            self.reported_shown = None;
+            self.pin_view.update(cx, ticket_pin::PinView::close);
+            self.ticket_details.close();
+            self.publish_ticket_details(cx);
+            self.lineups.set_daemons(Vec::new());
+            self.usage.set_supported(false);
+            self.workspace_shell.watch = None;
+            self.reset_session_streams();
+            if self.restart_pending {
+                self.restart_pending = false;
+                self.reconnect_after_restart(cx);
+            } else {
+                self.retry_focus_pending = true;
+            }
+        }
+        if self.connection.is_connected()
+            && matches!(notification, DaemonNotification::UsageChanged)
+        {
+            self.load_usage(None, cx);
+        }
+        if self.connection.is_connected()
+            && (self.state.route == NavRoute::Lineups
+                || self.usage.observed.is_some()
+                || self.creating_session())
+        {
+            match notification {
+                DaemonNotification::LineupChanged => {
+                    self.update_lineups(None, cx);
+                }
+                DaemonNotification::ConfigChanged(changed)
+                    if changed.paths.is_empty()
+                        || changed
+                            .paths
+                            .iter()
+                            .any(|path| path == "lineups" || path.starts_with("lineups/")) =>
+                {
+                    self.update_lineups(None, cx);
+                }
+                _ => {}
+            }
+        }
+        if !matches!(notification, DaemonNotification::UsageChanged) {
+            cx.notify();
+        }
     }
 
     fn publish_models(&mut self, cx: &mut Context<Self>) {
@@ -1613,6 +1330,7 @@ impl ZainoShell {
                     .child(Layer::Overlay.raise(toast)),
             )
     }
+
     fn dismiss_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync.close_conflict_popover();
         self.publish_sync_popover(cx);
@@ -1761,7 +1479,7 @@ impl ZainoShell {
         }
     }
 
-    fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn prepare_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.animation_generation
             .set(self.animation_generation.get() + 1);
         if self.fit_window_to_work_area && self.window_fit_observer.is_none() {
@@ -1792,6 +1510,10 @@ impl ZainoShell {
         {
             self.renders += 1;
         }
+    }
+
+    fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.prepare_window(window, cx);
         self.flush_session_events(cx);
         let scale = self.settings_page.read(cx).ui_scale();
         let scale_changed = self.applied_scale != scale;

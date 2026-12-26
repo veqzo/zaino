@@ -1,11 +1,12 @@
-//! Codex `config.toml` planning, TOML parsing, and approval gates.
+//! Codex `config.toml` and `hooks.json` planning, parsing, and approval gates.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde_json::{Map, Value};
 use zaino_config::{
-    ExpansionMode, HookEvent, HookMatcher, HookTool, McpTransport, SecretMap, expand_json_value,
+    ExpansionMode, HookEvent, HookMatcher, HookTool, McpServerConfig, McpTransport, SecretMap,
+    expand_json_value,
 };
 
 use crate::hooks::{
@@ -14,22 +15,25 @@ use crate::hooks::{
     render_powershell_call, retain_approved_script, wrap_powershell_encoded_command,
 };
 use crate::mcp::{McpJsonFormat, expand_mcp_entry, mcp_approval_template, mcp_to_json};
-use crate::plan::{CommandFilter, CommandKind, PlannedCommand};
+use crate::plan::{CommandFilter, CommandKind, PlannedCommand, serialize_json_pretty};
 use crate::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
-    Harness, HarnessGenerationError, PatchCarryover, PlannedJsonPatch, SectionCarryover,
-    TargetPlatform,
+    Harness, HarnessGenerationError, PatchCarryover, PlannedFile, PlannedJsonPatch,
+    SectionCarryover, TargetPlatform,
 };
 
-use super::{CONFIG_FILE_NAME, hook_matcher, is_shared_routing, supports_mcp};
+use super::{CONFIG_FILE_NAME, HOOKS_FILE_NAME, hook_matcher, is_shared_routing, supports_mcp};
 
 /// Plans partial-ownership updates to shared `$CODEX_HOME/config.toml`.
+///
+/// Hooks are written to standalone `$CODEX_HOME/hooks.json` so Codex's own
+/// `[hooks.state]` trust entries in `config.toml` never cause Drift.
 pub(super) fn plan_config_toml(
     ctx: &GenerationContext<'_>,
     root: &Path,
     plan: &mut GenerationPlan,
     allow: &mut CommandFilter<'_>,
-) -> Result<(), HarnessGenerationError> {
+) {
     let target = root.join(CONFIG_FILE_NAME);
     let mut sections = BTreeMap::new();
     let mut sources = BTreeSet::new();
@@ -44,22 +48,11 @@ pub(super) fn plan_config_toml(
         ctx,
         &mut sections,
         &mut sources,
-        &mut errored_keys,
         &mut any_substituted,
         &mut carryover,
         plan,
         allow,
     );
-
-    plan_hooks_section(
-        ctx,
-        &mut sections,
-        &mut sources,
-        &mut errored_keys,
-        &mut any_substituted,
-        plan,
-        allow,
-    )?;
 
     plan_settings_sections(
         ctx,
@@ -93,19 +86,12 @@ pub(super) fn plan_config_toml(
             carryover,
         });
     }
-
-    Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shares builder state across config.toml sections"
-)]
 fn plan_mcp_section(
     ctx: &GenerationContext<'_>,
     sections: &mut BTreeMap<String, Value>,
     sources: &mut BTreeSet<String>,
-    _errored_keys: &mut BTreeSet<String>,
     any_substituted: &mut bool,
     carryover: &mut PatchCarryover,
     plan: &mut GenerationPlan,
@@ -152,7 +138,12 @@ fn plan_mcp_section(
                     continue;
                 }
                 *any_substituted |= sub;
-                let rendered = mcp_to_json(expanded, McpJsonFormat::WithoutRemoteTransportType);
+                let mut rendered = mcp_to_json(expanded, McpJsonFormat::WithoutRemoteTransportType);
+                if let Some(obj) = rendered.as_object_mut()
+                    && let Some(headers) = obj.remove("headers")
+                {
+                    obj.insert("http_headers".to_owned(), headers);
+                }
                 servers.insert(server.name.clone(), rendered);
                 sources.insert(server.store_path.clone());
             }
@@ -177,28 +168,26 @@ fn plan_mcp_section(
     }
 }
 
-use zaino_config::McpServerConfig;
-
 fn codex_hook_event_name(event: HookEvent) -> &'static str {
     match event {
         HookEvent::SessionStart => "SessionStart",
         HookEvent::PreToolUse => "PreToolUse",
         HookEvent::PostToolUse => "PostToolUse",
-        HookEvent::SessionEnd => "Stop",
+        HookEvent::SessionEnd => "SessionEnd",
     }
 }
 
-fn plan_hooks_section(
+/// Plans standalone `$CODEX_HOME/hooks.json` so Codex's `[hooks.state]` in `config.toml` stays untouched.
+pub(super) fn plan_hooks_json(
     ctx: &GenerationContext<'_>,
-    sections: &mut BTreeMap<String, Value>,
-    sources: &mut BTreeSet<String>,
-    errored_keys: &mut BTreeSet<String>,
-    any_substituted: &mut bool,
+    root: &Path,
     plan: &mut GenerationPlan,
     allow: &mut CommandFilter<'_>,
 ) -> Result<(), HarnessGenerationError> {
     let mut event_groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut sources = BTreeSet::new();
     let mut failed_hooks = BTreeMap::new();
+    let mut any_substituted = false;
 
     for hook in &ctx.store.structured.hooks {
         if !hook.enabled || !is_shared_routing(ctx, &hook.routing) {
@@ -240,7 +229,6 @@ fn plan_hooks_section(
             expand_hook_command(hook, Harness::Codex, ctx, plan, &mut missing, &mut hook_sub)?;
 
         if record_missing_hook_vars(plan, &mut failed_hooks, Harness::Codex, hook, missing) {
-            errored_keys.insert("hooks".to_owned());
             continue;
         }
 
@@ -270,13 +258,12 @@ fn plan_hooks_section(
             value: &template_handler,
         }) {
             failed_hooks.insert(hook.name.clone(), hook.store_path.clone());
-            errored_keys.insert("hooks".to_owned());
             continue;
         }
 
         retain_approved_script(plan, expanded_res.script_hash.as_deref());
         let handler = codex_hook_handler(expanded_res.command, ctx.platform, hook.timeout);
-        *any_substituted |= hook_sub;
+        any_substituted |= hook_sub;
         sources.insert(hook.store_path.clone());
 
         let mut group = Map::new();
@@ -290,12 +277,29 @@ fn plan_hooks_section(
             .push(Value::Object(group));
     }
 
+    let target = root.join(HOOKS_FILE_NAME);
     if !event_groups.is_empty() {
-        let obj: Map<String, Value> = event_groups
+        let hooks_obj: Map<String, Value> = event_groups
             .into_iter()
             .map(|(k, v)| (k, Value::Array(v)))
             .collect();
-        sections.insert("hooks".to_owned(), Value::Object(obj));
+        let mut root_obj = Map::new();
+        root_obj.insert("hooks".to_owned(), Value::Object(hooks_obj));
+        let contents = serialize_json_pretty(&target, &Value::Object(root_obj))?;
+        plan.files.push(PlannedFile {
+            target_path: target,
+            harness: Harness::Codex,
+            sources: sources.into_iter().collect(),
+            contents,
+            approx_tokens: None,
+            permissions: if any_substituted {
+                FilePermissions::UserOnly
+            } else {
+                FilePermissions::Default
+            },
+        });
+    } else if !failed_hooks.is_empty() {
+        plan.errored_targets.insert(target);
     }
 
     Ok(())
@@ -376,6 +380,14 @@ fn plan_settings_sections(
     };
 
     for (key, val) in section {
+        if matches!(key.as_str(), "mcp_servers" | "hooks") {
+            plan.warnings.push(GenerationWarning::ReservedSettingsKey {
+                harness: Harness::Codex,
+                store_path: "settings.toml".to_owned(),
+                key,
+            });
+            continue;
+        }
         match expand_json_value(&val, ctx.secrets, ExpansionMode::Substitute) {
             Ok((expanded, sub)) => {
                 if codex_setting_requires_approval(&key)
@@ -433,12 +445,35 @@ pub(super) fn parse_native_mcp(
     let mut doc = parse_toml_object(bytes)?;
     match doc.remove(section) {
         None | Some(Value::Null) => Ok(Map::new()),
-        Some(value) => serde_json::from_value(value),
+        Some(value) => {
+            let mut servers: Map<String, Value> = serde_json::from_value(value)?;
+            for entry in servers.values_mut() {
+                if let Some(obj) = entry.as_object_mut()
+                    && !obj.contains_key("headers")
+                    && let Some(http_headers) = obj.remove("http_headers")
+                {
+                    obj.insert("headers".to_owned(), http_headers);
+                }
+            }
+            Ok(servers)
+        }
     }
 }
 
-pub(super) fn parse_guards(bytes: &[u8]) -> Result<Value, serde_json::Error> {
-    parse_toml_object(bytes).map(Value::Object)
+pub(super) fn parse_guards(
+    kind: &crate::NativeTargetKind,
+    bytes: &[u8],
+) -> Result<Value, serde_json::Error> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Object(Map::new()));
+    }
+    match kind {
+        crate::NativeTargetKind::Hooks => {
+            let obj: Map<String, Value> = serde_json::from_slice(bytes)?;
+            Ok(Value::Object(obj))
+        }
+        _ => parse_toml_object(bytes).map(Value::Object),
+    }
 }
 
 pub(super) fn visit_native_guards<'a>(
@@ -446,40 +481,57 @@ pub(super) fn visit_native_guards<'a>(
     value: &'a Value,
     visit: &mut dyn FnMut(PlannedCommand<'a>),
 ) {
-    if *kind != crate::NativeTargetKind::SettingsWithGuards {
-        return;
-    }
-    for (name, server) in crate::plan::json_entries(&value["mcp_servers"]) {
-        visit(PlannedCommand {
-            harness: Harness::Codex,
-            store_path: "",
-            name,
-            kind: CommandKind::McpServer,
-            value: server,
-        });
-    }
-    for hook in super::native_hooks(&value["hooks"]) {
-        visit(PlannedCommand {
-            harness: Harness::Codex,
-            store_path: "",
-            name: "",
-            kind: CommandKind::Hook {
-                event: hook.event,
-                matcher: hook.matcher,
-                script_hash: None,
-            },
-            value: hook.handler,
-        });
-    }
-    for (key, setting) in crate::plan::json_entries(value) {
-        if !matches!(key, "mcp_servers" | "hooks") && codex_setting_requires_approval(key) {
-            visit(PlannedCommand {
-                harness: Harness::Codex,
-                store_path: "",
-                name: key,
-                kind: CommandKind::GuardedSetting,
-                value: setting,
-            });
+    match kind {
+        crate::NativeTargetKind::Hooks => {
+            for hook in super::native_hooks(&value["hooks"]) {
+                visit(PlannedCommand {
+                    harness: Harness::Codex,
+                    store_path: "",
+                    name: "",
+                    kind: CommandKind::Hook {
+                        event: hook.event,
+                        matcher: hook.matcher,
+                        script_hash: None,
+                    },
+                    value: hook.handler,
+                });
+            }
         }
+        crate::NativeTargetKind::SettingsWithGuards => {
+            for (name, server) in crate::plan::json_entries(&value["mcp_servers"]) {
+                visit(PlannedCommand {
+                    harness: Harness::Codex,
+                    store_path: "",
+                    name,
+                    kind: CommandKind::McpServer,
+                    value: server,
+                });
+            }
+            for hook in super::native_hooks(&value["hooks"]) {
+                visit(PlannedCommand {
+                    harness: Harness::Codex,
+                    store_path: "",
+                    name: "",
+                    kind: CommandKind::Hook {
+                        event: hook.event,
+                        matcher: hook.matcher,
+                        script_hash: None,
+                    },
+                    value: hook.handler,
+                });
+            }
+            for (key, setting) in crate::plan::json_entries(value) {
+                if !matches!(key, "mcp_servers" | "hooks") && codex_setting_requires_approval(key) {
+                    visit(PlannedCommand {
+                        harness: Harness::Codex,
+                        store_path: "",
+                        name: key,
+                        kind: CommandKind::GuardedSetting,
+                        value: setting,
+                    });
+                }
+            }
+        }
+        _ => {}
     }
 }

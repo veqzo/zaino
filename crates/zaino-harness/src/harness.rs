@@ -333,7 +333,8 @@ pub(crate) struct Adapter {
     pub(crate) mcp_section: &'static str,
     pub(crate) parse_mcp: crate::mcp::ParseMcp,
     pub(crate) hook_section: Option<&'static str>,
-    pub(crate) parse_guards: fn(&[u8]) -> Result<serde_json::Value, serde_json::Error>,
+    pub(crate) parse_guards:
+        fn(&crate::NativeTargetKind, &[u8]) -> Result<serde_json::Value, serde_json::Error>,
     pub(crate) visit_guards: crate::import::VisitGuards,
     pub(crate) native_hooks: fn(&serde_json::Value) -> Vec<crate::NativeHook<'_>>,
     pub(crate) passthrough_targets: fn(&NativeOverridePaths) -> Vec<PathBuf>,

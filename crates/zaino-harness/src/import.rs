@@ -328,7 +328,7 @@ impl Harness {
                 });
             }
         } else {
-            let value = (self.adapter().parse_guards)(bytes)?;
+            let value = (self.adapter().parse_guards)(kind, bytes)?;
             (self.adapter().visit_guards)(kind, &value, visit);
         }
         Ok(())
@@ -354,7 +354,10 @@ impl Harness {
     }
 }
 
-pub(crate) fn parse_json_guards(bytes: &[u8]) -> Result<serde_json::Value, serde_json::Error> {
+pub(crate) fn parse_json_guards(
+    _: &NativeTargetKind,
+    bytes: &[u8],
+) -> Result<serde_json::Value, serde_json::Error> {
     serde_json::from_slice(bytes).map(serde_json::Value::Object)
 }
 
@@ -380,10 +383,23 @@ impl NativeGuards {
 impl Harness {
     /// Separates hook handlers from unrelated native settings.
     pub fn parse_native_guards(self, raw: &str) -> Result<NativeGuards, serde_json::Error> {
+        self.parse_guards_for_kind(&NativeTargetKind::SettingsWithGuards, raw)
+    }
+
+    /// Parses a standalone native hooks file.
+    pub fn parse_native_hooks(self, raw: &str) -> Result<NativeGuards, serde_json::Error> {
+        self.parse_guards_for_kind(&NativeTargetKind::Hooks, raw)
+    }
+
+    fn parse_guards_for_kind(
+        self,
+        kind: &NativeTargetKind,
+        raw: &str,
+    ) -> Result<NativeGuards, serde_json::Error> {
         let value = if raw.trim().is_empty() {
             serde_json::Value::Null
         } else {
-            (self.adapter().parse_guards)(raw.as_bytes())?
+            (self.adapter().parse_guards)(kind, raw.as_bytes())?
         };
         let (settings, hooks) = match (self.adapter().hook_section, value) {
             (Some(section), serde_json::Value::Object(mut settings)) => {

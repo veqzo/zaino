@@ -173,16 +173,34 @@ pub enum GenerationWarning {
         /// Why the rule cannot be represented safely.
         reason: String,
     },
-    /// A hook event has no verified native equivalent for the target Harness and was refused.
-    UnsupportedHookEvent {
+    /// A path-scoped rule was skipped because the Harness only loads always-on shared rules.
+    SkippedScopedRule {
         /// Harness that reported this condition.
         harness: Harness,
-        /// Store-relative hook file path.
+        /// Store-relative rule file path.
         store_path: String,
-        /// Hook identifier.
-        hook_name: String,
-        /// Store hook event name.
-        event: String,
+        /// Reason the rule was skipped.
+        reason: &'static str,
+    },
+    /// A `[<harness>]` settings key is reserved and cannot override a generated section.
+    ReservedSettingsKey {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Store-relative settings file path.
+        store_path: String,
+        /// Reserved top-level key name.
+        key: String,
+    },
+    /// An `allow` policy rule was dropped because a refused `deny` or `ask` rule could overlap it.
+    DroppedAllowRule {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Store-relative policy file path.
+        store_path: String,
+        /// Dropped `allow` rule text.
+        rule: String,
+        /// Refused `deny` or `ask` rule that caused the drop.
+        refused_rule: String,
     },
 }
 
@@ -289,15 +307,35 @@ impl fmt::Display for GenerationWarning {
                     "refusing policy rule `{rule}` ({store_path}) for {harness}: {reason}"
                 )
             }
-            Self::UnsupportedHookEvent {
+            Self::SkippedScopedRule {
                 harness,
                 store_path,
-                hook_name,
-                event,
+                reason,
             } => {
                 write!(
                     f,
-                    "refusing hook `{hook_name}` ({store_path}) for {harness}: event `{event}` is unsupported"
+                    "skipping scoped rule `{store_path}` for {harness}: {reason}"
+                )
+            }
+            Self::ReservedSettingsKey {
+                harness,
+                store_path,
+                key,
+            } => {
+                write!(
+                    f,
+                    "refusing reserved {harness} settings key `{key}` ({store_path})"
+                )
+            }
+            Self::DroppedAllowRule {
+                harness,
+                store_path,
+                rule,
+                refused_rule,
+            } => {
+                write!(
+                    f,
+                    "dropping allow rule `{rule}` ({store_path}) for {harness}: refused rule `{refused_rule}` could overlap it"
                 )
             }
         }

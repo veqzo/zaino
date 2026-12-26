@@ -1344,3 +1344,39 @@ fn unreadable_native_config_blocks_approval_bootstrap() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn codex_missing_policy_secret_preserves_existing_zaino_rules() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    let rules_path = home.join(".codex/rules/zaino.rules");
+    write_file(home, ".zaino/settings.toml", b"default_policy = \"p\"\n")?;
+    write_file(
+        home,
+        ".zaino/policies/p.toml",
+        b"name = \"P\"\nmode = \"default\"\ndeny = [\"Bash(git ${SYNTH_POLICY_ARG})\"]\n",
+    )?;
+
+    let first = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .env("SYNTH_POLICY_ARG", "push")
+        .arg("generate")
+        .output()?;
+    assert!(first.status.success(), "{}", stderr_text(&first));
+    let original = fs::read_to_string(&rules_path)?;
+    assert!(original.contains("\"push\""), "{original}");
+
+    // Re-generate without SYNTH_POLICY_ARG: zaino.rules must stay on disk.
+    let second = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .env_remove("SYNTH_POLICY_ARG")
+        .arg("generate")
+        .output()?;
+    assert!(
+        !second.status.success() || stderr_text(&second).contains("SYNTH_POLICY_ARG"),
+        "{}",
+        stderr_text(&second)
+    );
+    assert_eq!(fs::read_to_string(&rules_path)?, original);
+    Ok(())
+}

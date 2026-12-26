@@ -276,6 +276,8 @@ fn parse_single_mcp(
             report,
         )?;
 
+        warn_unsupported_mcp_fields(report, name, obj, &["type", "command", "args", "env"]);
+
         return Ok(Some(ImportedMcp {
             harnesses: Some(vec![harness.as_str().to_owned()]),
             transport: "stdio",
@@ -310,6 +312,8 @@ fn parse_single_mcp(
             report,
         )?;
 
+        warn_unsupported_mcp_fields(report, name, obj, &["type", "url", "headers"]);
+
         let transport = if explicit_type == Some("sse") {
             "sse"
         } else {
@@ -328,6 +332,25 @@ fn parse_single_mcp(
     }
 
     Ok(None)
+}
+
+fn warn_unsupported_mcp_fields(
+    report: &mut ImportReport,
+    name: &str,
+    obj: &Map<String, Value>,
+    supported: &[&str],
+) {
+    let unsupported: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !supported.contains(key))
+        .collect();
+    if !unsupported.is_empty() {
+        report.warnings.push(format!(
+            "MCP server `{name}` has fields unsupported by the Store that were skipped: {}",
+            unsupported.join(", ")
+        ));
+    }
 }
 
 fn write_mcp_toml(

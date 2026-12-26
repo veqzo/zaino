@@ -1,5 +1,6 @@
 //! Codex `AGENTS.md` and `rules/zaino.rules` (Starlark `prefix_rule`) planning.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -27,8 +28,12 @@ pub(super) fn plan_agents_md(
         if !is_shared_routing(ctx, &rule.doc.routing) {
             continue;
         }
-        // Only root rules and always-on rules (no `paths` glob) belong in AGENTS.md.
         if !rule.is_root && rule.paths.as_deref().is_some_and(|paths| !paths.is_empty()) {
+            plan.warnings.push(GenerationWarning::SkippedScopedRule {
+                harness: Harness::Codex,
+                store_path: rule.store_path.clone(),
+                reason: "Codex shared AGENTS.md cannot scope rules to file paths",
+            });
             continue;
         }
         let evaluated = evaluate_body(&rule.store_path, &rule.doc.body, cond_ctx)?;
@@ -98,15 +103,20 @@ pub(super) fn plan_zaino_rules(
         .store_path
         .clone()
         .unwrap_or_else(|| "settings.toml".to_owned());
+    let target = if root == super::root_dir(ctx.home_dir) {
+        rules_path(ctx.home_dir)
+    } else {
+        root.join("rules").join(super::RULES_FILE_NAME)
+    };
+
     let mut missing = Vec::new();
     let mut substituted = false;
-    let mut lines = Vec::new();
+    let mut deny_ask_lines = Vec::new();
+    let mut allow_entries: Vec<(String, Vec<String>)> = Vec::new();
+    let mut drop_all_allows: Option<String> = None;
+    let mut blocked_first_tokens: BTreeMap<String, String> = BTreeMap::new();
 
-    for (decision, rules) in [
-        ("forbidden", &policy.deny),
-        ("prompt", &policy.ask),
-        ("allow", &policy.allow),
-    ] {
+    for (decision, rules) in [("forbidden", &policy.deny), ("prompt", &policy.ask)] {
         for raw_rule in rules {
             let expanded = expand_collecting(
                 raw_rule,
@@ -118,8 +128,8 @@ pub(super) fn plan_zaino_rules(
             if !missing.is_empty() {
                 continue;
             }
-            match translate_policy_rule(&expanded) {
-                Ok(pattern) => lines.push(format_prefix_rule(&pattern, decision)),
+            match translate_policy_rule(&expanded, false) {
+                Ok(pattern) => deny_ask_lines.push(format_prefix_rule(&pattern, decision)),
                 Err(reason) => {
                     plan.warnings
                         .push(GenerationWarning::UnsupportedPolicyRule {
@@ -128,7 +138,44 @@ pub(super) fn plan_zaino_rules(
                             rule: raw_rule.clone(),
                             reason: reason.to_owned(),
                         });
+                    if is_shell_rule(&expanded) {
+                        match first_literal_token(&expanded) {
+                            Some(token) => {
+                                blocked_first_tokens
+                                    .entry(token)
+                                    .or_insert_with(|| raw_rule.clone());
+                            }
+                            None => {
+                                drop_all_allows.get_or_insert_with(|| raw_rule.clone());
+                            }
+                        }
+                    }
                 }
+            }
+        }
+    }
+
+    for raw_rule in &policy.allow {
+        let expanded = expand_collecting(
+            raw_rule,
+            ctx.secrets,
+            ExpansionMode::Substitute,
+            &mut missing,
+            &mut substituted,
+        );
+        if !missing.is_empty() {
+            continue;
+        }
+        match translate_policy_rule(&expanded, true) {
+            Ok(pattern) => allow_entries.push((raw_rule.clone(), pattern)),
+            Err(reason) => {
+                plan.warnings
+                    .push(GenerationWarning::UnsupportedPolicyRule {
+                        harness: Harness::Codex,
+                        store_path: store_path.clone(),
+                        rule: raw_rule.clone(),
+                        reason: reason.to_owned(),
+                    });
             }
         }
     }
@@ -140,7 +187,34 @@ pub(super) fn plan_zaino_rules(
             entry: "rules/zaino.rules".to_owned(),
             source: SecretError::MissingVars { names: missing },
         });
+        // Preserve any existing `rules/zaino.rules` on disk instead of deleting it as stale.
+        plan.errored_targets.insert(target);
         return Ok(());
+    }
+
+    let mut lines = deny_ask_lines;
+    for (raw_rule, pattern) in allow_entries {
+        if let Some(refused_rule) = &drop_all_allows {
+            plan.warnings.push(GenerationWarning::DroppedAllowRule {
+                harness: Harness::Codex,
+                store_path: store_path.clone(),
+                rule: raw_rule,
+                refused_rule: refused_rule.clone(),
+            });
+            continue;
+        }
+        if let Some(first) = pattern.first()
+            && let Some(refused_rule) = blocked_first_tokens.get(first)
+        {
+            plan.warnings.push(GenerationWarning::DroppedAllowRule {
+                harness: Harness::Codex,
+                store_path: store_path.clone(),
+                rule: raw_rule,
+                refused_rule: refused_rule.clone(),
+            });
+            continue;
+        }
+        lines.push(format_prefix_rule(&pattern, "allow"));
     }
 
     if lines.is_empty() {
@@ -160,11 +234,6 @@ pub(super) fn plan_zaino_rules(
         plan.applied_policies.push(file_name);
     }
 
-    let target = if root == super::root_dir(ctx.home_dir) {
-        rules_path(ctx.home_dir)
-    } else {
-        root.join("rules").join(super::RULES_FILE_NAME)
-    };
     plan.files.push(PlannedFile {
         target_path: target,
         harness: Harness::Codex,
@@ -220,11 +289,83 @@ pub(super) fn escape_starlark_string(input: &str) -> String {
     out
 }
 
+fn is_shell_rule(rule: &str) -> bool {
+    let trimmed = rule.trim();
+    matches!(trimmed, "Bash" | "PowerShell")
+        || trimmed.starts_with("Bash(")
+        || trimmed.starts_with("PowerShell(")
+}
+
+fn strip_shell_wrapper(rule: &str) -> Option<&str> {
+    let trimmed = rule.trim();
+    let rest = trimmed
+        .strip_prefix("Bash(")
+        .or_else(|| trimmed.strip_prefix("PowerShell("))?;
+    rest.strip_suffix(')')
+}
+
+fn has_unsafe_shell_char(text: &str) -> bool {
+    text.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '*' | '?'
+                    | '['
+                    | ']'
+                    | '|'
+                    | '&'
+                    | ';'
+                    | '>'
+                    | '<'
+                    | '$'
+                    | '"'
+                    | '\''
+                    | '\\'
+                    | '`'
+                    | '('
+                    | ')'
+                    | '~'
+                    | '#'
+                    | '{'
+                    | '}'
+            )
+    })
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn first_literal_token(rule: &str) -> Option<String> {
+    let inner = strip_shell_wrapper(rule)?;
+    let cmd = inner
+        .strip_suffix(":*")
+        .or_else(|| inner.strip_suffix(" *"))
+        .unwrap_or(inner)
+        .trim();
+    let first = cmd.split_whitespace().next()?;
+    if first.is_empty() || has_unsafe_shell_char(first) || is_env_assignment(first) {
+        return None;
+    }
+    Some(first.to_owned())
+}
+
 /// Translates an exact shell command policy rule into literal `prefix_rule` tokens.
 ///
-/// Refuses non-shell tools, glob/wildcard/regex patterns, and shell control operators
-/// so a Guard is never weakened.
-pub(super) fn translate_policy_rule(rule: &str) -> Result<Vec<String>, &'static str> {
+/// Refuses exact `allow` rules (because `prefix_rule` would widen them), non-shell tools,
+/// shell metacharacters, quotes, backslashes, control characters, and leading `NAME=value`.
+pub(super) fn translate_policy_rule(
+    rule: &str,
+    is_allow: bool,
+) -> Result<Vec<String>, &'static str> {
     let trimmed = rule.trim();
     let Some(rest) = trimmed
         .strip_prefix("Bash(")
@@ -235,23 +376,32 @@ pub(super) fn translate_policy_rule(rule: &str) -> Result<Vec<String>, &'static 
     let Some(inner) = rest.strip_suffix(')') else {
         return Err("malformed command rule (missing closing parenthesis)");
     };
-    let cmd = inner.strip_suffix(":*").unwrap_or(inner).trim();
+    let (cmd, is_prefix) = if let Some(prefix) = inner.strip_suffix(":*") {
+        (prefix.trim(), true)
+    } else if let Some(prefix) = inner.strip_suffix(" *") {
+        (prefix.trim(), true)
+    } else {
+        (inner.trim(), false)
+    };
+    if is_allow && !is_prefix {
+        return Err("exact allow rule cannot be expressed as a prefix_rule without widening it");
+    }
     if cmd.is_empty() {
         return Err("empty command prefix");
     }
-    if cmd.chars().any(|c| {
-        matches!(
-            c,
-            '*' | '?' | '[' | ']' | '|' | '&' | ';' | '>' | '<' | '$' | '\n' | '\r'
-        )
-    }) {
+    if has_unsafe_shell_char(cmd) {
         return Err(
-            "wildcards, globs, newlines, and shell operators cannot be represented as a prefix rule",
+            "quotes, backslashes, wildcards, control chars, or shell metacharacters cannot be represented as a prefix rule",
         );
     }
     let tokens: Vec<String> = cmd.split_whitespace().map(str::to_owned).collect();
-    if tokens.is_empty() {
+    let Some(first) = tokens.first() else {
         return Err("empty command prefix");
+    };
+    if is_env_assignment(first) {
+        return Err(
+            "leading environment variable assignment cannot be represented as a prefix rule",
+        );
     }
     Ok(tokens)
 }

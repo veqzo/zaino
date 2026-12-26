@@ -19,19 +19,21 @@ const ROOT_INSTRUCTION_NAME: &str = "AGENTS.md";
 const ROOT_OVERRIDE_NAME: &str = "AGENTS.override.md";
 const ROOT_STORE_NAME: &str = "codex.md";
 const CONFIG_FILE_NAME: &str = "config.toml";
+const HOOKS_FILE_NAME: &str = "hooks.json";
 const RULES_FILE_NAME: &str = "zaino.rules";
 
 /// Resolves the Codex native configuration root.
 ///
-/// Honors `CODEX_HOME` when non-empty and `home_dir` matches the process home
-/// directory; otherwise uses `<home_dir>/.codex` so isolated homes and tests
-/// never leak into a real `~/.codex`.
+/// Honors `CODEX_HOME` when non-empty and `home_dir` matches either `HOME` or
+/// `USERPROFILE` (which can differ under Git Bash on Windows); otherwise uses
+/// `<home_dir>/.codex` so isolated homes and tests never leak into a real `~/.codex`.
 pub(crate) fn root_dir(home_dir: &Path) -> PathBuf {
-    let process_home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    if process_home.as_deref() == Some(home_dir)
+    let matches_process_home = ["HOME", "USERPROFILE"].into_iter().any(|var| {
+        std::env::var_os(var)
+            .filter(|value| !value.is_empty())
+            .is_some_and(|value| value == home_dir.as_os_str())
+    });
+    if matches_process_home
         && let Some(override_dir) = std::env::var_os("CODEX_HOME").filter(|value| !value.is_empty())
     {
         return PathBuf::from(override_dir);
@@ -76,7 +78,8 @@ fn plan(
     )?);
 
     rules::plan_zaino_rules(ctx, &root, plan)?;
-    config::plan_config_toml(ctx, &root, plan, allow)?;
+    config::plan_config_toml(ctx, &root, plan, allow);
+    config::plan_hooks_json(ctx, &root, plan, allow)?;
 
     Ok(())
 }
@@ -89,6 +92,7 @@ fn classify_relative(rel: &Path) -> Option<NativeTargetKind> {
             store_name: ROOT_STORE_NAME,
         }),
         CONFIG_FILE_NAME if comps.next().is_none() => Some(NativeTargetKind::SettingsWithGuards),
+        HOOKS_FILE_NAME if comps.next().is_none() => Some(NativeTargetKind::Hooks),
         "skills" => skill_rel_parts(comps).map(|(skill_name, rel_path)| NativeTargetKind::Skill {
             skill_name,
             rel_path,
@@ -110,6 +114,7 @@ fn scan_files(home_dir: &Path, _: &crate::NativeOverridePaths) -> Vec<PathBuf> {
     vec![
         root.join(ROOT_INSTRUCTION_NAME),
         root.join(CONFIG_FILE_NAME),
+        root.join(HOOKS_FILE_NAME),
     ]
 }
 
@@ -140,7 +145,7 @@ fn import_layout(home_dir: &Path, _: &crate::NativeOverridePaths) -> crate::impo
             root.join(CONFIG_FILE_NAME),
             NativeTargetKind::SettingsWithGuards,
         ),
-        hooks: None,
+        hooks: Some(root.join(HOOKS_FILE_NAME)),
     }
 }
 
@@ -177,10 +182,8 @@ fn native_hooks(section: &Value) -> Vec<crate::NativeHook<'_>> {
 }
 
 fn import_hook_event(raw: &str) -> Option<zaino_config::HookEvent> {
-    match raw {
-        "Stop" => Some(zaino_config::HookEvent::SessionEnd),
-        other => crate::import::standard_hook_event(other),
-    }
+    // Codex has its own `SessionEnd` event distinct from `Stop` (end of turn).
+    crate::import::standard_hook_event(raw)
 }
 
 fn acp_launch_spec() -> crate::AcpLaunchSpec {

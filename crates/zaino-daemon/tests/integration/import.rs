@@ -1987,3 +1987,35 @@ fn single_file_import_refuses_to_overwrite_an_unrelated_skill_variant() {
     );
     load_store(paths.store_root()).expect("store still loads");
 }
+
+#[test]
+fn codex_import_warns_on_unsupported_mcp_fields_and_preserves_http_headers() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let store = tmp.path().join("store");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(store),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
+    })
+    .expect("resolve paths");
+    zaino_config::init_store(paths.store_root()).expect("init store");
+    let config = home.join(".codex/config.toml");
+    write_fixture(
+        &config,
+        "[mcp_servers.remote]\nurl = \"https://mcp.example.test/v1\"\nhttp_headers = { \"X-Test\" = \"val\" }\nbearer_token_env_var = \"MY_TOKEN\"\n",
+    );
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    let report = run_import(&paths, &mut prompter).expect("import codex config");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("remote") && w.contains("bearer_token_env_var")),
+        "expected warning for unsupported field: {:?}",
+        report.warnings
+    );
+}

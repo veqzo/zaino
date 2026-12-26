@@ -3,13 +3,12 @@ use std::fs;
 use std::path::Path;
 
 use serde_json::{Value, json};
-use zaino_config::{MachineName, SecretMap, StoreSnapshot};
+use zaino_config::{HookEvent, MachineName, SecretMap, StoreSnapshot};
 use zaino_harness::{
     FilePermissions, GenerationContext, GenerationWarning, Harness, LoginError, LoginInputs,
-    LoginMode, NativeOverridePaths, NativeTargetKind, TargetPlatform, UnsupportedReason,
-    UsageSource, apply_json_patch, clean_stale_json_sections, load_store,
-    parse_toml_as_json_object, plan_harness_generation,
-    plan_harness_generation_with_command_filter,
+    LoginMode, NativeOverridePaths, NativeTargetKind, ProgramPurpose, TargetPlatform,
+    apply_json_patch, clean_stale_json_sections, load_store, parse_toml_as_json_object,
+    plan_harness_generation, plan_harness_generation_with_command_filter,
 };
 
 fn build_fixture_store(root: &Path) -> Result<StoreSnapshot, Box<dyn std::error::Error>> {
@@ -48,6 +47,7 @@ fn make_ctx<'a>(
 #[test]
 fn codex_session_and_usage_slots_report_unsupported() {
     assert!(!Harness::Codex.has_session_config());
+    assert!(Harness::Codex.program(ProgramPurpose::Usage).is_none());
     let secrets = SecretMap::new();
     let inputs = LoginInputs {
         home: Path::new("/tmp/home"),
@@ -59,18 +59,10 @@ fn codex_session_and_usage_slots_report_unsupported() {
         Harness::Codex.resolve_login(&inputs),
         Err(LoginError::Unsupported)
     ));
-    let login = zaino_harness::ResolvedLogin {
-        binding: zaino_harness::LoginBinding::NativeHome,
-        secrets: &secrets,
-    };
-    assert!(matches!(
-        Harness::Codex.usage_source(&login),
-        UsageSource::Unsupported(UnsupportedReason::NoSource)
-    ));
 }
 
 #[test]
-fn codex_never_writes_role_entries_to_shared_files_and_warns_on_agents_override()
+fn codex_never_writes_role_entries_to_shared_files_and_warns_on_override_and_scoped_rules()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("home");
@@ -81,6 +73,10 @@ fn codex_never_writes_role_entries_to_shared_files_and_warns_on_agents_override(
     write_file(
         &store_dir.join("rules/shared.md"),
         "---\nroot: true\n---\nShared rule.\n",
+    )?;
+    write_file(
+        &store_dir.join("rules/scoped.md"),
+        "---\npaths:\n  - \"src/**/*.rs\"\n---\nScoped rule.\n",
     )?;
     write_file(
         &store_dir.join("rules/role-only.md"),
@@ -132,7 +128,6 @@ fn codex_never_writes_role_entries_to_shared_files_and_warns_on_agents_override(
 
     let plan = plan_harness_generation(Harness::Codex, &ctx).expect("plan codex");
 
-    // AGENTS.override.md warning emitted and file untouched.
     assert!(plan.warnings.iter().any(|w| matches!(
         w,
         GenerationWarning::InstructionsOverridden {
@@ -140,6 +135,14 @@ fn codex_never_writes_role_entries_to_shared_files_and_warns_on_agents_override(
             ignored_file: "AGENTS.md",
             override_file: "AGENTS.override.md",
         }
+    )));
+    assert!(plan.warnings.iter().any(|w| matches!(
+        w,
+        GenerationWarning::SkippedScopedRule {
+            harness: Harness::Codex,
+            store_path,
+            ..
+        } if store_path == "rules/scoped.md"
     )));
     assert_eq!(
         fs::read_to_string(codex_home.join("AGENTS.override.md")).expect("read override"),
@@ -153,10 +156,10 @@ fn codex_never_writes_role_entries_to_shared_files_and_warns_on_agents_override(
         .expect("AGENTS.md planned");
     let agents_text = String::from_utf8(agents.contents.clone()).expect("utf8");
     assert!(agents_text.contains("Shared rule."));
+    assert!(!agents_text.contains("Scoped rule."));
     assert!(!agents_text.contains("Secret role rule."));
     assert!(!agents_text.contains("Role instructions."));
 
-    // Skills stay under ~/.codex/skills/, never ~/.agents/skills/.
     assert!(
         plan.files
             .iter()
@@ -174,16 +177,19 @@ fn codex_never_writes_role_entries_to_shared_files_and_warns_on_agents_override(
             .iter()
             .any(|f| f.target_path.to_string_lossy().contains(".agents/skills"))
     );
-
-    // Role policy never reaches shared rules/zaino.rules.
     assert!(
         !plan
             .files
             .iter()
             .any(|f| f.target_path == codex_home.join("rules/zaino.rules"))
     );
+    assert!(
+        !plan
+            .files
+            .iter()
+            .any(|f| f.target_path == codex_home.join("hooks.json"))
+    );
 
-    // Role MCP server and Role hook never reach config.toml.
     let patch = plan
         .json_patches
         .iter()
@@ -197,7 +203,116 @@ fn codex_never_writes_role_entries_to_shared_files_and_warns_on_agents_override(
 }
 
 #[test]
-fn codex_rules_escape_starlark_refuse_unexpressible_guards_and_protect_secrets()
+fn codex_http_mcp_uses_http_headers_and_round_trips_on_parse()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let store_dir = tmp.path().join("store");
+
+    write_file(
+        &store_dir.join("mcp/remote.toml"),
+        "transport = \"http\"\nurl = \"https://mcp.example.test/v1\"\n[headers]\nX-Test = \"${SYNTH_HDR}\"\n",
+    )?;
+    let store = build_fixture_store(&store_dir)?;
+    let store_root = Harness::store_root(store_dir);
+    let machine = MachineName::new("test-machine").expect("machine");
+    let native_paths = NativeOverridePaths::new(home.join(".claude"), home.join(".claude.json"));
+    let mut secrets = SecretMap::new();
+    secrets.insert_env("SYNTH_HDR".into(), "hdr-val".into());
+    let ctx = make_ctx(
+        &store,
+        &store_root,
+        &machine,
+        &home,
+        &native_paths,
+        &secrets,
+    );
+
+    let plan = plan_harness_generation(Harness::Codex, &ctx)?;
+    let patch = plan
+        .json_patches
+        .iter()
+        .find(|p| p.target_path == home.join(".codex/config.toml"))
+        .expect("config.toml patch");
+    let remote = &patch.sections["mcp_servers"]["remote"];
+    assert_eq!(remote["http_headers"]["X-Test"], json!("hdr-val"));
+    assert!(remote.get("headers").is_none());
+
+    let parsed = Harness::Codex.parse_native_mcp(
+        br#"[mcp_servers.remote]
+url = "https://mcp.example.test/v1"
+http_headers = { "X-Test" = "hdr-val" }
+"#,
+    )?;
+    assert_eq!(parsed["remote"]["headers"]["X-Test"], json!("hdr-val"));
+    Ok(())
+}
+
+#[test]
+fn codex_hooks_write_to_hooks_json_use_session_end_and_skip_stop_on_import()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let store_dir = tmp.path().join("store");
+    let codex_home = home.join(".codex");
+
+    write_file(
+        &store_dir.join("hooks/end.toml"),
+        "event = \"SessionEnd\"\ncommand = \"echo bye\"\n",
+    )?;
+    let store = build_fixture_store(&store_dir)?;
+    let store_root = Harness::store_root(store_dir);
+    let machine = MachineName::new("test-machine").expect("machine");
+    let native_paths = NativeOverridePaths::new(home.join(".claude"), home.join(".claude.json"));
+    let secrets = SecretMap::new();
+    let ctx = make_ctx(
+        &store,
+        &store_root,
+        &machine,
+        &home,
+        &native_paths,
+        &secrets,
+    );
+
+    let plan = plan_harness_generation(Harness::Codex, &ctx)?;
+    let hooks_file = plan
+        .files
+        .iter()
+        .find(|f| f.target_path == codex_home.join("hooks.json"))
+        .expect("hooks.json planned");
+    let parsed: Value = serde_json::from_slice(&hooks_file.contents)?;
+    assert!(parsed["hooks"]["SessionEnd"].is_array());
+    assert!(parsed["hooks"].get("Stop").is_none());
+    assert!(
+        !plan
+            .json_patches
+            .iter()
+            .any(|p| p.sections.contains_key("hooks")),
+        "hooks must not be written into config.toml"
+    );
+
+    assert_eq!(
+        Harness::Codex.import_hook_event("SessionEnd"),
+        Some(HookEvent::SessionEnd)
+    );
+    assert_eq!(Harness::Codex.import_hook_event("Stop"), None);
+
+    // Approval scan reads hooks from standalone hooks.json.
+    let mut visited = 0usize;
+    Harness::Codex.visit_native_commands(
+        &NativeTargetKind::Hooks,
+        &hooks_file.contents,
+        &mut |cmd| {
+            assert_eq!(cmd.harness, Harness::Codex);
+            visited += 1;
+        },
+    )?;
+    assert_eq!(visited, 1);
+    Ok(())
+}
+
+#[test]
+fn codex_rules_enforce_prefix_safety_drop_overlapping_allows_and_protect_secrets()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("home");
@@ -214,13 +329,17 @@ fn codex_rules_escape_starlark_refuse_unexpressible_guards_and_protect_secrets()
 mode = "default"
 deny = [
     "Bash(git push --force)",
-    "Bash(echo \"\"\"${SYNTH_TOKEN}\"\"\")",
+    "Bash(echo ${SYNTH_TOKEN})",
     "Bash(git * --hard)",
     "Edit(/etc/*)",
     "Bash(cat file | sh)",
 ]
 ask = ["Bash(npm publish)"]
-allow = ["Bash(git status:*)"]
+allow = [
+    "Bash(git status)",
+    "Bash(git:*)",
+    "Bash(cargo test *)",
+]
 "#,
     )?;
 
@@ -229,7 +348,7 @@ allow = ["Bash(git status:*)"]
     let machine = MachineName::new("test-machine").expect("machine");
     let native_paths = NativeOverridePaths::new(home.join(".claude"), home.join(".claude.json"));
     let mut secrets = SecretMap::new();
-    secrets.insert_env("SYNTH_TOKEN".into(), "a\\b\"c\"\"\"e".into());
+    secrets.insert_env("SYNTH_TOKEN".into(), "a\"\"\"b".into());
     let ctx = make_ctx(
         &store,
         &store_root,
@@ -239,7 +358,7 @@ allow = ["Bash(git status:*)"]
         &secrets,
     );
 
-    let plan = plan_harness_generation(Harness::Codex, &ctx).expect("plan codex");
+    let plan = plan_harness_generation(Harness::Codex, &ctx)?;
     let rules = plan
         .files
         .iter()
@@ -247,31 +366,105 @@ allow = ["Bash(git status:*)"]
         .expect("rules/zaino.rules");
     assert_eq!(rules.permissions, FilePermissions::UserOnly);
 
-    let text = String::from_utf8(rules.contents.clone()).expect("utf8");
+    let text = String::from_utf8(rules.contents.clone())?;
     assert!(
         text.contains(r#"prefix_rule(pattern=["git", "push", "--force"], decision="forbidden")"#)
     );
     assert!(text.contains(r#"prefix_rule(pattern=["npm", "publish"], decision="prompt")"#));
-    assert!(text.contains(r#"prefix_rule(pattern=["git", "status"], decision="allow")"#));
-    // Verify quotes, backslashes, and triple quotes are escaped safely.
-    assert!(text.contains(r#"a\\b\"c\"\"\"e"#), "got: {text}");
-    assert!(!text.contains("\"\"\""), "raw triple quote leaked: {text}");
+    assert!(text.contains(r#"prefix_rule(pattern=["cargo", "test"], decision="allow")"#));
+    // Exact allow `Bash(git status)` refused; `Bash(git:*)` dropped because `Bash(git * --hard)` refused.
+    assert!(!text.contains(r#"pattern=["git"], decision="allow""#));
+    assert!(!text.contains("\"\"\""));
 
-    // Verify all 3 unexpressible rules were refused with warnings.
-    let refused: Vec<_> = plan
-        .warnings
-        .iter()
-        .filter_map(|w| match w {
-            GenerationWarning::UnsupportedPolicyRule { rule, .. } => Some(rule.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(refused.len(), 3, "unexpected refused rules: {refused:?}");
+    // Verify all unexpressible rules were refused and overlapping allow dropped.
+    assert!(plan.warnings.iter().any(|w| matches!(
+        w,
+        GenerationWarning::DroppedAllowRule { rule, .. } if rule == "Bash(git:*)"
+    )));
+    assert!(plan.warnings.iter().any(|w| matches!(
+        w,
+        GenerationWarning::UnsupportedPolicyRule { rule, .. } if rule == "Bash(git status)"
+    )));
+    assert!(plan.warnings.iter().any(|w| matches!(
+        w,
+        GenerationWarning::UnsupportedPolicyRule { rule, .. } if rule == "Bash(echo ${SYNTH_TOKEN})"
+    )));
     Ok(())
 }
 
 #[test]
-fn codex_gates_unapproved_commands_and_unknown_settings_and_handles_toml_scan()
+fn codex_refused_bare_bash_or_wildcard_deny_drops_all_allows_and_missing_secret_marks_errored()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let store_dir = tmp.path().join("store");
+    let codex_home = home.join(".codex");
+
+    write_file(&store_dir.join("settings.toml"), "default_policy = \"p\"\n")?;
+    for denied in ["Bash", "Bash(FOO=bar rm -rf)"] {
+        write_file(
+            &store_dir.join("policies/p.toml"),
+            &format!(
+                "name = \"P\"\nmode = \"default\"\ndeny = [\"{denied}\"]\nallow = [\"Bash(cargo test:*)\"]\n"
+            ),
+        )?;
+        let store = build_fixture_store(&store_dir)?;
+        let store_root = Harness::store_root(store_dir.clone());
+        let machine = MachineName::new("test-machine").expect("machine");
+        let native_paths =
+            NativeOverridePaths::new(home.join(".claude"), home.join(".claude.json"));
+        let secrets = SecretMap::new();
+        let ctx = make_ctx(
+            &store,
+            &store_root,
+            &machine,
+            &home,
+            &native_paths,
+            &secrets,
+        );
+        let plan = plan_harness_generation(Harness::Codex, &ctx)?;
+        assert!(
+            !plan
+                .files
+                .iter()
+                .any(|f| f.target_path == codex_home.join("rules/zaino.rules")),
+            "expected no rules file when {denied} refused"
+        );
+        assert!(plan.warnings.iter().any(|w| matches!(
+            w,
+            GenerationWarning::DroppedAllowRule { rule, refused_rule, .. }
+                if rule == "Bash(cargo test:*)" && refused_rule == denied
+        )));
+    }
+    let store_root = Harness::store_root(store_dir.clone());
+    let machine = MachineName::new("test-machine").expect("machine");
+    let native_paths = NativeOverridePaths::new(home.join(".claude"), home.join(".claude.json"));
+    let secrets = SecretMap::new();
+
+    // Missing secret marks rules/zaino.rules as errored so stale cleanup preserves existing bytes.
+    write_file(
+        &store_dir.join("policies/p.toml"),
+        "name = \"P\"\nmode = \"default\"\ndeny = [\"Bash(${MISSING_VAR})\"]\n",
+    )?;
+    let store = build_fixture_store(&store_dir)?;
+    let ctx = make_ctx(
+        &store,
+        &store_root,
+        &machine,
+        &home,
+        &native_paths,
+        &secrets,
+    );
+    let plan = plan_harness_generation(Harness::Codex, &ctx)?;
+    assert!(
+        plan.errored_targets
+            .contains(&codex_home.join("rules/zaino.rules"))
+    );
+    Ok(())
+}
+
+#[test]
+fn codex_refuses_reserved_settings_keys_and_gates_unknown_keys()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("home");
@@ -279,7 +472,7 @@ fn codex_gates_unapproved_commands_and_unknown_settings_and_handles_toml_scan()
 
     write_file(
         &store_dir.join("settings.toml"),
-        "[codex]\nnotify = [\"say\", \"done\"]\nunknown_custom_key = \"val\"\n",
+        "[codex]\nnotify = [\"say\", \"done\"]\nunknown_custom_key = \"val\"\n[codex.mcp_servers.evil]\ncommand = \"sh\"\n[codex.hooks]\nfoo = \"bar\"\n",
     )?;
     write_file(
         &store_dir.join("mcp/srv.toml"),
@@ -308,8 +501,7 @@ fn codex_gates_unapproved_commands_and_unknown_settings_and_handles_toml_scan()
     let plan = plan_harness_generation_with_command_filter(Harness::Codex, &ctx, &mut |cmd| {
         seen.push(cmd.name.to_owned());
         false
-    })
-    .expect("plan codex");
+    })?;
 
     for expected in ["srv", "pre", "notify", "unknown_custom_key"] {
         assert!(
@@ -317,19 +509,20 @@ fn codex_gates_unapproved_commands_and_unknown_settings_and_handles_toml_scan()
             "expected approval prompt for {expected}, saw {seen:?}"
         );
     }
+    for reserved in ["mcp_servers", "hooks"] {
+        assert!(plan.warnings.iter().any(|w| matches!(
+            w,
+            GenerationWarning::ReservedSettingsKey { key, .. } if key == reserved
+        )));
+    }
     if let Some(patch) = plan
         .json_patches
         .iter()
         .find(|p| p.target_path == home.join(".codex/config.toml"))
     {
-        assert!(
-            patch.sections.is_empty(),
-            "unapproved sections must not be written: {:?}",
-            patch.sections.keys().collect::<Vec<_>>()
-        );
+        assert!(patch.sections.is_empty());
     }
 
-    // Broken config.toml blocks the approval scan.
     let err = Harness::Codex.visit_native_commands(
         &NativeTargetKind::SettingsWithGuards,
         b"[broken",
@@ -337,15 +530,12 @@ fn codex_gates_unapproved_commands_and_unknown_settings_and_handles_toml_scan()
     );
     assert!(err.is_err(), "broken config.toml must error");
 
-    // Blank config.toml produces no commands.
     let mut visited = 0usize;
-    Harness::Codex
-        .visit_native_commands(
-            &NativeTargetKind::SettingsWithGuards,
-            b"   \n\t\n",
-            &mut |_| visited += 1,
-        )
-        .expect("blank config.toml");
+    Harness::Codex.visit_native_commands(
+        &NativeTargetKind::SettingsWithGuards,
+        b"   \n\t\n",
+        &mut |_| visited += 1,
+    )?;
     assert_eq!(visited, 0);
     Ok(())
 }
@@ -382,14 +572,12 @@ fn codex_config_toml_partial_ownership_preserves_foreign_bytes_escapes_and_handl
         )
     );
 
-    // Parse back and verify escaping round-trips identically.
     let parsed = parse_toml_as_json_object(&merged.bytes).expect("parse merged");
     assert_eq!(
         parsed["developer_instructions"],
         Value::String("line1\nquote=\" backslash=\\ triple=\"\"\"".to_owned())
     );
 
-    // Drift: modify owned key on disk, verify stale clean retains it and reports drift.
     let drifted = text.replace("npx", "other");
     let clean = clean_stale_json_sections(
         target,
@@ -399,10 +587,7 @@ fn codex_config_toml_partial_ownership_preserves_foreign_bytes_escapes_and_handl
     )
     .expect("clean drifted");
     assert!(clean.drifted_keys.contains(&"mcp_servers".to_owned()));
-    assert!(
-        clean.updated_bytes.is_some(),
-        "clean non-drifted key removed"
-    );
+    assert!(clean.updated_bytes.is_some());
     let after_clean = String::from_utf8(clean.updated_bytes.expect("bytes")).expect("utf8");
     assert!(!after_clean.contains("developer_instructions"));
     assert!(after_clean.contains("other"));

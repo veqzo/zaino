@@ -599,3 +599,114 @@ fn broken_json_is_rejected_by_opencode_parsers() {
             .is_err()
     );
 }
+
+#[test]
+fn wildcard_allow_is_dropped_when_any_shell_deny_or_ask_is_refused()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let store_dir = tmp.path().join("store");
+    write_file(
+        &store_dir.join("settings.toml"),
+        "default_policy = \"wildcard\"\n",
+    )?;
+    write_file(
+        &store_dir.join("policies/wildcard.toml"),
+        r#"
+name = "Wildcard"
+description = ""
+mode = "default"
+allow = ["Bash", "Bash(*)", "PowerShell(*)"]
+deny = ['Bash(git push "x")']
+"#,
+    )?;
+
+    let plan = plan_opencode(&store_dir, &home, &SecretMap::new())?;
+    assert!(
+        plan.json_patches.is_empty()
+            || !opencode_patch(&plan, &home)?
+                .sections
+                .contains_key("permissions")
+    );
+    for expected in ["Bash", "Bash(*)", "PowerShell(*)"] {
+        assert!(
+            plan.warnings.iter().any(|w| matches!(
+                w,
+                GenerationWarning::DroppedAllowRule {
+                    harness: Harness::OpenCode,
+                    rule,
+                    ..
+                } if rule == expected
+            )),
+            "expected DroppedAllowRule for `{expected}`, got {:?}",
+            plan.warnings
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn both_json_and_jsonc_writes_json_and_warns_jsonc_can_override_guards()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let store_dir = tmp.path().join("store");
+    let cfg_dir = home.join(".config/opencode");
+    fs::create_dir_all(&cfg_dir)?;
+    fs::write(cfg_dir.join("opencode.json"), b"{\"model\":\"a\"}\n")?;
+    fs::write(
+        cfg_dir.join("opencode.jsonc"),
+        b"// jsonc\n{\"permissions\":[]}\n",
+    )?;
+
+    write_file(&store_dir.join("settings.toml"), "default_policy = \"p\"\n")?;
+    write_file(
+        &store_dir.join("policies/p.toml"),
+        "name = \"P\"\ndescription = \"\"\nmode = \"default\"\ndeny = [\"Bash(rm -rf /)\"]\n",
+    )?;
+
+    let plan = plan_opencode(&store_dir, &home, &SecretMap::new())?;
+    assert!(
+        opencode_patch(&plan, &home)?
+            .sections
+            .contains_key("permissions")
+    );
+    assert!(
+        plan.warnings.iter().any(|w| {
+            let text = w.to_string();
+            text.contains("opencode.jsonc") && text.contains("override")
+        }),
+        "expected warning naming opencode.jsonc override risk, got {:?}",
+        plan.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn apply_json_patch_preserves_mcp_timeout_sibling_key() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let store_dir = tmp.path().join("store");
+    write_file(
+        &store_dir.join("mcp/srv.toml"),
+        "transport = \"stdio\"\ncommand = \"demo\"\n",
+    )?;
+
+    let plan = plan_opencode(&store_dir, &home, &SecretMap::new())?;
+    let patch = opencode_patch(&plan, &home)?;
+    let existing = serde_json::to_vec(&json!({
+        "model": "keep/me",
+        "mcp": {
+            "timeout": 30000,
+            "servers": {
+                "old": { "type": "local", "command": ["old"] }
+            }
+        }
+    }))?;
+    let merged = apply_json_patch(Some(&existing), patch, None, &BTreeSet::new())?;
+    let parsed: Value = serde_json::from_slice(&merged.bytes)?;
+    assert_eq!(parsed["model"], "keep/me");
+    assert_eq!(parsed["mcp"]["timeout"], 30000);
+    assert_eq!(parsed["mcp"]["servers"]["srv"]["command"], json!(["demo"]));
+    Ok(())
+}

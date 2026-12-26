@@ -2096,3 +2096,327 @@ fn opencode_import_maps_mcp_fields_permissions_and_warns_on_unsupported() {
         report.warnings
     );
 }
+
+#[test]
+fn opencode_import_checks_secrets_in_permission_resources() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let store = tmp.path().join("store");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(store.clone()),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
+    })
+    .expect("resolve paths");
+    zaino_config::init_store(paths.store_root()).expect("init store");
+    let synthetic = "ghp_SyntheticToken1234567890abcdef"; // secret-scan:allow
+    let config = home.join(".config/opencode/opencode.json");
+    write_fixture(
+        &config,
+        &format!(
+            r#"{{
+  "permissions": [
+    {{ "action": "shell", "resource": "curl -H Authorization:{synthetic} *", "effect": "allow" }}
+  ]
+}}"#
+        ),
+    );
+    let mut prompter =
+        ScriptedSecretPrompter::new([SecretDecision::ReplaceWithVar("OC_PERM_TOKEN".to_owned())]);
+    run_import(&paths, &mut prompter).expect("import opencode config");
+    let policy_toml =
+        fs::read_to_string(store.join("policies/imported.toml")).expect("read imported.toml");
+    assert!(
+        !policy_toml.contains(synthetic),
+        "raw secret leaked into imported.toml: {policy_toml}"
+    );
+}
+
+#[test]
+fn opencode_and_codex_import_preserve_disabled_mcp_servers() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let store = tmp.path().join("store");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(store.clone()),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
+    })
+    .expect("resolve paths");
+    zaino_config::init_store(paths.store_root()).expect("init store");
+    write_fixture(
+        &home.join(".config/opencode/opencode.json"),
+        r#"{
+  "mcp": {
+    "timeout": 30000,
+    "servers": {
+      "off-oc": { "type": "local", "command": ["demo"], "disabled": true }
+    }
+  },
+  "permissions": [
+    { "action": "shell", "resource": "git *", "effect": "deny" },
+    { "action": "shell", "resource": "git status", "effect": "allow" }
+  ]
+}"#,
+    );
+    write_fixture(
+        &home.join(".codex/config.toml"),
+        "[mcp_servers.off-codex]\ncommand = \"demo\"\nenabled = false\n",
+    );
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    let report = run_import(&paths, &mut prompter).expect("import configs");
+
+    let off_oc = fs::read_to_string(store.join("mcp/off-oc.toml")).expect("off-oc.toml");
+    assert!(off_oc.contains("enabled = false"), "{off_oc}");
+    let off_codex = fs::read_to_string(store.join("mcp/off-codex.toml")).expect("off-codex.toml");
+    assert!(off_codex.contains("enabled = false"), "{off_codex}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("mcp.timeout") || w.contains("timeout")),
+        "expected warning for mcp.timeout: {:?}",
+        report.warnings
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("last-match") || w.contains("stricter")),
+        "expected warning for permission order inversion: {:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn opencode_import_and_status_ignore_rules_dir_and_load_project_skills() {
+    struct NoopProber;
+    impl zaino_daemon::McpProber for NoopProber {
+        fn probe_tools_list(
+            &self,
+            _name: &str,
+            _target: &zaino_daemon::McpProbeTarget,
+        ) -> Result<usize, String> {
+            Ok(0)
+        }
+    }
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let store = tmp.path().join("store");
+    let project = tmp.path().join("project");
+    fs::create_dir_all(project.join(".git")).expect("mkdir .git");
+    write_fixture(
+        &home.join(".config/opencode/rules/ignored.md"),
+        "# Ignored\n",
+    );
+    write_fixture(&project.join(".opencode/rules/ignored.md"), "# Ignored\n");
+    write_fixture(&project.join("rules/ignored.md"), "# Ignored\n");
+    write_fixture(
+        &project.join(".opencode/skills/oc-skill/SKILL.md"),
+        "---\nname: oc-skill\ndescription: OC\n---\n# OC\n",
+    );
+    write_fixture(
+        &project.join(".agents/skills/ag-skill/SKILL.md"),
+        "---\nname: ag-skill\ndescription: AG\n---\n# AG\n",
+    );
+    write_fixture(
+        &project.join(".claude/skills/cl-skill/SKILL.md"),
+        "---\nname: cl-skill\ndescription: CL\n---\n# CL\n",
+    );
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home),
+        store_dir: Some(store.clone()),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
+    })
+    .expect("resolve paths");
+    zaino_config::init_store(paths.store_root()).expect("init store");
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    run_import(&paths, &mut prompter).expect("import");
+    assert!(!store.join("rules/ignored.md").exists());
+
+    let machine = zaino_config::MachineName::new("ws").expect("machine");
+    let report = zaino_daemon::evaluate_effective_config(
+        &paths,
+        &machine,
+        &zaino_daemon::EffectiveConfigRequest {
+            dir: &project,
+            harness: Harness::OpenCode,
+            role: None,
+            machine_role: None,
+            probe_project_mcp: false,
+        },
+        &NoopProber,
+    )
+    .expect("status");
+    let names: Vec<&str> = report
+        .at_start_rows
+        .iter()
+        .chain(&report.on_demand_rows)
+        .map(|row| row.name.as_str())
+        .collect();
+    assert!(!names.contains(&"ignored.md"), "unexpected rule: {names:?}");
+    for expected in ["oc-skill", "ag-skill", "cl-skill"] {
+        assert!(
+            names.contains(&expected),
+            "missing project skill `{expected}` in {names:?}"
+        );
+    }
+}
+
+#[test]
+fn opencode_daemon_full_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let store = tmp.path().join("store");
+    let config = tmp.path().join("config");
+    let data = tmp.path().join("data");
+    let oc_dir = home.join(".config/opencode");
+    fs::create_dir_all(&oc_dir)?;
+    let oc_json = oc_dir.join("opencode.json");
+    fs::write(
+        &oc_json,
+        r#"{"model":"keep/me","mcp":{"timeout":30000,"servers":{}}}"#,
+    )?;
+
+    let run = |args: &[&str], store_dir: &Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
+        cmd.args(args)
+            .env_remove("OPENCODE_CONFIG_DIR")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("CODEX_HOME")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("CODEX_API_KEY")
+            .env("HOME", &home)
+            .env("ZAINO_HOME", &home)
+            .env("ZAINO_STORE_DIR", store_dir)
+            .env("ZAINO_CONFIG_DIR", &config)
+            .env("ZAINO_DATA_DIR", &data)
+            .env("ZAINO_MACHINE", "ws");
+        cmd.output()
+    };
+
+    let init = run(&["init", "--machine", "ws"], &store)?;
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    write_fixture(
+        &store.join("rules/01-core.md"),
+        "---\nroot: true\n---\n# Core\n",
+    );
+    write_fixture(
+        &store.join("skills/demo/SKILL.md"),
+        "---\nname: demo\ndescription: Demo\n---\n# Demo\n",
+    );
+    write_fixture(
+        &store.join("mcp/srv.toml"),
+        "transport = \"stdio\"\ncommand = \"demo-mcp\"\nargs = [\"--flag\"]\n",
+    );
+    write_fixture(
+        &store.join("policies/guard.toml"),
+        "name = \"Guard\"\ndescription = \"\"\nmode = \"default\"\nallow = [\"Bash(git status)\"]\ndeny = [\"Bash(rm -rf /)\"]\n",
+    );
+    write_fixture(
+        &store.join("settings.toml"),
+        "default_policy = \"guard\"\n[opencode]\nshare = \"disabled\"\n",
+    );
+
+    // Bootstrap approval record, then approve pending entries.
+    let _ = run(&["generate"], &store)?;
+    let approve = run(&["approve", "--all", "--yes"], &store)?;
+    assert!(
+        approve.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approve.stderr)
+    );
+    let oc_json_str = oc_json.display().to_string();
+    let gen1 = run(&["generate", "--overwrite", &oc_json_str], &store)?;
+    assert!(
+        gen1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen1.stderr)
+    );
+
+    let after_gen1 = fs::read(&oc_json)?;
+    let parsed: serde_json::Value = serde_json::from_slice(&after_gen1)?;
+    assert_eq!(parsed["model"], "keep/me");
+    assert_eq!(parsed["mcp"]["timeout"], 30000);
+    assert_eq!(
+        parsed["share"],
+        "disabled",
+        "parsed={parsed}\napprove_stderr={}\ngen1_stderr={}",
+        String::from_utf8_lossy(&approve.stderr),
+        String::from_utf8_lossy(&gen1.stderr)
+    );
+    assert_eq!(
+        parsed["mcp"]["servers"]["srv"]["command"],
+        serde_json::json!(["demo-mcp", "--flag"])
+    );
+    assert_eq!(parsed["permissions"].as_array().map(Vec::len), Some(2));
+    assert!(oc_dir.join("AGENTS.md").is_file());
+    assert!(oc_dir.join("skills/demo/SKILL.md").is_file());
+
+    // Second generate changes zero bytes.
+    let gen2 = run(&["generate"], &store)?;
+    assert!(gen2.status.success());
+    assert_eq!(fs::read(&oc_json)?, after_gen1);
+
+    // Manual edit of permissions shows as Drift.
+    let mut drifted = parsed.clone();
+    drifted["permissions"] = serde_json::json!([]);
+    fs::write(&oc_json, serde_json::to_vec_pretty(&drifted)?)?;
+    let daemon_paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(store),
+        config_dir: Some(config.clone()),
+        data_dir: Some(data.clone()),
+        ..PathOverrides::default()
+    })?;
+    let drift_report = zaino_daemon::detect_drift(&daemon_paths)?;
+    assert!(
+        drift_report.drifted.iter().any(|item| item.path == oc_json),
+        "expected drift for opencode.json in {:?}",
+        drift_report.drifted
+    );
+
+    // Restore generated permissions and import into an empty Store.
+    fs::write(&oc_json, &after_gen1)?;
+    let empty_store = tmp.path().join("empty-store");
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home),
+        store_dir: Some(empty_store.clone()),
+        config_dir: Some(config),
+        data_dir: Some(data),
+        ..PathOverrides::default()
+    })?;
+    zaino_config::init_store(paths.store_root())?;
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    run_import(&paths, &mut prompter)?;
+    let root_rule = if empty_store.join("rules/root.md").is_file() {
+        empty_store.join("rules/root.md")
+    } else {
+        empty_store.join("rules/opencode.md")
+    };
+    assert!(
+        fs::read_to_string(&root_rule)?.contains("# Core"),
+        "expected imported root rule in {}",
+        root_rule.display()
+    );
+    assert!(empty_store.join("mcp/srv.toml").is_file());
+    assert!(empty_store.join("policies/imported.toml").is_file());
+    Ok(())
+}

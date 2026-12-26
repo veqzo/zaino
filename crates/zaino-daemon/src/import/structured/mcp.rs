@@ -19,6 +19,7 @@ use super::secrets::{resolve_secret_string, resolve_secret_string_map};
 #[derive(Debug, Clone)]
 struct ImportedMcp {
     harnesses: Option<Vec<String>>,
+    enabled: bool,
     transport: &'static str,
     command: Option<String>,
     args: Vec<String>,
@@ -31,7 +32,7 @@ impl ImportedMcp {
     fn into_toml_doc(self) -> McpTomlFile {
         McpTomlFile {
             harnesses: self.harnesses,
-            enabled: true,
+            enabled: self.enabled,
             transport: self.transport.to_owned(),
             command: self.command,
             args: self.args,
@@ -140,7 +141,8 @@ pub(in crate::import) fn import_mcp_file(
 }
 
 fn mcp_configs_equal(left: &ImportedMcp, right: &ImportedMcp) -> bool {
-    left.transport == right.transport
+    left.enabled == right.enabled
+        && left.transport == right.transport
         && left.command == right.command
         && left.args == right.args
         && left.env == right.env
@@ -149,7 +151,8 @@ fn mcp_configs_equal(left: &ImportedMcp, right: &ImportedMcp) -> bool {
 }
 
 fn mcp_toml_configs_equal(left: &McpTomlFile, right: &McpTomlFile) -> bool {
-    left.transport == right.transport
+    left.enabled == right.enabled
+        && left.transport == right.transport
         && left.command == right.command
         && left.args == right.args
         && left.env == right.env
@@ -197,6 +200,7 @@ fn parse_single_mcp(
 ) -> Result<Option<ImportedMcp>, ImportError> {
     let section = harness.mcp_section();
     let explicit_type = obj.get("type").and_then(Value::as_str);
+    let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     if let Some(raw_cmd) = obj.get("command").and_then(Value::as_str) {
         let Some(command) = resolve_secret_string(
             source_path,
@@ -276,10 +280,16 @@ fn parse_single_mcp(
             report,
         )?;
 
-        warn_unsupported_mcp_fields(report, name, obj, &["type", "command", "args", "env"]);
+        warn_unsupported_mcp_fields(
+            report,
+            name,
+            obj,
+            &["type", "command", "args", "env", "enabled"],
+        );
 
         return Ok(Some(ImportedMcp {
             harnesses: Some(vec![harness.as_str().to_owned()]),
+            enabled,
             transport: "stdio",
             command: Some(command),
             args,
@@ -312,7 +322,7 @@ fn parse_single_mcp(
             report,
         )?;
 
-        warn_unsupported_mcp_fields(report, name, obj, &["type", "url", "headers"]);
+        warn_unsupported_mcp_fields(report, name, obj, &["type", "url", "headers", "enabled"]);
 
         let transport = if explicit_type == Some("sse") {
             "sse"
@@ -322,6 +332,7 @@ fn parse_single_mcp(
 
         return Ok(Some(ImportedMcp {
             harnesses: Some(vec![harness.as_str().to_owned()]),
+            enabled,
             transport,
             command: None,
             args: Vec::new(),

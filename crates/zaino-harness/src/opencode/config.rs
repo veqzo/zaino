@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::{Map, Value};
 use zaino_config::{ExpansionMode, McpServerConfig, McpTransport, expand_json_value};
 
-use crate::mcp::{McpJsonFormat, expand_mcp_entry, mcp_approval_template, mcp_to_json};
+use crate::mcp::{ExpandedMcp, expand_mcp_entry, mcp_approval_template};
 use crate::plan::{CommandFilter, CommandKind, PlannedCommand};
 use crate::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
@@ -39,6 +39,14 @@ pub(super) fn plan_opencode_json(
             });
         return Ok(());
     }
+    if target.exists() && jsonc.exists() {
+        plan.warnings
+            .push(GenerationWarning::UnsupportedExistingConfig {
+                harness: Harness::OpenCode,
+                native_file: CONFIG_JSONC_FILE_NAME,
+                reason: "opencode.jsonc loads after opencode.json and can override generated Guards",
+            });
+    }
 
     let mut sections = BTreeMap::new();
     let mut sources = BTreeSet::new();
@@ -46,6 +54,7 @@ pub(super) fn plan_opencode_json(
     let mut any_substituted = false;
     let mut carryover = PatchCarryover {
         errored_section_requires_user_only: true,
+        preserve_siblings: BTreeMap::from([("mcp".to_owned(), vec!["timeout".to_owned()])]),
         ..PatchCarryover::default()
     };
 
@@ -156,8 +165,18 @@ fn plan_mcp_section(
                     failed_servers.insert(server.name.clone(), server.store_path.clone());
                     continue;
                 }
+                let Some(rendered) = render_opencode_mcp(expanded) else {
+                    plan.warnings
+                        .push(GenerationWarning::UnsupportedMcpTransport {
+                            harness: Harness::OpenCode,
+                            store_path: server.store_path.clone(),
+                            server_name: server.name.clone(),
+                            transport: McpTransport::Sse,
+                        });
+                    continue;
+                };
                 *any_substituted |= sub;
-                servers.insert(server.name.clone(), render_opencode_mcp(expanded));
+                servers.insert(server.name.clone(), rendered);
                 sources.insert(server.store_path.clone());
             }
             Err(err) => {
@@ -184,27 +203,38 @@ fn plan_mcp_section(
     }
 }
 
-fn render_opencode_mcp(expanded: crate::mcp::ExpandedMcp) -> Value {
-    let mut rendered = mcp_to_json(expanded, McpJsonFormat::WithoutRemoteTransportType);
-    if let Some(obj) = rendered.as_object_mut() {
-        if let Some(cmd) = obj
-            .remove("command")
-            .and_then(|v| v.as_str().map(str::to_owned))
-        {
+fn render_opencode_mcp(expanded: ExpandedMcp) -> Option<Value> {
+    let mut obj = Map::new();
+    match expanded {
+        ExpandedMcp::Stdio { command, args, env } => {
             obj.insert("type".to_owned(), Value::String("local".to_owned()));
-            let mut cmd_list = vec![Value::String(cmd)];
-            if let Some(Value::Array(args)) = obj.remove("args") {
-                cmd_list.extend(args);
-            }
+            let mut cmd_list = Vec::with_capacity(1 + args.len());
+            cmd_list.push(Value::String(command));
+            cmd_list.extend(args.into_iter().map(Value::String));
             obj.insert("command".to_owned(), Value::Array(cmd_list));
-            if let Some(env) = obj.remove("env") {
-                obj.insert("environment".to_owned(), env);
+            if !env.is_empty() {
+                let env_obj: Map<String, Value> = env
+                    .into_iter()
+                    .map(|(k, v)| (k, Value::String(v)))
+                    .collect();
+                obj.insert("environment".to_owned(), Value::Object(env_obj));
             }
-        } else {
-            obj.insert("type".to_owned(), Value::String("remote".to_owned()));
+            Some(Value::Object(obj))
         }
+        ExpandedMcp::Http { url, headers } => {
+            obj.insert("type".to_owned(), Value::String("remote".to_owned()));
+            obj.insert("url".to_owned(), Value::String(url));
+            if !headers.is_empty() {
+                let headers_obj: Map<String, Value> = headers
+                    .into_iter()
+                    .map(|(k, v)| (k, Value::String(v)))
+                    .collect();
+                obj.insert("headers".to_owned(), Value::Object(headers_obj));
+            }
+            Some(Value::Object(obj))
+        }
+        ExpandedMcp::Sse { .. } => None,
     }
-    rendered
 }
 
 #[expect(
@@ -298,6 +328,12 @@ fn normalize_mcp_servers(servers: &mut Map<String, Value>) {
             && let Some(environment) = obj.remove("environment")
         {
             obj.insert("env".to_owned(), environment);
+        }
+        if let Some(disabled) = obj.get("disabled").and_then(Value::as_bool) {
+            obj.remove("disabled");
+            if !obj.contains_key("enabled") {
+                obj.insert("enabled".to_owned(), Value::Bool(!disabled));
+            }
         }
         match obj.get("type").and_then(Value::as_str) {
             Some("local") => {

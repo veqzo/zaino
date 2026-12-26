@@ -202,6 +202,17 @@ pub(super) fn plan_permissions(
             });
             continue;
         }
+        if resource == "*"
+            && let Some(refused_rule) = blocked_first_tokens.values().next()
+        {
+            plan.warnings.push(GenerationWarning::DroppedAllowRule {
+                harness: Harness::OpenCode,
+                store_path: store_path.clone(),
+                rule: raw_rule,
+                refused_rule: refused_rule.clone(),
+            });
+            continue;
+        }
         if let Some(first) = resource.split_whitespace().next()
             && let Some(refused_rule) = blocked_first_tokens.get(first)
         {

@@ -59,6 +59,8 @@ pub struct PatchCarryover {
     pub errored_section_requires_user_only: bool,
     /// Keep a native hook section when rejected commands cannot be mapped safely.
     pub protect_unmapped_hooks: bool,
+    /// Sibling keys to preserve inside an existing owned object section (for example `mcp.timeout`).
+    pub preserve_siblings: BTreeMap<String, Vec<String>>,
 }
 
 /// Planned partial update to a shared native JSON file.
@@ -477,11 +479,24 @@ pub fn apply_json_patch(
     }
 
     for (key, val) in &state.resolved_sections {
-        state.root_obj.insert(key.clone(), val.clone());
+        let mut merged_val = val.clone();
+        if let Some(siblings) = patch.carryover.preserve_siblings.get(key)
+            && let Some(existing_obj) = existing_root.get(key).and_then(Value::as_object)
+            && let Some(dst_obj) = merged_val.as_object_mut()
+        {
+            for sibling in siblings {
+                if !dst_obj.contains_key(sibling)
+                    && let Some(existing_sibling) = existing_obj.get(sibling)
+                {
+                    dst_obj.insert(sibling.clone(), existing_sibling.clone());
+                }
+            }
+        }
+        state.root_obj.insert(key.clone(), merged_val.clone());
         state
             .owned_sections
-            .insert(key.clone(), hash_value(&patch.target_path, val)?);
-        state.hash_projection.insert(key.clone(), val.clone());
+            .insert(key.clone(), hash_value(&patch.target_path, &merged_val)?);
+        state.hash_projection.insert(key.clone(), merged_val);
     }
 
     let changed = !state.resolved_sections.is_empty() || state.removed_any_stale;

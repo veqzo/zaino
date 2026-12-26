@@ -100,10 +100,10 @@ pub enum ProjectLayout {
         instructions: &'static [&'static str],
         /// Additional instructions loaded only in the target directory.
         local_instructions: &'static [&'static str],
-        /// Topic rule directory relative to each directory.
-        rules: [&'static str; 2],
-        /// Skills directory relative to each directory.
-        skills: [&'static str; 2],
+        /// Topic rule directories relative to each directory.
+        rules: &'static [&'static str],
+        /// Skills directories relative to each directory.
+        skills: &'static [&'static str],
     },
 }
 

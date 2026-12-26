@@ -169,7 +169,7 @@ fn import_layout(home_dir: &Path, _: &crate::NativeOverridePaths) -> crate::impo
     crate::import::ImportLayout {
         root_rule: root.join(ROOT_INSTRUCTION_NAME),
         root_store_name: ROOT_STORE_NAME,
-        rules_dir: root.join("rules"),
+        rules_dir: PathBuf::new(),
         skills_dir: root.join("skills"),
         routed_markdown: Vec::new(),
         mcp_config: root.join(CONFIG_FILE_NAME),
@@ -197,6 +197,7 @@ fn acp_launch_spec() -> crate::AcpLaunchSpec {
         program: PathBuf::from("opencode"),
         args: vec!["acp".to_owned()],
         env: BTreeMap::new(),
+        remove_env: Vec::new(),
     }
 }
 
@@ -232,14 +233,15 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     secret_env_vars: &[],
     account_reader: None,
     limit_signal: |_, _| None,
+    auth_error_message: |_, _| None,
     turn_failure: |_| None,
     normalize_acp_update: |_| {},
     cleanup_boundaries,
     project_layout: crate::ProjectLayout::Repository {
         instructions: &[ROOT_INSTRUCTION_NAME],
         local_instructions: &[],
-        rules: [".opencode/rules", "rules"],
-        skills: [".opencode/skills", ".agents/skills"],
+        rules: &[],
+        skills: &[".opencode/skills", ".agents/skills", ".claude/skills"],
     },
     rule_is_on_demand: |_| false,
     import_policy_mode: None,

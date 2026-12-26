@@ -324,8 +324,8 @@ fn discover_ancestor_dir(
 fn discover_repository_dir<'a>(
     dir: &Path,
     instructions: impl Iterator<Item = &'a str>,
-    [rules_root, rules]: [&str; 2],
-    [skills_root, skills]: [&str; 2],
+    rules_dirs: &[&str],
+    skills_dirs: &[&str],
     harness: Harness,
     discovery: &mut ProjectDiscovery,
 ) {
@@ -343,24 +343,28 @@ fn discover_repository_dir<'a>(
         }
     }
 
-    for (dir_name, skill_md) in list_skill_mds(&dir.join(skills_root).join(skills)) {
-        if let Some(content) = read_optional_string(&skill_md) {
-            push_project_skill(&dir_name, &skill_md, &content, discovery);
+    for skills in skills_dirs {
+        for (dir_name, skill_md) in list_skill_mds(&dir.join(skills)) {
+            if let Some(content) = read_optional_string(&skill_md) {
+                push_project_skill(&dir_name, &skill_md, &content, discovery);
+            }
         }
     }
 
-    for rule_path in list_files_with_ext(&dir.join(rules_root).join(rules), "md") {
-        if let Some(content) = read_optional_string(&rule_path) {
-            let name = file_name_string(&rule_path);
-            let (timing, tokens) = classify_rule(harness, &content);
-            discovery.rows.push(EffectiveConfigRow {
-                name,
-                path: display_path(&rule_path),
-                category: ConfigCategory::Rules,
-                timing,
-                source: ItemSource::Project,
-                tokens: TokenEstimate::Exact(tokens),
-            });
+    for rules in rules_dirs {
+        for rule_path in list_files_with_ext(&dir.join(rules), "md") {
+            if let Some(content) = read_optional_string(&rule_path) {
+                let name = file_name_string(&rule_path);
+                let (timing, tokens) = classify_rule(harness, &content);
+                discovery.rows.push(EffectiveConfigRow {
+                    name,
+                    path: display_path(&rule_path),
+                    category: ConfigCategory::Rules,
+                    timing,
+                    source: ItemSource::Project,
+                    tokens: TokenEstimate::Exact(tokens),
+                });
+            }
         }
     }
 }
@@ -577,20 +581,22 @@ pub(crate) fn discover_unmanaged_items(
         });
     }
 
-    for rule_path in list_files_with_ext(&layout.rules_dir, "md") {
-        if is_managed(&rule_path) {
-            continue;
-        }
-        if let Some(content) = read_optional_string(&rule_path) {
-            let (timing, tokens) = classify_rule(harness, &content);
-            rows.push(EffectiveConfigRow {
-                name: file_name_string(&rule_path),
-                path: display_path(&rule_path),
-                category: ConfigCategory::Rules,
-                timing,
-                source: ItemSource::Unmanaged,
-                tokens: TokenEstimate::Exact(tokens),
-            });
+    if !layout.rules_dir.as_os_str().is_empty() {
+        for rule_path in list_files_with_ext(&layout.rules_dir, "md") {
+            if is_managed(&rule_path) {
+                continue;
+            }
+            if let Some(content) = read_optional_string(&rule_path) {
+                let (timing, tokens) = classify_rule(harness, &content);
+                rows.push(EffectiveConfigRow {
+                    name: file_name_string(&rule_path),
+                    path: display_path(&rule_path),
+                    category: ConfigCategory::Rules,
+                    timing,
+                    source: ItemSource::Unmanaged,
+                    tokens: TokenEstimate::Exact(tokens),
+                });
+            }
         }
     }
 

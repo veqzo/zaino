@@ -1006,8 +1006,8 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     project_layout: crate::ProjectLayout::Repository {
         instructions: &["AGENTS.md", "GEMINI.md"],
         local_instructions: &["CLAUDE.md"],
-        rules: [".gemini", "rules"],
-        skills: [".agents", "skills"],
+        rules: &[".gemini/rules"],
+        skills: &[".agents/skills"],
     },
     rule_is_on_demand: |frontmatter| {
         let trigger = frontmatter

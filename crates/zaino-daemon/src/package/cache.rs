@@ -1409,7 +1409,29 @@ mod tests {
             assert!(!cache.exists(), "{repo}: refusal must not create a cache");
         }
     }
-
+    fn check_rejected_clone(programs: &ProgramTable, cache: &Path, repo: &str, parent: &Path) {
+        assert!(matches!(
+            sync_cache_repo_with_limit(programs, cache, repo, 1),
+            Err(PackageError::Git(GitError::TransferTooLarge {
+                limit: 1,
+                ..
+            }))
+        ));
+        assert!(!cache.exists());
+        assert_eq!(fs::read_dir(parent).expect("fixture parent").count(), 2);
+    }
+    fn pack_snapshot(packs: &Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
+        fs::read_dir(packs)
+            .expect("pack directory")
+            .map(|entry| {
+                let entry = entry.expect("pack entry");
+                (
+                    entry.file_name(),
+                    fs::read(entry.path()).expect("pack bytes"),
+                )
+            })
+            .collect()
+    }
     #[test]
     #[expect(
         clippy::disallowed_methods,
@@ -1432,36 +1454,14 @@ mod tests {
         .expect("bare fixture");
 
         let cache = temp.path().join("cache");
-        assert!(matches!(
-            sync_cache_repo_with_limit(&programs, &cache, repo, 1),
-            Err(PackageError::Git(GitError::TransferTooLarge {
-                limit: 1,
-                ..
-            }))
-        ));
-        assert!(!cache.exists());
-        assert_eq!(
-            fs::read_dir(temp.path()).expect("fixture parent").count(),
-            2
-        );
+        check_rejected_clone(&programs, &cache, repo, temp.path());
 
         sync_cache_repo_with_limit(&programs, &cache, repo, 4096).expect("clone within budget");
         sync_cache_repo_with_limit(&programs, &cache, repo, 4096)
             .expect("fetch with no upstream changes");
         assert!(!cache.join("SKILL.md").exists());
         let packs = cache.join(".git/objects/pack");
-        let snapshot = || -> BTreeMap<_, _> {
-            fs::read_dir(&packs)
-                .expect("pack directory")
-                .map(|entry| {
-                    let entry = entry.expect("pack entry");
-                    (
-                        entry.file_name(),
-                        fs::read(entry.path()).expect("pack bytes"),
-                    )
-                })
-                .collect()
-        };
+        let snapshot = || pack_snapshot(&packs);
         let before = snapshot();
         let payload: Vec<u8> = (0_u32..4096)
             .flat_map(|seed| Sha256::digest(seed.to_le_bytes()))

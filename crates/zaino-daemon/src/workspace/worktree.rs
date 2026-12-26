@@ -238,37 +238,39 @@ impl WorkspaceManager {
                 Ok(workspace)
             }
             Err(error) => {
-                if worktree_added {
-                    if fs::symlink_metadata(path.join(".git")).is_ok_and(|meta| meta.is_file())
-                        && common_dir(programs, &path).ok().as_ref() == Some(&common)
-                    {
-                        if let Err(cleanup) = git_mutating(
-                            programs,
-                            &common,
-                            &["worktree", "remove", "--force", "--", path_str],
-                        ) {
-                            drop(slot.keep());
-                            return Err(
-                                error.context(format!("cleanup failed at {path_str}: {cleanup:#}"))
-                            );
-                        }
-                    } else {
-                        // Drop the temporary checkout before removing only this call's admin entry.
-                        drop(slot);
-                        if let Err(cleanup) = remove_worktree_admin_entry(&common, &path) {
-                            tracing::debug!(
-                                ?cleanup,
-                                "could not remove mismatched worktree admin entry"
-                            );
-                        }
+                if !worktree_added {
+                    return Err(error);
+                }
+                if fs::symlink_metadata(path.join(".git")).is_ok_and(|meta| meta.is_file())
+                    && common_dir(programs, &path).ok().as_ref() == Some(&common)
+                {
+                    if let Err(cleanup) = git_mutating(
+                        programs,
+                        &common,
+                        &["worktree", "remove", "--force", "--", path_str],
+                    ) {
+                        drop(slot.keep());
+                        return Err(
+                            error.context(format!("cleanup failed at {path_str}: {cleanup:#}"))
+                        );
                     }
-                    if start_point.is_some()
-                        && let Err(cleanup) =
-                            git_mutating(programs, &common, &["branch", "-D", "--", branch])
-                    {
-                        tracing::debug!(?cleanup, "could not delete branch from failed worktree");
+                } else {
+                    // Drop the temporary checkout before removing only this call's admin entry.
+                    drop(slot);
+                    if let Err(cleanup) = remove_worktree_admin_entry(&common, &path) {
+                        tracing::debug!(
+                            ?cleanup,
+                            "could not remove mismatched worktree admin entry"
+                        );
                     }
                 }
+                if start_point.is_some()
+                    && let Err(cleanup) =
+                        git_mutating(programs, &common, &["branch", "-D", "--", branch])
+                {
+                    tracing::debug!(?cleanup, "could not delete branch from failed worktree");
+                }
+
                 Err(error)
             }
         }
@@ -302,41 +304,7 @@ impl WorkspaceManager {
                 ensure_no_nested_worktree(programs, &common, &path, false)?;
                 if !force {
                     with_isolated_checkout(programs, &path, &common, |repo| {
-                        let entries = repo.run(
-                            programs,
-                            &["ls-files", "--stage", "-z"],
-                            WorkspaceGitAccess::ReadOnly,
-                        )?;
-                        let submodules = entries
-                            .stdout
-                            .split(|byte| *byte == 0)
-                            .any(|entry| entry.starts_with(b"160000 "));
-                        // Recursive status loads each submodule's own config, so
-                        // `--ignore-submodules=dirty` keeps it out of the submodules.
-                        let status = repo.run(
-                            programs,
-                            &[
-                                "status",
-                                "--porcelain=v1",
-                                "--untracked-files=all",
-                                "--ignore-submodules=dirty",
-                            ],
-                            WorkspaceGitAccess::ReadOnly,
-                        )?;
-                        let dirty = !status.stdout.is_empty();
-                        // One refusal names every reason: a confirmed archive skips both checks.
-                        match (submodules, dirty) {
-                            (false, false) => Ok(()),
-                            (false, true) => {
-                                bail!("worktree has uncommitted changes; confirmation required")
-                            }
-                            (true, false) => {
-                                bail!("worktree contains submodules; confirmation required")
-                            }
-                            (true, true) => bail!(
-                                "worktree contains submodules and has uncommitted changes; confirmation required"
-                            ),
-                        }
+                        check_clean_checkout(programs, repo)
                     })?;
                 }
             }
@@ -821,6 +789,8 @@ fn inside_checkout(admin: &Path, checkout: &Path) -> Result<bool> {
     Ok(false)
 }
 
+mod archive;
+use archive::check_clean_checkout;
 // A config scan followed by overrides misses conditional includes and
 // concurrent edits. Never give the converting process the real common dir.
 fn with_isolated_checkout(

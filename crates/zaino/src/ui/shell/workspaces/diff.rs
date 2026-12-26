@@ -1198,7 +1198,7 @@ impl RightPanel {
     }
 }
 
-fn format_tokens(tokens: usize) -> String {
+pub(super) fn format_tokens(tokens: usize) -> String {
     let digits = tokens.to_string();
     let mut formatted = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, character) in digits.chars().enumerate() {

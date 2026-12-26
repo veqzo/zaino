@@ -521,12 +521,13 @@ mod tests {
     async fn github_switch_tracks_remote_settings_and_connection(app: &mut TestAppContext) {
         let (rt, root, mut view) = settings_window(app).await;
         let view = &mut view;
-        assert!(view.drawn_bounds("settings-github-tickets-0").is_some());
-        assert!(view.drawn_bounds("settings-github-tickets-1").is_some());
         assert!(
             view.drawn_bounds("settings-session-progress-sidebar")
-                .is_some()
+                .is_none(),
+            "the removed sidebar progress switch must not render"
         );
+        assert!(view.drawn_bounds("settings-github-tickets-0").is_some());
+        assert!(view.drawn_bounds("settings-github-tickets-1").is_some());
         view.simulate_resize(gpui::size(px(1200.), px(3000.)));
         rt.block_on(tokio::task::yield_now());
         view.run_until_parked_with_frame();

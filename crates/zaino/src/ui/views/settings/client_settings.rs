@@ -36,22 +36,6 @@ impl SettingsPage {
         cx.notify();
     }
 
-    /// Returns whether sidebar Session rows show the Session Progress line.
-    pub fn show_session_progress_in_sidebar(&self) -> bool {
-        self.model.show_session_progress_in_sidebar()
-    }
-
-    /// Applies the sidebar Session Progress setting and notifies the shell.
-    pub(crate) fn set_show_session_progress_in_sidebar(
-        &mut self,
-        show: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.model.set_show_session_progress_in_sidebar(show);
-        cx.emit(SettingsEvent::ClientSettingsChanged);
-        cx.notify();
-    }
-
     pub(super) fn load_client_settings(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.settings_path.clone() else {
             self.model
@@ -106,13 +90,12 @@ impl SettingsPage {
         let Some(local) = &self.local else {
             return false;
         };
-        let before = local.read(cx).model.show_session_progress_in_sidebar();
         let scale = local.read(cx).ui_scale();
         local.update(cx, |page, cx| {
             page.model
                 .set_client_settings(self.model.client_settings().clone());
             save(page, cx);
-            if page.ui_scale() != scale || page.model.show_session_progress_in_sidebar() != before {
+            if page.ui_scale() != scale {
                 cx.emit(SettingsEvent::ClientSettingsChanged);
             }
             cx.notify();
@@ -243,12 +226,5 @@ impl SettingsPage {
         cx.set_reduce_motion(reduce);
         self.persist_client_settings(cx);
         cx.notify();
-    }
-
-    pub(super) fn toggle_show_session_progress_in_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.model.clear_status();
-        let show = !self.model.show_session_progress_in_sidebar();
-        self.set_show_session_progress_in_sidebar(show, cx);
-        self.persist_client_settings(cx);
     }
 }

@@ -232,20 +232,20 @@ Bottom right of main, 16px inset, radius 11, auto-hide after 2.2s. A new toast r
 
 ### Icons (16×16 viewBox, stroke 1.5, round caps; save as SVGs in `crates/zaino/assets/icons/`)
 
-```
-claude      M8 2v12M2 8h12M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4
-codex       M8 1.8l5.3 3.1v6.2L8 14.2l-5.3-3.1V4.9z
-gemini      M8 1.8C8.5 5.4 10.6 7.5 14.2 8C10.6 8.5 8.5 10.6 8 14.2C7.5 10.6 5.4 8.5 1.8 8C5.4 7.5 7.5 5.4 8 1.8z
-agy         M9.2 1.8L3.8 8.8H8l-1.2 5.4 5.4-7H8z
-planner     M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 1 0 0-11M10.2 5.8L8.9 8.9L5.8 10.2L7.1 7.1z
-implementer M5.5 5L2.5 8l3 3M10.5 5l3 3-3 3M9 3.5L7 12.5
-explorer    M7 2.8a4.2 4.2 0 1 0 0 8.4a4.2 4.2 0 1 0 0-8.4M10.4 10.4L13.5 13.5
-reviewer    M8 2.2l4.8 1.8v3.8c0 3-2 5.2-4.8 6-2.8-.8-4.8-3-4.8-6V4zM6 8l1.4 1.4L10.3 6.5
-branch      M5 2.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M5 10.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M11 5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M5 5.5v5M5 10.5c0-2 6-1.5 6-2.5
-trash       M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.5 6.5v4.5M9.5 6.5v4.5
-```
+Harness logos are brand marks from `@lobehub/icons-static-svg` 1.107.0 (MIT licence, repository `lobehub/lobe-icons`): `claude.svg` from `claudecode.svg`, `agy.svg` from `antigravity.svg`, `codex.svg` from `codex.svg`, and `opencode.svg` from `opencode.svg`. They keep the 24×24 viewBox and `fill="currentColor"`, with explicit `width="16"` and `height="16"` and no `style` or `title`. Every Harness logo draws in one grey tone (`text_2`); identity colours stay only for data on Lineups. `harness.svg` is the plain 16×16 fallback for an unknown Harness.
 
-The Harness paths here are placeholders. #340 replaces them with the brand logos, drawn in one grey tone.
+```
+planner       M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 1 0 0-11M10.2 5.8L8.9 8.9L5.8 10.2L7.1 7.1z
+implementer   M5.5 5L2.5 8l3 3M10.5 5l3 3-3 3M9 3.5L7 12.5
+explorer      M7 2.8a4.2 4.2 0 1 0 0 8.4a4.2 4.2 0 1 0 0-8.4M10.4 10.4L13.5 13.5
+reviewer      M8 2.2l4.8 1.8v3.8c0 3-2 5.2-4.8 6-2.8-.8-4.8-3-4.8-6V4zM6 8l1.4 1.4L10.3 6.5
+agent-config  M2.5 4h4.5M10 4h3.5M2.5 8h1.5M7 8h6.5M2.5 12h6.5M12 12h1.5M8.5 2.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M5.5 6.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M10.5 10.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3
+skill-packages M8 1.8l5.5 2.8v6.8L8 14.2l-5.5-2.8V4.6zM2.5 4.6L8 7.4l5.5-2.8M8 7.4v6.8M5.5 3.2l5.5 2.8
+lineups       M5.5 7.2a2.1 2.1 0 1 0 0-4.2a2.1 2.1 0 1 0 0 4.2M1.8 12.4c.4-1.9 1.9-3 3.7-3s3.3 1.1 3.7 3M10.4 7a1.8 1.8 0 1 0 0-3.6a1.8 1.8 0 1 0 0 3.6M9.8 9.5c2 0 3.5.9 4.2 2.6
+harness       M4.2 3h7.6a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H4.2a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2M5 6.4l2 1.6-2 1.6M8.5 10h3
+branch        M5 2.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M5 10.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M11 5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M5 5.5v5M5 10.5c0-2 6-1.5 6-2.5
+trash         M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.5 6.5v4.5M9.5 6.5v4.5
+```
 
 ---
 

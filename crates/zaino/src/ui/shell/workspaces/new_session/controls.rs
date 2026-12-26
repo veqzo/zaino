@@ -404,6 +404,34 @@ impl ZainoShell {
         pills
     }
 
+    pub(super) fn policy_button(policy: &str, cx: &mut Context<Self>) -> Div {
+        let selector = format!("new-policy-{policy}");
+        let path = format!("policies/{policy}.toml");
+        let label = format!("Policy: {policy}");
+        div()
+            .debug_selector(|| "new-policy".into())
+            .flex_none()
+            .child(
+                div()
+                    .id(selector.clone())
+                    .debug_selector(move || selector.clone())
+                    .keyboard_control()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .h(unit(28.))
+                    .px(unit(8.))
+                    .rounded(unit(7.))
+                    .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                    .text_size(unit(12.))
+                    .text_color(colors::TEXT_3.to_hsla())
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        shell.open_store_file(&path, cx);
+                    }))
+                    .child(label),
+            )
+    }
+
     pub(super) fn model_composer(
         &mut self,
         harness: HarnessKind,
@@ -443,7 +471,7 @@ impl ZainoShell {
             .on_click(cx.listener(|shell, _, window, cx| {
                 shell.open_new_session_menu(Menu::Model, window, cx);
             }))
-            .child(icon(look.icon, look.color).size(unit(12.)))
+            .child(icon(look.icon, look.icon_color).size(unit(12.)))
             .child(format!("{} · {model} ▾", harness.display_name()));
         let model_popover = (active_menu == Some(Menu::Model)).then(|| {
             let shell = cx.weak_entity();

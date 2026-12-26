@@ -177,7 +177,7 @@ async fn new_session_previews_workspace_pack(app: &mut TestAppContext) {
         ],
     });
     fixture.click("role-reviewer");
-    fixture.click("Loads 1 of 1 skills, 1 rules, 0 MCP · ≈78 tok");
+    fixture.click("1 skill · 1 rule · ≈78 tokens");
     fixture.wait("pack-item-rules.md");
     let calls = fixture.client.effective_calls();
     let last = calls.last().unwrap();
@@ -229,7 +229,7 @@ async fn new_session_geometry_matches_the_design_and_scales_with_rem(app: &mut T
         ],
     });
     fixture.click("role-reviewer");
-    let summary = "Loads 1 of 1 skills, 1 rules, 0 MCP · ≈78 tok";
+    let summary = "1 skill · 1 rule · ≈78 tokens";
     fixture.click(summary);
     fixture.view.update(|_, cx| cx.set_reduce_motion(true));
     fixture.view.run_until_parked_with_frame();
@@ -372,7 +372,7 @@ async fn new_session_pack_opens_in_220ms_with_readable_kinds_and_honors_reduce_m
         ],
     });
     fixture.click("role-reviewer");
-    let summary = "Loads 1 of 1 skills, 1 rules, 0 MCP · ≈78 tok";
+    let summary = "1 skill · 1 rule · ≈78 tokens";
     fixture.click(summary);
     fixture.wait("pack-kind-rules.md-rules");
     fixture.wait("pack-kind-native-skill-skill");
@@ -646,6 +646,131 @@ async fn new_session_uses_role_fallback_when_daemon_omits_policy(app: &mut TestA
         });
     fixture.click("role-reviewer");
     fixture.wait("new-policy-readonly-audit");
+}
+
+fn wait_for_selected_policy(fixture: &mut Fixture, path: &str) {
+    use crate::model::{AgentConfigMode, NavRoute};
+    fixture.wait_until("policy selected in Agent config", |fixture| {
+        fixture.root_shell.read_with(&fixture.view, |shell, cx| {
+            shell.state.route == NavRoute::AgentConfig(AgentConfigMode::Files)
+                && shell.files_view.read(cx).selected_path() == Some(path)
+        })
+    });
+}
+
+#[gpui::test]
+async fn new_session_policy_button_opens_policy_files_in_agent_config(app: &mut TestAppContext) {
+    use crate::model::{AgentConfigMode, NavRoute};
+    use zaino_protocol::{ConfigCategoryKind, ConfigListResult, StoreEntrySummary};
+    let mut fixture = new_session_fixture(app).await.unwrap();
+    fixture.client.set_config_entries(ConfigListResult {
+        entries: vec![
+            StoreEntrySummary {
+                path: "policies/readonly-audit.toml".into(),
+                category: ConfigCategoryKind::Policy,
+                name: "readonly-audit".into(),
+                approx_tokens: Some(10),
+                drifted: false,
+                native_path: None,
+                one_to_one: true,
+                adopt_into_source: false,
+            },
+            StoreEntrySummary {
+                path: "policies/standard-dev.toml".into(),
+                category: ConfigCategoryKind::Policy,
+                name: "standard-dev".into(),
+                approx_tokens: Some(10),
+                drifted: false,
+                native_path: None,
+                one_to_one: true,
+                adopt_into_source: false,
+            },
+            StoreEntrySummary {
+                path: "rules/notes.md".into(),
+                category: ConfigCategoryKind::Rules,
+                name: "notes".into(),
+                approx_tokens: Some(10),
+                drifted: false,
+                native_path: None,
+                one_to_one: true,
+                adopt_into_source: false,
+            },
+        ],
+    });
+    fixture
+        .client
+        .set_file_content("policies/standard-dev.toml", "mode = 'auto'\n");
+    fixture
+        .client
+        .set_file_content("policies/readonly-audit.toml", "mode = 'plan'\n");
+    fixture
+        .client
+        .set_file_content("rules/notes.md", "# Notes\n");
+
+    fixture.wait("new-policy-standard-dev");
+    fixture.click("new-policy-standard-dev");
+    wait_for_selected_policy(&mut fixture, "policies/standard-dev.toml");
+    fixture.wait("agent-config-detail");
+    fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        assert_eq!(
+            shell.state.route,
+            NavRoute::AgentConfig(AgentConfigMode::Files)
+        );
+    });
+
+    fixture.click("new-session-tab");
+    fixture.wait("role-reviewer");
+    fixture.click("role-reviewer");
+    fixture.wait("new-policy-readonly-audit");
+    fixture.click("new-policy-readonly-audit");
+    wait_for_selected_policy(&mut fixture, "policies/readonly-audit.toml");
+    fixture.wait("agent-config-detail");
+    fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        assert_eq!(
+            shell.state.route,
+            NavRoute::AgentConfig(AgentConfigMode::Files)
+        );
+    });
+}
+
+#[gpui::test]
+async fn new_session_policy_missing_from_store_opens_agent_config_without_error(
+    app: &mut TestAppContext,
+) {
+    use crate::model::{AgentConfigMode, NavRoute};
+    use zaino_protocol::{ConfigCategoryKind, ConfigListResult, StoreEntrySummary};
+    let mut fixture = new_session_fixture(app).await.unwrap();
+    fixture.client.set_config_entries(ConfigListResult {
+        entries: vec![StoreEntrySummary {
+            path: "rules/notes.md".into(),
+            category: ConfigCategoryKind::Rules,
+            name: "notes".into(),
+            approx_tokens: Some(10),
+            drifted: false,
+            native_path: None,
+            one_to_one: true,
+            adopt_into_source: false,
+        }],
+    });
+    fixture
+        .client
+        .set_file_content("rules/notes.md", "# Notes\n");
+    fixture.wait("new-policy-standard-dev");
+    fixture.click("new-policy-standard-dev");
+    fixture.wait_until("Agent config normal state", |fixture| {
+        fixture.root_shell.read_with(&fixture.view, |shell, cx| {
+            shell.state.route == NavRoute::AgentConfig(AgentConfigMode::Files)
+                && shell.files_view.read(cx).selected_path() == Some("rules/notes.md")
+        })
+    });
+    fixture.wait("file-row-rules/notes.md");
+    fixture.wait("agent-config-detail");
+    fixture.root_shell.read_with(&fixture.view, |shell, cx| {
+        assert_ne!(
+            shell.files_view.read(cx).selected_path(),
+            Some("policies/standard-dev.toml")
+        );
+    });
 }
 
 #[gpui::test]
@@ -5580,32 +5705,41 @@ async fn failed_tool_and_stopped_session_rows_show_failed_and_idle(app: &mut Tes
         });
         fixture.emit(seq, event);
     }
-    fixture.wait(format!("session-row-step-{id}-Add a GPUI test").leak());
-    fixture.wait(format!("session-row-position-{id}-3/4").leak());
-
     fixture.click("session-cancel");
-    fixture.wait(format!("session-row-step-{id}-Idle").leak());
+    fixture.wait_until("a stopped Session", |fixture| {
+        fixture.root_shell.read_with(&fixture.view, |shell, _| {
+            shell
+                .workspace_shell
+                .model
+                .session(&id)
+                .is_some_and(|session| session.state == SessionStateKind::Idle)
+        })
+    });
     assert!(
         fixture
             .view
             .drawn_bounds(format!("session-row-position-{id}-3/4").leak())
+            .is_none(),
+        "the sidebar row never shows the plan Step"
+    );
+    assert!(
+        fixture
+            .view
+            .drawn_bounds(format!("session-row-step-{id}-Add a GPUI test").leak())
             .is_none()
     );
 }
 
 #[gpui::test]
-async fn sidebar_row_shows_progress_line_and_setting_off_shrinks_rows_and_keeps_pill(
-    app: &mut TestAppContext,
-) {
+async fn sidebar_row_stays_one_line_and_composer_pill_keeps_the_step(app: &mut TestAppContext) {
     use zaino_protocol::StepStatus;
 
     let mut fixture = Fixture::new(app).await.unwrap();
-    let row_selector: &'static str = format!("session-{}", fixture.session_id).leak();
-    let line_selector: &'static str = format!("session-row-progress-{}", fixture.session_id).leak();
-    let initial = fixture.wait(row_selector);
-    assert_eq!(initial.size.height, px(40.0));
-    fixture.wait(line_selector);
-    fixture.wait(format!("session-row-step-{}-Idle", fixture.session_id).leak());
+    let id = fixture.session_id.clone();
+    let row_selector: &'static str = format!("session-{id}").leak();
+    let line_selector: &'static str = format!("session-row-progress-{id}").leak();
+    assert_eq!(fixture.wait(row_selector).size.height, px(28.0));
+    assert!(fixture.view.drawn_bounds(line_selector).is_none());
 
     fixture.emit(
         1,
@@ -5621,23 +5755,24 @@ async fn sidebar_row_shows_progress_line_and_setting_off_shrinks_rows_and_keeps_
             ),
         },
     );
-    fixture.wait(format!("session-row-step-{}-Add a GPUI test", fixture.session_id).leak());
-    fixture.wait(format!("session-row-position-{}-3/4", fixture.session_id).leak());
-
-    fixture.view.update(|_, cx| cx.set_reduce_motion(true));
-    fixture.root_shell.update(&mut fixture.view, |shell, cx| {
-        shell.settings_page.update(cx, |page, cx| {
-            page.set_show_session_progress_in_sidebar(false, cx);
-        });
-    });
     fixture.view.run_until_parked_with_frame();
-    let single = fixture.wait(row_selector);
-    assert_eq!(single.size.height, px(28.0));
+    assert_eq!(fixture.wait(row_selector).size.height, px(28.0));
     assert!(fixture.view.drawn_bounds(line_selector).is_none());
+    for selector in [
+        format!("session-row-step-{id}-Add a GPUI test"),
+        format!("session-row-position-{id}-3/4"),
+    ] {
+        let selector: &'static str = selector.leak();
+        assert!(
+            fixture.view.drawn_bounds(selector).is_none(),
+            "the sidebar must not show the plan Step: {selector}"
+        );
+    }
 
     fixture.open_session();
     fixture.wait("session-progress-pill");
     fixture.wait("session-progress-step-Add a GPUI test");
+    fixture.wait("session-progress-position-3-4");
 }
 
 #[gpui::test]
@@ -5695,6 +5830,16 @@ fn mock_ticket(title: &str, state: TicketState) -> TicketData {
     }
 }
 
+fn assert_not_drawn(fixture: &mut Fixture, selectors: &[String]) {
+    for selector in selectors {
+        let leaked: &'static str = selector.clone().leak();
+        assert!(
+            fixture.view.drawn_bounds(leaked).is_none(),
+            "{selector} must not render"
+        );
+    }
+}
+
 fn ticket_progress(
     number: u64,
     ticket: Option<TicketData>,
@@ -5738,6 +5883,13 @@ async fn github_off_shows_title_and_step(app: &mut TestAppContext) {
             .drawn_bounds("session-progress-ticket-number-42")
             .is_none()
     );
+    assert!(
+        fixture
+            .view
+            .drawn_bounds(format!("session-row-ticket-{}-#42", fixture.session_id).leak())
+            .is_none(),
+        "the sidebar also hides the Ticket number when GitHub is off"
+    );
 }
 
 #[gpui::test]
@@ -5778,8 +5930,13 @@ async fn mock_scenarios_cover_ticket_step_spec_no_binding_no_plan_failure_and_40
     fixture.wait("session-progress-position-2-4");
     fixture.wait("session-progress-step-Add a GPUI test");
     fixture.wait(format!("session-row-ticket-{id}-#42").leak());
-    fixture.wait(format!("session-row-position-{id}-2/4").leak());
-    fixture.wait(format!("session-row-step-{id}-Add a GPUI test").leak());
+    assert_not_drawn(
+        &mut fixture,
+        &[
+            format!("session-row-position-{id}-2/4"),
+            format!("session-row-step-{id}-Add a GPUI test"),
+        ],
+    );
 
     // Spec bound.
     let mut spec = mock_ticket("Session Progress", TicketState::Open);
@@ -5801,16 +5958,16 @@ async fn mock_scenarios_cover_ticket_step_spec_no_binding_no_plan_failure_and_40
             .is_none()
     );
 
-    // No binding: Session title in the pill, only the Step part in the sidebar.
+    // No binding: Session title in the pill and sidebar; the Step stays only in the pill.
     fixture.set_progress(3, progress_step(1, &[("First step", StepStatus::Current)]));
     fixture.wait("session-progress-ticket-title-Review changes");
     fixture.wait("session-progress-step-First step");
-    fixture.wait(format!("session-row-step-{id}-First step").leak());
-    assert!(
-        fixture
-            .view
-            .drawn_bounds(format!("session-row-ticket-{id}-#28").leak())
-            .is_none()
+    assert_not_drawn(
+        &mut fixture,
+        &[
+            format!("session-row-ticket-{id}-#28"),
+            format!("session-row-step-{id}-First step"),
+        ],
     );
 
     // No plan: Session state instead of the Step.
@@ -5834,7 +5991,8 @@ async fn mock_scenarios_cover_ticket_step_spec_no_binding_no_plan_failure_and_40
         },
     );
     fixture.wait("session-progress-state-Needs you");
-    fixture.wait(format!("session-row-step-{id}-Needs you").leak());
+    fixture.wait(format!("session-row-tag-{id}-Allow?").leak());
+    assert_not_drawn(&mut fixture, &[format!("session-row-step-{id}-Needs you")]);
     assert!(fixture.view.drawn_bounds("session-progress-bar").is_none());
 
     // Refresh failed: stale dot, tooltip tooltip data and recovery step.
@@ -5868,6 +6026,7 @@ async fn mock_scenarios_cover_ticket_step_spec_no_binding_no_plan_failure_and_40
         ticket_progress(42, None, Some(TicketError::NotFound), false, None, None),
     );
     fixture.wait("session-progress-ticket-unavailable");
+    fixture.wait(format!("session-row-ticket-{id}-#42").leak());
     fixture.click("session-progress-pill");
     fixture.wait("ticket-details");
     fixture.wait("ticket-details-header-#42 · Ticket unavailable");
@@ -5881,6 +6040,7 @@ async fn mock_scenarios_cover_ticket_step_spec_no_binding_no_plan_failure_and_40
         ticket_progress(42, None, Some(TicketError::GhMissing), false, None, None),
     );
     fixture.wait("session-progress-ticket-number-42");
+    fixture.wait(format!("session-row-ticket-{id}-#42").leak());
     assert!(
         fixture
             .view

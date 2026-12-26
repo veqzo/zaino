@@ -854,6 +854,21 @@ mod tests {
         count
     }
 
+    fn has_primary_fill(
+        view: &mut gpui::VisualTestContext,
+        bounds: gpui::Bounds<gpui::Pixels>,
+    ) -> bool {
+        let scale = view.update(|window, _| window.scale_factor());
+        let center = bounds.center().scale(scale);
+        let primary = gpui::Background::from(crate::theme::colors::PRIMARY_BG.to_hsla());
+        view.update(|window, _| {
+            window
+                .painted_quads()
+                .iter()
+                .any(|quad| quad.background == primary && quad.bounds.contains(&center))
+        })
+    }
+
     #[gpui::test]
     async fn skill_packages_fits_window_sizes_and_scales_with_rem(app: &mut TestAppContext) {
         let (runtime, _client, shell, mut view) = open_skill_packages(app).await;
@@ -948,6 +963,41 @@ mod tests {
         }
         let _ = wait_for_bounds(&runtime, view, "packages-empty");
         let _ = wait_for_bounds(&runtime, view, "packages-empty-add");
+    }
+
+    #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+    async fn package_conflict_hides_update_and_has_the_only_primary_button(
+        app: &mut TestAppContext,
+    ) {
+        let (runtime, _client, shell, mut view) = open_skill_packages(app).await;
+        let view = &mut view;
+        shell.update(view, |shell, cx| {
+            shell.packages.update(cx, |page, cx| {
+                if let Some(card) = page.model.packages.first_mut() {
+                    card.conflict = Some(crate::model::packages::ConflictState {
+                        files: vec!["skills/alpha/SKILL.md".into()],
+                        markers_written: false,
+                    });
+                }
+                cx.notify();
+            });
+        });
+        view.run_until_parked_with_frame();
+        let add = wait_for_bounds(&runtime, view, "packages-add");
+        assert!(
+            !has_primary_fill(view, add),
+            "Add package stays primary while a conflict is open"
+        );
+        assert!(
+            view.drawn_bounds("packages-update-0").is_none(),
+            "Update shows while a conflict is open"
+        );
+        let markers = wait_for_bounds(&runtime, view, "packages-conflict-markers-0");
+        assert!(
+            has_primary_fill(view, markers),
+            "Write conflict markers is not the conflict primary button"
+        );
     }
 
     #[gpui::test]

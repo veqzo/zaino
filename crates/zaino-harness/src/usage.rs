@@ -54,6 +54,17 @@ pub struct CommandUsageReader {
     pub parse: fn(&serde_json::Value) -> Vec<UsageWindow>,
 }
 
+/// Classification of a JSON-RPC error returned by an app-server Usage reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageErrorKind {
+    /// Authentication or authorization refusal counted against `refusal_limit`.
+    Refused,
+    /// Temporary rate limit response.
+    RateLimited,
+    /// Any other failure (including unknown method or transport error).
+    Failed,
+}
+
 /// Persistent app-server Usage reader supplied as pure adapter data.
 #[derive(Clone, Copy)]
 pub struct AppServerUsageReader {
@@ -63,11 +74,17 @@ pub struct AppServerUsageReader {
     pub args: &'static [&'static str],
     /// JSON-RPC method used to read current rate limits.
     pub read_method: &'static str,
+    /// Builds the JSON-RPC parameters sent with each `read_method` request.
+    pub read_params: fn() -> serde_json::Value,
     /// JSON-RPC notification method carrying updated rate limits.
     pub update_method: &'static str,
-    /// Translates a response or notification payload to normalized windows.
+    /// Merges a partial `update_method` notification into the last full reply.
+    pub merge: fn(&mut serde_json::Value, &serde_json::Value),
+    /// Translates a full or merged payload to normalized windows.
     pub parse: fn(&serde_json::Value) -> Vec<UsageWindow>,
-    /// Consecutive 401 or 403 refusals for one login that stop automatic reads.
+    /// Classifies a JSON-RPC `error` object returned for a read or handshake request.
+    pub classify_error: fn(&serde_json::Value) -> UsageErrorKind,
+    /// Consecutive refusals for one login that stop automatic reads.
     pub refusal_limit: u32,
 }
 

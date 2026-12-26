@@ -422,11 +422,9 @@ impl PollerFixture {
     }
 
     async fn wait_account_settled(&self, _pass: u64) -> anyhow::Result<()> {
-        // Yield real time briefly so the local loopback account task finishes and delivers its
-        // outcome to the poller loop without a test-only channel on UsageManager.
-        let mut real_sleep = std::pin::pin!(tokio::time::sleep(Duration::from_millis(50)));
-        tokio::select! {
-            () = &mut real_sleep => {}
+        // Yield to let the local loopback account task deliver its outcome without sleeping.
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
         }
         Ok(())
     }
@@ -800,9 +798,9 @@ async fn account_rate_limit_without_header_backs_off() -> anyhow::Result<()> {
     wait_published(&mut fixture.notifications).await?;
     fixture.wait_account_settled(1).await?;
 
-    tokio::time::sleep(Duration::from_secs(298)).await;
+    tokio::time::sleep(Duration::from_secs(299)).await;
     assert_no_request(&mut server).await?;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let (usage, profile) = next_pass(&mut server)
         .await
         .context("after account backoff")?;
@@ -1245,77 +1243,423 @@ async fn usage_command_strips_other_harness_secret_env_vars() -> anyhow::Result<
     Ok(())
 }
 
-#[tokio::test]
-async fn app_server_runner_reads_response_updates_and_handles_refusal() -> anyhow::Result<()> {
-    fn parse_fake(value: &serde_json::Value) -> Vec<UsageWindow> {
-        let Some(percent) = value["percent"].as_f64() else {
-            return Vec::new();
-        };
-        vec![UsageWindow {
+#[test]
+fn expire_stale_snapshot_clears_expired_percent_and_limited_status() {
+    let now = 1_000_000;
+    let mut snapshot = UsageSnapshot {
+        status: UsageStatus::Limited,
+        resets_at_epoch_seconds: Some(now),
+        windows: vec![
+            UsageWindowDto {
+                id: "expired".into(),
+                label: "Expired".into(),
+                duration_seconds: Some(18_000),
+                used_percent: Some(100.0),
+                resets_at_epoch_seconds: Some(now - 1),
+            },
+            UsageWindowDto {
+                id: "active".into(),
+                label: "Active".into(),
+                duration_seconds: Some(604_800),
+                used_percent: Some(55.0),
+                resets_at_epoch_seconds: Some(now + 3600),
+            },
+            UsageWindowDto {
+                id: "no_reset".into(),
+                label: "No reset".into(),
+                duration_seconds: None,
+                used_percent: Some(12.0),
+                resets_at_epoch_seconds: None,
+            },
+        ],
+        ..UsageSnapshot::default()
+    };
+    expire_stale_snapshot(&mut snapshot, now);
+    assert_eq!(snapshot.status, UsageStatus::Available);
+    assert_eq!(snapshot.windows[0].used_percent, None);
+    assert_eq!(snapshot.windows[1].used_percent, Some(55.0));
+    assert_eq!(snapshot.windows[2].used_percent, Some(12.0));
+
+    let mut no_windows = UsageSnapshot {
+        status: UsageStatus::Limited,
+        resets_at_epoch_seconds: Some(now - 10),
+        ..UsageSnapshot::default()
+    };
+    expire_stale_snapshot(&mut no_windows, now);
+    assert_eq!(no_windows.status, UsageStatus::Unknown);
+
+    let mut still_limited = UsageSnapshot {
+        status: UsageStatus::Limited,
+        resets_at_epoch_seconds: Some(now + 10),
+        ..UsageSnapshot::default()
+    };
+    expire_stale_snapshot(&mut still_limited, now);
+    assert_eq!(still_limited.status, UsageStatus::Limited);
+}
+
+fn fake_read_params() -> serde_json::Value {
+    serde_json::json!({ "excludeResetCreditDetails": true })
+}
+
+fn fake_merge(target: &mut serde_json::Value, patch: &serde_json::Value) {
+    if let (Some(dst), Some(src)) = (target.as_object_mut(), patch.as_object()) {
+        for (key, value) in src {
+            dst.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+fn fake_parse(value: &serde_json::Value) -> Vec<UsageWindow> {
+    let mut windows = Vec::new();
+    if let Some(percent) = value["five_hour"].as_f64() {
+        windows.push(UsageWindow {
             id: "five_hour".into(),
             label: "5-hour".into(),
             duration_seconds: Some(5 * 3600),
             used_percent: Some(percent),
             resets_at_epoch_seconds: None,
-        }]
+        });
     }
+    if let Some(percent) = value["weekly"].as_f64() {
+        windows.push(UsageWindow {
+            id: "weekly".into(),
+            label: "Weekly".into(),
+            duration_seconds: Some(7 * 86400),
+            used_percent: Some(percent),
+            resets_at_epoch_seconds: None,
+        });
+    }
+    windows
+}
 
-    let dir = tempfile::tempdir()?;
-    let script = dir.path().join("fake-app-server.sh");
-    std::fs::write(
-        &script,
-        r#"#!/bin/sh
-IFS= read -r _req
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"percent":25.0}}'
-printf '%s\n' '{"jsonrpc":"2.0","method":"account/rateLimits/updated","params":{"percent":55.0}}'
-"#,
-    )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+fn fake_classify_error(error: &serde_json::Value) -> UsageErrorKind {
+    let message = error["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if error["code"].as_i64() == Some(-32600) && message.contains("authentication required") {
+        UsageErrorKind::Refused
+    } else if error["code"].as_i64() == Some(429) {
+        UsageErrorKind::RateLimited
+    } else {
+        UsageErrorKind::Failed
     }
-    let reader = AppServerUsageReader {
+}
+
+fn fake_app_server_reader() -> AppServerUsageReader {
+    AppServerUsageReader {
         program: "fake-app-server",
         args: &[],
         read_method: "account/rateLimits/read",
+        read_params: fake_read_params,
         update_method: "account/rateLimits/updated",
-        parse: parse_fake,
+        merge: fake_merge,
+        parse: fake_parse,
+        classify_error: fake_classify_error,
         refusal_limit: 3,
-    };
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let cancel = CancellationToken::new();
-    let outcome =
-        run_app_server_session(script.as_os_str(), &[], &reader, dir.path(), &cancel, tx).await;
-    assert!(matches!(outcome, Fetch::Read(())));
-    let first = rx.recv().await.context("initial read")?;
-    assert_eq!(first[0].used_percent, Some(25.0));
-    let updated = rx.recv().await.context("push update")?;
-    assert_eq!(updated[0].used_percent, Some(55.0));
+    }
+}
 
-    let refused_script = dir.path().join("fake-app-server-refused.sh");
-    std::fs::write(
-        &refused_script,
-        r#"#!/bin/sh
-IFS= read -r _req
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":401,"message":"denied"}}'
-"#,
-    )?;
+fn write_executable_script(dir: &Path, name: &str, body: &str) -> anyhow::Result<std::path::PathBuf> {
+    let path = dir.join(name);
+    std::fs::write(&path, body)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&refused_script, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
     }
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let outcome = run_app_server_session(
-        refused_script.as_os_str(),
-        &[],
-        &reader,
+    Ok(path)
+}
+
+#[tokio::test]
+async fn persistent_app_server_handshakes_merges_updates_reuses_process_and_stops()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pid_log = dir.path().join("pids.log");
+    let script = write_executable_script(
         dir.path(),
-        &cancel,
-        tx,
-    )
-    .await;
-    assert!(matches!(outcome, Fetch::Refused));
+        "fake-persistent.sh",
+        &format!(
+            r#"#!/bin/sh
+echo "$$" >> "{}"
+read_count=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"ok":true}}}}'
+      ;;
+    *'"method":"initialized"'*)
+      ;;
+    *'"method":"account/rateLimits/read"'*)
+      read_count=$((read_count + 1))
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      if [ "$read_count" -eq 1 ]; then
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"five_hour\":20.0,\"weekly\":40.0}}}}"
+        printf '%s\n' '{{"jsonrpc":"2.0","method":"account/rateLimits/updated","params":{{"five_hour":55.0}}}}'
+      else
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"five_hour\":75.0,\"weekly\":42.0}}}}"
+      fi
+      ;;
+  esac
+done
+"#,
+            pid_log.display()
+        ),
+    )?;
+    let home = tempfile::tempdir()?;
+    let manager = Arc::new(manager(home.path())?);
+    let harness = Harness::ALL[0];
+    let mut notifications = manager.notifications.subscribe();
+    let cancel = CancellationToken::new();
+    let reader = fake_app_server_reader();
+    let task = tokio::spawn({
+        let manager = Arc::clone(&manager);
+        let cancel = cancel.clone();
+        async move {
+            manager
+                .run_app_server_loop(
+                    harness,
+                    script.as_os_str(),
+                    &[],
+                    &reader,
+                    AppServerConfig {
+                        poll_interval: Duration::from_secs(60),
+                        read_timeout: Duration::from_secs(5),
+                    },
+                    cancel,
+                )
+                .await;
+        }
+    });
+    let demand = manager.demand();
+
+    // First read + partial update merged (weekly stays 40.0 while five_hour becomes 55.0).
+    wait_published(&mut notifications).await?;
+    wait_published(&mut notifications).await?;
+    let snapshot = manager.get().await;
+    let entry = snapshot.harnesses.get(harness.as_str()).context("missing")?;
+    assert_eq!(entry.status, UsageStatus::Available);
+    assert_eq!(entry.windows.len(), 2);
+    assert_eq!(
+        entry.windows.iter().find(|w| w.id == "five_hour").and_then(|w| w.used_percent),
+        Some(55.0)
+    );
+    assert_eq!(
+        entry.windows.iter().find(|w| w.id == "weekly").and_then(|w| w.used_percent),
+        Some(40.0)
+    );
+
+    // Observe a Limit hit (bumps revision), then wake for a second read on the SAME process.
+    manager
+        .observe_limit(
+            harness,
+            LimitSignal {
+                window: None,
+                resets_at_epoch_seconds: Some(9_999_999_999),
+                observed_at_epoch_ms: Some(1_000_000),
+            },
+        )
+        .await;
+    wait_published(&mut notifications).await?;
+    manager.wake.send_modify(|seq| *seq = seq.wrapping_add(1));
+    wait_published(&mut notifications).await?;
+    let snapshot = manager.get().await;
+    let entry = snapshot.harnesses.get(harness.as_str()).context("missing")?;
+    assert_eq!(entry.status, UsageStatus::Available);
+    assert_eq!(
+        entry.windows.iter().find(|w| w.id == "five_hour").and_then(|w| w.used_percent),
+        Some(75.0)
+    );
+    assert_eq!(
+        entry.windows.iter().find(|w| w.id == "weekly").and_then(|w| w.used_percent),
+        Some(42.0)
+    );
+
+    let pids = std::fs::read_to_string(&pid_log)?;
+    assert_eq!(pids.lines().count(), 1, "expected one persistent process");
+
+    // Dropping demand stops the process, and shutdown ends the task cleanly.
+    drop(demand);
+    cancel.cancel();
+    await_real_time("app-server shutdown", task).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn persistent_app_server_classifies_errors_and_handles_hang_and_exit() -> anyhow::Result<()> {
+    // 1. Unknown method with -32600 is Failed (not Refused); auth required is Refused (limit 3).
+    let dir = tempfile::tempdir()?;
+    let script = write_executable_script(
+        dir.path(),
+        "fake-errors.sh",
+        r#"#!/bin/sh
+count=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"account/rateLimits/read"'*)
+      count=$((count + 1))
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      if [ "$count" -eq 1 ]; then
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"Invalid request: unknown variant\"}}"
+      else
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"codex account authentication required\"}}"
+      fi
+      ;;
+  esac
+done
+"#,
+    )?;
+    assert_eq!(
+        fake_classify_error(&serde_json::json!({
+            "code": -32600,
+            "message": "Invalid request: unknown variant"
+        })),
+        UsageErrorKind::Failed
+    );
+    assert_eq!(
+        fake_classify_error(&serde_json::json!({
+            "code": -32600,
+            "message": "account authentication required to read rate limits"
+        })),
+        UsageErrorKind::Refused
+    );
+
+    let home = tempfile::tempdir()?;
+    let manager = Arc::new(manager(home.path())?);
+    let harness = Harness::ALL[0];
+    let mut notifications = manager.notifications.subscribe();
+    let cancel = CancellationToken::new();
+    let reader = fake_app_server_reader();
+    let _demand = manager.demand();
+    let task = tokio::spawn({
+        let manager = Arc::clone(&manager);
+        let cancel = cancel.clone();
+        async move {
+            manager
+                .run_app_server_loop(
+                    harness,
+                    script.as_os_str(),
+                    &[],
+                    &reader,
+                    AppServerConfig {
+                        poll_interval: Duration::from_secs(60),
+                        read_timeout: Duration::from_secs(5),
+                    },
+                    cancel,
+                )
+                .await;
+        }
+    });
+    // First read fails with unknown variant (-32600 -> Failed).
+    wait_published(&mut notifications).await?;
+    assert!(manager.get().await.harnesses[harness.as_str()].stale);
+    // Three consecutive auth refusals stop automatic reads.
+    for _ in 0..3 {
+        manager.wake.send_modify(|seq| *seq = seq.wrapping_add(1));
+        wait_published(&mut notifications).await?;
+    }
+    cancel.cancel();
+    await_real_time("error app-server shutdown", task).await??;
+
+    // 2. Hang in one request times out per request, marks stale, and next wake succeeds.
+    let hang_script = write_executable_script(
+        dir.path(),
+        "fake-hang.sh",
+        r#"#!/bin/sh
+count=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"account/rateLimits/read"'*)
+      count=$((count + 1))
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      if [ "$count" -eq 1 ]; then
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"five_hour\":30.0}}"
+      elif [ "$count" -eq 2 ]; then
+        : # hang on second request
+      fi
+      ;;
+  esac
+done
+"#,
+    )?;
+    let home2 = tempfile::tempdir()?;
+    let manager2 = Arc::new(manager_with_settings(home2.path(), "")?);
+    let mut notifications2 = manager2.notifications.subscribe();
+    let cancel2 = CancellationToken::new();
+    let _demand2 = manager2.demand();
+    let task2 = tokio::spawn({
+        let manager = Arc::clone(&manager2);
+        let cancel = cancel2.clone();
+        async move {
+            manager
+                .run_app_server_loop(
+                    harness,
+                    hang_script.as_os_str(),
+                    &[],
+                    &reader,
+                    AppServerConfig {
+                        poll_interval: Duration::from_secs(60),
+                        read_timeout: Duration::from_millis(120),
+                    },
+                    cancel,
+                )
+                .await;
+        }
+    });
+    wait_published(&mut notifications2).await?;
+    assert!(!manager2.get().await.harnesses[harness.as_str()].stale);
+    manager2.wake.send_modify(|seq| *seq = seq.wrapping_add(1));
+    wait_published(&mut notifications2).await?;
+    let entry = &manager2.get().await.harnesses[harness.as_str()];
+    assert!(entry.stale);
+    assert_eq!(entry.windows[0].used_percent, Some(30.0));
+    cancel2.cancel();
+    await_real_time("hang app-server shutdown", task2).await??;
+
+    // 3. Unexpected exit backs off instead of tight-loop respawning.
+    let pid_log = dir.path().join("crash-pids.log");
+    let crash_script = write_executable_script(
+        dir.path(),
+        "fake-crash.sh",
+        &format!("#!/bin/sh\necho \"$$\" >> \"{}\"\nexit 1\n", pid_log.display()),
+    )?;
+    let home3 = tempfile::tempdir()?;
+    let manager3 = Arc::new(manager_with_settings(home3.path(), "")?);
+    let mut notifications3 = manager3.notifications.subscribe();
+    let cancel3 = CancellationToken::new();
+    let _demand3 = manager3.demand();
+    let task3 = tokio::spawn({
+        let manager = Arc::clone(&manager3);
+        let cancel = cancel3.clone();
+        async move {
+            manager
+                .run_app_server_loop(
+                    harness,
+                    crash_script.as_os_str(),
+                    &[],
+                    &reader,
+                    AppServerConfig {
+                        poll_interval: Duration::from_secs(60),
+                        read_timeout: Duration::from_secs(5),
+                    },
+                    cancel,
+                )
+                .await;
+        }
+    });
+    wait_published(&mut notifications3).await?;
+    cancel3.cancel();
+    await_real_time("crash app-server shutdown", task3).await??;
+    assert_eq!(
+        std::fs::read_to_string(&pid_log)?.lines().count(),
+        1,
+        "unexpected exit must back off instead of spinning"
+    );
     Ok(())
 }

@@ -17,7 +17,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zaino_harness::{
     AccountReader, AppServerUsageReader, CommandUsageReader, Harness, HttpUsageReader, LimitSignal,
-    LoginError, LoginInputs, LoginMode, UnsupportedReason, UsageSource, UsageWindow,
+    LoginError, LoginInputs, LoginMode, UnsupportedReason, UsageErrorKind, UsageSource,
+    UsageWindow,
 };
 use zaino_protocol::{
     HarnessKind, JsonRpcError, JsonRpcNotification, NOTIFY_USAGE_CHANGED, UsageGetResult,
@@ -320,7 +321,11 @@ impl UsageManager {
                     }
                     Some(UsageSource::Command(_)) => {}
                     Some(UsageSource::Unsupported(reason)) => {
-                        let _ = reason;
+                        tracing::debug!(
+                            harness = harness.as_str(),
+                            ?reason,
+                            "Usage reader unsupported for current login"
+                        );
                         usage.mark_unsupported(harness).await;
                     }
                     None => {
@@ -370,7 +375,12 @@ impl UsageManager {
                         return;
                     }
                     UsageSource::Command(_) => return,
-                    UsageSource::Unsupported(_) => {
+                    UsageSource::Unsupported(reason) => {
+                        tracing::debug!(
+                            harness = harness.as_str(),
+                            ?reason,
+                            "Usage reader unsupported for current login"
+                        );
                         self.mark_unsupported(harness).await;
                         return;
                     }
@@ -537,9 +547,40 @@ impl UsageManager {
         else {
             return;
         };
+        let settings = self.paths.programs().usage(harness.as_str());
+        let seconds = settings
+            .and_then(|entry| entry.poll_interval_seconds)
+            .map_or(300, std::num::NonZeroU64::get)
+            .min(86_400);
+        let config = AppServerConfig {
+            poll_interval: Duration::from_secs(seconds),
+            read_timeout: READ_TIMEOUT,
+        };
+        self.run_app_server_loop(
+            harness,
+            program.command(),
+            program.leading_args(),
+            &reader,
+            config,
+            shutdown,
+        )
+        .await;
+    }
+
+    async fn run_app_server_loop(
+        self: Arc<Self>,
+        harness: Harness,
+        program: &std::ffi::OsStr,
+        leading_args: &[std::ffi::OsString],
+        reader: &AppServerUsageReader,
+        config: AppServerConfig,
+        shutdown: CancellationToken,
+    ) {
         let mut demand = self.demand.subscribe();
         let mut wake = self.wake.subscribe();
-        let mut state = PollState::new(Duration::from_secs(300), reader.refusal_limit);
+        let mut state = PollState::new(config.poll_interval, reader.refusal_limit);
+        let mut restart_backoff = Backoff::default();
+        let mut restart_attempt: u64 = 0;
         let login_digest = [0_u8; 32];
         loop {
             tokio::select! {
@@ -550,56 +591,283 @@ impl UsageManager {
                 let _ = wake.borrow_and_update();
                 state.on_manual_refresh();
             }
-            if let Some(at) = state.next_read() {
+            // Do not spawn while stopped by consecutive refusals.
+            if state
+                .refused
+                .is_some_and(|(_, count)| count >= state.refusal_limit)
+            {
                 tokio::select! {
-                    biased;
                     () = shutdown.cancelled() => break,
+                    () = demanded(&mut demand, false) => continue,
                     result = wake.changed() => {
                         if result.is_ok() {
                             state.on_manual_refresh();
                         }
                         continue;
                     }
-                    () = demanded(&mut demand, false) => continue,
-                    () = tokio::time::sleep_until(at) => {}
                 }
             }
-            let pass = match state.on_token(Some(login_digest), Instant::now()) {
-                PollAction::StartPass(pass) => pass,
-                PollAction::ClearAndWait(_) | PollAction::Wait(_) => continue,
-            };
-            let revision = self.revision(harness).await;
-            let (tx, mut rx) = mpsc::unbounded_channel::<Vec<UsageWindow>>();
-            let publisher = {
-                let usage = Arc::clone(&self);
-                let shutdown = shutdown.clone();
-                tokio::spawn(async move {
-                    while let Some(windows) = tokio::select! {
-                        () = shutdown.cancelled() => None,
-                        msg = rx.recv() => msg,
-                    } {
-                        usage
-                            .publish_windows(harness, windows, None, revision)
-                            .await;
-                    }
-                })
-            };
-            let outcome = run_app_server_session(
-                program.command(),
-                program.leading_args(),
-                &reader,
-                self.paths.home_dir(),
-                &shutdown,
-                tx,
-            )
-            .await;
-            drop(publisher.await);
-            if shutdown.is_cancelled() {
-                break;
-            }
-            state.on_usage_outcome(pass, login_digest, &outcome, Instant::now());
-            if !matches!(outcome, Fetch::Read(())) {
+            let Some(mut child) =
+                spawn_app_server(program, leading_args, reader, self.paths.home_dir())
+            else {
+                restart_attempt = restart_attempt.wrapping_add(1);
+                let revision = self.revision(harness).await;
                 self.publish_failure(harness, revision).await;
+                let Some(wait_until) = restart_backoff.record(restart_attempt, None, Instant::now())
+                else {
+                    continue;
+                };
+                if !wait_restart_or_wake(wait_until, &shutdown, &mut demand, &mut wake, &mut state)
+                    .await
+                {
+                    break;
+                }
+                continue;
+            };
+            let exit = self
+                .drive_persistent_app_server(
+                    harness,
+                    &mut child,
+                    reader,
+                    config,
+                    login_digest,
+                    &mut state,
+                    &mut demand,
+                    &mut wake,
+                    &shutdown,
+                )
+                .await;
+            drop(child.kill().await);
+            drop(child.wait().await);
+            match exit {
+                AppServerExit::Shutdown => break,
+                AppServerExit::NoDemand | AppServerExit::RefusedStop => {
+                    restart_backoff.reset(restart_attempt.wrapping_add(1));
+                }
+                AppServerExit::Exited => {
+                    restart_attempt = restart_attempt.wrapping_add(1);
+                    let revision = self.revision(harness).await;
+                    self.publish_failure(harness, revision).await;
+                    let Some(wait_until) =
+                        restart_backoff.record(restart_attempt, None, Instant::now())
+                    else {
+                        continue;
+                    };
+                    if !wait_restart_or_wake(
+                        wait_until,
+                        &shutdown,
+                        &mut demand,
+                        &mut wake,
+                        &mut state,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "keeps persistent app-server connection state explicit without a wrapper struct"
+    )]
+    async fn drive_persistent_app_server(
+        &self,
+        harness: Harness,
+        child: &mut tokio::process::Child,
+        reader: &AppServerUsageReader,
+        config: AppServerConfig,
+        login_digest: [u8; 32],
+        state: &mut PollState,
+        demand: &mut watch::Receiver<usize>,
+        wake: &mut watch::Receiver<u64>,
+        shutdown: &CancellationToken,
+    ) -> AppServerExit {
+        let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return AppServerExit::Exited;
+        };
+        let mut buffer = Vec::new();
+        let handshake = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return AppServerExit::Shutdown,
+            () = demanded(demand, false) => return AppServerExit::NoDemand,
+            result = tokio::time::timeout(
+                config.read_timeout,
+                app_server_handshake(&mut stdin, &mut stdout, &mut buffer, reader),
+            ) => result,
+        };
+        match handshake {
+            Ok(Fetch::Read(())) => {}
+            Ok(Fetch::Refused) => {
+                if let PollAction::StartPass(pass) = state.on_token(Some(login_digest), Instant::now())
+                {
+                    state.on_usage_outcome(pass, login_digest, &Fetch::<()>::Refused, Instant::now());
+                }
+                let revision = self.revision(harness).await;
+                self.publish_failure(harness, revision).await;
+                return if state
+                    .refused
+                    .is_some_and(|(_, count)| count >= state.refusal_limit)
+                {
+                    AppServerExit::RefusedStop
+                } else {
+                    AppServerExit::Exited
+                };
+            }
+            Ok(Fetch::RateLimited(_) | Fetch::Failed) | Err(_) => return AppServerExit::Exited,
+        }
+
+        let mut next_id: i64 = 2;
+        let mut in_flight: Option<(i64, u64, Instant)> = None;
+        let mut last_full: Option<serde_json::Value> = None;
+        let mut chunk = [0_u8; 4096];
+
+        // Trigger the initial read immediately after handshake.
+        if let PollAction::StartPass(pass) = state.on_token(Some(login_digest), Instant::now()) {
+            let id = next_id;
+            next_id += 1;
+            if write_json_line(
+                &mut stdin,
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": reader.read_method,
+                    "params": (reader.read_params)(),
+                }),
+            )
+            .await
+            .is_err()
+            {
+                return AppServerExit::Exited;
+            }
+            in_flight = Some((id, pass, Instant::now() + config.read_timeout));
+        }
+
+        loop {
+            let request_deadline = in_flight.map(|(_, _, deadline)| deadline);
+            let poll_deadline = if in_flight.is_none() {
+                state.next_read()
+            } else {
+                None
+            };
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return AppServerExit::Shutdown,
+                () = demanded(demand, false) => return AppServerExit::NoDemand,
+                result = wake.changed() => {
+                    if result.is_ok() {
+                        state.on_manual_refresh();
+                        if in_flight.is_none()
+                            && let PollAction::StartPass(pass) = state.on_token(Some(login_digest), Instant::now())
+                        {
+                            let id = next_id;
+                            next_id += 1;
+                            if write_json_line(
+                                &mut stdin,
+                                &serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "method": reader.read_method,
+                                    "params": (reader.read_params)(),
+                                }),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return AppServerExit::Exited;
+                            }
+                            in_flight = Some((id, pass, Instant::now() + config.read_timeout));
+                        }
+                    }
+                }
+                () = sleep_until_opt(request_deadline), if request_deadline.is_some() => {
+                    if let Some((_, pass, _)) = in_flight.take() {
+                        state.on_usage_outcome(pass, login_digest, &Fetch::<()>::Failed, Instant::now());
+                        let revision = self.revision(harness).await;
+                        self.publish_failure(harness, revision).await;
+                    }
+                }
+                () = sleep_until_opt(poll_deadline), if poll_deadline.is_some() => {
+                    match state.on_token(Some(login_digest), Instant::now()) {
+                        PollAction::StartPass(pass) => {
+                            let id = next_id;
+                            next_id += 1;
+                            if write_json_line(
+                                &mut stdin,
+                                &serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "method": reader.read_method,
+                                    "params": (reader.read_params)(),
+                                }),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return AppServerExit::Exited;
+                            }
+                            in_flight = Some((id, pass, Instant::now() + config.read_timeout));
+                        }
+                        PollAction::Wait(_) | PollAction::ClearAndWait(_) => {
+                            return AppServerExit::RefusedStop;
+                        }
+                    }
+                }
+                read = stdout.read(&mut chunk) => {
+                    let Ok(read) = read else {
+                        return AppServerExit::Exited;
+                    };
+                    if read == 0 {
+                        return AppServerExit::Exited;
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                    while let Some(newline) = buffer.iter().position(|&byte| byte == b'\n') {
+                        let line: Vec<u8> = buffer.drain(..=newline).collect();
+                        if line.len() > MAX_REPLY_BYTES {
+                            return AppServerExit::Exited;
+                        }
+                        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) else {
+                            return AppServerExit::Exited;
+                        };
+                        if let Some((req_id, pass, _)) = in_flight
+                            && value["id"].as_i64() == Some(req_id)
+                        {
+                            in_flight = None;
+                            if let Some(error) = value.get("error") {
+                                let outcome = classify_app_server_error(reader, error);
+                                state.on_usage_outcome(pass, login_digest, &outcome, Instant::now());
+                                let revision = self.revision(harness).await;
+                                self.publish_failure(harness, revision).await;
+                                if state
+                                    .refused
+                                    .is_some_and(|(_, count)| count >= state.refusal_limit)
+                                {
+                                    return AppServerExit::RefusedStop;
+                                }
+                            } else {
+                                let result = value["result"].clone();
+                                last_full = Some(result.clone());
+                                let windows = (reader.parse)(&result);
+                                state.on_usage_outcome(pass, login_digest, &Fetch::Read(()), Instant::now());
+                                // Always publish with the latest revision so updates are not lost
+                                // after an earlier Limited event or concurrent state change.
+                                let revision = self.revision(harness).await;
+                                self.publish_windows(harness, windows, None, revision).await;
+                            }
+                        } else if value["method"].as_str() == Some(reader.update_method) {
+                            let merged = last_full.get_or_insert_with(|| serde_json::json!({}));
+                            (reader.merge)(merged, &value["params"]);
+                            let windows = (reader.parse)(merged);
+                            let revision = self.revision(harness).await;
+                            self.publish_windows(harness, windows, None, revision).await;
+                        }
+                    }
+                    if buffer.len() > MAX_REPLY_BYTES {
+                        return AppServerExit::Exited;
+                    }
+                }
             }
         }
     }
@@ -815,7 +1083,10 @@ impl UsageManager {
         if revision != record.revision {
             return;
         }
-        if record.snapshot.windows.is_empty() {
+        if let Some(now_seconds) = observed_at_epoch_ms().map(|ms| ms / 1000) {
+            expire_stale_snapshot(&mut record.snapshot, now_seconds);
+        }
+        if record.snapshot.windows.is_empty() && record.snapshot.status != UsageStatus::Limited {
             record.snapshot.status = UsageStatus::Unknown;
             record.snapshot.observed_at_epoch_ms = observed_at_epoch_ms();
             record.snapshot.resets_at_epoch_seconds = None;
@@ -1037,19 +1308,26 @@ fn strip_secret_env(command: &mut Command) {
     }
 }
 
-/// Runs one session against a JSON-RPC app-server Usage reader.
-///
-/// Sends `reader.read_method`, forwards parsed windows from both the response and any
-/// `reader.update_method` notifications, and enforces bounded line framing, secret
-/// stripping, timeout, and cancellation.
-async fn run_app_server_session(
+#[derive(Clone, Copy)]
+struct AppServerConfig {
+    poll_interval: Duration,
+    read_timeout: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppServerExit {
+    Shutdown,
+    NoDemand,
+    RefusedStop,
+    Exited,
+}
+
+fn spawn_app_server(
     program: &std::ffi::OsStr,
     leading_args: &[std::ffi::OsString],
     reader: &AppServerUsageReader,
     working_dir: &Path,
-    cancellation: &CancellationToken,
-    updates: mpsc::UnboundedSender<Vec<UsageWindow>>,
-) -> Fetch<()> {
+) -> Option<tokio::process::Child> {
     let mut command = Command::new(program);
     command.args(leading_args);
     command.args(reader.args);
@@ -1059,70 +1337,53 @@ async fn run_app_server_session(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let Ok(mut child) = command
+    command
         .current_dir(working_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-    else {
-        return Fetch::Failed;
-    };
-    let result = tokio::select! {
-        biased;
-        () = cancellation.cancelled() => Fetch::Failed,
-        outcome = tokio::time::timeout(
-            READ_TIMEOUT,
-            drive_app_server_io(&mut child, reader, &updates),
-        ) => outcome.unwrap_or(Fetch::Failed),
-    };
-    drop(child.kill().await);
-    result
+        .ok()
 }
 
-async fn drive_app_server_io(
-    child: &mut tokio::process::Child,
+async fn write_json_line(
+    stdin: &mut tokio::process::ChildStdin,
+    value: &serde_json::Value,
+) -> std::io::Result<()> {
+    let mut encoded = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    encoded.push(b'\n');
+    stdin.write_all(&encoded).await?;
+    stdin.flush().await
+}
+
+async fn app_server_handshake(
+    stdin: &mut tokio::process::ChildStdin,
+    stdout: &mut tokio::process::ChildStdout,
+    buffer: &mut Vec<u8>,
     reader: &AppServerUsageReader,
-    updates: &mpsc::UnboundedSender<Vec<UsageWindow>>,
 ) -> Fetch<()> {
-    let Some(mut stdin) = child.stdin.take() else {
-        return Fetch::Failed;
-    };
-    let Some(mut stdout) = child.stdout.take() else {
-        return Fetch::Failed;
-    };
-    let request = serde_json::json!({
+    let init = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
-        "method": reader.read_method,
-        "params": {},
+        "method": "initialize",
+        "params": {
+            "clientInfo": {
+                "name": "zaino",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }
     });
-    let Ok(mut encoded) = serde_json::to_vec(&request) else {
-        return Fetch::Failed;
-    };
-    encoded.push(b'\n');
-    if stdin.write_all(&encoded).await.is_err() || stdin.flush().await.is_err() {
+    if write_json_line(stdin, &init).await.is_err() {
         return Fetch::Failed;
     }
-
-    let mut buffer = Vec::new();
     let mut chunk = [0_u8; 4096];
-    let mut got_read = false;
     loop {
         let Ok(read) = stdout.read(&mut chunk).await else {
-            return if got_read {
-                Fetch::Read(())
-            } else {
-                Fetch::Failed
-            };
+            return Fetch::Failed;
         };
         if read == 0 {
-            return if got_read {
-                Fetch::Read(())
-            } else {
-                Fetch::Failed
-            };
+            return Fetch::Failed;
         }
         buffer.extend_from_slice(&chunk[..read]);
         while let Some(newline) = buffer.iter().position(|&byte| byte == b'\n') {
@@ -1135,24 +1396,85 @@ async fn drive_app_server_io(
             };
             if value["id"].as_i64() == Some(1) {
                 if let Some(error) = value.get("error") {
-                    return match error["code"].as_i64() {
-                        Some(401 | 403) => Fetch::Refused,
-                        Some(429) => Fetch::RateLimited(None),
-                        _ => Fetch::Failed,
-                    };
+                    return classify_app_server_error(reader, error);
                 }
-                let windows = (reader.parse)(&value["result"]);
-                drop(updates.send(windows));
-                got_read = true;
-            } else if value["method"].as_str() == Some(reader.update_method) {
-                let windows = (reader.parse)(&value["params"]);
-                drop(updates.send(windows));
-                got_read = true;
+                let initialized = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "initialized",
+                });
+                return if write_json_line(stdin, &initialized).await.is_ok() {
+                    Fetch::Read(())
+                } else {
+                    Fetch::Failed
+                };
             }
         }
         if buffer.len() > MAX_REPLY_BYTES {
             return Fetch::Failed;
         }
+    }
+}
+
+fn classify_app_server_error(reader: &AppServerUsageReader, error: &serde_json::Value) -> Fetch<()> {
+    match (reader.classify_error)(error) {
+        UsageErrorKind::Refused => Fetch::Refused,
+        UsageErrorKind::RateLimited => Fetch::RateLimited(None),
+        UsageErrorKind::Failed => Fetch::Failed,
+    }
+}
+
+async fn wait_restart_or_wake(
+    wait_until: Instant,
+    shutdown: &CancellationToken,
+    demand: &mut watch::Receiver<usize>,
+    wake: &mut watch::Receiver<u64>,
+    state: &mut PollState,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => false,
+        () = demanded(demand, false) => true,
+        result = wake.changed() => {
+            if result.is_ok() {
+                state.on_manual_refresh();
+            }
+            true
+        }
+        () = tokio::time::sleep_until(wait_until) => true,
+    }
+}
+
+async fn sleep_until_opt(deadline: Option<Instant>) {
+    if let Some(at) = deadline {
+        tokio::time::sleep_until(at).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Clears stale values whose reset time has already passed.
+///
+/// On a failed read, keeping an expired window percentage or an expired `Limited` status
+/// would show an old limit forever.
+fn expire_stale_snapshot(snapshot: &mut UsageSnapshot, now_epoch_seconds: u64) {
+    for window in &mut snapshot.windows {
+        if window
+            .resets_at_epoch_seconds
+            .is_some_and(|reset| reset <= now_epoch_seconds)
+        {
+            window.used_percent = None;
+        }
+    }
+    if snapshot.status == UsageStatus::Limited
+        && snapshot
+            .resets_at_epoch_seconds
+            .is_some_and(|reset| reset <= now_epoch_seconds)
+    {
+        snapshot.status = if snapshot.windows.is_empty() {
+            UsageStatus::Unknown
+        } else {
+            UsageStatus::Available
+        };
     }
 }
 

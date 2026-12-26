@@ -465,6 +465,8 @@ pub(crate) struct TicketDetailsView {
     pub(crate) plan: Option<PlanDetailsView>,
     /// Ticket rows, when the Session has a binding and GitHub Tickets are shown.
     pub(crate) ticket: Option<TicketDetails>,
+    /// Whether the user can bind a Ticket ("Show GitHub Tickets", `DESIGN.md` §16.5).
+    pub(crate) can_bind_ticket: bool,
 }
 
 impl TicketDetailsView {
@@ -480,7 +482,11 @@ impl TicketDetailsView {
         } else {
             None
         };
-        (plan.is_some() || ticket.is_some()).then_some(Self { plan, ticket })
+        (plan.is_some() || ticket.is_some()).then_some(Self {
+            plan,
+            ticket,
+            can_bind_ticket: show_github_tickets,
+        })
     }
 }
 

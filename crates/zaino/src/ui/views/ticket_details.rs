@@ -312,6 +312,9 @@ pub(crate) fn render_ticket_details<V: 'static>(
     if let Some(ticket) = &view.ticket {
         card = ticket_rows(ticket, card);
     }
+    if !view.can_bind_ticket {
+        return card.track_focus(first);
+    }
 
     let mut actions = div()
         .flex()

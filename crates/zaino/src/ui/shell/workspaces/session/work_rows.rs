@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use super::motion::TOOL_OUTPUT_DURATION;
-use super::timeline::{Tool, WorkGroupRow};
+use super::timeline::{Diff, Tool, WorkGroupRow};
 use super::work_lines::{
     DiffLineKind, USER_WRAP_CHARS, WORK_BOX_MAX_HEIGHT, build_diff_preview, fold_user_message,
     summarize_work_group,
@@ -22,10 +22,18 @@ const OUTPUT_LINE_HEIGHT: f32 = 17.0;
 const DIFF_HEADER_HEIGHT: f32 = 30.0;
 const DIFF_LINE_HEIGHT: f32 = 21.6;
 
+/// Shared row context passed through work-line rendering helpers.
+#[derive(Clone, Copy)]
+pub(super) struct WorkRowContext<'a> {
+    pub(super) id: &'a str,
+    pub(super) index: usize,
+    pub(super) list: &'a ListState,
+    pub(super) shell: &'a WeakEntity<ZainoShell>,
+}
+
 impl ZainoShell {
     /// Renders a user message bubble, folding messages taller than 20 visual lines.
     pub(super) fn render_user_message(
-        &self,
         id: &str,
         index: usize,
         seq: u64,
@@ -36,9 +44,7 @@ impl ZainoShell {
     ) -> Div {
         let folded = fold_user_message(text, USER_WRAP_CHARS);
         let is_foldable = folded.is_some();
-        let shown = if !expanded
-            && let Some(preview) = folded
-        {
+        let shown = if !expanded && let Some(preview) = folded {
             gpui::SharedString::from(preview)
         } else {
             text.clone()
@@ -92,27 +98,20 @@ impl ZainoShell {
     /// Renders a uniform work line group (single tool call or merged consecutive tools).
     pub(super) fn work_group_row(
         &self,
-        id: &str,
-        index: usize,
+        ctx: WorkRowContext<'_>,
         seq: u64,
         group: &WorkGroupRow,
         opened_work: &std::collections::HashSet<String>,
-        list: &ListState,
-        shell: &WeakEntity<Self>,
         render: &mut RowRender<'_>,
     ) -> Div {
         let group_open = group.is_open(opened_work);
         if group.tools.len() == 1 {
             return self.single_work_item(
-                id,
-                index,
+                ctx,
                 seq,
                 &group.key,
                 &group.tools[0],
-                group_open,
-                0,
-                list,
-                shell,
+                (group_open, 0),
                 render,
             );
         }
@@ -139,8 +138,8 @@ impl ZainoShell {
             colors::TEXT_MUTED
         };
         let key = group.key.clone();
-        let session_id = id.to_owned();
-        let shell_click = shell.clone();
+        let session_id = ctx.id.to_owned();
+        let shell_click = ctx.shell.clone();
         let accessible = if label.right.is_empty() {
             label.text.clone()
         } else {
@@ -176,7 +175,7 @@ impl ZainoShell {
                         .timelines
                         .get_mut(&session_id)
                     {
-                        timeline.toggle_work_key(index, key.clone());
+                        timeline.toggle_work_key(ctx.index, key.clone());
                         shell.notify_messages(cx);
                     }
                 }));
@@ -208,15 +207,11 @@ impl ZainoShell {
                 let item_open = opened_work.contains(&item_key);
                 let item_seq = seq.saturating_mul(1000).saturating_add(item_ix as u64 + 1);
                 items_col = items_col.child(self.single_work_item(
-                    id,
-                    index,
+                    ctx,
                     item_seq,
                     &item_key,
                     tool,
-                    item_open,
-                    part_offset,
-                    list,
-                    shell,
+                    (item_open, part_offset),
                     render,
                 ));
                 part_offset += 1;
@@ -238,25 +233,13 @@ impl ZainoShell {
         container
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "work line rendering needs row context, selection part offset, and scroll handoff handle"
-    )]
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "line counts fit comfortably in f32 pixels"
-    )]
     fn single_work_item(
         &self,
-        id: &str,
-        index: usize,
+        ctx: WorkRowContext<'_>,
         seq: u64,
         key: &str,
         tool: &Tool,
-        expanded: bool,
-        part_base: usize,
-        list: &ListState,
-        shell: &WeakEntity<Self>,
+        (expanded, part_base): (bool, usize),
         render: &mut RowRender<'_>,
     ) -> Div {
         let (box_anim, anim_active) = tool.output_anim.borrow_mut().value(
@@ -269,16 +252,15 @@ impl ZainoShell {
             crate::ui::next_motion_frame(render.window);
         }
 
-        let summary = tool.summary();
-        let label = summarize_work_group(&[summary]);
+        let label = summarize_work_group(&[tool.summary()]);
         let row_color = if label.danger {
             colors::DANGER
         } else {
             colors::TEXT_3
         };
         let key_owned = key.to_owned();
-        let session_id = id.to_owned();
-        let shell_click = shell.clone();
+        let session_id = ctx.id.to_owned();
+        let shell_click = ctx.shell.clone();
         let expandable = tool.has_expandable_body();
         let accessible = if label.right.is_empty() {
             label.text.clone()
@@ -316,7 +298,7 @@ impl ZainoShell {
                             .timelines
                             .get_mut(&session_id)
                         {
-                            timeline.toggle_work_key(index, key_owned.clone());
+                            timeline.toggle_work_key(ctx.index, key_owned.clone());
                             shell.notify_messages(cx);
                         }
                     }));
@@ -346,180 +328,212 @@ impl ZainoShell {
 
         let mut wrapper = div().flex().flex_col().gap(unit(4.0)).child(header);
         if box_anim > 0.0 && expandable {
-            let mut next_part = part_base + 1;
-            let output_lines: Vec<String> =
-                tool.output_lines().map(ToOwned::to_owned).collect();
-            let output_height = if output_lines.is_empty() {
-                0.0
+            wrapper = wrapper.child(self.render_work_box(
+                ctx,
+                seq,
+                tool,
+                (box_anim, label.danger, part_base + 1),
+                render,
+            ));
+        }
+        wrapper
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "line counts fit comfortably in f32 pixels"
+    )]
+    fn render_work_box(
+        &self,
+        ctx: WorkRowContext<'_>,
+        seq: u64,
+        tool: &Tool,
+        (box_anim, danger, mut next_part): (f32, bool, usize),
+        render: &RowRender<'_>,
+    ) -> gpui::Stateful<Div> {
+        let output_lines: Vec<String> = tool.output_lines().map(ToOwned::to_owned).collect();
+        let output_height = if output_lines.is_empty() {
+            0.0
+        } else {
+            BOX_CHROME_HEIGHT + OUTPUT_LINE_HEIGHT * output_lines.len().max(1) as f32
+        };
+        let diff_height: f32 = tool
+            .diffs
+            .iter()
+            .map(|diff| {
+                let count = build_diff_preview(&diff.before, &diff.after).len().max(1);
+                DIFF_HEADER_HEIGHT + DIFF_LINE_HEIGHT * count as f32 + 12.0
+            })
+            .sum();
+        let natural_height = (output_height + diff_height).min(WORK_BOX_MAX_HEIGHT);
+        let outer_list = ctx.list.clone();
+        let inner_scroll = tool.scroll.clone();
+
+        let mut inner = div()
+            .id(("tool-output-scroll", seq))
+            .debug_selector(move || format!("session-tool-output-{seq}"))
+            .keyboard_control()
+            .h(unit(natural_height * box_anim))
+            .w_full()
+            .rounded(unit(10.0))
+            .bg(colors::BG_WINDOW.to_hsla())
+            .border_1()
+            .border_color(colors::BORDER_CARD.to_hsla())
+            .overflow_y_scroll()
+            .track_scroll(&tool.scroll)
+            .on_scroll(move |event: &ScrollEvent, window, _cx| {
+                let delta = event
+                    .delta
+                    .pixel_delta(window.line_height(), inner_scroll.bounds().size);
+                let max_y = inner_scroll.max_offset().y;
+                let cur_y = inner_scroll.offset().y;
+                let scrolling_up = delta.y > gpui::px(0.0);
+                let scrolling_down = delta.y < gpui::px(0.0);
+                let at_top = cur_y >= gpui::px(-0.5); // fixed-px: scroll boundary epsilon
+                let at_bottom = max_y <= gpui::px(0.5) || cur_y <= -max_y + gpui::px(0.5); // fixed-px: scroll boundary epsilon
+                if (scrolling_up && at_top) || (scrolling_down && at_bottom) {
+                    outer_list.scroll_by(-delta.y);
+                }
+            });
+
+        if !output_lines.is_empty() {
+            let output_color = if danger {
+                colors::DANGER
             } else {
-                BOX_CHROME_HEIGHT + OUTPUT_LINE_HEIGHT * output_lines.len().max(1) as f32
+                colors::TEXT_2
             };
-            let diff_height: f32 = tool
-                .diffs
-                .iter()
-                .map(|diff| {
-                    let count = build_diff_preview(&diff.before, &diff.after).len().max(1);
-                    DIFF_HEADER_HEIGHT + DIFF_LINE_HEIGHT * count as f32 + 12.0
-                })
-                .sum();
-            let natural_height = (output_height + diff_height).min(WORK_BOX_MAX_HEIGHT);
-            let outer_list = list.clone();
-            let inner_scroll = tool.scroll.clone();
-
-            let mut inner = div()
-                .id(("tool-output-scroll", seq))
-                .debug_selector(move || format!("session-tool-output-{seq}"))
-                .keyboard_control()
-                .h(unit(natural_height * box_anim))
-                .w_full()
-                .rounded(unit(10.0))
-                .bg(colors::BG_WINDOW.to_hsla())
-                .border_1()
-                .border_color(colors::BORDER_CARD.to_hsla())
-                .overflow_y_scroll()
-                .track_scroll(&tool.scroll)
-                .on_scroll(move |event: &ScrollEvent, window, _cx| {
-                    let delta = event
-                        .delta
-                        .pixel_delta(window.line_height(), inner_scroll.bounds().size);
-                    let max_y = inner_scroll.max_offset().y;
-                    let cur_y = inner_scroll.offset().y;
-                    let scrolling_up = delta.y > gpui::px(0.0);
-                    let scrolling_down = delta.y < gpui::px(0.0);
-                    let at_top = cur_y >= gpui::px(-0.5); // fixed-px: scroll boundary epsilon
-                    let at_bottom = max_y <= gpui::px(0.5) || cur_y <= -max_y + gpui::px(0.5); // fixed-px: scroll boundary epsilon
-                    if (scrolling_up && at_top) || (scrolling_down && at_bottom) {
-                        outer_list.scroll_by(-delta.y);
-                    }
-                });
-
-            if !output_lines.is_empty() {
-                let output_color = if label.danger {
-                    colors::DANGER
-                } else {
-                    colors::TEXT_2
-                };
-                inner = inner.child(
-                    div()
-                        .px(unit(14.0))
-                        .py(unit(9.0))
-                        .font_family(self.fonts.mono.clone())
-                        .text_size(unit(12.0))
-                        .line_height(unit(OUTPUT_LINE_HEIGHT))
-                        .text_color(output_color.to_hsla())
-                        .children(output_lines.into_iter().map(|line| {
-                            let part = next_part;
-                            next_part += 1;
-                            div().child(render.text(part, Part::new(line)))
-                        })),
-                );
-            }
-
-            for (diff_ix, diff) in tool.diffs.iter().enumerate() {
-                let preview = build_diff_preview(&diff.before, &diff.after);
-                let diff_path = diff.path.to_string();
-                let session_id = id.to_owned();
-                let shell_open = shell.clone();
-                let header_part = next_part;
-                next_part += 1;
-                inner = inner.child(
-                    div()
-                        .id(("work-diff", diff_ix))
-                        .debug_selector(move || format!("session-work-diff-{seq}-{diff_ix}"))
-                        .when(diff_ix > 0 || !tool.output.is_empty(), |el| {
-                            el.border_t_1().border_color(colors::BORDER_FAINT.to_hsla())
-                        })
-                        .font_family(self.fonts.mono.clone())
-                        .text_size(unit(12.0))
-                        .line_height(gpui::relative(1.8))
-                        .child(
-                            div()
-                                .h(unit(DIFF_HEADER_HEIGHT))
-                                .px(unit(14.0))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(unit(12.0))
-                                .text_color(colors::TEXT_3.to_hsla())
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(unit(0.0))
-                                        .truncate()
-                                        .child(render.text(header_part, Part::new(diff.path.clone()))),
-                                )
-                                .child(
-                                    div()
-                                        .id(("open-full-diff", diff_ix))
-                                        .debug_selector(move || {
-                                            format!("session-open-full-diff-{seq}-{diff_ix}")
-                                        })
-                                        .keyboard_control()
-                                        .role(Role::Button)
-                                        .cursor_pointer()
-                                        .flex_shrink_0()
-                                        .font_family(self.fonts.ui.clone())
-                                        .text_size(unit(11.5))
-                                        .text_color(colors::TEXT_3.to_hsla())
-                                        .hover(|style| style.text_color(colors::TEXT.to_hsla()))
-                                        .child("Open full diff")
-                                        .on_click(move |event, _, cx| {
-                                            drop(shell_open.update(cx, |shell, cx: &mut Context<Self>| {
-                                                if shell.click_selected_text(event) {
-                                                    return;
-                                                }
-                                                let tab = super::Tab::Diff {
-                                                    session: session_id.clone(),
-                                                    path: diff_path.clone(),
-                                                };
-                                                shell.change_workspace_tabs(cx, |model| {
-                                                    model.open(tab)
-                                                });
-                                                cx.notify();
-                                            }));
-                                        }),
-                                ),
-                        )
-                        .children(preview.into_iter().map(|line| {
-                            let (bg, fg, sign) = match line.kind {
-                                DiffLineKind::Context => {
-                                    (colors::BG_WINDOW, colors::DIFF_CONTEXT_TEXT, " ")
-                                }
-                                DiffLineKind::Removed => {
-                                    (colors::DIFF_REMOVED_ROW, colors::DIFF_REMOVED_TEXT, "−")
-                                }
-                                DiffLineKind::Added => {
-                                    (colors::DIFF_ADDED_ROW, colors::DIFF_ADDED_TEXT, "+")
-                                }
-                            };
-                            let part = next_part;
-                            next_part += 1;
-                            div()
-                                .px(unit(14.0))
-                                .bg(bg.to_hsla())
-                                .text_color(fg.to_hsla())
-                                .flex()
-                                .gap(unit(10.0))
-                                .child(
-                                    div()
-                                        .w(unit(10.0))
-                                        .flex_shrink_0()
-                                        .text_color(colors::TEXT_MUTED.to_hsla())
-                                        .child(sign),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(unit(0.0))
-                                        .child(render.text(part, Part::new(line.text))),
-                                )
-                        })),
-                );
-            }
-
-            wrapper = wrapper.child(inner);
+            inner = inner.child(
+                div()
+                    .px(unit(14.0))
+                    .py(unit(9.0))
+                    .font_family(self.fonts.mono.clone())
+                    .text_size(unit(12.0))
+                    .line_height(unit(OUTPUT_LINE_HEIGHT))
+                    .text_color(output_color.to_hsla())
+                    .children(output_lines.into_iter().map(|line| {
+                        let part = next_part;
+                        next_part += 1;
+                        div().child(render.text(part, Part::new(line)))
+                    })),
+            );
         }
 
-        wrapper
+        for (diff_ix, diff) in tool.diffs.iter().enumerate() {
+            let (block, updated_part) = self.render_work_diff(
+                ctx,
+                seq,
+                (diff_ix, diff, diff_ix > 0 || !tool.output.is_empty()),
+                next_part,
+                render,
+            );
+            next_part = updated_part;
+            inner = inner.child(block);
+        }
+
+        inner
+    }
+
+    fn render_work_diff(
+        &self,
+        ctx: WorkRowContext<'_>,
+        seq: u64,
+        (diff_ix, diff, has_top_border): (usize, &Diff, bool),
+        mut next_part: usize,
+        render: &RowRender<'_>,
+    ) -> (gpui::Stateful<Div>, usize) {
+        let preview = build_diff_preview(&diff.before, &diff.after);
+        let diff_path = diff.path.to_string();
+        let session_id = ctx.id.to_owned();
+        let shell_open = ctx.shell.clone();
+        let header_part = next_part;
+        next_part += 1;
+
+        let block = div()
+            .id(("work-diff", diff_ix))
+            .debug_selector(move || format!("session-work-diff-{seq}-{diff_ix}"))
+            .when(has_top_border, |el| {
+                el.border_t_1().border_color(colors::BORDER_FAINT.to_hsla())
+            })
+            .font_family(self.fonts.mono.clone())
+            .text_size(unit(12.0))
+            .line_height(gpui::relative(1.8))
+            .child(
+                div()
+                    .h(unit(DIFF_HEADER_HEIGHT))
+                    .px(unit(14.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(unit(12.0))
+                    .text_color(colors::TEXT_3.to_hsla())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(unit(0.0))
+                            .truncate()
+                            .child(render.text(header_part, Part::new(diff.path.clone()))),
+                    )
+                    .child(
+                        div()
+                            .id(("open-full-diff", diff_ix))
+                            .debug_selector(move || {
+                                format!("session-open-full-diff-{seq}-{diff_ix}")
+                            })
+                            .keyboard_control()
+                            .role(Role::Button)
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .font_family(self.fonts.ui.clone())
+                            .text_size(unit(11.5))
+                            .text_color(colors::TEXT_3.to_hsla())
+                            .hover(|style| style.text_color(colors::TEXT.to_hsla()))
+                            .child("Open full diff")
+                            .on_click(move |event, _, cx| {
+                                drop(shell_open.update(cx, |shell, cx: &mut Context<Self>| {
+                                    if shell.click_selected_text(event) {
+                                        return;
+                                    }
+                                    let tab = super::Tab::Diff {
+                                        session: session_id.clone(),
+                                        path: diff_path.clone(),
+                                    };
+                                    shell.change_workspace_tabs(cx, |model| model.open(tab));
+                                    cx.notify();
+                                }));
+                            }),
+                    ),
+            )
+            .children(preview.into_iter().map(|line| {
+                let (bg, fg, sign) = match line.kind {
+                    DiffLineKind::Context => (colors::BG_WINDOW, colors::DIFF_CONTEXT_TEXT, " "),
+                    DiffLineKind::Removed => {
+                        (colors::DIFF_REMOVED_ROW, colors::DIFF_REMOVED_TEXT, "−")
+                    }
+                    DiffLineKind::Added => (colors::DIFF_ADDED_ROW, colors::DIFF_ADDED_TEXT, "+"),
+                };
+                let part = next_part;
+                next_part += 1;
+                div()
+                    .px(unit(14.0))
+                    .bg(bg.to_hsla())
+                    .text_color(fg.to_hsla())
+                    .flex()
+                    .gap(unit(10.0))
+                    .child(
+                        div()
+                            .w(unit(10.0))
+                            .flex_shrink_0()
+                            .text_color(colors::TEXT_MUTED.to_hsla())
+                            .child(sign),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(unit(0.0))
+                            .child(render.text(part, Part::new(line.text))),
+                    )
+            }));
+
+        (block, next_part)
     }
 }

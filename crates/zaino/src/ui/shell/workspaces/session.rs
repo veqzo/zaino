@@ -20,6 +20,7 @@ mod motion;
 mod rows;
 mod selecting;
 mod timeline;
+mod tool_parsing;
 mod views;
 mod work_lines;
 mod work_rows;
@@ -858,28 +859,6 @@ impl ZainoShell {
         if rise_active {
             crate::ui::next_motion_frame(render.window);
         }
-        let toggle = |label: &'static str| {
-            let id = id.to_owned();
-            let shell = shell.clone();
-            div()
-                .id((label, seq))
-                .debug_selector(move || format!("session-{label}-{seq}"))
-                .keyboard_control()
-                .cursor_pointer()
-                .on_click(move |event, _, cx| {
-                    drop(shell.update(cx, |shell, cx| {
-                        if shell.click_selected_text(event) {
-                            return;
-                        }
-                        if let Some(timeline) =
-                            shell.workspace_shell.sessions.timelines.get_mut(&id)
-                        {
-                            timeline.toggle(index);
-                            cx.notify();
-                        }
-                    }));
-                })
-        };
         let body = match &row.content {
             Content::User(text) => {
                 let expanded = self
@@ -888,7 +867,7 @@ impl ZainoShell {
                     .timelines
                     .get(id)
                     .is_some_and(|timeline| timeline.expanded_user.contains(&seq));
-                self.render_user_message(id, index, seq, text, expanded, shell, &render)
+                Self::render_user_message(id, index, seq, text, expanded, shell, &render)
             }
             Content::ChildResult(text) => div().child(
                 marked("child-result", seq)
@@ -914,20 +893,16 @@ impl ZainoShell {
             Content::Plan(plan) => Self::plan_row(plan, seq, &mut render),
             Content::WorkGroup(group) => {
                 let timeline = &self.workspace_shell.sessions.timelines[id];
-                self.work_group_row(
+                let ctx = work_rows::WorkRowContext {
                     id,
                     index,
-                    seq,
-                    group,
-                    &timeline.opened_work,
-                    &timeline.list,
+                    list: &timeline.list,
                     shell,
-                    &mut render,
-                )
+                };
+                self.work_group_row(ctx, seq, group, &timeline.opened_work, &mut render)
             }
         };
         let is_work = matches!(&row.content, Content::WorkGroup(_));
-        let _ = toggle;
         div()
             .id(("timeline-row", index))
             .relative()

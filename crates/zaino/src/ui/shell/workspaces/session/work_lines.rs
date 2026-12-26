@@ -395,14 +395,16 @@ pub(super) fn summarize_single_tool(tool: &WorkToolSummary) -> WorkLineLabel {
                 .as_deref()
                 .map(basename)
                 .filter(|name| !name.is_empty())
-                .map(|name| safe_inline(name, "file"))
-                .unwrap_or_else(|| {
-                    title
-                        .strip_prefix("Edited ")
-                        .or_else(|| title.strip_prefix("Edit "))
-                        .unwrap_or(&title)
-                        .to_owned()
-                });
+                .map_or_else(
+                    || {
+                        title
+                            .strip_prefix("Edited ")
+                            .or_else(|| title.strip_prefix("Edit "))
+                            .unwrap_or(&title)
+                            .to_owned()
+                    },
+                    |name| safe_inline(name, "file"),
+                );
             truncate_chars(&format!("Edited {target}"), SHORT_SUMMARY_CHARS)
         }
         WorkKind::Read => {
@@ -495,11 +497,9 @@ fn short_failure_reason(output: &[String]) -> String {
         if trimmed.is_empty() || is_raw_json(trimmed) {
             continue;
         }
-        if let Some(line) = trimmed
-            .lines()
-            .map(str::trim)
-            .rfind(|line| !line.is_empty() && !is_raw_json(line) && !matches!(*line, "{" | "}" | "[" | "]"))
-        {
+        if let Some(line) = trimmed.lines().map(str::trim).rfind(|line| {
+            !line.is_empty() && !is_raw_json(line) && !matches!(*line, "{" | "}" | "[" | "]")
+        }) {
             return truncate_chars(&permission_text(line), SHORT_REASON_CHARS);
         }
     }
@@ -644,34 +644,18 @@ mod tests {
         ];
         let grouped = group_items(&events);
         assert_eq!(grouped.len(), 4);
-        match &grouped[0] {
-            GroupedItem::WorkGroup { key, tool_ids, .. } => {
-                assert_eq!(key, "group:c1");
-                assert_eq!(tool_ids, &["c1", "c2"]);
+        let assert_group = |item: &GroupedItem, expected_key: &str, expected_ids: &[&str]| {
+            if let GroupedItem::WorkGroup { key, tool_ids, .. } = item {
+                assert_eq!(key, expected_key);
+                assert_eq!(tool_ids, expected_ids);
+            } else {
+                unreachable!("expected work group {expected_key}, got {item:?}");
             }
-            other => panic!("expected command group, got {other:?}"),
-        }
-        match &grouped[1] {
-            GroupedItem::WorkGroup { key, tool_ids, .. } => {
-                assert_eq!(key, "group:e1");
-                assert_eq!(tool_ids, &["e1"]);
-            }
-            other => panic!("expected edit group, got {other:?}"),
-        }
-        match &grouped[2] {
-            GroupedItem::WorkGroup { key, tool_ids, .. } => {
-                assert_eq!(key, "group:r1");
-                assert_eq!(tool_ids, &["r1", "s1"]);
-            }
-            other => panic!("expected read/search group, got {other:?}"),
-        }
-        match &grouped[3] {
-            GroupedItem::WorkGroup { key, tool_ids, .. } => {
-                assert_eq!(key, "group:sub1");
-                assert_eq!(tool_ids, &["sub1", "sub2"]);
-            }
-            other => panic!("expected subagent group, got {other:?}"),
-        }
+        };
+        assert_group(&grouped[0], "group:c1", &["c1", "c2"]);
+        assert_group(&grouped[1], "group:e1", &["e1"]);
+        assert_group(&grouped[2], "group:r1", &["r1", "s1"]);
+        assert_group(&grouped[3], "group:sub1", &["sub1", "sub2"]);
     }
 
     #[test]
@@ -754,13 +738,15 @@ mod tests {
         }
         assert_eq!(as_history, live_result);
         assert_eq!(as_history.len(), 2);
-        match &as_history[1] {
-            GroupedItem::WorkGroup { key, tool_ids, .. } => {
-                assert_eq!(key, "group:c1");
-                assert_eq!(tool_ids, &["c1", "c2"]);
+        assert_eq!(
+            as_history[1],
+            GroupedItem::WorkGroup {
+                key: "group:c1".to_owned(),
+                seq: 2,
+                bucket: Some(GroupBucket::Command),
+                tool_ids: vec!["c1".to_owned(), "c2".to_owned()],
             }
-            other => panic!("expected merged command group, got {other:?}"),
-        }
+        );
     }
 
     #[test]
@@ -776,7 +762,7 @@ mod tests {
             duration_ms: Some(1_000),
             diff_path: None,
         };
-        let label = summarize_work_group(&[cmd_fail.clone()]);
+        let label = summarize_work_group(std::slice::from_ref(&cmd_fail));
         assert_eq!(label.text, "Ran cargo test -p zaino-ui");
         assert_eq!(label.right, "exit 1");
         assert!(label.danger);

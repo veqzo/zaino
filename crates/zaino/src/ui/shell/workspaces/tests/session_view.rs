@@ -7139,10 +7139,7 @@ async fn work_lines_stay_open_cap_height_open_diff_and_fold_user_message(app: &m
         .map(|i| format!("agent line {i}"))
         .collect::<Vec<_>>()
         .join("\n");
-    fixture.emit(
-        2,
-        SessionEventKind::AgentMessageChunk { text: long_agent },
-    );
+    fixture.emit(2, SessionEventKind::AgentMessageChunk { text: long_agent });
     fixture.wait("session-agent-2");
     assert!(fixture.view.drawn_bounds("session-agent-fold-2").is_none());
 

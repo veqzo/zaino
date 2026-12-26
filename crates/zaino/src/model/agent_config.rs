@@ -3,6 +3,8 @@
 pub(crate) mod cache;
 pub(crate) mod frontmatter;
 pub(crate) mod markdown;
+pub(crate) mod markdown_links;
+pub(crate) mod markdown_streaming;
 
 pub use cache::ParsedFile;
 pub use frontmatter::{FrontmatterError, FrontmatterRow, FrontmatterView};

@@ -6,6 +6,9 @@
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
+use super::markdown_links::linkify_block_file_refs;
+pub use super::markdown_links::{is_allowed_web_url, parse_file_ref};
+
 /// Inline style run inside a block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineSpan {
@@ -17,8 +20,19 @@ pub struct InlineSpan {
     pub italic: bool,
     /// Inline code run.
     pub code: bool,
-    /// Link target when this run belongs to a link.
+    /// Validated web link target (`http`, `https`, or `mailto`) when this run belongs to a web link.
     pub link: Option<String>,
+    /// Validated file link target (`path` and optional `1`-based line) when this run opens in the editor.
+    pub file_link: Option<FileRef>,
+}
+
+/// Validated file link parsed from Markdown text or a link target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRef {
+    /// File path (relative to the workspace or absolute). Never starts with `-`.
+    pub path: String,
+    /// Optional 1-based line number.
+    pub line: Option<u32>,
 }
 
 impl InlineSpan {
@@ -27,6 +41,7 @@ impl InlineSpan {
             && self.italic == other.italic
             && self.code == other.code
             && self.link == other.link
+            && self.file_link == other.file_link
     }
 }
 
@@ -65,8 +80,63 @@ pub enum MarkdownBlock {
         /// Raw code text.
         code: String,
     },
+    /// GFM table with header cells and body rows.
+    Table {
+        /// Header cell spans.
+        headers: Vec<Vec<InlineSpan>>,
+        /// Body rows of cell spans.
+        rows: Vec<Vec<Vec<InlineSpan>>>,
+    },
+    /// Block quote containing inner blocks.
+    BlockQuote(Vec<MarkdownBlock>),
     /// Thematic break (`---`).
     Rule,
+}
+
+impl MarkdownBlock {
+    /// Returns the visible plain text of this block as shown to the user.
+    #[must_use]
+    pub fn plain_text(&self) -> String {
+        match self {
+            Self::Heading { spans, .. } | Self::Paragraph(spans) | Self::ListItem { spans, .. } => {
+                inline_plain_text(spans)
+            }
+            Self::CodeBlock { code, .. } => code.clone(),
+            Self::Table { headers, rows } => {
+                let mut lines = Vec::with_capacity(rows.len() + 1);
+                if !headers.is_empty() {
+                    lines.push(
+                        headers
+                            .iter()
+                            .map(|cell| inline_plain_text(cell))
+                            .collect::<Vec<_>>()
+                            .join("\t"),
+                    );
+                }
+                for row in rows {
+                    lines.push(
+                        row.iter()
+                            .map(|cell| inline_plain_text(cell))
+                            .collect::<Vec<_>>()
+                            .join("\t"),
+                    );
+                }
+                lines.join("\n")
+            }
+            Self::BlockQuote(blocks) => blocks
+                .iter()
+                .map(Self::plain_text)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Self::Rule => String::new(),
+        }
+    }
+}
+
+/// Joins the visible text of inline spans.
+#[must_use]
+pub fn inline_plain_text(spans: &[InlineSpan]) -> String {
+    spans.iter().map(|span| span.text.as_str()).collect()
 }
 
 /// Parsed Markdown document.
@@ -112,156 +182,384 @@ pub fn parse_plain_text(text: &str) -> MarkdownDoc {
     }
 }
 
-/// Parses Markdown into [`MarkdownDoc`].
+#[derive(Debug)]
+struct OpenTable {
+    headers: Vec<Vec<InlineSpan>>,
+    rows: Vec<Vec<Vec<InlineSpan>>>,
+    current_row: Vec<Vec<InlineSpan>>,
+    current_cell: Option<Vec<InlineSpan>>,
+    in_head: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinkState {
+    web: Option<String>,
+    file: Option<FileRef>,
+}
+
+/// Parses Markdown into [`MarkdownDoc`] for skill file previews.
 #[must_use]
 pub fn parse_markdown(markdown: &str) -> MarkdownDoc {
-    let mut doc = MarkdownDoc::default();
-    let mut open: Option<OpenBlock> = None;
-    let mut lists: Vec<ListState> = Vec::new();
-    let mut code: Option<(Option<String>, String)> = None;
-    let mut emphasis = 0_u32;
-    let mut strong = 0_u32;
-    let mut link: Option<String> = None;
+    parse_markdown_with_options(markdown, false)
+}
 
-    for event in Parser::new_ext(markdown, Options::empty()) {
+/// Parses Markdown into [`MarkdownDoc`] for agent messages (`DESIGN.md` §17.1).
+///
+/// Images never load from the internet; safe `http`/`https` image URLs become web links.
+/// Inline bare file references (such as `tab_bar.rs:142`) become editor file links.
+#[must_use]
+pub fn parse_message_markdown(markdown: &str) -> MarkdownDoc {
+    parse_markdown_with_options(markdown, true)
+}
+
+/// Parses Markdown into [`MarkdownDoc`] with configurable image-as-link handling.
+#[must_use]
+pub fn parse_markdown_with_options(markdown: &str, message_mode: bool) -> MarkdownDoc {
+    let mut state = ParserState::new(message_mode);
+    for event in Parser::new_ext(markdown, Options::ENABLE_TABLES) {
+        state.handle_event(event);
+    }
+    state.finish()
+}
+
+struct ParserState {
+    message_mode: bool,
+    doc: MarkdownDoc,
+    open: Option<OpenBlock>,
+    lists: Vec<ListState>,
+    code: Option<(Option<String>, String)>,
+    table: Option<OpenTable>,
+    quote_depth: u32,
+    quote_blocks: Vec<MarkdownBlock>,
+    emphasis: u32,
+    strong: u32,
+    link: Option<LinkState>,
+    image_url: Option<String>,
+}
+
+impl ParserState {
+    fn new(message_mode: bool) -> Self {
+        Self {
+            message_mode,
+            doc: MarkdownDoc::default(),
+            open: None,
+            lists: Vec::new(),
+            code: None,
+            table: None,
+            quote_depth: 0,
+            quote_blocks: Vec::new(),
+            emphasis: 0,
+            strong: 0,
+            link: None,
+            image_url: None,
+        }
+    }
+
+    fn flush(&mut self) {
+        flush_open_into(
+            &mut self.doc,
+            &mut self.quote_blocks,
+            self.quote_depth,
+            &mut self.open,
+        );
+    }
+
+    fn push_block(&mut self, block: MarkdownBlock) {
+        push_finished_block(
+            &mut self.doc,
+            &mut self.quote_blocks,
+            self.quote_depth,
+            block,
+        );
+    }
+
+    fn handle_event(&mut self, event: Event<'_>) {
         match event {
-            Event::Start(tag) => match tag {
-                Tag::Heading { level, .. } => {
-                    flush_open(&mut doc, &mut open);
-                    open = Some(OpenBlock::Heading {
-                        level: heading_level(level),
-                        spans: Vec::new(),
-                    });
-                }
-                Tag::Paragraph => {
-                    if !matches!(open, Some(OpenBlock::ListItem { .. })) {
-                        flush_open(&mut doc, &mut open);
-                        open = Some(OpenBlock::Paragraph(Vec::new()));
-                    }
-                }
-                Tag::List(start) => lists.push(ListState { next: start }),
-                Tag::Item => {
-                    flush_open(&mut doc, &mut open);
-                    let marker = next_marker(&mut lists);
-                    open = Some(OpenBlock::ListItem {
-                        marker,
-                        spans: Vec::new(),
-                    });
-                }
-                Tag::CodeBlock(kind) => {
-                    flush_open(&mut doc, &mut open);
-                    let language = code_language(kind);
-                    code = Some((language, String::new()));
-                }
-                Tag::HtmlBlock
-                | Tag::BlockQuote(_)
-                | Tag::Table(_)
-                | Tag::TableHead
-                | Tag::TableRow
-                | Tag::TableCell
-                | Tag::FootnoteDefinition(_)
-                | Tag::DefinitionList
-                | Tag::DefinitionListTitle
-                | Tag::DefinitionListDefinition => {
-                    flush_open(&mut doc, &mut open);
-                }
-                Tag::Emphasis => emphasis = emphasis.saturating_add(1),
-                Tag::Strong => strong = strong.saturating_add(1),
-                Tag::Link { dest_url, .. } => link = Some(dest_url.to_string()),
-                _ => {}
-            },
-            Event::End(tag) => match tag {
-                TagEnd::Heading(_)
-                | TagEnd::Paragraph
-                | TagEnd::Item
-                | TagEnd::HtmlBlock
-                | TagEnd::BlockQuote(_)
-                | TagEnd::Table
-                | TagEnd::TableHead
-                | TagEnd::TableRow
-                | TagEnd::TableCell
-                | TagEnd::FootnoteDefinition
-                | TagEnd::DefinitionList
-                | TagEnd::DefinitionListTitle
-                | TagEnd::DefinitionListDefinition => {
-                    flush_open(&mut doc, &mut open);
-                }
-                TagEnd::List(_) => {
-                    lists.truncate(lists.len().saturating_sub(1));
-                }
-                TagEnd::CodeBlock => {
-                    if let Some((language, code)) = code.take() {
-                        doc.blocks.push(MarkdownBlock::CodeBlock {
-                            language,
-                            code: code.trim_end_matches('\n').to_owned(),
-                        });
-                    }
-                }
-                TagEnd::Emphasis => emphasis = emphasis.saturating_sub(1),
-                TagEnd::Strong => strong = strong.saturating_sub(1),
-                TagEnd::Link => link = None,
-                _ => {}
-            },
-            Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => append_text(
-                &mut open,
-                &mut code,
-                text.into_string(),
-                strong > 0,
-                emphasis > 0,
-                link.clone(),
-            ),
-            Event::Code(text) => append_span(
-                &mut open,
-                InlineSpan {
-                    text: text.into_string(),
-                    bold: strong > 0,
-                    italic: emphasis > 0,
-                    code: true,
-                    link: link.clone(),
-                },
-            ),
-            Event::SoftBreak => append_text(
-                &mut open,
-                &mut code,
-                " ".to_owned(),
-                strong > 0,
-                emphasis > 0,
-                link.clone(),
-            ),
+            Event::Start(tag) => self.handle_start(tag),
+            Event::End(tag) => self.handle_end(tag),
+            Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
+                self.handle_text(text.into_string());
+            }
+            Event::Code(text) => self.handle_code(text.into_string()),
+            Event::SoftBreak => self.handle_soft_break(),
             Event::HardBreak => append_text(
-                &mut open,
-                &mut code,
+                &mut self.open,
+                &mut self.code,
                 "\n".to_owned(),
-                strong > 0,
-                emphasis > 0,
-                link.clone(),
+                self.strong > 0,
+                self.emphasis > 0,
+                self.link.clone(),
             ),
             Event::Rule => {
-                if let Some(block) = open.take() {
-                    push_block(&mut doc, block);
-                }
-                doc.blocks.push(MarkdownBlock::Rule);
+                self.flush();
+                self.push_block(MarkdownBlock::Rule);
             }
             Event::TaskListMarker(checked) => append_text(
-                &mut open,
-                &mut code,
+                &mut self.open,
+                &mut self.code,
                 if checked {
                     "[x] ".to_owned()
                 } else {
                     "[ ] ".to_owned()
                 },
-                strong > 0,
-                emphasis > 0,
-                link.clone(),
+                self.strong > 0,
+                self.emphasis > 0,
+                self.link.clone(),
             ),
             _ => {}
         }
     }
 
-    if let Some(block) = open.take() {
-        push_block(&mut doc, block);
+    fn handle_start(&mut self, tag: Tag<'_>) {
+        match tag {
+            Tag::Heading { level, .. } => {
+                self.flush();
+                self.open = Some(OpenBlock::Heading {
+                    level: heading_level(level),
+                    spans: Vec::new(),
+                });
+            }
+            Tag::Paragraph => {
+                if !matches!(self.open, Some(OpenBlock::ListItem { .. })) {
+                    self.flush();
+                    self.open = Some(OpenBlock::Paragraph(Vec::new()));
+                }
+            }
+            Tag::BlockQuote(_) => {
+                self.flush();
+                self.quote_depth = self.quote_depth.saturating_add(1);
+            }
+            Tag::Table(_) => {
+                self.flush();
+                self.table = Some(OpenTable {
+                    headers: Vec::new(),
+                    rows: Vec::new(),
+                    current_row: Vec::new(),
+                    current_cell: None,
+                    in_head: false,
+                });
+            }
+            Tag::TableHead => {
+                if let Some(tbl) = self.table.as_mut() {
+                    tbl.in_head = true;
+                    tbl.current_row.clear();
+                }
+            }
+            Tag::TableRow => {
+                if let Some(tbl) = self.table.as_mut() {
+                    tbl.current_row.clear();
+                }
+            }
+            Tag::TableCell => {
+                if let Some(tbl) = self.table.as_mut() {
+                    tbl.current_cell = Some(Vec::new());
+                }
+            }
+            Tag::List(start) => self.lists.push(ListState { next: start }),
+            Tag::Item => {
+                self.flush();
+                let marker = next_marker(&mut self.lists);
+                self.open = Some(OpenBlock::ListItem {
+                    marker,
+                    spans: Vec::new(),
+                });
+            }
+            Tag::CodeBlock(kind) => {
+                self.flush();
+                self.code = Some((code_language(kind), String::new()));
+            }
+            Tag::HtmlBlock
+            | Tag::FootnoteDefinition(_)
+            | Tag::DefinitionList
+            | Tag::DefinitionListTitle
+            | Tag::DefinitionListDefinition => self.flush(),
+            Tag::Emphasis => self.emphasis = self.emphasis.saturating_add(1),
+            Tag::Strong => self.strong = self.strong.saturating_add(1),
+            Tag::Link { dest_url, .. } => self.handle_link_start(dest_url.as_ref()),
+            Tag::Image { dest_url, .. } => {
+                self.image_url = (self.message_mode && is_allowed_web_url(dest_url.as_ref()))
+                    .then(|| dest_url.to_string());
+            }
+            _ => {}
+        }
     }
-    doc
+
+    fn handle_link_start(&mut self, target: &str) {
+        if is_allowed_web_url(target) {
+            self.link = Some(LinkState {
+                web: Some(target.to_owned()),
+                file: None,
+            });
+        } else if self.message_mode
+            && let Some(file_ref) = parse_file_ref(target)
+        {
+            self.link = Some(LinkState {
+                web: None,
+                file: Some(file_ref),
+            });
+        } else {
+            self.link = None;
+        }
+    }
+
+    fn handle_end(&mut self, tag: TagEnd) {
+        match tag {
+            TagEnd::Heading(_)
+            | TagEnd::Paragraph
+            | TagEnd::Item
+            | TagEnd::HtmlBlock
+            | TagEnd::FootnoteDefinition
+            | TagEnd::DefinitionList
+            | TagEnd::DefinitionListTitle
+            | TagEnd::DefinitionListDefinition => self.flush(),
+            TagEnd::BlockQuote(_) => {
+                self.flush();
+                self.quote_depth = self.quote_depth.saturating_sub(1);
+                if self.quote_depth == 0 && !self.quote_blocks.is_empty() {
+                    let blocks = std::mem::take(&mut self.quote_blocks);
+                    self.doc.blocks.push(MarkdownBlock::BlockQuote(blocks));
+                }
+            }
+            TagEnd::TableCell => {
+                if let Some(tbl) = self.table.as_mut()
+                    && let Some(cell) = tbl.current_cell.take()
+                {
+                    tbl.current_row.push(cell);
+                }
+            }
+            TagEnd::TableHead => {
+                if let Some(tbl) = self.table.as_mut() {
+                    tbl.headers = std::mem::take(&mut tbl.current_row);
+                    tbl.in_head = false;
+                }
+            }
+            TagEnd::TableRow => {
+                if let Some(tbl) = self.table.as_mut() {
+                    let row = std::mem::take(&mut tbl.current_row);
+                    if !tbl.in_head {
+                        tbl.rows.push(row);
+                    }
+                }
+            }
+            TagEnd::Table => {
+                if let Some(tbl) = self.table.take() {
+                    self.push_block(MarkdownBlock::Table {
+                        headers: tbl.headers,
+                        rows: tbl.rows,
+                    });
+                }
+            }
+            TagEnd::List(_) => self.lists.truncate(self.lists.len().saturating_sub(1)),
+            TagEnd::CodeBlock => {
+                if let Some((language, code)) = self.code.take() {
+                    self.push_block(MarkdownBlock::CodeBlock {
+                        language,
+                        code: code.trim_end_matches('\n').to_owned(),
+                    });
+                }
+            }
+            TagEnd::Emphasis => self.emphasis = self.emphasis.saturating_sub(1),
+            TagEnd::Strong => self.strong = self.strong.saturating_sub(1),
+            TagEnd::Link => self.link = None,
+            TagEnd::Image => self.image_url = None,
+            _ => {}
+        }
+    }
+
+    fn handle_text(&mut self, text: String) {
+        let effective_link = if let Some(url) = &self.image_url {
+            Some(LinkState {
+                web: Some(url.clone()),
+                file: None,
+            })
+        } else {
+            self.link.clone()
+        };
+        if let Some(tbl) = self.table.as_mut()
+            && let Some(cell) = tbl.current_cell.as_mut()
+        {
+            append_span_to(
+                cell,
+                InlineSpan {
+                    text,
+                    bold: self.strong > 0,
+                    italic: self.emphasis > 0,
+                    code: false,
+                    link: effective_link.as_ref().and_then(|l| l.web.clone()),
+                    file_link: effective_link.and_then(|l| l.file),
+                },
+            );
+        } else {
+            append_text(
+                &mut self.open,
+                &mut self.code,
+                text,
+                self.strong > 0,
+                self.emphasis > 0,
+                effective_link,
+            );
+        }
+    }
+
+    fn handle_code(&mut self, text: String) {
+        let span = InlineSpan {
+            text,
+            bold: self.strong > 0,
+            italic: self.emphasis > 0,
+            code: true,
+            link: self.link.as_ref().and_then(|l| l.web.clone()),
+            file_link: self.link.as_ref().and_then(|l| l.file.clone()),
+        };
+        if let Some(tbl) = self.table.as_mut()
+            && let Some(cell) = tbl.current_cell.as_mut()
+        {
+            append_span_to(cell, span);
+        } else {
+            append_span(&mut self.open, span);
+        }
+    }
+
+    fn handle_soft_break(&mut self) {
+        if let Some(tbl) = self.table.as_mut()
+            && let Some(cell) = tbl.current_cell.as_mut()
+        {
+            append_span_to(
+                cell,
+                InlineSpan {
+                    text: " ".to_owned(),
+                    bold: self.strong > 0,
+                    italic: self.emphasis > 0,
+                    code: false,
+                    link: self.link.as_ref().and_then(|l| l.web.clone()),
+                    file_link: self.link.as_ref().and_then(|l| l.file.clone()),
+                },
+            );
+        } else {
+            append_text(
+                &mut self.open,
+                &mut self.code,
+                " ".to_owned(),
+                self.strong > 0,
+                self.emphasis > 0,
+                self.link.clone(),
+            );
+        }
+    }
+
+    fn finish(mut self) -> MarkdownDoc {
+        self.flush();
+        if !self.quote_blocks.is_empty() {
+            self.doc
+                .blocks
+                .push(MarkdownBlock::BlockQuote(self.quote_blocks));
+        }
+        if self.message_mode {
+            for block in &mut self.doc.blocks {
+                linkify_block_file_refs(block);
+            }
+        }
+        self.doc
+    }
 }
 
 fn next_marker(lists: &mut [ListState]) -> ListMarker {
@@ -302,7 +600,7 @@ fn append_text(
     text: String,
     bold: bool,
     italic: bool,
-    link: Option<String>,
+    link: Option<LinkState>,
 ) {
     if let Some((_, buffer)) = code.as_mut() {
         buffer.push_str(&text);
@@ -315,7 +613,8 @@ fn append_text(
             bold,
             italic,
             code: false,
-            link,
+            link: link.as_ref().and_then(|l| l.web.clone()),
+            file_link: link.and_then(|l| l.file),
         },
     );
 }
@@ -330,6 +629,10 @@ fn append_span(open: &mut Option<OpenBlock>, span: InlineSpan) {
         *open = Some(OpenBlock::Paragraph(vec![span]));
         return;
     };
+    append_span_to(spans, span);
+}
+
+pub(super) fn append_span_to(spans: &mut Vec<InlineSpan>, span: InlineSpan) {
     if let Some(last) = spans.last_mut()
         && last.same_style(&span)
     {
@@ -339,24 +642,41 @@ fn append_span(open: &mut Option<OpenBlock>, span: InlineSpan) {
     spans.push(span);
 }
 
-fn flush_open(doc: &mut MarkdownDoc, open: &mut Option<OpenBlock>) {
-    if let Some(block) = open.take() {
-        push_block(doc, block);
+fn push_finished_block(
+    doc: &mut MarkdownDoc,
+    quote_blocks: &mut Vec<MarkdownBlock>,
+    quote_depth: u32,
+    block: MarkdownBlock,
+) {
+    if quote_depth > 0 {
+        quote_blocks.push(block);
+    } else {
+        doc.blocks.push(block);
     }
 }
 
-fn push_block(doc: &mut MarkdownDoc, block: OpenBlock) {
-    match block {
-        OpenBlock::Heading { level, spans } if !spans.is_empty() => {
-            doc.blocks.push(MarkdownBlock::Heading { level, spans });
+fn flush_open_into(
+    doc: &mut MarkdownDoc,
+    quote_blocks: &mut Vec<MarkdownBlock>,
+    quote_depth: u32,
+    open: &mut Option<OpenBlock>,
+) {
+    if let Some(block) = open.take() {
+        let converted = match block {
+            OpenBlock::Heading { level, spans } if !spans.is_empty() => {
+                Some(MarkdownBlock::Heading { level, spans })
+            }
+            OpenBlock::Paragraph(spans) if !spans.is_empty() => {
+                Some(MarkdownBlock::Paragraph(spans))
+            }
+            OpenBlock::ListItem { marker, spans } => {
+                Some(MarkdownBlock::ListItem { marker, spans })
+            }
+            OpenBlock::Heading { .. } | OpenBlock::Paragraph(_) => None,
+        };
+        if let Some(block) = converted {
+            push_finished_block(doc, quote_blocks, quote_depth, block);
         }
-        OpenBlock::Paragraph(spans) if !spans.is_empty() => {
-            doc.blocks.push(MarkdownBlock::Paragraph(spans));
-        }
-        OpenBlock::ListItem { marker, spans } => {
-            doc.blocks.push(MarkdownBlock::ListItem { marker, spans });
-        }
-        OpenBlock::Heading { .. } | OpenBlock::Paragraph(_) => {}
     }
 }
 
@@ -502,5 +822,190 @@ mod tests {
     #[test]
     fn empty_markdown_produces_no_blocks() {
         assert_eq!(parse_markdown("").blocks, Vec::new());
+    }
+
+    #[test]
+    #[expect(clippy::panic, reason = "test asserts the parsed table block variant")]
+    fn parses_gfm_tables_with_headers_and_rows() {
+        let doc = parse_markdown(
+            "| Case | Before | After |\n| --- | --- | --- |\n| Close tab | Lost | **Next** |\n| Last tab | Lost | `New` |\n",
+        );
+        assert_eq!(doc.blocks.len(), 1);
+        let MarkdownBlock::Table { headers, rows } = &doc.blocks[0] else {
+            panic!("table expected, got {:?}", doc.blocks[0]);
+        };
+        assert_eq!(
+            headers.iter().map(|c| text(c)).collect::<Vec<_>>(),
+            ["Case", "Before", "After"]
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(text(&rows[0][0]), "Close tab");
+        assert!(rows[0][2].iter().any(|s| s.bold && s.text == "Next"));
+        assert!(rows[1][2].iter().any(|s| s.code && s.text == "New"));
+    }
+
+    #[test]
+    #[expect(clippy::panic, reason = "test asserts the parsed blockquote variant")]
+    fn parses_blockquotes_with_inner_blocks() {
+        let doc = parse_markdown("> First line.\n> Second **bold** line.\n");
+        assert_eq!(doc.blocks.len(), 1);
+        let MarkdownBlock::BlockQuote(inner) = &doc.blocks[0] else {
+            panic!("blockquote expected");
+        };
+        assert_eq!(inner.len(), 1);
+        let MarkdownBlock::Paragraph(spans) = &inner[0] else {
+            panic!("paragraph inside blockquote expected");
+        };
+        assert_eq!(text(spans), "First line. Second bold line.");
+        assert!(spans.iter().any(|s| s.bold && s.text == "bold"));
+    }
+
+    #[test]
+    fn web_url_allowlist_accepts_only_safe_schemes_without_control_chars() {
+        use super::is_allowed_web_url;
+        for allowed in [
+            "https://example.com",
+            "http://example.com/path?a=1#b",
+            "HTTPS://EXAMPLE.COM",
+            "mailto:user@example.com",
+        ] {
+            assert!(is_allowed_web_url(allowed), "should allow {allowed:?}");
+        }
+        for rejected in [
+            "",
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "custom+scheme://host",
+            "https://example.com\nfoo",
+            "https://example.com\tbar",
+            "https://example.com\0",
+            " https://example.com",
+            "http://",
+            "https://",
+            "mailto:",
+            "ftp://example.com",
+        ] {
+            assert!(!is_allowed_web_url(rejected), "should reject {rejected:?}");
+        }
+    }
+
+    #[test]
+    fn file_ref_parser_accepts_paths_with_lines_and_rejects_flags_and_schemes() {
+        use super::{FileRef, parse_file_ref};
+        assert_eq!(
+            parse_file_ref("tab_bar.rs:142"),
+            Some(FileRef {
+                path: "tab_bar.rs".into(),
+                line: Some(142),
+            })
+        );
+        assert_eq!(
+            parse_file_ref("crates/zaino/src/editor.rs:42"),
+            Some(FileRef {
+                path: "crates/zaino/src/editor.rs".into(),
+                line: Some(42),
+            })
+        );
+        assert_eq!(
+            parse_file_ref("/repo/src/main.rs"),
+            Some(FileRef {
+                path: "/repo/src/main.rs".into(),
+                line: None,
+            })
+        );
+        for rejected in [
+            "-flag.rs",
+            "--install-extension",
+            "-flag.rs:10",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "../escape.rs:1",
+            "src/../escape.rs",
+            "src/a\nb.rs",
+            "plainword",
+            "",
+        ] {
+            assert!(
+                parse_file_ref(rejected).is_none(),
+                "should reject {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic,
+        reason = "test asserts the parsed paragraph block variant"
+    )]
+    fn message_markdown_turns_safe_images_into_web_links_and_blocks_unsafe_links() {
+        use super::parse_message_markdown;
+        let doc = parse_message_markdown(
+            "See ![diagram](https://example.com/a.png), ![bad](javascript:alert(1)), [js](javascript:alert(1)), [f](file:///etc/passwd), [d](data:text/html,hi), and [ctrl](https://example.com/a\tb).",
+        );
+        let MarkdownBlock::Paragraph(spans) = &doc.blocks[0] else {
+            panic!("paragraph expected");
+        };
+        assert!(spans.iter().any(|s| {
+            s.text == "diagram" && s.link.as_deref() == Some("https://example.com/a.png")
+        }));
+        for label in ["bad", "js", "f", "d", "ctrl"] {
+            assert!(
+                spans
+                    .iter()
+                    .filter(|s| s
+                        .text
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|w| w == label))
+                    .all(|s| s.link.is_none() && s.file_link.is_none()),
+                "{label} must not be clickable"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic,
+        reason = "test asserts the parsed paragraph block variant"
+    )]
+    fn message_markdown_linkifies_bare_file_references_and_explicit_file_links() {
+        use super::{FileRef, parse_message_markdown};
+        let doc = parse_message_markdown(
+            "Fixed in tab_bar.rs:142 and [editor](crates/zaino/src/editor.rs:42); ignore -flag.rs:10.",
+        );
+        let MarkdownBlock::Paragraph(spans) = &doc.blocks[0] else {
+            panic!("paragraph expected");
+        };
+        assert!(spans.iter().any(|s| {
+            s.text == "tab_bar.rs:142"
+                && s.code
+                && s.file_link
+                    == Some(FileRef {
+                        path: "tab_bar.rs".into(),
+                        line: Some(142),
+                    })
+        }));
+        assert!(spans.iter().any(|s| {
+            s.text == "editor"
+                && s.file_link
+                    == Some(FileRef {
+                        path: "crates/zaino/src/editor.rs".into(),
+                        line: Some(42),
+                    })
+        }));
+        assert!(
+            spans
+                .iter()
+                .filter(|s| s.text.contains("-flag.rs"))
+                .all(|s| s.file_link.is_none())
+        );
+    }
+
+    #[test]
+    fn html_inside_table_and_blockquote_stays_plain_text() {
+        let doc = parse_markdown("> <img src=x onerror=1>\n\n| A |\n| - |\n| <b>x</b> |\n");
+        assert!(doc.blocks[0].plain_text().contains("<img src=x onerror=1>"));
+        assert!(doc.blocks[1].plain_text().contains("<b>x</b>"));
     }
 }

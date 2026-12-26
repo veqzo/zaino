@@ -14,6 +14,7 @@ use zaino_protocol::{
     SessionSubscribeParams, permission_text,
 };
 
+pub(super) mod agent_markdown;
 mod composer;
 pub(super) mod island;
 mod motion;
@@ -875,17 +876,8 @@ impl ZainoShell {
                     .text_color(colors::TEXT_2.to_hsla())
                     .child(render.text(0, Part::new(text.clone()))),
             ),
-            Content::Agent(text) => {
-                #[cfg(all(test, debug_assertions))]
-                crate::ui::redraw_budget::MESSAGE_BYTES
-                    .with(|bytes| bytes.set(bytes.get() + text.len()));
-                let line = timeline::agent_line(text);
-                div().child(
-                    marked("agent", seq)
-                        .line_height(gpui::relative(1.6))
-                        .when(line.is_empty(), |row| row.h(unit(13.0 * 1.6)))
-                        .child(render.text(0, Part::new(line.to_owned()))),
-                )
+            Content::AgentBlock(block_row) => {
+                self.render_agent_block(id, seq, block_row, shell, &render)
             }
             Content::Permission(permission) => {
                 self.render_permission(id, index, seq, permission, shell, &mut render)
@@ -902,20 +894,18 @@ impl ZainoShell {
                 self.work_group_row(ctx, seq, group, &timeline.opened_work, &mut render)
             }
         };
-        let is_work = matches!(&row.content, Content::WorkGroup(_));
+        let gap = match &row.content {
+            Content::WorkGroup(_) => 4.0,
+            Content::AgentBlock(_) => 8.0,
+            _ => 14.0,
+        };
         div()
             .id(("timeline-row", index))
             .relative()
             .top(unit(8.0 * (1.0 - rise)))
             .opacity(rise)
             .w_full()
-            .when(
-                !matches!(&row.content, Content::Agent(text) if text.ends_with('\n')),
-                |row| {
-                    let gap = if is_work { 4.0 } else { 14.0 };
-                    row.pb(unit(gap))
-                },
-            )
+            .pb(unit(gap))
             .text_size(unit(13.0))
             .line_height(gpui::relative(1.5))
             .text_color(colors::TEXT_BODY.to_hsla())

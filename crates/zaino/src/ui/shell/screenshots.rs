@@ -46,6 +46,8 @@ fn capture_client_views() -> anyhow::Result<()> {
     let diff_client = client.clone();
     let (session, subagents) = runtime.block_on(demo::populate(&client))?;
     let (work_closed, work_folded) = runtime.block_on(work_lines::populate_work_lines(&client))?;
+    let (md_full, md_streaming) =
+        runtime.block_on(agent_markdown::populate_agent_markdown(&client))?;
     client.set_suggestions(zaino_protocol::DirectoriesSuggestResult {
         directories: vec![zaino_protocol::SuggestedDirectory {
             path: "/work/zaino".into(),
@@ -671,6 +673,18 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.settings_page
             .update(cx, |page, cx| page.set_ui_scale(UiScale::Largest, cx));
     })?;
+    shot("441-agent-markdown", &|s, _, cx| {
+        s.settings_page
+            .update(cx, |page, cx| page.set_ui_scale(UiScale::Normal, cx));
+        s.change_workspace_tabs(cx, |m| m.open_session(&md_full, false));
+    })?;
+    shot("441-agent-streaming", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&md_streaming, false));
+    })?;
+    shot("441-skill-preview", &|s, w, cx| {
+        s.activate_sidebar(SidebarItem::AgentConfig, w, cx);
+        s.set_agent_config_mode(AgentConfigMode::Files, cx);
+    })?;
     shot("05-island-collapsed", &|s, _, cx| {
         s.settings_page
             .update(cx, |page, cx| page.set_ui_scale(UiScale::Normal, cx));
@@ -792,4 +806,5 @@ fn capture_client_views() -> anyhow::Result<()> {
     Ok(())
 }
 
+mod agent_markdown;
 mod work_lines;

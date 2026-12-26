@@ -26,12 +26,8 @@ mod views;
 mod work_lines;
 mod work_rows;
 
-use self::motion::{
-    ColorTransition, PERMISSION_BORDER_DURATION, PERMISSION_BUTTONS_DURATION, PLAN_COLOR_DURATION,
-};
-use self::timeline::{
-    Content, Permission, PermissionStatus, PreparedEvent, ResultKind, StepStatus, Timeline,
-};
+use self::motion::{ColorTransition, PERMISSION_BORDER_DURATION, PERMISSION_BUTTONS_DURATION};
+use self::timeline::{Content, Permission, PermissionStatus, PreparedEvent, ResultKind, Timeline};
 use super::{Tab, ZainoShell};
 use crate::theme::{ColorToken, colors, layout, unit};
 use crate::ui::KeyboardControl as _;
@@ -882,7 +878,6 @@ impl ZainoShell {
             Content::Permission(permission) => {
                 self.render_permission(id, index, seq, permission, shell, &mut render)
             }
-            Content::Plan(plan) => Self::plan_row(plan, seq, &mut render),
             Content::WorkGroup(group) => {
                 let timeline = &self.workspace_shell.sessions.timelines[id];
                 let ctx = work_rows::WorkRowContext {
@@ -1172,29 +1167,6 @@ fn marked(label: &'static str, seq: u64) -> gpui::Stateful<Div> {
     div()
         .id((label, seq))
         .debug_selector(move || format!("session-{label}-{seq}"))
-}
-
-fn step_bar_color(status: StepStatus) -> ColorToken {
-    match status {
-        StepStatus::Done => colors::SUCCESS,
-        StepStatus::Current => colors::ACCENT,
-        StepStatus::Pending => colors::TRACK_TICK,
-    }
-}
-
-fn step_dot_color(status: StepStatus) -> ColorToken {
-    match status {
-        StepStatus::Done => colors::SUCCESS,
-        StepStatus::Current => colors::ACCENT,
-        StepStatus::Pending => colors::PLAN_DOT_PENDING,
-    }
-}
-
-fn step_text_color(status: StepStatus) -> ColorToken {
-    match status {
-        StepStatus::Done => colors::TEXT_MUTED,
-        StepStatus::Current | StepStatus::Pending => colors::TEXT_BODY,
-    }
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

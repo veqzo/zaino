@@ -92,6 +92,11 @@ impl ProgressView {
             Self::State(_) => None,
         }
     }
+
+    /// Returns `true` when the Session has a Step or plan.
+    pub(crate) fn has_step(&self) -> bool {
+        matches!(self, Self::Step(_))
+    }
 }
 
 impl StepView {
@@ -276,6 +281,8 @@ pub(crate) struct SessionProgressView {
     pub(crate) ticket: TicketPartView,
     /// Step part or Session state fallback.
     pub(crate) step: ProgressView,
+    /// True when the Session has a Ticket binding or a Step (`DESIGN.md` §16.3).
+    pub(crate) shows_pill: bool,
 }
 
 impl SessionProgressView {
@@ -287,14 +294,24 @@ impl SessionProgressView {
         now_ms: u64,
         show_github_tickets: bool,
     ) -> Self {
+        let has_binding = progress
+            .and_then(|progress| progress.binding.as_ref())
+            .is_some();
+        let step = ProgressView::from_session(progress, state);
         Self {
             ticket: TicketPartView::from_session(
                 progress.filter(|_| show_github_tickets),
                 session_title,
                 now_ms,
             ),
-            step: ProgressView::from_session(progress, state),
+            shows_pill: has_binding || step.has_step(),
+            step,
         }
+    }
+
+    /// Returns `true` when the composer pill has content to show (`DESIGN.md` §16.3).
+    pub(crate) fn shows_pill(&self) -> bool {
+        self.shows_pill
     }
 }
 
@@ -321,9 +338,47 @@ impl SpecDetailsView {
     }
 }
 
-/// Ticket details popover rows (`DESIGN.md` §16.4).
+/// One entry in the full plan shown at the top of Ticket details (`DESIGN.md` §16.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TicketDetailsView {
+pub(crate) struct PlanEntryView {
+    /// Harness-supplied entry text.
+    pub(crate) text: String,
+    /// Progress of this entry.
+    pub(crate) status: StepStatus,
+}
+
+/// Full plan at the top of Ticket details (`DESIGN.md` §16.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlanDetailsView {
+    /// One-based position of the current Step.
+    pub(crate) position: usize,
+    /// Number of entries in the plan.
+    pub(crate) count: usize,
+    /// All plan entries in Harness order.
+    pub(crate) entries: Vec<PlanEntryView>,
+}
+
+impl PlanDetailsView {
+    fn from_progress(progress: Option<&SessionProgress>) -> Option<Self> {
+        let step = progress?.step.as_ref()?;
+        Some(Self {
+            position: step.position,
+            count: step.count,
+            entries: step
+                .entries
+                .iter()
+                .map(|entry| PlanEntryView {
+                    text: zaino_protocol::progress_text(&entry.text),
+                    status: entry.status,
+                })
+                .collect(),
+        })
+    }
+}
+
+/// Ticket rows of Ticket details (`DESIGN.md` §16.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TicketDetails {
     /// Bound issue number.
     pub(crate) number: u64,
     /// Header: `#42 Ticket title`, `#42`, or `#42 · Ticket unavailable`.
@@ -336,8 +391,6 @@ pub(crate) struct TicketDetailsView {
     pub(crate) state: Option<&'static str>,
     /// Human label for the binding source.
     pub(crate) bound_by: &'static str,
-    /// Step row text: `N/M · Step text` or `no plan · Session state`.
-    pub(crate) step: String,
     /// Relative time of the last successful Ticket read.
     pub(crate) last_updated: String,
     /// Failure reason shown with the stale mark or error.
@@ -348,13 +401,8 @@ pub(crate) struct TicketDetailsView {
     pub(crate) ticket_url: Option<String>,
 }
 
-impl TicketDetailsView {
-    /// Builds the Ticket details rows, or `None` when the Session has no binding.
-    pub(crate) fn from_session(
-        progress: Option<&SessionProgress>,
-        state: SessionStateKind,
-        now_ms: u64,
-    ) -> Option<Self> {
+impl TicketDetails {
+    fn from_progress(progress: Option<&SessionProgress>, now_ms: u64) -> Option<Self> {
         let progress = progress?;
         let binding = progress.binding.as_ref()?;
         let snapshot = &progress.github;
@@ -389,17 +437,6 @@ impl TicketDetailsView {
             TicketState::Open => "open",
             TicketState::Closed => "closed",
         });
-        let step = match ProgressView::from_session(Some(progress), state) {
-            ProgressView::Step(step) => {
-                format!(
-                    "{}/{} · {}",
-                    step.position,
-                    step.count,
-                    zaino_protocol::progress_text(&step.text)
-                )
-            }
-            ProgressView::State(session_state) => format!("no plan · {}", session_state.label),
-        };
         let failure_reason = snapshot
             .error_reason
             .map(|error| failure_reason_text(error).to_owned())
@@ -411,7 +448,6 @@ impl TicketDetailsView {
             spec,
             state: state_label,
             bound_by: binding_source_label(binding.source),
-            step,
             last_updated: last_updated_text(snapshot.last_updated_ms, now_ms),
             failure_reason,
             recovery_step: snapshot
@@ -419,6 +455,32 @@ impl TicketDetailsView {
                 .and_then(|error| recovery_step_text(error).map(str::to_owned)),
             ticket_url: ticket_url(binding),
         })
+    }
+}
+
+/// Ticket details popover content (`DESIGN.md` §16.3, §16.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TicketDetailsView {
+    /// Full plan shown at the top, when the Session has a Step.
+    pub(crate) plan: Option<PlanDetailsView>,
+    /// Ticket rows, when the Session has a binding and GitHub Tickets are shown.
+    pub(crate) ticket: Option<TicketDetails>,
+}
+
+impl TicketDetailsView {
+    /// Builds the popover content, or `None` without a plan or a Ticket.
+    pub(crate) fn from_session(
+        progress: Option<&SessionProgress>,
+        now_ms: u64,
+        show_github_tickets: bool,
+    ) -> Option<Self> {
+        let plan = PlanDetailsView::from_progress(progress);
+        let ticket = if show_github_tickets {
+            TicketDetails::from_progress(progress, now_ms)
+        } else {
+            None
+        };
+        (plan.is_some() || ticket.is_some()).then_some(Self { plan, ticket })
     }
 }
 
@@ -630,10 +692,11 @@ mod tests {
     };
 
     use super::{
-        MAX_PLAN_SEGMENTS, PlanSegments, ProgressView, SPEC_TITLE_FLEX_SHRINK, STALE_DOT_SIZE,
-        STEP_TEXT_FADE, STEP_TEXT_FLEX_SHRINK, SessionProgressView, SessionStateView,
-        SpecDetailsView, StepTextFade, TICKET_TITLE_FLEX_SHRINK, TicketDetailsView, TicketPartView,
-        relative_time, sidebar_activity_age, ticket_url,
+        MAX_PLAN_SEGMENTS, PlanDetailsView, PlanEntryView, PlanSegments, ProgressView,
+        SPEC_TITLE_FLEX_SHRINK, STALE_DOT_SIZE, STEP_TEXT_FADE, STEP_TEXT_FLEX_SHRINK,
+        SessionProgressView, SessionStateView, SpecDetailsView, StepTextFade,
+        TICKET_TITLE_FLEX_SHRINK, TicketDetailsView, TicketPartView, relative_time,
+        sidebar_activity_age, ticket_url,
     };
     use crate::theme::colors;
 
@@ -1079,14 +1142,14 @@ mod tests {
             ],
         )
         .step;
-        let details =
-            TicketDetailsView::from_session(Some(&progress), SessionStateKind::Running, NOW_MS)
-                .expect("binding expected");
-        assert_eq!(details.number, 42);
-        assert_eq!(details.header, "#42 Add a GPUI test");
-        assert!(!details.unavailable);
+        let details = TicketDetailsView::from_session(Some(&progress), NOW_MS, true)
+            .expect("binding expected");
+        let ticket = details.ticket.as_ref().expect("ticket expected");
+        assert_eq!(ticket.number, 42);
+        assert_eq!(ticket.header, "#42 Add a GPUI test");
+        assert!(!ticket.unavailable);
         assert_eq!(
-            details.spec,
+            ticket.spec,
             Some(SpecDetailsView {
                 number: 28,
                 title: "Session Progress".to_owned(),
@@ -1095,18 +1158,42 @@ mod tests {
             })
         );
         assert_eq!(
-            details.spec.as_ref().map(SpecDetailsView::display_text),
+            ticket.spec.as_ref().map(SpecDetailsView::display_text),
             Some("#28 Session Progress · 3/7 done".to_owned())
         );
-        assert_eq!(details.state, Some("open"));
-        assert_eq!(details.bound_by, "branch");
-        assert_eq!(details.step, "3/4 · Add a GPUI test");
-        assert_eq!(details.last_updated, "14 min ago");
-        assert_eq!(details.failure_reason, None);
-        assert_eq!(details.recovery_step, None);
+        assert_eq!(ticket.state, Some("open"));
+        assert_eq!(ticket.bound_by, "branch");
+        assert_eq!(ticket.last_updated, "14 min ago");
+        assert_eq!(ticket.failure_reason, None);
+        assert_eq!(ticket.recovery_step, None);
         assert_eq!(
-            details.ticket_url.as_deref(),
+            ticket.ticket_url.as_deref(),
             Some("https://github.com/octo/project/issues/42")
+        );
+        assert_eq!(
+            details.plan,
+            Some(PlanDetailsView {
+                position: 3,
+                count: 4,
+                entries: vec![
+                    PlanEntryView {
+                        text: "Read spec".to_owned(),
+                        status: StepStatus::Done,
+                    },
+                    PlanEntryView {
+                        text: "Write tests".to_owned(),
+                        status: StepStatus::Done,
+                    },
+                    PlanEntryView {
+                        text: "Add a GPUI test".to_owned(),
+                        status: StepStatus::Current,
+                    },
+                    PlanEntryView {
+                        text: "Commit".to_owned(),
+                        status: StepStatus::Rest,
+                    },
+                ],
+            })
         );
     }
 
@@ -1165,12 +1252,12 @@ mod tests {
             total: 7,
         });
         let progress = bound_progress(28, ticket);
-        let details =
-            TicketDetailsView::from_session(Some(&progress), SessionStateKind::Idle, NOW_MS)
-                .expect("binding expected");
-        assert_eq!(details.header, "#28 Session Progress");
+        let details = TicketDetailsView::from_session(Some(&progress), NOW_MS, true)
+            .expect("binding expected");
+        let ticket = details.ticket.as_ref().expect("ticket expected");
+        assert_eq!(ticket.header, "#28 Session Progress");
         assert_eq!(
-            details.spec,
+            ticket.spec,
             Some(SpecDetailsView {
                 number: 28,
                 title: "Session Progress".to_owned(),
@@ -1178,8 +1265,8 @@ mod tests {
                 total: 7,
             })
         );
-        assert_eq!(details.state, Some("closed"));
-        assert_eq!(details.step, "no plan · Idle");
+        assert_eq!(ticket.state, Some("closed"));
+        assert_eq!(details.plan, None);
     }
 
     #[test]
@@ -1192,22 +1279,19 @@ mod tests {
             },
             ..SessionProgress::default()
         };
-        let details =
-            TicketDetailsView::from_session(Some(&progress), SessionStateKind::Idle, NOW_MS)
-                .expect("binding expected");
-        assert_eq!(details.header, "#42 · Ticket unavailable");
-        assert!(details.unavailable);
-        assert_eq!(details.spec, None);
-        assert_eq!(details.state, None);
+        let details = TicketDetailsView::from_session(Some(&progress), NOW_MS, true)
+            .expect("binding expected");
+        let ticket = details.ticket.as_ref().expect("ticket expected");
+        assert_eq!(ticket.header, "#42 · Ticket unavailable");
+        assert!(ticket.unavailable);
+        assert_eq!(ticket.spec, None);
+        assert_eq!(ticket.state, None);
+        assert_eq!(ticket.failure_reason, Some("Ticket unavailable".to_owned()));
         assert_eq!(
-            details.failure_reason,
-            Some("Ticket unavailable".to_owned())
-        );
-        assert_eq!(
-            details.recovery_step,
+            ticket.recovery_step,
             Some("Check the Ticket link and your access.".to_owned())
         );
-        assert_eq!(details.last_updated, "never");
+        assert_eq!(ticket.last_updated, "never");
     }
 
     #[test]
@@ -1231,11 +1315,11 @@ mod tests {
                 },
                 ..SessionProgress::default()
             };
-            let details =
-                TicketDetailsView::from_session(Some(&progress), SessionStateKind::Idle, NOW_MS)
-                    .expect("binding expected");
-            assert_eq!(details.bound_by, label);
-            assert_eq!(details.state, Some("open"));
+            let details = TicketDetailsView::from_session(Some(&progress), NOW_MS, true)
+                .expect("binding expected");
+            let ticket = details.ticket.as_ref().expect("ticket expected");
+            assert_eq!(ticket.bound_by, label);
+            assert_eq!(ticket.state, Some("open"));
         }
     }
 
@@ -1257,22 +1341,63 @@ mod tests {
                 },
                 ..SessionProgress::default()
             };
-            let details =
-                TicketDetailsView::from_session(Some(&progress), SessionStateKind::Idle, NOW_MS)
-                    .expect("binding expected");
-            assert!(details.failure_reason.is_some());
-            assert_eq!(details.recovery_step.as_deref(), Some(recovery));
-            assert_eq!(details.last_updated, "14 min ago");
+            let details = TicketDetailsView::from_session(Some(&progress), NOW_MS, true)
+                .expect("binding expected");
+            let ticket = details.ticket.as_ref().expect("ticket expected");
+            assert!(ticket.failure_reason.is_some());
+            assert_eq!(ticket.recovery_step.as_deref(), Some(recovery));
+            assert_eq!(ticket.last_updated, "14 min ago");
         }
     }
 
     #[test]
-    fn ticket_details_require_a_binding() {
-        let progress = step(1, vec![entry("Read spec", StepStatus::Current)]);
-        assert!(TicketDetailsView::from_session(None, SessionStateKind::Idle, NOW_MS).is_none());
-        assert!(
-            TicketDetailsView::from_session(Some(&progress), SessionStateKind::Running, NOW_MS)
-                .is_none()
+    fn ticket_details_show_a_plan_without_a_ticket_and_hide_tickets_when_github_is_off() {
+        let progress = step(
+            2,
+            vec![
+                entry("Read spec", StepStatus::Done),
+                entry("Add a GPUI test", StepStatus::Current),
+                entry("Commit", StepStatus::Rest),
+            ],
         );
+        let details =
+            TicketDetailsView::from_session(Some(&progress), NOW_MS, true).expect("plan expected");
+        assert_eq!(details.ticket, None);
+        assert_eq!(
+            details.plan,
+            Some(PlanDetailsView {
+                position: 2,
+                count: 3,
+                entries: vec![
+                    PlanEntryView {
+                        text: "Read spec".to_owned(),
+                        status: StepStatus::Done,
+                    },
+                    PlanEntryView {
+                        text: "Add a GPUI test".to_owned(),
+                        status: StepStatus::Current,
+                    },
+                    PlanEntryView {
+                        text: "Commit".to_owned(),
+                        status: StepStatus::Rest,
+                    },
+                ],
+            })
+        );
+        assert!(TicketDetailsView::from_session(None, NOW_MS, true).is_none());
+
+        let bound = bound_progress(42, ticket_data("Add a GPUI test", TicketState::Open));
+        let without_plan = TicketDetailsView::from_session(Some(&bound), NOW_MS, true);
+        assert!(without_plan.is_some_and(|details| details.plan.is_none()));
+        assert!(
+            TicketDetailsView::from_session(Some(&bound), NOW_MS, false).is_none(),
+            "GitHub off hides the Ticket rows"
+        );
+        let mut bound_plan = bound;
+        bound_plan.step = progress.step;
+        let plan_only =
+            TicketDetailsView::from_session(Some(&bound_plan), NOW_MS, false).expect("plan only");
+        assert_eq!(plan_only.ticket, None);
+        assert!(plan_only.plan.is_some());
     }
 }

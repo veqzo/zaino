@@ -98,16 +98,33 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
         (
             3,
             200,
-            SessionEventKind::AgentUpdate {
-                update: serde_json::json!({
-                    "sessionUpdate": "plan_update",
-                    "plan": {"type": "items", "planId": "plan", "entries": [
-                        {"content": "Inspect close_tab and focus wiring", "status": "completed"},
-                        {"content": "Restore focus to the adjacent tab", "status": "completed"},
-                        {"content": "Add a GPUI test", "status": "in_progress"},
-                        {"content": "Run UI tests and verify", "status": "pending"}
-                    ]},
-                }),
+            SessionEventKind::ProgressChanged {
+                progress: zaino_protocol::SessionProgress {
+                    step: Some(zaino_protocol::SessionStep {
+                        position: 3,
+                        count: 4,
+                        text: "Add a GPUI test".into(),
+                        entries: vec![
+                            zaino_protocol::StepEntry {
+                                text: "Inspect close_tab and focus wiring".into(),
+                                status: zaino_protocol::StepStatus::Done,
+                            },
+                            zaino_protocol::StepEntry {
+                                text: "Restore focus to the adjacent tab".into(),
+                                status: zaino_protocol::StepStatus::Done,
+                            },
+                            zaino_protocol::StepEntry {
+                                text: "Add a GPUI test".into(),
+                                status: zaino_protocol::StepStatus::Current,
+                            },
+                            zaino_protocol::StepEntry {
+                                text: "Run UI tests and verify".into(),
+                                status: zaino_protocol::StepStatus::Rest,
+                            },
+                        ],
+                    }),
+                    ..Default::default()
+                },
             },
         ),
         (

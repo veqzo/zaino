@@ -296,6 +296,30 @@ async fn a_selection_in_a_text_field_has_priority(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn a_plan_update_adds_no_row_and_messages_still_copy(app: &mut TestAppContext) {
+    let mut fixture = conversation(app).await.unwrap();
+    select_all_messages(&mut fixture);
+    fixture.emit(
+        5,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "plan_update",
+                "plan": {"type": "items", "planId": "plan", "entries": [
+                    {"content": "Review changes", "status": "in_progress"}
+                ]},
+            }),
+        },
+    );
+    fixture.view.run_until_parked_with_frame();
+    assert!(fixture.view.drawn_bounds("session-plan-5").is_none());
+    assert_eq!(copied(&mut fixture), ALL_MESSAGES);
+    let from = start_of(fixture.wait("session-user-1"));
+    let to = end_of(fixture.wait("session-agent-4"));
+    drag(&mut fixture, from, to);
+    assert_eq!(copied(&mut fixture), ALL_MESSAGES);
+}
+
+#[gpui::test]
 async fn the_selection_is_painted_in_the_accent_colour(app: &mut TestAppContext) {
     let mut fixture = conversation(app).await.unwrap();
     let accent = crate::theme::colors::SELECTION_BG.to_hsla();

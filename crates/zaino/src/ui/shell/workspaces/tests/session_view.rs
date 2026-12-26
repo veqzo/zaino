@@ -3880,12 +3880,12 @@ async fn history_joins_the_live_timeline_and_renders_acp_updates(app: &mut TestA
             error: None,
         },
     );
-    fixture.wait("session-plan-4");
     fixture.click("session-tool-5");
     fixture.wait("session-tool-output-5");
     fixture.wait("session-work-diff-5-0");
     fixture.wait("session-open-full-diff-5-0");
     fixture.wait("session-tool-6");
+    assert!(fixture.view.drawn_bounds("session-plan-4").is_none());
     fixture.wait("session-thinking");
     fixture.emit(
         8,
@@ -4754,7 +4754,6 @@ async fn timeline_motion_rises_live_messages_and_honors_reduce_motion(app: &mut 
             }),
         },
     );
-    fixture.wait("session-plan-5");
     fixture.emit(
         6,
         SessionEventKind::AgentUpdate {
@@ -4766,7 +4765,8 @@ async fn timeline_motion_rises_live_messages_and_honors_reduce_motion(app: &mut 
             }),
         },
     );
-    fixture.wait("session-plan-5");
+    fixture.view.run_until_parked_with_frame();
+    assert!(fixture.view.drawn_bounds("session-plan-5").is_none());
     assert!(!fixture.requests_frames());
 
     for (seq, id, title) in [(7, "sub-1", "Trace callers"), (8, "sub-2", "Check retries")] {
@@ -4887,7 +4887,7 @@ async fn tool_output_and_permission_buttons_animate_height(app: &mut TestAppCont
 }
 
 #[gpui::test]
-async fn plan_segments_and_subagent_deck_animate(app: &mut TestAppContext) {
+async fn plan_updates_add_no_row_and_subagent_deck_animates(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.activate();
     fixture.open_session();
@@ -4905,8 +4905,6 @@ async fn plan_segments_and_subagent_deck_animate(app: &mut TestAppContext) {
             }),
         },
     );
-    fixture.wait("session-plan-1");
-    assert!(!fixture.requests_frames(), "first plan does not animate");
     fixture.emit(
         2,
         SessionEventKind::AgentUpdate {
@@ -4920,12 +4918,9 @@ async fn plan_segments_and_subagent_deck_animate(app: &mut TestAppContext) {
             }),
         },
     );
-    fixture.wait("session-plan-1");
-    assert!(
-        fixture.requests_frames(),
-        "changing plan segments requests animation frames"
-    );
-    fixture.advance(450);
+    fixture.view.run_until_parked_with_frame();
+    assert!(fixture.view.drawn_bounds("session-plan-1").is_none());
+    assert!(fixture.view.drawn_bounds("session-plan-2").is_none());
     assert!(!fixture.requests_frames());
 
     for (seq, id, title) in [
@@ -5438,20 +5433,290 @@ async fn composer_shows_degraded_completion_notice_and_clears_offline(app: &mut 
 }
 
 #[gpui::test]
-async fn timeline_renders_keyed_main_plan(app: &mut TestAppContext) {
-    let mut fixture = Fixture::new(app).await.unwrap();
-    fixture.open_session();
-    fixture.emit(
+async fn timeline_has_no_plan_row_for_live_events_and_history(app: &mut TestAppContext) {
+    let plan_update = SessionEventKind::AgentUpdate {
+        update: serde_json::json!({
+            "sessionUpdate": "plan_update",
+            "plan": {"type": "items", "planId": "plan", "entries": [
+                {"content": "Review changes", "status": "in_progress"}
+            ]},
+        }),
+    };
+
+    let mut live = Fixture::new(app).await.unwrap();
+    live.open_session();
+    live.emit(
         1,
-        SessionEventKind::AgentUpdate {
-            update: serde_json::json!({
-                "sessionUpdate":"plan_update","plan":{"type":"items","planId":"plan","entries":[
-                    {"content":"Review changes","status":"in_progress"}
-                ]}
-            }),
+        SessionEventKind::PromptSubmitted {
+            text: "Check the plan".into(),
+            prompt_id: None,
         },
     );
-    fixture.wait("session-plan-1");
+    live.emit(2, plan_update.clone());
+    live.emit(
+        3,
+        SessionEventKind::AgentMessageChunk {
+            text: "Done".into(),
+        },
+    );
+    live.wait("session-agent-3");
+    assert!(live.view.drawn_bounds("session-plan-2").is_none());
+    assert!(live.view.drawn_bounds("session-plan-1").is_none());
+
+    let mut history = Fixture::new(app).await.unwrap();
+    for (seq, event) in [
+        (
+            1,
+            SessionEventKind::PromptSubmitted {
+                text: "Check history".into(),
+                prompt_id: None,
+            },
+        ),
+        (2, plan_update),
+        (
+            3,
+            SessionEventKind::AgentMessageChunk {
+                text: "Replayed".into(),
+            },
+        ),
+    ] {
+        history.client.record_session_event(SessionEventEnvelope {
+            session_id: history.session_id.clone(),
+            seq,
+            timestamp_ms: 0,
+            event,
+        });
+    }
+    history.open_session();
+    history.wait("session-user-1");
+    history.wait("session-agent-3");
+    assert!(history.view.drawn_bounds("session-plan-2").is_none());
+}
+
+#[gpui::test]
+async fn ticket_popover_shows_the_plan_and_updates_while_open(app: &mut TestAppContext) {
+    use zaino_protocol::StepStatus;
+
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let now = crate::model::progress::now_epoch_ms();
+    let first = progress_step(
+        2,
+        &[
+            ("Read spec", StepStatus::Done),
+            ("Add a GPUI test", StepStatus::Current),
+            ("Run checks", StepStatus::Rest),
+            ("Commit", StepStatus::Rest),
+        ],
+    );
+    fixture.set_progress(
+        1,
+        ticket_progress(
+            42,
+            Some(mock_ticket("Add a GPUI test", TicketState::Open)),
+            None,
+            false,
+            Some(now),
+            first.step,
+        ),
+    );
+    fixture.open_session();
+    fixture.wait("session-progress-pill");
+    fixture.click("session-progress-pill");
+    fixture.wait("ticket-details");
+    fixture.wait("ticket-details-plan");
+    fixture.wait("ticket-details-plan-position-2-4");
+    fixture.wait("ticket-details-plan-bar");
+    for segment in [
+        "ticket-details-plan-segment-0-done",
+        "ticket-details-plan-segment-1-current",
+        "ticket-details-plan-segment-2-rest",
+        "ticket-details-plan-segment-3-rest",
+    ] {
+        fixture.wait(segment);
+    }
+    for step in [
+        "ticket-details-plan-step-0-done-Read spec",
+        "ticket-details-plan-step-1-current-Add a GPUI test",
+        "ticket-details-plan-step-2-rest-Run checks",
+        "ticket-details-plan-step-3-rest-Commit",
+    ] {
+        fixture.wait(step);
+    }
+
+    let second = progress_step(
+        3,
+        &[
+            ("Read spec", StepStatus::Done),
+            ("Add a GPUI test", StepStatus::Done),
+            ("Ship it", StepStatus::Current),
+            ("Commit", StepStatus::Rest),
+        ],
+    );
+    fixture.set_progress(
+        2,
+        ticket_progress(
+            42,
+            Some(mock_ticket("Add a GPUI test", TicketState::Open)),
+            None,
+            false,
+            Some(now),
+            second.step,
+        ),
+    );
+    fixture.wait("ticket-details-plan-position-3-4");
+    fixture.wait("ticket-details-plan-segment-1-done");
+    fixture.wait("ticket-details-plan-segment-2-current");
+    fixture.wait("ticket-details-plan-step-2-current-Ship it");
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("ticket-details-plan-step-1-current-Add a GPUI test")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+async fn composer_pill_needs_a_ticket_or_a_plan_and_a_plan_alone_opens_the_popover(
+    app: &mut TestAppContext,
+) {
+    use zaino_protocol::StepStatus;
+
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    assert!(
+        fixture.view.drawn_bounds("session-progress-pill").is_none(),
+        "no pill without a Ticket and without a plan"
+    );
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("session-progress-state-Idle")
+            .is_none()
+    );
+
+    let step = progress_step(
+        2,
+        &[
+            ("Read spec", StepStatus::Done),
+            ("Build the pill", StepStatus::Current),
+            ("Commit", StepStatus::Rest),
+        ],
+    );
+    fixture.set_progress(1, step);
+    fixture.wait("session-progress-pill");
+    fixture.wait("session-progress-position-2-3");
+    fixture.wait("session-progress-step-Build the pill");
+    fixture.click("session-progress-pill");
+    fixture.wait("ticket-details");
+    fixture.wait("ticket-details-plan-position-2-3");
+    fixture.wait("ticket-details-plan-step-1-current-Build the pill");
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("ticket-details-bound-by")
+            .is_none(),
+        "no Ticket rows without a binding"
+    );
+    fixture.view.simulate_keystrokes("escape");
+    fixture.view.run_until_parked_with_frame();
+    assert!(fixture.view.drawn_bounds("ticket-details").is_none());
+
+    fixture.click("session-progress-pill");
+    fixture.wait("ticket-details");
+    fixture.view.simulate_keystrokes("enter");
+    fixture.wait("ticket-pin-input");
+}
+
+#[gpui::test]
+async fn long_plan_scrolls_inside_the_popover_and_it_dismisses_inside_the_window(
+    app: &mut TestAppContext,
+) {
+    use zaino_protocol::StepStatus;
+
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture
+        .view
+        .simulate_resize(gpui::size(px(1024.0), px(700.0)));
+    fixture.view.run_until_parked_with_frame();
+    let labels: Vec<String> = (0..30).map(|index| format!("Step {index}")).collect();
+    let entries: Vec<(&str, StepStatus)> = labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| {
+            let status = match index {
+                0 => StepStatus::Done,
+                1 => StepStatus::Current,
+                _ => StepStatus::Rest,
+            };
+            (label.as_str(), status)
+        })
+        .collect();
+    let step = progress_step(2, &entries);
+    fixture.set_progress(
+        1,
+        ticket_progress(
+            42,
+            Some(mock_ticket("Long plan", TicketState::Open)),
+            None,
+            false,
+            Some(crate::model::progress::now_epoch_ms()),
+            step.step,
+        ),
+    );
+    fixture.open_session();
+    fixture.wait("session-progress-pill");
+    fixture.click("session-progress-pill");
+    let details = fixture.wait("ticket-details");
+    assert!(details.left() >= px(0.0), "{details:?}");
+    assert!(details.top() >= px(0.0), "{details:?}");
+    assert!(details.right() <= px(1024.0), "{details:?}");
+    assert!(details.bottom() <= px(700.0), "{details:?}");
+    let first_before = fixture.wait("ticket-details-plan-step-0-done-Step 0");
+
+    let list = fixture.wait("ticket-details-plan-steps");
+    let last_selector = "ticket-details-plan-step-29-rest-Step 29";
+    let last_before = fixture.wait(last_selector);
+    assert!(
+        last_before.top() >= list.bottom(),
+        "the last Step starts below the visible list: {last_before:?} not below {list:?}"
+    );
+    fixture.view.simulate_event(gpui::ScrollEvent {
+        position: list.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-1200.0))),
+        ..Default::default()
+    });
+    fixture.view.run_until_parked_with_frame();
+    let last_after = fixture.wait(last_selector);
+    let list = fixture.wait("ticket-details-plan-steps");
+    assert!(
+        last_after.top() >= list.top() && last_after.bottom() <= list.bottom(),
+        "the last Step scrolls into the list: {last_after:?} not in {list:?}"
+    );
+    assert!(
+        fixture.wait("ticket-details-plan-step-0-done-Step 0").top() < first_before.top(),
+        "the step list moved up"
+    );
+    let details = fixture.wait("ticket-details");
+    assert!(
+        details.bottom() <= px(700.0),
+        "scrolling keeps the popover inside the window: {details:?}"
+    );
+
+    fixture.view.simulate_keystrokes("escape");
+    fixture.view.run_until_parked_with_frame();
+    assert!(fixture.view.drawn_bounds("ticket-details").is_none());
+
+    fixture.click("session-progress-pill");
+    fixture.wait("ticket-details");
+    fixture
+        .view
+        .simulate_click(gpui::point(px(4.0), px(4.0)), Modifiers::default());
+    fixture.view.run_until_parked_with_frame();
+    assert!(
+        fixture.view.drawn_bounds("ticket-details").is_none(),
+        "an outside click closes the popover"
+    );
 }
 
 fn progress_step(
@@ -5487,8 +5752,8 @@ async fn composer_pill_renders_step_from_view_model_and_updates_on_progress_chan
 
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
-    fixture.wait("session-progress-pill");
-    fixture.wait("session-progress-state-Idle");
+    fixture.wait("session-composer");
+    assert!(fixture.view.drawn_bounds("session-progress-pill").is_none());
     fixture.emit(
         1,
         SessionEventKind::ProgressChanged {
@@ -5546,7 +5811,6 @@ async fn composer_pill_renders_one_bar_for_long_plan(app: &mut TestAppContext) {
 
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
-    fixture.wait("session-progress-pill");
     let entries: Vec<(String, StepStatus)> = (0..13)
         .map(|index| {
             let status = match index {
@@ -5582,7 +5846,7 @@ async fn composer_pill_renders_one_bar_for_long_plan(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn composer_pill_shows_no_plan_session_state_from_mock_data(app: &mut TestAppContext) {
+async fn composer_pill_hides_without_a_ticket_or_a_plan(app: &mut TestAppContext) {
     let executor = app.executor();
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture
@@ -5593,7 +5857,15 @@ async fn composer_pill_shows_no_plan_session_state_from_mock_data(app: &mut Test
         .set_session_state(&fixture.session_id, SessionStateKind::NeedsYou);
     executor.advance_clock(Duration::from_secs(3));
     fixture.open_session();
-    fixture.wait("session-progress-state-Needs you");
+    fixture.wait("session-composer");
+    fixture.wait(format!("session-row-tag-{}-Allow?", fixture.session_id).leak());
+    assert!(fixture.view.drawn_bounds("session-progress-pill").is_none());
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("session-progress-state-Needs you")
+            .is_none()
+    );
     assert!(fixture.view.drawn_bounds("session-progress-bar").is_none());
     assert!(
         fixture
@@ -5793,7 +6065,6 @@ async fn composer_pill_reduce_motion_skips_step_text_crossfade(app: &mut TestApp
     fixture.view.update(|window, _| window.activate_window());
     fixture.view.run_until_parked_with_frame();
     fixture.open_session();
-    fixture.wait("session-progress-pill");
     fixture.emit(
         1,
         SessionEventKind::ProgressChanged {
@@ -5875,9 +6146,10 @@ fn ticket_progress(
 async fn github_off_shows_title_and_step(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
-    fixture.wait("session-progress-pill");
+    fixture.wait("session-composer");
     let step = progress_step(1, &[("Build", zaino_protocol::StepStatus::Current)]);
     fixture.set_progress(1, ticket_progress(42, None, None, false, None, step.step));
+    fixture.wait("session-progress-pill");
     fixture.wait("session-progress-ticket-number-42");
     fixture.root_shell.update(&mut fixture.view, |shell, cx| {
         shell.settings_page.update(
@@ -5910,7 +6182,7 @@ async fn mock_scenarios_cover_ticket_step_spec_no_binding_no_plan_failure_and_40
 
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
-    fixture.wait("session-progress-pill");
+    fixture.wait("session-composer");
     let id = fixture.session_id.clone();
     let now = crate::model::progress::now_epoch_ms();
 
@@ -6167,7 +6439,8 @@ async fn ticket_details_open_from_pill_and_selected_row_and_run_actions(app: &mu
     fixture.wait("ticket-details-spec-#28 Session Progress · 3/7 done");
     fixture.wait("ticket-details-state-open");
     fixture.wait("ticket-details-bound-by-branch");
-    fixture.wait("ticket-details-step-3/4 · Add a GPUI test");
+    fixture.wait("ticket-details-plan-position-3-4");
+    fixture.wait("ticket-details-plan-step-2-current-Add a GPUI test");
     fixture.wait("ticket-details-last-updated-14 min ago");
     fixture
         .view
@@ -6888,6 +7161,8 @@ async fn composer_role_button_opens_the_effective_config_panel(app: &mut TestApp
 async fn composer_context_chips_share_the_composer_chip_style(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.client.set_diff(small_diff());
+    let step = progress_step(1, &[("Build", zaino_protocol::StepStatus::Current)]);
+    fixture.set_progress(1, step);
     fixture.open_session();
     fixture.wait("session-composer");
     fixture.wait("diff-pill");

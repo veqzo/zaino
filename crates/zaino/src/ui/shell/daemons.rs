@@ -18,7 +18,7 @@ pub(crate) struct OfflineBar {
     connections: Option<Entity<Connections>>,
 }
 
-fn connections_of(shell: &ZainoShell, cx: &gpui::App) -> Option<Entity<Connections>> {
+pub(super) fn connections_of(shell: &ZainoShell, cx: &gpui::App) -> Option<Entity<Connections>> {
     shell.settings_page.read(cx).connections.clone()
 }
 
@@ -151,6 +151,12 @@ impl ZainoShell {
             bar.update(cx, |bar, cx| bar.set_connections(connections.clone(), cx));
         }
         self.sync_palette_models(cx);
+        let peers = self.remotes.clone();
+        cx.defer(move |cx| {
+            for peer in peers {
+                peer.update(cx, ZainoShell::sync_palette_models);
+            }
+        });
         cx.notify();
     }
 }
@@ -186,28 +192,82 @@ impl Connections {
             })
             .collect()
     }
-    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(target) = self.rows[index].1.upgrade() else {
-            return;
-        };
-        if let Some(old) = self.rows[self.selected].1.upgrade() {
+    #[cfg(test)]
+    pub(super) fn selected(&self) -> usize {
+        self.selected
+    }
+
+    pub(super) fn palette_models(
+        &self,
+        current: &Entity<ZainoShell>,
+        own: Option<Entity<Arc<crate::model::workspaces::Workspaces>>>,
+        cx: &gpui::App,
+    ) -> Vec<Entity<Arc<crate::model::workspaces::Workspaces>>> {
+        let mut models = Vec::new();
+        let mut included_own = false;
+        for (_, weak) in &self.rows {
+            if weak.entity_id() == current.entity_id() {
+                included_own = true;
+                if let Some(own) = &own {
+                    models.push(own.clone());
+                }
+            } else if let Some(shell) = weak.upgrade()
+                && let Some(model) = shell.read(cx).workspace_shell.model.entity.clone()
+            {
+                models.push(model);
+            }
+        }
+        if !included_own && let Some(own) = own {
+            models.push(own);
+        }
+        models
+    }
+
+    fn activate(&mut self, index: usize, cx: &mut Context<Self>) -> Option<Entity<ZainoShell>> {
+        let target = self.rows.get(index)?.1.upgrade()?;
+        if let Some(old) = self.rows.get(self.selected).and_then(|row| row.1.upgrade()) {
             old.update(cx, |shell, cx| {
                 shell.focus_lost = None;
                 shell.clock.update(cx, |clock, _| clock.hide());
             });
         }
-        target.update(cx, |shell, cx| {
-            shell.state.navigate(NavRoute::Settings);
-            cx.notify();
-        });
-        if let Some(local) = self.rows[0].1.upgrade() {
+        if let Some(local) = self.rows.first().and_then(|row| row.1.upgrade()) {
+            let remote = (index != 0).then(|| target.clone());
             local.update(cx, |shell, cx| {
-                shell.selected_remote = (index != 0).then_some(target);
+                shell.selected_remote = remote;
                 cx.notify();
             });
         }
         self.selected = index;
         cx.notify();
+        Some(target)
+    }
+
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(target) = self.activate(index, cx) {
+            target.update(cx, |shell, cx| {
+                shell.state.navigate(NavRoute::Settings);
+                cx.notify();
+            });
+        }
+    }
+
+    pub(super) fn open_session(
+        &mut self,
+        daemon: Option<&str>,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ZainoShell>> {
+        let index = self.rows.iter().position(|(_, weak)| {
+            weak.upgrade()
+                .is_some_and(|shell| shell.read(cx).daemon.0.as_deref() == daemon)
+        })?;
+        let target = self.activate(index, cx)?;
+        let session_id = session_id.to_owned();
+        target.update(cx, |shell, cx| {
+            shell.change_workspace_tabs(cx, |model| model.open_session(&session_id, false));
+        });
+        Some(target)
     }
 }
 

@@ -73,7 +73,6 @@ struct SessionMeta {
     state: SessionStateKind,
     updated_at_ms: u64,
 }
-
 #[derive(Clone, Debug)]
 struct PaletteEntry {
     title: String,
@@ -83,7 +82,6 @@ struct PaletteEntry {
     shortcut: Option<String>,
     session: Option<SessionMeta>,
 }
-
 #[derive(Clone, Debug)]
 struct PaletteSession {
     title: String,
@@ -93,7 +91,6 @@ struct PaletteSession {
     state: SessionStateKind,
     updated_at_ms: u64,
 }
-
 pub(super) struct PaletteView {
     shell: WeakEntity<ZainoShell>,
     models: Vec<Entity<Arc<Workspaces>>>,
@@ -237,15 +234,13 @@ impl PaletteView {
 
 impl ZainoShell {
     pub(super) fn sync_palette_models(&mut self, cx: &mut Context<Self>) {
-        let mut models = Vec::new();
-        if let Some(model) = &self.workspace_shell.model.entity {
-            models.push(model.clone());
-        }
-        models.extend(
-            self.remotes
-                .iter()
-                .filter_map(|peer| peer.read(cx).workspace_shell.model.entity.clone()),
-        );
+        let own = self.workspace_shell.model.entity.clone();
+        let models = if let Some(connections) = super::daemons::connections_of(self, cx) {
+            let current = cx.entity();
+            connections.read(cx).palette_models(&current, own, cx)
+        } else {
+            own.into_iter().collect()
+        };
         self.palette_view
             .update(cx, |palette, cx| palette.attach_models(&models, cx));
     }
@@ -310,28 +305,33 @@ impl ZainoShell {
             PaletteAction::Settings => self.activate_sidebar(SidebarItem::Settings, window, cx),
             PaletteAction::TogglePanel => self.toggle_panel(cx),
             PaletteAction::OpenSession { id, daemon } => {
-                self.open_palette_session(&id, daemon.as_deref(), cx);
+                self.open_palette_session(&id, daemon.as_deref(), window, cx);
             }
         }
     }
 
-    fn open_palette_session(&mut self, id: &str, daemon: Option<&str>, cx: &mut Context<Self>) {
-        let remote = daemon.and_then(|daemon| {
-            self.remotes
-                .iter()
-                .find(|peer| peer.read(cx).daemon.0.as_deref() == Some(daemon))
-                .cloned()
-        });
-        if let Some(remote) = remote {
-            let id = id.to_owned();
-            self.selected_remote = Some(remote.clone());
-            remote.update(cx, |remote, cx| {
-                remote.change_workspace_tabs(cx, |model| model.open_session(&id, false));
-            });
-            cx.notify();
-        } else {
+    fn open_palette_session(
+        &mut self,
+        id: &str,
+        daemon: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(connections) = super::daemons::connections_of(self, cx) else {
             self.change_workspace_tabs(cx, |model| model.open_session(id, false));
-        }
+            return;
+        };
+        let id = id.to_owned();
+        let daemon = daemon.map(str::to_owned);
+        window.defer(cx, move |window, cx| {
+            let target = connections.update(cx, |connections, cx| {
+                connections.open_session(daemon.as_deref(), &id, cx)
+            });
+            if let Some(target) = target {
+                let focus = target.read(cx).root_focus.clone();
+                window.focus(&focus, cx);
+            }
+        });
     }
 }
 

@@ -1138,3 +1138,78 @@ async fn palette_arrow_keys_scroll_the_selected_row_into_view(app: &mut TestAppC
         "{row:?} not in {viewport:?}"
     );
 }
+
+#[gpui::test]
+async fn palette_switches_between_daemons_and_lists_both_models(app: &mut TestAppContext) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let local = Arc::new(MockDaemonClient::new());
+    let remote = Arc::new(MockDaemonClient::new());
+    let now = now_epoch_ms();
+    let local_ids = add_workspace_sessions(
+        &local,
+        "/work/local-switch",
+        &[("Local session", SessionStateKind::NeedsYou, now - 2_000)],
+    )
+    .await
+    .unwrap();
+    let remote_ids = add_workspace_sessions(
+        &remote,
+        "/work/remote-switch",
+        &[("Remote session", SessionStateKind::NeedsYou, now - 1_000)],
+    )
+    .await
+    .unwrap();
+    let (local_id, remote_id) = (local_ids[0].clone(), remote_ids[0].clone());
+    let (shell, remote_shell, mut view) = launch_two_daemons(app, runtime.clone(), local, remote)
+        .await
+        .unwrap();
+    let selected_row = |view: &mut VisualTestContext| {
+        shell.read_with(view, |shell, cx| {
+            crate::ui::shell::daemons::connections_of(shell, cx)
+                .unwrap()
+                .read(cx)
+                .selected()
+        })
+    };
+
+    open_palette(&runtime, &mut view);
+    wait_for(&runtime, &mut view, "palette-title-0-Remote session");
+    wait_for(&runtime, &mut view, "palette-title-1-Local session");
+    view.simulate_keystrokes("enter");
+    view.run_until_parked_with_frame();
+
+    shell.read_with(&view, |shell, _| {
+        assert!(shell.selected_remote.is_some());
+    });
+    remote_shell.read_with(&view, |remote, _| {
+        assert_eq!(remote.state.route, NavRoute::Workspace);
+        assert_eq!(
+            remote.workspace_shell.model.active(),
+            Some(&Tab::Session(remote_id.clone()))
+        );
+    });
+    assert_eq!(selected_row(&mut view), 1);
+
+    view.simulate_keystrokes(palette_shortcut());
+    wait_for(&runtime, &mut view, "palette-input");
+    wait_for(&runtime, &mut view, "palette-title-0-Remote session");
+    wait_for(&runtime, &mut view, "palette-title-1-Local session");
+
+    view.simulate_keystrokes("down");
+    view.simulate_keystrokes("enter");
+    view.run_until_parked_with_frame();
+    shell.read_with(&view, |shell, _| {
+        assert!(shell.selected_remote.is_none());
+        assert_eq!(shell.state.route, NavRoute::Workspace);
+        assert_eq!(
+            shell.workspace_shell.model.active(),
+            Some(&Tab::Session(local_id.clone()))
+        );
+    });
+    assert_eq!(selected_row(&mut view), 0);
+}

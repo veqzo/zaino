@@ -623,3 +623,31 @@ fn native_name_routes_output_and_is_stripped_from_native_files() {
         .is_none()
     );
 }
+
+#[test]
+fn native_skill_collisions_follow_adapter_support() -> Result<(), Box<dyn std::error::Error>> {
+    for harness in Harness::ALL {
+        let tmp = TempDir::new()?;
+        let root = Harness::store_root(tmp.path().to_path_buf());
+        for (dir, routing) in [
+            ("manual", "disable-model-invocation: true".to_owned()),
+            ("variant", format!("harnesses: [{harness}]")),
+        ] {
+            let path = tmp.path().join("skills").join(dir);
+            std::fs::create_dir_all(&path)?;
+            std::fs::write(
+                path.join("SKILL.md"),
+                format!("---\nnative_name: shared\n{routing}\n---\n# Skill\n"),
+            )?;
+        }
+        let loaded = zaino_config::load_markdown_store(&root);
+        match harness {
+            Harness::Claude => assert!(matches!(
+                loaded,
+                Err(zaino_config::StoreLoadError::NativePathCollision { .. })
+            )),
+            Harness::Agy => assert_eq!(loaded?.skills.len(), 2),
+        }
+    }
+    Ok(())
+}

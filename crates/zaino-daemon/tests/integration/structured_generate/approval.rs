@@ -1262,3 +1262,33 @@ fn approval_list_follows_workspace_scripts() -> anyhow::Result<()> {
     assert_listed(&listed(&tmp)?, &ids, false);
     Ok(())
 }
+
+#[test]
+fn unreadable_native_config_blocks_approval_bootstrap() -> anyhow::Result<()> {
+    for harness in zaino_harness::Harness::ALL {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        let paths = zaino_harness::NativeOverridePaths::from_home(home);
+        let native = harness.import_layout(home, &paths).mcp_config;
+        fs::create_dir_all(
+            native
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("missing native directory"))?,
+        )?;
+        fs::write(&native, b"{bad")?;
+        write_file(home, ".zaino/rules/test.md", b"# test")?;
+        let output = daemon_cmd(&tmp)
+            .env(ENV_MACHINE, "office")
+            .arg("generate")
+            .output()?;
+        assert!(!output.status.success(), "{harness}");
+        assert!(
+            stderr_text(&output).contains(&native.display().to_string()),
+            "{}",
+            stderr_text(&output)
+        );
+        assert_eq!(fs::read(native)?, b"{bad");
+        assert!(!home.join("data/command-approvals.json").exists());
+    }
+    Ok(())
+}

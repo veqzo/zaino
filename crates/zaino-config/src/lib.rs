@@ -57,8 +57,8 @@ pub use secrets::{
     scan_var_names, secret_key_value, secret_pattern_spans, suggest_var_name,
 };
 pub use store::{
-    STORE_GITIGNORE, STORE_SUBDIRS, StoreError, StoreInitReport, StoreRoot, init_store,
-    read_bounded,
+    NativeSkills, STORE_GITIGNORE, STORE_SUBDIRS, StoreError, StoreInitReport, StoreRoot,
+    init_store, read_bounded,
 };
 pub use structured_store::{
     HookCommand, HookEntry, HookEvent, HookMatcher, HookTool, LineupEntry, LineupRoleAssignment,

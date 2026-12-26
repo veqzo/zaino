@@ -502,10 +502,7 @@ fn read_native_commands(paths: &DaemonPaths) -> Result<Vec<NativeCommand>, Gener
         let Some(bytes) = read_optional_bytes(&path)? else {
             continue;
         };
-        // Existing generation and Drift checks report malformed targets when they are selected.
-        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-            continue;
-        };
+
         let mut add = |entry: PlannedCommand<'_>| {
             let guarded_setting = entry.kind == CommandKind::GuardedSetting;
             if guarded_setting
@@ -528,21 +525,10 @@ fn read_native_commands(paths: &DaemonPaths) -> Result<Vec<NativeCommand>, Gener
                 });
             }
         };
-        if matches!(target.kind, McpConfig | SharedMcpConfig) {
-            for (name, server) in object(&value["mcpServers"]) {
-                add(PlannedCommand {
-                    harness: target.harness,
-                    store_path: "",
-                    name,
-                    kind: CommandKind::McpServer,
-                    value: server,
-                });
-            }
-        } else {
-            target
-                .harness
-                .visit_native_guards(&target.kind, &value, &mut add);
-        }
+        target
+            .harness
+            .visit_native_commands(&target.kind, &bytes, &mut add)
+            .map_err(|_| GenerateError::InvalidNativeCommands(path))?;
     }
     Ok(commands)
 }

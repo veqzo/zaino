@@ -920,14 +920,14 @@ fn classify_relative(rel: &Path) -> Option<NativeTargetKind> {
     }
 }
 
-fn classify(home: &Path, _: &crate::ClaudePaths, path: &Path) -> PathClassification {
+fn classify(home: &Path, _: &crate::NativeOverridePaths, path: &Path) -> PathClassification {
     path.strip_prefix(canonical_or_raw(&root_dir(home)))
         .map_or(PathClassification::OutsideRoot, |relative| {
             PathClassification::InsideRoot(classify_relative(relative))
         })
 }
 
-fn scan_files(home: &Path, _: &crate::ClaudePaths) -> Vec<PathBuf> {
+fn scan_files(home: &Path, _: &crate::NativeOverridePaths) -> Vec<PathBuf> {
     vec![
         root_dir(home).join(ROOT_INSTRUCTION_NAME),
         mcp_config_path(home),
@@ -936,12 +936,12 @@ fn scan_files(home: &Path, _: &crate::ClaudePaths) -> Vec<PathBuf> {
     ]
 }
 
-fn scan_dirs(home: &Path, _: &crate::ClaudePaths) -> Vec<PathBuf> {
+fn scan_dirs(home: &Path, _: &crate::NativeOverridePaths) -> Vec<PathBuf> {
     let root = root_dir(home);
     vec![root.join("rules"), root.join("skills")]
 }
 
-fn partial_json_targets(home: &Path, _: &crate::ClaudePaths) -> Vec<PathBuf> {
+fn partial_json_targets(home: &Path, _: &crate::NativeOverridePaths) -> Vec<PathBuf> {
     vec![config_path(home)]
 }
 
@@ -970,6 +970,13 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     scan_files,
     scan_dirs,
     partial_json_targets,
+    mcp_section: "mcpServers",
+    parse_mcp: crate::mcp::parse_json_servers,
+    hook_section: None,
+    parse_guards: crate::import::parse_json_guards,
+    visit_guards: visit_native_guards,
+    native_hooks,
+    passthrough_targets: |_| Vec::new(),
     rule_frontmatter: native_rule_frontmatter,
     hook_matcher,
     phase2: Phase2Slots::NOT_SUPPORTED_YET,
@@ -1011,7 +1018,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     root_instruction_name: ROOT_INSTRUCTION_NAME,
     import_layout,
     supports_mcp,
-    supports_skill: |skill| skill.allows_implicit_invocation(Harness::Agy.as_str()),
+    native_skills: zaino_config::NativeSkills::ImplicitOnly,
     import_frontmatter: |frontmatter, is_root| {
         if is_root {
             frontmatter
@@ -1031,7 +1038,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     }),
 };
 
-fn import_layout(home: &Path, _: &crate::ClaudePaths) -> crate::import::ImportLayout {
+fn import_layout(home: &Path, _: &crate::NativeOverridePaths) -> crate::import::ImportLayout {
     let root = root_dir(home);
     crate::import::ImportLayout {
         root_rule: root.join(ROOT_INSTRUCTION_NAME),
@@ -1090,4 +1097,45 @@ pub(crate) fn visit_native_guards<'a>(
             }
         }
     }
+}
+
+fn native_hooks(section: &Value) -> Vec<crate::NativeHook<'_>> {
+    let mut hooks = Vec::new();
+    for (name, spec) in crate::plan::json_entries(section) {
+        for (event, groups) in crate::plan::json_entries(spec) {
+            let Some(entries) = groups.as_array() else {
+                continue;
+            };
+            for (index, group) in entries.iter().enumerate() {
+                if let Some(handlers) = group["hooks"].as_array() {
+                    for (position, handler) in handlers.iter().enumerate() {
+                        let suffix = if entries.len() == 1 && handlers.len() == 1 {
+                            String::new()
+                        } else {
+                            format!("-{}-{}", index + 1, position + 1)
+                        };
+                        hooks.push(crate::NativeHook {
+                            name: Some((name, suffix)),
+                            event,
+                            matcher: group["matcher"].as_str(),
+                            handler,
+                        });
+                    }
+                } else {
+                    let suffix = if entries.len() == 1 {
+                        String::new()
+                    } else {
+                        format!("-{}", index + 1)
+                    };
+                    hooks.push(crate::NativeHook {
+                        name: Some((name, suffix)),
+                        event,
+                        matcher: None,
+                        handler: group,
+                    });
+                }
+            }
+        }
+    }
+    hooks
 }

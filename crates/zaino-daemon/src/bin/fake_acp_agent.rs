@@ -456,6 +456,10 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             }
             "session/load" => {
+                if scenario == "refresh_then_fail" {
+                    replace_login()?;
+                    return Ok(ExitCode::from(18));
+                }
                 if bad_behavior == Some(BadBehavior::ExitsDuringLoad) && take_once_marker(&args) {
                     return Ok(ExitCode::from(18));
                 }

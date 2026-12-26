@@ -10,7 +10,7 @@ use crate::harness::SessionConfigSlot;
 use crate::plan::{CommandFilter, CommandKind};
 use crate::{
     GenerationContext, GenerationPlan, Harness, SessionConfigError, SessionConfigFile,
-    SessionConfigFiles, SessionConfigLaunch,
+    SessionConfigFiles, SessionPlan,
 };
 
 use super::{ClaudePaths, ENV_NATIVE_CONFIG_DIR, ROOT_INSTRUCTION_NAME, acp_launch_spec};
@@ -19,8 +19,11 @@ pub(super) const LOGIN_VAR: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 const SESSION_SETTINGS: &str = "session-settings.json";
 
 pub(super) const CONFIG_SLOT: SessionConfigSlot = SessionConfigSlot {
-    login_var: Some(LOGIN_VAR),
-    launch: |root| Ok(launch_session(root)),
+    login: |input| match input.mode {
+        crate::LoginMode::Private => Ok(crate::LoginBinding::SecretEnv(LOGIN_VAR)),
+        crate::LoginMode::Shared => Err(crate::LoginError::Unsupported),
+    },
+    launch: |input, login| Ok(launch_session(input.root, login)),
     plan: plan_session,
     credential_links: |_, _| Vec::new(),
 };
@@ -138,7 +141,7 @@ fn plan_session(
     })
 }
 
-fn launch_session(root: &Path) -> SessionConfigLaunch {
+fn launch_session(root: &Path, login: &crate::ResolvedLogin<'_>) -> SessionPlan {
     let mut launch = acp_launch_spec();
     launch
         .env
@@ -150,10 +153,15 @@ fn launch_session(root: &Path) -> SessionConfigLaunch {
     // The ACP adapter forwards SDK options to Claude Code. Its own argv does
     // not forward settings to the SDK when running in ACP mode.
     let metadata = json!({"claudeCode": {"options": {"settings": settings}}});
-    SessionConfigLaunch {
+    SessionPlan::private(
+        root,
+        login,
         launch,
         metadata,
-        mcp_path: ".claude.json",
-        http_server: |url, auth| json!({"type":"http","url":url,"headers":{"Authorization":auth}}),
-    }
+        crate::JsonMcp {
+            servers: "mcpServers",
+            mcp_path: ".claude.json",
+            http_server: |url, auth| json!({"type":"http","url":url,"headers":{"Authorization":auth}}),
+        },
+    )
 }

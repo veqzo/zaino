@@ -913,7 +913,7 @@ fn harness_name_check_catches_variants_identifiers_and_literals() {
         Harness::Claude
         let config = ".agy";
         let native = CLAUDE_CONFIG_DIR;
-        adapter.phase2()
+        adapter.usage_reader()
     "#;
     assert_eq!(harness_name_lines(source).collect::<Vec<_>>(), [2, 3, 4]);
 }
@@ -1045,7 +1045,6 @@ const MCP_LITERAL_SHRINKING_ALLOW: &[&str] = &[
     "zaino-daemon/src/generate/approval.rs",
     "zaino-daemon/src/import/structured/mcp.rs",
     "zaino-daemon/src/status/discovery.rs",
-    "zaino-daemon/src/session/config.rs",
 ];
 
 fn mcp_literal_hits(src: &str) -> Vec<(usize, &'static str)> {

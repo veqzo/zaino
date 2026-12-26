@@ -516,7 +516,15 @@ fn configure_program(
 }
 
 fn configure_login(harness: Harness, home: &Path) -> anyhow::Result<()> {
-    if let Some(var) = harness.session_login_var() {
+    let secrets = zaino_config::SecretMap::new();
+    if let Err(zaino_harness::LoginError::Missing(var)) =
+        harness.resolve_login(&zaino_harness::LoginInputs {
+            home,
+            root: home,
+            secrets: &secrets,
+            mode: zaino_harness::LoginMode::Private,
+        })
+    {
         let path = home.join("config/.env");
         let existing = match std::fs::read_to_string(&path) {
             Ok(existing) => existing,
@@ -530,7 +538,8 @@ fn configure_login(harness: Harness, home: &Path) -> anyhow::Result<()> {
             restrict_permissions(&path)?;
         }
     }
-    if let Some(file) = harness.session_login_file(home) {
+    for link in harness.session_credential_links(home, home) {
+        let file = link.source;
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent)?;
         }

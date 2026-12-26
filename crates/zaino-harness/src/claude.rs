@@ -23,7 +23,7 @@ pub use paths::{ClaudePaths, ENV_NATIVE_CONFIG_DIR};
 use plan::plan;
 
 use crate::NativeTargetKind;
-use crate::harness::{Adapter, Phase2Slots};
+use crate::harness::Adapter;
 use crate::import::{PathClassification, canonical_or_raw, single_md_filename, skill_rel_parts};
 const ROOT_INSTRUCTION_NAME: &str = "CLAUDE.md";
 const ROOT_STORE_NAME: &str = "claude.md";
@@ -122,7 +122,6 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     partial_json_targets,
     rule_frontmatter: native_rule_frontmatter,
     hook_matcher: |tool| Some(hook_matcher(tool)),
-    phase2: Phase2Slots::NOT_SUPPORTED_YET,
     usage_reader: crate::UsageReader::Http(usage::READER),
     account_reader: Some(usage::ACCOUNT_READER),
     limit_signal: usage::limit_signal,
@@ -152,9 +151,9 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     supports_skill: |_| true,
     import_frontmatter: |frontmatter, _| frontmatter,
     carry_over_hooks: Some(carry_over_hooks),
+    native_program: "claude",
     acp_launch_spec,
     session_login_requires_program: false,
-    session_login_file: |_| None,
     session_config: Some(session::CONFIG_SLOT),
 };
 impl NativeTargetKind {

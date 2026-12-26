@@ -39,17 +39,39 @@ fn harness_acp_launch_specs_are_defined_per_adapter() {
 }
 
 #[test]
-fn adapters_report_pending_guards_slot() {
-    use zaino_harness::{NotSupportedYet, Phase2Slots};
+fn shared_session_writes_only_to_side_directory() {
+    use zaino_harness::ConfigRoot;
+    let root = ConfigRoot::Shared {
+        home: "native".into(),
+        side_dir: "private".into(),
+    };
+    assert_eq!(root.writable(), Path::new("private"));
+}
 
-    for harness in Harness::ALL {
-        assert_eq!(
-            harness.phase2(),
-            Phase2Slots {
-                guards: NotSupportedYet,
-            },
-        );
-    }
+#[test]
+fn launch_debug_omits_secret_arguments_and_environment_values() {
+    let mut launch = Harness::ALL[0].acp_launch_spec();
+    launch.args.push("synthetic-authorization".into());
+    launch
+        .env
+        .insert("LOGIN".into(), "synthetic-credential".into());
+    let output = format!("{launch:?}");
+    assert!(!output.contains("synthetic-authorization"));
+    assert!(!output.contains("synthetic-credential"));
+}
+
+#[test]
+fn resolve_login_rejects_empty_secret() {
+    use zaino_harness::{LoginInputs, LoginMode};
+    let mut secrets = zaino_config::SecretMap::new();
+    secrets.insert_env("CLAUDE_CODE_OAUTH_TOKEN".into(), "  ".into());
+    let input = LoginInputs {
+        home: Path::new("home"),
+        root: Path::new("private"),
+        secrets: &secrets,
+        mode: LoginMode::Private,
+    };
+    assert!(Harness::Claude.resolve_login(&input).is_err());
 }
 
 #[test]

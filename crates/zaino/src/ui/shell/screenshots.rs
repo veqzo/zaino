@@ -248,37 +248,7 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.edit_prompt(&session, "/", 1, cx);
     })?;
     shot("ticket-details", &|s, w, cx| {
-        s.edit_prompt(&session, "", 0, cx);
-        if let Some(current) = s.workspace_shell.model.session(&session) {
-            let mut dto = (**current).clone();
-            dto.progress = Some(zaino_protocol::SessionProgress {
-                binding: Some(zaino_protocol::TicketBinding {
-                    repo: "octo/zaino".into(),
-                    number: 42,
-                    source: zaino_protocol::BindingSource::Branch,
-                }),
-                github: zaino_protocol::TicketSnapshot {
-                    ticket: Some(zaino_protocol::TicketData {
-                        title: "Add keyboard navigation".into(),
-                        state: zaino_protocol::TicketState::Open,
-                        spec: None,
-                        counts: None,
-                    }),
-                    stale: false,
-                    error_reason: None,
-                    last_updated_ms: None,
-                },
-                ..Default::default()
-            });
-            s.workspace_shell.model.refresh_session(dto);
-        }
-        s.open_ticket_details(
-            &session,
-            crate::ui::views::ticket_details::TicketDetailsAnchor::Pill,
-            gpui::point(px(720.), px(640.)),
-            w,
-            cx,
-        );
+        plan_pill::prepare_ticket_details(s, &session, w, cx);
     })?;
     shot("440-session-pill", &|s, _, cx| {
         plan_pill::prepare_session_pill(s, &session, cx);

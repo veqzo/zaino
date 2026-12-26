@@ -53,6 +53,45 @@ fn demo_plan_progress(last_updated_ms: Option<u64>) -> SessionProgress {
     }
 }
 
+pub(super) fn prepare_ticket_details(
+    shell: &mut ZainoShell,
+    session: &str,
+    window: &mut Window,
+    cx: &mut Context<ZainoShell>,
+) {
+    shell.edit_prompt(session, "", 0, cx);
+    if let Some(current) = shell.workspace_shell.model.session(session) {
+        let mut dto = (**current).clone();
+        dto.progress = Some(SessionProgress {
+            binding: Some(TicketBinding {
+                repo: "octo/zaino".into(),
+                number: 42,
+                source: BindingSource::Branch,
+            }),
+            github: TicketSnapshot {
+                ticket: Some(TicketData {
+                    title: "Add keyboard navigation".into(),
+                    state: TicketState::Open,
+                    spec: None,
+                    counts: None,
+                }),
+                stale: false,
+                error_reason: None,
+                last_updated_ms: None,
+            },
+            ..Default::default()
+        });
+        shell.workspace_shell.model.refresh_session(dto);
+    }
+    shell.open_ticket_details(
+        session,
+        TicketDetailsAnchor::Pill,
+        point(px(720.), px(640.)), // fixed-px: pointer position
+        window,
+        cx,
+    );
+}
+
 pub(super) fn prepare_session_pill(
     shell: &mut ZainoShell,
     session: &str,

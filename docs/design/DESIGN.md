@@ -849,7 +849,7 @@ Later: line chart, timeline, `diff`, `collapsible`.
 - **Copy:** "Copy message" puts the title and a plain-text form of the view in place of the view.
 
 ### 17.4 When the agent uses a Rich View
-The tool description tells the agent to use a Rich View when the user asks for one. The optional skill "Rich Views" also lets the agent choose one by itself when a picture explains more than text. The user turns the skill on and off like each other skill. There is no Client setting for it.
+The tool description tells the agent to use a Rich View when the user asks for one. The optional skill "Rich Views" also lets the agent choose one by itself when a picture explains more than text. The skill is a Skill package: "Add package" turns it on, removing the package turns it off. There is no Client setting for it.
 
 ### 17.5 Motion
 A finished image or Rich View appears with the "New message" rise of §5.2. Tabs, sort and selection change instantly. All motion follows Reduce motion.

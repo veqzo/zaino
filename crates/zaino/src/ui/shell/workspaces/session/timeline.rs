@@ -1,8 +1,8 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
-use gpui::{FollowMode, ListAlignment, ListState, SharedString, px};
+use gpui::{FollowMode, ListAlignment, ListState, ScrollHandle, SharedString, px};
 use serde_json::Value;
 use zaino_protocol::{
     PermissionDecision, PermissionOptionDto, SessionEventEnvelope, SessionEventKind,
@@ -10,6 +10,10 @@ use zaino_protocol::{
 };
 
 use super::motion::{CollapseState, ColorTransition, RiseState};
+use super::work_lines::{
+    GroupBucket, WorkKind, WorkToolSummary, classify_tool, should_merge_buckets,
+    summarize_work_group,
+};
 use crate::ui::selection::Part;
 
 pub(in crate::ui::shell) struct PreparedEvent {
@@ -94,6 +98,7 @@ struct ToolUpdate {
     id: String,
     title: Option<SharedString>,
     status: Option<ToolStatus>,
+    kind: Option<WorkKind>,
     sub_agent: bool,
     command: Option<String>,
     output: Option<Vec<SharedString>>,
@@ -118,7 +123,10 @@ pub(in crate::ui::shell) struct Timeline {
     permission_tools: HashMap<String, Vec<usize>>,
     tools: HashMap<String, usize>,
     plan: Option<usize>,
-    deck: Option<usize>,
+    /// Stable IDs of opened work groups (`group:<id>`), tools (`tool:<id>`), and permissions (`perm:<id>`).
+    pub(super) opened_work: HashSet<String>,
+    /// Sequence IDs of long user messages currently expanded via "Show more".
+    pub(super) expanded_user: HashSet<u64>,
     pub(super) thinking: bool,
     session_start: SessionStart,
 }
@@ -150,7 +158,8 @@ impl Default for Timeline {
             permission_tools: HashMap::new(),
             tools: HashMap::new(),
             plan: None,
-            deck: None,
+            opened_work: HashSet::new(),
+            expanded_user: HashSet::new(),
             thinking: false,
             session_start: SessionStart::Pending,
         }
@@ -172,13 +181,12 @@ pub(super) enum Content {
     Agent(String),
     Permission(Permission),
     Plan(Plan),
-    Tool(Tool),
-    Deck(Deck),
+    WorkGroup(WorkGroupRow),
 }
 
 impl Content {
     /// The selectable texts, in the order and form that the row shows.
-    pub(super) fn parts(&self) -> Vec<Part> {
+    pub(super) fn parts(&self, opened_work: &HashSet<String>) -> Vec<Part> {
         match self {
             Self::User(text) | Self::ChildResult(text) => vec![Part::new(text.clone())],
             Self::Agent(text) => vec![Part::new(agent_line(text).to_owned())],
@@ -196,9 +204,9 @@ impl Content {
                     )
                     .collect()
             }
-            Self::Tool(tool) => tool.parts(),
+            Self::WorkGroup(group) => group.parts(opened_work),
             // Status cards, not message or tool output text.
-            Self::Plan(_) | Self::Deck(_) => Vec::new(),
+            Self::Plan(_) => Vec::new(),
         }
     }
 }
@@ -234,10 +242,47 @@ pub(super) struct Plan {
     pub(super) bar: RefCell<Vec<ColorTransition>>,
 }
 
-pub(super) struct Deck {
+/// One or more consecutive tool calls of the same kind rendered as uniform work lines.
+pub(super) struct WorkGroupRow {
+    /// Stable ID derived from the first tool call ID (`group:<id>`).
+    pub(super) key: String,
+    pub(super) bucket: Option<GroupBucket>,
     pub(super) tools: Vec<Tool>,
-    pub(super) expanded: bool,
-    pub(super) fan: RefCell<CollapseState>,
+    pub(super) expand_anim: RefCell<CollapseState>,
+}
+
+impl WorkGroupRow {
+    pub(super) fn is_open(&self, opened_work: &HashSet<String>) -> bool {
+        opened_work.contains(&self.key)
+    }
+
+    pub(super) fn summaries(&self) -> Vec<WorkToolSummary> {
+        self.tools.iter().map(Tool::summary).collect()
+    }
+
+    pub(super) fn title_part(&self, opened: bool) -> Part {
+        let marker = if opened { "▾ " } else { "▸ " };
+        let label = summarize_work_group(&self.summaries());
+        Part {
+            text: format!("{marker}{}", label.text).into(),
+            skip: marker.len(),
+        }
+    }
+
+    fn parts(&self, opened_work: &HashSet<String>) -> Vec<Part> {
+        let group_open = self.is_open(opened_work);
+        if self.tools.len() == 1 {
+            return self.tools[0].parts(group_open);
+        }
+        let mut parts = vec![self.title_part(group_open)];
+        if group_open {
+            for tool in &self.tools {
+                let item_open = opened_work.contains(&format!("tool:{}", tool.id));
+                parts.extend(tool.parts(item_open));
+            }
+        }
+        parts
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -293,7 +338,7 @@ impl ToolStatus {
         matches!(self, Self::Failed)
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(super) fn is_cancelled(&self) -> bool {
         matches!(self, Self::Other(label)
             if label.eq_ignore_ascii_case("cancelled") || label.eq_ignore_ascii_case("canceled"))
     }
@@ -311,18 +356,36 @@ impl fmt::Display for ToolStatus {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Tool {
     pub(super) id: String,
+    pub(super) kind: WorkKind,
     pub(super) title: SharedString,
     pub(super) status: ToolStatus,
-    command: Option<String>,
+    pub(super) command: Option<String>,
     pub(super) output: Vec<SharedString>,
     pub(super) diffs: Vec<Diff>,
-    pub(super) expanded: bool,
     pub(super) started: u64,
     pub(super) duration: Option<u64>,
     pub(super) output_anim: RefCell<CollapseState>,
+    pub(super) scroll: ScrollHandle,
+}
+
+impl Default for Tool {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: WorkKind::Other,
+            title: SharedString::default(),
+            status: ToolStatus::default(),
+            command: None,
+            output: Vec::new(),
+            diffs: Vec::new(),
+            started: 0,
+            duration: None,
+            output_anim: RefCell::new(CollapseState::default()),
+            scroll: ScrollHandle::new(),
+        }
+    }
 }
 
 pub(super) struct Diff {
@@ -474,13 +537,11 @@ impl Timeline {
             }
             SessionEventKind::PromptSubmitted { text, .. } => {
                 self.plan = None;
-                self.deck = None;
                 self.push(Content::User(text.into()), live);
                 return self.note_start(live);
             }
             SessionEventKind::ChildResultSubmitted { text, .. } => {
                 self.plan = None;
-                self.deck = None;
                 self.push(Content::ChildResult(text.into()), live);
             }
             SessionEventKind::AgentMessageChunk { text } => {
@@ -673,8 +734,11 @@ impl Timeline {
             return;
         };
         match &mut row.content {
-            Content::Tool(tool) => tool.expanded = !tool.expanded,
-            Content::Deck(deck) => deck.expanded = !deck.expanded,
+            Content::WorkGroup(group) => {
+                if !self.opened_work.remove(&group.key) {
+                    self.opened_work.insert(group.key.clone());
+                }
+            }
             Content::Permission(permission) => {
                 if permission.result.is_some() {
                     permission.result_expanded = !permission.result_expanded;
@@ -683,6 +747,24 @@ impl Timeline {
             _ => return,
         }
         self.list.remeasure_items(index..index + 1);
+    }
+
+    pub(super) fn toggle_work_key(&mut self, index: usize, key: String) {
+        if !self.opened_work.remove(&key) {
+            self.opened_work.insert(key);
+        }
+        if index < self.rows.len() {
+            self.list.remeasure_items(index..index + 1);
+        }
+    }
+
+    pub(super) fn toggle_user_expanded(&mut self, index: usize, seq: u64) {
+        if !self.expanded_user.remove(&seq) {
+            self.expanded_user.insert(seq);
+        }
+        if index < self.rows.len() {
+            self.list.remeasure_items(index..index + 1);
+        }
     }
 
     fn apply_update(&mut self, update: Update, timestamp: u64, live: bool) -> Option<WaveMoment> {
@@ -719,8 +801,7 @@ impl Timeline {
         let id = update.id.clone();
         if let Some(&index) = self.tools.get(&id) {
             let was_completed = match &self.rows[index].content {
-                Content::Tool(tool) => tool.status == ToolStatus::Completed,
-                Content::Deck(deck) => deck
+                Content::WorkGroup(group) => group
                     .tools
                     .iter()
                     .find(|tool| tool.id == id)
@@ -728,8 +809,7 @@ impl Timeline {
                 _ => false,
             };
             let tool = match &mut self.rows[index].content {
-                Content::Tool(tool) => Some(tool),
-                Content::Deck(deck) => deck.tools.iter_mut().find(|tool| tool.id == update.id),
+                Content::WorkGroup(group) => group.tools.iter_mut().find(|tool| tool.id == update.id),
                 _ => None,
             };
             if let Some(tool) = tool {
@@ -746,20 +826,16 @@ impl Timeline {
                 return None;
             }
         } else {
-            let sub_agent = update.sub_agent;
             let mut tool = Tool {
                 id: id.clone(),
+                kind: update.kind.unwrap_or(WorkKind::Other),
                 title: "Tool call".into(),
                 started: timestamp,
                 ..Tool::default()
             };
             tool.apply(update, timestamp);
             let passed = live && tool.status == ToolStatus::Completed && tool.is_test_command();
-            let index = if sub_agent {
-                self.add_sub_agent(tool)
-            } else {
-                self.push(Content::Tool(tool), false)
-            };
+            let index = self.add_work_tool(tool);
             self.tools.insert(id.clone(), index);
             self.sync_permission_from_tool(&id);
             if passed {
@@ -779,8 +855,7 @@ impl Timeline {
             return;
         };
         let (progress, result) = match &self.rows[tool_index].content {
-            Content::Tool(tool) => (tool.progress(), tool.result()),
-            Content::Deck(deck) => deck
+            Content::WorkGroup(group) => group
                 .tools
                 .iter()
                 .find(|tool| tool.id == tool_id)
@@ -819,36 +894,50 @@ impl Timeline {
         }
     }
 
-    fn add_sub_agent(&mut self, tool: Tool) -> usize {
-        if let Some(index) = self.deck
-            && let Content::Deck(deck) = &mut self.rows[index].content
+    fn add_work_tool(&mut self, tool: Tool) -> usize {
+        let bucket = tool.kind.group_bucket();
+        if let Some((index, last)) = self.rows.iter_mut().enumerate().next_back()
+            && let Content::WorkGroup(group) = &mut last.content
+            && should_merge_buckets(group.bucket, bucket)
         {
-            deck.tools.push(tool);
+            group.tools.push(tool);
             self.list.remeasure_items(index..index + 1);
             return index;
         }
-        let index = self.push(
-            Content::Deck(Deck {
+        let key = format!("group:{}", tool.id);
+        self.push(
+            Content::WorkGroup(WorkGroupRow {
+                key,
+                bucket,
                 tools: vec![tool],
-                expanded: false,
-                fan: RefCell::new(CollapseState::default()),
+                expand_anim: RefCell::new(CollapseState::default()),
             }),
             false,
-        );
-        self.deck = Some(index);
-        index
+        )
     }
 }
 
 impl Tool {
+    pub(super) fn summary(&self) -> WorkToolSummary {
+        WorkToolSummary {
+            id: self.id.clone(),
+            kind: self.kind,
+            title: self.title.to_string(),
+            status: self.status.clone(),
+            output: self.output.iter().map(ToString::to_string).collect(),
+            added: self.diffs.iter().map(|d| d.added).sum(),
+            removed: self.diffs.iter().map(|d| d.removed).sum(),
+            duration_ms: self.duration,
+            diff_path: self.diffs.first().map(|d| d.path.to_string()),
+        }
+    }
+
     /// The clickable title line. Its arrow is a marker.
-    pub(super) fn title_part(&self) -> Part {
-        let marker = if self.expanded { "▾ " } else { "▸ " };
-        let duration = self
-            .duration
-            .map_or_else(String::new, |ms| format!(" · {ms}ms"));
+    pub(super) fn title_part(&self, expanded: bool) -> Part {
+        let marker = if expanded { "▾ " } else { "▸ " };
+        let label = summarize_work_group(&[self.summary()]);
         Part {
-            text: format!("{marker}{}{duration}", self.title).into(),
+            text: format!("{marker}{}", label.text).into(),
             skip: marker.len(),
         }
     }
@@ -858,24 +947,29 @@ impl Tool {
         self.output.iter().flat_map(|text| text.lines())
     }
 
-    fn parts(&self) -> Vec<Part> {
-        let mut parts = vec![self.title_part()];
-        if self.expanded {
+    pub(super) fn has_expandable_body(&self) -> bool {
+        !self.output.is_empty() || !self.diffs.is_empty()
+    }
+
+    fn parts(&self, expanded: bool) -> Vec<Part> {
+        let mut parts = vec![self.title_part(expanded)];
+        if expanded {
             parts.extend(self.output_lines().map(|line| Part::new(line.to_owned())));
-        }
-        for diff in &self.diffs {
-            parts.push(Part::new(diff.path.clone()));
-            if diff.removed > 0 {
-                parts.push(Part::new(diff.before.clone()));
-            }
-            if diff.added > 0 {
-                parts.push(Part::new(diff.after.clone()));
+            for diff in &self.diffs {
+                parts.push(Part::new(diff.path.clone()));
+                if diff.removed > 0 {
+                    parts.push(Part::new(diff.before.clone()));
+                }
+                if diff.added > 0 {
+                    parts.push(Part::new(diff.after.clone()));
+                }
             }
         }
         parts
     }
 
-    /// Secondary line shown on a Sub-agent card.
+    /// Secondary line shown for a tool call in tests.
+    #[cfg(test)]
     pub(super) fn subtitle(&self) -> Option<SharedString> {
         if let Some(command) = self
             .command
@@ -931,6 +1025,11 @@ impl Tool {
         }
         if let Some(command) = update.command {
             self.command = Some(command);
+        }
+        if let Some(kind) = update.kind
+            && (self.kind == WorkKind::Other || update.sub_agent || kind != WorkKind::Other)
+        {
+            self.kind = kind;
         }
         if let Some(status) = update.status {
             if status.is_terminal() {
@@ -1034,20 +1133,26 @@ impl ToolUpdate {
         } else if let Some(raw) = field(update, "rawOutput") {
             output = Some(vec![clean_tool_output(raw).into()]);
         }
+        let raw_kind = field(update, "kind");
+        let sub_agent = raw_kind == Some("subagent") || update["_meta"]["subagent"] == true;
+        let command = update
+            .get("rawInput")
+            .and_then(|raw| {
+                raw.get("command")
+                    .and_then(Value::as_str)
+                    .or_else(|| raw.as_str())
+            })
+            .map(str::to_owned);
+        let has_diffs = diffs.as_ref().is_some_and(|list| !list.is_empty());
+        let kind = (raw_kind.is_some() || sub_agent || has_diffs || command.is_some())
+            .then(|| classify_tool(raw_kind, sub_agent, has_diffs, command.is_some()));
         Some(Self {
             id,
             title: field(update, "title").map(|title| permission_text(title).into()),
             status: field(update, "status").map(ToolStatus::parse),
-            sub_agent: field(update, "kind") == Some("subagent")
-                || update["_meta"]["subagent"] == true,
-            command: update
-                .get("rawInput")
-                .and_then(|raw| {
-                    raw.get("command")
-                        .and_then(Value::as_str)
-                        .or_else(|| raw.as_str())
-                })
-                .map(str::to_owned),
+            kind,
+            sub_agent,
+            command,
             output,
             diffs,
         })
@@ -1361,11 +1466,12 @@ mod tests {
             _ => None,
         }
         .unwrap();
-        let tool = match &timeline.rows[1].content {
-            super::Content::Tool(tool) => Some(tool),
+        let group = match &timeline.rows[1].content {
+            super::Content::WorkGroup(group) => Some(group),
             _ => None,
         }
         .unwrap();
+        let tool = &group.tools[0];
         assert_eq!(card.title.as_ref(), shown);
         assert_eq!(card.policy_files[0].as_ref(), shown);
         assert_eq!(card.options[0].name, shown);

@@ -43,6 +43,7 @@ fn capture_client_views() -> anyhow::Result<()> {
     let client = Arc::new(MockDaemonClient::new());
     let diff_client = client.clone();
     let (session, subagents) = runtime.block_on(demo::populate(&client))?;
+    let (work_closed, work_folded) = runtime.block_on(populate_work_lines(&client))?;
     client.set_suggestions(zaino_protocol::DirectoriesSuggestResult {
         directories: vec![zaino_protocol::SuggestedDirectory {
             path: "/work/zaino".into(),
@@ -628,9 +629,32 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.change_workspace_tabs(cx, |m| m.open_session(&subagents, false));
     })?;
     shot("04-subagents", &|s, _, cx| {
-        s.screenshot_expand_deck(&subagents, cx);
+        s.screenshot_expand_tool(&subagents, cx);
+    })?;
+    shot("438-work-lines-closed", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&work_closed, false));
+        s.screenshot_set_open_work(&work_closed, &[], cx);
+    })?;
+    shot("438-work-group-open", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&work_closed, false));
+        s.screenshot_set_open_work(&work_closed, &["group:cmd-1", "tool:cmd-1"], cx);
+    })?;
+    shot("438-work-diff-open", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&work_closed, false));
+        s.screenshot_set_open_work(&work_closed, &["group:edit-1"], cx);
+    })?;
+    shot("438-user-message-folded", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&work_folded, false));
+    })?;
+    shot("438-work-lines-150pct", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&work_closed, false));
+        s.screenshot_set_open_work(&work_closed, &[], cx);
+        s.settings_page
+            .update(cx, |page, cx| page.set_ui_scale(UiScale::Largest, cx));
     })?;
     shot("05-island-collapsed", &|s, _, cx| {
+        s.settings_page
+            .update(cx, |page, cx| page.set_ui_scale(UiScale::Normal, cx));
         s.screenshot_close_panel(cx);
         s.change_workspace_tabs(cx, |m| m.open_session(&subagents, false));
     })?;
@@ -693,4 +717,183 @@ fn capture_client_views() -> anyhow::Result<()> {
         };
     })?;
     Ok(())
+}
+
+async fn populate_work_lines(client: &MockDaemonClient) -> anyhow::Result<(String, String)> {
+    use zaino_protocol::{
+        HarnessKind, SessionCreateParams, SessionEventEnvelope, SessionEventKind,
+    };
+
+    let workspaces = client.workspace_list().await?.workspaces;
+    let workspace_id = workspaces
+        .first()
+        .context("demo workspace missing")?
+        .id
+        .clone();
+    let closed = client
+        .session_create(SessionCreateParams {
+            workspace_id: workspace_id.clone(),
+            title: Some("Work lines demo".into()),
+            harness: HarnessKind::DEFAULT.as_str().to_owned(),
+            role: Some("implementer".into()),
+            model: None,
+        })
+        .await?
+        .session
+        .id;
+    let record = |id: &str, seq: u64, ts: u64, event: SessionEventKind| {
+        client.record_session_event(SessionEventEnvelope {
+            session_id: id.to_owned(),
+            seq,
+            timestamp_ms: ts,
+            event,
+        });
+    };
+    record(
+        &closed,
+        1,
+        100,
+        SessionEventKind::PromptSubmitted {
+            text: "Closing the active tab with Ctrl+W drops focus to the root window. Fix it and add a test.".into(),
+            prompt_id: None,
+        },
+    );
+    record(
+        &closed,
+        2,
+        200,
+        SessionEventKind::AgentMessageChunk {
+            text: "Found it. close_tab changes the active tab without moving focus. I am fixing that now.".into(),
+        },
+    );
+    record(
+        &closed,
+        3,
+        300,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "cmd-1",
+                "kind": "execute",
+                "title": "cargo test -p zaino-ui",
+                "status": "completed",
+                "rawInput": {"command": "cargo test -p zaino-ui"},
+                "rawOutput": "running 4 tests\ntest tab_bar::keeps_focus ... ok\ntest tab_bar::closes_left ... ok\ntest tab_bar::switches_set ... ok\ntest result: ok. 4 passed; 0 failed",
+            }),
+        },
+    );
+    record(
+        &closed,
+        4,
+        1500,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "cmd-2",
+                "kind": "execute",
+                "title": "rg close_tab crates/",
+                "status": "completed",
+                "rawInput": {"command": "rg close_tab crates/"},
+                "rawOutput": "crates/zaino-ui/src/tab_bar.rs:42",
+            }),
+        },
+    );
+    record(
+        &closed,
+        5,
+        2100,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "cmd-3",
+                "kind": "execute",
+                "title": "cargo clippy --all-targets",
+                "status": "failed",
+                "rawInput": {"command": "cargo clippy --all-targets"},
+                "rawOutput": "error: unused variable `ix`\nexit 101",
+            }),
+        },
+    );
+    record(
+        &closed,
+        6,
+        2500,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "edit-1",
+                "kind": "edit",
+                "title": "Edit tab_bar.rs",
+                "status": "completed",
+                "content": [{
+                    "type": "diff",
+                    "path": "crates/zaino-ui/src/tab_bar.rs",
+                    "oldText": "pub fn close_tab(&mut self, ix: usize) {\n    self.tabs.remove(ix);\n    self.active_ix = ix.min(self.tabs.len());\n    cx.notify();\n}\n",
+                    "newText": "pub fn close_tab(&mut self, ix: usize) {\n    let was_active = ix == self.active_ix;\n    self.tabs.remove(ix);\n    self.active_ix = self.next_active(ix);\n    if was_active {\n        self.focus_tab(self.active_ix, window, cx);\n    }\n    cx.notify();\n}\n",
+                }],
+            }),
+        },
+    );
+    record(
+        &closed,
+        7,
+        3000,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "sub-1",
+                "kind": "subagent",
+                "title": "Check callers",
+                "status": "in_progress",
+            }),
+        },
+    );
+    record(
+        &closed,
+        8,
+        3200,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "sub-2",
+                "kind": "subagent",
+                "title": "Review focus handling",
+                "status": "completed",
+            }),
+        },
+    );
+
+    let folded = client
+        .session_create(SessionCreateParams {
+            workspace_id,
+            title: Some("Folded user message".into()),
+            harness: HarnessKind::DEFAULT.as_str().to_owned(),
+            role: Some("implementer".into()),
+            model: None,
+        })
+        .await?
+        .session
+        .id;
+    let long_prompt = (1..=26)
+        .map(|i| format!("Line {i}: checking the timeline work line layout and wrapping."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    record(
+        &folded,
+        1,
+        100,
+        SessionEventKind::PromptSubmitted {
+            text: long_prompt,
+            prompt_id: None,
+        },
+    );
+    record(
+        &folded,
+        2,
+        200,
+        SessionEventKind::AgentMessageChunk {
+            text: "Got it — I see all 26 lines of your specification and will apply the changes now.".into(),
+        },
+    );
+    Ok((closed, folded))
 }

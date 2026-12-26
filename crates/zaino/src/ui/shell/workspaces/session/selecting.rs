@@ -277,7 +277,7 @@ impl ZainoShell {
                 .rows
                 .iter()
                 .filter(|row| selection.covers_row(row.id))
-                .map(|row| (row.id, row.content.parts())),
+                .map(|row| (row.id, row.content.parts(&timeline.opened_work))),
         );
         cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(text));
         true

@@ -105,12 +105,6 @@ pub mod colors {
     pub const PERMISSION_BORDER_DONE: ColorToken = ColorToken::opaque(0x23_5c_43);
     /// Pending plan step dot (`#3a3a40`).
     pub const PLAN_DOT_PENDING: ColorToken = ColorToken::opaque(0x3a_3a_40);
-    /// Stacked Sub-agent card surfaces, top card first.
-    pub const SUBAGENT_BG: [ColorToken; 3] = [
-        ColorToken::opaque(0x1f_1f_23),
-        ColorToken::opaque(0x1a_1a_1e),
-        ColorToken::opaque(0x16_16_19),
-    ];
     /// Selected session row background (`#222226`).
     pub const BG_SELECTED: ColorToken = ColorToken::opaque(0x22_22_26);
     /// Sliding segment highlight (`#2a2a2f`).
@@ -180,10 +174,6 @@ pub mod colors {
     pub const DANGER_HOLD: ColorToken = ColorToken::opaque(0xd9_43_4b);
     /// Hold-to-delete pixel bar unlit track (`#34343a`).
     pub const HOLD_BAR_TRACK: ColorToken = ColorToken::opaque(0x34_34_3a);
-    /// Session diff addition background.
-    pub const DIFF_ADDED: ColorToken = ColorToken::alpha(0x5f_e0_a8_14);
-    /// Session diff removal background.
-    pub const DIFF_REMOVED: ColorToken = ColorToken::alpha(0xff_8a_8f_14);
     /// Unified diff context code text (`#c9c9d0`).
     pub const DIFF_CONTEXT_TEXT: ColorToken = ColorToken::opaque(0xc9_c9_d0);
     /// Unified diff added row background (`#16211d`).
@@ -414,9 +404,6 @@ mod tests {
         assert_eq!(colors::PERMISSION_BORDER_PENDING.hex, 0x4b_44_80);
         assert_eq!(colors::PERMISSION_BORDER_DONE.hex, 0x23_5c_43);
         assert_eq!(colors::PLAN_DOT_PENDING.hex, 0x3a_3a_40);
-        assert_eq!(colors::SUBAGENT_BG[0].hex, 0x1f_1f_23);
-        assert_eq!(colors::SUBAGENT_BG[1].hex, 0x1a_1a_1e);
-        assert_eq!(colors::SUBAGENT_BG[2].hex, 0x16_16_19);
         assert_eq!(colors::BORDER_FAINT.hex, 0x22_22_24);
         assert_eq!(colors::TEXT.hex, 0xf3_f3_f4);
         assert_eq!(colors::TEXT_MUTED.hex, 0x8b_8b_92);

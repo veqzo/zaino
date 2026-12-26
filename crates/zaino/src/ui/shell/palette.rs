@@ -306,43 +306,9 @@ impl PaletteView {
             .collect()
     }
 
-    fn overlay(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Stateful<gpui::Div>> {
-        if !self.open {
-            return None;
-        }
-        crate::ui::count_render!(crate::ui::redraw_budget::View::Palette);
-        if self.focus_pending {
-            self.focus_pending = false;
-            cx.on_next_frame(window, |view, window, cx| {
-                if view.open {
-                    window.focus(&view.focus, cx);
-                    cx.notify();
-                }
-            });
-        }
-        let reduce_motion = cx.reduce_motion();
-        self.rise.set_reduce_motion(reduce_motion);
-        self.scrim.set_reduce_motion(reduce_motion);
-        let now = cx.background_executor().now();
-        let rise_progress = self.rise.value_at(now);
-        let scrim_progress = self.scrim.value_at(now);
-        if self.rise.active_at(now) || self.scrim.active_at(now) {
-            crate::ui::next_motion_frame(window);
-        }
-        let top_offset = PALETTE_TOP + (1.0 - rise_progress) * RISE_DISTANCE;
-
-        let entries = self.entries(cx);
-        let selected = if entries.is_empty() {
-            0
-        } else {
-            self.selected.min(entries.len() - 1)
-        };
+    fn search_input(&self, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
         let view = cx.entity();
-        let input = text_field(
+        text_field(
             div()
                 .id("palette-input")
                 .debug_selector(|| "palette-input".into())
@@ -367,7 +333,49 @@ impl PaletteView {
                     cx.notify();
                 });
             },
-        );
+        )
+    }
+
+    fn focus_on_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_pending {
+            self.focus_pending = false;
+            cx.on_next_frame(window, |view, window, cx| {
+                if view.open {
+                    window.focus(&view.focus, cx);
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    fn overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<gpui::Div>> {
+        if !self.open {
+            return None;
+        }
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Palette);
+        self.focus_on_open(window, cx);
+        let reduce_motion = cx.reduce_motion();
+        self.rise.set_reduce_motion(reduce_motion);
+        self.scrim.set_reduce_motion(reduce_motion);
+        let now = cx.background_executor().now();
+        let rise_progress = self.rise.value_at(now);
+        let scrim_progress = self.scrim.value_at(now);
+        if self.rise.active_at(now) || self.scrim.active_at(now) {
+            crate::ui::next_motion_frame(window);
+        }
+        let top_offset = PALETTE_TOP + (1.0 - rise_progress) * RISE_DISTANCE;
+
+        let entries = self.entries(cx);
+        let selected = if entries.is_empty() {
+            0
+        } else {
+            self.selected.min(entries.len() - 1)
+        };
+        let input = self.search_input(cx);
 
         let mut list = div()
             .py(crate::theme::unit(6.0))

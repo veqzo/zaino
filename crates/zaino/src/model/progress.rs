@@ -1001,6 +1001,10 @@ mod tests {
 
     #[test]
     #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "The assertions follow a single animation clock through motion changes"
+    )]
     fn sidebar_row_height_and_step_text_animate_and_honor_reduce_motion() {
         let t0 = Instant::now();
         let first = SidebarProgressLine {

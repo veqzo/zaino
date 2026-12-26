@@ -278,6 +278,10 @@ fn try_graceful_shutdown(client: &Arc<dyn DaemonClient>) -> Duration {
         return Duration::ZERO;
     };
 
+    shutdown_grace(&runtime, client)
+}
+
+fn shutdown_grace(runtime: &tokio::runtime::Runtime, client: &Arc<dyn DaemonClient>) -> Duration {
     let request = runtime.block_on(async {
         tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, client.daemon_shutdown()).await
     });
@@ -336,7 +340,6 @@ pub struct LaunchedDaemon {
 }
 
 /// Connects to an already-running local `zaino-daemon`, or spawns one on demand.
-#[expect(clippy::disallowed_methods, reason = "Daemon process timeout")]
 pub async fn connect_or_launch(
     config: &DaemonLaunchConfig,
 ) -> Result<LaunchedDaemon, DaemonLaunchError> {
@@ -361,6 +364,14 @@ pub async fn connect_or_launch(
         }
     }
 
+    launch(config, &token_path).await
+}
+
+#[expect(clippy::disallowed_methods, reason = "Daemon process timeout")]
+async fn launch(
+    config: &DaemonLaunchConfig,
+    token_path: &Path,
+) -> Result<LaunchedDaemon, DaemonLaunchError> {
     let bin = resolve_daemon_binary(config.daemon_bin.as_deref());
     tracing::info!(bin = %bin.display(), addr = %config.bind_addr, "auto-starting zaino-daemon");
 
@@ -404,7 +415,7 @@ pub async fn connect_or_launch(
         }
 
         if token_path.exists() {
-            match WsDaemonClient::connect_with_token_file(config.bind_addr, &token_path).await {
+            match WsDaemonClient::connect_with_token_file(config.bind_addr, token_path).await {
                 Ok((client, init)) => {
                     return Ok(LaunchedDaemon {
                         client,

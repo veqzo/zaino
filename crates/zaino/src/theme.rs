@@ -397,6 +397,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "One flat token table makes the design values easy to audit"
+    )]
     fn theme_tokens_match_design_spec_hex_values() {
         assert_eq!(colors::BG_WINDOW.hex, 0x0c_0c_0d);
         assert_eq!(colors::BG_SURFACE.hex, 0x10_10_11);

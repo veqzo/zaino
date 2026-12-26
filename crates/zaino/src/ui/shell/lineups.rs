@@ -1,5 +1,6 @@
 //! Lineup controls and per-Daemon results.
 
+mod rows;
 #[cfg(all(test, debug_assertions))]
 mod tests;
 
@@ -152,6 +153,11 @@ impl ZainoShell {
             return;
         }
         let switching = target.is_some();
+        let operation = if switching {
+            LineupOperation::Activate
+        } else {
+            LineupOperation::Refresh
+        };
         if switching {
             lineups.choice.clone_from(&target);
             lineups.role = None;
@@ -177,32 +183,7 @@ impl ZainoShell {
             drop(this.update(cx, |shell, cx| {
                 let lineups = &mut shell.lineups;
                 lineups.task = None;
-                if let Ok(results) = results {
-                    for (daemon, result) in lineups.daemons.iter_mut().zip(results) {
-                        match result {
-                            Ok(status) => {
-                                daemon.status = Some(status);
-                                daemon.load_error = None;
-                            }
-                            Err(error) => {
-                                let message = match error {
-                                    DaemonClientError::Rpc { message, .. } => message,
-                                    other => other.to_string(),
-                                };
-                                if switching {
-                                    daemon.activation_error = Some(message);
-                                    lineups.refresh_pending = true;
-                                } else {
-                                    daemon.load_error = Some(message);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    for daemon in lineups.daemons.iter_mut() {
-                        daemon.load_error = Some("Lineup request stopped".into());
-                    }
-                }
+                lineups.apply_results(results, operation);
                 if let Some(status) = lineups.first_status() {
                     shell.usage.lineup_selected(status.active_id.as_deref());
                 }
@@ -376,34 +357,17 @@ impl ZainoShell {
     }
 }
 
-impl Render for LineupsPage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        crate::ui::count_render!(crate::ui::redraw_budget::View::Lineups);
-        self.orb_bounds.age();
-        let Some(snapshot) = self.snapshot.clone() else {
-            return div();
-        };
-        let lineups = &snapshot;
-        let definitions = definitions(lineups);
+impl LineupsPage {
+    fn highlight_switch(
+        &self,
+        mut switch: gpui::Stateful<gpui::Div>,
+        definitions: &[&LineupDto],
+        lineups: &LineupsSnapshot,
+        motion_now: std::time::Instant,
+        window: &mut Window,
+    ) -> gpui::Stateful<gpui::Div> {
         let active = active_id(lineups);
-        let preview = preview(lineups, &definitions);
-        let busy = lineups.busy;
         let reduce_motion = lineups.reduce_motion;
-        let motion_now = cx.background_executor().now();
-
-        let mut switch = div()
-            .id("lineup-switch")
-            .debug_selector(|| "lineup-switch".into())
-            .relative()
-            .flex()
-            .max_w_full()
-            .flex_none()
-            .overflow_x_scroll()
-            .p(unit(SWITCH_PADDING))
-            .rounded(unit(12.0))
-            .border_1()
-            .border_color(colors::BORDER_CARD.to_hsla())
-            .bg(colors::BG_RAISED.to_hsla());
         if let Some(target) = active.and_then(|id| {
             definitions.iter().enumerate().find_map(|(index, lineup)| {
                 (lineup.id == id)
@@ -438,6 +402,39 @@ impl Render for LineupsPage {
         } else {
             *self.highlight.borrow_mut() = None;
         }
+        switch
+    }
+}
+
+impl Render for LineupsPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Lineups);
+        self.orb_bounds.age();
+        let Some(snapshot) = self.snapshot.clone() else {
+            return div();
+        };
+        let lineups = &snapshot;
+        let definitions = definitions(lineups);
+        let active = active_id(lineups);
+        let preview = preview(lineups, &definitions);
+        let busy = lineups.busy;
+
+        let motion_now = cx.background_executor().now();
+
+        let mut switch = div()
+            .id("lineup-switch")
+            .debug_selector(|| "lineup-switch".into())
+            .relative()
+            .flex()
+            .max_w_full()
+            .flex_none()
+            .overflow_x_scroll()
+            .p(unit(SWITCH_PADDING))
+            .rounded(unit(12.0))
+            .border_1()
+            .border_color(colors::BORDER_CARD.to_hsla())
+            .bg(colors::BG_RAISED.to_hsla());
+        switch = self.highlight_switch(switch, &definitions, lineups, motion_now, window);
         for lineup in &definitions {
             let id = lineup.id.as_str();
             let target = id.to_owned();
@@ -521,82 +518,7 @@ impl Render for LineupsPage {
             body = body.child("No Lineups in the Store.");
         }
 
-        let daemon_rows = lineups
-            .daemons
-            .iter()
-            .enumerate()
-            .map(|(index, daemon)| {
-                let reported = daemon
-                    .status
-                    .as_ref()
-                    .and_then(|status| status.active_id.as_deref());
-                let name = daemon
-                    .status
-                    .as_ref()
-                    .and_then(|status| status.machine.as_ref())
-                    .unwrap_or(&daemon.label);
-                let active_label = daemon.status.as_ref().map_or_else(
-                    || "Unavailable".to_owned(),
-                    |status| {
-                        reported.map_or_else(
-                            || "No active Lineup".to_owned(),
-                            |id| {
-                                status
-                                    .lineups
-                                    .iter()
-                                    .find(|lineup| lineup.id == id)
-                                    .map_or_else(
-                                        || format!("{id} (missing from Store)"),
-                                        |lineup| lineup.name.clone(),
-                                    )
-                            },
-                        )
-                    },
-                );
-                let active_selector =
-                    format!("lineup-active-{index}-{}", reported.unwrap_or("none"));
-                let active_selector_owned = active_selector.clone();
-                let mut row = surface()
-                    .debug_selector(move || format!("lineup-daemon-{index}"))
-                    .px(unit(16.0))
-                    .py(unit(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(unit(4.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(unit(8.0))
-                            .child(
-                                div()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(colors::TEXT.to_hsla())
-                                    .child(name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .debug_selector(move || active_selector_owned.clone())
-                                    .text_color(colors::TEXT_2.to_hsla())
-                                    .child(active_label),
-                            ),
-                    );
-                for error in [&daemon.activation_error, &daemon.load_error]
-                    .into_iter()
-                    .flatten()
-                {
-                    row = row.child(
-                        div()
-                            .debug_selector(move || format!("lineup-error-{index}"))
-                            .text_size(unit(12.0))
-                            .text_color(colors::DANGER.to_hsla())
-                            .child(error.clone()),
-                    );
-                }
-                row
-            })
-            .collect::<Vec<_>>();
+        let daemon_rows = Self::daemon_rows(lineups);
 
         if let Some(height) = lineups.table_height {
             body = body.child(
@@ -641,6 +563,12 @@ impl ZainoShell {
         let _ = cx;
         crate::ui::animation_slot::overlay(&self.lineups.orb_bounds, || view)
     }
+}
+
+#[derive(Clone, Copy)]
+enum LineupOperation {
+    Activate,
+    Refresh,
 }
 
 impl LineupsPage {
@@ -769,32 +697,7 @@ impl LineupsPage {
         }
 
         let total = u32::try_from(roles.len()).unwrap_or(u32::MAX);
-        let mut legend_items: Vec<(&str, u32)> = counts.into_iter().collect();
-        legend_items.sort_by_key(|(harness, _)| (harness_rank(harness), *harness));
-        let legend = div()
-            .debug_selector(|| "lineup-legend".into())
-            .absolute()
-            .left(unit(14.0))
-            .right(unit(14.0))
-            .bottom(unit(10.0))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_center()
-            .gap(unit(10.0))
-            .text_size(unit(11.0))
-            .text_color(colors::TEXT_2.to_hsla())
-            .children(legend_items.into_iter().map(|(harness, count)| {
-                let (name, color, _) = harness_details(harness);
-                let pct = (100 * count + total / 2) / total;
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(unit(6.0))
-                    .child(div().size(unit(6.0)).rounded_full().bg(color.to_hsla()))
-                    .child(format!("{name} {pct}%"))
-            }));
+        let legend = Self::legend(counts, total);
         let orb_column = div()
             .debug_selector(|| "lineup-card-right".into())
             .relative()

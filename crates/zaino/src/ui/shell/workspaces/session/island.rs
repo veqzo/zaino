@@ -18,6 +18,115 @@ use crate::ui::KeyboardControl as _;
 use crate::ui::components::floating_shadow;
 
 type Request = (String, String);
+fn island_details(
+    id: &str,
+    permission: &super::Permission,
+    content_phase: f32,
+    fonts: &crate::assets::FontFamilies,
+    answering: &std::collections::HashSet<Request>,
+    cx: &mut Context<ZainoShell>,
+) -> Div {
+    let busy = answering.contains(&(id.to_owned(), permission.request_id.clone()));
+    let cut = cut_command(&permission.title);
+    let unread = cut.is_some();
+    let command: SharedString = cut.map_or_else(|| permission.title.clone(), Into::into);
+    let selector_command = command.clone();
+    let session_id = id.to_owned();
+    div()
+        .debug_selector(|| "session-island-expanded".into())
+        .px(unit(14.0))
+        .pt(unit(2.0))
+        .flex()
+        .flex_col()
+        .gap(unit(10.0))
+        .opacity(content_phase)
+        .child(
+            div()
+                .px(unit(12.0))
+                .py(unit(9.0))
+                .rounded(unit(10.0))
+                .bg(colors::BG_CARD.to_hsla())
+                .text_size(unit(12.0))
+                .font_family(fonts.mono.clone())
+                .debug_selector(move || format!("session-island-command-{selector_command}"))
+                .child(command),
+        )
+        .child(
+            div()
+                .pb(unit(14.0))
+                .flex()
+                .gap(unit(8.0))
+                // No one can allow a command that is not on screen in full.
+                .children(unread.then(|| {
+                    div()
+                        .id("session-island-review")
+                        .debug_selector(|| "session-island-review".into())
+                        .keyboard_control()
+                        .cursor_pointer()
+                        .h(unit(32.0))
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(unit(10.0))
+                        .bg(colors::PRIMARY_BG.to_hsla())
+                        .text_color(colors::PRIMARY_FG.to_hsla())
+                        .child("Read in Session")
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.change_workspace_tabs(cx, |model| {
+                                model.open_session(&session_id, false)
+                            });
+                        }))
+                }))
+                .children(PERMISSION_BUTTONS.into_iter().filter_map(|button| {
+                    if unread && button.decision == PermissionDecision::Allow {
+                        return None;
+                    }
+                    let params =
+                        permission_params(id, &permission.request_id, &permission.options, button)?;
+                    let selector = if button.decision == PermissionDecision::Allow {
+                        "session-island-allow"
+                    } else {
+                        "session-island-deny"
+                    };
+                    let allow = button.decision == PermissionDecision::Allow;
+                    Some(
+                        div()
+                            .id(selector)
+                            .debug_selector(move || selector.into())
+                            .keyboard_control()
+                            .cursor_pointer()
+                            .h(unit(32.0))
+                            .px(unit(12.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(unit(10.0))
+                            .when(allow, gpui::Styled::flex_1)
+                            .bg(if allow {
+                                colors::PRIMARY_BG
+                            } else {
+                                colors::BG_HOVER
+                            }
+                            .to_hsla())
+                            .text_color(
+                                if allow {
+                                    colors::PRIMARY_FG
+                                } else {
+                                    colors::TEXT
+                                }
+                                .to_hsla(),
+                            )
+                            .child(button.label)
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                if !busy {
+                                    shell.answer_permission(params.clone(), cx);
+                                }
+                            })),
+                    )
+                })),
+        )
+}
 
 const ISLAND_MORPH: Duration = Duration::from_millis(280);
 /// Island content fade in and out (`DESIGN.md` §5.2).
@@ -180,7 +289,7 @@ impl ZainoShell {
         crate::ui::count_render!(crate::ui::redraw_budget::View::Island);
         let request = (id.clone(), permission.request_id.clone());
         let expanded = island.expanded.as_ref() == Some(&request);
-        let busy = sessions.answering.contains(&request);
+        let answering = &sessions.answering;
         let (phase, size_active) = {
             let size = island
                 .size
@@ -228,113 +337,8 @@ impl ZainoShell {
                     (!expanded).then(|| request.clone());
                 shell.notify_island(cx);
             }));
-        let details = (expanded || content_phase > 0.0).then(|| {
-            let cut = cut_command(&permission.title);
-            let unread = cut.is_some();
-            let command: SharedString = cut.map_or_else(|| permission.title.clone(), Into::into);
-            let selector_command = command.clone();
-            let session_id = id.clone();
-            div()
-                .debug_selector(|| "session-island-expanded".into())
-                .px(unit(14.0))
-                .pt(unit(2.0))
-                .flex()
-                .flex_col()
-                .gap(unit(10.0))
-                .opacity(content_phase)
-                .child(
-                    div()
-                        .px(unit(12.0))
-                        .py(unit(9.0))
-                        .rounded(unit(10.0))
-                        .bg(colors::BG_CARD.to_hsla())
-                        .text_size(unit(12.0))
-                        .font_family(self.fonts.mono.clone())
-                        .debug_selector(move || {
-                            format!("session-island-command-{selector_command}")
-                        })
-                        .child(command),
-                )
-                .child(
-                    div()
-                        .pb(unit(14.0))
-                        .flex()
-                        .gap(unit(8.0))
-                        // No one can allow a command that is not on screen in full.
-                        .children(unread.then(|| {
-                            div()
-                                .id("session-island-review")
-                                .debug_selector(|| "session-island-review".into())
-                                .keyboard_control()
-                                .cursor_pointer()
-                                .h(unit(32.0))
-                                .flex_1()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(unit(10.0))
-                                .bg(colors::PRIMARY_BG.to_hsla())
-                                .text_color(colors::PRIMARY_FG.to_hsla())
-                                .child("Read in Session")
-                                .on_click(cx.listener(move |shell, _, _, cx| {
-                                    shell.change_workspace_tabs(cx, |model| {
-                                        model.open_session(&session_id, false)
-                                    });
-                                }))
-                        }))
-                        .children(PERMISSION_BUTTONS.into_iter().filter_map(|button| {
-                            if unread && button.decision == PermissionDecision::Allow {
-                                return None;
-                            }
-                            let params = permission_params(
-                                id,
-                                &permission.request_id,
-                                &permission.options,
-                                button,
-                            )?;
-                            let selector = if button.decision == PermissionDecision::Allow {
-                                "session-island-allow"
-                            } else {
-                                "session-island-deny"
-                            };
-                            let allow = button.decision == PermissionDecision::Allow;
-                            Some(
-                                div()
-                                    .id(selector)
-                                    .debug_selector(move || selector.into())
-                                    .keyboard_control()
-                                    .cursor_pointer()
-                                    .h(unit(32.0))
-                                    .px(unit(12.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(unit(10.0))
-                                    .when(allow, gpui::Styled::flex_1)
-                                    .bg(if allow {
-                                        colors::PRIMARY_BG
-                                    } else {
-                                        colors::BG_HOVER
-                                    }
-                                    .to_hsla())
-                                    .text_color(
-                                        if allow {
-                                            colors::PRIMARY_FG
-                                        } else {
-                                            colors::TEXT
-                                        }
-                                        .to_hsla(),
-                                    )
-                                    .child(button.label)
-                                    .on_click(cx.listener(move |shell, _, _, cx| {
-                                        if !busy {
-                                            shell.answer_permission(params.clone(), cx);
-                                        }
-                                    })),
-                            )
-                        })),
-                )
-        });
+        let details = (expanded || content_phase > 0.0)
+            .then(|| island_details(id, permission, content_phase, &self.fonts, answering, cx));
         Some(
             div()
                 .absolute()

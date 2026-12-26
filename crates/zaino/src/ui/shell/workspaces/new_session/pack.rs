@@ -233,50 +233,7 @@ impl ZainoShell {
             );
         }
 
-        let mut rows = div().flex().flex_col();
-        for row in &config.rows {
-            let color = category_color(bar_category(row.category)).to_hsla();
-            let kind = pack_kind(row.category);
-            let kind_selector = format!("pack-kind-{}-{kind}", row.name);
-            rows = rows.child(
-                div()
-                    .debug_selector(|| format!("pack-item-{}", row.name))
-                    .flex()
-                    .items_center()
-                    .gap(unit(10.))
-                    .h(unit(PACK_ROW_HEIGHT))
-                    .child(div().flex_none().rounded_full().size(unit(6.)).bg(color))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(unit(0.))
-                            .truncate()
-                            .font_family(self.fonts.mono.clone())
-                            .text_size(unit(12.))
-                            .text_color(colors::TEXT_BODY.to_hsla())
-                            .child(row.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(move || kind_selector.clone())
-                            .flex_none()
-                            .text_size(unit(11.5))
-                            .text_color(colors::TEXT_MUTED.to_hsla())
-                            .child(kind),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(unit(44.))
-                            .text_right()
-                            .font_family(self.fonts.mono.clone())
-                            .text_size(unit(11.5))
-                            .font_features(tabular_figures())
-                            .text_color(colors::TEXT_3.to_hsla())
-                            .child(token_label(row)),
-                    ),
-            );
-        }
+        let rows = pack_rows(config, &self.fonts);
 
         panel.child(
             div()
@@ -299,6 +256,54 @@ impl ZainoShell {
                 ),
         )
     }
+}
+
+fn pack_rows(config: &EffectiveComputeResult, fonts: &crate::assets::FontFamilies) -> Div {
+    let mut rows = div().flex().flex_col();
+    for row in &config.rows {
+        let color = category_color(bar_category(row.category)).to_hsla();
+        let kind = pack_kind(row.category);
+        let kind_selector = format!("pack-kind-{}-{kind}", row.name);
+        rows = rows.child(
+            div()
+                .debug_selector(|| format!("pack-item-{}", row.name))
+                .flex()
+                .items_center()
+                .gap(unit(10.))
+                .h(unit(PACK_ROW_HEIGHT))
+                .child(div().flex_none().rounded_full().size(unit(6.)).bg(color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(unit(0.))
+                        .truncate()
+                        .font_family(fonts.mono.clone())
+                        .text_size(unit(12.))
+                        .text_color(colors::TEXT_BODY.to_hsla())
+                        .child(row.name.clone()),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || kind_selector.clone())
+                        .flex_none()
+                        .text_size(unit(11.5))
+                        .text_color(colors::TEXT_MUTED.to_hsla())
+                        .child(kind),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(unit(44.))
+                        .text_right()
+                        .font_family(fonts.mono.clone())
+                        .text_size(unit(11.5))
+                        .font_features(tabular_figures())
+                        .text_color(colors::TEXT_3.to_hsla())
+                        .child(token_label(row)),
+                ),
+        );
+    }
+    rows
 }
 
 #[cfg(test)]

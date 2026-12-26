@@ -1057,7 +1057,7 @@ fn orchestration_caller_uses_constant_time_comparison() -> anyhow::Result<()> {
 }
 
 #[test]
-fn harness_protocol_guard_rejects_other_imports() {
+fn harness_protocol_guard_rejects_other_imports() -> syn::Result<()> {
     for source in [
         "use zaino_protocol::SessionDto;",
         "use zaino_protocol::{HarnessKind, SessionDto as Dto};",
@@ -1066,29 +1066,30 @@ fn harness_protocol_guard_rejects_other_imports() {
         "extern crate zaino_protocol as wire;",
         "type Dto = zaino_protocol::SessionDto;",
     ] {
-        assert!(!valid_harness_imports(source), "{source}");
+        assert!(!valid_harness_imports(source)?, "{source}");
     }
-    assert!(valid_harness_imports("use zaino_protocol::HarnessKind;"));
+    assert!(valid_harness_imports("use zaino_protocol::HarnessKind;")?);
+    Ok(())
 }
 
 #[test]
-fn harness_only_imports_protocol_identity() {
+fn harness_only_imports_protocol_identity() -> anyhow::Result<()> {
     let mut files = Vec::new();
     collect_rs_files(
         &workspace_root().join("crates/zaino-harness/src"),
         &mut files,
-    )
-    .expect("walk Harness sources");
+    )?;
     for file in files {
         assert!(
-            valid_harness_imports(&fs::read_to_string(&file).expect("read source")),
+            valid_harness_imports(&fs::read_to_string(&file)?)?,
             "{}: only use zaino_protocol::HarnessKind is allowed",
             file.display()
         );
     }
+    Ok(())
 }
 
-fn valid_harness_imports(source: &str) -> bool {
+fn valid_harness_imports(source: &str) -> syn::Result<bool> {
     struct Imports {
         valid: bool,
     }
@@ -1113,6 +1114,6 @@ fn valid_harness_imports(source: &str) -> bool {
     }
 
     let mut imports = Imports { valid: true };
-    imports.visit_file(&syn::parse_file(source).expect("parse Rust source"));
-    imports.valid
+    imports.visit_file(&syn::parse_file(source)?);
+    Ok(imports.valid)
 }

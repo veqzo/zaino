@@ -152,6 +152,29 @@ async fn palette_opens_filters_navigates_and_runs_or_closes(app: &mut TestAppCon
 }
 
 #[gpui::test]
+async fn palette_workspace_name_follows_short_session_title(app: &mut TestAppContext) {
+    let (runtime, _client, _shell, mut view, _s1, _s2) = two_workspace_fixture(app).await.unwrap();
+    let view = &mut view;
+    view.simulate_keystrokes(palette_shortcut());
+    wait_for(&runtime, view, "palette-input");
+    let row = wait_for(&runtime, view, "palette-item-0");
+    let title = wait_for(&runtime, view, "palette-title-0-Alpha session");
+    let workspace = wait_for(&runtime, view, "palette-workspace-0-project-one");
+
+    // The Workspace name stands directly after a short title, not at the row edge.
+    let title_span = workspace.left() - title.left();
+    assert!(
+        title_span < gpui::px(200.0),
+        "workspace {workspace:?} is far from short title {title:?} in row {row:?}"
+    );
+    let gap = workspace.left() - title.right();
+    assert!(
+        gap >= gpui::px(6.0) && gap <= gpui::px(10.0),
+        "workspace gap {gap:?} is not 8px: {workspace:?} {title:?}"
+    );
+}
+
+#[gpui::test]
 async fn palette_names_untitled_session_like_sidebar_and_finds_it_by_id(app: &mut TestAppContext) {
     let runtime = Arc::new(
         tokio::runtime::Builder::new_current_thread()

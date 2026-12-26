@@ -311,7 +311,6 @@ impl PaletteView {
         let selector_title = title.to_owned();
         div()
             .debug_selector(move || format!("palette-title-{index}-{selector_title}"))
-            .flex_1()
             .min_w(px(0.0))
             .truncate()
             .text_size(unit(13.0))

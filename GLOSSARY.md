@@ -40,6 +40,10 @@ _Avoid_: agent, chat, thread
 The part of the **Client** where the user writes, edits and sends a message to the **Harness** in a **Session**.
 _Avoid_: prompt box, chat input
 
+**Rich View**:
+An interactive picture, for example a graph, a table or a set of numbers, that a **Harness** adds to its message in a **Session** as data and the **Client** draws. It is not Markdown.
+_Avoid_: artifact, widget, canvas, rich text
+
 **Sub-agent**:
 Work that a **Harness** starts on its own inside one **Session**, for example through the Claude Code Agent tool. The **Daemon** does not drive it, so it is not a **Session**.
 _Avoid_: child session, worker, subagent

@@ -246,7 +246,7 @@ async fn tool_output_copies_as_shown_and_a_drag_does_not_toggle_the_row(app: &mu
         fixture.view.drawn_bounds("session-tool-output-5").is_none(),
         "a drag does not open the row"
     );
-    assert_eq!(copied(&mut fixture), "Read \\u{202e}notes · 0ms");
+    assert_eq!(copied(&mut fixture), "Read \\u{202e}notes");
 
     fixture.click("session-tool-5");
     let output = fixture.wait("session-tool-output-5");

@@ -3882,9 +3882,9 @@ async fn history_joins_the_live_timeline_and_renders_acp_updates(app: &mut TestA
     fixture.wait("session-plan-4");
     fixture.click("session-tool-5");
     fixture.wait("session-tool-output-5");
-    fixture.wait("session-diff-5");
-    fixture.click("session-deck-6");
-    fixture.wait("session-sub-agent-6");
+    fixture.wait("session-work-diff-5-0");
+    fixture.wait("session-open-full-diff-5-0");
+    fixture.wait("session-tool-6");
     fixture.wait("session-thinking");
     fixture.emit(
         8,
@@ -4779,9 +4779,10 @@ async fn timeline_motion_rises_live_messages_and_honors_reduce_motion(app: &mut 
             },
         );
     }
-    fixture.wait("session-deck-7");
-    fixture.click("session-deck-7");
-    fixture.wait("session-sub-agent-7");
+    fixture.wait("session-work-group-7");
+    fixture.click("session-work-group-7");
+    fixture.wait("session-tool-7001");
+    fixture.wait("session-tool-7002");
     assert!(!fixture.requests_frames());
 
     fixture.permission(9);
@@ -4941,20 +4942,12 @@ async fn plan_segments_and_subagent_deck_animate(app: &mut TestAppContext) {
             },
         );
     }
-    fixture.wait("session-deck-3");
-    let card1 = fixture.wait("session-sub-agent-card-3-1");
-    let card2 = fixture.wait("session-sub-agent-card-3-2");
-    fixture.click("session-deck-3");
-    fixture.advance(60);
-    let mid1 = fixture.wait("session-sub-agent-card-3-1");
-    fixture.advance(320);
-    let end1 = fixture.wait("session-sub-agent-card-3-1");
-    let end2 = fixture.wait("session-sub-agent-card-3-2");
-    assert!(mid1.top() > card1.top() && mid1.top() < end1.top());
-    assert!(mid1.left() > end1.left() && mid1.left() < card1.left());
-    assert_eq!(end1.top() - card1.top(), px(52.0));
-    assert_eq!(end2.top() - card2.top(), px(104.0));
-    assert_eq!(end1.left(), end2.left());
+    fixture.wait("session-work-group-3");
+    fixture.click("session-work-group-3");
+    fixture.advance(220);
+    fixture.wait("session-tool-3001");
+    fixture.wait("session-tool-3002");
+    fixture.wait("session-tool-3003");
     assert!(!fixture.requests_frames());
 }
 
@@ -5674,7 +5667,7 @@ async fn failed_tool_and_stopped_session_rows_show_failed_and_idle(app: &mut Tes
     assert!(
         labels
             .iter()
-            .any(|label| label.starts_with("cargo test -p zaino-ui · failed")),
+            .any(|label| label.contains("cargo test -p zaino-ui") && label.contains("failed")),
         "{tree}"
     );
     assert!(labels.contains(&"echo ok"), "{tree}");
@@ -6454,7 +6447,7 @@ async fn pixel_wave_ignores_non_test_and_failed_test_commands(app: &mut TestAppC
 
     fixture.tool_started(3, "failed", "cargo test -p zaino-ui");
     fixture.tool_finished(4, "failed", "failed");
-    fixture.wait("session-tool-3");
+    fixture.wait("session-work-group-1");
     fixture.assert_no_wave();
 
     fixture.emit(
@@ -6550,7 +6543,7 @@ async fn replayed_start_and_test_pass_events_do_not_start_the_wave(app: &mut Tes
             .client
             .emit_notification(crate::daemon_client::DaemonNotification::UsageChanged);
     }
-    fixture.wait("session-tool-4");
+    fixture.wait("session-work-group-2");
     fixture.assert_no_wave();
 
     // A new live pass still triggers the wave after the replay.
@@ -6577,7 +6570,7 @@ async fn pixel_wave_respects_reduce_motion_and_hidden_window(app: &mut TestAppCo
     fixture.view.run_until_parked_with_frame();
     fixture.tool_started(3, "hidden", "cargo test -p zaino-ui");
     fixture.tool_finished(4, "hidden", "completed");
-    fixture.wait("session-tool-3");
+    fixture.wait("session-work-group-1");
     fixture.assert_no_wave();
     fixture
         .view
@@ -7118,4 +7111,98 @@ async fn session_composer_copies_and_cuts_selected_message_text(app: &mut TestAp
     fixture.view.simulate_keystrokes(select_all);
     fixture.view.simulate_keystrokes(copy);
     assert_eq!(clipboard(&fixture.view).as_deref(), Some("after"));
+}
+
+#[gpui::test]
+async fn work_lines_stay_open_cap_height_open_diff_and_fold_user_message(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-timeline");
+
+    let long_user = (1..=24)
+        .map(|i| format!("user line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fixture.emit(
+        1,
+        SessionEventKind::PromptSubmitted {
+            text: long_user,
+            prompt_id: None,
+        },
+    );
+    fixture.wait("session-user-fold-1");
+    fixture.click("session-user-fold-1");
+    fixture.view.run_until_parked_with_frame();
+    fixture.wait("session-user-fold-1");
+
+    let long_agent = (1..=24)
+        .map(|i| format!("agent line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fixture.emit(2, SessionEventKind::AgentMessageChunk { text: long_agent });
+    fixture.wait("session-agent-2");
+    assert!(fixture.view.drawn_bounds("session-agent-fold-2").is_none());
+
+    fixture.tool_started(3, "c1", "ls -la");
+    fixture.emit(
+        4,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c1",
+                "status": "completed",
+                "rawOutput": (1..=60).map(|i| format!("output line {i}")).collect::<Vec<_>>().join("\n"),
+            }),
+        },
+    );
+    fixture.tool_started(5, "c2", "pwd");
+    fixture.tool_finished(6, "c2", "completed");
+
+    fixture.wait("session-work-group-3");
+    fixture.click("session-work-group-3");
+    fixture.wait("session-tool-3001");
+    fixture.wait("session-tool-3002");
+
+    // A third command joining the group must keep the opened group open.
+    fixture.tool_started(7, "c3", "git status");
+    fixture.tool_finished(8, "c3", "completed");
+    fixture.wait("session-tool-3003");
+
+    // Long output caps at 280 design pixels.
+    fixture.click("session-tool-3001");
+    let long_box = fixture.wait("session-tool-output-3001");
+    assert!(
+        long_box.size.height <= px(281.0),
+        "expected capped box height <= 280px, got {:?}",
+        long_box.size.height
+    );
+
+    // Diff opens a Tab::Diff when clicking "Open full diff".
+    fixture.emit(
+        9,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "e1",
+                "kind": "edit",
+                "title": "Edit tab_bar.rs",
+                "status": "completed",
+                "content": [
+                    {"type": "diff", "path": "crates/zaino/src/tab_bar.rs", "oldText": "old\n", "newText": "new\n"}
+                ],
+            }),
+        },
+    );
+    fixture.wait("session-tool-9");
+    fixture.click("session-tool-9");
+    fixture.wait("session-open-full-diff-9-0");
+    fixture.click("session-open-full-diff-9-0");
+    fixture.view.run_until_parked_with_frame();
+    let is_diff_tab = fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        matches!(
+            shell.workspace_shell.model.active(),
+            Some(Tab::Diff { path, .. }) if path == "crates/zaino/src/tab_bar.rs"
+        )
+    });
+    assert!(is_diff_tab, "Open full diff should open the diff tab");
 }

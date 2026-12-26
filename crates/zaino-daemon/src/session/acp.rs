@@ -422,78 +422,69 @@ fn settle_oversized_line(
     let limit = lines::MAX_LINE_BYTES;
     match frame {
         lines::OversizedFrame::Request { id } => {
-            tracing::warn!(
-                kind = "request",
-                bytes,
-                limit,
-                "dropped ACP line above line limit"
-            );
-            let payload = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {
-                    "code": -32600,
-                    "message": format!("ACP request exceeds {limit} byte limit"),
-                },
-            });
-            if let Ok(text) = serde_json::to_string(&payload)
-                && outbound.send(text).is_err()
-            {
-                tracing::debug!("failed to answer oversized ACP request");
-            }
+            log_oversized_line("request", bytes, limit);
+            reject_oversized_request(&id, limit, outbound);
             false
         }
         lines::OversizedFrame::Response { id } => {
-            tracing::warn!(
-                kind = "response",
-                bytes,
-                limit,
-                "dropped ACP line above line limit"
-            );
-            if let Ok(mut guard) = pending.lock()
-                && let PendingResponses::Open(requests) = &mut *guard
-                && let Some(PendingResponse { reply, .. }) = requests.remove(&id)
-            {
-                drop(reply.send(Err(RejectedRequest {
-                    code: -32603,
-                    message: format!("ACP response exceeds {limit} byte limit"),
-                    limit: None,
-                })));
-            }
+            log_oversized_line("response", bytes, limit);
+            fail_oversized_response(id, limit, pending);
             false
         }
         lines::OversizedFrame::Notification => {
-            tracing::warn!(
-                kind = "notification",
-                bytes,
-                limit,
-                "dropped ACP line above line limit"
-            );
+            log_oversized_line("notification", bytes, limit);
             false
         }
         lines::OversizedFrame::ResponseUnknown => {
-            tracing::warn!(
-                kind = "response-unknown",
-                bytes,
-                limit,
-                "dropped ACP line above line limit"
-            );
-            if let Ok(mut guard) = pending.lock()
-                && let PendingResponses::Open(requests) = &mut *guard
-            {
-                requests.clear();
-            }
+            log_oversized_line("response-unknown", bytes, limit);
+            clear_pending_responses(pending);
             true
         }
         lines::OversizedFrame::Unknown => {
-            tracing::warn!(
-                kind = "unknown",
-                bytes,
-                limit,
-                "dropped ACP line above line limit"
-            );
+            log_oversized_line("unknown", bytes, limit);
             false
         }
+    }
+}
+
+fn log_oversized_line(kind: &'static str, bytes: usize, limit: usize) {
+    tracing::warn!(kind, bytes, limit, "dropped ACP line above line limit");
+}
+
+fn reject_oversized_request(id: &Value, limit: usize, outbound: &mpsc::UnboundedSender<String>) {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32600,
+            "message": format!("ACP request exceeds {limit} byte limit"),
+        },
+    });
+    if let Ok(text) = serde_json::to_string(&payload)
+        && outbound.send(text).is_err()
+    {
+        tracing::debug!("failed to answer oversized ACP request");
+    }
+}
+
+fn fail_oversized_response(id: i64, limit: usize, pending: &SharedPendingResponses) {
+    if let Ok(mut guard) = pending.lock()
+        && let PendingResponses::Open(requests) = &mut *guard
+        && let Some(PendingResponse { reply, .. }) = requests.remove(&id)
+    {
+        drop(reply.send(Err(RejectedRequest {
+            code: -32603,
+            message: format!("ACP response exceeds {limit} byte limit"),
+            limit: None,
+        })));
+    }
+}
+
+fn clear_pending_responses(pending: &SharedPendingResponses) {
+    if let Ok(mut guard) = pending.lock()
+        && let PendingResponses::Open(requests) = &mut *guard
+    {
+        requests.clear();
     }
 }
 

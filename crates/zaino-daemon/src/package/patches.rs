@@ -242,14 +242,20 @@ fn cleanup_stale_patches(patches_dir: &Path, active: &[PathBuf]) -> Result<(), P
     }
 
     if remaining == 0 {
-        if let Err(err) = std::fs::remove_dir(patches_dir) {
-            tracing::debug!(?err, path = %patches_dir.display(), "failed to remove empty patches dir");
-        }
-        if let Some(pkg_dir) = patches_dir.parent()
-            && let Err(err) = std::fs::remove_dir(pkg_dir)
-        {
-            tracing::debug!(?err, path = %pkg_dir.display(), "failed to remove empty package dir");
-        }
+        remove_empty_patch_dirs(patches_dir);
     }
     Ok(())
+}
+
+fn remove_empty_patch_dirs(patches_dir: &Path) {
+    remove_empty_dir(patches_dir, "failed to remove empty patches dir");
+    if let Some(pkg_dir) = patches_dir.parent() {
+        remove_empty_dir(pkg_dir, "failed to remove empty package dir");
+    }
+}
+
+fn remove_empty_dir(dir: &Path, message: &str) {
+    if let Err(err) = std::fs::remove_dir(dir) {
+        tracing::debug!(?err, path = %dir.display(), "{message}");
+    }
 }

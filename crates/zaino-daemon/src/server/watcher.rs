@@ -240,8 +240,24 @@ fn sync_watches(
     paths: &DaemonPaths,
 ) -> bool {
     let desired = desired_watches(paths);
-    let mut changed = false;
+    remove_stale_watches(watcher, registered, &desired);
 
+    let mut changed = false;
+    for (path, mode) in desired {
+        if registered.get(&path) == Some(&mode) {
+            continue;
+        }
+        changed |= register_watch(watcher, registered, path, mode);
+    }
+
+    changed
+}
+
+fn remove_stale_watches(
+    watcher: &mut RecommendedWatcher,
+    registered: &mut RegisteredRoots,
+    desired: &RegisteredRoots,
+) {
     let stale: Vec<PathBuf> = registered
         .keys()
         .filter(|path| !desired.contains_key(*path))
@@ -253,29 +269,30 @@ fn sync_watches(
         }
         registered.remove(&path);
     }
+}
 
-    for (path, mode) in desired {
-        if registered.get(&path) == Some(&mode) {
-            continue;
+fn register_watch(
+    watcher: &mut RecommendedWatcher,
+    registered: &mut RegisteredRoots,
+    path: PathBuf,
+    mode: RecursiveMode,
+) -> bool {
+    if registered.contains_key(&path)
+        && let Err(err) = watcher.unwatch(&path)
+    {
+        tracing::debug!(?err, path = %path.display(), "failed to replace watch");
+    }
+    match watcher.watch(&path, mode) {
+        Ok(()) => {
+            registered.insert(path, mode);
+            true
         }
-        if registered.contains_key(&path)
-            && let Err(err) = watcher.unwatch(&path)
-        {
-            tracing::debug!(?err, path = %path.display(), "failed to replace watch");
-        }
-        match watcher.watch(&path, mode) {
-            Ok(()) => {
-                registered.insert(path, mode);
-                changed = true;
-            }
-            Err(err) => {
-                registered.remove(&path);
-                tracing::warn!(?err, path = %path.display(), "failed to watch path");
-            }
+        Err(err) => {
+            registered.remove(&path);
+            tracing::warn!(?err, path = %path.display(), "failed to watch path");
+            false
         }
     }
-
-    changed
 }
 
 fn desired_watches(paths: &DaemonPaths) -> RegisteredRoots {

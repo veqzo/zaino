@@ -327,13 +327,7 @@ fn install_plan(
         }
     };
     if config_exists {
-        for link in &links {
-            let (link, repair) = RelayedLink::resume(root, link.clone())?;
-            if repair == Repair::Discarded {
-                tracing::info!(root = %root.display(), "dropped Session login copy left by a stopped Session");
-            }
-            launch.credential_links.push(link);
-        }
+        resume_credential_links(root, &links, launch)?;
     }
     let refresh = !plan.fresh_dirs.is_empty();
     if !reuse_config {
@@ -346,18 +340,7 @@ fn install_plan(
             create_config_with_parent(parent, root, create_config_dir)?;
             launch.new_dir = Some(NewConfigDir(Some(root.to_owned())));
         }
-        for name in plan.fresh_dirs {
-            let path = root.join(name);
-            match path.symlink_metadata() {
-                Ok(meta) => {
-                    ensure!(meta.is_dir(), "invalid Session directory");
-                    std::fs::remove_dir_all(&path)?;
-                }
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
-            }
-            create_private_dir_all(&path)?;
-        }
+        prepare_fresh_dirs(root, plan.fresh_dirs)?;
         for link in links {
             launch
                 .credential_links
@@ -373,21 +356,7 @@ fn install_plan(
                 })?;
             }
         }
-        for file in plan.files {
-            let relative = file.path.strip_prefix(root)?;
-            ensure!(
-                relative
-                    .components()
-                    .all(|part| matches!(part, Component::Normal(_))),
-                "invalid Session config path"
-            );
-            let parent = file.path.parent().context("missing Session file parent")?;
-            create_private_dir_all(parent)?;
-            write_bytes_atomic_nofollow(&file.path, &file.contents, FilePermissions::UserOnly)
-                .with_context(|| {
-                    format!("failed to write Session file `{}`", file.path.display())
-                })?;
-        }
+        write_plan_files(root, plan.files)?;
     }
     match plan.mcp {
         zaino_harness::McpInjection::JsonFile(native) => {
@@ -418,6 +387,57 @@ fn install_plan(
     launch.metadata = plan.metadata;
     launch.system_prompt = plan.system_prompt;
     launch.native_program_env = plan.native_program_env;
+    Ok(())
+}
+
+fn resume_credential_links(
+    root: &Path,
+    links: &[zaino_harness::CredentialLink],
+    launch: &mut PreparedLaunch,
+) -> anyhow::Result<()> {
+    for link in links {
+        let (link, repair) = RelayedLink::resume(root, link.clone())?;
+        if repair == Repair::Discarded {
+            tracing::info!(root = %root.display(), "dropped Session login copy left by a stopped Session");
+        }
+        launch.credential_links.push(link);
+    }
+    Ok(())
+}
+
+fn prepare_fresh_dirs(root: &Path, fresh_dirs: &[&str]) -> anyhow::Result<()> {
+    for name in fresh_dirs {
+        let path = root.join(name);
+        match path.symlink_metadata() {
+            Ok(meta) => {
+                ensure!(meta.is_dir(), "invalid Session directory");
+                std::fs::remove_dir_all(&path)?;
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        create_private_dir_all(&path)?;
+    }
+    Ok(())
+}
+
+fn write_plan_files(
+    root: &Path,
+    files: Vec<zaino_harness::SessionConfigFile>,
+) -> anyhow::Result<()> {
+    for file in files {
+        let relative = file.path.strip_prefix(root)?;
+        ensure!(
+            relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_))),
+            "invalid Session config path"
+        );
+        let parent = file.path.parent().context("missing Session file parent")?;
+        create_private_dir_all(parent)?;
+        write_bytes_atomic_nofollow(&file.path, &file.contents, FilePermissions::UserOnly)
+            .with_context(|| format!("failed to write Session file `{}`", file.path.display()))?;
+    }
     Ok(())
 }
 fn authorization() -> anyhow::Result<String> {

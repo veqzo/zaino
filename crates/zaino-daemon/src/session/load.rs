@@ -61,6 +61,39 @@ pub(super) struct LoadedSessions {
     max_seq_num: u64,
 }
 
+fn unpack_loaded_meta(
+    loaded: Result<super::store::PersistedSessionMeta, super::store::DamagedSession>,
+) -> (super::store::PersistedSessionMeta, Option<String>) {
+    match loaded {
+        Ok(meta) => (meta, None),
+        Err(damaged) => {
+            tracing::warn!(
+                session_id = %damaged.id,
+                path = %damaged.path.display(),
+                error = %damaged.error,
+                "cannot load Session metadata"
+            );
+            let detail = damaged.detail();
+            (damaged.synthetic_meta(), Some(detail))
+        }
+    }
+}
+
+fn sweep_session_credential_links(
+    store: &SessionDiskStore,
+    paths: &DaemonPaths,
+    id: &str,
+    harness_id: &str,
+) {
+    if let Some(harness) = zaino_harness::Harness::from_id(harness_id)
+        && let Err(error) = store
+            .config_dir(id)
+            .and_then(|root| config::sweep_credential_links(paths, harness, &root))
+    {
+        tracing::warn!(%error, session_id = %id, "failed to align Session login links");
+    }
+}
+
 pub(super) fn load_persisted_sessions(
     store: &SessionDiskStore,
     paths: &DaemonPaths,
@@ -75,19 +108,7 @@ pub(super) fn load_persisted_sessions(
     let mut max_seq_num = 0_u64;
 
     for loaded in loaded {
-        let (meta, damaged_detail) = match loaded {
-            Ok(meta) => (meta, None),
-            Err(damaged) => {
-                tracing::warn!(
-                    session_id = %damaged.id,
-                    path = %damaged.path.display(),
-                    error = %damaged.error,
-                    "cannot load Session metadata"
-                );
-                let detail = damaged.detail();
-                (damaged.synthetic_meta(), Some(detail))
-            }
-        };
+        let (meta, damaged_detail) = unpack_loaded_meta(loaded);
         if let Some(num) = meta
             .dto
             .id
@@ -97,13 +118,8 @@ pub(super) fn load_persisted_sessions(
             max_seq_num = max_seq_num.max(num);
         }
         let id = meta.dto.id.clone();
-        if !meta.dto.archived
-            && let Some(harness) = zaino_harness::Harness::from_id(&meta.dto.harness)
-            && let Err(error) = store
-                .config_dir(&id)
-                .and_then(|root| config::sweep_credential_links(paths, harness, &root))
-        {
-            tracing::warn!(%error, session_id = %id, "failed to align Session login links");
+        if !meta.dto.archived {
+            sweep_session_credential_links(store, paths, &id, &meta.dto.harness);
         }
         // A crash can leave the metadata of a running Session behind its log.
         let running = matches!(

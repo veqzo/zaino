@@ -161,36 +161,66 @@ fn respond_to_request(
         reply,
     } = request;
     if method == "session/request_permission" {
-        if let Err(detail) = validate_permission_request(&params) {
-            tracing::debug!(
-                method = %method,
-                detail,
-                "rejecting invalid ACP request"
-            );
-            if let Err(err) = reply.error(-32602, "Invalid params") {
-                tracing::debug!(?err, "failed to reject invalid ACP request");
-            }
-        } else {
-            let in_turn = reader_pending
-                .lock()
-                .is_ok_and(|pending| pending.any_method("session/prompt"));
-            let message = AcpIncoming::PermissionRequest {
-                reply,
-                params,
-                in_turn,
-            };
-            if let Err(err) = in_tx.send(message)
-                && let AcpIncoming::PermissionRequest { reply, .. } = err.0
-                && let Err(err) = reply.error(-32603, "Internal error")
-            {
-                tracing::debug!(?err, "failed to answer undelivered ACP request");
-            }
-        }
+        handle_permission_request(&method, params, reply, reader_pending, in_tx);
     } else {
-        tracing::debug!(method = %method, "rejecting unknown ACP request");
-        if let Err(err) = reply.error(-32601, "Method not found") {
-            tracing::debug!(?err, "failed to reject unknown ACP request");
-        }
+        reject_unknown_request(&method, reply);
+    }
+}
+
+fn handle_permission_request(
+    method: &str,
+    params: Value,
+    reply: AcpReply,
+    reader_pending: &SharedPendingResponses,
+    in_tx: &mpsc::UnboundedSender<AcpIncoming>,
+) {
+    if let Err(detail) = validate_permission_request(&params) {
+        reject_invalid_request(method, detail, reply);
+        return;
+    }
+    let in_turn = reader_pending
+        .lock()
+        .is_ok_and(|pending| pending.any_method("session/prompt"));
+    let message = AcpIncoming::PermissionRequest {
+        reply,
+        params,
+        in_turn,
+    };
+    if let Err(err) = in_tx.send(message)
+        && let AcpIncoming::PermissionRequest { reply, .. } = err.0
+    {
+        reply_error_logged(
+            reply,
+            -32603,
+            "Internal error",
+            "failed to answer undelivered ACP request",
+        );
+    }
+}
+
+fn reject_invalid_request(method: &str, detail: &'static str, reply: AcpReply) {
+    tracing::debug!(method = %method, detail, "rejecting invalid ACP request");
+    reply_error_logged(
+        reply,
+        -32602,
+        "Invalid params",
+        "failed to reject invalid ACP request",
+    );
+}
+
+fn reject_unknown_request(method: &str, reply: AcpReply) {
+    tracing::debug!(method = %method, "rejecting unknown ACP request");
+    reply_error_logged(
+        reply,
+        -32601,
+        "Method not found",
+        "failed to reject unknown ACP request",
+    );
+}
+
+fn reply_error_logged(reply: AcpReply, code: i64, message: &str, log_message: &str) {
+    if let Err(err) = reply.error(code, message) {
+        tracing::debug!(?err, "{log_message}");
     }
 }
 fn forward_notification(

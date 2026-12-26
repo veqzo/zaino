@@ -28,6 +28,62 @@ pub(super) enum PromptSource {
     },
 }
 
+fn is_first_prompt(source: &PromptSource, record: &super::SessionRecord) -> bool {
+    !matches!(source, PromptSource::Child { .. })
+        && record.dto.progress.as_ref().is_none_or(|p| {
+            if p.pinned {
+                record.observed.is_none()
+            } else {
+                p.binding.is_none()
+            }
+        })
+        && !record.history.prompted()
+}
+
+fn apply_prompt_binding(
+    record: &mut super::SessionRecord,
+    binding: Option<zaino_protocol::TicketBinding>,
+) -> bool {
+    let pinned = record.dto.progress.as_ref().is_some_and(|p| p.pinned);
+    let changed = binding.is_some() && !pinned;
+    if let Some(binding) = binding {
+        if pinned {
+            record.observed = Some(binding);
+        } else {
+            record.dto.progress.get_or_insert_default().binding = Some(binding);
+        }
+    }
+    changed
+}
+
+fn prompt_submitted_event(
+    source: PromptSource,
+    text: &str,
+    paths: &mut Vec<PromptResource>,
+) -> SessionEventKind {
+    match source {
+        PromptSource::Child { session_id, turn } => SessionEventKind::ChildResultSubmitted {
+            session_id,
+            turn,
+            text: text.to_owned(),
+        },
+        PromptSource::Client {
+            paths: selected,
+            prompt_id,
+        } => {
+            *paths = selected;
+            SessionEventKind::PromptSubmitted {
+                text: text.to_owned(),
+                prompt_id,
+            }
+        }
+        PromptSource::Parent => SessionEventKind::PromptSubmitted {
+            text: text.to_owned(),
+            prompt_id: None,
+        },
+    }
+}
+
 fn check_admission(dto: &SessionDto, session_id: &str) -> Result<(), SessionError> {
     if dto.archived {
         return Err(SessionError::Archived {
@@ -217,15 +273,7 @@ impl SessionManager {
                 continue;
             }
 
-            let first_prompt = !matches!(source, PromptSource::Child { .. })
-                && guard.dto.progress.as_ref().is_none_or(|p| {
-                    if p.pinned {
-                        guard.observed.is_none()
-                    } else {
-                        p.binding.is_none()
-                    }
-                })
-                && !guard.history.prompted();
+            let first_prompt = is_first_prompt(&source, &guard);
             let binding = if first_prompt {
                 let remote = self.workspaces.github_remote(&guard.dto.workspace_id)?;
                 progress::ticket_binding(
@@ -236,42 +284,9 @@ impl SessionManager {
             } else {
                 None
             };
-            let pinned = guard.dto.progress.as_ref().is_some_and(|p| p.pinned);
-            let changed = binding.is_some() && !pinned;
-            if let Some(binding) = binding {
-                if pinned {
-                    guard.observed = Some(binding);
-                } else {
-                    guard.dto.progress.get_or_insert_default().binding = Some(binding);
-                }
-            }
-            record_and_emit(
-                &mut guard,
-                &self.notifications,
-                match source {
-                    PromptSource::Child { session_id, turn } => {
-                        SessionEventKind::ChildResultSubmitted {
-                            session_id,
-                            turn,
-                            text: text.clone(),
-                        }
-                    }
-                    PromptSource::Client {
-                        paths: selected,
-                        prompt_id,
-                    } => {
-                        paths = selected;
-                        SessionEventKind::PromptSubmitted {
-                            text: text.clone(),
-                            prompt_id,
-                        }
-                    }
-                    PromptSource::Parent => SessionEventKind::PromptSubmitted {
-                        text: text.clone(),
-                        prompt_id: None,
-                    },
-                },
-            );
+            let changed = apply_prompt_binding(&mut guard, binding);
+            let event = prompt_submitted_event(source, &text, &mut paths);
+            record_and_emit(&mut guard, &self.notifications, event);
             if changed {
                 self.ticket_bindings_changed.notify_one();
                 let progress = guard.dto.progress.clone().unwrap_or_default();

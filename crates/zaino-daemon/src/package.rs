@@ -3,6 +3,7 @@
 mod cache;
 mod merge;
 mod patches;
+mod rollback;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ use self::cache::{
 pub(crate) use self::cache::{MAX_BLOB_BYTES, MAX_PACKAGE_BYTES};
 use self::merge::{StagedSkillMerge, apply_staged_skill_trees, stage_package_merge};
 use self::patches::{read_existing_patch_summaries, sync_package_patches};
+use self::rollback::{rollback_add, rollback_dir, rollback_written};
 use crate::generate::atomic_write::write_bytes_atomic;
 use crate::git::{GitError, is_local_repo, run_git_with_protocol};
 use crate::paths::DaemonPaths;
@@ -583,38 +585,6 @@ fn prepare_skill(
         files,
         skipped_symlinks: read.skipped_symlinks,
     })
-}
-
-/// Removes skill directories written before a failed add.
-fn rollback_written(written_dirs: &[PathBuf]) {
-    for dir in written_dirs {
-        rollback_dir(dir);
-    }
-}
-
-fn rollback_dir(dir: &Path) {
-    if let Err(err) = std::fs::remove_dir_all(dir) {
-        tracing::debug!(?err, path = %dir.display(), "add rollback remove failed");
-    }
-}
-
-/// Removes everything `add_package` wrote after a failure past the first write.
-fn rollback_add(store_root: &StoreRoot, manifest: &PackageManifest, written_dirs: &[PathBuf]) {
-    rollback_written(written_dirs);
-    let manifest_path = manifest_file_path(store_root, &manifest.name);
-    if let Err(err) = std::fs::remove_file(&manifest_path) {
-        tracing::debug!(?err, path = %manifest_path.display(), "add rollback manifest remove failed");
-    }
-    let patches_dir = store_root
-        .as_path()
-        .join("packages")
-        .join(manifest.name.as_str());
-    if let Err(err) = std::fs::remove_dir_all(&patches_dir) {
-        tracing::debug!(?err, path = %patches_dir.display(), "add rollback patches remove failed");
-    }
-    if let Err(err) = sync_third_party_notices(store_root) {
-        tracing::debug!(?err, "add rollback notices refresh failed");
-    }
 }
 
 /// Lists all installed Skill packages, recomputing local patch summaries and checking upstream refs.

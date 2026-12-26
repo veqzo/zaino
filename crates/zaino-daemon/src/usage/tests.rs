@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use super::*;
 use crate::generate::load_secrets_with_env;
 use crate::paths::PathOverrides;
+use zaino_harness::LoginMode;
 
 const TOKEN: &str = "synthetic-usage-guard-value";
 const TOKEN_2: &str = "synthetic-usage-guard-value-2";
@@ -1356,6 +1357,7 @@ fn fake_app_server_reader() -> AppServerUsageReader {
         merge: fake_merge,
         parse: fake_parse,
         classify_error: fake_classify_error,
+        login_path: |_| None,
         refusal_limit: 3,
     }
 }
@@ -1690,5 +1692,276 @@ done
         1,
         "unexpected exit must back off instead of spinning"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn persistent_app_server_waits_for_next_read_and_rate_limit_after_restart()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let read_log = dir.path().join("reads.log");
+    let script = write_executable_script(
+        dir.path(),
+        "fake-restart-wait.sh",
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"ok":true}}}}'
+      ;;
+    *'"method":"account/rateLimits/read"'*)
+      echo "read" >> "{}"
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"five_hour\":12.0}}}}"
+      ;;
+  esac
+done
+"#,
+            read_log.display()
+        ),
+    )?;
+    let home = tempfile::tempdir()?;
+    let manager = Arc::new(manager(home.path())?);
+    let harness = Harness::ALL[0];
+    let mut notifications = manager.notifications.subscribe();
+    let cancel = CancellationToken::new();
+    let reader = fake_app_server_reader();
+    let task = tokio::spawn({
+        let manager = Arc::clone(&manager);
+        let cancel = cancel.clone();
+        async move {
+            manager
+                .run_app_server_loop(
+                    harness,
+                    script.as_os_str(),
+                    &[],
+                    &reader,
+                    AppServerConfig {
+                        poll_interval: Duration::from_secs(60),
+                        read_timeout: Duration::from_secs(5),
+                    },
+                    cancel,
+                )
+                .await;
+        }
+    });
+
+    let demand = manager.demand();
+    wait_published(&mut notifications).await?;
+    assert_eq!(std::fs::read_to_string(&read_log)?.lines().count(), 1);
+    drop(demand);
+
+    let _demand = manager.demand();
+    let settle = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(120)));
+    tokio::select! {
+        notification = notifications.recv() => {
+            anyhow::bail!("unexpected read before next_read elapsed: {notification:?}");
+        }
+        res = settle => { res?; }
+    }
+    assert_eq!(
+        std::fs::read_to_string(&read_log)?.lines().count(),
+        1,
+        "restart must respect next_read instead of reading immediately"
+    );
+
+    manager.wake.send_modify(|seq| *seq = seq.wrapping_add(1));
+    wait_published(&mut notifications).await?;
+    assert_eq!(std::fs::read_to_string(&read_log)?.lines().count(), 2);
+
+    cancel.cancel();
+    await_real_time("restart-wait shutdown", task).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn persistent_app_server_resets_restart_backoff_after_successful_read() -> anyhow::Result<()>
+{
+    tokio::time::pause();
+    let dir = tempfile::tempdir()?;
+    let run_log = dir.path().join("runs.log");
+    let script = write_executable_script(
+        dir.path(),
+        "fake-flaky.sh",
+        &format!(
+            r#"#!/bin/sh
+echo "run" >> "{}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"ok":true}}}}'
+      ;;
+    *'"method":"account/rateLimits/read"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"five_hour\":20.0}}}}"
+      exit 1
+      ;;
+  esac
+done
+"#,
+            run_log.display()
+        ),
+    )?;
+    let home = tempfile::tempdir()?;
+    let manager = Arc::new(manager(home.path())?);
+    let harness = Harness::ALL[0];
+    let mut notifications = manager.notifications.subscribe();
+    let cancel = CancellationToken::new();
+    let reader = fake_app_server_reader();
+    let _demand = manager.demand();
+    let task = tokio::spawn({
+        let manager = Arc::clone(&manager);
+        let cancel = cancel.clone();
+        async move {
+            manager
+                .run_app_server_loop(
+                    harness,
+                    script.as_os_str(),
+                    &[],
+                    &reader,
+                    AppServerConfig {
+                        poll_interval: Duration::from_secs(60),
+                        read_timeout: Duration::from_secs(5),
+                    },
+                    cancel,
+                )
+                .await;
+        }
+    });
+
+    wait_published(&mut notifications).await?;
+    wait_published(&mut notifications).await?;
+    assert_eq!(std::fs::read_to_string(&run_log)?.lines().count(), 1);
+
+    // Use `sleep` instead of `advance` so paused time only jumps once the poller is parked.
+    tokio::time::sleep(Duration::from_mins(5)).await;
+    wait_published(&mut notifications).await?;
+    wait_published(&mut notifications).await?;
+    assert_eq!(std::fs::read_to_string(&run_log)?.lines().count(), 2);
+
+    tokio::time::sleep(Duration::from_mins(5)).await;
+    wait_published(&mut notifications).await?;
+    assert_eq!(
+        std::fs::read_to_string(&run_log)?.lines().count(),
+        3,
+        "restart backoff must reset after a successful read"
+    );
+
+    cancel.cancel();
+    await_real_time("backoff-reset shutdown", task).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn persistent_app_server_login_file_change_ends_refusal_stop() -> anyhow::Result<()> {
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches AppServerUsageReader::login_path signature"
+    )]
+    fn test_login_path(home: &Path) -> Option<std::path::PathBuf> {
+        Some(home.join("synthetic-login.json"))
+    }
+    tokio::time::pause();
+    let dir = tempfile::tempdir()?;
+    let run_log = dir.path().join("login-runs.log");
+    let home = tempfile::tempdir()?;
+    let login_file = home.path().join("synthetic-login.json");
+    std::fs::write(&login_file, r#"{"synthetic":"v1"}"#)?;
+
+    let script = write_executable_script(
+        dir.path(),
+        "fake-login-change.sh",
+        &format!(
+            r#"#!/bin/sh
+echo "run" >> "{}"
+runs=$(wc -l < "{}")
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"ok":true}}}}'
+      ;;
+    *'"method":"account/rateLimits/read"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      if [ "$runs" -eq 1 ]; then
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{{\"code\":-32600,\"message\":\"account authentication required\"}}}}"
+      else
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"five_hour\":42.0}}}}"
+      fi
+      ;;
+  esac
+done
+"#,
+            run_log.display(),
+            run_log.display()
+        ),
+    )?;
+    let mut reader = fake_app_server_reader();
+    reader.login_path = test_login_path;
+
+    let manager = Arc::new(manager(home.path())?);
+    let harness = Harness::ALL[0];
+    let mut notifications = manager.notifications.subscribe();
+    let cancel = CancellationToken::new();
+    let _demand = manager.demand();
+    let task = tokio::spawn({
+        let manager = Arc::clone(&manager);
+        let cancel = cancel.clone();
+        async move {
+            manager
+                .run_app_server_loop(
+                    harness,
+                    script.as_os_str(),
+                    &[],
+                    &reader,
+                    AppServerConfig {
+                        poll_interval: Duration::from_secs(60),
+                        read_timeout: Duration::from_secs(120),
+                    },
+                    cancel,
+                )
+                .await;
+        }
+    });
+
+    // Three consecutive automatic refusals (without manual refresh) stop reads.
+    wait_published(&mut notifications).await?;
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        wait_published(&mut notifications).await?;
+    }
+    assert_eq!(std::fs::read_to_string(&run_log)?.lines().count(), 1);
+
+    // An unchanged login file stays stopped across further poll ticks.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(
+        std::fs::read_to_string(&run_log)?.lines().count(),
+        1,
+        "unchanged login file must stay in refusal stop"
+    );
+
+    // Replace login file (new inode + metadata) without daemon reading contents.
+    let digest_before = login_file_digest(&reader, home.path());
+    let replacement = home.path().join("synthetic-login-v2.json");
+    std::fs::write(&replacement, r#"{"synthetic":"v2"}"#)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test swaps synthetic login fixture"
+    )]
+    std::fs::rename(&replacement, &login_file)?;
+    let digest_after = login_file_digest(&reader, home.path());
+    assert_ne!(digest_before, digest_after, "login file digest must change");
+
+    // Next poll tick detects the metadata change, ends refusal stop, and reads successfully.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    wait_published(&mut notifications).await?;
+    let entry = &manager.get().await.harnesses[harness.as_str()];
+    assert_eq!(entry.status, UsageStatus::Available);
+    assert_eq!(entry.windows[0].used_percent, Some(42.0));
+    assert_eq!(std::fs::read_to_string(&run_log)?.lines().count(), 2);
+
+    cancel.cancel();
+    await_real_time("login-change shutdown", task).await??;
     Ok(())
 }

@@ -1263,7 +1263,7 @@ async fn a_new_drift_count_redraws_the_cached_sidebar(app: &mut TestAppContext) 
 }
 
 #[gpui::test]
-async fn offline_typing_redraws_the_draft_with_reduce_motion(app: &mut TestAppContext) {
+async fn offline_typing_leaves_the_draft_and_composer_unchanged(app: &mut TestAppContext) {
     let mut fixture = Fixture::base(app).await.unwrap();
     fixture.open_session();
     let composer = fixture.wait("session-composer");
@@ -1272,22 +1272,37 @@ async fn offline_typing_redraws_the_draft_with_reduce_motion(app: &mut TestAppCo
     fixture
         .view
         .simulate_click(composer.center(), Modifiers::default());
+    fixture.view.simulate_input("before");
+    fixture.settle(Duration::from_secs(1));
     fixture.shell.update(&mut fixture.view, |shell, cx| {
         *shell.connection = crate::model::ConnectionState::Offline {
             reason: "gone".into(),
         };
         cx.notify();
     });
-    fixture.wait("session-composer");
-    // The first key after a click redraws the window. The later keys do not.
+    fixture.wait("session-composer-disabled");
+    fixture
+        .view
+        .simulate_click(composer.center(), Modifiers::default());
     fixture.view.simulate_input("d");
     fixture.settle(Duration::from_secs(1));
     redraw_budget::reset();
     fixture.view.simulate_input("raft");
     fixture.view.run_until_parked_with_frame();
-    assert!(
-        redraw_budget::measurement(0).renders(View::Composer) > 0,
-        "the typed text must be drawn"
+    fixture.shell.read_with(&fixture.view, |shell, _| {
+        assert_eq!(
+            shell
+                .workspace_shell
+                .sessions
+                .draft_text(&fixture.session_id),
+            Some("before"),
+            "offline typing must not change the draft"
+        );
+    });
+    assert_eq!(
+        redraw_budget::measurement(0).renders(View::Composer),
+        0,
+        "offline typing must not redraw the disabled composer"
     );
 }
 
@@ -1997,7 +2012,7 @@ async fn offline_bar_height_follows_the_connections(app: &mut TestAppContext) {
     });
     fixture.view.run_until_parked_with_frame();
     let offline = height(&mut fixture);
-    assert!((offline - 90.5).abs() <= 1.0, "offline {offline}");
+    assert!((offline - 80.0).abs() <= 1.0, "offline {offline}");
 
     peer.update(&mut fixture.view, |shell, cx| {
         *shell.connection = ConnectionState::Offline {
@@ -2007,7 +2022,7 @@ async fn offline_bar_height_follows_the_connections(app: &mut TestAppContext) {
     });
     fixture.view.run_until_parked_with_frame();
     let both = height(&mut fixture);
-    assert!((both - 101.0).abs() <= 1.0, "both offline {both}");
+    assert!((both - 90.5).abs() <= 1.0, "both offline {both}");
 }
 
 #[gpui::test]

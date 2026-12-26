@@ -6,6 +6,7 @@ pub(crate) mod daemons;
 #[path = "../../tests/fixtures/screenshot_demo.rs"]
 pub(super) mod demo;
 mod lineups;
+mod offline;
 pub(crate) mod packages;
 mod palette;
 mod quit;
@@ -1186,7 +1187,8 @@ impl ZainoShell {
         now: Instant,
     ) -> gpui::Div {
         let usage_notice = self.render_usage_notice(window, cx);
-        let content = match &*self.connection {
+        let connection = (*self.connection).clone();
+        let content = match connection {
             ConnectionState::Connecting | ConnectionState::Retrying => div()
                 .size_full()
                 .flex()
@@ -1198,47 +1200,9 @@ impl ZainoShell {
                         .text_color(colors::TEXT_3.to_hsla())
                         .child("Connecting to zaino-daemon…"),
                 ),
-            ConnectionState::Offline { reason } => div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(unit(12.0))
-                .child(
-                    div()
-                        .text_size(unit(18.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(colors::TEXT.to_hsla())
-                        .child("Daemon offline"),
-                )
-                .child(
-                    div()
-                        .max_w(unit(440.0))
-                        .text_size(unit(13.0))
-                        .text_color(colors::TEXT_3.to_hsla())
-                        .child(reason.clone()),
-                )
-                .child(
-                    div()
-                        .id("offline-retry-btn")
-                        .track_focus(&self.retry_focus)
-                        .px(unit(16.0))
-                        .py(unit(8.0))
-                        .rounded(unit(layout::BUTTON_RADIUS))
-                        .bg(colors::PRIMARY_BG.to_hsla())
-                        .text_color(colors::PRIMARY_FG.to_hsla())
-                        .text_size(unit(13.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .border(unit(layout::FOCUS_RING_WIDTH))
-                        .border_color(colors::TRANSPARENT.to_hsla())
-                        .cursor_pointer()
-                        .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
-                        .keyboard_control()
-                        .on_click(cx.listener(|this, _, _, cx| this.retry_daemon(cx)))
-                        .child("Retry"),
-                )
-                .children(self.offline_draft(window, cx, now)),
+            ConnectionState::Offline { reason } => {
+                self.render_offline_page(reason, window, cx, now)
+            }
             ConnectionState::Connected { .. } => match self.state.route {
                 NavRoute::AgentConfig(_) => self.render_agent_config_page(cx, now),
                 NavRoute::Settings => cached_page(self.settings_page.clone()),
@@ -1277,46 +1241,45 @@ impl ZainoShell {
                     })
                     .children(usage_notice)
                     // Scroll scaled pages independently of the drawer and tabs.
-                    .child(if window.rem_size() > px(crate::theme::BASE_REM) {
-                        // A Session reflows, so it needs less width than the other pages
-                        // and fits beside the sidebar without a horizontal scroll.
-                        let min_width = match self.state.route {
-                            NavRoute::Settings => SETTINGS_SCALED_MIN_WIDTH,
-                            _ if self.shows_session() => 590.,
-                            _ => 650.,
-                        };
-                        let page_key = self.scaled_page_key();
-                        let scroll = self
-                            .scaled_page_scrolls
-                            .entry(page_key.clone())
-                            .or_default()
-                            .clone();
-                        let scroll_name = format!("scaled-page-{page_key}");
-                        crate::ui::scrollbar::scrolled_with(
-                            scroll_name.clone(),
-                            scroll,
+                    .child(
+                        if window.rem_size() > px(crate::theme::BASE_REM) && !self.shows_session() {
+                            let min_width = match self.state.route {
+                                NavRoute::Settings => SETTINGS_SCALED_MIN_WIDTH,
+                                _ => 650.,
+                            };
+                            let page_key = self.scaled_page_key();
+                            let scroll = self
+                                .scaled_page_scrolls
+                                .entry(page_key.clone())
+                                .or_default()
+                                .clone();
+                            let scroll_name = format!("scaled-page-{page_key}");
+                            crate::ui::scrollbar::scrolled_with(
+                                scroll_name.clone(),
+                                scroll,
+                                div()
+                                    .id(gpui::SharedString::from(scroll_name))
+                                    .flex_1()
+                                    .min_h(unit(0.))
+                                    .overflow_scroll()
+                                    .child(
+                                        div()
+                                            .debug_selector(|| "scaled-page-content".into())
+                                            .size_full()
+                                            .min_w(unit(min_width))
+                                            .min_h(unit(540.))
+                                            .child(content),
+                                    ),
+                            )
+                            .into_any_element()
+                        } else {
                             div()
-                                .id(gpui::SharedString::from(scroll_name))
                                 .flex_1()
                                 .min_h(unit(0.))
-                                .overflow_scroll()
-                                .child(
-                                    div()
-                                        .debug_selector(|| "scaled-page-content".into())
-                                        .size_full()
-                                        .min_w(unit(min_width))
-                                        .min_h(unit(540.))
-                                        .child(content),
-                                ),
-                        )
-                        .into_any_element()
-                    } else {
-                        div()
-                            .flex_1()
-                            .min_h(unit(0.))
-                            .child(content)
-                            .into_any_element()
-                    })
+                                .child(content)
+                                .into_any_element()
+                        },
+                    )
                     .child(Layer::Float.raise(island))
                     .child(self.wave_bounds.measure().absolute().inset_0().size_full())
                     .child(Layer::Overlay.raise(toast)),

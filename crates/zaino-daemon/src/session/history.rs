@@ -356,6 +356,10 @@ impl SessionRecord {
                 }
                 selection.available.clear();
             }
+            let harness = self.harness;
+            if let Some(mode) = self.dto.mode.as_mut() {
+                super::selections::normalize_mode_selection(harness, mode);
+            }
             break;
         }
 

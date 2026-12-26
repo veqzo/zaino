@@ -144,7 +144,7 @@ async fn a_double_click_selects_a_word_and_a_triple_click_a_line(app: &mut TestA
 async fn a_click_elsewhere_ends_the_selection(app: &mut TestAppContext) {
     let mut fixture = conversation(app).await.unwrap();
     select_all_messages(&mut fixture);
-    fixture.click("session-meta");
+    fixture.click("session-composer-box");
     assert_eq!(copied(&mut fixture), "kept");
 
     select_all_messages(&mut fixture);
@@ -315,7 +315,7 @@ async fn the_selection_is_painted_in_the_accent_colour(app: &mut TestAppContext)
     assert_eq!(painted(&mut fixture), 0);
     select_all_messages(&mut fixture);
     assert_eq!(painted(&mut fixture), 4);
-    fixture.click("session-meta");
+    fixture.click("session-composer-box");
     assert_eq!(painted(&mut fixture), 0);
 }
 

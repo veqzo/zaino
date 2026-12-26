@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 use zaino_config::{Frontmatter, HookTool};
 use zaino_protocol::HarnessKind;
 
+/// Display label of the mode that asks before each action (`DESIGN.md` §4.5).
+pub const ASKING_MODE_LABEL: &str = "Ask first";
+
 /// Supported coding-agent Harnesses in Phase 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(from = "HarnessKind", into = "HarnessKind")]
@@ -165,6 +168,26 @@ impl Harness {
     /// Returns the default Machine login mode for sessionless Usage resolution.
     pub const fn default_login_mode(self) -> crate::LoginMode {
         self.adapter().default_login_mode
+    }
+
+    /// Mode id where this Harness asks before each action, when it has one.
+    pub const fn asking_mode(self) -> Option<&'static str> {
+        self.adapter().asking_mode
+    }
+
+    /// Whether `mode_id` is the asking mode of this Harness.
+    pub fn is_asking_mode(self, mode_id: &str) -> bool {
+        self.asking_mode() == Some(mode_id)
+    }
+
+    /// Display label for a mode option. The asking mode reads "Ask first";
+    /// other modes and Harnesses without one keep their own names.
+    pub fn mode_label<'a>(self, mode_id: &str, harness_name: &'a str) -> &'a str {
+        if self.is_asking_mode(mode_id) {
+            ASKING_MODE_LABEL
+        } else {
+            harness_name
+        }
     }
 
     /// Declares secret environment variable names owned by this Harness.
@@ -380,6 +403,7 @@ pub(crate) struct Adapter {
     pub(crate) usage_source: fn(&crate::ResolvedLogin<'_>) -> crate::UsageSource,
     pub(crate) usage_program: Option<&'static str>,
     pub(crate) default_login_mode: crate::LoginMode,
+    pub(crate) asking_mode: Option<&'static str>,
     pub(crate) secret_env_vars: &'static [&'static str],
     pub(crate) account_reader: Option<crate::AccountReader>,
     pub(crate) acp_input_limit: Option<usize>,
@@ -391,6 +415,25 @@ pub(crate) struct Adapter {
     pub(crate) acp_launch_spec: fn() -> AcpLaunchSpec,
     pub(crate) session_login_requires_program: bool,
     pub(crate) session_config: Option<SessionConfigSlot>,
+}
+
+#[test]
+fn each_adapter_defines_its_asking_mode_label() {
+    for (harness, asking_mode, other_label) in [
+        (Harness::Claude, Some("default"), "Plan"),
+        (Harness::Agy, Some("default"), "accept-edits"),
+        (Harness::Codex, Some("read-only"), "workspace-write"),
+        (Harness::OpenCode, None, "build"),
+    ] {
+        assert_eq!(harness.asking_mode(), asking_mode);
+        if let Some(mode_id) = asking_mode {
+            assert!(harness.is_asking_mode(mode_id));
+            assert_eq!(harness.mode_label(mode_id, "Harness default"), "Ask first");
+        }
+        assert!(!harness.is_asking_mode(other_label));
+        assert_eq!(harness.mode_label(other_label, other_label), other_label);
+    }
+    assert_eq!(Harness::OpenCode.mode_label("build", "Build"), "Build");
 }
 
 #[test]

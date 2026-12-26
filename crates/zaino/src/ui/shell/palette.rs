@@ -73,6 +73,7 @@ struct SessionMeta {
     state: SessionStateKind,
     updated_at_ms: u64,
 }
+
 #[derive(Clone, Debug)]
 struct PaletteEntry {
     title: String,
@@ -82,6 +83,7 @@ struct PaletteEntry {
     shortcut: Option<String>,
     session: Option<SessionMeta>,
 }
+
 #[derive(Clone, Debug)]
 struct PaletteSession {
     title: String,
@@ -91,6 +93,7 @@ struct PaletteSession {
     state: SessionStateKind,
     updated_at_ms: u64,
 }
+
 pub(super) struct PaletteView {
     shell: WeakEntity<ZainoShell>,
     models: Vec<Entity<Arc<Workspaces>>>,

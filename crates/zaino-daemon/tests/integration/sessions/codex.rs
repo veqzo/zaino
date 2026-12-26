@@ -102,6 +102,25 @@ fn assert_dir_contains_no_text(root: &Path, needle: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// Reruns `test` in a child process that has synthetic Codex API keys, because
+/// the in-process Daemon passes its own environment to the agent.
+fn rerun_with_codex_api_keys(test: &str) -> anyhow::Result<bool> {
+    const API_KEYS: [&str; 2] = ["OPENAI_API_KEY", "CODEX_API_KEY"];
+    const SYNTHETIC: &str = "synthetic-fixture";
+    if API_KEYS
+        .iter()
+        .all(|key| std::env::var_os(key).is_some_and(|value| value == SYNTHETIC))
+    {
+        return Ok(false);
+    }
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test])
+        .envs(API_KEYS.map(|key| (key, SYNTHETIC)))
+        .status()?;
+    anyhow::ensure!(status.success(), "Codex API key test failed");
+    Ok(true)
+}
+
 #[tokio::test]
 async fn codex_unapproved_role_mcp_refuses_start_records_pending_and_runs_after_approval()
 -> anyhow::Result<()> {
@@ -264,6 +283,11 @@ async fn codex_unapproved_role_mcp_refuses_start_records_pending_and_runs_after_
 #[tokio::test]
 async fn codex_daemon_passes_system_prompt_and_mcp_strips_api_keys_keeps_home_unchanged_and_hides_secret()
 -> anyhow::Result<()> {
+    if rerun_with_codex_api_keys(
+        "sessions::codex::codex_daemon_passes_system_prompt_and_mcp_strips_api_keys_keeps_home_unchanged_and_hides_secret",
+    )? {
+        return Ok(());
+    }
     let test = SessionTestHarness::start().await?;
     let home = test.tmp.path().to_path_buf();
     let store = home.join(".zaino");

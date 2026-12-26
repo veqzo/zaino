@@ -17,7 +17,7 @@ const IGNORE_ATTR: &str = concat!("#[", "ignore");
 const CRATE_ALLOW: &str = concat!("#![", "allow(");
 /// The only functions that convert a size-checked protocol `Frame` to `Message::Text`.
 const MESSAGE_TEXT_SITES: [(&str, &str); 2] = [
-    ("zaino-daemon/src/server.rs", "into_message"),
+    ("zaino-daemon/src/server/connection.rs", "into_message"),
     ("zaino/src/daemon_client/ws.rs", "into_message"),
 ];
 const DEPENDENCY_DIRECTIONS: [(&str, &[&str]); 5] = [

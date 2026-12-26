@@ -16,9 +16,6 @@ pub struct StreamingMarkdown {
     open_tail: String,
     finished: Vec<Arc<MarkdownBlock>>,
     open_blocks: Vec<Arc<MarkdownBlock>>,
-    /// When true, completed plain lines outside fences/tables/quotes commit immediately
-    /// once the following line starts, keeping streaming layout O(1) on long single-newline runs.
-    flush_plain_lines: bool,
     /// Number of times a prefix or tail was parsed. Used by tests to prove finished blocks
     /// are never re-parsed.
     tail_parse_count: usize,
@@ -28,19 +25,9 @@ pub struct StreamingMarkdown {
 
 impl StreamingMarkdown {
     /// Creates an empty streaming parser.
-    #[cfg(test)]
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Creates a streaming parser configured for the Session timeline.
-    #[must_use]
-    pub fn for_timeline() -> Self {
-        Self {
-            flush_plain_lines: true,
-            ..Self::default()
-        }
     }
 
     /// Returns the raw Markdown source accumulated so far ("Copy message").
@@ -113,7 +100,7 @@ impl StreamingMarkdown {
 
     fn flush_finished(&mut self) -> usize {
         let mut committed = 0;
-        while let Some(cut) = find_finished_prefix_end(&self.open_tail, self.flush_plain_lines) {
+        while let Some(cut) = find_finished_prefix_end(&self.open_tail) {
             let prefix = self.open_tail[..cut].to_owned();
             self.open_tail.drain(..cut);
             let blocks = self.parse_tail_text(&prefix);
@@ -251,17 +238,15 @@ fn is_incomplete_table(text: &str) -> bool {
 
 /// Finds a safe byte offset at the end of a completed top-level block inside `text`.
 ///
-/// Only splits after a line ending (`\n`) so partial tokens, fences, links, and multi-byte
-/// characters stay together in `open_tail` until their block ends.
-fn find_finished_prefix_end(text: &str, flush_plain_lines: bool) -> Option<usize> {
+/// Only splits after a line ending (`\n`) so partial tokens, fences, links, soft-wrapped
+/// paragraphs, list continuations, lazy quotes, and multi-byte characters stay together
+/// until their block ends.
+fn find_finished_prefix_end(text: &str) -> Option<usize> {
     let mut offset = 0;
     let mut fence: Option<Fence> = None;
     let mut saw_content = false;
-    let mut in_table = false;
-    let mut in_quote = false;
-    let mut prev_had_pipe = false;
-    let mut prev_was_list_item = false;
-    let mut prev_plain_end: Option<usize> = None;
+    let mut in_list = false;
+    let mut prev_blank = false;
 
     for raw_line in text.split_inclusive('\n') {
         let line_len = raw_line.len();
@@ -272,84 +257,56 @@ fn find_finished_prefix_end(text: &str, flush_plain_lines: bool) -> Option<usize
         let next_offset = offset + line_len;
 
         if let Some(open) = fence {
-            if is_fence_close(line, open) {
+            if is_fence_close(line, open) && !in_list {
                 return Some(next_offset);
             }
+            if is_fence_close(line, open) {
+                fence = None;
+            }
             offset = next_offset;
+            prev_blank = false;
             continue;
         }
 
         if let Some(open) = parse_fence_open(line) {
-            if saw_content {
+            if saw_content && !in_list {
                 return Some(offset);
             }
             fence = Some(open);
             saw_content = true;
+            prev_blank = false;
             offset = next_offset;
             continue;
         }
 
         if is_blank_line(line) {
-            if saw_content {
+            if saw_content && !in_list {
                 return Some(next_offset);
             }
+            prev_blank = true;
             offset = next_offset;
             continue;
+        }
+
+        let is_indented = line.starts_with([' ', '\t']);
+        if in_list && prev_blank && !is_indented {
+            return Some(offset);
         }
 
         if !saw_content && is_atx_heading(line) {
             return Some(next_offset);
         }
 
-        if strip_up_to_three_spaces(line).starts_with('>') {
-            in_quote = true;
-            prev_plain_end = None;
+        if !saw_content && is_list_item_line(line) {
+            in_list = true;
         }
 
-        if prev_had_pipe && is_table_delimiter_line(line) {
-            in_table = true;
-            prev_plain_end = None;
-        } else if in_table && !line.contains('|') {
-            return Some(offset);
-        }
-
-        if flush_plain_lines
-            && !in_table
-            && !in_quote
-            && let Some(cut) = prev_plain_end
-            && !is_setext_underline(line)
-        {
-            return Some(cut);
-        }
-
-        let is_list = is_list_item_line(line);
-        if is_list && prev_was_list_item && !has_unclosed_inline(line) {
-            return Some(offset);
-        }
-
-        prev_plain_end = (flush_plain_lines
-            && !in_table
-            && !in_quote
-            && !is_list
-            && !line.contains('|')
-            && !has_unclosed_inline(line))
-        .then_some(next_offset);
-        prev_had_pipe = line.contains('|');
-        prev_was_list_item = is_list;
+        prev_blank = false;
         saw_content = true;
         offset = next_offset;
     }
 
     None
-}
-
-fn is_setext_underline(line: &str) -> bool {
-    let trimmed = strip_up_to_three_spaces(line).trim_end_matches([' ', '\t', '\r']);
-    if trimmed.is_empty() {
-        return false;
-    }
-    let first = trimmed.as_bytes()[0];
-    (first == b'=' || first == b'-') && trimmed.bytes().all(|b| b == first)
 }
 
 fn is_list_item_line(line: &str) -> bool {
@@ -361,20 +318,6 @@ fn is_list_item_line(line: &str) -> bool {
     digits > 0
         && matches!(trimmed.as_bytes().get(digits), Some(b'.' | b')'))
         && matches!(trimmed.as_bytes().get(digits + 1), Some(b' ' | b'\t'))
-}
-
-fn has_unclosed_inline(line: &str) -> bool {
-    let mut ticks = 0_usize;
-    let mut brackets = 0_isize;
-    for ch in line.chars() {
-        match ch {
-            '`' => ticks += 1,
-            '[' => brackets += 1,
-            ']' => brackets = (brackets - 1).max(0),
-            _ => {}
-        }
-    }
-    !ticks.is_multiple_of(2) || brackets > 0
 }
 
 #[cfg(test)]
@@ -439,7 +382,18 @@ mod tests {
 
     #[test]
     fn streaming_result_matches_full_parse_for_any_chunk_borders() {
-        let doc = "# Title\n\nIntro with **bold**, `code`, and [link](https://example.com) plus äöü 🎉.\n\n- one\n- two\n\n```rust\nfn a() {}\n```\n\n| H1 | H2 |\n| --- | --- |\n| v1 | v2 |\n\n> Quote line\n";
+        let doc = concat!(
+            "# Title\n\n",
+            "Intro with **bold\nacross** and [link\ntext](https://example.com) plus äöü 🎉.\n",
+            "Second soft-wrapped line in the same paragraph.\n\n",
+            "- item one\n  continuation line\n  - nested item\n\n",
+            "- loose item one\n\n- loose item two\n\n",
+            "3. ordered third\n4. ordered fourth\n\n",
+            "- item with fence\n\n  ```rust\n  fn inside() {}\n  ```\n\n",
+            "```rust\nfn a() {}\n```\n\n",
+            "| H1 | H2 |\n| --- | --- |\n| v1 | v2 |\nDirectly after table.\n\n",
+            "> Quote line\nlazy continuation line\n",
+        );
         let expected = parse_message_markdown(doc).blocks;
 
         // Test every single-character split (including inside fences, links, tables, and multi-byte chars).

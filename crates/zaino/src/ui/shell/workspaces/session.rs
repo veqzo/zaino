@@ -891,7 +891,21 @@ impl ZainoShell {
         };
         let gap = match &row.content {
             Content::WorkGroup(_) => 4.0,
-            Content::AgentBlock(_) => 8.0,
+            Content::AgentBlock(block) => {
+                let has_next_same_msg = self
+                    .workspace_shell
+                    .sessions
+                    .timelines
+                    .get(id)
+                    .and_then(|timeline| timeline.rows.get(index + 1))
+                    .is_some_and(|next| {
+                        matches!(
+                            &next.content,
+                            Content::AgentBlock(next_block) if next_block.msg_id == block.msg_id
+                        )
+                    });
+                if has_next_same_msg { 0.0 } else { 14.0 }
+            }
             _ => 14.0,
         };
         div()

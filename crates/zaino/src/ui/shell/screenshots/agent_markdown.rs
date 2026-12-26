@@ -1,3 +1,4 @@
+use super::{AgentConfigMode, Setup, SidebarItem, UiScale};
 use crate::daemon_client::{DaemonClient, MockDaemonClient};
 use zaino_protocol::{
     HarnessKind, SessionCreateParams, SessionEventEnvelope, SessionEventKind, SessionStateKind,
@@ -33,13 +34,13 @@ pub(super) async fn populate_agent_markdown(
         "## Focus after closing a tab\n\n",
         "The bug is fixed. `close_tab` now moves the focus to the next tab. See [GPUI docs](https://gpui.rs) for details:\n\n",
         "- `next_active` finds the tab that gets the focus\n",
-        "- A new test covers closing the last tab in tab_bar.rs:142\n\n",
+        "- A new test covers closing the last tab in `tab_bar.rs:142`\n\n",
         "```rust\n",
         "fn next_active(&self, closed: usize) -> usize {\n",
         "    closed.min(self.tabs.len().saturating_sub(1))\n",
         "}\n",
         "```\n\n",
-        "### Results\n\n",
+        "## Results\n\n",
         "| Case | Before | After |\n",
         "| --- | --- | --- |\n",
         "| Close the active tab | Focus is lost | Next tab |\n",
@@ -87,4 +88,24 @@ pub(super) async fn populate_agent_markdown(
     client.set_session_state(&streaming, SessionStateKind::Running);
 
     Ok((full, streaming))
+}
+
+pub(super) fn capture_agent_markdown_shots(
+    md_full: &str,
+    md_streaming: &str,
+    shot: &mut impl FnMut(&str, &Setup<'_>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    shot("441-agent-markdown", &|s, _, cx| {
+        s.settings_page
+            .update(cx, |page, cx| page.set_ui_scale(UiScale::Normal, cx));
+        s.change_workspace_tabs(cx, |m| m.open_session(md_full, false));
+    })?;
+    shot("441-agent-streaming", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(md_streaming, false));
+    })?;
+    shot("441-skill-preview", &|s, w, cx| {
+        s.activate_sidebar(SidebarItem::AgentConfig, w, cx);
+        s.set_agent_config_mode(AgentConfigMode::Files, cx);
+    })?;
+    Ok(())
 }

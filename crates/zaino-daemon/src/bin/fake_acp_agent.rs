@@ -261,7 +261,7 @@ fn mode_selection(current: &str) -> Value {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "Fake agent fixture timing and stdin protocol lines"
+    reason = "The fake agent uses real time to bound fixture waits"
 )]
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     if std::env::args_os()
@@ -340,7 +340,14 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     {
         return fake_account_command(&args, output);
     }
-    // A slow or failing start: `initialize` and `session/new` wait this long.
+
+    serve(&args)
+}
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Fake agent fixture timing and stdin protocol lines"
+)]
+fn serve(args: &[std::ffi::OsString]) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let start_delay = args
         .windows(2)
         .find_map(|pair| (pair[0] == "--start-delay-ms").then(|| pair[1].to_str()?.parse().ok())?)
@@ -409,14 +416,30 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     });
 
     let stdout_handle = std::io::stdout();
-    let mut stdout = stdout_handle.lock();
+    let stdout = stdout_handle.lock();
     let session_id = "fake-session-1".to_owned();
-    let mut current_model = "fast".to_owned();
-    let mut current_mode = "default".to_owned();
-    let mut loaded = false;
-    let mut bad_done = false;
-
-    while let Ok(Some(msg)) = rx.recv() {
+    let current_model = "fast".to_owned();
+    let current_mode = "default".to_owned();
+    let loaded = false;
+    let bad_done = false;
+    let mut agent = Agent {
+        args,
+        turn_error,
+        turn_updates,
+        turn_delay,
+        record_rpc_path,
+        scenario,
+        bad_behavior,
+        ignore_cancel,
+        rx,
+        stdout,
+        session_id,
+        current_model,
+        current_mode,
+        loaded,
+        bad_done,
+    };
+    while let Ok(Some(msg)) = agent.rx.recv() {
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
             continue;
         };
@@ -428,802 +451,32 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             std::thread::sleep(delay);
         }
         if method == "session/new" && fail_start {
-            if let Some(req_id) = id {
-                send_json(
-                    &mut stdout,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {"code": -32000, "message": "synthetic start failure"}
-                    }),
-                )?;
-            }
+            agent.fail_start(id)?;
             continue;
         }
 
-        match method {
-            "initialize" => {
-                if scenario == "require_plan"
-                    && !msg["params"]["clientCapabilities"]["plan"].is_object()
-                {
-                    return Err("missing ACP plan capability".into());
-                }
-                let supports_load = scenario != "no_load_session";
-                if let Some(req_id) = id {
-                    send_json(
-                        &mut stdout,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": {
-                                "protocolVersion": 1,
-                                "agentCapabilities": {
-                                    "loadSession": supports_load
-                                }
-                            }
-                        }),
-                    )?;
-                }
-            }
-            "session/new" => {
-                if let Some(path) = &record_rpc_path {
-                    append_rpc_record(path, method, params.unwrap_or(&Value::Null))?;
-                }
-                if scenario == "auth_required" {
-                    if let Some(req_id) = id {
-                        send_json(
-                            &mut stdout,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": {
-                                    "code": -32000,
-                                    "message": "Authentication required"
-                                }
-                            }),
-                        )?;
-                    }
-                    continue;
-                }
-                let hold = PathBuf::from(".fake-acp-hold-new-session");
-                if hold.exists() {
-                    let waiting = PathBuf::from(".fake-acp-waiting-new-session");
-                    std::fs::write(&waiting, b"waiting")?;
-                    let deadline = Instant::now() + Duration::from_secs(15);
-                    while hold.exists() && Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    drop(std::fs::remove_file(&waiting));
-                }
-                if let Some(req_id) = id {
-                    let mut result = json!({"sessionId": session_id});
-                    if scenario == "config_options" {
-                        result["configOptions"] = config_options("fast");
-                    }
-                    if scenario == "model_mode" {
-                        result["models"] = model_selection(
-                            &current_model,
-                            &[
-                                ("fast", "Fast"),
-                                ("deep", "Deep"),
-                                ("unavailable", "Unavailable"),
-                            ],
-                        );
-                        result["modes"] = mode_selection(&current_mode);
-                    }
-                    if let Some(behavior) = bad_behavior {
-                        match behavior {
-                            BadBehavior::ModelSwitchInvalidatesOption
-                            | BadBehavior::RestoresSelectionsBeforePrompt
-                            | BadBehavior::CommandChangesMode => {
-                                result["configOptions"] =
-                                    bad_config_options(behavior, &current_model, &current_mode);
-                            }
-                            BadBehavior::ReportsDifferentSelection => {
-                                result["models"] = model_selection(
-                                    &current_model,
-                                    &[("fast", "Fast"), ("deep", "Deep")],
-                                );
-                                result["modes"] = mode_selection(&current_mode);
-                            }
-                            _ => {}
-                        }
-                    }
-                    send_json(
-                        &mut stdout,
-                        &json!({
-                            "jsonrpc": "2.0", "id": req_id, "result": result
-                        }),
-                    )?;
-                }
-            }
+        let exit = match method {
+            "initialize" => agent.initialize(id, &msg)?,
+            "session/new" => agent.new_session(id, method, params)?,
             "session/set_model" | "session/set_mode"
-                if scenario == "model_mode"
-                    || bad_behavior == Some(BadBehavior::ReportsDifferentSelection) =>
+                if agent.scenario == "model_mode"
+                    || agent.bad_behavior == Some(BadBehavior::ReportsDifferentSelection) =>
             {
-                if let Some(req_id) = id {
-                    let accepted = params.is_some_and(|params| {
-                        params["sessionId"] == session_id
-                            && match method {
-                                "session/set_model" => {
-                                    matches!(params["modelId"].as_str(), Some("fast" | "deep"))
-                                }
-                                _ => matches!(params["modeId"].as_str(), Some("default" | "plan")),
-                            }
-                    });
-                    let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
-                    if accepted {
-                        if bad_behavior == Some(BadBehavior::ReportsDifferentSelection) {
-                            let update = if method == "session/set_model" {
-                                json!({
-                                    "sessionUpdate": "current_model_update",
-                                    "currentModelId": current_model,
-                                })
-                            } else {
-                                json!({
-                                    "sessionUpdate": "current_mode_update",
-                                    "currentModeId": current_mode,
-                                })
-                            };
-                            send_session_update(&mut stdout, &session_id, &update)?;
-                        } else if method == "session/set_model" {
-                            if let Some(selected) =
-                                params.and_then(|params| params["modelId"].as_str())
-                            {
-                                selected.clone_into(&mut current_model);
-                            }
-                        } else if let Some(selected) =
-                            params.and_then(|params| params["modeId"].as_str())
-                        {
-                            selected.clone_into(&mut current_mode);
-                        }
-                        reply["result"] = json!({});
-                    } else {
-                        reply["error"] =
-                            json!({"code": -32602, "message": "selection rejected by fake agent"});
-                    }
-                    send_json(&mut stdout, &reply)?;
-                }
+                agent.set_selection(id, method, params)?
             }
             "session/set_config_option"
-                if scenario == "config_options" || is_config_option_behavior(bad_behavior) =>
+                if agent.scenario == "config_options"
+                    || is_config_option_behavior(agent.bad_behavior) =>
             {
-                if let Some(req_id) = id {
-                    let selected = params.and_then(|params| {
-                        if params["sessionId"] != session_id {
-                            return None;
-                        }
-                        let config_id = params["configId"].as_str()?;
-                        let value = params["value"].as_str()?;
-                        if config_id == "agent-model" && matches!(value, "fast" | "deep") {
-                            return Some((true, value.to_owned()));
-                        }
-                        let behavior = bad_behavior?;
-                        if is_config_option_behavior(Some(behavior))
-                            && config_id == mode_option_id(behavior, &current_model)
-                            && matches!(value, "default" | "plan")
-                        {
-                            return Some((false, value.to_owned()));
-                        }
-                        None
-                    });
-                    let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
-                    if let Some((is_model, value)) = selected {
-                        if is_model {
-                            value.clone_into(&mut current_model);
-                            if bad_behavior == Some(BadBehavior::ModelSwitchInvalidatesOption)
-                                && value == "deep"
-                            {
-                                "plan".clone_into(&mut current_mode);
-                            }
-                        } else {
-                            value.clone_into(&mut current_mode);
-                        }
-                        let options = match bad_behavior {
-                            Some(behavior) if is_config_option_behavior(Some(behavior)) => {
-                                bad_config_options(behavior, &current_model, &current_mode)
-                            }
-                            _ => config_options(&current_model),
-                        };
-                        reply["result"] = json!({"configOptions": options});
-                    } else {
-                        reply["error"] =
-                            json!({"code": -32602, "message": "invalid config option"});
-                    }
-                    send_json(&mut stdout, &reply)?;
-                }
+                agent.set_config_option(id, params)?
             }
-            "session/load" => {
-                if let Some(path) = &record_rpc_path {
-                    append_rpc_record(path, method, params.unwrap_or(&Value::Null))?;
-                }
-                if scenario == "refresh_then_fail" {
-                    replace_login()?;
-                    return Ok(ExitCode::from(18));
-                }
-                if bad_behavior == Some(BadBehavior::ExitsDuringLoad) && take_once_marker(&args) {
-                    return Ok(ExitCode::from(18));
-                }
-                loaded = true;
-                if let Some(req_id) = id {
-                    if scenario == "no_load_session" {
-                        send_json(
-                            &mut stdout,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": {
-                                    "code": -32601,
-                                    "message": "session/load is not supported"
-                                }
-                            }),
-                        )?;
-                    } else {
-                        if scenario == "replay_on_load" {
-                            send_update(&mut stdout, &session_id, "echo:original")?;
-                        }
-                        let mut result = json!({});
-                        match scenario.as_str() {
-                            "config_options" => {
-                                result["configOptions"] = config_options(&current_model);
-                            }
-                            "model_mode" => {
-                                result["models"] = model_selection(
-                                    &current_model,
-                                    &[
-                                        ("fast", "Fast"),
-                                        ("deep", "Deep"),
-                                        ("unavailable", "Unavailable"),
-                                    ],
-                                );
-                                result["modes"] = mode_selection(&current_mode);
-                            }
-                            "fast_only_resume" => {
-                                result["models"] = model_selection("fast", &[("fast", "Fast")]);
-                            }
-                            _ => {
-                                if let Some(behavior) = bad_behavior {
-                                    match behavior {
-                                        BadBehavior::ModelSwitchInvalidatesOption
-                                        | BadBehavior::RestoresSelectionsBeforePrompt
-                                        | BadBehavior::CommandChangesMode => {
-                                            result["configOptions"] = bad_config_options(
-                                                behavior,
-                                                &current_model,
-                                                &current_mode,
-                                            );
-                                        }
-                                        BadBehavior::ReportsDifferentSelection => {
-                                            result["models"] = model_selection(
-                                                &current_model,
-                                                &[("fast", "Fast"), ("deep", "Deep")],
-                                            );
-                                            result["modes"] = mode_selection(&current_mode);
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                        send_json(
-                            &mut stdout,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "result": result
-                            }),
-                        )?;
-                    }
-                }
-            }
-            "session/prompt" => {
-                if scenario == "text_only"
-                    && params
-                        .and_then(|p| p["prompt"].as_array())
-                        .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "resource_link"))
-                {
-                    send_json(
-                        &mut stdout,
-                        &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"unsupported content"}}),
-                    )?;
-                    continue;
-                }
-                if let Some([_, output]) = args.windows(2).find(|pair| pair[0] == "--record-prompt")
-                {
-                    std::fs::write(output, serde_json::to_vec(&params)?)?;
-                }
-                let prompt_text = extract_prompt_text(params);
-                let Some(req_id) = id else {
-                    continue;
-                };
-                if let Some(behavior) = bad_behavior {
-                    let echo = format!("echo:{prompt_text}");
-                    let stop_reason = match behavior {
-                        BadBehavior::IgnoresCancel if !loaded => {
-                            send_update(&mut stdout, &session_id, "holding open")?;
-                            // Wait for the Daemon to stop this process. Cancels are ignored.
-                            while let Ok(Some(_message)) = rx.recv() {}
-                            return Ok(ExitCode::SUCCESS);
-                        }
-                        BadBehavior::WaitsForPermissionAfterCancel if !bad_done => {
-                            bad_done = true;
-                            send_update(&mut stdout, &session_id, "requesting permission")?;
-                            send_permission_request(
-                                &mut stdout,
-                                &session_id,
-                                9001,
-                                "tc-1",
-                                "Run shell command",
-                            )?;
-                            let decision = wait_for_permission_reply(&rx, 9001);
-                            send_update(
-                                &mut stdout,
-                                &session_id,
-                                &format!("permission:{decision}"),
-                            )?;
-                            if decision == "cancelled" {
-                                "cancelled"
-                            } else {
-                                "end_turn"
-                            }
-                        }
-                        BadBehavior::SendsUnknownRequest if !bad_done => {
-                            bad_done = true;
-                            let update = match check_acp_requests(
-                                &mut stdout,
-                                &rx,
-                                &session_id,
-                                "unknown_request",
-                            ) {
-                                Ok(()) => "acp-check:ok".to_owned(),
-                                Err(detail) => format!("acp-check:fail:{detail}"),
-                            };
-                            send_update(&mut stdout, &session_id, &update)?;
-                            "end_turn"
-                        }
-                        BadBehavior::SendsInvalidUtf8Line => {
-                            if !bad_done {
-                                bad_done = true;
-                                std::io::Write::write_all(
-                                    &mut stdout,
-                                    b"\xff\xfe invalid-utf8-line-marker\n",
-                                )?;
-                                std::io::Write::flush(&mut stdout)?;
-                            }
-                            send_update(&mut stdout, &session_id, &echo)?;
-                            "end_turn"
-                        }
-                        BadBehavior::SendsLineAboveLimit => {
-                            if bad_done {
-                                send_update(&mut stdout, &session_id, &echo)?;
-                            } else {
-                                bad_done = true;
-                                let prefix = format!(
-                                    r#"{{"jsonrpc":"2.0","id":7701,"method":"session/request_permission","params":{{"sessionId":"{session_id}","options":[{{"optionId":"allow_once","name":"Allow once"}}],"padding":""#
-                                );
-                                write_oversized_line(&mut stdout, &prefix, r#""}}"#)?;
-                                let reply = next_check_reply(&rx, Duration::from_secs(5)).and_then(
-                                    |reply| expect_error_reply(&reply, &json!(7701), -32600),
-                                );
-                                let update = match reply {
-                                    Ok(()) => "oversized-reply:-32600".to_owned(),
-                                    Err(detail) => format!("oversized-reply:fail:{detail}"),
-                                };
-                                send_update(&mut stdout, &session_id, &update)?;
-                            }
-                            "end_turn"
-                        }
-                        BadBehavior::ClosesStdoutAndLives => {
-                            if !bad_done && !loaded {
-                                close_stdout()?;
-                                loop {
-                                    std::thread::sleep(Duration::from_secs(60));
-                                }
-                            }
-                            send_update(&mut stdout, &session_id, &echo)?;
-                            "end_turn"
-                        }
-                        BadBehavior::ExitsDuringTurn => {
-                            if !bad_done && !loaded {
-                                return Ok(ExitCode::from(17));
-                            }
-                            send_update(&mut stdout, &session_id, &echo)?;
-                            "end_turn"
-                        }
-                        BadBehavior::SendsUpdateAfterTurnEnd if !bad_done => {
-                            bad_done = true;
-                            send_update(&mut stdout, &session_id, "before end")?;
-                            send_json(
-                                &mut stdout,
-                                &json!({
-                                    "jsonrpc": "2.0",
-                                    "id": req_id,
-                                    "result": {"stopReason": "end_turn"}
-                                }),
-                            )?;
-                            send_update(&mut stdout, &session_id, "after end")?;
-                            continue;
-                        }
-                        BadBehavior::RestoresSelectionsBeforePrompt => {
-                            send_update(&mut stdout, &session_id, &echo)?;
-                            send_update(
-                                &mut stdout,
-                                &session_id,
-                                &format!("state:model={current_model} mode={current_mode}"),
-                            )?;
-                            "end_turn"
-                        }
-                        BadBehavior::CommandChangesMode => {
-                            "plan".clone_into(&mut current_mode);
-                            send_session_update(
-                                &mut stdout,
-                                &session_id,
-                                &json!({
-                                    "sessionUpdate": "current_mode_update",
-                                    "currentModeId": current_mode,
-                                }),
-                            )?;
-                            send_update(&mut stdout, &session_id, &echo)?;
-                            "end_turn"
-                        }
-                        BadBehavior::IgnoresCancel
-                        | BadBehavior::WaitsForPermissionAfterCancel
-                        | BadBehavior::SendsUnknownRequest
-                        | BadBehavior::ExitsDuringLoad
-                        | BadBehavior::SendsUpdateAfterTurnEnd
-                        | BadBehavior::IgnoresStdinEof
-                        | BadBehavior::ModelSwitchInvalidatesOption
-                        | BadBehavior::ReportsDifferentSelection => {
-                            send_update(&mut stdout, &session_id, &echo)?;
-                            "end_turn"
-                        }
-                    };
-                    send_json(
-                        &mut stdout,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": {"stopReason": stop_reason}
-                        }),
-                    )?;
-                    continue;
-                }
-                match scenario.as_str() {
-                    "invalid_utf8_line" => {
-                        use std::io::Write as _;
-                        stdout.write_all(b"\xff\xfe invalid-utf8-line-marker\n")?;
-                        stdout.flush()?;
-                    }
-                    "oversized_line" => {
-                        write_oversized_line(
-                            &mut stdout,
-                            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"oversized-marker"#,
-                            r#""}}}}"#,
-                        )?;
-                    }
-                    "oversized_request" => {
-                        let prefix = format!(
-                            r#"{{"jsonrpc":"2.0","id":7701,"method":"session/request_permission","params":{{"sessionId":"{session_id}","options":[{{"optionId":"allow_once","name":"Allow once"}}],"padding":""#
-                        );
-                        write_oversized_line(&mut stdout, &prefix, r#""}}"#)?;
-                        let reply = next_check_reply(&rx, Duration::from_secs(5))?;
-                        expect_error_reply(&reply, &json!(7701), -32600)?;
-                        send_update(&mut stdout, &session_id, "oversized-reply:-32600")?;
-                        send_json(
-                            &mut stdout,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "result": {"stopReason": "end_turn"}
-                            }),
-                        )?;
-                        continue;
-                    }
-                    "oversized_response" => {
-                        let prefix = format!(
-                            r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{"stopReason":"end_turn","padding":""#
-                        );
-                        write_oversized_line(&mut stdout, &prefix, r#""}}"#)?;
-                        // Keep running so only the dropped response settles the prompt.
-                        while let Ok(Some(_message)) = rx.recv() {}
-                        return Ok(ExitCode::SUCCESS);
-                    }
-                    "oversized_response_unknown" => {
-                        let prefix = format!(
-                            r#"{{"jsonrpc":"2.0","id":"unknown-{req_id}","result":{{"stopReason":"end_turn","padding":""#
-                        );
-                        write_oversized_line(&mut stdout, &prefix, r#""}}"#)?;
-                        // Keep running so only the closed connection ends the Session.
-                        while let Ok(Some(_message)) = rx.recv() {}
-                        return Ok(ExitCode::SUCCESS);
-                    }
-                    _ => {}
-                }
-                if ignore_cancel && !loaded {
-                    send_update(&mut stdout, &session_id, "holding open")?;
-                    // Wait for the Daemon to stop this process. Cancels are ignored.
-                    while let Ok(Some(_message)) = rx.recv() {}
-                    return Ok(ExitCode::SUCCESS);
-                }
-                if scenario == "background_child" {
-                    spawn_background_child(&args)?;
-                }
-                if let Some(delay) = turn_delay {
-                    std::thread::sleep(delay);
-                }
-                if let Some(path) = turn_error {
-                    let error: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-                    send_json(
-                        &mut stdout,
-                        &json!({"jsonrpc":"2.0", "id":req_id, "error":error}),
-                    )?;
-                    continue;
-                }
-
-                if let Some(path) = turn_updates {
-                    let updates: Vec<Value> = serde_json::from_slice(&std::fs::read(path)?)?;
-                    for update in updates {
-                        send_json(
-                            &mut stdout,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "method": "session/update",
-                                "params": {"sessionId": session_id, "update": update}
-                            }),
-                        )?;
-                    }
-                }
-
-                let stop_reason = match scenario.as_str() {
-                    _ if prompt_text == "replace_login" => {
-                        replace_login()?;
-                        send_update(&mut stdout, &session_id, "login replaced")?;
-                        "end_turn"
-                    }
-                    "clean_exit" => {
-                        use std::io::Write as _;
-                        writeln!(std::io::stderr(), "clean diagnostic")?;
-                        return Ok(ExitCode::SUCCESS);
-                    }
-                    "close_stdout" => {
-                        close_stdout()?;
-                        loop {
-                            std::thread::sleep(Duration::from_secs(60));
-                        }
-                    }
-                    "crash" => {
-                        use std::io::Write as _;
-                        let mut stderr = std::io::stderr().lock();
-                        for _ in 0..256 {
-                            stderr.write_all(&[b'x'; 4096])?;
-                        }
-                        writeln!(stderr, "discarded suffix")?;
-                        writeln!(stderr, "{}", std::env::var("ZAINO_FAKE_TEST_ENV_KEY")?)?;
-                        writeln!(stderr, "Bearer synthetic123456789")?;
-                        writeln!(stderr, "connection refused\x1b")?;
-                        send_update(&mut stdout, &session_id, "about to crash")?;
-                        return Ok(ExitCode::from(42));
-                    }
-                    "slow_reply" => {
-                        let cancelled_early = wait_or_cancel(&rx, Duration::from_millis(250));
-                        if cancelled_early {
-                            "cancelled"
-                        } else {
-                            send_update(&mut stdout, &session_id, "working...")?;
-                            if wait_or_cancel(&rx, Duration::from_millis(250)) {
-                                "cancelled"
-                            } else {
-                                "end_turn"
-                            }
-                        }
-                    }
-                    "hold_open" | "orchestration"
-                        if (scenario == "hold_open" && !(ignore_cancel && loaded))
-                            || matches!(
-                                prompt_text.as_str(),
-                                "wait for child" | "fail after child"
-                            ) =>
-                    {
-                        send_update(&mut stdout, &session_id, "holding open")?;
-                        while let Ok(Some(next_msg)) = rx.recv() {
-                            if next_msg.get("method").and_then(Value::as_str)
-                                == Some("session/cancel")
-                            {
-                                break;
-                            }
-                        }
-                        if prompt_text == "fail after child" {
-                            send_json(
-                                &mut stdout,
-                                &json!({"jsonrpc":"2.0","id":req_id,"error":{"code":-32603,"message":"turn failed"}}),
-                            )?;
-                            continue;
-                        }
-                        "cancelled"
-                    }
-                    "permission_allow_deny" => {
-                        send_update(&mut stdout, &session_id, "requesting permission")?;
-                        let perm_id = 9001;
-                        send_permission_request(
-                            &mut stdout,
-                            &session_id,
-                            perm_id,
-                            "tc-1",
-                            "Run shell command",
-                        )?;
-
-                        let decision = wait_for_permission_reply(&rx, perm_id);
-                        if decision == "cancelled" {
-                            "cancelled"
-                        } else {
-                            send_update(
-                                &mut stdout,
-                                &session_id,
-                                &format!("permission:{decision}"),
-                            )?;
-                            "end_turn"
-                        }
-                    }
-                    "permission_answer" => {
-                        send_update(&mut stdout, &session_id, "requesting permission")?;
-                        let perm_id = 9001;
-                        send_permission_request(
-                            &mut stdout,
-                            &session_id,
-                            perm_id,
-                            "tc-1",
-                            "Run shell command",
-                        )?;
-                        let (decision, replies, order) =
-                            wait_for_permission_and_cancel(&rx, perm_id);
-                        send_update(
-                            &mut stdout,
-                            &session_id,
-                            &format!("permission:{decision} replies:{replies} order:{order}"),
-                        )?;
-                        if decision == "cancelled" {
-                            "cancelled"
-                        } else {
-                            "end_turn"
-                        }
-                    }
-                    "permission_after_cancel" => {
-                        send_update(&mut stdout, &session_id, "holding open")?;
-                        while let Ok(Some(next_msg)) = rx.recv() {
-                            if next_msg.get("method").and_then(Value::as_str)
-                                == Some("session/cancel")
-                            {
-                                break;
-                            }
-                        }
-                        send_permission_request(
-                            &mut stdout,
-                            &session_id,
-                            9001,
-                            "tc-1",
-                            "Run shell command",
-                        )?;
-                        let decision = wait_for_permission_reply(&rx, 9001);
-                        send_update(&mut stdout, &session_id, &format!("permission:{decision}"))?;
-                        "cancelled"
-                    }
-                    "permission_then_end_turn" | "permission_then_fail_turn" => {
-                        send_update(&mut stdout, &session_id, "requesting permission")?;
-                        send_permission_request(
-                            &mut stdout,
-                            &session_id,
-                            9001,
-                            "tc-1",
-                            "Run shell command",
-                        )?;
-                        "end_turn"
-                    }
-                    "flood" => {
-                        for idx in 1..=1000 {
-                            send_update(&mut stdout, &session_id, &format!("chunk-{idx}"))?;
-                        }
-                        // `hold` keeps the turn open for a test that stops the Daemon.
-                        if prompt_text.ends_with("hold") {
-                            while let Ok(Some(next_msg)) = rx.recv() {
-                                if next_msg.get("method").and_then(Value::as_str)
-                                    == Some("session/cancel")
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                        "end_turn"
-                    }
-                    scenario @ ("unknown_request"
-                    | "unknown_notification"
-                    | "invalid_permission") => {
-                        let update =
-                            match check_acp_requests(&mut stdout, &rx, &session_id, scenario) {
-                                Ok(()) => "acp-check:ok".to_owned(),
-                                Err(detail) => format!("acp-check:fail:{detail}"),
-                            };
-                        send_update(&mut stdout, &session_id, &update)?;
-                        "end_turn"
-                    }
-                    "multi_chunk" => {
-                        for idx in 1..=5 {
-                            send_update(&mut stdout, &session_id, &format!("chunk-{idx}"))?;
-                            if wait_or_cancel(&rx, Duration::from_millis(30)) {
-                                send_json(
-                                    &mut stdout,
-                                    &json!({
-                                        "jsonrpc": "2.0",
-                                        "id": req_id,
-                                        "result": { "stopReason": "cancelled" }
-                                    }),
-                                )?;
-                                return Ok(ExitCode::SUCCESS);
-                            }
-                        }
-                        "end_turn"
-                    }
-                    _ => {
-                        let reply = match scenario.as_str() {
-                            "model_mode" => format!(
-                                "echo:{prompt_text} model={current_model} mode={current_mode}"
-                            ),
-                            "config_options" | "fast_only_resume" => {
-                                format!("echo:{prompt_text} model={current_model}")
-                            }
-                            _ => format!("echo:{prompt_text}"),
-                        };
-                        send_update(&mut stdout, &session_id, &reply)?;
-                        "end_turn"
-                    }
-                };
-
-                if scenario == "permission_then_fail_turn" {
-                    send_json(
-                        &mut stdout,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": {"code": -32603, "message": "turn failed"}
-                        }),
-                    )?;
-                } else {
-                    send_json(
-                        &mut stdout,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": {
-                                "stopReason": stop_reason
-                            }
-                        }),
-                    )?;
-                }
-                if matches!(
-                    scenario.as_str(),
-                    "permission_then_end_turn" | "permission_then_fail_turn"
-                ) {
-                    let decision = wait_for_permission_reply(&rx, 9001);
-                    send_update(&mut stdout, &session_id, &format!("permission:{decision}"))?;
-                }
-                if scenario == "permission_after_turn" {
-                    send_json(
-                        &mut stdout,
-                        &json!({
-                            "jsonrpc": "2.0", "id": 9002, "method": "session/request_permission",
-                            "params": {"sessionId":session_id, "options":[
-                                {"optionId":"allow_once","name":"Allow once","kind":"allow_once"}
-                            ]}
-                        }),
-                    )?;
-                    let decision = wait_for_permission_reply(&rx, 9002);
-                    send_update(&mut stdout, &session_id, &format!("permission:{decision}"))?;
-                }
-            }
-            "session/cancel" => {}
+            "session/load" => agent.load_session(id, method, params)?,
+            "session/prompt" => agent.prompt(id, params)?,
+            "session/cancel" => None,
             _ => {
                 if let Some(req_id) = id {
                     send_json(
-                        &mut stdout,
+                        &mut agent.stdout,
                         &json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
@@ -1234,11 +487,886 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         }),
                     )?;
                 }
+                None
             }
+        };
+        if let Some(code) = exit {
+            return Ok(code);
         }
     }
 
     Ok(ExitCode::SUCCESS)
+}
+type AgentResult = Result<Option<ExitCode>, Box<dyn std::error::Error>>;
+struct Agent<'a> {
+    args: &'a [std::ffi::OsString],
+    turn_error: Option<&'a std::ffi::OsString>,
+    turn_updates: Option<&'a std::ffi::OsString>,
+    turn_delay: Option<Duration>,
+    record_rpc_path: Option<PathBuf>,
+    scenario: String,
+    bad_behavior: Option<BadBehavior>,
+    ignore_cancel: bool,
+    rx: mpsc::Receiver<Option<Value>>,
+    stdout: std::io::StdoutLock<'static>,
+    session_id: String,
+    current_model: String,
+    current_mode: String,
+    loaded: bool,
+    bad_done: bool,
+}
+impl Agent<'_> {
+    fn fail_start(&mut self, id: Option<Value>) -> std::io::Result<()> {
+        if let Some(req_id) = id {
+            send_json(
+                &mut self.stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32000, "message": "synthetic start failure"}
+                }),
+            )?;
+        }
+        Ok(())
+    }
+    fn load_options(&self) -> Value {
+        let mut result = json!({});
+        match self.scenario.as_str() {
+            "config_options" => {
+                result["configOptions"] = config_options(&self.current_model);
+            }
+            "model_mode" => {
+                result["models"] = model_selection(
+                    &self.current_model,
+                    &[
+                        ("fast", "Fast"),
+                        ("deep", "Deep"),
+                        ("unavailable", "Unavailable"),
+                    ],
+                );
+                result["modes"] = mode_selection(&self.current_mode);
+            }
+            "fast_only_resume" => {
+                result["models"] = model_selection("fast", &[("fast", "Fast")]);
+            }
+            _ => {
+                if let Some(behavior) = self.bad_behavior {
+                    match behavior {
+                        BadBehavior::ModelSwitchInvalidatesOption
+                        | BadBehavior::RestoresSelectionsBeforePrompt
+                        | BadBehavior::CommandChangesMode => {
+                            result["configOptions"] = bad_config_options(
+                                behavior,
+                                &self.current_model,
+                                &self.current_mode,
+                            );
+                        }
+                        BadBehavior::ReportsDifferentSelection => {
+                            result["models"] = model_selection(
+                                &self.current_model,
+                                &[("fast", "Fast"), ("deep", "Deep")],
+                            );
+                            result["modes"] = mode_selection(&self.current_mode);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        result
+    }
+    fn initialize(&mut self, id: Option<Value>, msg: &Value) -> AgentResult {
+        if self.scenario == "require_plan"
+            && !msg["params"]["clientCapabilities"]["plan"].is_object()
+        {
+            return Err("missing ACP plan capability".into());
+        }
+        let supports_load = self.scenario != "no_load_session";
+        if let Some(req_id) = id {
+            send_json(
+                &mut self.stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {
+                            "loadSession": supports_load
+                        }
+                    }
+                }),
+            )?;
+        }
+        Ok(None)
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The fake agent uses real time to bound fixture waits"
+    )]
+    fn new_session(
+        &mut self,
+        id: Option<Value>,
+        method: &str,
+        params: Option<&Value>,
+    ) -> AgentResult {
+        if let Some(path) = &self.record_rpc_path {
+            append_rpc_record(path, method, params.unwrap_or(&Value::Null))?;
+        }
+        if self.scenario == "auth_required" {
+            if let Some(req_id) = id {
+                send_json(
+                    &mut self.stdout,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32000,
+                            "message": "Authentication required"
+                        }
+                    }),
+                )?;
+            }
+            return Ok(None);
+        }
+        let hold = PathBuf::from(".fake-acp-hold-new-session");
+        if hold.exists() {
+            let waiting = PathBuf::from(".fake-acp-waiting-new-session");
+            std::fs::write(&waiting, b"waiting")?;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while hold.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(std::fs::remove_file(&waiting));
+        }
+        if let Some(req_id) = id {
+            let mut result = json!({"sessionId": self.session_id});
+            if self.scenario == "config_options" {
+                result["configOptions"] = config_options("fast");
+            }
+            if self.scenario == "model_mode" {
+                result["models"] = model_selection(
+                    &self.current_model,
+                    &[
+                        ("fast", "Fast"),
+                        ("deep", "Deep"),
+                        ("unavailable", "Unavailable"),
+                    ],
+                );
+                result["modes"] = mode_selection(&self.current_mode);
+            }
+            if let Some(behavior) = self.bad_behavior {
+                match behavior {
+                    BadBehavior::ModelSwitchInvalidatesOption
+                    | BadBehavior::RestoresSelectionsBeforePrompt
+                    | BadBehavior::CommandChangesMode => {
+                        result["configOptions"] =
+                            bad_config_options(behavior, &self.current_model, &self.current_mode);
+                    }
+                    BadBehavior::ReportsDifferentSelection => {
+                        result["models"] = model_selection(
+                            &self.current_model,
+                            &[("fast", "Fast"), ("deep", "Deep")],
+                        );
+                        result["modes"] = mode_selection(&self.current_mode);
+                    }
+                    _ => {}
+                }
+            }
+            send_json(
+                &mut self.stdout,
+                &json!({
+                    "jsonrpc": "2.0", "id": req_id, "result": result
+                }),
+            )?;
+        }
+        Ok(None)
+    }
+    fn set_selection(
+        &mut self,
+        id: Option<Value>,
+        method: &str,
+        params: Option<&Value>,
+    ) -> AgentResult {
+        let Some(req_id) = id else { return Ok(None) };
+        let accepted = params.is_some_and(|params| {
+            params["sessionId"] == self.session_id
+                && match method {
+                    "session/set_model" => {
+                        matches!(params["modelId"].as_str(), Some("fast" | "deep"))
+                    }
+                    _ => matches!(params["modeId"].as_str(), Some("default" | "plan")),
+                }
+        });
+        let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
+        if accepted {
+            if self.bad_behavior == Some(BadBehavior::ReportsDifferentSelection) {
+                let update = if method == "session/set_model" {
+                    json!({
+                        "sessionUpdate": "current_model_update",
+                        "currentModelId": self.current_model,
+                    })
+                } else {
+                    json!({
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": self.current_mode,
+                    })
+                };
+                send_session_update(&mut self.stdout, &self.session_id, &update)?;
+            } else if method == "session/set_model" {
+                if let Some(selected) = params.and_then(|params| params["modelId"].as_str()) {
+                    selected.clone_into(&mut self.current_model);
+                }
+            } else if let Some(selected) = params.and_then(|params| params["modeId"].as_str()) {
+                selected.clone_into(&mut self.current_mode);
+            }
+            reply["result"] = json!({});
+        } else {
+            reply["error"] = json!({"code": -32602, "message": "selection rejected by fake agent"});
+        }
+        send_json(&mut self.stdout, &reply)?;
+
+        Ok(None)
+    }
+    fn set_config_option(&mut self, id: Option<Value>, params: Option<&Value>) -> AgentResult {
+        let Some(req_id) = id else { return Ok(None) };
+        let selected = params.and_then(|params| {
+            if params["sessionId"] != self.session_id {
+                return None;
+            }
+            let config_id = params["configId"].as_str()?;
+            let value = params["value"].as_str()?;
+            if config_id == "agent-model" && matches!(value, "fast" | "deep") {
+                return Some((true, value.to_owned()));
+            }
+            let behavior = self.bad_behavior?;
+            if is_config_option_behavior(Some(behavior))
+                && config_id == mode_option_id(behavior, &self.current_model)
+                && matches!(value, "default" | "plan")
+            {
+                return Some((false, value.to_owned()));
+            }
+            None
+        });
+        let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
+        if let Some((is_model, value)) = selected {
+            if is_model {
+                value.clone_into(&mut self.current_model);
+                if self.bad_behavior == Some(BadBehavior::ModelSwitchInvalidatesOption)
+                    && value == "deep"
+                {
+                    "plan".clone_into(&mut self.current_mode);
+                }
+            } else {
+                value.clone_into(&mut self.current_mode);
+            }
+            let options = match self.bad_behavior {
+                Some(behavior) if is_config_option_behavior(Some(behavior)) => {
+                    bad_config_options(behavior, &self.current_model, &self.current_mode)
+                }
+                _ => config_options(&self.current_model),
+            };
+            reply["result"] = json!({"configOptions": options});
+        } else {
+            reply["error"] = json!({"code": -32602, "message": "invalid config option"});
+        }
+        send_json(&mut self.stdout, &reply)?;
+
+        Ok(None)
+    }
+    fn load_session(
+        &mut self,
+        id: Option<Value>,
+        method: &str,
+        params: Option<&Value>,
+    ) -> AgentResult {
+        if let Some(path) = &self.record_rpc_path {
+            append_rpc_record(path, method, params.unwrap_or(&Value::Null))?;
+        }
+        if self.scenario == "refresh_then_fail" {
+            replace_login()?;
+            return Ok(Some(ExitCode::from(18)));
+        }
+        if self.bad_behavior == Some(BadBehavior::ExitsDuringLoad) && take_once_marker(self.args) {
+            return Ok(Some(ExitCode::from(18)));
+        }
+        self.loaded = true;
+        let Some(req_id) = id else { return Ok(None) };
+        if self.scenario == "no_load_session" {
+            send_json(
+                &mut self.stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32601,
+                        "message": "session/load is not supported"
+                    }
+                }),
+            )?;
+        } else {
+            if self.scenario == "replay_on_load" {
+                send_update(&mut self.stdout, &self.session_id, "echo:original")?;
+            }
+            let result = self.load_options();
+            send_json(
+                &mut self.stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": result
+                }),
+            )?;
+        }
+
+        Ok(None)
+    }
+    fn prompt(&mut self, id: Option<Value>, params: Option<&Value>) -> AgentResult {
+        if self.scenario == "text_only"
+            && params
+                .and_then(|p| p["prompt"].as_array())
+                .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "resource_link"))
+        {
+            send_json(
+                &mut self.stdout,
+                &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"unsupported content"}}),
+            )?;
+            return Ok(None);
+        }
+        if let Some([_, output]) = self
+            .args
+            .windows(2)
+            .find(|pair| pair[0] == "--record-prompt")
+        {
+            std::fs::write(output, serde_json::to_vec(&params)?)?;
+        }
+        let prompt_text = extract_prompt_text(params);
+        let Some(req_id) = id else {
+            return Ok(None);
+        };
+        if let Some(behavior) = self.bad_behavior {
+            return self.bad_turn(behavior, &req_id, &prompt_text);
+        }
+        match self.scenario.as_str() {
+            "invalid_utf8_line" => {
+                use std::io::Write as _;
+                self.stdout
+                    .write_all(b"\xff\xfe invalid-utf8-line-marker\n")?;
+                self.stdout.flush()?;
+            }
+            "oversized_line" => {
+                write_oversized_line(
+                    &mut self.stdout,
+                    r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"oversized-marker"#,
+                    r#""}}}}"#,
+                )?;
+            }
+            "oversized_request" => {
+                let session_id = &self.session_id;
+                let prefix = format!(
+                    r#"{{"jsonrpc":"2.0","id":7701,"method":"session/request_permission","params":{{"sessionId":"{session_id}","options":[{{"optionId":"allow_once","name":"Allow once"}}],"padding":""#
+                );
+                write_oversized_line(&mut self.stdout, &prefix, r#""}}"#)?;
+                let reply = next_check_reply(&self.rx, Duration::from_secs(5))?;
+                expect_error_reply(&reply, &json!(7701), -32600)?;
+                send_update(&mut self.stdout, &self.session_id, "oversized-reply:-32600")?;
+                send_json(
+                    &mut self.stdout,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"stopReason": "end_turn"}
+                    }),
+                )?;
+                return Ok(None);
+            }
+            "oversized_response" => {
+                let prefix = format!(
+                    r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{"stopReason":"end_turn","padding":""#
+                );
+                write_oversized_line(&mut self.stdout, &prefix, r#""}}"#)?;
+                // Keep running so only the dropped response settles the prompt.
+                while let Ok(Some(_message)) = self.rx.recv() {}
+                return Ok(Some(ExitCode::SUCCESS));
+            }
+            "oversized_response_unknown" => {
+                let prefix = format!(
+                    r#"{{"jsonrpc":"2.0","id":"unknown-{req_id}","result":{{"stopReason":"end_turn","padding":""#
+                );
+                write_oversized_line(&mut self.stdout, &prefix, r#""}}"#)?;
+                // Keep running so only the closed connection ends the Session.
+                while let Ok(Some(_message)) = self.rx.recv() {}
+                return Ok(Some(ExitCode::SUCCESS));
+            }
+            _ => {}
+        }
+        if self.ignore_cancel && !self.loaded {
+            send_update(&mut self.stdout, &self.session_id, "holding open")?;
+            // Wait for the Daemon to stop this process. Cancels are ignored.
+            while let Ok(Some(_message)) = self.rx.recv() {}
+            return Ok(Some(ExitCode::SUCCESS));
+        }
+        if self.scenario == "background_child" {
+            spawn_background_child(self.args)?;
+        }
+        if let Some(delay) = self.turn_delay {
+            std::thread::sleep(delay);
+        }
+        if let Some(path) = self.turn_error {
+            let error: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+            send_json(
+                &mut self.stdout,
+                &json!({"jsonrpc":"2.0", "id":req_id, "error":error}),
+            )?;
+            return Ok(None);
+        }
+
+        if let Some(path) = self.turn_updates {
+            let updates: Vec<Value> = serde_json::from_slice(&std::fs::read(path)?)?;
+            for update in updates {
+                send_json(
+                    &mut self.stdout,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {"sessionId": self.session_id, "update": update}
+                    }),
+                )?;
+            }
+        }
+        self.play_turn(&req_id, &prompt_text)
+    }
+    fn play_turn(&mut self, req_id: &Value, prompt_text: &str) -> AgentResult {
+        let stop_reason = match self.scenario.as_str() {
+            _ if prompt_text == "replace_login" => {
+                replace_login()?;
+                send_update(&mut self.stdout, &self.session_id, "login replaced")?;
+                "end_turn"
+            }
+            "clean_exit" => {
+                use std::io::Write as _;
+                writeln!(std::io::stderr(), "clean diagnostic")?;
+                return Ok(Some(ExitCode::SUCCESS));
+            }
+            "close_stdout" => {
+                close_stdout()?;
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            }
+            "crash" => {
+                use std::io::Write as _;
+                let mut stderr = std::io::stderr().lock();
+                for _ in 0..256 {
+                    stderr.write_all(&[b'x'; 4096])?;
+                }
+                writeln!(stderr, "discarded suffix")?;
+                writeln!(stderr, "{}", std::env::var("ZAINO_FAKE_TEST_ENV_KEY")?)?;
+                writeln!(stderr, "Bearer synthetic123456789")?;
+                writeln!(stderr, "connection refused\x1b")?;
+                send_update(&mut self.stdout, &self.session_id, "about to crash")?;
+                return Ok(Some(ExitCode::from(42)));
+            }
+            "slow_reply" => self.slow_reply()?,
+            "hold_open" | "orchestration"
+                if (self.scenario == "hold_open" && !(self.ignore_cancel && self.loaded))
+                    || matches!(prompt_text, "wait for child" | "fail after child") =>
+            {
+                send_update(&mut self.stdout, &self.session_id, "holding open")?;
+                while let Ok(Some(next_msg)) = self.rx.recv() {
+                    if next_msg.get("method").and_then(Value::as_str) == Some("session/cancel") {
+                        break;
+                    }
+                }
+                if prompt_text == "fail after child" {
+                    send_json(
+                        &mut self.stdout,
+                        &json!({"jsonrpc":"2.0","id":req_id,"error":{"code":-32603,"message":"turn failed"}}),
+                    )?;
+                    return Ok(None);
+                }
+                "cancelled"
+            }
+            "permission_allow_deny" => self.permission_choice()?,
+            "permission_answer" => self.permission_answer()?,
+            "permission_after_cancel" => self.permission_after_cancel()?,
+            "permission_then_end_turn" | "permission_then_fail_turn" => {
+                send_update(&mut self.stdout, &self.session_id, "requesting permission")?;
+                send_permission_request(
+                    &mut self.stdout,
+                    &self.session_id,
+                    9001,
+                    "tc-1",
+                    "Run shell command",
+                )?;
+                "end_turn"
+            }
+            "flood" => self.flood(prompt_text)?,
+            check @ ("unknown_request" | "unknown_notification" | "invalid_permission") => {
+                let update =
+                    match check_acp_requests(&mut self.stdout, &self.rx, &self.session_id, check) {
+                        Ok(()) => "acp-check:ok".to_owned(),
+                        Err(detail) => format!("acp-check:fail:{detail}"),
+                    };
+                send_update(&mut self.stdout, &self.session_id, &update)?;
+                "end_turn"
+            }
+            "multi_chunk" => {
+                for idx in 1..=5 {
+                    send_update(&mut self.stdout, &self.session_id, &format!("chunk-{idx}"))?;
+                    if wait_or_cancel(&self.rx, Duration::from_millis(30)) {
+                        send_json(
+                            &mut self.stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": { "stopReason": "cancelled" }
+                            }),
+                        )?;
+                        return Ok(Some(ExitCode::SUCCESS));
+                    }
+                }
+                "end_turn"
+            }
+            _ => self.echo(prompt_text)?,
+        };
+        if self.scenario == "permission_then_fail_turn" {
+            send_json(
+                &mut self.stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32603, "message": "turn failed"}
+                }),
+            )?;
+        } else {
+            send_json(
+                &mut self.stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "stopReason": stop_reason
+                    }
+                }),
+            )?;
+        }
+        if matches!(
+            self.scenario.as_str(),
+            "permission_then_end_turn" | "permission_then_fail_turn"
+        ) {
+            let decision = wait_for_permission_reply(&self.rx, 9001);
+            send_update(
+                &mut self.stdout,
+                &self.session_id,
+                &format!("permission:{decision}"),
+            )?;
+        }
+        if self.scenario == "permission_after_turn" {
+            send_json(
+                &mut self.stdout,
+                &json!({
+                    "jsonrpc": "2.0", "id": 9002, "method": "session/request_permission",
+                    "params": {"sessionId":self.session_id, "options":[
+                        {"optionId":"allow_once","name":"Allow once","kind":"allow_once"}
+                    ]}
+                }),
+            )?;
+            let decision = wait_for_permission_reply(&self.rx, 9002);
+            send_update(
+                &mut self.stdout,
+                &self.session_id,
+                &format!("permission:{decision}"),
+            )?;
+        }
+        Ok(None)
+    }
+    fn bad_turn(
+        &mut self,
+        behavior: BadBehavior,
+        req_id: &Value,
+        prompt_text: &str,
+    ) -> AgentResult {
+        let echo = format!("echo:{prompt_text}");
+        let stop_reason = match behavior {
+            BadBehavior::IgnoresCancel if !self.loaded => {
+                send_update(&mut self.stdout, &self.session_id, "holding open")?;
+                // Wait for the Daemon to stop this process. Cancels are ignored.
+                while let Ok(Some(_message)) = self.rx.recv() {}
+                return Ok(Some(ExitCode::SUCCESS));
+            }
+            BadBehavior::WaitsForPermissionAfterCancel if !self.bad_done => {
+                self.wait_after_cancel()?
+            }
+            BadBehavior::SendsUnknownRequest if !self.bad_done => {
+                self.bad_done = true;
+                let update = match check_acp_requests(
+                    &mut self.stdout,
+                    &self.rx,
+                    &self.session_id,
+                    "unknown_request",
+                ) {
+                    Ok(()) => "acp-check:ok".to_owned(),
+                    Err(detail) => format!("acp-check:fail:{detail}"),
+                };
+                send_update(&mut self.stdout, &self.session_id, &update)?;
+                "end_turn"
+            }
+            BadBehavior::SendsInvalidUtf8Line => {
+                if !self.bad_done {
+                    self.bad_done = true;
+                    std::io::Write::write_all(
+                        &mut self.stdout,
+                        b"\xff\xfe invalid-utf8-line-marker\n",
+                    )?;
+                    std::io::Write::flush(&mut self.stdout)?;
+                }
+                send_update(&mut self.stdout, &self.session_id, &echo)?;
+                "end_turn"
+            }
+            BadBehavior::SendsLineAboveLimit => self.above_limit(&echo)?,
+            BadBehavior::ClosesStdoutAndLives => {
+                if !self.bad_done && !self.loaded {
+                    close_stdout()?;
+                    loop {
+                        std::thread::sleep(Duration::from_secs(60));
+                    }
+                }
+                send_update(&mut self.stdout, &self.session_id, &echo)?;
+                "end_turn"
+            }
+            BadBehavior::ExitsDuringTurn => {
+                if !self.bad_done && !self.loaded {
+                    return Ok(Some(ExitCode::from(17)));
+                }
+                send_update(&mut self.stdout, &self.session_id, &echo)?;
+                "end_turn"
+            }
+            BadBehavior::SendsUpdateAfterTurnEnd if !self.bad_done => {
+                self.bad_done = true;
+                send_update(&mut self.stdout, &self.session_id, "before end")?;
+                send_json(
+                    &mut self.stdout,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"stopReason": "end_turn"}
+                    }),
+                )?;
+                send_update(&mut self.stdout, &self.session_id, "after end")?;
+                return Ok(None);
+            }
+            BadBehavior::RestoresSelectionsBeforePrompt => {
+                send_update(&mut self.stdout, &self.session_id, &echo)?;
+                send_update(
+                    &mut self.stdout,
+                    &self.session_id,
+                    &format!(
+                        "state:model={} mode={}",
+                        self.current_model, self.current_mode
+                    ),
+                )?;
+                "end_turn"
+            }
+            BadBehavior::CommandChangesMode => {
+                "plan".clone_into(&mut self.current_mode);
+                send_session_update(
+                    &mut self.stdout,
+                    &self.session_id,
+                    &json!({
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": self.current_mode,
+                    }),
+                )?;
+                send_update(&mut self.stdout, &self.session_id, &echo)?;
+                "end_turn"
+            }
+            BadBehavior::IgnoresCancel
+            | BadBehavior::WaitsForPermissionAfterCancel
+            | BadBehavior::SendsUnknownRequest
+            | BadBehavior::ExitsDuringLoad
+            | BadBehavior::SendsUpdateAfterTurnEnd
+            | BadBehavior::IgnoresStdinEof
+            | BadBehavior::ModelSwitchInvalidatesOption
+            | BadBehavior::ReportsDifferentSelection => {
+                send_update(&mut self.stdout, &self.session_id, &echo)?;
+                "end_turn"
+            }
+        };
+        send_json(
+            &mut self.stdout,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"stopReason": stop_reason}
+            }),
+        )?;
+        Ok(None)
+    }
+    fn slow_reply(&mut self) -> Result<&'static str, Box<dyn std::error::Error>> {
+        Ok({
+            let cancelled_early = wait_or_cancel(&self.rx, Duration::from_millis(250));
+            if cancelled_early {
+                "cancelled"
+            } else {
+                send_update(&mut self.stdout, &self.session_id, "working...")?;
+                if wait_or_cancel(&self.rx, Duration::from_millis(250)) {
+                    "cancelled"
+                } else {
+                    "end_turn"
+                }
+            }
+        })
+    }
+    fn permission_choice(&mut self) -> Result<&'static str, Box<dyn std::error::Error>> {
+        Ok({
+            send_update(&mut self.stdout, &self.session_id, "requesting permission")?;
+            let perm_id = 9001;
+            send_permission_request(
+                &mut self.stdout,
+                &self.session_id,
+                perm_id,
+                "tc-1",
+                "Run shell command",
+            )?;
+
+            let decision = wait_for_permission_reply(&self.rx, perm_id);
+            if decision == "cancelled" {
+                "cancelled"
+            } else {
+                send_update(
+                    &mut self.stdout,
+                    &self.session_id,
+                    &format!("permission:{decision}"),
+                )?;
+                "end_turn"
+            }
+        })
+    }
+    fn permission_answer(&mut self) -> Result<&'static str, Box<dyn std::error::Error>> {
+        Ok({
+            send_update(&mut self.stdout, &self.session_id, "requesting permission")?;
+            let perm_id = 9001;
+            send_permission_request(
+                &mut self.stdout,
+                &self.session_id,
+                perm_id,
+                "tc-1",
+                "Run shell command",
+            )?;
+            let (decision, replies, order) = wait_for_permission_and_cancel(&self.rx, perm_id);
+            send_update(
+                &mut self.stdout,
+                &self.session_id,
+                &format!("permission:{decision} replies:{replies} order:{order}"),
+            )?;
+            if decision == "cancelled" {
+                "cancelled"
+            } else {
+                "end_turn"
+            }
+        })
+    }
+    fn permission_after_cancel(&mut self) -> Result<&'static str, Box<dyn std::error::Error>> {
+        Ok({
+            send_update(&mut self.stdout, &self.session_id, "holding open")?;
+            while let Ok(Some(next_msg)) = self.rx.recv() {
+                if next_msg.get("method").and_then(Value::as_str) == Some("session/cancel") {
+                    break;
+                }
+            }
+            send_permission_request(
+                &mut self.stdout,
+                &self.session_id,
+                9001,
+                "tc-1",
+                "Run shell command",
+            )?;
+            let decision = wait_for_permission_reply(&self.rx, 9001);
+            send_update(
+                &mut self.stdout,
+                &self.session_id,
+                &format!("permission:{decision}"),
+            )?;
+            "cancelled"
+        })
+    }
+    fn flood(&mut self, prompt_text: &str) -> Result<&'static str, Box<dyn std::error::Error>> {
+        for idx in 1..=1000 {
+            send_update(&mut self.stdout, &self.session_id, &format!("chunk-{idx}"))?;
+        }
+        // `hold` keeps the turn open for a test that stops the Daemon.
+        if prompt_text.ends_with("hold") {
+            while let Ok(Some(next_msg)) = self.rx.recv() {
+                if next_msg.get("method").and_then(Value::as_str) == Some("session/cancel") {
+                    break;
+                }
+            }
+        }
+        Ok("end_turn")
+    }
+    fn echo(&mut self, prompt_text: &str) -> Result<&'static str, Box<dyn std::error::Error>> {
+        Ok({
+            let reply = match self.scenario.as_str() {
+                "model_mode" => format!(
+                    "echo:{prompt_text} model={} mode={}",
+                    self.current_model, self.current_mode
+                ),
+                "config_options" | "fast_only_resume" => {
+                    format!("echo:{prompt_text} model={}", self.current_model)
+                }
+                _ => format!("echo:{prompt_text}"),
+            };
+            send_update(&mut self.stdout, &self.session_id, &reply)?;
+            "end_turn"
+        })
+    }
+    fn wait_after_cancel(&mut self) -> Result<&'static str, Box<dyn std::error::Error>> {
+        Ok({
+            self.bad_done = true;
+            send_update(&mut self.stdout, &self.session_id, "requesting permission")?;
+            send_permission_request(
+                &mut self.stdout,
+                &self.session_id,
+                9001,
+                "tc-1",
+                "Run shell command",
+            )?;
+            let decision = wait_for_permission_reply(&self.rx, 9001);
+            send_update(
+                &mut self.stdout,
+                &self.session_id,
+                &format!("permission:{decision}"),
+            )?;
+            if decision == "cancelled" {
+                "cancelled"
+            } else {
+                "end_turn"
+            }
+        })
+    }
+    fn above_limit(&mut self, echo: &str) -> Result<&'static str, Box<dyn std::error::Error>> {
+        Ok({
+            if self.bad_done {
+                send_update(&mut self.stdout, &self.session_id, echo)?;
+            } else {
+                self.bad_done = true;
+
+                let session_id = &self.session_id;
+                let prefix = format!(
+                    r#"{{"jsonrpc":"2.0","id":7701,"method":"session/request_permission","params":{{"sessionId":"{session_id}","options":[{{"optionId":"allow_once","name":"Allow once"}}],"padding":""#
+                );
+                write_oversized_line(&mut self.stdout, &prefix, r#""}}"#)?;
+                let reply = next_check_reply(&self.rx, Duration::from_secs(5))
+                    .and_then(|reply| expect_error_reply(&reply, &json!(7701), -32600));
+                let update = match reply {
+                    Ok(()) => "oversized-reply:-32600".to_owned(),
+                    Err(detail) => format!("oversized-reply:fail:{detail}"),
+                };
+                send_update(&mut self.stdout, &self.session_id, &update)?;
+            }
+            "end_turn"
+        })
+    }
 }
 
 /// Spawns a detached background grandchild and records its PID for a containment test.

@@ -698,33 +698,11 @@ fn script_hook_runs_only_the_approved_bytes() -> anyhow::Result<()> {
     let snapshots = tmp.path().join("data/approved-hook-scripts");
     assert!(!snapshots.exists());
     approve()?;
-    // A conflicting file blocks the snapshot write before native settings can reference it.
-    fs::write(&snapshots, b"foreign fixture")?;
-    let failed = generate()?;
-    assert!(!failed.status.success(), "{}", stderr_text(&failed));
-    assert!(stderr_text(&failed).contains("approved-hook-scripts"));
-    assert_eq!(fs::read(&snapshots)?, b"foreign fixture");
-    assert!(!settings.exists());
-    fs::remove_file(&snapshots)?;
+    check_snapshot_conflict(&snapshots, &settings, generate)?;
     let output = generate()?;
     assert!(output.status.success(), "{}", stderr_text(&output));
     let before = fs::read(&settings)?;
-    let run_hook = || -> anyhow::Result<String> {
-        let native: Value = serde_json::from_slice(&fs::read(&settings)?)?;
-        let handler = &native["hooks"]["SessionStart"][0]["hooks"][0];
-        let command = serde_json::from_value::<String>(handler["command"].clone())?;
-        let args = serde_json::from_value::<Vec<String>>(handler["args"].clone())?;
-        let installed = args
-            .last()
-            .ok_or_else(|| anyhow::anyhow!("hook script argument"))?;
-        assert!(
-            std::path::Path::new(installed)
-                .starts_with(tmp.path().join("data/approved-hook-scripts"))
-        );
-        let output = std::process::Command::new(command).args(args).output()?;
-        assert!(output.status.success(), "{}", stderr_text(&output));
-        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-    };
+    let run_hook = || run_installed_hook(&tmp, &settings);
     assert_eq!(run_hook()?, "original");
 
     write_file(&store, &script_path, changed.as_bytes())?;
@@ -839,35 +817,7 @@ fn generate_bootstraps_native_mcp_and_withholds_changes_on_piped_stdin() -> anyh
     assert_eq!(updated["foreign"], initial["foreign"]);
     assert!(!stderr_text(&generate()?).contains("Pending approval"));
 
-    // An override can write independent settings while an unapproved hook stays pending.
-    let drifted = json!({"hooks": {"SessionStart": [{"hooks": [
-        {"type": "command", "command": "echo hand-edited-fixture"}
-    ]}]}});
-    write_file(
-        home,
-        ".claude/settings.json",
-        &serde_json::to_vec(&drifted)?,
-    )?;
-    write_file(
-        &store,
-        "hooks/installed.toml",
-        b"harnesses = [\"claude\"]\nevent = \"SessionStart\"\ncommand = \"echo proposed-fixture\"\n",
-    )?;
-    write_file(
-        &store,
-        "settings.toml",
-        b"[claude]\nspinnerTipsEnabled = false\n",
-    )?;
-    let forced = daemon_cmd(&tmp)
-        .env(ENV_MACHINE, "office")
-        .args(["generate", "--overwrite"])
-        .arg(home.join(".claude/settings.json"))
-        .output()?;
-    assert!(forced.status.success(), "{}", stderr_text(&forced));
-    assert!(stderr_text(&forced).contains("Pending approval"));
-    let retained: Value = serde_json::from_slice(&fs::read(home.join(".claude/settings.json"))?)?;
-    assert_eq!(retained["hooks"], drifted["hooks"]);
-    assert_eq!(retained["spinnerTipsEnabled"], false);
+    check_override_with_pending_hook(&tmp, &store)?;
     Ok(())
 }
 
@@ -1389,5 +1339,67 @@ fn codex_missing_policy_secret_preserves_existing_zaino_rules() -> anyhow::Resul
         stderr_text(&second)
     );
     assert_eq!(fs::read_to_string(&rules_path)?, original);
+    Ok(())
+}
+fn run_installed_hook(tmp: &TempDir, settings: &std::path::Path) -> anyhow::Result<String> {
+    let native: Value = serde_json::from_slice(&fs::read(settings)?)?;
+    let handler = &native["hooks"]["SessionStart"][0]["hooks"][0];
+    let command = serde_json::from_value::<String>(handler["command"].clone())?;
+    let args = serde_json::from_value::<Vec<String>>(handler["args"].clone())?;
+    let installed = args
+        .last()
+        .ok_or_else(|| anyhow::anyhow!("hook script argument"))?;
+    assert!(
+        std::path::Path::new(installed).starts_with(tmp.path().join("data/approved-hook-scripts"))
+    );
+    let output = std::process::Command::new(command).args(args).output()?;
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+fn check_override_with_pending_hook(tmp: &TempDir, store: &std::path::Path) -> anyhow::Result<()> {
+    let home = tmp.path(); // An override can write independent settings while an unapproved hook stays pending.
+    let drifted = json!({"hooks": {"SessionStart": [{"hooks": [
+        {"type": "command", "command": "echo hand-edited-fixture"}
+    ]}]}});
+    write_file(
+        home,
+        ".claude/settings.json",
+        &serde_json::to_vec(&drifted)?,
+    )?;
+    write_file(
+        store,
+        "hooks/installed.toml",
+        b"harnesses = [\"claude\"]\nevent = \"SessionStart\"\ncommand = \"echo proposed-fixture\"\n",
+    )?;
+    write_file(
+        store,
+        "settings.toml",
+        b"[claude]\nspinnerTipsEnabled = false\n",
+    )?;
+    let forced = daemon_cmd(tmp)
+        .env(ENV_MACHINE, "office")
+        .args(["generate", "--overwrite"])
+        .arg(home.join(".claude/settings.json"))
+        .output()?;
+    assert!(forced.status.success(), "{}", stderr_text(&forced));
+    assert!(stderr_text(&forced).contains("Pending approval"));
+    let retained: Value = serde_json::from_slice(&fs::read(home.join(".claude/settings.json"))?)?;
+    assert_eq!(retained["hooks"], drifted["hooks"]);
+    assert_eq!(retained["spinnerTipsEnabled"], false);
+    Ok(())
+}
+fn check_snapshot_conflict(
+    snapshots: &std::path::Path,
+    settings: &std::path::Path,
+    generate: impl FnOnce() -> std::io::Result<std::process::Output>,
+) -> anyhow::Result<()> {
+    // A conflicting file blocks the snapshot write before native settings can reference it.
+    fs::write(snapshots, b"foreign fixture")?;
+    let failed = generate()?;
+    assert!(!failed.status.success(), "{}", stderr_text(&failed));
+    assert!(stderr_text(&failed).contains("approved-hook-scripts"));
+    assert_eq!(fs::read(snapshots)?, b"foreign fixture");
+    assert!(!settings.exists());
+    fs::remove_file(snapshots)?;
     Ok(())
 }

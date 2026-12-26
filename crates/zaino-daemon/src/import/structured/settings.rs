@@ -139,34 +139,37 @@ pub(super) fn import_settings_with_guards(
             continue;
         }
         if key == "env" {
-            if let Some(env_obj) = val.as_object() {
-                let resolved_env = resolve_secret_string_map(
-                    source_path,
-                    &format!("{harness}.env"),
-                    &secret_prefix,
-                    Some(env_obj),
-                    prompter,
-                    report,
-                )?;
-                if !resolved_env.is_empty() {
-                    let mut tbl = match (overwrite, settings_file.section(harness).get("env")) {
-                        (OverwriteMode::SkipConflicts, Some(toml::Value::Table(existing))) => {
-                            existing.clone()
-                        }
-                        _ => toml::map::Map::new(),
-                    };
-                    for (ek, ev) in resolved_env {
-                        if overwrite == OverwriteMode::Overwrite {
-                            tbl.insert(ek, toml::Value::String(ev));
-                        } else {
-                            tbl.entry(ek).or_insert(toml::Value::String(ev));
-                        }
-                    }
-                    settings_file
-                        .section(harness)
-                        .insert("env".to_owned(), toml::Value::Table(tbl));
+            let Some(env_obj) = val.as_object() else {
+                continue;
+            };
+            let resolved_env = resolve_secret_string_map(
+                source_path,
+                &format!("{harness}.env"),
+                &secret_prefix,
+                Some(env_obj),
+                prompter,
+                report,
+            )?;
+            if resolved_env.is_empty() {
+                continue;
+            }
+            let mut tbl = match (overwrite, settings_file.section(harness).get("env")) {
+                (OverwriteMode::SkipConflicts, Some(toml::Value::Table(existing))) => {
+                    existing.clone()
+                }
+                _ => toml::map::Map::new(),
+            };
+            for (ek, ev) in resolved_env {
+                if overwrite == OverwriteMode::Overwrite {
+                    tbl.insert(ek, toml::Value::String(ev));
+                } else {
+                    tbl.entry(ek).or_insert(toml::Value::String(ev));
                 }
             }
+            settings_file
+                .section(harness)
+                .insert("env".to_owned(), toml::Value::Table(tbl));
+
             continue;
         }
 

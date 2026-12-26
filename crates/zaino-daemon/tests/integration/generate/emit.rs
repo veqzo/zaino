@@ -90,119 +90,9 @@ fn generate_emits_claude_and_agy_with_filtering_conditionals_and_supporting_file
     assert_eq!(stderr_text(&gen_out), "");
     assert!(stdout_text(&gen_out).contains("workstation"));
 
-    let native_config_root =
-        fs::read_to_string(tmp.path().join(".claude").join("CLAUDE.md")).expect("read CLAUDE.md");
-    assert_eq!(native_config_root, "# Core\n\nClaude block.\n\nWS only.\n");
+    check_generated_rules(&tmp).expect("check generated rules");
 
-    let agy_root = fs::read_to_string(tmp.path().join(".gemini").join("config").join("AGENTS.md"))
-        .expect("read AGENTS.md");
-    assert_eq!(agy_root, "# Core\n\nAgy block.\n\nWS only.\n");
-
-    let claude_rust = fs::read_to_string(tmp.path().join(".claude").join("rules").join("rust.md"))
-        .expect("read claude rust rule");
-    assert!(!claude_rust.contains("roles:"));
-    assert!(claude_rust.contains("paths:"));
-    assert!(claude_rust.contains("<!-- harness: claude -->Literal inside fence<!-- /harness -->"));
-
-    let agy_rust = fs::read_to_string(
-        tmp.path()
-            .join(".gemini")
-            .join("config")
-            .join("rules")
-            .join("rust.md"),
-    )
-    .expect("read agy rust rule");
-    assert!(agy_rust.contains("trigger: model_decision"));
-    assert!(agy_rust.contains(
-        "description: Rust Rules. Read this rule before you read or edit files that match **/*.rs, Cargo.toml"
-    ));
-    assert!(!agy_rust.contains("paths:"));
-
-    let agy_style = fs::read_to_string(
-        tmp.path()
-            .join(".gemini")
-            .join("config")
-            .join("rules")
-            .join("style.md"),
-    )
-    .expect("read agy style rule");
-    assert!(agy_style.contains("trigger: always_on"));
-    assert!(!agy_style.contains("harnesses:"));
-    assert!(!agy_style.contains("machines:"));
-
-    assert!(
-        !tmp.path()
-            .join(".claude")
-            .join("rules")
-            .join("vps-only.md")
-            .exists()
-    );
-
-    assert!(
-        tmp.path()
-            .join(".claude")
-            .join("skills")
-            .join("manual-skill")
-            .join("SKILL.md")
-            .exists()
-    );
-    assert!(
-        tmp.path()
-            .join(".claude")
-            .join("skills")
-            .join("manual-skill")
-            .join("LICENSE")
-            .exists()
-    );
-    assert!(
-        !tmp.path()
-            .join(".gemini")
-            .join("config")
-            .join("skills")
-            .join("manual-skill")
-            .exists()
-    );
-
-    let agy_bin = fs::read(
-        tmp.path()
-            .join(".gemini")
-            .join("config")
-            .join("skills")
-            .join("shared-skill")
-            .join("references")
-            .join("data.bin"),
-    )
-    .expect("read agy binary supporting file");
-    assert_eq!(agy_bin, binary_asset);
-
-    assert!(
-        tmp.path()
-            .join(".claude")
-            .join("commands")
-            .join("deploy.md")
-            .exists()
-    );
-    assert!(
-        tmp.path()
-            .join(".claude")
-            .join("agents")
-            .join("reviewer.md")
-            .exists()
-    );
-    assert!(
-        !tmp.path()
-            .join(".gemini")
-            .join("config")
-            .join("commands")
-            .exists()
-    );
-    assert!(
-        !tmp.path()
-            .join(".gemini")
-            .join("config")
-            .join("agents")
-            .exists()
-    );
+    check_supporting_files(&tmp, &binary_asset).expect("check supporting files");
 
     // ZAINO_MACHINE override activates VPS-only rule on next generate.
     let vps_out = daemon_cmd(&tmp)
@@ -387,4 +277,124 @@ fn generate_honors_claude_config_dir_and_writes_nothing_to_home_claude() {
 
     assert!(!home.join(".claude").exists());
     assert!(!home.join(".claude.json").exists());
+}
+fn check_generated_rules(tmp: &TempDir) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let native_config_root = fs::read_to_string(tmp.path().join(".claude").join("CLAUDE.md"))
+        .context("read CLAUDE.md")?;
+    assert_eq!(native_config_root, "# Core\n\nClaude block.\n\nWS only.\n");
+
+    let agy_root = fs::read_to_string(tmp.path().join(".gemini").join("config").join("AGENTS.md"))
+        .context("read AGENTS.md")?;
+    assert_eq!(agy_root, "# Core\n\nAgy block.\n\nWS only.\n");
+
+    let claude_rust = fs::read_to_string(tmp.path().join(".claude").join("rules").join("rust.md"))
+        .context("read claude rust rule")?;
+    assert!(!claude_rust.contains("roles:"));
+    assert!(claude_rust.contains("paths:"));
+    assert!(claude_rust.contains("<!-- harness: claude -->Literal inside fence<!-- /harness -->"));
+
+    let agy_rust = fs::read_to_string(
+        tmp.path()
+            .join(".gemini")
+            .join("config")
+            .join("rules")
+            .join("rust.md"),
+    )
+    .context("read agy rust rule")?;
+    assert!(agy_rust.contains("trigger: model_decision"));
+    assert!(agy_rust.contains(
+        "description: Rust Rules. Read this rule before you read or edit files that match **/*.rs, Cargo.toml"
+    ));
+    assert!(!agy_rust.contains("paths:"));
+
+    let agy_style = fs::read_to_string(
+        tmp.path()
+            .join(".gemini")
+            .join("config")
+            .join("rules")
+            .join("style.md"),
+    )
+    .context("read agy style rule")?;
+    assert!(agy_style.contains("trigger: always_on"));
+    assert!(!agy_style.contains("harnesses:"));
+    assert!(!agy_style.contains("machines:"));
+    Ok(())
+}
+fn check_supporting_files(tmp: &TempDir, binary_asset: &[u8]) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    assert!(
+        !tmp.path()
+            .join(".claude")
+            .join("rules")
+            .join("vps-only.md")
+            .exists()
+    );
+
+    assert!(
+        tmp.path()
+            .join(".claude")
+            .join("skills")
+            .join("manual-skill")
+            .join("SKILL.md")
+            .exists()
+    );
+    assert!(
+        tmp.path()
+            .join(".claude")
+            .join("skills")
+            .join("manual-skill")
+            .join("LICENSE")
+            .exists()
+    );
+    assert!(
+        !tmp.path()
+            .join(".gemini")
+            .join("config")
+            .join("skills")
+            .join("manual-skill")
+            .exists()
+    );
+
+    let agy_bin = fs::read(
+        tmp.path()
+            .join(".gemini")
+            .join("config")
+            .join("skills")
+            .join("shared-skill")
+            .join("references")
+            .join("data.bin"),
+    )
+    .context("read agy binary supporting file")?;
+    assert_eq!(agy_bin, binary_asset);
+
+    assert!(
+        tmp.path()
+            .join(".claude")
+            .join("commands")
+            .join("deploy.md")
+            .exists()
+    );
+    assert!(
+        tmp.path()
+            .join(".claude")
+            .join("agents")
+            .join("reviewer.md")
+            .exists()
+    );
+    assert!(
+        !tmp.path()
+            .join(".gemini")
+            .join("config")
+            .join("commands")
+            .exists()
+    );
+    assert!(
+        !tmp.path()
+            .join(".gemini")
+            .join("config")
+            .join("agents")
+            .exists()
+    );
+    Ok(())
 }

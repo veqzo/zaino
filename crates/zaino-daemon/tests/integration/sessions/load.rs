@@ -190,11 +190,12 @@ async fn initialize_replies_before_each_session_load_and_list_waits() -> anyhow:
     let listed = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let message = ws.next().await.context("ws closed")??;
-            if let Message::Text(text) = message {
-                let frame: serde_json::Value = serde_json::from_str(&text)?;
-                if frame["id"] == 2 {
-                    return Ok::<_, anyhow::Error>(frame);
-                }
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let frame: serde_json::Value = serde_json::from_str(&text)?;
+            if frame["id"] == 2 {
+                return Ok::<_, anyhow::Error>(frame);
             }
         }
     })

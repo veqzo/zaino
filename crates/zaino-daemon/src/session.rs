@@ -8,7 +8,7 @@ mod discovery;
 pub(crate) mod gh_write;
 pub(crate) mod github;
 mod history;
-mod program;
+pub(crate) mod program;
 mod progress;
 pub(crate) mod store;
 pub(crate) mod ticket_cache;
@@ -234,6 +234,7 @@ impl PendingPermissions {
 struct SessionRecord {
     harness: Option<zaino_harness::Harness>,
     authorization: Option<String>,
+    login_mode: zaino_harness::LoginMode,
     orchestration: bool,
     parent_id: Option<String>,
     pending_results: std::collections::VecDeque<u64>,
@@ -326,6 +327,7 @@ impl SessionRecord {
             cwd: self.cwd.clone(),
             agent_session_id: self.agent_session_id.clone(),
             parent_id: self.parent_id.clone(),
+            login_mode: self.login_mode,
             orchestration: self.orchestration,
             supports_load_session: self.supports_load_session,
             applied_policies: self.applied_policies.clone(),
@@ -559,6 +561,7 @@ fn load_persisted_sessions(
         let mut record = SessionRecord {
             harness,
             authorization: None,
+            login_mode: meta.login_mode,
             orchestration: meta.orchestration,
             parent_id: meta.parent_id,
             pending_results: meta.pending_results,
@@ -723,7 +726,7 @@ impl SessionManager {
         cwd: &Path,
         session_id: &str,
         role: Option<String>,
-        resume: Option<bool>,
+        resume: Option<(bool, zaino_harness::LoginMode)>,
     ) -> Result<PreparedLaunch, SessionError> {
         let endpoint = self.endpoint;
         let paths = self.paths.clone();
@@ -871,20 +874,16 @@ impl SessionManager {
         if stop.is_cancelled() {
             return Err(SessionError::StartCancelled);
         }
-        // Start before the process: a refresh can happen during the handshake.
-        let relay =
-            CredentialRelay::start(std::mem::take(&mut launch.credential_links), RELAY_RETRY);
-        let discovery = self.discovery.register(launch.authorization.as_deref());
         let harness = adapter.config_harness();
-        let (acp, in_rx) = AcpClient::spawn(&launch.spec, &cwd, launch.secrets.take(), harness)?;
-        let acp = Arc::new(acp);
+        let agent = StartedAgent::start(&mut launch, &cwd, harness, &self.discovery).await?;
+        let acp = Arc::clone(&agent.acp);
 
         let handshake = async {
             let supports_load_session = acp.initialize().await?;
             let (agent_session_id, advertised) = acp
                 .new_session(&cwd, &launch.metadata, params.model.as_deref())
                 .await?;
-            let missing = discovery::missing(discovery.as_ref()).await;
+            let missing = discovery::missing(agent.discovery.as_ref()).await;
             Ok::<_, AcpError>((supports_load_session, agent_session_id, advertised, missing))
         };
         let started = tokio::select! {
@@ -896,7 +895,7 @@ impl SessionManager {
             Ok(started) => started,
             Err(err) => {
                 // The config directory goes when `launch` drops, after its users.
-                abandon_start(&acp, relay).await;
+                agent.abort().await;
                 return Err(err);
             }
         };
@@ -930,6 +929,7 @@ impl SessionManager {
             harness,
             parent_id,
             pending_results: std::collections::VecDeque::new(),
+            login_mode: launch.login_mode,
             orchestration: launch.authorization.is_some(),
             authorization: launch.authorization.take(),
             dto: dto.clone(),
@@ -943,7 +943,7 @@ impl SessionManager {
             active_turn: None,
             pending_permissions: PendingPermissions::default(),
             acp: Some(Arc::clone(&acp)),
-            relay,
+            relay: None,
             config_options: HashMap::new(),
             observed: None,
             gh_writes: gh_write::Tracker::default(),
@@ -961,7 +961,7 @@ impl SessionManager {
         if stop.is_cancelled() {
             drop(sessions);
             drop(tree);
-            abandon_start(&acp, record.relay.take()).await;
+            agent.abort().await;
             return Err(SessionError::StartCancelled);
         }
         if let Some(pid) = record.parent_id.as_ref() {
@@ -974,10 +974,12 @@ impl SessionManager {
             if !parent_live {
                 drop(sessions);
                 drop(tree);
-                abandon_start(&acp, record.relay.take()).await;
+                agent.abort().await;
                 return Err(SessionError::Archived { id: pid.clone() });
             }
         }
+        record.relay = agent.relay;
+        let in_rx = agent.in_rx;
         signals.publishing.cancel();
         record_and_emit(
             &mut record,
@@ -1379,7 +1381,7 @@ impl SessionManager {
                 guard.cwd.clone(),
                 agent_session_id,
                 guard.dto.role.clone(),
-                guard.orchestration,
+                (guard.orchestration, guard.login_mode),
             )
         };
 
@@ -1393,22 +1395,19 @@ impl SessionManager {
         let mut launch = self
             .prepare_launch(adapter, &cwd, session_id, role, Some(enabled))
             .await?;
-        let relay =
-            CredentialRelay::start(std::mem::take(&mut launch.credential_links), RELAY_RETRY);
-        let discovery = self.discovery.register(launch.authorization.as_deref());
-        let (acp, in_rx) = AcpClient::spawn(&launch.spec, &cwd, launch.secrets.take(), harness)?;
-        let acp = Arc::new(acp);
+        let agent = StartedAgent::start(&mut launch, &cwd, harness, &self.discovery).await?;
+        let acp = Arc::clone(&agent.acp);
 
         let supports_load_session = match acp.initialize().await {
             Ok(supports) => supports,
             Err(err) => {
-                acp.kill_and_reap().await;
+                agent.abort().await;
                 return Err(err.into());
             }
         };
 
         if !supports_load_session {
-            acp.kill_and_reap().await;
+            agent.abort().await;
             let reason = "agent does not support session/load".to_owned();
             let mut guard = entry.record.lock().await;
             guard.dto.read_only = true;
@@ -1428,7 +1427,7 @@ impl SessionManager {
         {
             Ok(advertised) => advertised,
             Err(err) => {
-                acp.kill_and_reap().await;
+                agent.abort().await;
                 return Err(err.into());
             }
         };
@@ -1449,17 +1448,17 @@ impl SessionManager {
         {
             Ok(warnings) => warnings,
             Err(err) => {
-                acp.kill_and_reap().await;
+                agent.abort().await;
                 return Err(err.into());
             }
         };
         launch.keep_config();
-
+        let in_rx = agent.in_rx;
         {
             let mut guard = entry.record.lock().await;
             guard.authorization = launch.authorization.take();
             guard.acp = Some(Arc::clone(&acp));
-            guard.relay = relay;
+            guard.relay = agent.relay;
             guard.supports_load_session = true;
             guard.archiving = false;
             guard.dto.error = None;
@@ -1488,7 +1487,7 @@ impl SessionManager {
         );
         // The tool-discovery wait reports a warning only. Keep a cold resume
         // (and a pending child result) off the two-second timeout.
-        if let Some(discovery) = discovery {
+        if let Some(discovery) = agent.discovery {
             let notifications = self.notifications.clone();
             let entry = Arc::clone(entry);
             tokio::spawn(async move {
@@ -2385,11 +2384,43 @@ async fn wait_for_test_admission_gate(data_dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Stops the Harness of a Session that was never published.
-async fn abandon_start(acp: &AcpClient, relay: Option<CredentialRelay>) {
-    acp.kill_and_reap().await;
-    if let Some(relay) = relay {
-        relay.stop().await;
+struct StartedAgent {
+    acp: Arc<AcpClient>,
+    relay: Option<CredentialRelay>,
+    discovery: Option<discovery::Registration>,
+    in_rx: mpsc::UnboundedReceiver<AcpIncoming>,
+}
+impl StartedAgent {
+    async fn start(
+        launch: &mut PreparedLaunch,
+        cwd: &Path,
+        harness: Option<zaino_harness::Harness>,
+        registry: &discovery::Registry,
+    ) -> Result<Self, SessionError> {
+        // A refresh can happen during the handshake.
+        let relay =
+            CredentialRelay::start(std::mem::take(&mut launch.credential_links), RELAY_RETRY);
+        let discovery = registry.register(launch.authorization.as_deref());
+        match AcpClient::spawn(&launch.spec, cwd, launch.secrets.take(), harness) {
+            Ok((acp, in_rx)) => Ok(Self {
+                acp: Arc::new(acp),
+                relay,
+                discovery,
+                in_rx,
+            }),
+            Err(err) => {
+                if let Some(relay) = relay {
+                    relay.stop().await;
+                }
+                Err(err.into())
+            }
+        }
+    }
+    async fn abort(self) {
+        self.acp.kill_and_reap().await;
+        if let Some(relay) = self.relay {
+            relay.stop().await;
+        }
     }
 }
 
@@ -3589,6 +3620,7 @@ mod tests {
         let record = SessionRecord {
             harness: None,
             authorization: None,
+            login_mode: zaino_harness::LoginMode::Private,
             orchestration: false,
             parent_id: None,
             pending_results: std::collections::VecDeque::new(),

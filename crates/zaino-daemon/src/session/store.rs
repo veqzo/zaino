@@ -17,6 +17,8 @@ pub(crate) struct PersistedSessionMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) observed: Option<zaino_protocol::TicketBinding>,
     pub(crate) dto: SessionDto,
+    #[serde(default, skip_serializing_if = "zaino_harness::LoginMode::is_private")]
+    pub(crate) login_mode: zaino_harness::LoginMode,
     #[serde(default)]
     pub(crate) orchestration: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,6 +79,7 @@ impl DamagedSession {
                 created_at_ms: 0,
                 updated_at_ms: 0,
             },
+            login_mode: zaino_harness::LoginMode::Private,
             orchestration: false,
             parent_id: None,
             pending_results: std::collections::VecDeque::new(),
@@ -512,6 +515,7 @@ mod tests {
             observed: None,
             effective_config: None,
             dto,
+            login_mode: zaino_harness::LoginMode::Private,
             orchestration: false,
             parent_id: None,
             pending_results: std::collections::VecDeque::new(),
@@ -538,6 +542,8 @@ mod tests {
         let Some(Ok(meta)) = loaded.into_iter().next() else {
             return Err(std::io::Error::other("expected one valid Session"));
         };
+        assert!(!raw_meta.contains("login_mode"));
+        assert_eq!(meta.login_mode, zaino_harness::LoginMode::Private);
         assert!(!meta.dto.policy_rules_unenforced);
         Ok(())
     }

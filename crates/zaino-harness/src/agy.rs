@@ -668,7 +668,11 @@ fn normalize_step(step: &Value) -> Option<Value> {
     }))
 }
 
-fn session_launch(dir: &Path) -> std::io::Result<crate::SessionConfigLaunch> {
+fn session_launch(
+    input: &crate::SessionInputs<'_>,
+    login: &crate::ResolvedLogin<'_>,
+) -> std::io::Result<crate::SessionPlan> {
+    let dir = input.root;
     let path = dir.to_str().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -679,12 +683,17 @@ fn session_launch(dir: &Path) -> std::io::Result<crate::SessionConfigLaunch> {
     launch
         .args
         .extend(["--gemini-dir".to_owned(), path.to_owned()]);
-    Ok(crate::SessionConfigLaunch {
-        mcp_path: "config/mcp_config.json",
-        http_server: |url, auth| serde_json::json!({"url":url,"headers":{"Authorization":auth}}),
+    Ok(crate::SessionPlan::private(
+        dir,
+        login,
         launch,
-        metadata: Value::Null,
-    })
+        Value::Null,
+        crate::JsonMcp {
+            servers: "mcpServers",
+            mcp_path: "config/mcp_config.json",
+            http_server: |url, auth| serde_json::json!({"url":url,"headers":{"Authorization":auth}}),
+        },
+    ))
 }
 
 fn session_login_file(home: &Path) -> Option<PathBuf> {
@@ -893,7 +902,7 @@ fn session_settings(
 }
 
 use crate::NativeTargetKind;
-use crate::harness::{Adapter, Phase2Slots};
+use crate::harness::Adapter;
 use crate::import::{PathClassification, canonical_or_raw, single_md_filename, skill_rel_parts};
 const ROOT_INSTRUCTION_NAME: &str = "AGENTS.md";
 const ROOT_STORE_NAME: &str = "agents.md";
@@ -972,7 +981,6 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     partial_json_targets,
     rule_frontmatter: native_rule_frontmatter,
     hook_matcher,
-    phase2: Phase2Slots::NOT_SUPPORTED_YET,
     usage_reader: crate::UsageReader::Command(usage::READER),
     account_reader: None,
     limit_signal: failures::limit_signal,
@@ -1020,11 +1028,16 @@ pub(crate) const ADAPTER: Adapter = Adapter {
         }
     },
     carry_over_hooks: None,
+    native_program: "agy",
     acp_launch_spec,
     session_login_requires_program: true,
-    session_login_file,
     session_config: Some(crate::harness::SessionConfigSlot {
-        login_var: None,
+        login: |input| match input.mode {
+            crate::LoginMode::Private => Ok(crate::LoginBinding::LinkedFiles(
+                session_credential_links(input.home, input.root),
+            )),
+            crate::LoginMode::Shared => Err(crate::LoginError::Unsupported),
+        },
         launch: session_launch,
         plan: session_plan,
         credential_links: session_credential_links,

@@ -450,6 +450,7 @@ mod tests {
                 "latest_seq":0, "created_at_ms":1, "updated_at_ms":1},
         }))?;
         Ok(SessionRecord {
+            login_mode: zaino_harness::LoginMode::Private,
             harness: None,
             authorization: None,
             orchestration: false,

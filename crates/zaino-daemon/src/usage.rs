@@ -1,6 +1,7 @@
 //! Executes Usage limit reads without involving ACP Sessions.
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -435,7 +436,7 @@ impl UsageManager {
             lock = self.manual_read.lock() => lock,
         };
         let revision = self.revision(harness).await;
-        let windows = self.read_command(reader, cancellation).await;
+        let windows = self.read_command(harness, reader, cancellation).await;
         if cancellation.is_cancelled() {
             return Err(cancelled());
         }
@@ -446,33 +447,28 @@ impl UsageManager {
 
     async fn read_command(
         &self,
+        harness: Harness,
         reader: &CommandUsageReader,
         cancellation: &CancellationToken,
     ) -> Option<Vec<UsageWindow>> {
         let body = self
-            .run_command_json(reader.program, reader.args, cancellation)
+            .run_command_json(harness, reader.args, cancellation)
             .await?;
         Some((reader.parse)(&body))
     }
 
     async fn run_command_json(
         &self,
-        program: &str,
+        harness: Harness,
         args: &[&str],
         cancellation: &CancellationToken,
     ) -> Option<serde_json::Value> {
-        let mut command = self
+        let program = self
             .paths
             .programs()
-            .session_override(Path::new(program))
-            .map_or_else(
-                || Command::new(program),
-                |program| {
-                    let mut command = Command::new(program.command());
-                    command.args(program.leading_args());
-                    command
-                },
-            );
+            .resolve(harness, zaino_harness::ProgramPurpose::Usage)?;
+        let mut command = Command::new(program.command());
+        command.args(program.leading_args());
         for harness in Harness::ALL {
             if let UsageReader::Http(http) = harness.usage_reader() {
                 command.env_remove(http.token_var);

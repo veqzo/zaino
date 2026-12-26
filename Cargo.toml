@@ -73,10 +73,15 @@ await_holding_lock = "deny"
 large_futures = "warn"
 print_stdout = "warn"
 pedantic = { level = "warn", priority = -1 }
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+excessive_nesting = "warn"
+too_many_arguments = "warn"
+struct_excessive_bools = "warn"
+type_complexity = "warn"
 
 # Noisy pedantic lints that clash with Zaino's domain types and GPUI views
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 must_use_candidate = "allow"
-too_many_lines = "allow"

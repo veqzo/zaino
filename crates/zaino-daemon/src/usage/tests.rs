@@ -317,7 +317,7 @@ async fn await_real_time<T>(
 ) -> anyhow::Result<T> {
     let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
     let mut guard = tokio::task::spawn_blocking(move || {
-        let _waited = cancel_rx.recv_timeout(Duration::from_secs(2));
+        let _waited = cancel_rx.recv_timeout(Duration::from_secs(10));
     });
     let output = tokio::select! {
         output = future => Some(output),
@@ -395,17 +395,27 @@ struct PollerFixture {
 impl PollerFixture {
     fn start(server: &FakeServer) -> anyhow::Result<Self> {
         let home = tempfile::tempdir()?;
+        let (harness, reader) = http_harness_and_reader();
         let manager = Arc::new(manager_with_settings(
             home.path(),
             &format!(
                 "[usage.{}]\nbase_url = \"{}\"\npoll_interval_seconds = 1\n",
-                http_harness_id(),
+                harness.as_str(),
                 server.base_url()
             ),
         )?);
         let notifications = manager.notifications.subscribe();
         let shutdown = CancellationToken::new();
-        let tasks = manager.start_pollers(&shutdown);
+        let mut tasks = JoinSet::new();
+        // Start only the HTTP poller under test so other Harnesses never spawn
+        // real CLIs from PATH or touch the host user profile.
+        tasks.spawn({
+            let manager = Arc::clone(&manager);
+            let shutdown = shutdown.clone();
+            async move {
+                manager.run_http_poller(harness, reader, shutdown).await;
+            }
+        });
         let demand = Some(manager.demand());
         Ok(Self {
             _home: home,
@@ -1232,10 +1242,11 @@ async fn failed_read_keeps_last_good_windows_and_marks_stale() -> anyhow::Result
 #[tokio::test]
 async fn usage_command_strips_other_harness_secret_env_vars() -> anyhow::Result<()> {
     let var = reader().token_var;
-    let mut command = Command::new("sh");
-    command.arg("-c").arg(format!(
-        r#"if [ -z "${{{var}+x}}" ]; then printf 'absent'; else printf 'present'; fi"#
-    ));
+    let mut command = Command::new(node_program());
+    command
+        .arg("-e")
+        .arg("process.stdout.write(process.argv[1] in process.env ? 'present' : 'absent')")
+        .arg(var);
     command.env(var, "synthetic-secret-sentinel");
     strip_secret_env(&mut command);
     let output = command.output().await?;
@@ -1362,19 +1373,14 @@ fn fake_app_server_reader() -> AppServerUsageReader {
     }
 }
 
-fn write_executable_script(
-    dir: &Path,
-    name: &str,
-    body: &str,
-) -> anyhow::Result<std::path::PathBuf> {
+fn write_node_script(dir: &Path, name: &str, body: &str) -> anyhow::Result<std::path::PathBuf> {
     let path = dir.join(name);
     std::fs::write(&path, body)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-    }
     Ok(path)
+}
+
+fn node_program() -> &'static std::ffi::OsStr {
+    std::ffi::OsStr::new("node")
 }
 
 #[tokio::test]
@@ -1382,35 +1388,45 @@ async fn persistent_app_server_handshakes_merges_updates_reuses_process_and_stop
 -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let pid_log = dir.path().join("pids.log");
-    let script = write_executable_script(
+    let script = write_node_script(
         dir.path(),
-        "fake-persistent.sh",
-        &format!(
-            r#"#!/bin/sh
-echo "$$" >> "{}"
-read_count=0
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"ok":true}}}}'
-      ;;
-    *'"method":"initialized"'*)
-      ;;
-    *'"method":"account/rateLimits/read"'*)
-      read_count=$((read_count + 1))
-      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      if [ "$read_count" -eq 1 ]; then
-        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"five_hour\":20.0,\"weekly\":40.0}}}}"
-        printf '%s\n' '{{"jsonrpc":"2.0","method":"account/rateLimits/updated","params":{{"five_hour":55.0}}}}'
-      else
-        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"five_hour\":75.0,\"weekly\":42.0}}}}"
-      fi
-      ;;
-  esac
-done
+        "fake-persistent.mjs",
+        r#"import fs from "node:fs";
+import readline from "node:readline";
+
+const pidLog = process.argv[2];
+fs.appendFileSync(pidLog, `${process.pid}\n`);
+// Stay alive across stdin EOF so stopping the child requires OS termination
+// (Windows Job Object close or Unix kill).
+setInterval(() => {}, 60_000);
+
+let readCount = 0;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    fs.writeSync(1, JSON.stringify({ jsonrpc: "2.0", id: 1, result: { ok: true } }) + "\n");
+  } else if (msg.method === "account/rateLimits/read") {
+    readCount += 1;
+    if (readCount === 1) {
+      fs.writeSync(
+        1,
+        JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { five_hour: 20.0, weekly: 40.0 } }) + "\n",
+      );
+      fs.writeSync(
+        1,
+        JSON.stringify({ jsonrpc: "2.0", method: "account/rateLimits/updated", params: { five_hour: 55.0 } }) + "\n",
+      );
+    } else {
+      fs.writeSync(
+        1,
+        JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { five_hour: 75.0, weekly: 42.0 } }) + "\n",
+      );
+    }
+  }
+});
 "#,
-            pid_log.display()
-        ),
     )?;
     let home = tempfile::tempdir()?;
     let manager = Arc::new(manager(home.path())?);
@@ -1418,6 +1434,7 @@ done
     let mut notifications = manager.notifications.subscribe();
     let cancel = CancellationToken::new();
     let reader = fake_app_server_reader();
+    let args = vec![script.into_os_string(), pid_log.clone().into_os_string()];
     let task = tokio::spawn({
         let manager = Arc::clone(&manager);
         let cancel = cancel.clone();
@@ -1425,8 +1442,8 @@ done
             manager
                 .run_app_server_loop(
                     harness,
-                    script.as_os_str(),
-                    &[],
+                    node_program(),
+                    &args,
                     &reader,
                     AppServerConfig {
                         poll_interval: Duration::from_secs(60),
@@ -1507,6 +1524,8 @@ done
     assert_eq!(pids.lines().count(), 1, "expected one persistent process");
 
     // Dropping demand stops the process, and shutdown ends the task cleanly.
+    // Because the fake keeps a 60 s timer alive across stdin EOF, waiting for
+    // the loop to exit proves the Job Object (Windows) or kill (Unix) stopped it.
     drop(demand);
     cancel.cancel();
     await_real_time("app-server shutdown", task).await??;
@@ -1517,27 +1536,32 @@ done
 async fn persistent_app_server_classifies_errors_and_handles_hang_and_exit() -> anyhow::Result<()> {
     // 1. Unknown method with -32600 is Failed (not Refused); auth required is Refused (limit 3).
     let dir = tempfile::tempdir()?;
-    let script = write_executable_script(
+    let script = write_node_script(
         dir.path(),
-        "fake-errors.sh",
-        r#"#!/bin/sh
-count=0
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
-      ;;
-    *'"method":"account/rateLimits/read"'*)
-      count=$((count + 1))
-      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      if [ "$count" -eq 1 ]; then
-        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"Invalid request: unknown variant\"}}"
-      else
-        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"account authentication required\"}}"
-      fi
-      ;;
-  esac
-done
+        "fake-errors.mjs",
+        r#"import fs from "node:fs";
+import readline from "node:readline";
+
+setInterval(() => {}, 60_000);
+let count = 0;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    fs.writeSync(1, JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }) + "\n");
+  } else if (msg.method === "account/rateLimits/read") {
+    count += 1;
+    const message =
+      count === 1
+        ? "Invalid request: unknown variant"
+        : "account authentication required";
+    fs.writeSync(
+      1,
+      JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message } }) + "\n",
+    );
+  }
+});
 "#,
     )?;
     assert_eq!(
@@ -1562,6 +1586,7 @@ done
     let cancel = CancellationToken::new();
     let reader = fake_app_server_reader();
     let _demand = manager.demand();
+    let args = vec![script.into_os_string()];
     let task = tokio::spawn({
         let manager = Arc::clone(&manager);
         let cancel = cancel.clone();
@@ -1569,8 +1594,8 @@ done
             manager
                 .run_app_server_loop(
                     harness,
-                    script.as_os_str(),
-                    &[],
+                    node_program(),
+                    &args,
                     &reader,
                     AppServerConfig {
                         poll_interval: Duration::from_secs(60),
@@ -1593,27 +1618,30 @@ done
     await_real_time("error app-server shutdown", task).await??;
 
     // 2. Hang in one request times out per request, marks stale, and next wake succeeds.
-    let hang_script = write_executable_script(
+    let hang_script = write_node_script(
         dir.path(),
-        "fake-hang.sh",
-        r#"#!/bin/sh
-count=0
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
-      ;;
-    *'"method":"account/rateLimits/read"'*)
-      count=$((count + 1))
-      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      if [ "$count" -eq 1 ]; then
-        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"five_hour\":30.0}}"
-      elif [ "$count" -eq 2 ]; then
-        : # hang on second request
-      fi
-      ;;
-  esac
-done
+        "fake-hang.mjs",
+        r#"import fs from "node:fs";
+import readline from "node:readline";
+
+setInterval(() => {}, 60_000);
+let count = 0;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    fs.writeSync(1, JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }) + "\n");
+  } else if (msg.method === "account/rateLimits/read") {
+    count += 1;
+    if (count === 1) {
+      fs.writeSync(
+        1,
+        JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { five_hour: 30.0 } }) + "\n",
+      );
+    }
+  }
+});
 "#,
     )?;
     let home2 = tempfile::tempdir()?;
@@ -1621,6 +1649,7 @@ done
     let mut notifications2 = manager2.notifications.subscribe();
     let cancel2 = CancellationToken::new();
     let _demand2 = manager2.demand();
+    let hang_args = vec![hang_script.into_os_string()];
     let task2 = tokio::spawn({
         let manager = Arc::clone(&manager2);
         let cancel = cancel2.clone();
@@ -1628,8 +1657,8 @@ done
             manager
                 .run_app_server_loop(
                     harness,
-                    hang_script.as_os_str(),
-                    &[],
+                    node_program(),
+                    &hang_args,
                     &reader,
                     AppServerConfig {
                         poll_interval: Duration::from_secs(60),
@@ -1652,19 +1681,24 @@ done
 
     // 3. Unexpected exit backs off instead of tight-loop respawning.
     let pid_log = dir.path().join("crash-pids.log");
-    let crash_script = write_executable_script(
+    let crash_script = write_node_script(
         dir.path(),
-        "fake-crash.sh",
-        &format!(
-            "#!/bin/sh\necho \"$$\" >> \"{}\"\nexit 1\n",
-            pid_log.display()
-        ),
+        "fake-crash.mjs",
+        r#"import fs from "node:fs";
+
+fs.appendFileSync(process.argv[2], `${process.pid}\n`);
+process.exit(1);
+"#,
     )?;
     let home3 = tempfile::tempdir()?;
     let manager3 = Arc::new(manager_with_settings(home3.path(), "")?);
     let mut notifications3 = manager3.notifications.subscribe();
     let cancel3 = CancellationToken::new();
     let _demand3 = manager3.demand();
+    let crash_args = vec![
+        crash_script.into_os_string(),
+        pid_log.clone().into_os_string(),
+    ];
     let task3 = tokio::spawn({
         let manager = Arc::clone(&manager3);
         let cancel = cancel3.clone();
@@ -1672,8 +1706,8 @@ done
             manager
                 .run_app_server_loop(
                     harness,
-                    crash_script.as_os_str(),
-                    &[],
+                    node_program(),
+                    &crash_args,
                     &reader,
                     AppServerConfig {
                         poll_interval: Duration::from_secs(60),
@@ -1700,26 +1734,29 @@ async fn persistent_app_server_waits_for_next_read_and_rate_limit_after_restart(
 -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let read_log = dir.path().join("reads.log");
-    let script = write_executable_script(
+    let script = write_node_script(
         dir.path(),
-        "fake-restart-wait.sh",
-        &format!(
-            r#"#!/bin/sh
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"ok":true}}}}'
-      ;;
-    *'"method":"account/rateLimits/read"'*)
-      echo "read" >> "{}"
-      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"five_hour\":12.0}}}}"
-      ;;
-  esac
-done
+        "fake-restart-wait.mjs",
+        r#"import fs from "node:fs";
+import readline from "node:readline";
+
+const readLog = process.argv[2];
+setInterval(() => {}, 60_000);
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    fs.writeSync(1, JSON.stringify({ jsonrpc: "2.0", id: 1, result: { ok: true } }) + "\n");
+  } else if (msg.method === "account/rateLimits/read") {
+    fs.appendFileSync(readLog, "read\n");
+    fs.writeSync(
+      1,
+      JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { five_hour: 12.0 } }) + "\n",
+    );
+  }
+});
 "#,
-            read_log.display()
-        ),
     )?;
     let home = tempfile::tempdir()?;
     let manager = Arc::new(manager(home.path())?);
@@ -1727,6 +1764,7 @@ done
     let mut notifications = manager.notifications.subscribe();
     let cancel = CancellationToken::new();
     let reader = fake_app_server_reader();
+    let args = vec![script.into_os_string(), read_log.clone().into_os_string()];
     let task = tokio::spawn({
         let manager = Arc::clone(&manager);
         let cancel = cancel.clone();
@@ -1734,8 +1772,8 @@ done
             manager
                 .run_app_server_loop(
                     harness,
-                    script.as_os_str(),
-                    &[],
+                    node_program(),
+                    &args,
                     &reader,
                     AppServerConfig {
                         poll_interval: Duration::from_secs(60),
@@ -1778,30 +1816,30 @@ done
 #[tokio::test]
 async fn persistent_app_server_resets_restart_backoff_after_successful_read() -> anyhow::Result<()>
 {
-    tokio::time::pause();
     let dir = tempfile::tempdir()?;
     let run_log = dir.path().join("runs.log");
-    let script = write_executable_script(
+    let script = write_node_script(
         dir.path(),
-        "fake-flaky.sh",
-        &format!(
-            r#"#!/bin/sh
-echo "run" >> "{}"
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"ok":true}}}}'
-      ;;
-    *'"method":"account/rateLimits/read"'*)
-      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"five_hour\":20.0}}}}"
-      exit 1
-      ;;
-  esac
-done
+        "fake-flaky.mjs",
+        r#"import fs from "node:fs";
+import readline from "node:readline";
+
+fs.appendFileSync(process.argv[2], "run\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    fs.writeSync(1, JSON.stringify({ jsonrpc: "2.0", id: 1, result: { ok: true } }) + "\n");
+  } else if (msg.method === "account/rateLimits/read") {
+    fs.writeSync(
+      1,
+      JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { five_hour: 20.0 } }) + "\n",
+    );
+    process.exit(1);
+  }
+});
 "#,
-            run_log.display()
-        ),
     )?;
     let home = tempfile::tempdir()?;
     let manager = Arc::new(manager(home.path())?);
@@ -1810,6 +1848,7 @@ done
     let cancel = CancellationToken::new();
     let reader = fake_app_server_reader();
     let _demand = manager.demand();
+    let args = vec![script.into_os_string(), run_log.clone().into_os_string()];
     let task = tokio::spawn({
         let manager = Arc::clone(&manager);
         let cancel = cancel.clone();
@@ -1817,8 +1856,8 @@ done
             manager
                 .run_app_server_loop(
                     harness,
-                    script.as_os_str(),
-                    &[],
+                    node_program(),
+                    &args,
                     &reader,
                     AppServerConfig {
                         poll_interval: Duration::from_secs(60),
@@ -1834,13 +1873,18 @@ done
     wait_published(&mut notifications).await?;
     assert_eq!(std::fs::read_to_string(&run_log)?.lines().count(), 1);
 
-    // Use `sleep` instead of `advance` so paused time only jumps once the poller is parked.
+    // Pause only while jumping the 5-minute backoff so paused-clock auto-advance
+    // cannot fire `read_timeout` while the child process is starting up.
+    tokio::time::pause();
     tokio::time::sleep(Duration::from_mins(5)).await;
+    tokio::time::resume();
     wait_published(&mut notifications).await?;
     wait_published(&mut notifications).await?;
     assert_eq!(std::fs::read_to_string(&run_log)?.lines().count(), 2);
 
+    tokio::time::pause();
     tokio::time::sleep(Duration::from_mins(5)).await;
+    tokio::time::resume();
     wait_published(&mut notifications).await?;
     assert_eq!(
         std::fs::read_to_string(&run_log)?.lines().count(),
@@ -1862,39 +1906,47 @@ async fn persistent_app_server_login_file_change_ends_refusal_stop() -> anyhow::
     fn test_login_path(home: &Path) -> Option<std::path::PathBuf> {
         Some(home.join("synthetic-login.json"))
     }
-    tokio::time::pause();
     let dir = tempfile::tempdir()?;
     let run_log = dir.path().join("login-runs.log");
     let home = tempfile::tempdir()?;
     let login_file = home.path().join("synthetic-login.json");
     std::fs::write(&login_file, r#"{"synthetic":"v1"}"#)?;
 
-    let script = write_executable_script(
+    let script = write_node_script(
         dir.path(),
-        "fake-login-change.sh",
-        &format!(
-            r#"#!/bin/sh
-echo "run" >> "{}"
-runs=$(wc -l < "{}")
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"ok":true}}}}'
-      ;;
-    *'"method":"account/rateLimits/read"'*)
-      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      if [ "$runs" -eq 1 ]; then
-        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{{\"code\":-32600,\"message\":\"account authentication required\"}}}}"
-      else
-        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"five_hour\":42.0}}}}"
-      fi
-      ;;
-  esac
-done
+        "fake-login-change.mjs",
+        r#"import fs from "node:fs";
+import readline from "node:readline";
+
+const runLog = process.argv[2];
+fs.appendFileSync(runLog, "run\n");
+const runs = fs.readFileSync(runLog, "utf8").trim().split(/\r?\n/).length;
+setInterval(() => {}, 60_000);
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    fs.writeSync(1, JSON.stringify({ jsonrpc: "2.0", id: 1, result: { ok: true } }) + "\n");
+  } else if (msg.method === "account/rateLimits/read") {
+    if (runs === 1) {
+      fs.writeSync(
+        1,
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32600, message: "account authentication required" },
+        }) + "\n",
+      );
+    } else {
+      fs.writeSync(
+        1,
+        JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { five_hour: 42.0 } }) + "\n",
+      );
+    }
+  }
+});
 "#,
-            run_log.display(),
-            run_log.display()
-        ),
     )?;
     let mut reader = fake_app_server_reader();
     reader.login_path = test_login_path;
@@ -1904,6 +1956,7 @@ done
     let mut notifications = manager.notifications.subscribe();
     let cancel = CancellationToken::new();
     let _demand = manager.demand();
+    let args = vec![script.into_os_string(), run_log.clone().into_os_string()];
     let task = tokio::spawn({
         let manager = Arc::clone(&manager);
         let cancel = cancel.clone();
@@ -1911,12 +1964,12 @@ done
             manager
                 .run_app_server_loop(
                     harness,
-                    script.as_os_str(),
-                    &[],
+                    node_program(),
+                    &args,
                     &reader,
                     AppServerConfig {
-                        poll_interval: Duration::from_secs(60),
-                        read_timeout: Duration::from_secs(120),
+                        poll_interval: Duration::from_millis(80),
+                        read_timeout: Duration::from_secs(5),
                     },
                     cancel,
                 )
@@ -1927,14 +1980,12 @@ done
     // Three consecutive automatic refusals (without manual refresh) stop reads.
     wait_published(&mut notifications).await?;
     for _ in 0..2 {
-        tokio::time::sleep(Duration::from_secs(60)).await;
         wait_published(&mut notifications).await?;
     }
     assert_eq!(std::fs::read_to_string(&run_log)?.lines().count(), 1);
 
     // An unchanged login file stays stopped across further poll ticks.
-    tokio::time::sleep(Duration::from_secs(60)).await;
-    tokio::time::sleep(Duration::from_secs(60)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(
         std::fs::read_to_string(&run_log)?.lines().count(),
         1,
@@ -1944,7 +1995,7 @@ done
     // Replace login file (new inode + metadata) without daemon reading contents.
     let digest_before = login_file_digest(&reader, home.path());
     let replacement = home.path().join("synthetic-login-v2.json");
-    std::fs::write(&replacement, r#"{"synthetic":"v2"}"#)?;
+    std::fs::write(&replacement, r#"{"synthetic":"v2-updated"}"#)?;
     #[expect(
         clippy::disallowed_methods,
         reason = "unit test swaps synthetic login fixture"
@@ -1954,7 +2005,6 @@ done
     assert_ne!(digest_before, digest_after, "login file digest must change");
 
     // Next poll tick detects the metadata change, ends refusal stop, and reads successfully.
-    tokio::time::sleep(Duration::from_secs(60)).await;
     wait_published(&mut notifications).await?;
     let entry = &manager.get().await.harnesses[harness.as_str()];
     assert_eq!(entry.status, UsageStatus::Available);

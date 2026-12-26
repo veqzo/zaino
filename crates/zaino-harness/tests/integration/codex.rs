@@ -102,9 +102,20 @@ fn codex_plan_session_isolates_skills_mcp_secrets_and_matches_on_resume()
         &codex_home.join("config.toml"),
         "[mcp_servers.foreign_mcp]\ncommand = \"echo\"\nargs = [\"off\"]\n\n[mcp_servers.orchestration]\ncommand = \"echo\"\nargs = [\"user\"]\n",
     )?;
-    let home_foreign_skill = home.join(".agents/skills/foreign-home-skill/SKILL.md");
-    let home_role_skill = home.join(".agents/skills/role-skill/SKILL.md");
-    let codex_foreign_skill = codex_home.join("skills/foreign-codex-skill/SKILL.md");
+    let home_foreign_skill = home
+        .join(".agents")
+        .join("skills")
+        .join("foreign-home-skill")
+        .join("SKILL.md");
+    let home_role_skill = home
+        .join(".agents")
+        .join("skills")
+        .join("role-skill")
+        .join("SKILL.md");
+    let codex_foreign_skill = codex_home
+        .join("skills")
+        .join("foreign-codex-skill")
+        .join("SKILL.md");
     write_file(&home_foreign_skill, "---\nname: foreign-home-skill\n---\n")?;
     write_file(&home_role_skill, "---\nname: role-skill\n---\n")?;
     write_file(
@@ -475,9 +486,18 @@ fn codex_skill_scan_follows_symlinks_nested_dirs_and_keeps_system_skills()
     let codex_home = home.join(".codex");
     let session_dir = tmp.path().join("session");
     let external = tmp.path().join("external-skill");
-    let nested = codex_home.join("skills/group/sub/nested-skill/SKILL.md");
-    let system = codex_home.join("skills/.system/bundled-skill/SKILL.md");
-    let symlink_dir = home.join(".agents/skills/linked-skill");
+    let nested = codex_home
+        .join("skills")
+        .join("group")
+        .join("sub")
+        .join("nested-skill")
+        .join("SKILL.md");
+    let system = codex_home
+        .join("skills")
+        .join(".system")
+        .join("bundled-skill")
+        .join("SKILL.md");
+    let symlink_dir = home.join(".agents").join("skills").join("linked-skill");
     let external_skill_md = external.join("SKILL.md");
 
     write_file(&nested, "---\nname: nested-skill\n---\n")?;

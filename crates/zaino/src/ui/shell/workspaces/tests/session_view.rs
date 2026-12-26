@@ -177,7 +177,7 @@ async fn new_session_previews_workspace_pack(app: &mut TestAppContext) {
         ],
     });
     fixture.click("role-reviewer");
-    fixture.click("Loads 1 of 1 skills, 1 rules, 0 MCP · ≈78 tok");
+    fixture.click("1 skill · 1 rule · ≈78 tokens");
     fixture.wait("pack-item-rules.md");
     let calls = fixture.client.effective_calls();
     let last = calls.last().unwrap();
@@ -229,7 +229,7 @@ async fn new_session_geometry_matches_the_design_and_scales_with_rem(app: &mut T
         ],
     });
     fixture.click("role-reviewer");
-    let summary = "Loads 1 of 1 skills, 1 rules, 0 MCP · ≈78 tok";
+    let summary = "1 skill · 1 rule · ≈78 tokens";
     fixture.click(summary);
     fixture.view.update(|_, cx| cx.set_reduce_motion(true));
     fixture.view.run_until_parked_with_frame();
@@ -372,7 +372,7 @@ async fn new_session_pack_opens_in_220ms_with_readable_kinds_and_honors_reduce_m
         ],
     });
     fixture.click("role-reviewer");
-    let summary = "Loads 1 of 1 skills, 1 rules, 0 MCP · ≈78 tok";
+    let summary = "1 skill · 1 rule · ≈78 tokens";
     fixture.click(summary);
     fixture.wait("pack-kind-rules.md-rules");
     fixture.wait("pack-kind-native-skill-skill");
@@ -646,6 +646,131 @@ async fn new_session_uses_role_fallback_when_daemon_omits_policy(app: &mut TestA
         });
     fixture.click("role-reviewer");
     fixture.wait("new-policy-readonly-audit");
+}
+
+fn wait_for_selected_policy(fixture: &mut Fixture, path: &str) {
+    use crate::model::{AgentConfigMode, NavRoute};
+    fixture.wait_until("policy selected in Agent config", |fixture| {
+        fixture.root_shell.read_with(&fixture.view, |shell, cx| {
+            shell.state.route == NavRoute::AgentConfig(AgentConfigMode::Files)
+                && shell.files_view.read(cx).selected_path() == Some(path)
+        })
+    });
+}
+
+#[gpui::test]
+async fn new_session_policy_button_opens_policy_files_in_agent_config(app: &mut TestAppContext) {
+    use crate::model::{AgentConfigMode, NavRoute};
+    use zaino_protocol::{ConfigCategoryKind, ConfigListResult, StoreEntrySummary};
+    let mut fixture = new_session_fixture(app).await.unwrap();
+    fixture.client.set_config_entries(ConfigListResult {
+        entries: vec![
+            StoreEntrySummary {
+                path: "policies/readonly-audit.toml".into(),
+                category: ConfigCategoryKind::Policy,
+                name: "readonly-audit".into(),
+                approx_tokens: Some(10),
+                drifted: false,
+                native_path: None,
+                one_to_one: true,
+                adopt_into_source: false,
+            },
+            StoreEntrySummary {
+                path: "policies/standard-dev.toml".into(),
+                category: ConfigCategoryKind::Policy,
+                name: "standard-dev".into(),
+                approx_tokens: Some(10),
+                drifted: false,
+                native_path: None,
+                one_to_one: true,
+                adopt_into_source: false,
+            },
+            StoreEntrySummary {
+                path: "rules/notes.md".into(),
+                category: ConfigCategoryKind::Rules,
+                name: "notes".into(),
+                approx_tokens: Some(10),
+                drifted: false,
+                native_path: None,
+                one_to_one: true,
+                adopt_into_source: false,
+            },
+        ],
+    });
+    fixture
+        .client
+        .set_file_content("policies/standard-dev.toml", "mode = 'auto'\n");
+    fixture
+        .client
+        .set_file_content("policies/readonly-audit.toml", "mode = 'plan'\n");
+    fixture
+        .client
+        .set_file_content("rules/notes.md", "# Notes\n");
+
+    fixture.wait("new-policy-standard-dev");
+    fixture.click("new-policy-standard-dev");
+    wait_for_selected_policy(&mut fixture, "policies/standard-dev.toml");
+    fixture.wait("agent-config-detail");
+    fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        assert_eq!(
+            shell.state.route,
+            NavRoute::AgentConfig(AgentConfigMode::Files)
+        );
+    });
+
+    fixture.click("new-session-tab");
+    fixture.wait("role-reviewer");
+    fixture.click("role-reviewer");
+    fixture.wait("new-policy-readonly-audit");
+    fixture.click("new-policy-readonly-audit");
+    wait_for_selected_policy(&mut fixture, "policies/readonly-audit.toml");
+    fixture.wait("agent-config-detail");
+    fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        assert_eq!(
+            shell.state.route,
+            NavRoute::AgentConfig(AgentConfigMode::Files)
+        );
+    });
+}
+
+#[gpui::test]
+async fn new_session_policy_missing_from_store_opens_agent_config_without_error(
+    app: &mut TestAppContext,
+) {
+    use crate::model::{AgentConfigMode, NavRoute};
+    use zaino_protocol::{ConfigCategoryKind, ConfigListResult, StoreEntrySummary};
+    let mut fixture = new_session_fixture(app).await.unwrap();
+    fixture.client.set_config_entries(ConfigListResult {
+        entries: vec![StoreEntrySummary {
+            path: "rules/notes.md".into(),
+            category: ConfigCategoryKind::Rules,
+            name: "notes".into(),
+            approx_tokens: Some(10),
+            drifted: false,
+            native_path: None,
+            one_to_one: true,
+            adopt_into_source: false,
+        }],
+    });
+    fixture
+        .client
+        .set_file_content("rules/notes.md", "# Notes\n");
+    fixture.wait("new-policy-standard-dev");
+    fixture.click("new-policy-standard-dev");
+    fixture.wait_until("Agent config normal state", |fixture| {
+        fixture.root_shell.read_with(&fixture.view, |shell, cx| {
+            shell.state.route == NavRoute::AgentConfig(AgentConfigMode::Files)
+                && shell.files_view.read(cx).selected_path() == Some("rules/notes.md")
+        })
+    });
+    fixture.wait("file-row-rules/notes.md");
+    fixture.wait("agent-config-detail");
+    fixture.root_shell.read_with(&fixture.view, |shell, cx| {
+        assert_ne!(
+            shell.files_view.read(cx).selected_path(),
+            Some("policies/standard-dev.toml")
+        );
+    });
 }
 
 #[gpui::test]

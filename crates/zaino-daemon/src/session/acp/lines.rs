@@ -283,82 +283,17 @@ impl EnvelopeScanner {
                 }
             }
             TopState::ExpectValue => {
-                if byte.is_ascii_whitespace() {
-                    return;
-                }
-                match byte {
-                    b'"' => {
-                        self.note_value_present();
-                        if self.current_key == Key::Id {
-                            self.value_buf.reset(b'"');
-                        }
-                        self.state = TopState::InStringValue { escaped: false };
-                    }
-                    b'{' | b'[' => {
-                        self.note_value_present();
-                        if self.current_key == Key::Id {
-                            self.mark_id_unreadable();
-                        }
-                        self.depth = 2;
-                        self.state = TopState::InContainerValue {
-                            in_string: false,
-                            escaped: false,
-                        };
-                    }
-                    b't' | b'f' | b'n' | b'-' | b'0'..=b'9' => {
-                        self.note_value_present();
-                        if self.current_key == Key::Id {
-                            self.value_buf.reset(byte);
-                        }
-                        self.state = TopState::InScalarValue;
-                    }
-                    _ => self.state = TopState::Done,
-                }
+                self.begin_value(byte);
             }
-            TopState::InStringValue { escaped } => {
-                if escaped {
-                    if self.current_key == Key::Id {
-                        self.value_buf.push(byte);
-                    }
-                    self.state = TopState::InStringValue { escaped: false };
-                } else if byte == b'\\' {
-                    if self.current_key == Key::Id {
-                        self.value_buf.push(byte);
-                    }
-                    self.state = TopState::InStringValue { escaped: true };
-                } else if byte == b'"' {
-                    match self.current_key {
-                        Key::Method => self.has_method = true,
-                        Key::Id => {
-                            self.value_buf.push(b'"');
-                            self.finish_string_id();
-                        }
-                        Key::ResultOrError | Key::Params | Key::Other => {}
-                    }
-                    self.state = TopState::AfterValue;
-                } else if self.current_key == Key::Id {
+            TopState::InStringValue { escaped: true } => {
+                if self.current_key == Key::Id {
                     self.value_buf.push(byte);
                 }
+                self.state = TopState::InStringValue { escaped: false };
             }
+            TopState::InStringValue { escaped: false } => self.push_string(byte),
             TopState::InScalarValue => {
-                if byte == b',' {
-                    if self.current_key == Key::Id {
-                        self.finish_scalar_id();
-                    }
-                    self.state = TopState::ExpectKey;
-                } else if byte == b'}' {
-                    if self.current_key == Key::Id {
-                        self.finish_scalar_id();
-                    }
-                    self.state = TopState::Done;
-                } else if byte.is_ascii_whitespace() {
-                    if self.current_key == Key::Id {
-                        self.finish_scalar_id();
-                    }
-                    self.state = TopState::AfterValue;
-                } else if self.current_key == Key::Id {
-                    self.value_buf.push(byte);
-                }
+                self.push_scalar(byte);
             }
             TopState::InContainerValue { in_string, escaped } => {
                 if in_string {
@@ -379,28 +314,7 @@ impl EnvelopeScanner {
                         };
                     }
                 } else {
-                    match byte {
-                        b'"' => {
-                            self.state = TopState::InContainerValue {
-                                in_string: true,
-                                escaped: false,
-                            };
-                        }
-                        b'{' | b'[' => {
-                            if let Some(next) = self.depth.checked_add(1) {
-                                self.depth = next;
-                            } else {
-                                self.state = TopState::Done;
-                            }
-                        }
-                        b'}' | b']' => {
-                            self.depth -= 1;
-                            if self.depth == 1 {
-                                self.state = TopState::AfterValue;
-                            }
-                        }
-                        _ => {}
-                    }
+                    self.push_container_token(byte);
                 }
             }
             TopState::AfterValue => {
@@ -413,6 +327,107 @@ impl EnvelopeScanner {
                 }
             }
             TopState::Done => {}
+        }
+    }
+
+    fn push_string(&mut self, byte: u8) {
+        if byte == b'\\' {
+            if self.current_key == Key::Id {
+                self.value_buf.push(byte);
+            }
+            self.state = TopState::InStringValue { escaped: true };
+        } else if byte == b'"' {
+            match self.current_key {
+                Key::Method => self.has_method = true,
+                Key::Id => {
+                    self.value_buf.push(b'"');
+                    self.finish_string_id();
+                }
+                Key::ResultOrError | Key::Params | Key::Other => {}
+            }
+            self.state = TopState::AfterValue;
+        } else if self.current_key == Key::Id {
+            self.value_buf.push(byte);
+        }
+    }
+
+    fn begin_value(&mut self, byte: u8) {
+        if byte.is_ascii_whitespace() {
+            return;
+        }
+        match byte {
+            b'"' => {
+                self.note_value_present();
+                if self.current_key == Key::Id {
+                    self.value_buf.reset(b'"');
+                }
+                self.state = TopState::InStringValue { escaped: false };
+            }
+            b'{' | b'[' => {
+                self.note_value_present();
+                if self.current_key == Key::Id {
+                    self.mark_id_unreadable();
+                }
+                self.depth = 2;
+                self.state = TopState::InContainerValue {
+                    in_string: false,
+                    escaped: false,
+                };
+            }
+            b't' | b'f' | b'n' | b'-' | b'0'..=b'9' => {
+                self.note_value_present();
+                if self.current_key == Key::Id {
+                    self.value_buf.reset(byte);
+                }
+                self.state = TopState::InScalarValue;
+            }
+            _ => self.state = TopState::Done,
+        }
+    }
+
+    fn push_scalar(&mut self, byte: u8) {
+        if byte == b',' {
+            if self.current_key == Key::Id {
+                self.finish_scalar_id();
+            }
+            self.state = TopState::ExpectKey;
+        } else if byte == b'}' {
+            if self.current_key == Key::Id {
+                self.finish_scalar_id();
+            }
+            self.state = TopState::Done;
+        } else if byte.is_ascii_whitespace() {
+            if self.current_key == Key::Id {
+                self.finish_scalar_id();
+            }
+            self.state = TopState::AfterValue;
+        } else if self.current_key == Key::Id {
+            self.value_buf.push(byte);
+        }
+    }
+
+    fn push_container_token(&mut self, byte: u8) {
+        match byte {
+            b'"' => {
+                self.state = TopState::InContainerValue {
+                    in_string: true,
+                    escaped: false,
+                };
+            }
+            b'{' | b'[' => {
+                if let Some(next) = self.depth.checked_add(1) {
+                    self.depth = next;
+                } else {
+                    self.state = TopState::Done;
+                }
+            }
+            b'}' | b']' => {
+                self.depth -= 1;
+                if self.depth == 1 {
+                    self.state = TopState::AfterValue;
+                }
+            }
+            _ => {}
         }
     }
 

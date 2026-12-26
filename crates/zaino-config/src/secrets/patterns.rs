@@ -251,17 +251,7 @@ fn delimiter_index(text: &str, shell_refs: bool, delimiter: impl Fn(char) -> boo
             None
         };
         if let Some((open, close)) = brackets {
-            let mut depth = usize::from(ch == open);
-            for (_, ch) in chars.by_ref() {
-                if ch == open {
-                    depth += 1;
-                } else if ch == close {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-            }
+            skip_brackets(&mut chars, ch, open, close);
         } else if delimiter(ch) {
             return index;
         }
@@ -327,4 +317,18 @@ pub fn private_key_marker(text: &str) -> Option<(&str, &str)> {
         }
     }
     Some((label, rest))
+}
+
+fn skip_brackets(chars: &mut std::str::CharIndices<'_>, ch: char, open: char, close: char) {
+    let mut depth = usize::from(ch == open);
+    for (_, ch) in chars.by_ref() {
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+        }
+    }
 }

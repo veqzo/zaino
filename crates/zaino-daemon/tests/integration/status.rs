@@ -954,6 +954,10 @@ fn agy_status_skips_policy_row_and_tokens_keeps_hooks() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Linear status fixture covering overrides, drift, and missing directories (152/150 lines)"
+)]
 fn overrides_unmanaged_drift_and_missing_dir_states_reported_clearly() {
     let tmp = TempDir::new().expect("temp dir");
     let paths = test_paths(&tmp);

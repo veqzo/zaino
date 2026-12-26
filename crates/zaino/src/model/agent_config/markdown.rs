@@ -142,14 +142,7 @@ pub fn parse_markdown(markdown: &str) -> MarkdownDoc {
                 Tag::List(start) => lists.push(ListState { next: start }),
                 Tag::Item => {
                     flush_open(&mut doc, &mut open);
-                    let marker = match lists.last_mut() {
-                        Some(ListState { next: Some(number) }) => {
-                            let marker = ListMarker::Ordered(*number);
-                            *number = number.saturating_add(1);
-                            marker
-                        }
-                        _ => ListMarker::Bullet,
-                    };
+                    let marker = next_marker(&mut lists);
                     open = Some(OpenBlock::ListItem {
                         marker,
                         spans: Vec::new(),
@@ -157,13 +150,7 @@ pub fn parse_markdown(markdown: &str) -> MarkdownDoc {
                 }
                 Tag::CodeBlock(kind) => {
                     flush_open(&mut doc, &mut open);
-                    let language = match kind {
-                        CodeBlockKind::Fenced(info) => {
-                            let info = info.trim();
-                            (!info.is_empty()).then(|| info.to_owned())
-                        }
-                        CodeBlockKind::Indented => None,
-                    };
+                    let language = code_language(kind);
                     code = Some((language, String::new()));
                 }
                 Tag::HtmlBlock
@@ -275,6 +262,27 @@ pub fn parse_markdown(markdown: &str) -> MarkdownDoc {
         push_block(&mut doc, block);
     }
     doc
+}
+
+fn next_marker(lists: &mut [ListState]) -> ListMarker {
+    match lists.last_mut() {
+        Some(ListState { next: Some(number) }) => {
+            let marker = ListMarker::Ordered(*number);
+            *number = number.saturating_add(1);
+            marker
+        }
+        _ => ListMarker::Bullet,
+    }
+}
+
+fn code_language(kind: CodeBlockKind<'_>) -> Option<String> {
+    match kind {
+        CodeBlockKind::Fenced(info) => {
+            let info = info.trim();
+            (!info.is_empty()).then(|| info.to_owned())
+        }
+        CodeBlockKind::Indented => None,
+    }
 }
 
 fn heading_level(level: HeadingLevel) -> u8 {

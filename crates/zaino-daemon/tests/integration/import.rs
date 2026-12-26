@@ -220,32 +220,7 @@ fn cli_import_migrates_claude_and_agy_fixtures_with_conversions() {
     let store =
         load_store(&StoreRoot::new(store_root.clone())).expect("imported Store must load cleanly");
 
-    // Root rules + legacy comment conversions
-    let claude_rule =
-        fs::read_to_string(store_root.join("rules/claude.md")).expect("read claude.md");
-    assert!(claude_rule.contains("root: true"));
-    assert!(claude_rule.contains("<!-- harness: claude -->"));
-    assert!(claude_rule.contains("<!-- role: orchestrator -->"));
-    assert!(!claude_rule.contains("<!-- claude-only -->"));
-    assert!(!claude_rule.contains("<!-- orchestrator -->"));
-
-    let agents_rule =
-        fs::read_to_string(store_root.join("rules/agents.md")).expect("read agents.md");
-    assert!(agents_rule.contains("root: true"));
-
-    // agy topic rule had `trigger` stripped
-    let agy_style =
-        fs::read_to_string(store_root.join("rules/agy-style.md")).expect("read agy-style.md");
-    let agy_doc = parse_markdown_document(&agy_style).expect("parse agy-style.md");
-    assert!(!agy_doc.frontmatter.contains_key("trigger"));
-    assert_eq!(
-        agy_doc
-            .frontmatter
-            .get_string("description")
-            .expect("desc")
-            .as_deref(),
-        Some("Style guide")
-    );
+    check_converted_rules(&store_root).expect("check converted rules");
 
     // Skill supporting files copied
     assert!(
@@ -277,16 +252,7 @@ fn cli_import_migrates_claude_and_agy_fixtures_with_conversions() {
         Some(&["claude".to_owned()][..])
     );
 
-    // Non-interactive import omits secrets and never writes raw values.
-    let github_mcp_raw =
-        fs::read_to_string(store_root.join("mcp/github.toml")).expect("read github.toml");
-    assert!(!github_mcp_raw.contains("ghp_fake000000000000"));
-    assert!(!github_mcp_raw.contains("GITHUB_TOKEN"));
-
-    let settings_raw =
-        fs::read_to_string(store_root.join("settings.toml")).expect("read settings.toml");
-    assert!(!settings_raw.contains("sk-fake-000000000000"));
-    assert!(!settings_raw.contains("OPENAI_API_KEY"));
+    check_imported_secrets(&store_root).expect("check imported secrets");
 
     // Permissions imported
     let policy = store
@@ -1144,32 +1110,7 @@ fn agy_variant_import_sets_native_name_and_generate_overwrites_without_unmanaged
     let mut prompter = ScriptedSecretPrompter::new(Vec::new());
     run_import(&paths, &mut prompter).expect("import");
 
-    // Store has both variants; -agy variant records native_name.
-    assert!(store.join("rules/coding-style.md").is_file());
-    let agy_rule_raw =
-        fs::read_to_string(store.join("rules/coding-style-agy.md")).expect("read agy rule");
-    let agy_rule_doc = parse_markdown_document(&agy_rule_raw).expect("parse agy rule");
-    assert_eq!(
-        agy_rule_doc
-            .frontmatter
-            .get_native_name()
-            .expect("native_name")
-            .as_deref(),
-        Some("coding-style")
-    );
-
-    assert!(store.join("skills/paseo-advisor/SKILL.md").is_file());
-    let agy_skill_raw = fs::read_to_string(store.join("skills/paseo-advisor-agy/SKILL.md"))
-        .expect("read agy skill");
-    let agy_skill_doc = parse_markdown_document(&agy_skill_raw).expect("parse agy skill");
-    assert_eq!(
-        agy_skill_doc
-            .frontmatter
-            .get_native_name()
-            .expect("native_name")
-            .as_deref(),
-        Some("paseo-advisor")
-    );
+    check_variant_metadata(&store).expect("check variant metadata");
 
     // Generate with --overwrite writes native paths without -agy suffix.
     let machine = zaino_config::MachineName::new("workstation").expect("machine");
@@ -1191,25 +1132,8 @@ fn agy_variant_import_sets_native_name_and_generate_overwrites_without_unmanaged
     )
     .expect("generate --overwrite");
 
-    assert!(native_agy_rule.is_file());
-    let native_agy_rule_text = fs::read_to_string(&native_agy_rule).expect("read native rule");
-    assert!(!native_agy_rule_text.contains("native_name"));
-    assert!(native_agy_rule_text.contains("Agy coding style"));
-    assert!(
-        !home
-            .join(".gemini/config/rules/coding-style-agy.md")
-            .exists()
-    );
-
-    assert!(native_agy_skill.is_file());
-    let native_agy_skill_text = fs::read_to_string(&native_agy_skill).expect("read native skill");
-    assert!(!native_agy_skill_text.contains("native_name"));
-    assert!(native_agy_skill_text.contains("Agy Advisor"));
-    assert!(
-        !home
-            .join(".gemini/config/skills/paseo-advisor-agy")
-            .exists()
-    );
+    check_variant_native_files(&home, &native_agy_rule, &native_agy_skill)
+        .expect("check variant native files");
 
     // Effective config (status --harness agy) lists each skill once (no Unmanaged leftover).
     let report = evaluate_effective_config(
@@ -2432,5 +2356,111 @@ fn opencode_daemon_full_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     );
     assert!(empty_store.join("mcp/srv.toml").is_file());
     assert!(empty_store.join("policies/imported.toml").is_file());
+    Ok(())
+}
+
+fn check_converted_rules(store_root: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    // Root rules + legacy comment conversions
+    let claude_rule =
+        fs::read_to_string(store_root.join("rules/claude.md")).context("read claude.md")?;
+    assert!(claude_rule.contains("root: true"));
+    assert!(claude_rule.contains("<!-- harness: claude -->"));
+    assert!(claude_rule.contains("<!-- role: orchestrator -->"));
+    assert!(!claude_rule.contains("<!-- claude-only -->"));
+    assert!(!claude_rule.contains("<!-- orchestrator -->"));
+
+    let agents_rule =
+        fs::read_to_string(store_root.join("rules/agents.md")).context("read agents.md")?;
+    assert!(agents_rule.contains("root: true"));
+
+    // agy topic rule had `trigger` stripped
+    let agy_style =
+        fs::read_to_string(store_root.join("rules/agy-style.md")).context("read agy-style.md")?;
+    let agy_doc = parse_markdown_document(&agy_style).context("parse agy-style.md")?;
+    assert!(!agy_doc.frontmatter.contains_key("trigger"));
+    assert_eq!(
+        agy_doc
+            .frontmatter
+            .get_string("description")
+            .context("desc")?
+            .as_deref(),
+        Some("Style guide")
+    );
+    Ok(())
+}
+
+fn check_imported_secrets(store_root: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    // Non-interactive import omits secrets and never writes raw values.
+    let github_mcp_raw =
+        fs::read_to_string(store_root.join("mcp/github.toml")).context("read github.toml")?;
+    assert!(!github_mcp_raw.contains("ghp_fake000000000000"));
+    assert!(!github_mcp_raw.contains("GITHUB_TOKEN"));
+
+    let settings_raw =
+        fs::read_to_string(store_root.join("settings.toml")).context("read settings.toml")?;
+    assert!(!settings_raw.contains("sk-fake-000000000000"));
+    assert!(!settings_raw.contains("OPENAI_API_KEY"));
+    Ok(())
+}
+
+fn check_variant_metadata(store: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    // Store has both variants; -agy variant records native_name.
+    assert!(store.join("rules/coding-style.md").is_file());
+    let agy_rule_raw =
+        fs::read_to_string(store.join("rules/coding-style-agy.md")).context("read agy rule")?;
+    let agy_rule_doc = parse_markdown_document(&agy_rule_raw).context("parse agy rule")?;
+    assert_eq!(
+        agy_rule_doc
+            .frontmatter
+            .get_native_name()
+            .context("native_name")?
+            .as_deref(),
+        Some("coding-style")
+    );
+
+    assert!(store.join("skills/paseo-advisor/SKILL.md").is_file());
+    let agy_skill_raw = fs::read_to_string(store.join("skills/paseo-advisor-agy/SKILL.md"))
+        .context("read agy skill")?;
+    let agy_skill_doc = parse_markdown_document(&agy_skill_raw).context("parse agy skill")?;
+    assert_eq!(
+        agy_skill_doc
+            .frontmatter
+            .get_native_name()
+            .context("native_name")?
+            .as_deref(),
+        Some("paseo-advisor")
+    );
+    Ok(())
+}
+
+fn check_variant_native_files(
+    home: &std::path::Path,
+    native_agy_rule: &std::path::Path,
+    native_agy_skill: &std::path::Path,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    assert!(native_agy_rule.is_file());
+    let native_agy_rule_text = fs::read_to_string(native_agy_rule).context("read native rule")?;
+    assert!(!native_agy_rule_text.contains("native_name"));
+    assert!(native_agy_rule_text.contains("Agy coding style"));
+    assert!(
+        !home
+            .join(".gemini/config/rules/coding-style-agy.md")
+            .exists()
+    );
+
+    assert!(native_agy_skill.is_file());
+    let native_agy_skill_text =
+        fs::read_to_string(native_agy_skill).context("read native skill")?;
+    assert!(!native_agy_skill_text.contains("native_name"));
+    assert!(native_agy_skill_text.contains("Agy Advisor"));
+    assert!(
+        !home
+            .join(".gemini/config/skills/paseo-advisor-agy")
+            .exists()
+    );
     Ok(())
 }

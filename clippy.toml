@@ -1,6 +1,12 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 
+too-many-lines-threshold = 150
+cognitive-complexity-threshold = 20
+excessive-nesting-threshold = 5
+too-many-arguments-threshold = 7
+max-struct-bools = 3
+
 disallowed-methods = [
     { path = "gpui::svg", reason = "Use ui::components::icon with a registered IconName and a ColorToken." },
     { path = "std::time::Instant::now", reason = "UI code uses cx.background_executor().now()." },

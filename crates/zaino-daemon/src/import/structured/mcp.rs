@@ -107,17 +107,17 @@ pub(super) fn import_all_mcp(
                     overwrite,
                     report,
                 )?;
-            } else {
-                let variants = matches.len() > 1;
-                for (harness, mut entry) in matches {
-                    entry.harnesses = Some(vec![harness.as_str().to_owned()]);
-                    let stem = if variants {
-                        format!("{name}-{harness}")
-                    } else {
-                        name.clone()
-                    };
-                    write_mcp_toml(store_root, &stem, entry, &mut used_stems, overwrite, report)?;
-                }
+                continue;
+            }
+            let variants = matches.len() > 1;
+            for (harness, mut entry) in matches {
+                entry.harnesses = Some(vec![harness.as_str().to_owned()]);
+                let stem = if variants {
+                    format!("{name}-{harness}")
+                } else {
+                    name.clone()
+                };
+                write_mcp_toml(store_root, &stem, entry, &mut used_stems, overwrite, report)?;
             }
         }
     }
@@ -215,61 +215,10 @@ fn parse_single_mcp(
             return Ok(None);
         };
 
-        let mut args = Vec::new();
-        if let Some(raw_args) = obj.get("args").and_then(Value::as_array) {
-            let mut prev_secret_flag: Option<&str> = None;
-            for (idx, item) in raw_args.iter().enumerate() {
-                if let Some(arg_str) = item.as_str() {
-                    let field_path = format!("{section}.{name}.args[{idx}]");
-                    if let Some((flag, value)) = arg_str.split_once('=')
-                        && is_secret_cli_flag(flag)
-                    {
-                        prev_secret_flag = None;
-                        let key_hint = flag_secret_key_hint(flag);
-                        let Some(resolved_val) = resolve_secret_string(
-                            source_path,
-                            &field_path,
-                            name,
-                            Some(key_hint),
-                            value,
-                            prompter,
-                            report,
-                        )?
-                        else {
-                            return Ok(None);
-                        };
-                        args.push(format!("{flag}={resolved_val}"));
-                        continue;
-                    }
-
-                    let key_hint = if let Some(prev_flag) = prev_secret_flag.take()
-                        && !arg_str.starts_with('-')
-                    {
-                        flag_secret_key_hint(prev_flag).to_owned()
-                    } else {
-                        format!("ARG_{idx}")
-                    };
-
-                    if !arg_str.contains('=') && is_secret_cli_flag(arg_str) {
-                        prev_secret_flag = Some(arg_str);
-                    }
-
-                    let Some(resolved) = resolve_secret_string(
-                        source_path,
-                        &field_path,
-                        name,
-                        Some(&key_hint),
-                        arg_str,
-                        prompter,
-                        report,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    args.push(resolved);
-                }
-            }
-        }
+        let Some(args) = resolve_command_args(source_path, name, section, obj, prompter, report)?
+        else {
+            return Ok(None);
+        };
 
         let env = resolve_secret_string_map(
             source_path,
@@ -512,4 +461,71 @@ fn is_secret_cli_flag(flag: &str) -> bool {
 
 fn flag_secret_key_hint(flag: &str) -> &str {
     flag.trim_start_matches('-')
+}
+
+fn resolve_command_args(
+    source_path: &Path,
+    name: &str,
+    section: &str,
+    obj: &Map<String, Value>,
+    prompter: &mut dyn SecretPrompter,
+    report: &mut ImportReport,
+) -> Result<Option<Vec<String>>, ImportError> {
+    let mut args = Vec::new();
+    if let Some(raw_args) = obj.get("args").and_then(Value::as_array) {
+        let mut prev_secret_flag: Option<&str> = None;
+        for (idx, item) in raw_args.iter().enumerate() {
+            let Some(arg_str) = item.as_str() else {
+                continue;
+            };
+            let field_path = format!("{section}.{name}.args[{idx}]");
+            if let Some((flag, value)) = arg_str.split_once('=')
+                && is_secret_cli_flag(flag)
+            {
+                prev_secret_flag = None;
+                let key_hint = flag_secret_key_hint(flag);
+                let Some(resolved_val) = resolve_secret_string(
+                    source_path,
+                    &field_path,
+                    name,
+                    Some(key_hint),
+                    value,
+                    prompter,
+                    report,
+                )?
+                else {
+                    return Ok(None);
+                };
+                args.push(format!("{flag}={resolved_val}"));
+                continue;
+            }
+
+            let key_hint = if let Some(prev_flag) = prev_secret_flag.take()
+                && !arg_str.starts_with('-')
+            {
+                flag_secret_key_hint(prev_flag).to_owned()
+            } else {
+                format!("ARG_{idx}")
+            };
+
+            if !arg_str.contains('=') && is_secret_cli_flag(arg_str) {
+                prev_secret_flag = Some(arg_str);
+            }
+
+            let Some(resolved) = resolve_secret_string(
+                source_path,
+                &field_path,
+                name,
+                Some(&key_hint),
+                arg_str,
+                prompter,
+                report,
+            )?
+            else {
+                return Ok(None);
+            };
+            args.push(resolved);
+        }
+    }
+    Ok(Some(args))
 }

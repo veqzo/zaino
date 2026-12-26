@@ -18,6 +18,10 @@ pub(super) const DELETED_FILE: &str = "crates/zaino-ui/src/legacy_focus.rs";
 pub(super) const BINARY_FILE: &str = "assets/icons/tab_close.png";
 pub(super) const FIRST_LINEUP: &str = "claude";
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "This screenshot fixture keeps the visible sample data together"
+)]
 pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(String, String)> {
     use HarnessKind::{Agy, Claude};
     use SessionStateKind::{Error, NeedsYou, Running, WaitingForReply};
@@ -583,6 +587,10 @@ fn long_workspace_patch() -> String {
     hunk_patch(&hunks)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "This screenshot fixture keeps the visible sample data together"
+)]
 fn demo_diffs() -> Vec<FileDiff> {
     let modified_patch = hunk_patch(&[
         unified_hunk(

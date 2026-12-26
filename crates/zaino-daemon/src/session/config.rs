@@ -146,185 +146,46 @@ pub(super) fn prepare(
         };
         validate_location(paths, root)?;
         // A resumed Harness needs its native conversation data in the original directory.
-        let mut enabled = previous.unwrap_or(false);
         let reuse_config = config_exists && login_mode != zaino_harness::LoginMode::Shared;
-        let plan = if reuse_config {
-            harness.plan_session(
-                &zaino_harness::SessionInputs {
-                    root,
-                    role: launch.role.as_deref(),
-                    generate: None,
-                    allow: &|_| false,
-                },
-                &login,
-            )?
-        } else {
-            let store = load_store(paths.store_root())?;
-            let role = launch
-                .role
-                .as_deref()
-                .filter(|role| *role != "Default")
-                .map(|role| {
-                    store
-                        .structured
-                        .resolve_role(role)
-                        .with_context(|| format!("unknown Role `{role}`"))
-                })
-                .transpose()?;
-            enabled = previous.unwrap_or_else(|| {
-                role.is_some_and(zaino_config::RoleEntry::includes_orchestration)
-            });
-            let machine = resolve_machine_identity(paths, read_env_machine()?.as_deref())?.name;
-            // Hook approvals bind the script's content-addressed Machine path.
-            let hook_script_dir = paths.data_dir().join("approved-hook-scripts");
-            let ctx = GenerationContext {
-                store: &store,
-                store_root: paths.store_root(),
-                hook_script_dir: Some(&hook_script_dir),
-                machine: &machine,
-                role,
-                home_dir: paths.home_dir(),
-                native_paths: &paths.native_override_paths(),
-                secrets: &secrets,
-                platform: TargetPlatform::current(),
-            };
-            let approvals = ApprovedCommands::read(paths)?;
-            let refused = std::cell::RefCell::new(Vec::new());
-            let plan = harness.plan_session(
-                &zaino_harness::SessionInputs {
-                    root,
-                    role: launch.role.as_deref(),
-                    generate: Some(&ctx),
-                    allow: &|command| {
-                        if let Some(entry) = approvals.refusal(&command, &secrets) {
-                            refused.borrow_mut().push(entry);
-                            return false;
-                        }
-                        true
+        let (plan, enabled) = if reuse_config {
+            (
+                harness.plan_session(
+                    &zaino_harness::SessionInputs {
+                        root,
+                        role: launch.role.as_deref(),
+                        generate: None,
+                        allow: &|_| false,
                     },
+                    &login,
+                )?,
+                previous.unwrap_or(false),
+            )
+        } else {
+            generate_plan(
+                &Generation {
+                    paths,
+                    root,
+                    cwd,
+                    secrets: &secrets,
                 },
+                &mut launch,
+                harness,
                 &login,
-            );
-            if let Err(error @ SessionConfigError::Unapproved(_)) = &plan {
-                record_refusals(paths, refused.into_inner()).map_err(|write| {
-                    anyhow::anyhow!("{error} Failed to record pending approvals: {write}")
-                })?;
-            }
-            let files = plan?;
-            launch.effective_config = Some(crate::status::session_config(
-                paths,
-                &machine,
-                &store,
-                &files,
-                &crate::status::EffectiveConfigRequest {
-                    dir: cwd,
-                    harness,
-                    role: launch.role.as_deref(),
-                    machine_role: None,
-                    probe_project_mcp: false,
-                },
-            )?);
-            files
+                previous,
+            )?
         };
-        ensure!(plan.root.writable() == root, "invalid Session write root");
-        let links = match plan.login {
-            zaino_harness::LoginBinding::LinkedFiles(links) => links,
-            zaino_harness::LoginBinding::SecretEnv(_) | zaino_harness::LoginBinding::NativeHome => {
-                Vec::new()
-            }
-        };
-        if config_exists {
-            for link in &links {
-                let (link, repair) = RelayedLink::resume(root, link.clone())?;
-                if repair == Repair::Discarded {
-                    tracing::info!(root = %root.display(), "dropped Session login copy left by a stopped Session");
-                }
-                launch.credential_links.push(link);
-            }
-        }
-        let refresh = !plan.fresh_dirs.is_empty();
-        if !reuse_config {
-            launch.applied_policies = Some(plan.applied_policies);
-            launch.policy_rules_unenforced = Some(plan.policy_rules_unenforced);
-        }
-        if !config_exists || refresh {
-            if !config_exists {
-                let parent = root.parent().context("missing Session config parent")?;
-                create_config_with_parent(parent, root, create_config_dir)?;
-                launch.new_dir = Some(NewConfigDir(Some(root.to_owned())));
-            }
-            for name in plan.fresh_dirs {
-                let path = root.join(name);
-                match path.symlink_metadata() {
-                    Ok(meta) => {
-                        ensure!(meta.is_dir(), "invalid Session directory");
-                        std::fs::remove_dir_all(&path)?;
-                    }
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Err(err) => return Err(err.into()),
-                }
-                create_private_dir_all(&path)?;
-            }
-            for link in links {
-                launch
-                    .credential_links
-                    .push(RelayedLink::install(root, link)?);
-            }
-            if let Some(scripts) = plan.hook_scripts {
-                for (path, contents) in scripts.into_approved_files() {
-                    install_hook_script(paths, &path, &contents).with_context(|| {
-                        format!(
-                            "failed to install approved hook script `{}`",
-                            path.display()
-                        )
-                    })?;
-                }
-            }
-            for file in plan.files {
-                let relative = file.path.strip_prefix(root)?;
-                ensure!(
-                    relative
-                        .components()
-                        .all(|part| matches!(part, Component::Normal(_))),
-                    "invalid Session config path"
-                );
-                let parent = file.path.parent().context("missing Session file parent")?;
-                create_private_dir_all(parent)?;
-                write_bytes_atomic_nofollow(&file.path, &file.contents, FilePermissions::UserOnly)
-                    .with_context(|| {
-                        format!("failed to write Session file `{}`", file.path.display())
-                    })?;
-            }
-        }
-        match plan.mcp {
-            zaino_harness::McpInjection::JsonFile(native) => {
-                if enabled {
-                    launch.authorization =
-                        configure_server(root, &native, endpoint, config_exists && !refresh)?;
-                }
-            }
-            zaino_harness::McpInjection::AcpSession(acp_mcp) => {
-                launch.mcp_servers = acp_mcp
-                    .servers
-                    .into_iter()
-                    .map(|server| server.payload)
-                    .collect();
-                if enabled {
-                    let auth = authorization()?;
-                    launch.mcp_servers.push(serde_json::json!({
-                        "type": "http",
-                        "name": acp_mcp.orchestration_name,
-                        "url": format!("http://{endpoint}/mcp"),
-                        "headers": [{ "name": "Authorization", "value": auth.clone() }],
-                    }));
-                    launch.authorization = Some(auth);
-                }
-            }
-        }
-        launch.spec = plan.launch;
-        launch.metadata = plan.metadata;
-        launch.system_prompt = plan.system_prompt;
-        launch.native_program_env = plan.native_program_env;
+        install_plan(
+            paths,
+            root,
+            &mut launch,
+            plan,
+            &Installation {
+                config_exists,
+                reuse_config,
+                enabled,
+                endpoint,
+            },
+        )?;
         launch.secrets = Some(secrets);
     }
     if let Some(harness) = adapter.config_harness()
@@ -355,6 +216,235 @@ pub(super) fn prepare(
     Ok(launch)
 }
 
+struct Generation<'a> {
+    paths: &'a DaemonPaths,
+    root: &'a Path,
+    cwd: &'a Path,
+    secrets: &'a zaino_config::SecretMap,
+}
+
+fn generate_plan(
+    input: &Generation<'_>,
+    launch: &mut PreparedLaunch,
+    harness: zaino_harness::Harness,
+    login: &zaino_harness::ResolvedLogin<'_>,
+    previous: Option<bool>,
+) -> anyhow::Result<(zaino_harness::SessionPlan, bool)> {
+    let &Generation {
+        paths,
+        root,
+        cwd,
+        secrets,
+    } = input;
+    let store = load_store(paths.store_root())?;
+    let role = launch
+        .role
+        .as_deref()
+        .filter(|role| *role != "Default")
+        .map(|role| {
+            store
+                .structured
+                .resolve_role(role)
+                .with_context(|| format!("unknown Role `{role}`"))
+        })
+        .transpose()?;
+    let enabled = previous
+        .unwrap_or_else(|| role.is_some_and(zaino_config::RoleEntry::includes_orchestration));
+    let machine = resolve_machine_identity(paths, read_env_machine()?.as_deref())?.name;
+    // Hook approvals bind the script's content-addressed Machine path.
+    let hook_script_dir = paths.data_dir().join("approved-hook-scripts");
+    let ctx = GenerationContext {
+        store: &store,
+        store_root: paths.store_root(),
+        hook_script_dir: Some(&hook_script_dir),
+        machine: &machine,
+        role,
+        home_dir: paths.home_dir(),
+        native_paths: &paths.native_override_paths(),
+        secrets,
+        platform: TargetPlatform::current(),
+    };
+    let approvals = ApprovedCommands::read(paths)?;
+    let refused = std::cell::RefCell::new(Vec::new());
+    let plan = harness.plan_session(
+        &zaino_harness::SessionInputs {
+            root,
+            role: launch.role.as_deref(),
+            generate: Some(&ctx),
+            allow: &|command| {
+                if let Some(entry) = approvals.refusal(&command, secrets) {
+                    refused.borrow_mut().push(entry);
+                    return false;
+                }
+                true
+            },
+        },
+        login,
+    );
+    if let Err(error @ SessionConfigError::Unapproved(_)) = &plan {
+        record_refusals(paths, refused.into_inner()).map_err(|write| {
+            anyhow::anyhow!("{error} Failed to record pending approvals: {write}")
+        })?;
+    }
+    let files = plan?;
+    launch.effective_config = Some(crate::status::session_config(
+        paths,
+        &machine,
+        &store,
+        &files,
+        &crate::status::EffectiveConfigRequest {
+            dir: cwd,
+            harness,
+            role: launch.role.as_deref(),
+            machine_role: None,
+            probe_project_mcp: false,
+        },
+    )?);
+    Ok((files, enabled))
+}
+
+struct Installation {
+    config_exists: bool,
+    reuse_config: bool,
+    enabled: bool,
+    endpoint: std::net::SocketAddr,
+}
+
+fn install_plan(
+    paths: &DaemonPaths,
+    root: &Path,
+    launch: &mut PreparedLaunch,
+    plan: zaino_harness::SessionPlan,
+    installation: &Installation,
+) -> anyhow::Result<()> {
+    let &Installation {
+        config_exists,
+        reuse_config,
+        enabled,
+        endpoint,
+    } = installation;
+    ensure!(plan.root.writable() == root, "invalid Session write root");
+    let links = match plan.login {
+        zaino_harness::LoginBinding::LinkedFiles(links) => links,
+        zaino_harness::LoginBinding::SecretEnv(_) | zaino_harness::LoginBinding::NativeHome => {
+            Vec::new()
+        }
+    };
+    if config_exists {
+        resume_credential_links(root, &links, launch)?;
+    }
+    let refresh = !plan.fresh_dirs.is_empty();
+    if !reuse_config {
+        launch.applied_policies = Some(plan.applied_policies);
+        launch.policy_rules_unenforced = Some(plan.policy_rules_unenforced);
+    }
+    if !config_exists || refresh {
+        if !config_exists {
+            let parent = root.parent().context("missing Session config parent")?;
+            create_config_with_parent(parent, root, create_config_dir)?;
+            launch.new_dir = Some(NewConfigDir(Some(root.to_owned())));
+        }
+        prepare_fresh_dirs(root, plan.fresh_dirs)?;
+        for link in links {
+            launch
+                .credential_links
+                .push(RelayedLink::install(root, link)?);
+        }
+        if let Some(scripts) = plan.hook_scripts {
+            for (path, contents) in scripts.into_approved_files() {
+                install_hook_script(paths, &path, &contents).with_context(|| {
+                    format!(
+                        "failed to install approved hook script `{}`",
+                        path.display()
+                    )
+                })?;
+            }
+        }
+        write_plan_files(root, plan.files)?;
+    }
+    match plan.mcp {
+        zaino_harness::McpInjection::JsonFile(native) => {
+            if enabled {
+                launch.authorization =
+                    configure_server(root, &native, endpoint, config_exists && !refresh)?;
+            }
+        }
+        zaino_harness::McpInjection::AcpSession(acp_mcp) => {
+            launch.mcp_servers = acp_mcp
+                .servers
+                .into_iter()
+                .map(|server| server.payload)
+                .collect();
+            if enabled {
+                let auth = authorization()?;
+                launch.mcp_servers.push(serde_json::json!({
+                    "type": "http",
+                    "name": acp_mcp.orchestration_name,
+                    "url": format!("http://{endpoint}/mcp"),
+                    "headers": [{ "name": "Authorization", "value": auth.clone() }],
+                }));
+                launch.authorization = Some(auth);
+            }
+        }
+    }
+    launch.spec = plan.launch;
+    launch.metadata = plan.metadata;
+    launch.system_prompt = plan.system_prompt;
+    launch.native_program_env = plan.native_program_env;
+    Ok(())
+}
+
+fn resume_credential_links(
+    root: &Path,
+    links: &[zaino_harness::CredentialLink],
+    launch: &mut PreparedLaunch,
+) -> anyhow::Result<()> {
+    for link in links {
+        let (link, repair) = RelayedLink::resume(root, link.clone())?;
+        if repair == Repair::Discarded {
+            tracing::info!(root = %root.display(), "dropped Session login copy left by a stopped Session");
+        }
+        launch.credential_links.push(link);
+    }
+    Ok(())
+}
+
+fn prepare_fresh_dirs(root: &Path, fresh_dirs: &[&str]) -> anyhow::Result<()> {
+    for name in fresh_dirs {
+        let path = root.join(name);
+        match path.symlink_metadata() {
+            Ok(meta) => {
+                ensure!(meta.is_dir(), "invalid Session directory");
+                std::fs::remove_dir_all(&path)?;
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        create_private_dir_all(&path)?;
+    }
+    Ok(())
+}
+
+fn write_plan_files(
+    root: &Path,
+    files: Vec<zaino_harness::SessionConfigFile>,
+) -> anyhow::Result<()> {
+    for file in files {
+        let relative = file.path.strip_prefix(root)?;
+        ensure!(
+            relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_))),
+            "invalid Session config path"
+        );
+        let parent = file.path.parent().context("missing Session file parent")?;
+        create_private_dir_all(parent)?;
+        write_bytes_atomic_nofollow(&file.path, &file.contents, FilePermissions::UserOnly)
+            .with_context(|| format!("failed to write Session file `{}`", file.path.display()))?;
+    }
+    Ok(())
+}
+
 fn authorization() -> anyhow::Result<String> {
     use base64::Engine as _;
     let mut bytes = [0; 32];
@@ -366,6 +456,7 @@ fn authorization() -> anyhow::Result<String> {
     );
     Ok(auth)
 }
+
 fn configure_server(
     root: &Path,
     native: &zaino_harness::JsonMcp,

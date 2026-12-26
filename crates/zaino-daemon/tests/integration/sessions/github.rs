@@ -50,14 +50,7 @@ impl Fixture {
             for (status, body) in replies {
                 let (s, _) = listener.accept().await?;
                 let mut s = BufReader::new(s);
-                let mut request = String::new();
-                loop {
-                    let mut line = String::new();
-                    if s.read_line(&mut line).await? == 0 || line == "\r\n" {
-                        break;
-                    }
-                    request.push_str(&line);
-                }
+                let request = read_request(&mut s).await?;
                 if let Some(ms) = body.get("_after_ms").and_then(Value::as_u64) {
                     assert!(last.elapsed() >= Duration::from_millis(ms));
                 }
@@ -841,4 +834,19 @@ async fn pin_validates_once_and_preserves_observations() -> anyhow::Result<()> {
     f.progress(&id, "ticket").await?;
     assert_eq!(f.finish().await?.len(), 5);
     Ok(())
+}
+#[expect(
+    clippy::disallowed_methods,
+    reason = "The HTTP fixture reads headers from the local test client one line at a time"
+)]
+async fn read_request(s: &mut BufReader<tokio::net::TcpStream>) -> anyhow::Result<String> {
+    let mut request = String::new();
+    loop {
+        let mut line = String::new();
+        if s.read_line(&mut line).await? == 0 || line == "\r\n" {
+            break;
+        }
+        request.push_str(&line);
+    }
+    Ok(request)
 }

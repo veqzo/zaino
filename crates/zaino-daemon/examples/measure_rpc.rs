@@ -53,12 +53,11 @@ async fn main() -> anyhow::Result<()> {
             .await?;
         let result = loop {
             let frame = socket.next().await.context("connection closed")??;
-            if let Message::Text(text) = frame {
-                let reply: Value = serde_json::from_str(&text)?;
-                if reply["id"] == id {
-                    ensure!(reply["error"].is_null(), "{method} failed");
-                    break reply["result"].clone();
-                }
+            let Message::Text(text) = frame else { continue };
+            let reply: Value = serde_json::from_str(&text)?;
+            if reply["id"] == id {
+                ensure!(reply["error"].is_null(), "{method} failed");
+                break reply["result"].clone();
             }
         };
         match id {

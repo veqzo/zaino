@@ -4,14 +4,19 @@ use std::fmt::Write as _;
 use std::sync::Mutex as StdMutex;
 
 use anyhow::Context as _;
-use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
+use zaino_harness::{
+    AccountReader, AppServerUsageReader, HttpUsageReader, LoginMode, UsageErrorKind,
+};
 
+use super::app_server::{AppServerConfig, login_file_digest};
+use super::poll_state::{PollAction, PollState, parse_retry_after};
 use super::*;
 use crate::generate::load_secrets_with_env;
 use crate::paths::PathOverrides;
-use zaino_harness::LoginMode;
 
 const TOKEN: &str = "synthetic-usage-guard-value";
 const TOKEN_2: &str = "synthetic-usage-guard-value-2";
@@ -197,13 +202,13 @@ impl FakeServer {
                 let queues = Arc::clone(&queues_task);
                 let fallback = Arc::clone(&fallback_task);
                 let reply_delay = Arc::clone(&delay_task);
-                tokio::spawn(async move {
-                    if let Err(err) =
-                        serve_fake_request(stream, &tx, &queues, &fallback, &reply_delay).await
-                    {
-                        let _sent = tx.send(Err(err));
-                    }
-                });
+                let serve = async move {
+                    let _reported =
+                        serve_fake_request(stream, &tx, &queues, &fallback, &reply_delay)
+                            .await
+                            .map_err(|err| tx.send(Err(err)));
+                };
+                tokio::spawn(serve);
             }
         });
         Ok(Self {
@@ -1532,6 +1537,10 @@ rl.on("line", (line) => {
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keeping each fake server script beside its expected lifecycle makes failures traceable"
+)]
 #[tokio::test]
 async fn persistent_app_server_classifies_errors_and_handles_hang_and_exit() -> anyhow::Result<()> {
     // 1. Unknown method with -32600 is Failed (not Refused); auth required is Refused (limit 3).

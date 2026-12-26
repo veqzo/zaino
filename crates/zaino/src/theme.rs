@@ -361,6 +361,7 @@ mod tests {
         assert_eq!(style.font_size, Some(unit(13.).into()));
         assert_eq!(style.line_height, Some(relative(1.5)));
     }
+
     #[test]
     fn client_typography_digits() {
         let mut root = typography(Body);
@@ -374,6 +375,7 @@ mod tests {
             &[(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)]
         );
     }
+
     #[test]
     fn client_typography_section() {
         let mut element = typography(Section);
@@ -388,6 +390,7 @@ mod tests {
         assert_eq!(text.font_size, Some(unit(26.).into()));
         assert_eq!(text.font_weight, Some(FontWeight::MEDIUM));
     }
+
     #[test]
     fn client_typography_big_number() {
         let mut element = typography(BigNumber);
@@ -397,6 +400,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "One flat token table makes the design values easy to audit"
+    )]
     fn theme_tokens_match_design_spec_hex_values() {
         assert_eq!(colors::BG_WINDOW.hex, 0x0c_0c_0d);
         assert_eq!(colors::BG_SURFACE.hex, 0x10_10_11);

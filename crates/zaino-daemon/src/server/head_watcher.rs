@@ -68,6 +68,22 @@ struct Watches {
 }
 
 impl Watches {
+    fn sync_replacements(
+        &mut self,
+        replaced: &[String],
+        wake: &Wake,
+        workspaces: &WorkspaceManager,
+        programs: &ProgramTable,
+    ) {
+        for id in replaced {
+            self.unwatch(id);
+        }
+        // A tick without a replaced folder leaves the watches alone.
+        if matches!(wake, Wake::Registry) || !replaced.is_empty() {
+            self.sync(workspaces, programs);
+        }
+    }
+
     fn unwatch(&mut self, id: &str) {
         if let Some((dir, _)) = self.watched.remove(id) {
             // Git removes the directory of an archived worktree itself.
@@ -372,13 +388,7 @@ fn spawn_with(
                         watches.head_changed(&workspaces, &programs, dir.as_deref());
                     }
                     (Heads::Watch(watches), wake) => {
-                        for id in &replaced {
-                            watches.unwatch(id);
-                        }
-                        // A tick without a replaced folder leaves the watches alone.
-                        if matches!(wake, Wake::Registry) || !replaced.is_empty() {
-                            watches.sync(&workspaces, &programs);
-                        }
+                        watches.sync_replacements(&replaced, &wake, &workspaces, &programs);
                     }
                     (Heads::Timer(dirs), _) => {
                         dirs.retain(|id, _| !replaced.contains(id));
@@ -486,12 +496,10 @@ mod tests {
 
         let _client = notifications.connected_client();
         tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if workspaces.get(&workspace.id)?.branch.as_deref() == Some("second") {
-                    break anyhow::Ok(());
-                }
+            while workspaces.get(&workspace.id)?.branch.as_deref() != Some("second") {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
+            anyhow::Ok(())
         })
         .await??;
 

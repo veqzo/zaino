@@ -142,25 +142,42 @@ impl RelayedLink {
         let result = self.repair();
         let path = self.link.destination.display();
         match &result {
-            Ok(Repair::Restored) => tracing::debug!(%path, "restored Session login link"),
-            Ok(Repair::Published) => {
-                tracing::info!(%path, "published refreshed Session login to the shared login");
-            }
-            // Inform once per Session; a Harness that keeps saving logs at debug.
-            Ok(Repair::Discarded) if !self.discard_logged => tracing::info!(
-                %path,
-                "dropped Session login copy because the shared login changed or the copy was invalid"
-            ),
-            Ok(Repair::Discarded) => tracing::debug!(%path, "dropped Session login copy"),
-            // Warn once per failure streak; the next pass retries.
-            Err(error) if !self.failing => {
-                tracing::warn!(%error, %path, "failed to relay Session login link");
-            }
-            Ok(Repair::Intact) | Err(_) => {}
+            Ok(Repair::Restored) => log_repair_restored(&path),
+            Ok(Repair::Published) => log_repair_published(&path),
+            Ok(Repair::Discarded) => self.log_repair_discarded(&path),
+            Err(error) => self.log_repair_error(error, &path),
+            Ok(Repair::Intact) => {}
         }
         self.failing = result.is_err();
         self.discard_logged |= matches!(result, Ok(Repair::Discarded));
     }
+
+    fn log_repair_discarded(&self, path: &std::path::Display<'_>) {
+        // Inform once per Session; a Harness that keeps saving logs at debug.
+        if self.discard_logged {
+            tracing::debug!(%path, "dropped Session login copy");
+        } else {
+            tracing::info!(
+                %path,
+                "dropped Session login copy because the shared login changed or the copy was invalid"
+            );
+        }
+    }
+
+    fn log_repair_error(&self, error: &std::io::Error, path: &std::path::Display<'_>) {
+        // Warn once per failure streak; the next pass retries.
+        if !self.failing {
+            tracing::warn!(%error, %path, "failed to relay Session login link");
+        }
+    }
+}
+
+fn log_repair_restored(path: &std::path::Display<'_>) {
+    tracing::debug!(%path, "restored Session login link");
+}
+
+fn log_repair_published(path: &std::path::Display<'_>) {
+    tracing::info!(%path, "published refreshed Session login to the shared login");
 }
 
 fn ensure_inside(root: &Path, destination: &Path) -> anyhow::Result<()> {

@@ -165,6 +165,10 @@ impl Default for MockDaemonClient {
 
 impl MockDaemonClient {
     /// Creates a healthy mock client with empty Store entries and unconfigured sync.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The mock fixture keeps the default response for each RPC next to its call history"
+    )]
     pub fn new() -> Self {
         let (notifications, _) = broadcast::channel(32);
         Self {
@@ -1624,6 +1628,7 @@ impl DaemonClient for MockDaemonClient {
                 .collect())
         })
     }
+
     fn file_diff(
         &self,
         params: zaino_protocol::FileDiffParams,
@@ -1657,6 +1662,7 @@ impl DaemonClient for MockDaemonClient {
                 })
         })
     }
+
     fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult> {
         Box::pin(async move {
             self.list_calls.fetch_add(1, Ordering::SeqCst);
@@ -2118,6 +2124,7 @@ impl DaemonClient for MockDaemonClient {
             })
         })
     }
+
     /// Remove the manual Ticket binding.
     fn session_progress_unpin(
         &self,
@@ -2132,6 +2139,7 @@ impl DaemonClient for MockDaemonClient {
             })
         })
     }
+
     fn session_progress_refresh(
         &self,
         params: SessionGetParams,

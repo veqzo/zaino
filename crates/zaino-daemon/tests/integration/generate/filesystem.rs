@@ -155,13 +155,14 @@ fn case_only_rename_preserves_new_file_on_host_filesystem() {
     assert!(agy_text.contains("# Style"));
 
     let manifest_path = tmp.path().join("data").join("state-manifest.json");
-    let manifest2 =
-        StateManifest::from_json_str(&fs::read_to_string(&manifest_path).expect("read manifest2"))
-            .expect("parse manifest2");
-    assert!(manifest2.entries.contains_key(&claude_lower));
-    assert!(manifest2.entries.contains_key(&agy_lower));
-    assert!(!manifest2.entries.contains_key(&claude_upper));
-    assert!(!manifest2.entries.contains_key(&agy_upper));
+    check_renamed_manifest(
+        &manifest_path,
+        &claude_lower,
+        &agy_lower,
+        &claude_upper,
+        &agy_upper,
+    )
+    .expect("check renamed manifest");
 
     // Case-only rename accompanied by a content update must not report drift or keep old entry.
     fs::rename(
@@ -190,4 +191,22 @@ fn case_only_rename_preserves_new_file_on_host_filesystem() {
             .expect("parse manifest3");
     assert!(manifest3.entries.contains_key(&claude_caps));
     assert!(!manifest3.entries.contains_key(&claude_lower));
+}
+
+fn check_renamed_manifest(
+    manifest_path: &std::path::Path,
+    claude_lower: &std::path::Path,
+    agy_lower: &std::path::Path,
+    claude_upper: &std::path::Path,
+    agy_upper: &std::path::Path,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let manifest2 =
+        StateManifest::from_json_str(&fs::read_to_string(manifest_path).context("read manifest2")?)
+            .context("parse manifest2")?;
+    assert!(manifest2.entries.contains_key(claude_lower));
+    assert!(manifest2.entries.contains_key(agy_lower));
+    assert!(!manifest2.entries.contains_key(claude_upper));
+    assert!(!manifest2.entries.contains_key(agy_upper));
+    Ok(())
 }

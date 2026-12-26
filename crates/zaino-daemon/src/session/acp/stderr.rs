@@ -59,6 +59,28 @@ impl Drop for Tail {
     }
 }
 
+fn retain_line(
+    tail: &mut VecDeque<String>,
+    size: &mut usize,
+    text: &str,
+    known: &SecretMap,
+    launch: &SecretMap,
+) {
+    let text = text.trim_end_matches('\r');
+    if !text.is_empty() {
+        let safe = sanitize(text, known, launch);
+        if safe.len() <= BYTES {
+            while tail.len() >= LINES || *size + safe.len() > BYTES {
+                if let Some(old) = tail.pop_front() {
+                    *size -= old.len();
+                }
+            }
+            *size += safe.len();
+            tail.push_back(safe);
+        }
+    }
+}
+
 async fn drain(mut pipe: impl AsyncRead + Unpin, known: &SecretMap, launch: &SecretMap) -> String {
     let mut tail = VecDeque::<String>::new();
     let mut size = 0;
@@ -78,13 +100,10 @@ async fn drain(mut pipe: impl AsyncRead + Unpin, known: &SecretMap, launch: &Sec
             if dashes >= 5 && byte == BEGIN[matched] {
                 matched += 1;
                 if matched == BEGIN.len() {
-                    if tokio::io::copy(&mut pipe, &mut tokio::io::sink())
-                        .await
-                        .is_err()
-                    {
-                        return String::new();
-                    }
-                    return tail.into_iter().collect();
+                    return match tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await {
+                        Ok(_) => tail.into_iter().collect(),
+                        Err(_) => String::new(),
+                    };
                 }
             } else {
                 matched = 0;
@@ -99,19 +118,7 @@ async fn drain(mut pipe: impl AsyncRead + Unpin, known: &SecretMap, launch: &Sec
                 continue;
             }
             if !oversized && let Ok(text) = std::str::from_utf8(&line) {
-                let text = text.trim_end_matches('\r');
-                if !text.is_empty() {
-                    let safe = sanitize(text, known, launch);
-                    if safe.len() <= BYTES {
-                        while tail.len() >= LINES || size + safe.len() > BYTES {
-                            if let Some(old) = tail.pop_front() {
-                                size -= old.len();
-                            }
-                        }
-                        size += safe.len();
-                        tail.push_back(safe);
-                    }
-                }
+                retain_line(&mut tail, &mut size, text, known, launch);
             }
             line.clear();
             oversized = false;

@@ -167,11 +167,12 @@ async fn lineup_change_notifies_other_initialized_clients() -> anyhow::Result<()
     let result = send_rpc(&mut ws, 3, "lineup.activate", Some(json!({"id": "agy"}))).await?;
     let notification = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(message) = observer.next().await {
-            if let Message::Text(payload) = message? {
-                let payload: Value = serde_json::from_str(&payload)?;
-                if payload["method"] == "lineup.changed" {
-                    return Ok(payload);
-                }
+            let Message::Text(payload) = message? else {
+                continue;
+            };
+            let payload: Value = serde_json::from_str(&payload)?;
+            if payload["method"] == "lineup.changed" {
+                return Ok(payload);
             }
         }
         anyhow::bail!("observer disconnected");

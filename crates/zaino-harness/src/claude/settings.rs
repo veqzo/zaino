@@ -104,70 +104,30 @@ pub(super) fn plan_settings_json(
     {
         for (key, val) in section {
             if key == "env" {
-                if let Some(env_obj) = val.as_object() {
-                    let mut valid_env = Map::new();
-                    let mut failed_env = BTreeMap::new();
-                    let mut env_substituted = false;
-                    for (env_k, env_v) in env_obj {
-                        match expand_json_value(env_v, ctx.secrets, ExpansionMode::Substitute) {
-                            Ok((expanded, sub)) => {
-                                env_substituted |= sub;
-                                valid_env.insert(env_k.clone(), expanded);
-                            }
-                            Err(source) => {
-                                failed_env.insert(env_k.clone(), "settings.toml".to_owned());
-                                plan.entry_errors.push(EntryGenerationError {
-                                    harness: Harness::Claude,
-                                    store_path: "settings.toml".to_owned(),
-                                    entry: format!("claude.env.{env_k}"),
-                                    source,
-                                });
-                            }
-                        }
-                    }
+                plan_environment(ctx, plan, allow, &mut settings, &val);
+                continue;
+            }
+            match expand_json_value(&val, ctx.secrets, ExpansionMode::Substitute) {
+                Ok((expanded, sub)) => {
                     if !approve_claude_setting(&key, &val, &mut settings, allow) {
                         continue;
                     }
-                    settings.any_substituted |= env_substituted;
-                    if !valid_env.is_empty() {
-                        settings.sources.insert("settings.toml".to_owned());
-                        settings
-                            .sections
-                            .insert("env".to_owned(), Value::Object(valid_env));
-                    }
-                    if !failed_env.is_empty() {
-                        settings.carryover.sections.insert(
-                            "env".to_owned(),
-                            SectionCarryover::MapKeys {
-                                entries: failed_env,
-                                requires_user_only: true,
-                            },
-                        );
-                    }
+                    settings.any_substituted |= sub;
+                    settings.sources.insert("settings.toml".to_owned());
+                    settings.sections.insert(key, expanded);
                 }
-            } else {
-                match expand_json_value(&val, ctx.secrets, ExpansionMode::Substitute) {
-                    Ok((expanded, sub)) => {
-                        if !approve_claude_setting(&key, &val, &mut settings, allow) {
-                            continue;
-                        }
-                        settings.any_substituted |= sub;
-                        settings.sources.insert("settings.toml".to_owned());
-                        settings.sections.insert(key, expanded);
-                    }
-                    Err(source) => {
-                        plan.entry_errors.push(EntryGenerationError {
-                            harness: Harness::Claude,
-                            store_path: "settings.toml".to_owned(),
-                            entry: format!("claude.{key}"),
-                            source,
-                        });
-                        settings
-                            .carryover
-                            .errored_section_sources
-                            .insert(key.clone(), vec!["settings.toml".to_owned()]);
-                        settings.errored_keys.insert(key);
-                    }
+                Err(source) => {
+                    plan.entry_errors.push(EntryGenerationError {
+                        harness: Harness::Claude,
+                        store_path: "settings.toml".to_owned(),
+                        entry: format!("claude.{key}"),
+                        source,
+                    });
+                    settings
+                        .carryover
+                        .errored_section_sources
+                        .insert(key.clone(), vec!["settings.toml".to_owned()]);
+                    settings.errored_keys.insert(key);
                 }
             }
         }
@@ -261,5 +221,56 @@ pub(crate) fn visit_native_guards<'a>(
                 value: setting,
             });
         }
+    }
+}
+
+fn plan_environment(
+    ctx: &GenerationContext<'_>,
+    plan: &mut GenerationPlan,
+    allow: &mut CommandFilter<'_>,
+    settings: &mut ClaudeSettingsBuilder,
+    val: &Value,
+) {
+    let Some(env_obj) = val.as_object() else {
+        return;
+    };
+    let mut valid_env = Map::new();
+    let mut failed_env = BTreeMap::new();
+    let mut env_substituted = false;
+    for (env_k, env_v) in env_obj {
+        match expand_json_value(env_v, ctx.secrets, ExpansionMode::Substitute) {
+            Ok((expanded, sub)) => {
+                env_substituted |= sub;
+                valid_env.insert(env_k.clone(), expanded);
+            }
+            Err(source) => {
+                failed_env.insert(env_k.clone(), "settings.toml".to_owned());
+                plan.entry_errors.push(EntryGenerationError {
+                    harness: Harness::Claude,
+                    store_path: "settings.toml".to_owned(),
+                    entry: format!("claude.env.{env_k}"),
+                    source,
+                });
+            }
+        }
+    }
+    if !approve_claude_setting("env", val, settings, allow) {
+        return;
+    }
+    settings.any_substituted |= env_substituted;
+    if !valid_env.is_empty() {
+        settings.sources.insert("settings.toml".to_owned());
+        settings
+            .sections
+            .insert("env".to_owned(), Value::Object(valid_env));
+    }
+    if !failed_env.is_empty() {
+        settings.carryover.sections.insert(
+            "env".to_owned(),
+            SectionCarryover::MapKeys {
+                entries: failed_env,
+                requires_user_only: true,
+            },
+        );
     }
 }

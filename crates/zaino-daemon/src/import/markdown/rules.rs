@@ -84,27 +84,11 @@ pub(super) fn assignments(line: &str, mode: RuleSet) -> LineAssignments<'_> {
         let start = cursor;
         cursor += 1;
 
-        if mode == RuleSet::Shell && is_word_start(bytes, start) {
-            if let Some((end, credential)) = shell_user_option(line, start) {
-                if let Some(value) = credential {
-                    result.secrets.push(Assignment {
-                        key: "PASSWORD",
-                        value,
-                    });
-                }
-                cursor = end;
-                continue;
-            }
-            if line[start..]
-                .strip_prefix("test")
-                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-                || (byte == b'[' && matches!(bytes.get(cursor), Some(b' ' | b'\t' | b'[')))
-            {
-                shell_test = true;
-            }
-        }
-        if mode == RuleSet::Shell && matches!(byte, b']' | b';' | b'&' | b'|') {
-            shell_test = false;
+        if mode == RuleSet::Shell
+            && let Some(end) = scan_shell_word(line, start, &mut shell_test, &mut result)
+        {
+            cursor = end;
+            continue;
         }
 
         if matches!(mode, RuleSet::Config | RuleSet::Code | RuleSet::Shell)
@@ -156,58 +140,7 @@ pub(super) fn assignments(line: &str, mode: RuleSet) -> LineAssignments<'_> {
             }
             cursor += 1;
         }
-        let lhs = line[..start].trim_end();
-        let rhs = line[cursor..].trim_start();
-        let value_start = line.len() - rhs.len();
-        let glued = byte == b'=' && lhs.len() == start && value_start == cursor;
-        let rule = if mode == RuleSet::Prose && glued {
-            RuleSet::Shell
-        } else {
-            mode
-        };
-        let Some(key) = assignment_key(lhs, rule) else {
-            continue;
-        };
-        if rhs.is_empty() || (rule == RuleSet::Shell && byte != b'=') {
-            continue;
-        }
-
-        if rule == RuleSet::Config
-            && matches!(rhs.as_bytes()[0], b'{' | b'[')
-            && !rhs.starts_with("{{")
-        {
-            cursor = value_start;
-            continue;
-        }
-        let Some((value, end, quoted)) =
-            literal_value(line, value_start, rule, glued, flow_depth != 0)
-        else {
-            continue;
-        };
-        if rule == RuleSet::Config && !quoted && matches!(&line[value.clone()], "|" | ">") {
-            result.block_key = Some(key);
-        } else {
-            let literal = &line[value.clone()];
-            let raw = if quoted {
-                literal
-            } else {
-                line[value.start..end].trim_end()
-            };
-            let detect = (rule != RuleSet::Prose
-                || quoted
-                || is_prose_end(&line[end..])
-                || credential_shape(literal))
-                && secret_key_value(
-                    key,
-                    raw,
-                    rule == RuleSet::Prose,
-                    mode == RuleSet::Shell && (!quoted || bytes[value.start - 1] != b'\''),
-                );
-            if detect {
-                result.secrets.push(Assignment { key, value });
-            }
-        }
-        cursor = end;
+        cursor = scan_assignment(line, mode, start, cursor, flow_depth, &mut result);
     }
     result
 }
@@ -496,4 +429,102 @@ fn shell_user_option(line: &str, start: usize) -> Option<(usize, Option<Range<us
             .then_some((begin + user.len() + 1)..end)
     });
     Some((next, value))
+}
+
+fn record_shell_user(line: &str, start: usize, result: &mut LineAssignments<'_>) -> Option<usize> {
+    let (end, credential) = shell_user_option(line, start)?;
+    if let Some(value) = credential {
+        result.secrets.push(Assignment {
+            key: "PASSWORD",
+            value,
+        });
+    }
+    Some(end)
+}
+
+fn scan_assignment<'a>(
+    line: &'a str,
+    mode: RuleSet,
+    start: usize,
+    cursor: usize,
+    flow_depth: usize,
+    result: &mut LineAssignments<'a>,
+) -> usize {
+    let bytes = line.as_bytes();
+    let byte = bytes[start];
+    let lhs = line[..start].trim_end();
+    let rhs = line[cursor..].trim_start();
+    let value_start = line.len() - rhs.len();
+    let glued = byte == b'=' && lhs.len() == start && value_start == cursor;
+    let rule = if mode == RuleSet::Prose && glued {
+        RuleSet::Shell
+    } else {
+        mode
+    };
+    let Some(key) = assignment_key(lhs, rule) else {
+        return cursor;
+    };
+    if rhs.is_empty() || (rule == RuleSet::Shell && byte != b'=') {
+        return cursor;
+    }
+
+    if rule == RuleSet::Config && matches!(rhs.as_bytes()[0], b'{' | b'[') && !rhs.starts_with("{{")
+    {
+        return value_start;
+    }
+    let Some((value, end, quoted)) = literal_value(line, value_start, rule, glued, flow_depth != 0)
+    else {
+        return cursor;
+    };
+    if rule == RuleSet::Config && !quoted && matches!(&line[value.clone()], "|" | ">") {
+        result.block_key = Some(key);
+    } else {
+        let literal = &line[value.clone()];
+        let raw = if quoted {
+            literal
+        } else {
+            line[value.start..end].trim_end()
+        };
+        let detect = (rule != RuleSet::Prose
+            || quoted
+            || is_prose_end(&line[end..])
+            || credential_shape(literal))
+            && secret_key_value(
+                key,
+                raw,
+                rule == RuleSet::Prose,
+                mode == RuleSet::Shell && (!quoted || bytes[value.start - 1] != b'\''),
+            );
+        if detect {
+            result.secrets.push(Assignment { key, value });
+        }
+    }
+    end
+}
+
+fn scan_shell_word(
+    line: &str,
+    start: usize,
+    shell_test: &mut bool,
+    result: &mut LineAssignments<'_>,
+) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let byte = bytes[start];
+    let cursor = start + 1;
+    if is_word_start(bytes, start) {
+        if let Some(end) = record_shell_user(line, start, result) {
+            return Some(end);
+        }
+        if line[start..]
+            .strip_prefix("test")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+            || (byte == b'[' && matches!(bytes.get(cursor), Some(b' ' | b'\t' | b'[')))
+        {
+            *shell_test = true;
+        }
+    }
+    if matches!(byte, b']' | b';' | b'&' | b'|') {
+        *shell_test = false;
+    }
+    None
 }

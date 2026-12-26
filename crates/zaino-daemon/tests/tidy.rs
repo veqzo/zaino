@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,7 +17,7 @@ const IGNORE_ATTR: &str = concat!("#[", "ignore");
 const CRATE_ALLOW: &str = concat!("#![", "allow(");
 /// The only functions that convert a size-checked protocol `Frame` to `Message::Text`.
 const MESSAGE_TEXT_SITES: [(&str, &str); 2] = [
-    ("zaino-daemon/src/server.rs", "into_message"),
+    ("zaino-daemon/src/server/connection.rs", "into_message"),
     ("zaino/src/daemon_client/ws.rs", "into_message"),
 ];
 const DEPENDENCY_DIRECTIONS: [(&str, &[&str]); 5] = [
@@ -162,16 +162,7 @@ fn workspace_manifests_respect_architecture() -> anyhow::Result<()> {
                     continue;
                 };
                 for (key, declaration) in dependencies {
-                    let declaration = if declaration.get("workspace") == Some(&Value::Boolean(true))
-                    {
-                        &workspace["dependencies"][key.as_str()]
-                    } else {
-                        declaration
-                    };
-                    let package = declaration
-                        .get("package")
-                        .and_then(Value::as_str)
-                        .unwrap_or(key);
+                    let package = dependency_package(workspace, key, declaration);
                     // A crate may depend on itself only as a dev-dependency, to enable
                     // test-only features for its integration tests.
                     let is_self_dev_dependency = kind == "dev-dependencies" && package == name;
@@ -1023,7 +1014,7 @@ fn tidy_checker_flags_violations_and_accepts_clean_code() {
 #[test]
 fn orchestration_caller_uses_constant_time_comparison() -> anyhow::Result<()> {
     // Successful and failed requests alone cannot detect an early-exit comparison.
-    let source = include_str!("../src/session.rs");
+    let source = include_str!("../src/session/orchestration.rs");
     let (_, body) = source
         .split_once("async fn caller(")
         .context("Session caller")?;
@@ -1037,7 +1028,7 @@ fn orchestration_caller_uses_constant_time_comparison() -> anyhow::Result<()> {
 const MCP_LITERAL_KEYS: [&str; 2] = [r#""mcpServers""#, r#""mcp_servers""#];
 // Permanent exception: the ACP protocol request field itself, matched by exact
 // occurrence count so moved lines stay allowed but new uses do not.
-const ACP_MCP_LITERAL_ALLOW: (&str, usize) = ("zaino-daemon/src/session/acp.rs", 2);
+const ACP_MCP_LITERAL_ALLOW: (&str, usize) = ("zaino-daemon/src/session/acp/protocol.rs", 2);
 
 fn mcp_literal_hits(src: &str) -> Vec<(usize, &'static str)> {
     let mut hits = Vec::new();
@@ -1124,7 +1115,7 @@ fn shared_daemon_source_adds_no_native_mcp_key_literals() {
 
 #[test]
 fn mcp_literal_guard_catches_macro_literals_and_stale_allowlists() {
-    let permanent = ("zaino-daemon/src/session/acp.rs", 2);
+    let permanent = ("zaino-daemon/src/session/acp/protocol.rs", 2);
     let shrinking = &["zaino-daemon/src/drift.rs"];
     let synthetic = [
         ("zaino-daemon/src/new.rs", "let key = \"mcpServers\";\n"),
@@ -1133,7 +1124,7 @@ fn mcp_literal_guard_catches_macro_literals_and_stale_allowlists() {
             "let params = serde_json::json!({\"mcp_servers\": {}});\n",
         ),
         (
-            "zaino-daemon/src/session/acp.rs",
+            "zaino-daemon/src/session/acp/protocol.rs",
             "json!({\"mcpServers\": []});\njson!({\"mcpServers\": []});\n",
         ),
         ("zaino-daemon/src/drift.rs", "let key = \"mcpServers\";\n"),
@@ -1156,7 +1147,7 @@ fn mcp_literal_guard_catches_macro_literals_and_stale_allowlists() {
     let cleaned = [
         ("zaino-daemon/src/drift.rs", "let cleaned = 1;\n"),
         (
-            "zaino-daemon/src/session/acp.rs",
+            "zaino-daemon/src/session/acp/protocol.rs",
             "json!({\"mcpServers\": []});\njson!({\"mcpServers\": []});\n",
         ),
     ];
@@ -1169,7 +1160,7 @@ fn mcp_literal_guard_catches_macro_literals_and_stale_allowlists() {
     );
 
     let extra_acp = [(
-        "zaino-daemon/src/session/acp.rs",
+        "zaino-daemon/src/session/acp/protocol.rs",
         "json!({\"mcpServers\": []});\njson!({\"mcpServers\": []});\njson!({\"mcpServers\": []});\n",
     )];
     let shifted = mcp_literal_violations(&extra_acp, permanent, &[]);
@@ -1432,9 +1423,326 @@ fn views_shell_guard_catches_paths_imports_reexports_and_stale_allowlist() -> an
     Ok(())
 }
 
+const SIZE_CEILINGS: [(&str, usize); 5] = [
+    ("zaino-config", 800),
+    ("zaino-harness", 800),
+    ("zaino-daemon", 800),
+    ("zaino", 800),
+    ("zaino-protocol", 1000),
+];
+const SIZE_SPLIT_GUIDANCE: &str = "extract a cohesive submodule with a narrow pub(crate) API; do not create *_helpers.rs, *_part2.rs, or thin pass-through wrappers; prefer flat module files foo/bar.rs";
+
+fn normalize_source_path(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+fn is_test_only_path(path: &str) -> bool {
+    let components = path.split('/').collect::<Vec<_>>();
+    components.contains(&"tests")
+        || matches!(
+            components.last().copied(),
+            Some("tests.rs" | "mock.rs" | "fake_acp_agent.rs")
+        )
+}
+
+fn is_inline_tests_module(line: &str) -> bool {
+    let code = line.split("//").next().unwrap_or_default().trim();
+    let Some(index) = code.find("mod tests") else {
+        return false;
+    };
+    let mut prefix = code[..index].trim();
+    while let Some(attribute) = prefix.strip_prefix("#[") {
+        let Some(end) = attribute.find(']') else {
+            return false;
+        };
+        prefix = attribute[end + 1..].trim();
+    }
+    let valid_prefix = prefix.is_empty()
+        || prefix == "pub"
+        || (prefix.starts_with("pub(") && prefix.ends_with(')'));
+    if !valid_prefix {
+        return false;
+    }
+    code[index + "mod tests".len()..]
+        .trim_start()
+        .starts_with('{')
+}
+
+fn production_line_count(source: &str) -> usize {
+    let lines = source.lines().collect::<Vec<_>>();
+    let Some(module) = lines.iter().position(|line| is_inline_tests_module(line)) else {
+        return lines.len();
+    };
+    let mut start = module;
+    while start > 0 && lines[start - 1].trim_start().starts_with("#[") {
+        start -= 1;
+    }
+    start
+}
+
+fn check_file_sizes(
+    files: &[(&str, &str)],
+    baseline: &BTreeMap<String, usize>,
+) -> anyhow::Result<Vec<String>> {
+    let mut remaining = baseline
+        .iter()
+        .map(|(path, allowed)| (normalize_source_path(path), *allowed))
+        .collect::<BTreeMap<_, _>>();
+    let mut violations = Vec::new();
+    for &(path, source) in files {
+        let path = normalize_source_path(path);
+        if is_test_only_path(&path) {
+            continue;
+        }
+        let crate_name = path.split('/').next().unwrap_or_default();
+        let ceiling = SIZE_CEILINGS
+            .iter()
+            .find_map(|&(name, ceiling)| (name == crate_name).then_some(ceiling))
+            .with_context(|| format!("{path}: unknown crate `{crate_name}`"))?;
+        let count = production_line_count(source);
+        if let Some(allowed) = remaining.remove(&path) {
+            if count <= ceiling {
+                violations.push(format!(
+                    "{path}: stale size baseline entry; production lines {count} <= ceiling {ceiling}; remove it from tidy_size_baseline.toml"
+                ));
+            } else if count > allowed {
+                violations.push(format!(
+                    "{path}: {count} production lines exceeds baseline limit {allowed} (ceiling {ceiling}); {SIZE_SPLIT_GUIDANCE}"
+                ));
+            }
+            continue;
+        }
+        if count > ceiling {
+            violations.push(format!(
+                "{path}: {count} production lines exceeds ceiling {ceiling}; {SIZE_SPLIT_GUIDANCE}"
+            ));
+        }
+    }
+    for (path, allowed) in remaining {
+        violations.push(format!(
+            "{path}: stale size baseline entry; baseline limit {allowed}, file not found; remove it from tidy_size_baseline.toml"
+        ));
+    }
+    Ok(violations)
+}
+
+#[test]
+fn workspace_respects_size_and_complexity_limits() -> anyhow::Result<()> {
+    let crates_dir = workspace_root().join("crates");
+    let mut paths = Vec::new();
+    collect_rs_files(&crates_dir, &mut paths)?;
+    paths.sort();
+    let mut files = Vec::new();
+    for path in paths {
+        let relative = path
+            .strip_prefix(&crates_dir)
+            .context("source under crates/")?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let source =
+            fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        files.push((relative, source));
+    }
+    let borrowed = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect::<Vec<_>>();
+    let baseline_path = workspace_root().join("crates/zaino-daemon/tests/tidy_size_baseline.toml");
+    let baseline_contents = fs::read_to_string(&baseline_path)
+        .with_context(|| format!("read {}", baseline_path.display()))?;
+    let baseline: BTreeMap<String, usize> = toml::from_str(&baseline_contents)
+        .with_context(|| format!("parse {}", baseline_path.display()))?;
+    let lint_errors = check_expectations(&borrowed, LINE_CAPS)?;
+    assert!(lint_errors.is_empty(), "{}", lint_errors.join("\n"));
+    let violations = check_file_sizes(&borrowed, &baseline)?;
+    assert!(
+        violations.is_empty(),
+        "production file size violations:\n{}",
+        violations.join("\n")
+    );
+    Ok(())
+}
+
+fn sized_source(lines: usize) -> String {
+    "fn item() {}\n".repeat(lines)
+}
+
+fn size_baseline(entries: &[(&str, usize)]) -> BTreeMap<String, usize> {
+    entries
+        .iter()
+        .map(|&(path, count)| (path.to_owned(), count))
+        .collect()
+}
+
+#[test]
+fn production_line_count_stops_before_inline_tests_module() {
+    let attributed = "fn one() {}\nfn two() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn fixture() {}\n}\n";
+    assert_eq!(production_line_count(attributed), 3);
+
+    let bare = "fn one() {}\nmod tests {\n}\n";
+    assert_eq!(production_line_count(bare), 1);
+
+    let same_line_attribute = "fn one() {}\n#[cfg(test)] mod tests {\n}\n";
+    assert_eq!(production_line_count(same_line_attribute), 1);
+
+    let declaration = "fn one() {}\nmod tests;\nfn two() {}\n";
+    assert_eq!(production_line_count(declaration), 3);
+
+    let commented = "fn one() {}\n// mod tests {\nfn two() {}\n";
+    assert_eq!(production_line_count(commented), 3);
+}
+
+#[test]
+fn size_guard_skips_test_only_files() {
+    let oversized = sized_source(801);
+    let files = [
+        ("zaino-daemon/tests/integration/big.rs", oversized.as_str()),
+        ("zaino-daemon/src/thing/tests.rs", oversized.as_str()),
+        ("zaino/src/daemon_client/mock.rs", oversized.as_str()),
+        ("zaino-daemon/src/bin/fake_acp_agent.rs", oversized.as_str()),
+    ];
+    let violations = check_file_sizes(&files, &BTreeMap::new()).expect("known crates");
+    assert!(
+        violations.is_empty(),
+        "test-only files counted: {violations:?}"
+    );
+}
+
+#[test]
+fn size_guard_rejects_new_file_over_ceiling_with_split_guidance() -> anyhow::Result<()> {
+    let at_ceiling = sized_source(800);
+    let over = sized_source(801);
+    let files = [
+        ("zaino-daemon/src/fits.rs", at_ceiling.as_str()),
+        ("zaino-daemon/src/over.rs", over.as_str()),
+    ];
+    let violations = check_file_sizes(&files, &BTreeMap::new())?;
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    let message = &violations[0];
+    for expected in [
+        "zaino-daemon/src/over.rs",
+        "801",
+        "800",
+        "cohesive submodule",
+        "pub(crate)",
+        "*_helpers.rs",
+        "*_part2.rs",
+        "foo/bar.rs",
+    ] {
+        assert!(
+            message.contains(expected),
+            "missing {expected:?}: {message}"
+        );
+    }
+
+    let protocol_ok = sized_source(1000);
+    let protocol_over = sized_source(1001);
+    let protocol = [
+        ("zaino-protocol/src/fits.rs", protocol_ok.as_str()),
+        ("zaino-protocol/src/over.rs", protocol_over.as_str()),
+    ];
+    let protocol_violations = check_file_sizes(&protocol, &BTreeMap::new())?;
+    assert_eq!(protocol_violations.len(), 1, "{protocol_violations:?}");
+    assert!(protocol_violations[0].contains("zaino-protocol/src/over.rs"));
+    Ok(())
+}
+
+#[test]
+fn size_guard_rejects_unknown_crate() {
+    let result = check_file_sizes(&[("mystery/src/lib.rs", "fn a() {}\n")], &BTreeMap::new());
+    let error = result.expect_err("unknown crate must fail");
+    let message = format!("{error:#}");
+    assert!(message.contains("mystery"), "{message}");
+    assert!(message.contains("unknown crate"), "{message}");
+}
+
+#[test]
+fn size_guard_ratchets_baseline_down() -> anyhow::Result<()> {
+    let baseline = size_baseline(&[("zaino-daemon/src/legacy.rs", 900)]);
+    let at_baseline = sized_source(900);
+    let passed = check_file_sizes(
+        &[("zaino-daemon\\src\\legacy.rs", at_baseline.as_str())],
+        &baseline,
+    )?;
+    assert!(
+        passed.is_empty(),
+        "normalized baseline match failed: {passed:?}"
+    );
+
+    let grown = sized_source(901);
+    let grown_violations =
+        check_file_sizes(&[("zaino-daemon/src/legacy.rs", grown.as_str())], &baseline)?;
+    assert_eq!(grown_violations.len(), 1, "{grown_violations:?}");
+    let message = &grown_violations[0];
+    for expected in [
+        "zaino-daemon/src/legacy.rs",
+        "901",
+        "900",
+        "cohesive submodule",
+        "pub(crate)",
+        "*_helpers.rs",
+        "*_part2.rs",
+        "foo/bar.rs",
+    ] {
+        assert!(
+            message.contains(expected),
+            "missing {expected:?}: {message}"
+        );
+    }
+
+    let shrunk = sized_source(850);
+    let shrunk_violations = check_file_sizes(
+        &[("zaino-daemon/src/legacy.rs", shrunk.as_str())],
+        &baseline,
+    )?;
+    assert!(
+        shrunk_violations.is_empty(),
+        "shrinking above ceiling must pass: {shrunk_violations:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn size_guard_rejects_stale_baseline_entries() -> anyhow::Result<()> {
+    let baseline = size_baseline(&[
+        ("zaino-daemon/src/at_ceiling.rs", 900),
+        ("zaino-daemon/src/below_ceiling.rs", 900),
+        ("zaino-daemon/src/gone.rs", 900),
+    ]);
+    let at_ceiling = sized_source(800);
+    let below_ceiling = sized_source(650);
+    let violations = check_file_sizes(
+        &[
+            ("zaino-daemon/src/at_ceiling.rs", at_ceiling.as_str()),
+            ("zaino-daemon/src/below_ceiling.rs", below_ceiling.as_str()),
+        ],
+        &baseline,
+    )?;
+    assert_eq!(violations.len(), 3, "{violations:?}");
+    for path in [
+        "zaino-daemon/src/at_ceiling.rs",
+        "zaino-daemon/src/below_ceiling.rs",
+        "zaino-daemon/src/gone.rs",
+    ] {
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains(path) && violation.contains("stale")),
+            "missing stale entry for {path}: {violations:?}"
+        );
+    }
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("800") && violation.contains("stale")),
+        "stale at-ceiling entry must name its count: {violations:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn usage_app_server_uses_windows_job() {
-    let source = include_str!("../src/usage.rs");
+    let source = include_str!("../src/usage/app_server.rs");
     let spawn = source
         .split("fn spawn_app_server(")
         .nth(1)
@@ -1445,4 +1753,340 @@ fn usage_app_server_uses_windows_job() {
     assert!(spawn.contains("windows_job::create_kill_on_close("));
     assert!(spawn.contains("windows_job::spawn("));
     assert!(spawn.contains("assign_process("));
+}
+
+fn dependency_package<'a>(workspace: &'a Value, key: &'a str, declaration: &'a Value) -> &'a str {
+    let declaration = if declaration.get("workspace") == Some(&Value::Boolean(true)) {
+        &workspace["dependencies"][key]
+    } else {
+        declaration
+    };
+    declaration
+        .get("package")
+        .and_then(Value::as_str)
+        .unwrap_or(key)
+}
+
+#[test]
+fn expectations_are_local_and_do_not_stack() -> anyhow::Result<()> {
+    for wrapper in [
+        "@ fn f() {}",
+        "impl T { @ fn f() {} }",
+        "trait T { @ fn f() {} }",
+        "mod m { mod n { @ fn f() {} } }",
+    ] {
+        for attrs in [
+            "#[expect(clippy::too_many_lines, OTHER)]",
+            "#[expect(clippy::too_many_lines)] #[expect(OTHER)]",
+            "#[cfg_attr(test, expect(clippy::too_many_lines), cfg_attr(unix, expect(OTHER)))]",
+        ] {
+            for other in [
+                "clippy::cognitive_complexity",
+                "clippy::excessive_nesting",
+                "unused",
+            ] {
+                let src = wrapper.replace('@', attrs).replace("OTHER", other);
+                let errors = check_expectations(&[("a/src/lib.rs", &src)], &[("a", 1)])?;
+                assert_eq!(errors.is_empty(), other == "unused", "{src}: {errors:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn expectations_cannot_cover_whole_scopes() -> anyhow::Result<()> {
+    for wrapper in [
+        "#![expect(L)] fn f() {}",
+        "mod m { #![expect(L)] fn f() {} }",
+        "#[expect(L)] mod m {}",
+        "#[cfg_attr(test, expect(L))] impl T {}",
+        "#[expect(L)] trait T {}",
+    ] {
+        for lint in [
+            "clippy::too_many_lines",
+            "clippy::cognitive_complexity",
+            "clippy::excessive_nesting",
+            "unused",
+        ] {
+            let src = wrapper.replace('L', lint);
+            let errors = check_expectations(
+                &[("a/src/lib.rs", &src)],
+                &[("a", usize::from(lint == "clippy::too_many_lines"))],
+            )?;
+            assert_eq!(errors.is_empty(), lint == "unused", "{src}: {errors:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn expectation_caps_are_exact_and_include_tests() -> anyhow::Result<()> {
+    let files = [
+        (
+            "a/tests/example.rs",
+            "#[cfg_attr(test, expect(clippy::too_many_lines))] fn f() {}",
+        ),
+        (
+            "b/src/lib.rs",
+            "#[expect(clippy::excessive_nesting)] fn f() {}",
+        ),
+    ];
+    let accepted = check_expectations(&files, &[("a", 1), ("b", 0)])?;
+    assert!(accepted.is_empty(), "{accepted:?}");
+    let errors = check_expectations(&files, &[("a", 0), ("b", 1)])?;
+    assert_eq!(errors.len(), 2);
+    assert!(errors.iter().any(|e| e.contains("RenderOnce")));
+    assert!(errors.iter().any(|e| e.contains("stale")));
+    assert!(check_expectations(&files, &[("a", 1)]).is_err());
+    Ok(())
+}
+
+const LINE_CAPS: &[(&str, usize)] = &[
+    ("zaino", 5),
+    ("zaino-daemon", 11),
+    ("zaino-config", 0),
+    ("zaino-harness", 1),
+    ("zaino-protocol", 0),
+];
+const SPLIT_ADVICE: &str = "extract a focused function or a GPUI RenderOnce component";
+
+#[derive(Default)]
+struct Expectations {
+    lines: usize,
+    branch: bool,
+}
+
+impl Expectations {
+    fn record(&mut self, meta: &syn::Meta) -> syn::Result<()> {
+        let syn::Meta::List(attribute) = meta else {
+            return Ok(());
+        };
+        let conditional = attribute.path.is_ident("cfg_attr");
+        if !conditional && !attribute.path.is_ident("expect") {
+            return Ok(());
+        }
+        let args =
+            attribute.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)?;
+        for arg in args.iter().skip(usize::from(conditional)) {
+            if conditional {
+                self.record(arg)?;
+                continue;
+            }
+            match path_segments(arg.path()).as_slice() {
+                [tool, lint] if tool == "clippy" && lint == "too_many_lines" => self.lines += 1,
+                [tool, lint]
+                    if tool == "clippy"
+                        && matches!(
+                            lint.as_str(),
+                            "cognitive_complexity" | "excessive_nesting"
+                        ) =>
+                {
+                    self.branch = true;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ExpectationCheck<'a> {
+    path: &'a str,
+    violations: &'a mut Vec<String>,
+    total: Expectations,
+}
+
+impl ExpectationCheck<'_> {
+    fn check(&mut self, attrs: &[syn::Attribute], item: &str) {
+        let mut found = Expectations::default();
+        for attr in attrs {
+            if found.record(&attr.meta).is_err() {
+                return;
+            }
+        }
+        if found.lines == 0 && !found.branch {
+            return;
+        }
+        if matches!(item, "file" | "module" | "impl" | "trait") {
+            self.violations.push(format!(
+                "{}: {item} cannot suppress length, complexity or nesting for its functions",
+                self.path
+            ));
+        } else if found.lines > 0 && found.branch {
+            self.violations.push(format!(
+                "{}: {item} stacks too_many_lines with complexity or nesting. {SPLIT_ADVICE}",
+                self.path
+            ));
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for ExpectationCheck<'_> {
+    fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+        if let Err(error) = self.total.record(&attr.meta) {
+            self.violations
+                .push(format!("{}: invalid lint attribute: {error}", self.path));
+        }
+    }
+
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        self.check(&file.attrs, "file");
+        visit::visit_file(self, file);
+    }
+
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        use syn::Item;
+        match item {
+            Item::Mod(i) => self.check(&i.attrs, "module"),
+            Item::Impl(i) => self.check(&i.attrs, "impl"),
+            Item::Trait(i) => self.check(&i.attrs, "trait"),
+            Item::Fn(i) => self.check(&i.attrs, &format!("fn {}", i.sig.ident)),
+            Item::Const(i) => self.check(&i.attrs, "const"),
+            Item::Static(i) => self.check(&i.attrs, "static"),
+            Item::Enum(i) => self.check(&i.attrs, "enum"),
+            Item::Struct(i) => self.check(&i.attrs, "struct"),
+            Item::Union(i) => self.check(&i.attrs, "union"),
+            Item::Type(i) => self.check(&i.attrs, "type"),
+            Item::Macro(i) => self.check(&i.attrs, "macro"),
+            Item::Use(i) => self.check(&i.attrs, "use"),
+            Item::ExternCrate(i) => self.check(&i.attrs, "extern crate"),
+            Item::ForeignMod(i) => self.check(&i.attrs, "extern block"),
+            Item::TraitAlias(i) => self.check(&i.attrs, "trait alias"),
+            _ => {}
+        }
+        visit::visit_item(self, item);
+    }
+
+    fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
+        self.check(&f.attrs, &format!("fn {}", f.sig.ident));
+        visit::visit_impl_item_fn(self, f);
+    }
+
+    fn visit_trait_item_fn(&mut self, f: &'ast syn::TraitItemFn) {
+        self.check(&f.attrs, &format!("fn {}", f.sig.ident));
+        visit::visit_trait_item_fn(self, f);
+    }
+}
+
+fn check_expectations(
+    files: &[(&str, &str)],
+    caps: &[(&str, usize)],
+) -> anyhow::Result<Vec<String>> {
+    let mut counts: BTreeMap<_, _> = caps.iter().map(|&(name, _)| (name, 0usize)).collect();
+    let mut violations = Vec::new();
+    for &(path, source) in files {
+        let path = normalize_source_path(path);
+        let name = path.split('/').next().unwrap_or_default();
+        let count = counts
+            .get_mut(name)
+            .with_context(|| format!("{path}: unknown crate, define its too_many_lines cap"))?;
+        let file = syn::parse_file(source).with_context(|| format!("parse {path}"))?;
+        let mut check = ExpectationCheck {
+            path: &path,
+            violations: &mut violations,
+            total: Expectations::default(),
+        };
+        check.visit_file(&file);
+        *count += check.total.lines;
+    }
+    for &(name, cap) in caps {
+        let count = counts[name];
+        if count > cap {
+            violations.push(format!(
+                "{name}: {count} too_many_lines expectations exceed cap {cap}. {SPLIT_ADVICE}"
+            ));
+        } else if count < cap {
+            violations.push(format!(
+                "{name}: stale too_many_lines cap {cap}, lower it to {count}"
+            ));
+        }
+    }
+    Ok(violations)
+}
+
+fn check_complexity_settings(files: &[(&str, &str)]) -> anyhow::Result<()> {
+    let parse = |path: &str| -> anyhow::Result<Value> {
+        let (_, src) = files
+            .iter()
+            .find(|(name, _)| *name == path)
+            .with_context(|| format!("missing {path}"))?;
+        toml::from_str(src).with_context(|| format!("parse {path}"))
+    };
+    let mut root = parse("clippy.toml")?;
+    for (key, value) in [
+        ("too-many-lines-threshold", 150),
+        ("cognitive-complexity-threshold", 20),
+        ("excessive-nesting-threshold", 5),
+        ("too-many-arguments-threshold", 7),
+        ("max-struct-bools", 3),
+    ] {
+        anyhow::ensure!(
+            root.get(key).and_then(Value::as_integer) == Some(value),
+            "clippy.toml requires {key} = {value}"
+        );
+    }
+    root["excessive-nesting-threshold"] = Value::Integer(7);
+    anyhow::ensure!(
+        parse("crates/zaino/clippy.toml")? == root,
+        "Client clippy.toml must match root except for excessive-nesting-threshold = 7"
+    );
+    let cargo = parse("Cargo.toml")?;
+    let lints = cargo
+        .get("workspace")
+        .and_then(|w| w.get("lints"))
+        .and_then(|l| l.get("clippy"))
+        .context("missing workspace.lints.clippy")?;
+    for lint in [
+        "too_many_lines",
+        "cognitive_complexity",
+        "excessive_nesting",
+        "too_many_arguments",
+        "struct_excessive_bools",
+        "type_complexity",
+    ] {
+        anyhow::ensure!(
+            matches!(
+                lints.get(lint).and_then(Value::as_str),
+                Some("warn" | "deny" | "forbid")
+            ),
+            "enable {lint} in workspace.lints.clippy"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn settings_reject_drift_and_disabled_lints() -> anyhow::Result<()> {
+    let root = workspace_root();
+    let cargo = fs::read_to_string(root.join("Cargo.toml"))?;
+    let clippy = fs::read_to_string(root.join("clippy.toml"))?;
+    let client = fs::read_to_string(root.join("crates/zaino/clippy.toml"))?;
+    let check = |manifest: &str, backend: &str, desktop: &str| {
+        check_complexity_settings(&[
+            ("Cargo.toml", manifest),
+            ("clippy.toml", backend),
+            ("crates/zaino/clippy.toml", desktop),
+        ])
+    };
+    check(&cargo, &clippy, &client)?;
+    assert!(check(&cargo, &clippy, &clippy).is_err());
+    assert!(check(&cargo, &clippy, &format!("extra = true\n{client}")).is_err());
+    assert!(
+        check(
+            &cargo,
+            &clippy.replace("150", "151"),
+            &client.replace("150", "151")
+        )
+        .is_err()
+    );
+    assert!(
+        check(
+            &cargo.replace("type_complexity", "other_lint"),
+            &clippy,
+            &client
+        )
+        .is_err()
+    );
+    Ok(())
 }

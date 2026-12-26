@@ -1,0 +1,164 @@
+use super::acp::SelectionKind;
+
+use super::{SessionError, SessionManager, SessionRecord, record_and_emit};
+use crate::notify::Notifier;
+use serde_json::Value;
+use zaino_protocol::{SessionDto, SessionEventKind, SessionSelection};
+
+// Retain the last known ID when a live connection stops advertising a choice.
+pub(super) fn apply_advertisement(record: &mut SessionRecord, result: &Value) -> bool {
+    let mut changed = false;
+    record.config_options.clear();
+    for kind in SelectionKind::ALL {
+        bump_selection_report(record, kind);
+        let advertised = if result["configOptions"].is_array() {
+            kind.config_option(&result["configOptions"])
+                .map(|(id, selection)| {
+                    record.config_options.insert(kind, id);
+                    selection
+                })
+        } else {
+            kind.advertised(result)
+        };
+        let current = selection_mut(&mut record.dto, kind);
+        if let Some(advertised) = advertised {
+            changed |= current.as_ref() != Some(&advertised);
+            *current = Some(advertised);
+        } else if let Some(current) = current {
+            changed |= !current.available.is_empty();
+            current.available.clear();
+        }
+    }
+    changed
+}
+
+fn selection_mut(dto: &mut SessionDto, kind: SelectionKind) -> &mut Option<SessionSelection> {
+    match kind {
+        SelectionKind::Model => &mut dto.model,
+        SelectionKind::Mode => &mut dto.mode,
+    }
+}
+
+fn selection(dto: &SessionDto, kind: SelectionKind) -> Option<&SessionSelection> {
+    match kind {
+        SelectionKind::Model => dto.model.as_ref(),
+        SelectionKind::Mode => dto.mode.as_ref(),
+    }
+}
+
+fn bump_selection_report(record: &mut SessionRecord, kind: SelectionKind) {
+    *record.selection_reports.entry(kind).or_insert(0) += 1;
+}
+
+pub(super) fn update_selection(
+    record: &mut SessionRecord,
+    notifications: &Notifier,
+    kind: SelectionKind,
+    id: &str,
+) {
+    bump_selection_report(record, kind);
+    let selection = selection_mut(&mut record.dto, kind);
+    if selection
+        .as_ref()
+        .is_some_and(|value| value.current_id == id)
+    {
+        return;
+    }
+    if let Some(selection) = selection {
+        id.clone_into(&mut selection.current_id);
+        selection.current_name = selection
+            .available
+            .iter()
+            .find(|option| option.id == id)
+            .map(|option| option.name.clone());
+    } else {
+        *selection = Some(SessionSelection {
+            current_id: id.to_owned(),
+            current_name: None,
+            available: Vec::new(),
+        });
+    }
+    emit_selections(record, notifications);
+}
+
+pub(super) fn clear_live_selections(record: &mut SessionRecord, notifications: &Notifier) {
+    let mut changed = false;
+    for selection in [&mut record.dto.model, &mut record.dto.mode]
+        .into_iter()
+        .flatten()
+    {
+        changed |= !selection.available.is_empty();
+        selection.available.clear();
+    }
+    if changed {
+        emit_selections(record, notifications);
+    }
+}
+
+pub(super) fn emit_selections(record: &mut SessionRecord, notifications: &Notifier) {
+    let event = SessionEventKind::ModelModeChanged {
+        model: record.dto.model.clone(),
+        mode: record.dto.mode.clone(),
+    };
+    record_and_emit(record, notifications, event);
+}
+
+impl SessionManager {
+    /// Switches an advertised choice on a live ACP Session.
+    pub(crate) async fn switch_selection(
+        &self,
+        session_id: &str,
+        kind: SelectionKind,
+        id: String,
+    ) -> Result<SessionDto, SessionError> {
+        let entry = self.lookup(session_id).await?;
+        let _lifecycle = entry.lifecycle.lock().await;
+        let (acp, agent_session_id, config_id, reported_before) = {
+            let mut record = entry.record.lock().await;
+            if record.dto.archived {
+                return Err(SessionError::Archived {
+                    id: session_id.to_owned(),
+                });
+            }
+            let (Some(acp), Some(agent_session_id)) =
+                (record.acp.clone(), record.agent_session_id.clone())
+            else {
+                return Err(SessionError::NotRunning {
+                    id: session_id.to_owned(),
+                });
+            };
+            let advertised = selection_mut(&mut record.dto, kind)
+                .as_ref()
+                .is_some_and(|selection| selection.available.iter().any(|option| option.id == id));
+            if !advertised {
+                return Err(SessionError::SelectionNotAdvertised(kind.name()));
+            }
+            (
+                acp,
+                agent_session_id,
+                record.config_options.get(&kind).cloned(),
+                record.selection_reports.get(&kind).copied().unwrap_or(0),
+            )
+        };
+        let dto = acp
+            .switch_selection(
+                &agent_session_id,
+                kind,
+                id.clone(),
+                config_id,
+                reported_before,
+            )
+            .await?;
+        let reported = selection(&dto, kind).map(|selection| selection.current_id.clone());
+        if let Some(reported) = reported
+            && reported != id
+        {
+            return Err(SessionError::SelectionMismatch {
+                kind: kind.name(),
+                requested: id,
+                reported,
+            });
+        }
+        Ok(dto)
+    }
+}

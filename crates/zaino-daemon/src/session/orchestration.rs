@@ -1,0 +1,296 @@
+use super::prompts::PromptSource;
+use super::{ChildSlotGuard, SessionError, SessionManager};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use subtle::ConstantTimeEq as _;
+use zaino_protocol::{SessionDto, SessionEventEnvelope, SessionEventKind, SessionStateKind};
+
+pub(super) const MAX_CHILDREN: usize = 4;
+pub(super) const MAX_MCP_SESSIONS: usize = 16;
+pub(super) const MAX_DEPTH: usize = 3;
+pub(super) fn check_limits(
+    children: usize,
+    total: usize,
+    depth: usize,
+) -> Result<(), &'static str> {
+    if depth >= MAX_DEPTH {
+        return Err("Session depth limit reached");
+    }
+    if children >= MAX_CHILDREN {
+        return Err("Child Session limit reached. Archive a child first.");
+    }
+    if total >= MAX_MCP_SESSIONS {
+        return Err("Global MCP Session limit reached");
+    }
+    Ok(())
+}
+
+pub(super) const RESULT_LIMIT: usize = 64 * 1024;
+
+pub(super) fn bounded_result<'a>(
+    chunks: impl IntoIterator<Item = &'a str>,
+    limit: usize,
+) -> String {
+    const MARKER: &str = " [truncated]";
+    let mut output = String::new();
+    for chunk in chunks {
+        let remaining = limit - output.len();
+        if chunk.len() > remaining {
+            output.push_str(&chunk[..chunk.floor_char_boundary(remaining)]);
+            output.truncate(output.floor_char_boundary(limit - MARKER.len()));
+            output.push_str(MARKER);
+            break;
+        }
+        output.push_str(chunk);
+    }
+    output
+}
+
+pub(super) fn child_result(id: &str, turn: u64, text: &str) -> String {
+    const END: &str = "\n</child_result>";
+    let start = format!("<child_result session=\"{id}\" turn=\"{turn}\" untrusted>\n");
+    // Quote the body on one line. Embedded line breaks cannot introduce
+    // forged headers, and no literal or lookalike angle tag can close the block early.
+    let quoted = format!("{text:?}")
+        .replace(
+            [
+                '<', '\u{FF1C}', '\u{FE64}', '\u{2039}', '\u{3008}', '\u{27E8}', '\u{2329}',
+            ],
+            "&lt;",
+        )
+        .replace(
+            [
+                '>', '\u{FF1E}', '\u{FE65}', '\u{203A}', '\u{3009}', '\u{27E9}', '\u{232A}',
+            ],
+            "&gt;",
+        );
+    let body = bounded_result([quoted.as_str()], RESULT_LIMIT - start.len() - END.len());
+    format!("{start}{body}{END}")
+}
+
+fn last_result(events: &[SessionEventEnvelope]) -> Option<String> {
+    let end = events
+        .iter()
+        .rposition(|ev| matches!(ev.event, SessionEventKind::TurnCompleted { .. }))?;
+    let start = events[..end].iter().rposition(|ev| {
+        matches!(
+            ev.event,
+            SessionEventKind::PromptSubmitted { .. }
+                | SessionEventKind::ChildResultSubmitted { .. }
+        )
+    })?;
+    Some(bounded_result(
+        events[start..end].iter().filter_map(|ev| match &ev.event {
+            SessionEventKind::AgentMessageChunk { text } => Some(text.as_str()),
+            _ => None,
+        }),
+        RESULT_LIMIT,
+    ))
+}
+
+impl SessionManager {
+    pub(super) fn release_child_slot(&self, id: u64) {
+        self.reserved_children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+    }
+
+    /// Reserves a child slot under the tree lock so concurrent `create_session`
+    /// calls cannot exceed limits without holding the tree lock during Harness spawn.
+    pub(crate) async fn reserve_child_slot(
+        self: &Arc<Self>,
+        parent: &str,
+    ) -> Result<ChildSlotGuard, &'static str> {
+        if self.wait_loaded().await.is_err() {
+            return Err("Session list is not available");
+        }
+        let _tree = self.tree.lock().await;
+        let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
+        let mut parents = HashMap::new();
+        for entry in entries {
+            let record = entry.record.lock().await;
+            if !record.dto.archived
+                && let Some(id) = &record.parent_id
+            {
+                parents.insert(record.dto.id.clone(), id.clone());
+            }
+        }
+        let mut depth = 0;
+        let mut current = parent;
+        while let Some(next) = parents.get(current) {
+            depth += 1;
+            if depth >= MAX_DEPTH {
+                break;
+            }
+            current = next;
+        }
+        let id = {
+            let mut reserved = self
+                .reserved_children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let reserved_for_parent = reserved.values().filter(|id| *id == parent).count();
+            let children =
+                parents.values().filter(|id| *id == parent).count() + reserved_for_parent;
+            let total = parents.len() + reserved.len();
+            check_limits(children, total, depth)?;
+            let id = self.next_reservation_seq.fetch_add(1, Ordering::Relaxed);
+            reserved.insert(id, parent.to_owned());
+            id
+        };
+        Ok(ChildSlotGuard {
+            sessions: Arc::clone(self),
+            id,
+            released: false,
+        })
+    }
+
+    /// One consumer serializes deliveries. If a parent is busy, its turn
+    /// completion wakes this loop again. Never hold both Session locks.
+    pub(crate) async fn forward_results(self: Arc<Self>) {
+        if self.wait_loaded().await.is_err() {
+            return;
+        }
+        self.result_ready.notify_one();
+        loop {
+            self.result_ready.notified().await;
+            let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
+            for entry in entries {
+                self.forward_next_result(&entry).await;
+            }
+        }
+    }
+
+    async fn forward_next_result(self: &Arc<Self>, entry: &super::SessionEntry) {
+        let (parent, session_id, turn, message) = {
+            let mut guard = entry.record.lock().await;
+            let Some(seq) = guard.pending_results.front().copied() else {
+                return;
+            };
+            let Some(parent) = guard.parent_id.clone() else {
+                return;
+            };
+            let Ok(events) = self.events(&mut guard).await else {
+                return;
+            };
+            let end = events.partition_point(|event| event.seq <= seq);
+            if !events[..end].last().is_some_and(|ev| {
+                ev.seq == seq && matches!(ev.event, SessionEventKind::TurnCompleted { .. })
+            }) {
+                return;
+            }
+            let Some(text) = last_result(&events[..end]) else {
+                return;
+            };
+            (
+                parent,
+                guard.dto.id.clone(),
+                seq,
+                child_result(&guard.dto.id, seq, &text),
+            )
+        };
+        // A restart may fall between recording the parent's message
+        // and clearing the child's pending turn.
+        let Ok(target) = self.lookup(&parent).await else {
+            return;
+        };
+        let delivered = {
+            let mut target = target.record.lock().await;
+            // A busy parent wakes this loop at its turn end. Do not read its log now.
+            if matches!(
+                target.dto.state,
+                SessionStateKind::Running
+                    | SessionStateKind::WaitingForReply
+                    | SessionStateKind::NeedsYou
+            ) && !target.dto.archived
+            {
+                return;
+            }
+            // An archived parent takes no result, so the turn retires
+            // without a read. A damaged parent log keeps it pending.
+            if target.dto.archived {
+                true
+            } else {
+                let Ok(events) = self.events(&mut target).await else {
+                    return;
+                };
+                events.iter().rev().any(|ev| {
+                            matches!(&ev.event, SessionEventKind::ChildResultSubmitted { session_id: id, turn: seq, .. } if id == &session_id && *seq == turn)
+                        })
+            }
+        };
+        if !delivered {
+            match self
+                .submit(&parent, message, PromptSource::Child { session_id, turn })
+                .await
+            {
+                // A terminal refusal retires the pending turn just like delivery.
+                Ok(_) | Err(SessionError::Archived { .. } | SessionError::ReadOnly { .. }) => {}
+                Err(SessionError::Busy { .. }) => return,
+                Err(_) => {
+                    tracing::warn!(%parent,"cannot deliver Session result");
+                    return;
+                }
+            }
+        }
+        let mut child = entry.record.lock().await;
+        child.pending_results.pop_front();
+        child.save_meta("cannot save Session delivery receipt");
+        if !child.pending_results.is_empty() {
+            self.result_ready.notify_one();
+        }
+    }
+
+    pub(crate) async fn owns_child(&self, parent: &str, id: &str) -> bool {
+        let Ok(entry) = self.lookup(id).await else {
+            return false;
+        };
+        entry.record.lock().await.parent_id.as_deref() == Some(parent)
+    }
+
+    pub(crate) async fn snapshot(&self, id: &str) -> Result<Value, SessionError> {
+        let entry = self.lookup(id).await?;
+        let mut guard = self.load(&entry).await;
+        let last = match self.events(&mut guard).await {
+            Err(SessionError::DamagedHistory { .. }) => None,
+            read => last_result(&read?),
+        };
+        let mut result = serde_json::json!(guard.presented());
+        result["last_result"] = serde_json::json!(last);
+        Ok(result)
+    }
+
+    pub(crate) async fn caller(
+        &self,
+        authorization: &str,
+    ) -> Option<(
+        SessionDto,
+        Arc<tokio::sync::Semaphore>,
+        tokio_util::sync::CancellationToken,
+    )> {
+        if self.wait_loaded().await.is_err() {
+            return None;
+        }
+        let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
+        for entry in entries {
+            let record = entry.record.lock().await;
+            if !record.dto.archived
+                && !record.archiving
+                && record.acp.is_some()
+                && record.authorization.as_ref().is_some_and(|expected| {
+                    bool::from(expected.as_bytes().ct_eq(authorization.as_bytes()))
+                })
+            {
+                return Some((
+                    record.dto.clone(),
+                    entry.calls.clone(),
+                    entry.cancel.clone(),
+                ));
+            }
+        }
+        None
+    }
+}

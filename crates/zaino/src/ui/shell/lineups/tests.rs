@@ -350,6 +350,10 @@ async fn orb_scales_with_window_rem_size(app: &mut TestAppContext) {
     reason = "a missing mock response or UI element fails the test"
 )]
 #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "This integration fixture verifies both Daemons in one activation sequence"
+)]
 async fn switch_lineup(
     app: &mut TestAppContext,
     refusal: Option<&str>,

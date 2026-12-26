@@ -1,5 +1,8 @@
 //! Authenticated localhost WebSocket [`DaemonClient`] implementation.
 
+mod connection;
+use connection::run_ws_loop;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Read as _;
@@ -499,10 +502,7 @@ impl WsDaemonClient {
             }
         })?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let params_val = match params {
-            Some(p) => Some(serde_json::to_value(p)?),
-            None => None,
-        };
+        let params_val = params.map(serde_json::to_value).transpose()?;
         let req = JsonRpcRequest {
             jsonrpc: JSONRPC_VERSION.to_owned(),
             id: Some(RequestId::Number(id)),
@@ -768,6 +768,7 @@ impl DaemonClient for WsDaemonClient {
                 .await
         })
     }
+
     fn file_diff(
         &self,
         params: zaino_protocol::FileDiffParams,
@@ -777,6 +778,7 @@ impl DaemonClient for WsDaemonClient {
                 .await
         })
     }
+
     fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult> {
         Box::pin(async move { self.call::<(), _>(METHOD_WORKSPACE_LIST, None).await })
     }
@@ -877,6 +879,7 @@ impl DaemonClient for WsDaemonClient {
                 .await
         })
     }
+
     fn session_progress_refresh(
         &self,
         params: SessionGetParams,
@@ -945,246 +948,17 @@ where
     send_with_timeout(sink, into_message(frame)).await
 }
 
-async fn run_ws_loop<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
-    ws_stream: tokio_tungstenite::WebSocketStream<S>,
-    mut rx: mpsc::Receiver<OutboundCommand>,
-    notif_tx: broadcast::Sender<DaemonNotification>,
-) {
-    let (mut sink, mut stream) = ws_stream.split();
-    let mut pending: HashMap<i64, oneshot::Sender<Result<Value, DaemonClientError>>> =
-        HashMap::new();
-    let mut close_reason = None;
-    let mut requested_shutdown = false;
-    let mut read_deadline = tokio::time::Instant::now() + zaino_protocol::WS_READ_TIMEOUT;
-
-    loop {
-        tokio::select! {
-            () = tokio::time::sleep_until(read_deadline) => {
-                close_reason = Some(format!(
-                    "No WebSocket frame from the Daemon within {} seconds",
-                    zaino_protocol::WS_READ_TIMEOUT.as_secs()
-                ));
-                break;
-            }
-            cmd = rx.recv() => {
-                match cmd {
-                    Some(OutboundCommand::Request { id, frame, reply }) => {
-                        pending.insert(id, reply);
-                        if let Err(detail) = send_frame(&mut sink, frame).await {
-                            if let Some(tx) = pending.remove(&id) {
-                                drop(tx.send(Err(DaemonClientError::Transport {
-                                    detail: detail.clone(),
-                                })));
-                            }
-                            close_reason = Some(detail);
-                            break;
-                        }
-                    }
-                    Some(OutboundCommand::Cancel { id, stop }) => {
-                        drop(pending.remove(&id));
-                        if let Some(frame) = stop && let Err(detail) = send_frame(&mut sink, frame).await {
-                            close_reason = Some(detail);
-                            break;
-                        }
-                    }
-                    Some(OutboundCommand::Shutdown) | None => {
-                        requested_shutdown = true;
-                        drop(tokio::time::timeout(WRITE_TIMEOUT, sink.close()).await);
-                        break;
-                    }
-                }
-            }
-            incoming = stream.next() => {
-                match incoming {
-                    Some(Ok(frame)) => {
-                        read_deadline = tokio::time::Instant::now() + zaino_protocol::WS_READ_TIMEOUT;
-                        match frame {
-                            Message::Text(text) => {
-                                handle_text_frame(&text, &mut pending, &notif_tx);
-                            }
-                            Message::Ping(payload) => {
-                                if let Err(detail) = send_with_timeout(&mut sink, Message::Pong(payload)).await {
-                                    tracing::debug!(error = %detail, "failed to send WebSocket pong");
-                                    close_reason = Some(detail);
-                                    break;
-                                }
-                            }
-                            Message::Close(frame) => {
-                                close_reason = Some(match frame {
-                                    Some(frame) => format!("{} ({})", frame.reason, frame.code),
-                                    None => "Daemon closed the WebSocket".to_owned(),
-                                });
-                                break;
-                            }
-                            Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
-                        }
-                    }
-                    Some(Err(err)) => {
-                        tracing::debug!(error = %err, "WebSocket read error");
-                        close_reason = Some(err.to_string());
-                        break;
-                    }
-                    None => {
-                        close_reason = Some("Daemon closed the WebSocket".to_owned());
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    let detail = close_reason
-        .clone()
-        .unwrap_or_else(|| "WebSocket connection closed".to_owned());
-    for (_, waiter) in pending {
-        drop(waiter.send(Err(DaemonClientError::Transport {
-            detail: detail.clone(),
-        })));
-    }
-
-    if !requested_shutdown && let Some(reason) = close_reason {
-        drop(notif_tx.send(DaemonNotification::ConnectionClosed { reason }));
-    }
-}
-
-fn handle_text_frame(
-    text: &str,
-    pending: &mut HashMap<i64, oneshot::Sender<Result<Value, DaemonClientError>>>,
-    notif_tx: &broadcast::Sender<DaemonNotification>,
-) {
-    let Ok(raw) = serde_json::from_str::<Value>(text) else {
-        tracing::warn!("ignoring malformed JSON frame from Daemon");
-        return;
-    };
-
-    if raw.get("id").is_some() {
-        let resp = match serde_json::from_value::<JsonRpcResponse>(raw) {
-            Ok(resp) => resp,
-            Err(err) => {
-                tracing::warn!(error = %err, "ignoring invalid JSON-RPC response frame from Daemon");
-                return;
-            }
-        };
-        let Some(RequestId::Number(id)) = resp.id else {
-            tracing::debug!(id = ?resp.id, "ignoring response with an unusable request id");
-            return;
-        };
-        let Some(waiter) = pending.remove(&id) else {
-            tracing::debug!(id, "ignoring response for an unknown or timed-out request");
-            return;
-        };
-        let outcome = if let Some(err) = resp.error {
-            Err(DaemonClientError::Rpc {
-                code: err.code,
-                message: err.message,
-                data: err.data,
-            })
-        } else if let Some(result) = resp.result {
-            Ok(result)
-        } else {
-            Err(DaemonClientError::MissingResult {
-                method: format!("id:{id}"),
-            })
-        };
-        drop(waiter.send(outcome));
-        return;
-    }
-
-    match serde_json::from_value::<JsonRpcNotification>(raw) {
-        Ok(notif) => {
-            if let Some(parsed) = parse_notification(notif) {
-                drop(notif_tx.send(parsed));
-            }
-        }
-        Err(err) => tracing::warn!(error = %err, "ignoring invalid JSON-RPC notification frame"),
-    }
-}
-
-fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNotification> {
-    let Some(params) = notif.params else {
-        tracing::debug!(method = %notif.method, "ignoring notification without params");
-        return None;
-    };
-    match notif.method.as_str() {
-        NOTIFY_CONFIG_CHANGED => {
-            match serde_json::from_value::<ConfigChangedNotification>(params) {
-                Ok(notification) => Some(DaemonNotification::ConfigChanged(notification)),
-                Err(err) => {
-                    tracing::warn!(method = %notif.method, error = %err, "failed to parse Daemon notification");
-                    None
-                }
-            }
-        }
-        NOTIFY_SYNC_STATUS_CHANGED => {
-            match serde_json::from_value::<SyncStatusChangedNotification>(params) {
-                Ok(notification) => Some(DaemonNotification::SyncStatusChanged(notification)),
-                Err(err) => {
-                    tracing::warn!(method = %notif.method, error = %err, "failed to parse Daemon notification");
-                    None
-                }
-            }
-        }
-        NOTIFY_PACKAGES_CHANGED => {
-            match serde_json::from_value::<PackagesChangedNotification>(params) {
-                Ok(notification) => Some(DaemonNotification::PackagesChanged(notification)),
-                Err(err) => {
-                    tracing::warn!(method = %notif.method, error = %err, "failed to parse Daemon notification");
-                    None
-                }
-            }
-        }
-        NOTIFY_LINEUP_CHANGED => Some(DaemonNotification::LineupChanged),
-        NOTIFY_USAGE_CHANGED => Some(DaemonNotification::UsageChanged),
-        NOTIFY_LISTS_CHANGED => Some(DaemonNotification::ListsChanged),
-        NOTIFY_WORKSPACE_CHANGED => {
-            match serde_json::from_value::<WorkspaceChangedNotification>(params) {
-                Ok(notification) => Some(DaemonNotification::WorkspaceChanged(notification)),
-                Err(err) => {
-                    tracing::warn!(method = %notif.method, error = %err, "failed to parse Daemon notification");
-                    None
-                }
-            }
-        }
-        NOTIFY_SCRIPT_OUTPUT => match serde_json::from_value::<ScriptOutputNotification>(params) {
-            Ok(notification) => Some(DaemonNotification::ScriptOutput(notification)),
-            Err(err) => {
-                tracing::warn!(method = %notif.method, error = %err, "failed to parse Daemon notification");
-                None
-            }
-        },
-        NOTIFY_SESSION_EVENT => match serde_json::from_value::<SessionEventEnvelope>(params) {
-            Ok(event) => Some(DaemonNotification::SessionEvent(event)),
-            Err(err) => {
-                tracing::warn!(method = %notif.method, error = %err, "failed to parse Daemon notification");
-                None
-            }
-        },
-        NOTIFY_COMPLETE_PATHS_DEGRADED => {
-            match serde_json::from_value::<CompletePathsDegradedNotification>(params) {
-                Ok(notification) => Some(DaemonNotification::CompletePathsDegraded(notification)),
-                Err(err) => {
-                    tracing::warn!(method = %notif.method, error = %err, "failed to parse Daemon notification");
-                    None
-                }
-            }
-        }
-        other => {
-            tracing::debug!(method = other, "ignoring unknown Daemon notification");
-            None
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::read_auth_token;
 
     #[test]
     fn a_list_announcement_reaches_the_client() {
-        let parsed = super::parse_notification(zaino_protocol::JsonRpcNotification::new(
-            zaino_protocol::NOTIFY_LISTS_CHANGED,
-            serde_json::json!({}),
-        ));
+        let parsed =
+            super::connection::parse_notification(zaino_protocol::JsonRpcNotification::new(
+                zaino_protocol::NOTIFY_LISTS_CHANGED,
+                serde_json::json!({}),
+            ));
         assert_eq!(
             parsed,
             Some(crate::daemon_client::DaemonNotification::ListsChanged)

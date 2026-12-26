@@ -408,84 +408,7 @@ async fn execute(
                 .map_err(|_| "Cannot archive Session")
         }
         Some("create_workspace") => {
-            use zaino_protocol::{
-                JsonRpcNotification, NOTIFY_WORKSPACE_CHANGED, WorkspaceChangedNotification,
-            };
-            let source = caller.workspace_id.clone();
-            let branch = args["branch"].as_str().ok_or("Missing branch")?.to_owned();
-            let paths = state.paths.clone();
-            let workspaces = state.workspaces.clone();
-            let (cancel, _link) = linked_cancellation(&state.shutdown, session_cancel);
-            let _stop = cancel.clone().drop_guard();
-            let _guard = workspaces.lifecycle.clone().read_owned().await;
-            let key = (caller.id.clone(), branch.clone());
-            live().await?;
-            let retry = state.orchestration.pending.lock().await.remove(&key);
-            let workspace = if let Some(id) = retry {
-                workspaces.get(&id).map_err(|_| "Unknown Workspace")?
-            } else {
-                let slot = {
-                    let mut reserved = state
-                        .orchestration
-                        .reserved_workspaces
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let current = workspaces
-                        .managed_count()
-                        .map_err(|_| "Cannot create worktree")?;
-                    if current + *reserved >= MAX_MCP_WORKSPACES {
-                        return Err("Managed Workspace limit reached. Archive a worktree first.");
-                    }
-                    *reserved += 1;
-                    WorkspaceSlotGuard {
-                        reserved: std::sync::Arc::clone(&state.orchestration.reserved_workspaces),
-                    }
-                };
-                tokio::task::spawn_blocking(move || {
-                    let _slot = slot;
-                    workspaces.create_worktree(
-                        paths.workspace_root()?,
-                        paths.programs(),
-                        &source,
-                        &branch,
-                        true,
-                        &cancel,
-                    )
-                })
-                .await
-                .map_err(|_| "Workspace task failed")?
-                .map_err(|_| "Cannot create worktree")?
-            };
-            let changed = WorkspaceChangedNotification {
-                operation_id: None,
-                workspace_id: workspace.id.clone(),
-                workspace: Some(workspace.clone()),
-                archived: false,
-                error: None,
-            };
-            drop(state.notifications.send(JsonRpcNotification::new(
-                NOTIFY_WORKSPACE_CHANGED,
-                json!(changed),
-            )));
-            live().await?;
-            let setup = script(
-                state,
-                workspace.clone(),
-                zaino_protocol::WorkspaceScript::Setup,
-                session_cancel,
-            )
-            .await;
-            if matches!(setup, Err(SETUP_APPROVAL)) {
-                state
-                    .orchestration
-                    .pending
-                    .lock()
-                    .await
-                    .insert(key, workspace.id);
-                return Err(SETUP_APPROVAL);
-            }
-            let setup = setup.unwrap_or_else(|message| json!({"error":message}));
-            Ok(json!({"workspace":workspace,"setup":setup}))
+            create_workspace(state, caller, args, auth, session_cancel).await
         }
         Some("run_check") => {
             let _guard = state.workspaces.lifecycle.read().await;
@@ -501,6 +424,101 @@ async fn execute(
         }
         _ => Err("Unknown tool"),
     }
+}
+
+async fn create_workspace(
+    state: &ServerState,
+    caller: &zaino_protocol::SessionDto,
+    args: &Value,
+    auth: &str,
+    session_cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Value, &'static str> {
+    use zaino_protocol::{
+        JsonRpcNotification, NOTIFY_WORKSPACE_CHANGED, WorkspaceChangedNotification,
+    };
+    let live = async || {
+        state
+            .sessions
+            .caller(auth)
+            .await
+            .ok_or("Session is no longer live")
+            .map(drop)
+    };
+    let source = caller.workspace_id.clone();
+    let branch = args["branch"].as_str().ok_or("Missing branch")?.to_owned();
+    let paths = state.paths.clone();
+    let workspaces = state.workspaces.clone();
+    let (cancel, _link) = linked_cancellation(&state.shutdown, session_cancel);
+    let _stop = cancel.clone().drop_guard();
+    let _guard = workspaces.lifecycle.clone().read_owned().await;
+    let key = (caller.id.clone(), branch.clone());
+    live().await?;
+    let retry = state.orchestration.pending.lock().await.remove(&key);
+    let workspace = if let Some(id) = retry {
+        workspaces.get(&id).map_err(|_| "Unknown Workspace")?
+    } else {
+        let slot = {
+            let mut reserved = state
+                .orchestration
+                .reserved_workspaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = workspaces
+                .managed_count()
+                .map_err(|_| "Cannot create worktree")?;
+            if current + *reserved >= MAX_MCP_WORKSPACES {
+                return Err("Managed Workspace limit reached. Archive a worktree first.");
+            }
+            *reserved += 1;
+            WorkspaceSlotGuard {
+                reserved: std::sync::Arc::clone(&state.orchestration.reserved_workspaces),
+            }
+        };
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            workspaces.create_worktree(
+                paths.workspace_root()?,
+                paths.programs(),
+                &source,
+                &branch,
+                true,
+                &cancel,
+            )
+        })
+        .await
+        .map_err(|_| "Workspace task failed")?
+        .map_err(|_| "Cannot create worktree")?
+    };
+    let changed = WorkspaceChangedNotification {
+        operation_id: None,
+        workspace_id: workspace.id.clone(),
+        workspace: Some(workspace.clone()),
+        archived: false,
+        error: None,
+    };
+    drop(state.notifications.send(JsonRpcNotification::new(
+        NOTIFY_WORKSPACE_CHANGED,
+        json!(changed),
+    )));
+    live().await?;
+    let setup = script(
+        state,
+        workspace.clone(),
+        zaino_protocol::WorkspaceScript::Setup,
+        session_cancel,
+    )
+    .await;
+    if matches!(setup, Err(SETUP_APPROVAL)) {
+        state
+            .orchestration
+            .pending
+            .lock()
+            .await
+            .insert(key, workspace.id);
+        return Err(SETUP_APPROVAL);
+    }
+    let setup = setup.unwrap_or_else(|message| json!({"error":message}));
+    Ok(json!({"workspace":workspace,"setup":setup}))
 }
 
 async fn script(

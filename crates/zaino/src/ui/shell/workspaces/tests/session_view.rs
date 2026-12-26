@@ -188,6 +188,10 @@ async fn new_session_previews_workspace_pack(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "The geometry assertions share one measured layout at each scale"
+)]
 async fn new_session_geometry_matches_the_design_and_scales_with_rem(app: &mut TestAppContext) {
     use zaino_protocol::{
         ConfigCategoryKind, EffectiveComputeResult, EffectiveConfigRowDto, ItemSourceDto,
@@ -3911,6 +3915,10 @@ async fn composer_switches_live_advertised_model_and_mode(app: &mut TestAppConte
 }
 
 #[gpui::test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "Assertions follow one Session before and after the Harness list arrives"
+)]
 async fn composer_shows_stored_model_and_mode_until_the_harness_list_arrives(
     app: &mut TestAppContext,
 ) {

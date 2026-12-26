@@ -612,6 +612,10 @@ async fn notification(ws: &mut WsClient, method: &str) -> anyhow::Result<Value> 
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Linear branch create and list scenario over a cloned fixture repo (158/150 lines)"
+)]
 async fn creates_and_lists_a_branch_from_a_clone() -> anyhow::Result<()> {
     let harness = SessionTestHarness::start().await?;
     register_fake_harness(&harness.handle, "slow_reply", None, vec![]);

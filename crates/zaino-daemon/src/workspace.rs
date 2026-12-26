@@ -417,11 +417,9 @@ impl Serialize for WorkspaceRegistry {
                     "Workspace DTO did not serialize to an object",
                 ));
             };
-            if let Some(foreign) = self.workspace_foreign.get(id) {
-                for (key, value) in foreign {
-                    if !WORKSPACE_DTO_KEYS.contains(&key.as_str()) {
-                        entry.entry(key.clone()).or_insert_with(|| value.clone());
-                    }
+            for (key, value) in self.workspace_foreign.get(id).into_iter().flatten() {
+                if !WORKSPACE_DTO_KEYS.contains(&key.as_str()) {
+                    entry.entry(key.clone()).or_insert_with(|| value.clone());
                 }
             }
             by_id.insert(id.clone(), serde_json::Value::Object(entry));

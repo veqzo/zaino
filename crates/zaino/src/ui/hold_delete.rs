@@ -252,40 +252,17 @@ fn cell_inside_rounded_bar(x: f32, y: f32, cell: f32) -> bool {
     !(top_left || top_right || bottom_left || bottom_right)
 }
 
-impl Render for HoldDeleteDialog {
+impl HoldDeleteDialog {
     #[expect(
         clippy::cast_precision_loss,
         reason = "fixed 81x12 bar grid indices fit exactly in f32"
     )]
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::ui::count_render!(crate::ui::redraw_budget::View::HoldDelete);
-        self.ensure_observers(window, cx);
-        if !self.initial_focus_done {
-            self.initial_focus_done = true;
-            self.previous_focus = window.focused(cx);
-            window.focus(&self.focus, cx);
-        }
-        let now = cx.background_executor().now();
-        self.advance_to(now, window, cx);
-        if self.state.is_closed() {
-            return div().into_any_element();
-        }
-        let frozen = self.frozen;
-
-        let (progress, complete, label) = match frozen {
-            Some((progress, complete)) => (progress, complete, hold_label(progress, complete)),
-            None => (
-                self.state.progress(),
-                self.state.is_complete(),
-                self.state.label(),
-            ),
-        };
-        let animate = frozen.is_none()
-            && (self.state.is_active() || (self.state.is_complete() && !self.state.is_closed()));
-        if animate && window.is_visible() {
-            crate::ui::next_motion_frame(window);
-        }
-
+    fn hold_button(
+        &self,
+        progress: f32,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let reduce_motion = cx.reduce_motion();
         let bar_selector: &'static str = if reduce_motion {
             "hold-delete-bar-flat"
@@ -334,7 +311,7 @@ impl Render for HoldDeleteDialog {
         )
         .size_full();
 
-        let hold_button = div()
+        div()
             .id("hold-delete-button")
             .debug_selector(|| "hold-delete-button".into())
             .track_focus(&self.focus)
@@ -412,7 +389,41 @@ impl Render for HoldDeleteDialog {
                             .text_color(colors::TEXT.to_hsla())
                             .child(label),
                     ),
-            );
+            )
+    }
+}
+
+impl Render for HoldDeleteDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::HoldDelete);
+        self.ensure_observers(window, cx);
+        if !self.initial_focus_done {
+            self.initial_focus_done = true;
+            self.previous_focus = window.focused(cx);
+            window.focus(&self.focus, cx);
+        }
+        let now = cx.background_executor().now();
+        self.advance_to(now, window, cx);
+        if self.state.is_closed() {
+            return div().into_any_element();
+        }
+        let frozen = self.frozen;
+
+        let (progress, complete, label) = match frozen {
+            Some((progress, complete)) => (progress, complete, hold_label(progress, complete)),
+            None => (
+                self.state.progress(),
+                self.state.is_complete(),
+                self.state.label(),
+            ),
+        };
+        let animate = frozen.is_none()
+            && (self.state.is_active() || (self.state.is_complete() && !self.state.is_closed()));
+        if animate && window.is_visible() {
+            crate::ui::next_motion_frame(window);
+        }
+
+        let hold_button = self.hold_button(progress, label, cx);
 
         let header = div()
             .w_full()

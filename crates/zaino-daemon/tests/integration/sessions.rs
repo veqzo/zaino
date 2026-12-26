@@ -995,6 +995,10 @@ fn rerun_without_claude_login(test: &str) -> anyhow::Result<bool> {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Linear end-to-end session lifecycle scenario; splitting obscures the RPC sequence"
+)]
 async fn session_create_prompt_cancel_and_archive_over_fake_acp_agent() -> anyhow::Result<()> {
     let harness = SessionTestHarness::start().await?;
     let record_path = harness.tmp.path().join("session-launch.json");
@@ -3660,6 +3664,7 @@ async fn session_switches_only_when_harness_advertises_choices() -> anyhow::Resu
     harness.handle.shutdown().await;
     Ok(())
 }
+
 #[path = "worktrees.rs"]
 mod worktrees;
 

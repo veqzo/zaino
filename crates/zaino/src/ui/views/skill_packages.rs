@@ -643,6 +643,21 @@ pub(crate) fn render_add_dialog(
         }
     };
 
+    let footer = add_footer(view_model, focus, window, cx);
+    Some(Dialog {
+        id: "add-package",
+        width: DIALOG_WIDTH,
+        body: body.child(footer),
+        on_scrim: None,
+    })
+}
+
+fn add_footer(
+    view_model: &SkillPackagesViewModel,
+    focus: &SkillPackagesFocus,
+    window: &mut Window,
+    cx: &mut Context<SkillPackagesPage>,
+) -> gpui::Div {
     let add_enabled = view_model.can_install() && !view_model.is_busy();
     let mut cancel = button(
         ("packages-dialog-cancel", 0usize),
@@ -694,12 +709,7 @@ pub(crate) fn render_add_dialog(
             .child("Add"),
         );
     }
-    Some(Dialog {
-        id: "add-package",
-        width: DIALOG_WIDTH,
-        body: body.child(footer),
-        on_scrim: None,
-    })
+    footer
 }
 
 #[expect(

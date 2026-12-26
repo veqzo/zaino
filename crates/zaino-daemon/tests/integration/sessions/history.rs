@@ -543,9 +543,10 @@ async fn session_history_above_the_frame_limit_opens_through_client_and_bridge()
         if let Some(seq_cursor) = after_seq {
             params["after_seq"] = json!(seq_cursor);
         }
+        let request_id = 100 + bridge_pages;
         let req = json!({
             "jsonrpc": "2.0",
-            "id": 100 + bridge_pages,
+            "id": request_id,
             "method": METHOD_SESSION_SUBSCRIBE,
             "params": params,
         });
@@ -554,12 +555,18 @@ async fn session_history_above_the_frame_limit_opens_through_client_and_bridge()
                 req.to_string(),
             ))
             .await?;
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), bridge.next())
-            .await?
-            .context("bridge subscribe")??;
-        let text = frame.to_text()?;
-        assert!(text.len() <= zaino_protocol::MAX_FRAME_SIZE_BYTES);
-        let reply: Value = serde_json::from_str(text)?;
+        // Live notifications can arrive before the reply.
+        let reply = loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(10), bridge.next())
+                .await?
+                .context("bridge subscribe")??;
+            let text = frame.to_text()?;
+            assert!(text.len() <= zaino_protocol::MAX_FRAME_SIZE_BYTES);
+            let message: Value = serde_json::from_str(text)?;
+            if message["id"] == json!(request_id) {
+                break message;
+            }
+        };
         anyhow::ensure!(reply["error"].is_null(), "bridge subscribe error: {reply}");
         bridge_pages += 1;
         let events = reply["result"]["events"].as_array().context("events")?;

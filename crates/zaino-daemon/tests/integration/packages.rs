@@ -179,18 +179,7 @@ fn package_add_vendors_selected_skills_copies_licenses_updates_notices_and_cache
     assert!(store.join("skills/alpha/LICENSE").is_file());
     assert!(!store.join("skills/beta").exists());
 
-    // Manifest written under packages/acme-skills.toml.
-    let manifest_raw =
-        fs::read_to_string(store.join("packages/acme-skills.toml")).expect("read manifest");
-    let manifest = PackageManifest::from_toml_str(&manifest_raw).expect("parse manifest");
-    assert_eq!(manifest.commit, commit);
-    assert_eq!(manifest.git_ref.as_deref(), Some("main"));
-    assert_eq!(manifest.license.as_deref(), Some("MIT"));
-    assert_eq!(manifest.skills.len(), 1);
-    assert_eq!(manifest.skills[0].name, "alpha");
-    assert_eq!(manifest.skills[0].upstream_path, "skills/alpha");
-    assert_eq!(manifest.skills[0].license_file.as_deref(), Some("LICENSE"));
-    assert!(manifest.skills[0].license_from_root);
+    check_added_manifest(&store, &commit).expect("check added manifest");
 
     // THIRD_PARTY_NOTICES.md updated.
     let notices = fs::read_to_string(store.join("THIRD_PARTY_NOTICES.md")).expect("read notices");
@@ -1934,4 +1923,21 @@ fn package_add_rejects_embedded_credentials_and_disallowed_protocols_and_ignores
         "stderr: {}",
         stderr_text(&add_out)
     );
+}
+
+fn check_added_manifest(store: &std::path::Path, commit: &str) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    // Manifest written under packages/acme-skills.toml.
+    let manifest_raw =
+        fs::read_to_string(store.join("packages/acme-skills.toml")).context("read manifest")?;
+    let manifest = PackageManifest::from_toml_str(&manifest_raw).context("parse manifest")?;
+    assert_eq!(manifest.commit, commit);
+    assert_eq!(manifest.git_ref.as_deref(), Some("main"));
+    assert_eq!(manifest.license.as_deref(), Some("MIT"));
+    assert_eq!(manifest.skills.len(), 1);
+    assert_eq!(manifest.skills[0].name, "alpha");
+    assert_eq!(manifest.skills[0].upstream_path, "skills/alpha");
+    assert_eq!(manifest.skills[0].license_file.as_deref(), Some("LICENSE"));
+    assert!(manifest.skills[0].license_from_root);
+    Ok(())
 }

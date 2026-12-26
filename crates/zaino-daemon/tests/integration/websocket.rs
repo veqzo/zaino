@@ -248,28 +248,7 @@ async fn sync_cancels_git_helpers_on_disconnect_and_shutdown() -> anyhow::Result
                 .into(),
         ))
         .await?;
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                if git_dir.join("helper-started").exists() {
-                    break Ok::<(), anyhow::Error>(());
-                }
-                tokio::select! {
-                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
-                    frame = ws.next() => {
-                        match frame.context("socket closed before helper startup")?? {
-                            Message::Text(text) => {
-                                let response: Value = serde_json::from_str(&text)?;
-                                anyhow::ensure!(response["id"] != 2, "sync finished before helper startup: {response}");
-                            }
-                            Message::Close(_) => anyhow::bail!("socket closed before helper startup"),
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        })
-        .await
-        .context("pre-commit helper did not start")??;
+        wait_for_sync_helper(&mut ws, &git_dir).await?;
 
         let home = harness.tmp.path();
         let concurrent = super::import::daemon_cmd(home).arg("sync").output()?;
@@ -288,19 +267,7 @@ async fn sync_cancels_git_helpers_on_disconnect_and_shutdown() -> anyhow::Result
         }
         let closed = tokio::time::timeout(Duration::from_secs(3), ws.next()).await?;
         assert!(matches!(closed, Some(Ok(Message::Close(_)))), "{closed:?}");
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                match lock.try_lock() {
-                    Ok(()) => break Ok::<(), std::io::Error>(()),
-                    Err(fs::TryLockError::WouldBlock) => {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                    Err(fs::TryLockError::Error(err)) => break Err(err),
-                }
-            }
-        })
-        .await
-        .context("sync failed to release its Machine-local lock")??;
+        wait_for_sync_unlock(&lock).await?;
         drop(lock);
         fs::write(git_dir.join("helper-release"), b"")?;
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -895,6 +862,10 @@ async fn jsonrpc_validation_and_initialize_handshake() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Linear RPC parity and live-notification scenario over one shared daemon fixture"
+)]
 async fn phase1_rpc_parity_and_live_notifications() {
     // Register native watches at startup. Otherwise regeneration can upgrade them
     // in the Store edit's batch, which sends a full refresh without individual paths.
@@ -1609,149 +1580,203 @@ enum ProbeStop {
 
 #[tokio::test]
 async fn project_probe_reaps_pipe_waiters_after_cancellation_and_failure() -> anyhow::Result<()> {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
     for stop in [
         ProbeStop::Disconnect,
         ProbeStop::Shutdown,
         ProbeStop::Deadline,
         ProbeStop::StartupFailure,
     ] {
-        let harness = TestHarness::start().await?;
-        let project = harness.tmp.path().join("workspace");
-        std::fs::create_dir(&project)?;
-        let monitor = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        std::fs::write(
-            project.join(".mcp.json"),
-            serde_json::to_vec(&json!({
-                "mcpServers": {"pipe-wait": {
-                    "command": std::env::current_exe()?,
-                    "args": ["--ignored", "--exact", "status::pipe_wait_fixture"],
-                    "env": {
-                        "ZAINO_TEST_PIPE_MONITOR": monitor.local_addr()?.to_string(),
-                        "ZAINO_TEST_PIPE_STOP": format!("{stop:?}")
-                    }
-                }}
-            }))?,
-        )?;
-        let mut ws = harness.connect().await?;
-        assert!(initialize_client(&mut ws, 1).await?.get("result").is_some());
-        ws.send(Message::Text(
-            json!({
-                "jsonrpc": "2.0", "id": 2, "method": METHOD_EFFECTIVE_COMPUTE,
-                "params": {"dir": project, "harness": "claude", "probe_project_mcp": true}
-            })
-            .to_string()
-            .into(),
-        ))
-        .await?;
-        let mut waiters =
-            tokio::time::timeout(Duration::from_secs(3), accept_pipe_waiters(&monitor)).await??;
-        let mut handle = Some(harness.handle);
-        let cleanup = async {
-            let expected_hint = if stop == ProbeStop::StartupFailure {
-                waiters[0].1.get_mut().write_all(b"!").await?;
-                "fixture startup failed"
-            } else {
-                "timed out"
-            };
-            match stop {
-                ProbeStop::Disconnect => {
-                    // A ping and a second pipelined request arrive while the probe
-                    // runs. Neither may hide the following disconnect from the
-                    // server's read loop.
-                    ws.send(Message::Ping(b"probe-prefetch".to_vec().into()))
-                        .await?;
-                    ws.send(Message::Text(
-                        json!({
-                            "jsonrpc": "2.0", "id": 3, "method": METHOD_DAEMON_STATUS
-                        })
-                        .to_string()
-                        .into(),
-                    ))
-                    .await?;
-                    ws.send(Message::Close(None)).await?;
+        check_probe_cleanup(stop).await?;
+    }
+    Ok(())
+}
+
+async fn check_probe_cleanup(stop: ProbeStop) -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let harness = TestHarness::start().await?;
+    let project = harness.tmp.path().join("workspace");
+    std::fs::create_dir(&project)?;
+    let monitor = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    std::fs::write(
+        project.join(".mcp.json"),
+        serde_json::to_vec(&json!({
+            "mcpServers": {"pipe-wait": {
+                "command": std::env::current_exe()?,
+                "args": ["--ignored", "--exact", "status::pipe_wait_fixture"],
+                "env": {
+                    "ZAINO_TEST_PIPE_MONITOR": monitor.local_addr()?.to_string(),
+                    "ZAINO_TEST_PIPE_STOP": format!("{stop:?}")
                 }
-                ProbeStop::Shutdown => handle.take().expect("server handle").shutdown().await,
-                ProbeStop::Deadline | ProbeStop::StartupFailure => loop {
-                    let message = ws
-                        .next()
-                        .await
-                        .ok_or_else(|| anyhow::anyhow!("no deadline response"))??;
-                    if let Message::Text(text) = message {
-                        let response: Value = serde_json::from_str(&text)?;
-                        if response["id"] == 2 {
-                            assert!(
-                                response["result"]["rows"]
-                                    .as_array()
-                                    .expect("Effective config rows")
-                                    .iter()
-                                    .any(|row| row["name"] == "pipe-wait"
-                                        && row["tokens"]["hint"]
-                                            .as_str()
-                                            .is_some_and(|hint| hint.contains(expected_hint))),
-                                "{response}"
-                            );
-                            break;
-                        }
-                    }
-                },
-            }
-            if matches!(stop, ProbeStop::Disconnect | ProbeStop::Shutdown) {
-                let drained = tokio::time::timeout(Duration::from_secs(2), async {
-                    loop {
-                        match ws.next().await {
-                            None | Some(Ok(Message::Close(_))) => break Ok(()),
-                            Some(Ok(Message::Pong(_))) if stop == ProbeStop::Disconnect => {}
-                            Some(Ok(message)) => {
-                                break Err(anyhow::anyhow!(
-                                    "{stop:?}: expected connection close before {message:?}"
-                                ));
-                            }
-                            Some(Err(err)) => {
-                                break Err(anyhow::anyhow!("{stop:?}: read error: {err}"));
-                            }
-                        }
-                    }
-                })
-                .await;
-                match drained {
-                    Ok(result) => result?,
-                    Err(_) => {
-                        return Err(anyhow::anyhow!(
-                            "{stop:?}: server did not close the connection after the prefetched frame"
-                        ));
-                    }
-                }
-            }
-            for (label, (pid, stream)) in ["parent", "child"].into_iter().zip(&mut waiters) {
-                let closed = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut [0]))
-                    .await
-                    .with_context(|| {
-                        format!("{stop:?}: readiness socket stayed open for {label} {pid}")
-                    })?;
-                match closed {
-                    Ok(count) => assert_eq!(count, 0, "waiter readiness socket must close"),
-                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            Ok::<(), anyhow::Error>(())
+            }}
+        }))?,
+    )?;
+    let mut ws = harness.connect().await?;
+    assert!(initialize_client(&mut ws, 1).await?.get("result").is_some());
+    ws.send(Message::Text(
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": METHOD_EFFECTIVE_COMPUTE,
+            "params": {"dir": project, "harness": "claude", "probe_project_mcp": true}
+        })
+        .to_string()
+        .into(),
+    ))
+    .await?;
+    let mut waiters =
+        tokio::time::timeout(Duration::from_secs(3), accept_pipe_waiters(&monitor)).await??;
+    let mut handle = Some(harness.handle);
+    let cleanup = async {
+        let expected_hint = if stop == ProbeStop::StartupFailure {
+            waiters[0].1.get_mut().write_all(b"!").await?;
+            "fixture startup failed"
+        } else {
+            "timed out"
         };
-        let budget = if stop == ProbeStop::Deadline { 8 } else { 3 };
-        tokio::time::timeout(Duration::from_secs(budget), cleanup)
-            .await
-            .map_err(|_| anyhow::anyhow!("{stop:?}: caller or process cleanup timed out"))??;
-        // Check the process table separately from the socket cleanup deadline.
-        // On Windows this includes starting a PowerShell process.
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            assert_pipe_waiters_exited(&waiters),
-        )
+        match stop {
+            ProbeStop::Disconnect => {
+                // A ping and a second pipelined request arrive while the probe
+                // runs. Neither may hide the following disconnect from the
+                // server's read loop.
+                ws.send(Message::Ping(b"probe-prefetch".to_vec().into()))
+                    .await?;
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0", "id": 3, "method": METHOD_DAEMON_STATUS
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await?;
+                ws.send(Message::Close(None)).await?;
+            }
+            ProbeStop::Shutdown => handle.take().context("server handle")?.shutdown().await,
+            ProbeStop::Deadline | ProbeStop::StartupFailure => loop {
+                let message = ws
+                    .next()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("no deadline response"))??;
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let response: Value = serde_json::from_str(&text)?;
+                if response["id"] == 2 {
+                    assert!(
+                        response["result"]["rows"]
+                            .as_array()
+                            .context("Effective config rows")?
+                            .iter()
+                            .any(|row| row["name"] == "pipe-wait"
+                                && row["tokens"]["hint"]
+                                    .as_str()
+                                    .is_some_and(|hint| hint.contains(expected_hint))),
+                        "{response}"
+                    );
+                    break;
+                }
+            },
+        }
+        if matches!(stop, ProbeStop::Disconnect | ProbeStop::Shutdown) {
+            check_probe_disconnect(&mut ws, stop).await?;
+        }
+        for (label, (pid, stream)) in ["parent", "child"].into_iter().zip(&mut waiters) {
+            let closed = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut [0]))
+                .await
+                .with_context(|| {
+                    format!("{stop:?}: readiness socket stayed open for {label} {pid}")
+                })?;
+            match closed {
+                Ok(count) => assert_eq!(count, 0, "waiter readiness socket must close"),
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    let budget = if stop == ProbeStop::Deadline { 8 } else { 3 };
+    tokio::time::timeout(Duration::from_secs(budget), cleanup)
         .await
-        .with_context(|| format!("{stop:?}: process exit check timed out"))??;
-        if let Some(handle) = handle {
-            handle.shutdown().await;
+        .map_err(|_| anyhow::anyhow!("{stop:?}: caller or process cleanup timed out"))??;
+    // Check the process table separately from the socket cleanup deadline.
+    // On Windows this includes starting a PowerShell process.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        assert_pipe_waiters_exited(&waiters),
+    )
+    .await
+    .with_context(|| format!("{stop:?}: process exit check timed out"))??;
+    if let Some(handle) = handle {
+        handle.shutdown().await;
+    }
+    Ok(())
+}
+
+async fn wait_for_sync_helper(ws: &mut WsClient, git_dir: &std::path::Path) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if git_dir.join("helper-started").exists() {
+                    break Ok::<(), anyhow::Error>(());
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    frame = ws.next() => {
+                        match frame.context("socket closed before helper startup")?? {
+                            Message::Text(text) => {
+                                let response: Value = serde_json::from_str(&text)?;
+                                anyhow::ensure!(response["id"] != 2, "sync finished before helper startup: {response}");
+                            }
+                            Message::Close(_) => anyhow::bail!("socket closed before helper startup"),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .context("pre-commit helper did not start")??;
+    Ok(())
+}
+
+async fn wait_for_sync_unlock(lock: &std::fs::File) -> anyhow::Result<()> {
+    use std::fs;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break Ok::<(), std::io::Error>(()),
+                Err(fs::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(fs::TryLockError::Error(err)) => break Err(err),
+            }
+        }
+    })
+    .await
+    .context("sync failed to release its Machine-local lock")??;
+    Ok(())
+}
+
+async fn check_probe_disconnect(ws: &mut WsClient, stop: ProbeStop) -> anyhow::Result<()> {
+    let drained = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match ws.next().await {
+                None | Some(Ok(Message::Close(_))) => break Ok(()),
+                Some(Ok(Message::Pong(_))) if stop == ProbeStop::Disconnect => {}
+                Some(Ok(message)) => {
+                    break Err(anyhow::anyhow!(
+                        "{stop:?}: expected connection close before {message:?}"
+                    ));
+                }
+                Some(Err(err)) => {
+                    break Err(anyhow::anyhow!("{stop:?}: read error: {err}"));
+                }
+            }
+        }
+    })
+    .await;
+    match drained {
+        Ok(result) => result?,
+        Err(_) => {
+            return Err(anyhow::anyhow!(
+                "{stop:?}: server did not close the connection after the prefetched frame"
+            ));
         }
     }
     Ok(())
@@ -2316,6 +2341,10 @@ async fn config_import_file_reports_real_mcp_renames_and_removals() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Linear guard-matrix test covering path validation, symlink confinement, and size caps"
+)]
 async fn store_path_guards_symlink_confinement_and_size_caps() {
     let harness = TestHarness::start().await.expect("start harness");
     let mut ws = harness.connect().await.expect("connect ws");
@@ -3636,6 +3665,10 @@ async fn config_adopt_into_source_round_trips_a_role_selected_root_rule() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Linear drift and lossless-adopt scenario over one fixture store"
+)]
 async fn config_drift_and_adopt_are_lossless_and_guarded() {
     let harness = TestHarness::start().await.expect("start harness");
     let mut ws = harness.connect().await.expect("connect ws");
@@ -4276,14 +4309,14 @@ async fn config_adopt_reports_partial_and_whole_secret_skips() {
                 case.name
             );
         } else {
+            let warning_count = if case.decision == AuditDecision::OmitBlock {
+                "warning_count=1"
+            } else {
+                "warning_count=0"
+            };
             assert!(
                 logs.lines().any(|line| {
-                    line.contains("processed Adopt")
-                        && line.contains(if case.decision == AuditDecision::OmitBlock {
-                            "warning_count=1"
-                        } else {
-                            "warning_count=0"
-                        })
+                    line.contains("processed Adopt") && line.contains(warning_count)
                 }),
                 "{}",
                 case.name

@@ -1037,7 +1037,7 @@ fn orchestration_caller_uses_constant_time_comparison() -> anyhow::Result<()> {
 const MCP_LITERAL_KEYS: [&str; 2] = [r#""mcpServers""#, r#""mcp_servers""#];
 // Permanent exception: the ACP protocol request field itself, matched by exact
 // occurrence count so moved lines stay allowed but new uses do not.
-const ACP_MCP_LITERAL_ALLOW: (&str, usize) = ("zaino-daemon/src/session/acp.rs", 2);
+const ACP_MCP_LITERAL_ALLOW: (&str, usize) = ("zaino-daemon/src/session/acp/protocol.rs", 2);
 
 fn mcp_literal_hits(src: &str) -> Vec<(usize, &'static str)> {
     let mut hits = Vec::new();
@@ -1124,7 +1124,7 @@ fn shared_daemon_source_adds_no_native_mcp_key_literals() {
 
 #[test]
 fn mcp_literal_guard_catches_macro_literals_and_stale_allowlists() {
-    let permanent = ("zaino-daemon/src/session/acp.rs", 2);
+    let permanent = ("zaino-daemon/src/session/acp/protocol.rs", 2);
     let shrinking = &["zaino-daemon/src/drift.rs"];
     let synthetic = [
         ("zaino-daemon/src/new.rs", "let key = \"mcpServers\";\n"),
@@ -1133,7 +1133,7 @@ fn mcp_literal_guard_catches_macro_literals_and_stale_allowlists() {
             "let params = serde_json::json!({\"mcp_servers\": {}});\n",
         ),
         (
-            "zaino-daemon/src/session/acp.rs",
+            "zaino-daemon/src/session/acp/protocol.rs",
             "json!({\"mcpServers\": []});\njson!({\"mcpServers\": []});\n",
         ),
         ("zaino-daemon/src/drift.rs", "let key = \"mcpServers\";\n"),
@@ -1156,7 +1156,7 @@ fn mcp_literal_guard_catches_macro_literals_and_stale_allowlists() {
     let cleaned = [
         ("zaino-daemon/src/drift.rs", "let cleaned = 1;\n"),
         (
-            "zaino-daemon/src/session/acp.rs",
+            "zaino-daemon/src/session/acp/protocol.rs",
             "json!({\"mcpServers\": []});\njson!({\"mcpServers\": []});\n",
         ),
     ];
@@ -1169,7 +1169,7 @@ fn mcp_literal_guard_catches_macro_literals_and_stale_allowlists() {
     );
 
     let extra_acp = [(
-        "zaino-daemon/src/session/acp.rs",
+        "zaino-daemon/src/session/acp/protocol.rs",
         "json!({\"mcpServers\": []});\njson!({\"mcpServers\": []});\njson!({\"mcpServers\": []});\n",
     )];
     let shifted = mcp_literal_violations(&extra_acp, permanent, &[]);

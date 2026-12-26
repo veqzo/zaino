@@ -4,9 +4,10 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use zaino_config::{
-    ConditionContext, MarkdownDocument, MarkdownStore, SecretMap, load_store,
-    merge_conditional_body, parse_markdown_document, sha256_hex, splice_markdown_body,
+    ConditionContext, MarkdownDocument, MarkdownStore, SecretMap, merge_conditional_body,
+    parse_markdown_document, sha256_hex, splice_markdown_body,
 };
+use zaino_harness::load_store;
 use zaino_harness::{
     FilePermissions, GenerationContext, Harness, NativeTarget, NativeTargetKind, TargetPlatform,
     classify_native_path, plan_harness_generation,

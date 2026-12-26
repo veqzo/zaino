@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
-use zaino_config::{StoreSnapshot, estimate_tokens, load_store, sha256_hex};
+use zaino_config::{StoreSnapshot, estimate_tokens, sha256_hex};
+use zaino_harness::load_store;
 use zaino_harness::{
     FilePermissions, Harness, NativeTarget, NativeTargetKind, classify_native_path,
 };

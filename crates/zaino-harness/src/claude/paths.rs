@@ -5,24 +5,9 @@ use std::path::{Path, PathBuf};
 /// Environment variable overriding the native config directory.
 pub const ENV_NATIVE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 
-/// Resolved native filesystem paths for Claude Code.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaudePaths {
-    /// Claude Code config root (`$CLAUDE_CONFIG_DIR` or `~/.claude`).
-    pub root_dir: PathBuf,
-    /// Claude Code user JSON config (`$CLAUDE_CONFIG_DIR/.claude.json` or `~/.claude.json`).
-    pub mcp_config_path: PathBuf,
-}
+pub use crate::NativeOverridePaths as ClaudePaths;
 
 impl ClaudePaths {
-    /// Builds Claude Code paths from an explicit config root and user JSON path.
-    pub fn new(root_dir: impl Into<PathBuf>, mcp_config_path: impl Into<PathBuf>) -> Self {
-        Self {
-            root_dir: root_dir.into(),
-            mcp_config_path: mcp_config_path.into(),
-        }
-    }
-
     /// Builds default Claude Code paths relative to `home_dir`.
     pub fn from_home(home_dir: &Path) -> Self {
         Self {

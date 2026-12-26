@@ -33,24 +33,56 @@ pub fn read_bounded(reader: impl Read, max_bytes: u64) -> io::Result<Option<Vec<
     Ok((bytes.len() as u64 <= max_bytes).then_some(bytes))
 }
 
+/// Skill files emitted by one native adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NativeSkills {
+    /// Emit every routed Skill.
+    All,
+    /// Omit Skills that disable implicit invocation.
+    ImplicitOnly,
+}
+
+impl NativeSkills {
+    /// Returns whether a routed Skill has a native file.
+    pub fn includes(self, harness: &str, skill: &crate::SkillEntry) -> bool {
+        self == Self::All || skill.allows_implicit_invocation(harness)
+    }
+}
+
 /// Typed path wrapper for the Zaino plain-text Store (`~/.zaino`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct StoreRoot(PathBuf);
+pub struct StoreRoot {
+    path: PathBuf,
+    pub(crate) native_targets: Vec<(&'static str, NativeSkills)>,
+}
 
 impl StoreRoot {
-    /// Wraps a directory path as a [`StoreRoot`].
+    /// Creates a Store without native targets. Use [`Self::with_native_targets`] for generation.
     pub fn new(path: PathBuf) -> Self {
-        Self(path)
+        Self {
+            path,
+            native_targets: Vec::new(),
+        }
+    }
+
+    /// Enables native path collision checks for the supplied adapters.
+    #[must_use]
+    pub fn with_native_targets(
+        mut self,
+        targets: impl IntoIterator<Item = (&'static str, NativeSkills)>,
+    ) -> Self {
+        self.native_targets = targets.into_iter().collect();
+        self
     }
 
     /// Returns the Store root directory as a [`Path`] slice.
     pub fn as_path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 
     /// Unwraps the inner [`PathBuf`].
     pub fn into_path_buf(self) -> PathBuf {
-        self.0
+        self.path
     }
 }
 

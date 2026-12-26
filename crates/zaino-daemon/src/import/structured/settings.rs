@@ -10,7 +10,7 @@ use zaino_harness::{FilePermissions, Harness};
 
 use super::super::markdown::read_optional_utf8;
 use super::super::{ImportError, ImportReport, OverwriteMode, SecretPrompter, write_store_file};
-use super::hooks::import_embedded_hooks;
+use super::hooks::import_hooks;
 use super::parse_json_config;
 use super::secrets::{resolve_secret_string_map, resolve_string_list, sanitize_json_to_toml};
 
@@ -73,10 +73,13 @@ pub(super) fn import_settings_with_guards(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let parsed = parse_json_config(source_path, raw)?;
-    let Some(root_obj) = parsed.as_object() else {
-        return Ok(());
-    };
+    let parsed = harness
+        .parse_native_guards(raw)
+        .map_err(|source| ImportError::ParseJson {
+            path: source_path.to_path_buf(),
+            source,
+        })?;
+    let root_obj = parsed.settings();
 
     if let Some(perm_obj) = root_obj.get("permissions").and_then(Value::as_object) {
         import_permissions(
@@ -91,21 +94,19 @@ pub(super) fn import_settings_with_guards(
         )?;
     }
 
-    if let Some(hooks_obj) = root_obj.get("hooks").and_then(Value::as_object) {
-        import_embedded_hooks(
-            harness,
-            source_path,
-            hooks_obj,
-            store_root,
-            overwrite,
-            prompter,
-            report,
-        )?;
-    }
+    import_hooks(
+        harness,
+        source_path,
+        parsed.hooks(),
+        store_root,
+        overwrite,
+        prompter,
+        report,
+    )?;
 
     let secret_prefix = harness.as_str().to_ascii_uppercase();
     for (key, val) in root_obj {
-        if key == "permissions" || key == "hooks" {
+        if key == "permissions" {
             continue;
         }
         if key == "env" {

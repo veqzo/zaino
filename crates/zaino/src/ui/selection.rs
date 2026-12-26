@@ -4,11 +4,15 @@
 //! [`Part`]s in visual order, so copy also covers rows that are not drawn. A drawn
 //! text is a [`SelectableText`], which records its layout for hit testing.
 
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+};
 
 use gpui::{
-    App, Bounds, Element, ElementId, GlobalElementId, HighlightStyle, InspectorElementId, LayoutId,
-    Pixels, Point, SharedString, StyledText, TextLayout, TextRun, Window, point, px,
+    App, Bounds, Element, ElementId, EntityId, GlobalElementId, HighlightStyle, InspectorElementId,
+    LayoutId, Pixels, Point, SharedString, StyledText, TextLayout, TextRun, Window, point, px,
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -132,7 +136,11 @@ struct Drawn {
 
 /// The texts of the last painted frame.
 #[derive(Clone, Default)]
-pub(crate) struct Painted(Rc<RefCell<Vec<Drawn>>>);
+pub(crate) struct Painted {
+    drawn: Rc<RefCell<Vec<Drawn>>>,
+    hovered_link: Rc<RefCell<Option<(String, String)>>>,
+    view_id: Rc<Cell<Option<EntityId>>>,
+}
 
 /// The position under, or nearest to, a point.
 pub(crate) struct Hit {
@@ -144,7 +152,47 @@ pub(crate) struct Hit {
 
 impl Painted {
     pub(crate) fn clear(&self) {
-        self.0.borrow_mut().clear();
+        self.drawn.borrow_mut().clear();
+    }
+
+    pub(crate) fn set_view_id(&self, id: EntityId) {
+        self.view_id.set(Some(id));
+    }
+
+    pub(crate) fn view_id(&self) -> Option<EntityId> {
+        self.view_id.get()
+    }
+
+    pub(crate) fn hovered_link(&self, id: &str) -> Option<String> {
+        let hovered = self.hovered_link.borrow();
+        hovered
+            .as_ref()
+            .filter(|(owner, _)| owner == id)
+            .map(|(_, label)| label.clone())
+    }
+
+    pub(crate) fn set_hovered_link(&self, id: &str, next: Option<String>) -> bool {
+        let mut hovered = self.hovered_link.borrow_mut();
+        match next {
+            Some(label) => {
+                let same = hovered
+                    .as_ref()
+                    .is_some_and(|(owner, current)| owner == id && current == &label);
+                if same {
+                    return false;
+                }
+                *hovered = Some((id.to_owned(), label));
+                true
+            }
+            None => {
+                if hovered.as_ref().is_some_and(|(owner, _)| owner == id) {
+                    *hovered = None;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
     }
 
     pub(crate) fn hit(&self, at: Point<Pixels>) -> Option<Hit> {
@@ -157,7 +205,7 @@ impl Painted {
                 outside(bounds.left(), at.x, bounds.right()),
             )
         };
-        let drawn = self.0.borrow();
+        let drawn = self.drawn.borrow();
         let nearest = drawn.iter().min_by(|a, b| {
             let (a, b) = (distance(a.layout.bounds()), distance(b.layout.bounds()));
             a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
@@ -360,7 +408,7 @@ impl Element for SelectableText {
         if let Some(sink) = &self.layout_sink {
             *sink.borrow_mut() = Some(layout.clone());
         }
-        self.painted.0.borrow_mut().push(Drawn {
+        self.painted.drawn.borrow_mut().push(Drawn {
             row: self.row,
             part: self.part,
             skip: self.skip,

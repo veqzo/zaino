@@ -750,7 +750,7 @@ async fn burst_at_end_of_long_answer_has_bounded_layout(app: &mut TestAppContext
     fixture.record(
         1,
         SessionEventKind::AgentMessageChunk {
-            text: "completed paragraph\n".repeat(4096),
+            text: "completed paragraph\n\n".repeat(4096),
         },
     );
     fixture.open_session();

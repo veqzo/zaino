@@ -62,7 +62,11 @@ pub fn parse_file_ref(target: &str) -> Option<FileRef> {
 }
 
 fn is_unc_path(path: &str) -> bool {
-    path.starts_with("\\\\") || path.starts_with("//")
+    let mut chars = path.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('/' | '\\'), Some('/' | '\\'))
+    )
 }
 
 fn has_file_extension(path: &str) -> bool {

@@ -196,6 +196,73 @@ async fn drag_inside_paragraph_with_link_copies_text_without_opening_link(
     );
 }
 
+#[gpui::test]
+async fn gap_after_last_block_of_agent_message_is_fourteen(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+
+    fixture.emit(
+        1,
+        SessionEventKind::AgentMessageChunk {
+            text: "# Title\n\nBody paragraph.\n\n".into(),
+        },
+    );
+    fixture.emit(
+        2,
+        SessionEventKind::PromptSubmitted {
+            text: "follow-up".into(),
+            prompt_id: None,
+        },
+    );
+    let last_agent = fixture.wait("md-block-agent-1-1-1");
+    let next_user = fixture.wait("session-user-2");
+    let gap = f32::from(next_user.top() - last_agent.bottom());
+    assert!(
+        gap >= 14.0,
+        "expected >= 14px gap after last agent block, got {gap}"
+    );
+}
+
+#[gpui::test]
+async fn link_tooltip_shows_only_when_hovering_link_range(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+
+    fixture.emit(
+        1,
+        SessionEventKind::AgentMessageChunk {
+            text: "See [docs](https://example.com/full) here plain.\n\n".into(),
+        },
+    );
+    let block = fixture.wait("md-block-agent-1-0-0");
+    // Hover over the link word ("docs" near the start of the line).
+    fixture.view.simulate_mouse_move(
+        point(block.left() + px(38.), block.center().y),
+        None,
+        Modifiers::default(),
+    );
+    fixture.advance(800);
+    assert!(
+        fixture.view.drawn_bounds("markdown-link-tooltip").is_some(),
+        "tooltip should show while hovering the link"
+    );
+    // Hover over plain text at the end of the line ("plain.").
+    fixture.view.simulate_mouse_move(
+        point(block.right() - px(4.), block.center().y),
+        None,
+        Modifiers::default(),
+    );
+    fixture.advance(800);
+    assert!(
+        fixture.view.drawn_bounds("markdown-link-tooltip").is_none(),
+        "tooltip must not show while hovering non-link text"
+    );
+}
+
 #[test]
 fn file_link_resolution_respects_editor_rules_and_rejects_option_injection() {
     use crate::editor::Editor;

@@ -175,7 +175,7 @@ pub(super) fn render_inline(
                 InteractiveText::new(SharedString::from(format!("{id}-t{index}")), styled)
                     .tooltip(move |_, _, cx| {
                         let text = tip_url.clone();
-                        Some(cx.new(|_| LinkTooltip(text)).into())
+                        Some(cx.new(|_| LinkTooltip::Static(text)).into())
                     })
                     .on_click(std::iter::once(0..len).collect(), move |_, _, app| {
                         if is_allowed_web_url(&url) {
@@ -193,7 +193,7 @@ pub(super) fn render_inline(
                 InteractiveText::new(SharedString::from(format!("{id}-t{index}")), styled)
                     .tooltip(move |_, _, cx| {
                         let text = label.clone();
-                        Some(cx.new(|_| LinkTooltip(text)).into())
+                        Some(cx.new(|_| LinkTooltip::Static(text)).into())
                     })
                     .on_click(std::iter::once(0..len).collect(), move |_, window, app| {
                         if let Some(cb) = &on_file {
@@ -212,6 +212,34 @@ pub(super) fn render_inline(
 enum InlineLink {
     Web(String),
     File(FileRef),
+}
+
+impl InlineLink {
+    fn label(&self) -> String {
+        match self {
+            Self::Web(url) => url.clone(),
+            Self::File(file_ref) => match file_ref.line {
+                Some(line) => format!("{}:{line}", file_ref.path),
+                None => file_ref.path.clone(),
+            },
+        }
+    }
+}
+
+fn link_at<'a>(
+    layout: &TextLayout,
+    links: &'a [(Range<usize>, InlineLink)],
+    position: gpui::Point<gpui::Pixels>,
+) -> Option<&'a InlineLink> {
+    let offset = layout.index_for_position(position).ok()?;
+    links
+        .iter()
+        .find(|(range, _)| range.contains(&offset))
+        .map(|(_, target)| target)
+}
+
+struct LinkHoverState {
+    layout: Rc<RefCell<Option<TextLayout>>>,
 }
 
 #[expect(
@@ -296,7 +324,9 @@ fn render_selectable_inline(
         }
     }
 
-    let layout_sink = (!links.is_empty()).then(|| Rc::new(RefCell::new(None::<TextLayout>)));
+    let hover_state = (!links.is_empty()).then(|| LinkHoverState {
+        layout: Rc::new(RefCell::new(None::<TextLayout>)),
+    });
     let mut selectable = SelectableText::with_runs(
         selection.row,
         part,
@@ -305,8 +335,8 @@ fn render_selectable_inline(
         selection.selection,
         selection.painted.clone(),
     );
-    if let Some(sink) = &layout_sink {
-        selectable = selectable.with_layout_sink(sink.clone());
+    if let Some(state) = &hover_state {
+        selectable = selectable.with_layout_sink(state.layout.clone());
     }
 
     let wrapper = div()
@@ -316,13 +346,71 @@ fn render_selectable_inline(
         .line_height(relative(line_height))
         .text_color(color);
 
-    if let Some(sink) = layout_sink {
+    if let Some(state) = hover_state {
         let on_file = actions.on_file_link.clone();
         let can_open = actions.can_open_link.clone();
-        let click_id = SharedString::from(format!("{id}-sel-links"));
+        let hover_id = format!("{id}-sel-links");
+        let click_id = SharedString::from(hover_id.clone());
+        let links = Rc::new(links);
+        let move_links = Rc::clone(&links);
+        let move_layout = Rc::clone(&state.layout);
+        let move_painted = selection.painted.clone();
+        let move_id = hover_id.clone();
+        let leave_painted = selection.painted.clone();
+        let leave_id = hover_id.clone();
+        let tip_painted = selection.painted.clone();
+        let tip_id = hover_id.clone();
+        let overlay_painted = selection.painted.clone();
+        let overlay_id = hover_id;
+        let click_layout = Rc::clone(&state.layout);
         wrapper
             .id(click_id)
+            .relative()
             .child(selectable)
+            .child(
+                gpui::canvas(
+                    {
+                        let painted = overlay_painted.clone();
+                        move |bounds, window, _| {
+                            painted.set_view_id(window.current_view());
+                            window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)
+                        }
+                    },
+                    move |_, hitbox, window, _| {
+                        if overlay_painted.hovered_link(&overlay_id).is_some() {
+                            window.set_cursor_style(gpui::CursorStyle::PointingHand, &hitbox);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+            .on_mouse_move(move |event, _, cx| {
+                let next = move_layout
+                    .borrow()
+                    .as_ref()
+                    .and_then(|layout| link_at(layout, &move_links, event.position))
+                    .map(InlineLink::label);
+                if move_painted.set_hovered_link(&move_id, next)
+                    && let Some(view) = move_painted.view_id()
+                {
+                    cx.notify(view);
+                }
+            })
+            .on_hover(move |hovered, _, cx| {
+                if !hovered
+                    && leave_painted.set_hovered_link(&leave_id, None)
+                    && let Some(view) = leave_painted.view_id()
+                {
+                    cx.notify(view);
+                }
+            })
+            .tooltip(move |_, cx| {
+                let painted = tip_painted.clone();
+                let id = tip_id.clone();
+                cx.new(|_| LinkTooltip::Live { painted, id }).into()
+            })
             .on_click(move |event, window, cx| {
                 if let Some(allow) = &can_open
                     && !allow(event, cx)
@@ -332,27 +420,22 @@ fn render_selectable_inline(
                 let ClickEvent::Mouse(mouse) = event else {
                     return;
                 };
-                let Some(layout) = sink.borrow().clone() else {
+                let Some(layout) = click_layout.borrow().clone() else {
                     return;
                 };
-                let Ok(offset) = layout.index_for_position(mouse.up.position) else {
+                let Some(target) = link_at(&layout, &links, mouse.up.position) else {
                     return;
                 };
-                for (range, target) in &links {
-                    if range.contains(&offset) {
-                        match target {
-                            InlineLink::Web(url) if is_allowed_web_url(url) => {
-                                cx.open_url(url);
-                            }
-                            InlineLink::File(file_ref) => {
-                                if let Some(cb) = &on_file {
-                                    cb(file_ref.clone(), window, cx);
-                                }
-                            }
-                            InlineLink::Web(_) => {}
-                        }
-                        break;
+                match target {
+                    InlineLink::Web(url) if is_allowed_web_url(url) => {
+                        cx.open_url(url);
                     }
+                    InlineLink::File(file_ref) => {
+                        if let Some(cb) = &on_file {
+                            cb(file_ref.clone(), window, cx);
+                        }
+                    }
+                    InlineLink::Web(_) => {}
                 }
             })
             .into_any_element()
@@ -361,11 +444,25 @@ fn render_selectable_inline(
     }
 }
 
-struct LinkTooltip(String);
+enum LinkTooltip {
+    Static(String),
+    Live {
+        painted: crate::ui::selection::Painted,
+        id: String,
+    },
+}
 
 impl gpui::Render for LinkTooltip {
     fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        let label = match self {
+            Self::Static(label) => Some(label.clone()),
+            Self::Live { painted, id } => painted.hovered_link(id),
+        };
+        let Some(label) = label else {
+            return div();
+        };
         div()
+            .debug_selector(|| "markdown-link-tooltip".into())
             .px(unit(8.0))
             .py(unit(4.0))
             .rounded(unit(6.0))
@@ -374,7 +471,7 @@ impl gpui::Render for LinkTooltip {
             .border_color(colors::BORDER_POPOVER.to_hsla())
             .text_size(unit(11.0))
             .text_color(colors::TEXT_BODY.to_hsla())
-            .child(self.0.clone())
+            .child(label)
     }
 }
 

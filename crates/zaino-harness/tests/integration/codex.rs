@@ -11,16 +11,16 @@ use zaino_harness::{
     plan_harness_generation, plan_harness_generation_with_command_filter,
 };
 
-fn build_fixture_store(root: &Path) -> StoreSnapshot {
+fn build_fixture_store(root: &Path) -> Result<StoreSnapshot, Box<dyn std::error::Error>> {
     let store_root = Harness::store_root(root.to_path_buf());
-    load_store(&store_root).expect("load fixture store")
+    Ok(load_store(&store_root)?)
 }
 
-fn write_file(path: &Path, content: &str) {
+fn write_file(path: &Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
+        fs::create_dir_all(parent)?;
     }
-    fs::write(path, content).expect("write fixture file");
+    fs::write(path, content)
 }
 
 fn make_ctx<'a>(
@@ -65,56 +65,64 @@ fn codex_session_and_usage_slots_report_unsupported() {
 }
 
 #[test]
-fn codex_never_writes_role_entries_to_shared_files_and_warns_on_agents_override() {
+fn codex_never_writes_role_entries_to_shared_files_and_warns_on_agents_override()
+-> Result<(), Box<dyn std::error::Error>> {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("home");
     let store_dir = tmp.path().join("store");
     let codex_home = home.join(".codex");
-    write_file(&codex_home.join("AGENTS.override.md"), "user override\n");
+    write_file(&codex_home.join("AGENTS.override.md"), "user override\n")?;
 
     write_file(
         &store_dir.join("rules/shared.md"),
         "---\nroot: true\n---\nShared rule.\n",
-    );
+    )?;
     write_file(
         &store_dir.join("rules/role-only.md"),
         "---\nroot: true\nroles:\n  - reviewer\n---\nSecret role rule.\n",
-    );
+    )?;
     write_file(
         &store_dir.join("skills/shared-skill/SKILL.md"),
         "---\nname: shared-skill\n---\nShared skill body.\n",
-    );
+    )?;
     write_file(
         &store_dir.join("skills/role-skill/SKILL.md"),
         "---\nname: role-skill\nroles:\n  - reviewer\n---\nRole skill body.\n",
-    );
+    )?;
     write_file(
         &store_dir.join("mcp/shared-mcp.toml"),
         "transport = \"stdio\"\ncommand = \"npx\"\nargs = [\"shared-server\"]\n",
-    );
+    )?;
     write_file(
         &store_dir.join("mcp/role-mcp.toml"),
         "roles = [\"reviewer\"]\ntransport = \"stdio\"\ncommand = \"npx\"\nargs = [\"role-server\"]\n",
-    );
+    )?;
     write_file(
         &store_dir.join("hooks/role-hook.toml"),
         "roles = [\"reviewer\"]\nevent = \"PreToolUse\"\ncommand = \"echo role\"\n",
-    );
+    )?;
     write_file(
         &store_dir.join("roles/reviewer.toml"),
         "name = \"Reviewer\"\npolicy = \"role-policy\"\ninstructions = \"Role instructions.\"\n",
-    );
+    )?;
     write_file(
         &store_dir.join("policies/role-policy.toml"),
         "name = \"Role Policy\"\nmode = \"default\"\ndeny = [\"Bash(rm -rf)\"]\n",
-    );
+    )?;
 
     let store_root = Harness::store_root(store_dir);
     let store = load_store(&store_root).expect("load store");
     let machine = MachineName::new("test-machine").expect("machine");
     let native_paths = NativeOverridePaths::new(home.join(".claude"), home.join(".claude.json"));
     let secrets = SecretMap::new();
-    let mut ctx = make_ctx(&store, &store_root, &machine, &home, &native_paths, &secrets);
+    let mut ctx = make_ctx(
+        &store,
+        &store_root,
+        &machine,
+        &home,
+        &native_paths,
+        &secrets,
+    );
     ctx.role = store.structured.resolve_role("reviewer");
 
     let plan = plan_harness_generation(Harness::Codex, &ctx).expect("plan codex");
@@ -180,10 +188,12 @@ fn codex_never_writes_role_entries_to_shared_files_and_warns_on_agents_override(
     assert!(servers.contains_key("shared-mcp"));
     assert!(!servers.contains_key("role-mcp"));
     assert!(!patch.sections.contains_key("hooks"));
+    Ok(())
 }
 
 #[test]
-fn codex_rules_escape_starlark_refuse_unexpressible_guards_and_protect_secrets() {
+fn codex_rules_escape_starlark_refuse_unexpressible_guards_and_protect_secrets()
+-> Result<(), Box<dyn std::error::Error>> {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("home");
     let store_dir = tmp.path().join("store");
@@ -192,7 +202,7 @@ fn codex_rules_escape_starlark_refuse_unexpressible_guards_and_protect_secrets()
     write_file(
         &store_dir.join("settings.toml"),
         "default_policy = \"strict\"\n",
-    );
+    )?;
     write_file(
         &store_dir.join("policies/strict.toml"),
         r#"name = "Strict"
@@ -207,15 +217,22 @@ deny = [
 ask = ["Bash(npm publish)"]
 allow = ["Bash(git status:*)"]
 "#,
-    );
+    )?;
 
-    let store = build_fixture_store(&store_dir);
+    let store = build_fixture_store(&store_dir)?;
     let store_root = Harness::store_root(store_dir);
     let machine = MachineName::new("test-machine").expect("machine");
     let native_paths = NativeOverridePaths::new(home.join(".claude"), home.join(".claude.json"));
     let mut secrets = SecretMap::new();
     secrets.insert_env("SYNTH_TOKEN".into(), "a\\b\"c\"\"\"e".into());
-    let ctx = make_ctx(&store, &store_root, &machine, &home, &native_paths, &secrets);
+    let ctx = make_ctx(
+        &store,
+        &store_root,
+        &machine,
+        &home,
+        &native_paths,
+        &secrets,
+    );
 
     let plan = plan_harness_generation(Harness::Codex, &ctx).expect("plan codex");
     let rules = plan
@@ -226,7 +243,9 @@ allow = ["Bash(git status:*)"]
     assert_eq!(rules.permissions, FilePermissions::UserOnly);
 
     let text = String::from_utf8(rules.contents.clone()).expect("utf8");
-    assert!(text.contains(r#"prefix_rule(pattern=["git", "push", "--force"], decision="forbidden")"#));
+    assert!(
+        text.contains(r#"prefix_rule(pattern=["git", "push", "--force"], decision="forbidden")"#)
+    );
     assert!(text.contains(r#"prefix_rule(pattern=["npm", "publish"], decision="prompt")"#));
     assert!(text.contains(r#"prefix_rule(pattern=["git", "status"], decision="allow")"#));
     // Verify quotes, backslashes, and triple quotes are escaped safely.
@@ -243,10 +262,12 @@ allow = ["Bash(git status:*)"]
         })
         .collect();
     assert_eq!(refused.len(), 3, "unexpected refused rules: {refused:?}");
+    Ok(())
 }
 
 #[test]
-fn codex_gates_unapproved_commands_and_unknown_settings_and_handles_toml_scan() {
+fn codex_gates_unapproved_commands_and_unknown_settings_and_handles_toml_scan()
+-> Result<(), Box<dyn std::error::Error>> {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("home");
     let store_dir = tmp.path().join("store");
@@ -254,22 +275,29 @@ fn codex_gates_unapproved_commands_and_unknown_settings_and_handles_toml_scan() 
     write_file(
         &store_dir.join("settings.toml"),
         "[codex]\nnotify = [\"say\", \"done\"]\nunknown_custom_key = \"val\"\n",
-    );
+    )?;
     write_file(
         &store_dir.join("mcp/srv.toml"),
         "transport = \"stdio\"\ncommand = \"npx\"\nargs = [\"srv\"]\n",
-    );
+    )?;
     write_file(
         &store_dir.join("hooks/pre.toml"),
         "event = \"PreToolUse\"\ntool = \"shell\"\ncommand = \"echo hi\"\n",
-    );
+    )?;
 
-    let store = build_fixture_store(&store_dir);
+    let store = build_fixture_store(&store_dir)?;
     let store_root = Harness::store_root(store_dir);
     let machine = MachineName::new("test-machine").expect("machine");
     let native_paths = NativeOverridePaths::new(home.join(".claude"), home.join(".claude.json"));
     let secrets = SecretMap::new();
-    let ctx = make_ctx(&store, &store_root, &machine, &home, &native_paths, &secrets);
+    let ctx = make_ctx(
+        &store,
+        &store_root,
+        &machine,
+        &home,
+        &native_paths,
+        &secrets,
+    );
 
     let mut seen = Vec::new();
     let plan = plan_harness_generation_with_command_filter(Harness::Codex, &ctx, &mut |cmd| {
@@ -314,6 +342,7 @@ fn codex_gates_unapproved_commands_and_unknown_settings_and_handles_toml_scan() 
         )
         .expect("blank config.toml");
     assert_eq!(visited, 0);
+    Ok(())
 }
 
 #[test]
@@ -342,7 +371,11 @@ fn codex_config_toml_partial_ownership_preserves_foreign_bytes_escapes_and_handl
     let merged = apply_json_patch(Some(existing), &patch, None, &BTreeSet::new()).expect("merge");
     assert_eq!(merged.permissions, FilePermissions::UserOnly);
     let text = String::from_utf8(merged.bytes.clone()).expect("utf8");
-    assert!(text.starts_with("# unix comment\nforeign_a = 1\n# windows comment\r\nforeign_b = 'keep'\r\n"));
+    assert!(
+        text.starts_with(
+            "# unix comment\nforeign_a = 1\n# windows comment\r\nforeign_b = 'keep'\r\n"
+        )
+    );
 
     // Parse back and verify escaping round-trips identically.
     let parsed = parse_toml_as_json_object(&merged.bytes).expect("parse merged");
@@ -361,7 +394,10 @@ fn codex_config_toml_partial_ownership_preserves_foreign_bytes_escapes_and_handl
     )
     .expect("clean drifted");
     assert!(clean.drifted_keys.contains(&"mcp_servers".to_owned()));
-    assert!(clean.updated_bytes.is_some(), "clean non-drifted key removed");
+    assert!(
+        clean.updated_bytes.is_some(),
+        "clean non-drifted key removed"
+    );
     let after_clean = String::from_utf8(clean.updated_bytes.expect("bytes")).expect("utf8");
     assert!(!after_clean.contains("developer_instructions"));
     assert!(after_clean.contains("other"));

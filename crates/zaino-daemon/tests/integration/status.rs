@@ -1862,7 +1862,7 @@ fn native_mcp_pipeline_for_each_harness() -> anyhow::Result<()> {
             }
             Harness::Agy => r#"{"mcpServers":{"fixture":{"command":"fixture-runner"}}}"#,
             Harness::Codex => {
-                "[mcp_servers.fixture]\ncommand = \"fixture-runner\"\nforeign = true\n"
+                "foreign = true\n[mcp_servers.fixture]\ncommand = \"fixture-runner\"\n"
             }
         };
         fs::write(&native, fixture)?;

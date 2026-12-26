@@ -1,4 +1,4 @@
-//! Pure native Agent config planning for OpenAI Codex (`CODEX_HOME` or `~/.codex`).
+//! Pure native Agent config planning for `OpenAI` Codex (`CODEX_HOME` or `~/.codex`).
 
 mod config;
 mod rules;
@@ -49,7 +49,8 @@ fn rules_path(home_dir: &Path) -> PathBuf {
 
 /// Returns whether a Store entry belongs in the shared `~/.codex` files (no Role restriction).
 pub(super) fn is_shared_routing(ctx: &GenerationContext<'_>, routing: &RoutingFilter) -> bool {
-    routing.roles.is_none() && routing.matches_default_generate(Harness::Codex.as_str(), ctx.machine)
+    routing.roles.is_none()
+        && routing.matches_default_generate(Harness::Codex.as_str(), ctx.machine)
 }
 
 fn plan(
@@ -106,7 +107,10 @@ fn classify(home_dir: &Path, _: &crate::NativeOverridePaths, path: &Path) -> Pat
 
 fn scan_files(home_dir: &Path, _: &crate::NativeOverridePaths) -> Vec<PathBuf> {
     let root = root_dir(home_dir);
-    vec![root.join(ROOT_INSTRUCTION_NAME), root.join(CONFIG_FILE_NAME)]
+    vec![
+        root.join(ROOT_INSTRUCTION_NAME),
+        root.join(CONFIG_FILE_NAME),
+    ]
 }
 
 fn scan_dirs(home_dir: &Path, _: &crate::NativeOverridePaths) -> Vec<PathBuf> {

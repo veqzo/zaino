@@ -23,7 +23,7 @@ pub enum Harness {
     Claude,
     /// Antigravity (`agy`) CLI.
     Agy,
-    /// OpenAI Codex CLI.
+    /// `OpenAI` Codex CLI.
     Codex,
 }
 

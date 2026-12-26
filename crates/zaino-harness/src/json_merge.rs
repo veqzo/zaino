@@ -441,7 +441,9 @@ pub fn apply_json_patch(
         let mut updates = BTreeMap::new();
         for (key, val) in &state.resolved_sections {
             let unchanged = match existing_root.get(key) {
-                Some(prev) => hash_value(&patch.target_path, prev)? == hash_value(&patch.target_path, val)?,
+                Some(prev) => {
+                    hash_value(&patch.target_path, prev)? == hash_value(&patch.target_path, val)?
+                }
                 None => false,
             };
             if !unchanged {

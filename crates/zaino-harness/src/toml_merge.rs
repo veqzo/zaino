@@ -19,7 +19,9 @@ pub fn parse_toml_as_json_object(bytes: &[u8]) -> Result<Map<String, Value>, Str
     if text.trim().is_empty() {
         return Ok(Map::new());
     }
-    let doc: DocumentMut = text.parse().map_err(|err: toml_edit::TomlError| err.to_string())?;
+    let doc: DocumentMut = text
+        .parse()
+        .map_err(|err: toml_edit::TomlError| err.to_string())?;
     toml_table_to_json(doc.as_table())
 }
 

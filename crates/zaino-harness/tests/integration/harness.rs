@@ -4,7 +4,10 @@ use zaino_harness::Harness;
 
 #[test]
 fn harness_identifiers_and_serde_round_trip() {
-    assert_eq!(Harness::ALL, [Harness::Claude, Harness::Agy, Harness::Codex]);
+    assert_eq!(
+        Harness::ALL,
+        [Harness::Claude, Harness::Agy, Harness::Codex]
+    );
     assert_eq!(Harness::Claude.as_str(), "claude");
     assert_eq!(Harness::Claude.display_name(), "Claude Code");
     assert_eq!(Harness::Agy.as_str(), "agy");

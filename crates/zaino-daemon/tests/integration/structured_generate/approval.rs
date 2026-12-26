@@ -1278,10 +1278,17 @@ fn blank_native_files_and_null_servers_allow_generate() -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("missing native directory"))?,
             )?;
         }
-        for content in ["", " \t\r\n", r#"{"mcpServers":null}"#] {
+        let samples: &[&str] = if zaino_harness::is_toml_path(&layout.mcp_config) {
+            &["", " \t\r\n", "# comment only\n"]
+        } else {
+            &["", " \t\r\n", r#"{"mcpServers":null}"#]
+        };
+        for &content in samples {
             fs::write(&layout.mcp_config, content)?;
             let blank = if content.is_empty() { "" } else { " \t\r\n" };
-            fs::write(&guards, blank)?;
+            if guards != layout.mcp_config {
+                fs::write(&guards, blank)?;
+            }
             let output = daemon_cmd(&tmp)
                 .env(ENV_MACHINE, "office")
                 .arg("generate")
@@ -1292,7 +1299,9 @@ fn blank_native_files_and_null_servers_allow_generate() -> anyhow::Result<()> {
                 stderr_text(&output)
             );
             assert_eq!(fs::read_to_string(&layout.mcp_config)?, content);
-            assert_eq!(fs::read_to_string(&guards)?, blank);
+            if guards != layout.mcp_config {
+                assert_eq!(fs::read_to_string(&guards)?, blank);
+            }
         }
     }
     Ok(())

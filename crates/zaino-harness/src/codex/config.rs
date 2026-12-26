@@ -134,7 +134,12 @@ fn plan_mcp_section(
             continue;
         }
 
-        match expand_mcp_entry(server, ctx.secrets, ExpansionMode::Substitute, Harness::Codex) {
+        match expand_mcp_entry(
+            server,
+            ctx.secrets,
+            ExpansionMode::Substitute,
+            Harness::Codex,
+        ) {
             Ok((expanded, sub)) => {
                 if !allow(PlannedCommand {
                     harness: Harness::Codex,
@@ -174,19 +179,15 @@ fn plan_mcp_section(
 
 use zaino_config::McpServerConfig;
 
-fn codex_hook_event_name(event: HookEvent) -> Option<&'static str> {
+fn codex_hook_event_name(event: HookEvent) -> &'static str {
     match event {
-        HookEvent::SessionStart => Some("SessionStart"),
-        HookEvent::PreToolUse => Some("PreToolUse"),
-        HookEvent::PostToolUse => Some("PostToolUse"),
-        HookEvent::SessionEnd => Some("Stop"),
+        HookEvent::SessionStart => "SessionStart",
+        HookEvent::PreToolUse => "PreToolUse",
+        HookEvent::PostToolUse => "PostToolUse",
+        HookEvent::SessionEnd => "Stop",
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shares builder state across config.toml sections"
-)]
 fn plan_hooks_section(
     ctx: &GenerationContext<'_>,
     sections: &mut BTreeMap<String, Value>,
@@ -210,21 +211,17 @@ fn plan_hooks_section(
                 });
             continue;
         }
-        let Some(event_name) = codex_hook_event_name(hook.event) else {
-            plan.warnings.push(GenerationWarning::UnsupportedHookEvent {
-                harness: Harness::Codex,
-                store_path: hook.store_path.clone(),
-                hook_name: hook.name.clone(),
-                event: format!("{:?}", hook.event),
-            });
-            continue;
-        };
+        let event_name = codex_hook_event_name(hook.event);
 
         let mut missing = Vec::new();
         let mut hook_sub = false;
-        let Some(matcher) =
-            translate_codex_matcher(hook.event, hook.matcher.as_ref(), ctx.secrets, &mut missing, &mut hook_sub)
-        else {
+        let Some(matcher) = translate_codex_matcher(
+            hook.event,
+            hook.matcher.as_ref(),
+            ctx.secrets,
+            &mut missing,
+            &mut hook_sub,
+        ) else {
             if hook
                 .routing
                 .explicitly_includes_harness(Harness::Codex.as_str())
@@ -259,7 +256,8 @@ fn plan_hooks_section(
         } else {
             Some(matcher.as_str())
         };
-        let template_handler = codex_hook_handler(expanded_res.template, ctx.platform, hook.timeout);
+        let template_handler =
+            codex_hook_handler(expanded_res.template, ctx.platform, hook.timeout);
         if !allow(PlannedCommand {
             harness: Harness::Codex,
             store_path: &hook.store_path,
@@ -319,10 +317,9 @@ fn translate_codex_matcher(
     match matcher {
         None => Some(String::new()),
         Some(HookMatcher::Tool(tool)) => hook_matcher(*tool).map(str::to_owned),
-        Some(HookMatcher::Raw(raw)) => Some(
-            expand_raw_matcher(raw, secrets, missing, substituted)
-                .unwrap_or_default(),
-        ),
+        Some(HookMatcher::Raw(raw)) => {
+            Some(expand_raw_matcher(raw, secrets, missing, substituted).unwrap_or_default())
+        }
     }
 }
 

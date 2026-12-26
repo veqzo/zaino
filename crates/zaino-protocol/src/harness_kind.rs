@@ -8,7 +8,7 @@ pub enum HarnessKind {
     Claude,
     /// Antigravity (`agy`).
     Agy,
-    /// OpenAI Codex CLI.
+    /// `OpenAI` Codex CLI.
     Codex,
 }
 

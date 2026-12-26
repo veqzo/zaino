@@ -28,12 +28,7 @@ pub(super) fn plan_agents_md(
             continue;
         }
         // Only root rules and always-on rules (no `paths` glob) belong in AGENTS.md.
-        if !rule.is_root
-            && rule
-                .paths
-                .as_deref()
-                .is_some_and(|paths| !paths.is_empty())
-        {
+        if !rule.is_root && rule.paths.as_deref().is_some_and(|paths| !paths.is_empty()) {
             continue;
         }
         let evaluated = evaluate_body(&rule.store_path, &rule.doc.body, cond_ctx)?;
@@ -50,11 +45,12 @@ pub(super) fn plan_agents_md(
     }
 
     if root.join(ROOT_OVERRIDE_NAME).exists() {
-        plan.warnings.push(GenerationWarning::InstructionsOverridden {
-            harness: Harness::Codex,
-            ignored_file: ROOT_INSTRUCTION_NAME,
-            override_file: ROOT_OVERRIDE_NAME,
-        });
+        plan.warnings
+            .push(GenerationWarning::InstructionsOverridden {
+                harness: Harness::Codex,
+                ignored_file: ROOT_INSTRUCTION_NAME,
+                override_file: ROOT_OVERRIDE_NAME,
+            });
     }
 
     let mut rendered = chunks.join("\n\n");
@@ -125,12 +121,13 @@ pub(super) fn plan_zaino_rules(
             match translate_policy_rule(&expanded) {
                 Ok(pattern) => lines.push(format_prefix_rule(&pattern, decision)),
                 Err(reason) => {
-                    plan.warnings.push(GenerationWarning::UnsupportedPolicyRule {
-                        harness: Harness::Codex,
-                        store_path: store_path.clone(),
-                        rule: raw_rule.clone(),
-                        reason: reason.to_owned(),
-                    });
+                    plan.warnings
+                        .push(GenerationWarning::UnsupportedPolicyRule {
+                            harness: Harness::Codex,
+                            store_path: store_path.clone(),
+                            rule: raw_rule.clone(),
+                            reason: reason.to_owned(),
+                        });
                 }
             }
         }
@@ -185,7 +182,10 @@ pub(super) fn plan_zaino_rules(
 
 /// Formats one Starlark `prefix_rule(...)` statement with safely escaped string literals.
 pub(super) fn format_prefix_rule(pattern: &[String], decision: &str) -> String {
-    let items: Vec<String> = pattern.iter().map(|tok| escape_starlark_string(tok)).collect();
+    let items: Vec<String> = pattern
+        .iter()
+        .map(|tok| escape_starlark_string(tok))
+        .collect();
     format!(
         "prefix_rule(pattern=[{}], decision={})",
         items.join(", "),
@@ -208,9 +208,9 @@ pub(super) fn escape_starlark_string(input: &str) -> String {
             c if c.is_control() => {
                 let code = c as u32;
                 if code <= 0xff {
-                    let _ = write!(out, r"\x{code:02x}");
+                    write!(out, r"\x{code:02x}").unwrap_or(());
                 } else {
-                    let _ = write!(out, r"\u{code:04x}");
+                    write!(out, r"\u{code:04x}").unwrap_or(());
                 }
             }
             c => out.push(c),

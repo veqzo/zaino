@@ -567,12 +567,13 @@ pub(crate) fn force_clean_stale_json_sections(
                     .into_bytes(),
             )
         } else {
-            let mut out = serde_json::to_vec_pretty(&Value::Object(root_obj)).map_err(|source| {
-                DriftError::SerializeJson {
-                    path: path.to_path_buf(),
-                    source,
-                }
-            })?;
+            let mut out =
+                serde_json::to_vec_pretty(&Value::Object(root_obj)).map_err(|source| {
+                    DriftError::SerializeJson {
+                        path: path.to_path_buf(),
+                        source,
+                    }
+                })?;
             out.push(b'\n');
             Some(out)
         }

@@ -724,3 +724,167 @@ fn apply_json_patch_preserves_mcp_timeout_sibling_key() -> Result<(), Box<dyn st
     );
     Ok(())
 }
+
+#[test]
+fn session_uses_private_role_files_and_shared_login() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let store_dir = tmp.path().join("store");
+    let root = tmp.path().join("session");
+    write_file(
+        &store_dir.join("roles/reviewer.toml"),
+        "name = \"Reviewer\"\ninstructions = \"Review carefully\"\npolicy = \"guard\"\n",
+    )?;
+    write_file(
+        &store_dir.join("policies/guard.toml"),
+        "name = \"Guard\"\nmode = \"default\"\nask = [\"Bash(git push *)\"]\ndeny = [\"Bash(rm *)\"]\n",
+    )?;
+    write_file(
+        &store_dir.join("skills/review/SKILL.md"),
+        "---\nname: review\nroles: [reviewer]\n---\nReview\n",
+    )?;
+    write_file(&home.join(".gitconfig"), "")?;
+    let store = load_fixture_store(&store_dir)?;
+    let secrets = SecretMap::new();
+    let ctx = GenerationContext {
+        store: &store,
+        store_root: &Harness::store_root(store_dir),
+        hook_script_dir: None,
+        machine: &machine("ws")?,
+        role: Some(store.structured.resolve_role("reviewer").ok_or("role")?),
+        home_dir: &home,
+        native_paths: &ClaudePaths::from_home(&home),
+        secrets: &secrets,
+        platform: TargetPlatform::Unix,
+    };
+    let login = Harness::OpenCode.resolve_login(&zaino_harness::LoginInputs {
+        home: &home,
+        root: &root,
+        secrets: &secrets,
+        mode: zaino_harness::LoginMode::Shared,
+    })?;
+    let plan = Harness::OpenCode.plan_session(
+        &zaino_harness::SessionInputs {
+            root: &root,
+            role: Some("reviewer"),
+            generate: Some(&ctx),
+            allow: &|_| true,
+        },
+        &login,
+    )?;
+    assert_eq!(plan.launch.args, ["acp"]);
+    assert_eq!(Path::new(&plan.launch.env["HOME"]), root.join("home"));
+    assert_eq!(
+        Path::new(&plan.launch.env["GIT_CONFIG_GLOBAL"]),
+        home.join(".gitconfig")
+    );
+    assert_eq!(
+        Path::new(&plan.launch.env["XDG_DATA_HOME"]),
+        home.join(".local/share")
+    );
+    assert_eq!(plan.launch.env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1");
+    assert!(plan.policy_rules_unenforced);
+    assert!(plan.files.iter().all(|f| f.path.starts_with(&root)));
+    assert!(
+        plan.files
+            .iter()
+            .any(|f| f.path.ends_with("skills/review/SKILL.md"))
+    );
+    assert!(plan.files.iter().any(|f| f.path.ends_with("AGENTS.md")
+        && String::from_utf8_lossy(&f.contents).contains("Review carefully")));
+    let config = plan
+        .files
+        .iter()
+        .find(|f| f.path.ends_with("opencode.json"))
+        .ok_or("config")?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&config.contents)?["permissions"][1]["effect"],
+        "deny"
+    );
+    Ok(())
+}
+
+#[test]
+fn retry_limit_has_no_reset() -> Result<(), Box<dyn std::error::Error>> {
+    for error in [json!({"type":"provider.rate-limit"}), json!({"status":429})] {
+        let update = json!({"_meta":{"opencode/retry":{"error":error,"nextRetryAt":1234}}});
+        assert!(
+            Harness::OpenCode
+                .limit_signal(0, &update)
+                .ok_or("missing limit")?
+                .resets_at_epoch_seconds
+                .is_none()
+        );
+    }
+    assert!(
+        Harness::OpenCode
+            .limit_signal(
+                0,
+                &json!({"_meta":{"opencode/retry":{"error":{"status":503}}}})
+            )
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn approval_precedes_secret_expansion() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let root = tmp.path().join("session");
+    let store_dir = tmp.path().join("store");
+    write_file(
+        &store_dir.join("mcp/service.toml"),
+        "transport = \"stdio\"\ncommand = \"demo\"\nenv = { TOKEN = \"${MISSING_TOKEN}\" }\n",
+    )?;
+    write_file(
+        &store_dir.join("settings.toml"),
+        "[opencode]\nmodel = \"mock/one\"\n",
+    )?;
+    let store = load_fixture_store(&store_dir)?;
+    let secrets = SecretMap::new();
+    let ctx = GenerationContext {
+        store: &store,
+        store_root: &Harness::store_root(store_dir),
+        hook_script_dir: None,
+        machine: &machine("ws")?,
+        role: None,
+        home_dir: &home,
+        native_paths: &ClaudePaths::from_home(&home),
+        secrets: &secrets,
+        platform: TargetPlatform::Unix,
+    };
+    let login = Harness::OpenCode.resolve_login(&zaino_harness::LoginInputs {
+        home: &home,
+        root: &root,
+        secrets: &secrets,
+        mode: zaino_harness::LoginMode::Shared,
+    })?;
+
+    for approved in [false, true] {
+        let result = Harness::OpenCode.plan_session(
+            &zaino_harness::SessionInputs {
+                root: &root,
+                role: None,
+                generate: Some(&ctx),
+                allow: &|cmd| approved || cmd.name == "service",
+            },
+            &login,
+        );
+        if approved {
+            assert!(
+                result
+                    .err()
+                    .ok_or("missing secret accepted")?
+                    .to_string()
+                    .contains("service")
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(zaino_harness::SessionConfigError::Unapproved(_))
+            ));
+        }
+    }
+    Ok(())
+}

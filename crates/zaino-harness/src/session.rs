@@ -102,7 +102,7 @@ impl ConfigRoot {
 pub struct JsonMcp {
     /// Relative path within the Session directory.
     pub mcp_path: &'static str,
-    /// Native server map key.
+    /// Dot-separated path to the native server map.
     pub servers: &'static str,
     /// Render a native entry.
     pub http_server: fn(String, String) -> serde_json::Value,
@@ -165,6 +165,10 @@ pub struct SessionInputs<'a> {
 
 /// One launch and the private files needed before spawn.
 pub struct SessionPlan {
+    /// Session-owned directories recreated before each launch.
+    pub fresh_dirs: &'static [&'static str],
+    /// Whether native discovery loads project files from the working directory.
+    pub loads_project_config: bool,
     /// Native and writable roots.
     pub root: ConfigRoot,
     /// Selected login.
@@ -202,6 +206,8 @@ impl SessionPlan {
         mcp: JsonMcp,
     ) -> Self {
         Self {
+            fresh_dirs: &[],
+            loads_project_config: true,
             root: ConfigRoot::Private(root.into()),
             login: login.binding.clone(),
             mcp: McpInjection::JsonFile(mcp),

@@ -262,14 +262,7 @@ pub(crate) fn session_config(
     plan: &zaino_harness::SessionPlan,
     request: &EffectiveConfigRequest<'_>,
 ) -> Result<zaino_protocol::SessionEffectiveConfig, StatusError> {
-    let mut report = evaluate_snapshot(
-        paths,
-        machine,
-        request,
-        &CachedOnly,
-        store,
-        matches!(plan.root, zaino_harness::ConfigRoot::Private(_)),
-    )?;
+    let mut report = evaluate_snapshot(paths, machine, request, &CachedOnly, store, Some(plan))?;
     for part in &plan.always_loaded {
         report.at_start_rows.push(EffectiveConfigRow {
             name: format!("{} (always loaded)", part.name),
@@ -313,7 +306,7 @@ pub fn evaluate_effective_config(
     prober: &dyn McpProber,
 ) -> Result<EffectiveConfigReport, StatusError> {
     let store = load_store(paths.store_root())?;
-    evaluate_snapshot(paths, machine, request, prober, &store, false)
+    evaluate_snapshot(paths, machine, request, prober, &store, None)
 }
 
 fn evaluate_snapshot(
@@ -322,8 +315,11 @@ fn evaluate_snapshot(
     request: &EffectiveConfigRequest<'_>,
     prober: &dyn McpProber,
     store: &zaino_config::StoreSnapshot,
-    private_session: bool,
+    session: Option<&zaino_harness::SessionPlan>,
 ) -> Result<EffectiveConfigReport, StatusError> {
+    let skip_project = session.is_some_and(|p| !p.loads_project_config);
+    let private_session = skip_project
+        || session.is_some_and(|p| matches!(p.root, zaino_harness::ConfigRoot::Private(_)));
     let explicit_role = request.role;
     let role_is_machine = explicit_role.is_none_or(|role| {
         request
@@ -382,7 +378,7 @@ fn evaluate_snapshot(
     let manifest = load_optional_manifest(paths);
     let (mut cache, mut cache_dirty) = McpSchemaCache::load(paths);
 
-    let project_discovery = if directory_issue.is_none() {
+    let project_discovery = if !skip_project && directory_issue.is_none() {
         Some(discover_project_items(
             request.dir,
             paths.home_dir(),

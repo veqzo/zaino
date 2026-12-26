@@ -228,6 +228,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     default_login_mode: crate::LoginMode::Shared,
     secret_env_vars: &["OPENAI_API_KEY", "CODEX_API_KEY"],
     account_reader: None,
+    acp_input_limit: None,
     limit_signal: session::limit_signal,
     auth_error_message: session::auth_error_message,
     turn_failure: |_| None,

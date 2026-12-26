@@ -233,19 +233,35 @@ pub(super) fn prepare(
             }
         };
         if config_exists {
-            for link in links {
-                let (link, repair) = RelayedLink::resume(root, link)?;
+            for link in &links {
+                let (link, repair) = RelayedLink::resume(root, link.clone())?;
                 if repair == Repair::Discarded {
                     tracing::info!(root = %root.display(), "dropped Session login copy left by a stopped Session");
                 }
                 launch.credential_links.push(link);
             }
-        } else {
+        }
+        let refresh = !plan.fresh_dirs.is_empty();
+        if !config_exists || refresh {
             launch.applied_policies = Some(plan.applied_policies);
             launch.policy_rules_unenforced = Some(plan.policy_rules_unenforced);
-            let parent = root.parent().context("missing Session config parent")?;
-            create_config_with_parent(parent, root, create_config_dir)?;
-            launch.new_dir = Some(NewConfigDir(Some(root.to_owned())));
+            if !config_exists {
+                let parent = root.parent().context("missing Session config parent")?;
+                create_config_with_parent(parent, root, create_config_dir)?;
+                launch.new_dir = Some(NewConfigDir(Some(root.to_owned())));
+            }
+            for name in plan.fresh_dirs {
+                let path = root.join(name);
+                match path.symlink_metadata() {
+                    Ok(meta) => {
+                        ensure!(meta.is_dir(), "invalid Session directory");
+                        std::fs::remove_dir_all(&path)?;
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+                create_private_dir_all(&path)?;
+            }
             for link in links {
                 launch
                     .credential_links
@@ -281,7 +297,7 @@ pub(super) fn prepare(
             zaino_harness::McpInjection::JsonFile(native) => {
                 if enabled {
                     launch.authorization =
-                        configure_server(root, &native, endpoint, config_exists)?;
+                        configure_server(root, &native, endpoint, config_exists && !refresh)?;
                 }
             }
             zaino_harness::McpInjection::AcpSession(acp_mcp) => {
@@ -373,7 +389,19 @@ fn configure_server(
         Err(err) if err.kind() == ErrorKind::NotFound => serde_json::json!({(native.servers):{}}),
         Err(err) => return Err(err.into()),
     };
-    let existing = &document[native.servers]["orchestration"];
+    let mut servers = &mut document;
+    for key in native.servers.split('.') {
+        ensure!(
+            servers.is_object() || servers.is_null(),
+            "invalid MCP document"
+        );
+        servers = &mut servers[key];
+    }
+    ensure!(
+        servers.is_object() || servers.is_null(),
+        "invalid MCP servers"
+    );
+    let existing = &servers["orchestration"];
     if resume
         && !existing["url"]
             .as_str()
@@ -386,8 +414,7 @@ fn configure_server(
         "orchestration MCP name already in use"
     );
     let auth = authorization()?;
-    document[native.servers]["orchestration"] =
-        (native.http_server)(format!("http://{endpoint}/mcp"), auth.clone());
+    servers["orchestration"] = (native.http_server)(format!("http://{endpoint}/mcp"), auth.clone());
     create_private_dir_all(parent)?;
     write_bytes_atomic_nofollow(
         &path,

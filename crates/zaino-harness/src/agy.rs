@@ -998,6 +998,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     default_login_mode: crate::LoginMode::Private,
     secret_env_vars: &[],
     account_reader: None,
+    acp_input_limit: None,
     limit_signal: failures::limit_signal,
     auth_error_message: |_, _| None,
     turn_failure: failures::turn_failure,

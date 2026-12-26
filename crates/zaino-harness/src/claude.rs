@@ -134,6 +134,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     default_login_mode: crate::LoginMode::Private,
     secret_env_vars: &[session::LOGIN_VAR],
     account_reader: Some(usage::ACCOUNT_READER),
+    acp_input_limit: None,
     limit_signal: usage::limit_signal,
     auth_error_message: |_, _| None,
     turn_failure: |_| None,

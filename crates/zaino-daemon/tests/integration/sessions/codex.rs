@@ -13,7 +13,7 @@ use super::{
 };
 use crate::structured_generate::daemon_cmd;
 
-fn write_file(path: &Path, content: &str) -> anyhow::Result<()> {
+pub(super) fn write_file(path: &Path, content: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -21,7 +21,7 @@ fn write_file(path: &Path, content: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn configure_fake_program(
+pub(super) fn configure_fake_program(
     home: &Path,
     program_key: &str,
     extra_args: &[String],
@@ -52,7 +52,7 @@ fn configure_fake_program(
     Ok(())
 }
 
-fn read_rpc_records(path: &Path) -> anyhow::Result<Vec<Value>> {
+pub(super) fn read_rpc_records(path: &Path) -> anyhow::Result<Vec<Value>> {
     let raw = std::fs::read_to_string(path)?;
     let mut out = Vec::new();
     for line in raw.lines().filter(|line| !line.trim().is_empty()) {

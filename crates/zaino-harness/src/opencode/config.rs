@@ -16,7 +16,7 @@ use crate::{
 use super::rules::plan_permissions;
 use super::{CONFIG_FILE_NAME, CONFIG_JSONC_FILE_NAME, is_shared_routing, supports_mcp};
 
-const RESERVED_KEYS: &[&str] = &["mcp", "permissions", "policies", "agents"];
+pub(super) const RESERVED_KEYS: &[&str] = &["mcp", "permissions", "policies", "agents"];
 
 /// Plans partial-ownership updates to shared `opencode.json`.
 ///
@@ -214,7 +214,7 @@ fn plan_mcp_section(
     }
 }
 
-fn render_opencode_mcp(expanded: ExpandedMcp) -> Option<Value> {
+pub(super) fn render_opencode_mcp(expanded: ExpandedMcp) -> Option<Value> {
     let mut obj = Map::new();
     match expanded {
         ExpandedMcp::Stdio { command, args, env } => {

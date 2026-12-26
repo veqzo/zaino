@@ -638,6 +638,65 @@ fn structured_import_preserves_other_harness_settings_handles_collisions_and_nor
 }
 
 #[test]
+fn unrelated_import_preserves_each_harness_settings_section() {
+    for harness in Harness::ALL {
+        let tmp = TempDir::new().expect("create temp dir");
+        let home = tmp.path().join("home");
+        let store_root = home.join(".zaino");
+        let paths = DaemonPaths::resolve(&PathOverrides {
+            home_dir: Some(home.clone()),
+            store_dir: Some(store_root.clone()),
+            config_dir: Some(home.join("config")),
+            data_dir: Some(home.join("data")),
+            ..PathOverrides::default()
+        })
+        .expect("resolve paths");
+
+        let section = harness.as_str();
+        let settings_path = store_root.join("settings.toml");
+        write_fixture(
+            &settings_path,
+            &format!("[{section}]\nmodel = \"sample-model\"\ntheme = \"dark\"\n"),
+        );
+
+        let unrelated = Harness::ALL
+            .into_iter()
+            .find(|candidate| *candidate != harness)
+            .expect("at least two Harness variants");
+        let layout = unrelated.import_layout(&home, &paths.native_override_paths());
+        write_fixture(&layout.settings.0, r#"{"unrelatedImportKey": "kept"}"#);
+
+        let mut prompter = ScriptedSecretPrompter::new([]);
+        import_path(&paths, &layout.settings.0, &mut prompter).expect("unrelated import");
+
+        let raw = fs::read_to_string(&settings_path).expect("read settings.toml");
+        let parsed_result = toml::from_str::<toml::Value>(&raw);
+        assert!(
+            parsed_result.is_ok(),
+            "parse settings.toml for [{section}]: {:?}\n{raw}",
+            parsed_result.as_ref().err()
+        );
+        let parsed = parsed_result.expect("validated settings.toml");
+        let table = parsed.get(section).and_then(toml::Value::as_table);
+        assert!(
+            table.is_some(),
+            "settings.toml must keep [{section}] section: {raw}"
+        );
+        let table = table.expect("validated section table");
+        assert_eq!(
+            table.get("model").and_then(toml::Value::as_str),
+            Some("sample-model"),
+            "settings.toml must keep [{section}] keys after an unrelated import: {raw}"
+        );
+        assert_eq!(
+            table.get("theme").and_then(toml::Value::as_str),
+            Some("dark"),
+            "settings.toml must keep [{section}] keys after an unrelated import: {raw}"
+        );
+    }
+}
+
+#[test]
 fn terminal_secret_prompter_accepts_custom_var_name_without_exposing_raw_secret() {
     let mut input = std::io::Cursor::new(b"CUSTOM_TOKEN_VAR\n");
     let mut err_buf = Vec::new();

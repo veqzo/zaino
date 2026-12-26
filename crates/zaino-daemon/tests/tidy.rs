@@ -1749,7 +1749,7 @@ fn size_guard_rejects_stale_baseline_entries() -> anyhow::Result<()> {
 
 #[test]
 fn usage_app_server_uses_windows_job() {
-    let source = include_str!("../src/usage.rs");
+    let source = include_str!("../src/usage/app_server.rs");
     let spawn = source
         .split("fn spawn_app_server(")
         .nth(1)

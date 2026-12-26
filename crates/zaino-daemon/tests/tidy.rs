@@ -23,7 +23,7 @@ const MESSAGE_TEXT_SITES: [(&str, &str); 2] = [
 const DEPENDENCY_DIRECTIONS: [(&str, &[&str]); 5] = [
     ("zaino-protocol", &[]),
     ("zaino-config", &[]),
-    ("zaino-harness", &["zaino-config"]),
+    ("zaino-harness", &["zaino-config", "zaino-protocol"]),
     ("zaino", &["zaino-protocol", "zaino-config"]),
     (
         "zaino-daemon",
@@ -895,6 +895,7 @@ fn shared_source_adds_no_harness_names() {
         if matches!(
             relative.as_str(),
             "zaino-protocol/src/harness_kind.rs"
+                | "zaino/src/harness_look.rs"
                 | "zaino-harness/src/agy.rs"
                 | "zaino-harness/src/claude.rs"
                 | "zaino-harness/src/harness.rs"
@@ -1211,4 +1212,66 @@ fn mcp_literal_guard_catches_macro_literals_and_stale_allowlists() {
         shifted[0].contains("expected 2"),
         "permanent allowance must keep an exact count: {shifted:?}"
     );
+}
+
+#[test]
+fn harness_protocol_guard_rejects_other_imports() -> syn::Result<()> {
+    for source in [
+        "use zaino_protocol::SessionDto;",
+        "use zaino_protocol::{HarnessKind, SessionDto as Dto};",
+        "use zaino_protocol::*;",
+        "use zaino_protocol as wire;",
+        "extern crate zaino_protocol as wire;",
+        "type Dto = zaino_protocol::SessionDto;",
+    ] {
+        assert!(!valid_harness_imports(source)?, "{source}");
+    }
+    assert!(valid_harness_imports("use zaino_protocol::HarnessKind;")?);
+    Ok(())
+}
+
+#[test]
+fn harness_only_imports_protocol_identity() -> anyhow::Result<()> {
+    let mut files = Vec::new();
+    collect_rs_files(
+        &workspace_root().join("crates/zaino-harness/src"),
+        &mut files,
+    )?;
+    for file in files {
+        assert!(
+            valid_harness_imports(&fs::read_to_string(&file)?)?,
+            "{}: only use zaino_protocol::HarnessKind is allowed",
+            file.display()
+        );
+    }
+    Ok(())
+}
+
+fn valid_harness_imports(source: &str) -> syn::Result<bool> {
+    struct Imports {
+        valid: bool,
+    }
+
+    impl<'ast> Visit<'ast> for Imports {
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            if let syn::UseTree::Path(path) = &item.tree
+                && path.ident == "zaino_protocol"
+                && let syn::UseTree::Name(name) = &*path.tree
+                && name.ident == "HarnessKind"
+            {
+                return;
+            }
+            visit::visit_item_use(self, item);
+        }
+
+        fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+            if ident == "zaino_protocol" || ident == "r#zaino_protocol" {
+                self.valid = false;
+            }
+        }
+    }
+
+    let mut imports = Imports { valid: true };
+    imports.visit_file(&syn::parse_file(source)?);
+    Ok(imports.valid)
 }

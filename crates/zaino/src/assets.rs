@@ -14,10 +14,6 @@ include!(concat!(env!("OUT_DIR"), "/bundled_icons.rs"));
 pub enum IconName {
     /// Icon for a supported Harness.
     Harness(HarnessKind),
-    /// Codex harness icon (`icons/codex.svg`).
-    Codex,
-    /// Gemini CLI harness icon (`icons/gemini.svg`).
-    Gemini,
     /// Planner role icon (`icons/planner.svg`).
     Planner,
     /// Implementer role icon (`icons/implementer.svg`).
@@ -57,8 +53,6 @@ impl IconName {
     pub const fn asset_path(self) -> &'static str {
         match self {
             Self::Harness(harness) => harness.icon_path(),
-            Self::Codex => "icons/codex.svg",
-            Self::Gemini => "icons/gemini.svg",
             Self::Planner => "icons/planner.svg",
             Self::Implementer => "icons/implementer.svg",
             Self::Explorer => "icons/explorer.svg",
@@ -78,29 +72,27 @@ impl IconName {
         }
     }
 
-    /// All icons defined in `DESIGN.md` §4, the sidebar additions, Send, the window buttons and Role.
-    pub const ALL: [Self; 20] = [
-        Self::Harness(HarnessKind::DEFAULT),
-        Self::Codex,
-        Self::Gemini,
-        Self::Harness(HarnessKind::ALL[1]),
-        Self::Planner,
-        Self::Implementer,
-        Self::Explorer,
-        Self::Reviewer,
-        Self::Role,
-        Self::Branch,
-        Self::Send,
-        Self::Trash,
-        Self::NewSession,
-        Self::Search,
-        Self::Chevron,
-        Self::File,
-        Self::FileDiff,
-        Self::WindowMinimize,
-        Self::WindowMaximize,
-        Self::WindowClose,
-    ];
+    /// Icons used by the Client.
+    pub fn all() -> impl Iterator<Item = Self> {
+        HarnessKind::ALL.into_iter().map(Self::Harness).chain([
+            Self::Planner,
+            Self::Implementer,
+            Self::Explorer,
+            Self::Reviewer,
+            Self::Role,
+            Self::Branch,
+            Self::Send,
+            Self::Trash,
+            Self::NewSession,
+            Self::Search,
+            Self::Chevron,
+            Self::File,
+            Self::FileDiff,
+            Self::WindowMinimize,
+            Self::WindowMaximize,
+            Self::WindowClose,
+        ])
+    }
 }
 
 /// Embedded asset source serving Zaino's 16x16 SVG icon set to GPUI.
@@ -109,23 +101,18 @@ pub struct ZainoAssets;
 
 impl AssetSource for ZainoAssets {
     fn load(&self, path: &str) -> GpuiResult<Option<Cow<'static, [u8]>>> {
-        let bytes = IconName::ALL
+        let bytes = BUNDLED_ICONS
             .iter()
-            .find(|icon| icon.asset_path() == path)
-            .and_then(|icon| {
-                BUNDLED_ICONS
-                    .iter()
-                    .find(|(path, _)| *path == icon.asset_path())
-            })
+            .find(|(name, _)| *name == path)
             .map(|&(_, bytes)| Cow::Borrowed(bytes));
         Ok(bytes)
     }
 
     fn list(&self, path: &str) -> GpuiResult<Vec<SharedString>> {
         if path.is_empty() || path == "icons" || path == "icons/" {
-            return Ok(IconName::ALL
+            return Ok(BUNDLED_ICONS
                 .iter()
-                .map(|icon| SharedString::from(icon.asset_path()))
+                .map(|(name, _)| SharedString::from(*name))
                 .collect());
         }
         Ok(Vec::new())
@@ -186,7 +173,7 @@ mod tests {
     #[test]
     fn all_design_spec_svg_icons_are_embedded_and_valid() {
         let assets = ZainoAssets;
-        for icon in IconName::ALL {
+        for icon in IconName::all() {
             let loaded = assets
                 .load(icon.asset_path())
                 .expect("asset load")

@@ -401,12 +401,15 @@ impl Harness {
         } else {
             (self.adapter().parse_guards)(kind, raw.as_bytes())?
         };
-        let (settings, hooks) = match (self.adapter().hook_section, value) {
-            (Some(section), serde_json::Value::Object(mut settings)) => {
+        let (settings, hooks) = match (self.adapter().hook_section, kind, value) {
+            (Some(section), _, serde_json::Value::Object(mut settings)) => {
                 let hooks = settings.remove(section).unwrap_or_default();
                 (settings, hooks)
             }
-            (_, hooks) => (serde_json::Map::new(), hooks),
+            (None, NativeTargetKind::SettingsWithGuards, serde_json::Value::Object(settings)) => {
+                (settings, serde_json::Value::Null)
+            }
+            (_, _, hooks) => (serde_json::Map::new(), hooks),
         };
         Ok(NativeGuards {
             harness: self,

@@ -187,7 +187,7 @@ mod tests {
             };
             assert!(svg.contains(&format!("stroke-width=\"{stroke}\"")));
         }
-        assert_eq!(assets.list("icons").expect("list").len(), 20);
+        assert_eq!(assets.list("icons").expect("list").len(), 21);
     }
 
     #[test]

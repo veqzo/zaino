@@ -2019,3 +2019,80 @@ fn codex_import_warns_on_unsupported_mcp_fields_and_preserves_http_headers() {
         report.warnings
     );
 }
+
+#[test]
+fn opencode_import_maps_mcp_fields_permissions_and_warns_on_unsupported() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let store = tmp.path().join("store");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(store.clone()),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
+    })
+    .expect("resolve paths");
+    zaino_config::init_store(paths.store_root()).expect("init store");
+    let config = home.join(".config/opencode/opencode.json");
+    write_fixture(
+        &config,
+        r#"{
+  "mcp": {
+    "servers": {
+      "local": {
+        "type": "local",
+        "command": ["npx", "-y", "demo-mcp"],
+        "environment": { "LOG_LEVEL": "info" },
+        "timeout": 5000
+      },
+      "remote": {
+        "type": "remote",
+        "url": "https://mcp.example.test/v1",
+        "headers": { "X-Test": "val" }
+      }
+    }
+  },
+  "permissions": [
+    { "action": "shell", "resource": "git status", "effect": "allow" },
+    { "action": "shell", "resource": "git push *", "effect": "ask" },
+    { "action": "shell", "resource": "rm -rf /", "effect": "deny" },
+    { "action": "edit", "resource": "*", "effect": "ask" }
+  ]
+}"#,
+    );
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    let report = run_import(&paths, &mut prompter).expect("import opencode config");
+
+    let local_toml = fs::read_to_string(store.join("mcp/local.toml")).expect("read local.toml");
+    assert!(local_toml.contains("command = \"npx\""));
+    assert!(local_toml.contains("args = ["));
+    assert!(local_toml.contains("LOG_LEVEL = \"info\""));
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("local") && w.contains("timeout")),
+        "expected warning for unsupported MCP field `timeout`: {:?}",
+        report.warnings
+    );
+
+    let remote_toml = fs::read_to_string(store.join("mcp/remote.toml")).expect("read remote.toml");
+    assert!(remote_toml.contains("transport = \"http\""));
+    assert!(remote_toml.contains("X-Test = \"val\""));
+
+    let policy_toml =
+        fs::read_to_string(store.join("policies/imported.toml")).expect("read imported.toml");
+    assert!(policy_toml.contains("Bash(git status)"));
+    assert!(policy_toml.contains("Bash(git push:*)"));
+    assert!(policy_toml.contains("Bash(rm -rf /)"));
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("unsupported permission action `edit`")),
+        "expected warning for unsupported permission action `edit`: {:?}",
+        report.warnings
+    );
+}

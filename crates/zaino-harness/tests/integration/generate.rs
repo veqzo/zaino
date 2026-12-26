@@ -236,7 +236,7 @@ fn plans_claude_and_agy_with_root_concatenation_routing_and_conditionals() {
         plan.warnings.iter().all(|w| matches!(
             w,
             GenerationWarning::SkippedScopedRule {
-                harness: Harness::Codex,
+                harness: Harness::Codex | Harness::OpenCode,
                 ..
             }
         )),
@@ -652,7 +652,7 @@ fn native_skill_collisions_follow_adapter_support() -> Result<(), Box<dyn std::e
         }
         let loaded = zaino_config::load_markdown_store(&root);
         match harness {
-            Harness::Claude | Harness::Codex => assert!(matches!(
+            Harness::Claude | Harness::Codex | Harness::OpenCode => assert!(matches!(
                 loaded,
                 Err(zaino_config::StoreLoadError::NativePathCollision { .. })
             )),

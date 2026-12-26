@@ -30,6 +30,15 @@ pub enum SectionCarryover {
         /// Whether preserving any sub-key requires `FilePermissions::UserOnly`.
         requires_user_only: bool,
     },
+    /// Preserves failed keys inside a nested map section (for example `mcp.servers`).
+    NestedMapKeys {
+        /// Child object key inside the top-level section (for example `"servers"`).
+        child_key: String,
+        /// Failed sub-key name -> Store-relative source path.
+        entries: BTreeMap<String, String>,
+        /// Whether preserving any sub-key requires `FilePermissions::UserOnly`.
+        requires_user_only: bool,
+    },
     /// Preserves failed sub-entries handled by a Harness-specific adapter inside a structured section.
     HarnessSubEntries {
         /// Failed entry identifier -> Store-relative source path.
@@ -273,6 +282,53 @@ impl PatchMergeState {
                                 .or_default()
                                 .insert(entry_key.clone(), prev_sub.clone());
                         }
+                        if *requires_user_only {
+                            self.effective_permissions = FilePermissions::UserOnly;
+                        }
+                    }
+                }
+                SectionCarryover::NestedMapKeys {
+                    child_key,
+                    entries,
+                    requires_user_only,
+                } => {
+                    let Some(existing_map) = existing_root
+                        .get(section_key)
+                        .and_then(Value::as_object)
+                        .and_then(|parent| parent.get(child_key))
+                        .and_then(Value::as_object)
+                    else {
+                        continue;
+                    };
+                    for (entry_key, source_path) in entries {
+                        let Some(existing_val) = existing_map.get(entry_key) else {
+                            continue;
+                        };
+                        let parent_obj = self
+                            .resolved_sections
+                            .entry(section_key.clone())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        let Value::Object(parent_map) = parent_obj else {
+                            return Err(JsonMergeError::MalformedSection {
+                                path: target_path.to_path_buf(),
+                                section: section_key.clone(),
+                                expected: "object",
+                            });
+                        };
+                        let child_obj = parent_map
+                            .entry(child_key.clone())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        let Value::Object(dst_map) = child_obj else {
+                            return Err(JsonMergeError::MalformedSection {
+                                path: target_path.to_path_buf(),
+                                section: format!("{section_key}.{child_key}"),
+                                expected: "object",
+                            });
+                        };
+                        dst_map
+                            .entry(entry_key.clone())
+                            .or_insert_with(|| existing_val.clone());
+                        self.effective_sources.insert(source_path.clone());
                         if *requires_user_only {
                             self.effective_permissions = FilePermissions::UserOnly;
                         }

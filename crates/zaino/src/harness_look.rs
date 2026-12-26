@@ -15,6 +15,7 @@ pub(crate) fn harness_look(kind: HarnessKind) -> HarnessLook {
         HarnessKind::Claude => (colors::USAGE_BAR_LIGHT, 104.0),
         HarnessKind::Agy => (color, 68.0),
         HarnessKind::Codex => (color, 84.0),
+        HarnessKind::OpenCode => (color, 76.0),
     };
     HarnessLook {
         icon: IconName::Harness(kind),
@@ -47,6 +48,13 @@ fn harness_look_preserves_client_styles() {
             0x10_a3_7f,
             0x10_a3_7f,
             84.0_f32,
+        ),
+        (
+            HarnessKind::OpenCode,
+            "icons/opencode.svg",
+            0x3b_82_f6,
+            0x3b_82_f6,
+            76.0_f32,
         ),
     ] {
         let look = harness_look(kind);

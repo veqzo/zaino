@@ -145,6 +145,13 @@ impl ZainoShell {
             return;
         };
         let removed = self.remotes.remove(pos);
+        let was_selected = self
+            .selected_remote
+            .as_ref()
+            .is_some_and(|selected| selected.entity_id() == removed.entity_id());
+        self.settings_page.update(cx, |page, cx| {
+            page.clear_daemon_dialogs_for(destination, cx);
+        });
         removed.update(cx, |peer, cx| {
             peer.quitting = true;
             peer.connecting = None;
@@ -157,6 +164,9 @@ impl ZainoShell {
             }
             peer.set_client(None, cx);
         });
+        if was_selected {
+            self.retry_focus_pending = true;
+        }
         self.rebuild_connections(cx);
     }
 
@@ -1042,5 +1052,102 @@ mod tests {
         root.read_with(view, |shell, _| {
             assert_eq!(shell.state.route, NavRoute::Settings);
         });
+    }
+
+    #[gpui::test]
+    async fn selected_remote_shows_add_daemon_and_remove_dialogs(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        let local = Arc::new(MockDaemonClient::new());
+        let remote = Arc::new(MockDaemonClient::new());
+        let init = local.initialize().await.unwrap();
+        let remote_init = remote.initialize().await.unwrap();
+        let (root, mut view) = app.add_window_view(|_, cx| {
+            let mut shell = ZainoShell::new_with_client(rt.clone(), fonts.clone(), local, init, cx);
+            let local_settings = shell.settings_page.clone();
+            let peer = cx.new(|cx| {
+                let page = cx.new(|cx| {
+                    SettingsPage::for_remote(&local_settings, DaemonId(Some("me@build".into())), cx)
+                });
+                let mut p = ZainoShell::build(rt.clone(), fonts, page, cx);
+                p.daemon = DaemonId(Some("me@build".into()));
+                p.state.navigate(NavRoute::Workspace);
+                p.attach_daemon(remote, remote_init, None, cx);
+                p
+            });
+            shell.set_remotes(vec![("Build".into(), peer)], cx);
+            shell.state.navigate(NavRoute::Settings);
+            shell
+        });
+        let view = &mut view;
+        let click = |view: &mut gpui::VisualTestContext, id: &'static str| {
+            let bounds = view.drawn_bounds(id).unwrap();
+            view.simulate_click(bounds.center(), Modifiers::default());
+            view.run_until_parked_with_frame();
+        };
+
+        // Select the remote Daemon ("Use").
+        click(view, "Daemons");
+        click(view, "daemon-select-1");
+        root.read_with(view, |shell, cx| {
+            assert_eq!(connections_of(shell, cx).unwrap().read(cx).selected(), 1);
+        });
+
+        // 1. "Add Daemon" button on the selected remote's Daemon list shows the dialog.
+        click(view, "settings-add-daemon");
+        assert!(
+            view.drawn_bounds("add-daemon-destination").is_some(),
+            "Add Daemon dialog must render when a remote Daemon is selected"
+        );
+        view.simulate_keystrokes("escape");
+        view.run_until_parked_with_frame();
+        assert!(view.drawn_bounds("add-daemon-destination").is_none());
+
+        // 2. Search action "Add Daemon" shows the dialog while the remote is selected.
+        click(view, "nav-search");
+        view.simulate_keystrokes("up");
+        view.simulate_keystrokes("enter");
+        view.run_until_parked_with_frame();
+        assert!(
+            view.drawn_bounds("add-daemon-destination").is_some(),
+            "Search Add Daemon must render when a remote Daemon is selected"
+        );
+        view.simulate_keystrokes("escape");
+        view.run_until_parked_with_frame();
+        assert!(view.drawn_bounds("add-daemon-destination").is_none());
+
+        // 3. "Remove" on the selected remote's Daemon page asks, then removes and returns to Local.
+        root.update(view, |shell, cx| {
+            shell.settings_page.update(cx, |page, cx| {
+                let mut settings = page.model_client_settings_for_test();
+                settings.daemons.push(RemoteDaemon {
+                    destination: "me@build".into(),
+                    label: "Build".into(),
+                });
+                page.set_client_settings_for_test(settings, cx);
+            });
+        });
+        click(view, "settings-daemon-1");
+        click(view, "settings-remove-daemon");
+        assert!(
+            view.drawn_bounds("remove-daemon-confirm").is_some(),
+            "Remove dialog must render when a remote Daemon is selected"
+        );
+        click(view, "remove-daemon-confirm");
+        root.read_with(view, |shell, cx| {
+            assert!(shell.selected_remote.is_none());
+            assert_eq!(connections_of(shell, cx).unwrap().read(cx).selected(), 0);
+            assert_eq!(shell.remotes.len(), 0);
+        });
+        assert!(view.drawn_bounds("remove-daemon-confirm").is_none());
+        assert!(view.drawn_bounds("add-daemon-destination").is_none());
     }
 }

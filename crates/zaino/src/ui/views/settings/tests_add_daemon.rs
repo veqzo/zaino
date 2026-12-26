@@ -14,12 +14,33 @@ use crate::ui::test_frames::DrawnBounds as _;
 
 fn rt() -> Arc<tokio::runtime::Runtime> {
     Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap(),
     )
+}
+
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+fn wait_until(
+    rt: &tokio::runtime::Runtime,
+    view: &mut gpui::VisualTestContext,
+    description: &str,
+    mut condition: impl FnMut(&mut gpui::VisualTestContext) -> bool,
+) {
+    let deadline = crate::test_support::deadline();
+    loop {
+        rt.block_on(tokio::task::yield_now());
+        view.run_until_parked_with_frame();
+        if condition(view) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {description}"
+        );
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
+    }
 }
 
 fn sample_init(version: &str, machine: Option<&str>) -> InitializeResult {
@@ -139,7 +160,6 @@ fn add_daemon_shows_already_added_error_without_probing(app: &mut TestAppContext
 
 #[gpui::test]
 fn add_daemon_probe_success_and_error_states(app: &mut TestAppContext) {
-    app.background_executor().allow_parking();
     let rt = rt();
     let probe: SshProbeFn = Arc::new(move |dest| {
         Box::pin(async move {
@@ -154,7 +174,7 @@ fn add_daemon_probe_success_and_error_states(app: &mut TestAppContext) {
         })
     });
     let (page, mut view) = app.add_window_view(|_, cx| {
-        let mut page = SettingsPage::in_memory(rt, cx);
+        let mut page = SettingsPage::in_memory(rt.clone(), cx);
         page.section = Section::Daemons;
         page.set_ssh_probe_for_test(probe);
         page
@@ -169,10 +189,15 @@ fn add_daemon_probe_success_and_error_states(app: &mut TestAppContext) {
     });
     view.background_executor()
         .advance_clock(Duration::from_millis(400));
-    view.run_until_parked_with_frame();
+    wait_until(&rt, &mut view, "missing probe error", |view| {
+        page.read_with(view, |page, _| {
+            page.add_daemon.as_ref().is_some_and(
+                |s| matches!(&s.status, ProbeStatus::Error(msg) if msg.contains("Install")),
+            )
+        })
+    });
     page.read_with(&view, |page, _| {
         let state = page.add_daemon.as_ref().unwrap();
-        assert!(matches!(&state.status, ProbeStatus::Error(msg) if msg.contains("Install")));
         assert!(!state.can_submit());
     });
 
@@ -181,7 +206,13 @@ fn add_daemon_probe_success_and_error_states(app: &mut TestAppContext) {
     });
     view.background_executor()
         .advance_clock(Duration::from_millis(400));
-    view.run_until_parked_with_frame();
+    wait_until(&rt, &mut view, "good probe success", |view| {
+        page.read_with(view, |page, _| {
+            page.add_daemon
+                .as_ref()
+                .is_some_and(|s| matches!(&s.status, ProbeStatus::Found(_)))
+        })
+    });
     page.read_with(&view, |page, _| {
         let state = page.add_daemon.as_ref().unwrap();
         assert_eq!(
@@ -211,7 +242,7 @@ fn add_daemon_cancel_stops_running_probe(app: &mut TestAppContext) {
         })
     });
     let (page, mut view) = app.add_window_view(|_, cx| {
-        let mut page = SettingsPage::in_memory(rt, cx);
+        let mut page = SettingsPage::in_memory(rt.clone(), cx);
         page.section = Section::Daemons;
         page.set_ssh_probe_for_test(probe);
         page
@@ -227,10 +258,12 @@ fn add_daemon_cancel_stops_running_probe(app: &mut TestAppContext) {
     view.background_executor()
         .advance_clock(Duration::from_millis(400));
     view.run_until_parked_with_frame();
+    rt.block_on(tokio::task::yield_now());
 
     let cancel = view.drawn_bounds("add-daemon-cancel").unwrap();
     view.simulate_click(cancel.center(), Modifiers::default());
     view.run_until_parked_with_frame();
+    rt.block_on(tokio::task::yield_now());
 
     page.read_with(&view, |page, _| assert!(!page.add_daemon_open()));
     assert!(
@@ -258,13 +291,9 @@ fn add_and_remove_daemon_persist_without_writing_general_draft_or_losing_usage_p
         app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), Some(path.clone()), cx));
     view.run_until_parked_with_frame();
     // Wait for initial load from disk.
-    for _ in 0..20 {
-        if page.read_with(&view, |p, _| p.client_settings_loaded()) {
-            break;
-        }
-        rt.block_on(async { tokio::time::sleep(Duration::from_millis(10)).await });
-        view.run_until_parked_with_frame();
-    }
+    wait_until(&rt, &mut view, "initial client settings load", |view| {
+        page.read_with(view, |p, _| p.client_settings_loaded())
+    });
 
     // Dirty a General draft without saving.
     page.update(&mut view, |page, cx| {
@@ -278,15 +307,9 @@ fn add_and_remove_daemon_persist_without_writing_general_draft_or_losing_usage_p
         )
         .unwrap();
     });
-    for _ in 0..20 {
-        if let Ok(saved) = ClientSettings::load_from_path(&path)
-            && !saved.daemons.is_empty()
-        {
-            break;
-        }
-        rt.block_on(async { tokio::time::sleep(Duration::from_millis(10)).await });
-        view.run_until_parked_with_frame();
-    }
+    wait_until(&rt, &mut view, "added daemon persisted", |_| {
+        ClientSettings::load_from_path(&path).is_ok_and(|saved| !saved.daemons.is_empty())
+    });
     let saved = ClientSettings::load_from_path(&path).unwrap();
     assert_eq!(saved.daemons.len(), 1);
     assert_eq!(saved.daemons[0].destination, "me@build");
@@ -299,15 +322,9 @@ fn add_and_remove_daemon_persist_without_writing_general_draft_or_losing_usage_p
     page.update(&mut view, |page, cx| {
         assert!(page.remove_remote_daemon("me@build", cx));
     });
-    for _ in 0..20 {
-        if let Ok(saved) = ClientSettings::load_from_path(&path)
-            && saved.daemons.is_empty()
-        {
-            break;
-        }
-        rt.block_on(async { tokio::time::sleep(Duration::from_millis(10)).await });
-        view.run_until_parked_with_frame();
-    }
+    wait_until(&rt, &mut view, "removed daemon persisted", |_| {
+        ClientSettings::load_from_path(&path).is_ok_and(|saved| saved.daemons.is_empty())
+    });
     let saved = ClientSettings::load_from_path(&path).unwrap();
     assert_eq!(saved.daemons, []);
     assert_eq!(saved.usage_pins, Some(vec![pin.clone()]));

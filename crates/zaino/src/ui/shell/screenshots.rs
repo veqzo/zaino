@@ -776,8 +776,14 @@ fn capture_client_views() -> anyhow::Result<()> {
             cx.notify();
         });
     })?;
+    shot("445-remove-daemon", &|s, _w, cx| {
+        s.settings_page.update(cx, |page, cx| {
+            page.request_remove_daemon("vps".into(), "vps".into(), cx);
+        });
+    })?;
     shot("445-leave-prompt", &|s, _w, cx| {
         s.settings_page.update(cx, |page, cx| {
+            page.clear_daemon_dialogs_for("vps", cx);
             page.section = Section::General;
             page.toggle_reduce_motion(cx);
         });

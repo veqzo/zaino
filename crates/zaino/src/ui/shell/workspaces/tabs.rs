@@ -250,7 +250,7 @@ impl ZainoShell {
     pub(super) fn render_selection_control(
         &self,
         session_id: &str,
-        harness: Option<HarnessKind>,
+        harness_icon: IconName,
         control: SelectionControl,
         selection: &SessionSelection,
         window: &mut Window,
@@ -259,7 +259,8 @@ impl ZainoShell {
         let menu = (session_id.to_owned(), control);
         let open = self.workspace_shell.selection_menu.as_ref() == Some(&menu);
         let label = control.label();
-        let trigger = self.selection_trigger(session_id, harness, control, selection, window, cx);
+        let trigger =
+            self.selection_trigger(session_id, harness_icon, control, selection, window, cx);
         let option_ids: Vec<String> = selection
             .available
             .iter()
@@ -404,7 +405,7 @@ impl ZainoShell {
     fn selection_trigger(
         &self,
         session_id: &str,
-        harness: Option<HarnessKind>,
+        harness_icon: IconName,
         control: SelectionControl,
         selection: &SessionSelection,
         window: &mut Window,
@@ -422,13 +423,10 @@ impl ZainoShell {
             .px(unit(11.0))
             .rounded_full()
             .gap(unit(5.0));
-        if control == SelectionControl::Model
-            && let Some(harness) = harness
-        {
-            let look = crate::harness_look::harness_look(harness);
+        if control == SelectionControl::Model {
             button =
                 button.child(div().debug_selector(|| "session-model-icon".into()).child(
-                    crate::ui::components::icon(look.icon, colors::TEXT_2).size(unit(12.0)),
+                    crate::ui::components::icon(harness_icon, colors::TEXT_2).size(unit(12.0)),
                 ));
         }
         button

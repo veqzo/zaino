@@ -12,7 +12,7 @@ use gpui::{
     div, px,
 };
 use zaino_protocol::{
-    HarnessKind, SessionSelection, SessionSetModeParams, SessionSetModelParams, SessionStateKind,
+    SessionSelection, SessionSetModeParams, SessionSetModelParams, SessionStateKind,
 };
 
 use super::ZainoShell;
@@ -451,7 +451,7 @@ impl ZainoShell {
 
     fn render_stored_selection(
         control: SelectionControl,
-        harness: Option<HarnessKind>,
+        harness_icon: IconName,
         selection: &SessionSelection,
     ) -> gpui::Stateful<Div> {
         let label = control.label();
@@ -474,14 +474,11 @@ impl ZainoShell {
             .rounded_full()
             .text_size(unit(12.0))
             .text_color(colors::TEXT_MUTED.to_hsla());
-        if control == SelectionControl::Model
-            && let Some(harness) = harness
-        {
-            let look = crate::harness_look::harness_look(harness);
+        if control == SelectionControl::Model {
             button = button.child(
                 div()
                     .debug_selector(|| "session-model-icon".into())
-                    .child(icon(look.icon, colors::TEXT_2).size(unit(12.0))),
+                    .child(icon(harness_icon, colors::TEXT_2).size(unit(12.0))),
             );
         }
         button
@@ -617,9 +614,7 @@ impl ZainoShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let harness = HarnessKind::ALL
-            .into_iter()
-            .find(|kind| kind.as_str() == session.harness);
+        let harness_icon = crate::harness_look::harness_icon(&session.harness);
         let mut controls = div().flex().items_center().gap(unit(6.0));
         for (control, selection) in [
             (SelectionControl::Model, &session.model),
@@ -630,13 +625,16 @@ impl ZainoShell {
             };
             if selection.available.is_empty() {
                 if !selection.current_id.is_empty() {
-                    controls =
-                        controls.child(Self::render_stored_selection(control, harness, selection));
+                    controls = controls.child(Self::render_stored_selection(
+                        control,
+                        harness_icon,
+                        selection,
+                    ));
                 }
             } else {
                 controls = controls.child(self.render_selection_control(
                     &session.id,
-                    harness,
+                    harness_icon,
                     control,
                     selection,
                     window,

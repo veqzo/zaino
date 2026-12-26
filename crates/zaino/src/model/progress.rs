@@ -26,13 +26,6 @@ pub(crate) const TICKET_TITLE_FLEX_SHRINK: f32 = 1.0;
 /// Crossfade duration for Step text changes (`DESIGN.md` §16.7).
 pub(crate) const STEP_TEXT_FADE: Duration = Duration::from_millis(160);
 
-/// Sidebar Session row height with the progress line off (`DESIGN.md` §4.1, §16.2).
-pub(crate) const SIDEBAR_ROW_HEIGHT_SINGLE: f32 = 28.0;
-/// Sidebar Session row height with the progress line on (`DESIGN.md` §16.2).
-pub(crate) const SIDEBAR_ROW_HEIGHT_PROGRESS: f32 = 40.0;
-/// Row height transition duration (`DESIGN.md` §16.7).
-pub(crate) const SIDEBAR_ROW_HEIGHT_DURATION: Duration = Duration::from_millis(200);
-
 /// Step part of the composer pill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProgressView {
@@ -98,80 +91,6 @@ impl ProgressView {
             Self::Step(step) => Some(&step.text),
             Self::State(_) => None,
         }
-    }
-}
-
-/// Ticket fragment of the sidebar Session row second line (`DESIGN.md` §16.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SidebarTicket {
-    /// No Ticket binding: the line shows only the Step part.
-    Hidden,
-    /// Bound Ticket number, with the stale mark when the last refresh failed.
-    Bound {
-        /// Bound issue number.
-        number: u64,
-        /// True when the last refresh failed or paused.
-        stale: bool,
-        /// Tooltip for the stale warning dot.
-        stale_tooltip: Option<String>,
-    },
-}
-
-/// Second line of a sidebar Session row (`DESIGN.md` §16.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SidebarProgressLine {
-    /// Ticket number fragment, or hidden when there is no binding.
-    pub(crate) ticket: SidebarTicket,
-    /// One-based Step position and plan count, when the Session has a Step.
-    pub(crate) position: Option<String>,
-    /// Step text, or the Session state label when there is no Step.
-    pub(crate) text: String,
-}
-
-impl SidebarProgressLine {
-    /// Builds the sidebar Step part from the shared Step and Session state view model.
-    pub(crate) fn from_view(view: &ProgressView) -> Self {
-        match view {
-            ProgressView::Step(step) => Self {
-                ticket: SidebarTicket::Hidden,
-                position: Some(format!("{}/{}", step.position, step.count)),
-                text: zaino_protocol::progress_text(&step.text),
-            },
-            ProgressView::State(state) => Self {
-                ticket: SidebarTicket::Hidden,
-                position: None,
-                text: state.label.to_owned(),
-            },
-        }
-    }
-
-    /// Builds the sidebar line with the Ticket part and Step part.
-    pub(crate) fn from_progress(view: &SessionProgressView) -> Self {
-        let line = Self::from_view(&view.step);
-        let ticket = match &view.ticket {
-            TicketPartView::SessionTitle(_) => SidebarTicket::Hidden,
-            TicketPartView::Bound {
-                number,
-                stale,
-                stale_tooltip,
-                ..
-            }
-            | TicketPartView::NumberOnly {
-                number,
-                stale,
-                stale_tooltip,
-            } => SidebarTicket::Bound {
-                number: *number,
-                stale: *stale,
-                stale_tooltip: stale_tooltip.clone(),
-            },
-            TicketPartView::Unavailable { number } => SidebarTicket::Bound {
-                number: *number,
-                stale: false,
-                stale_tooltip: None,
-            },
-        };
-        Self { ticket, ..line }
     }
 }
 
@@ -377,11 +296,6 @@ impl SessionProgressView {
             step: ProgressView::from_session(progress, state),
         }
     }
-
-    /// Builds the second line of the sidebar Session row.
-    pub(crate) fn sidebar_line(&self) -> SidebarProgressLine {
-        SidebarProgressLine::from_progress(self)
-    }
 }
 
 /// Spec row of Ticket details (`DESIGN.md` §16.4).
@@ -544,6 +458,20 @@ pub(crate) fn relative_time(updated_ms: u64, now_ms: u64) -> String {
     }
 }
 
+/// Formats the Session's last activity as the short sidebar tag (`DESIGN.md` §4.1).
+pub(crate) fn sidebar_activity_age(updated_ms: u64, now_ms: u64) -> String {
+    let seconds = now_ms.saturating_sub(updated_ms) / 1000;
+    if seconds < 60 {
+        "now".to_owned()
+    } else if seconds < 3600 {
+        format!("{}m", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h", seconds / 3600)
+    } else {
+        format!("{}d", seconds / 86_400)
+    }
+}
+
 pub(crate) fn next_relative_change(updated: u64, now: u64) -> Option<std::time::Duration> {
     let age = now.saturating_sub(updated);
     let unit = match age {
@@ -692,69 +620,6 @@ impl StepTextFade {
     }
 }
 
-/// Animated state for one sidebar Session row (`DESIGN.md` §16.2, §16.7).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct SidebarRowMotion {
-    height: Tween,
-    fade: StepTextFade,
-}
-
-impl SidebarRowMotion {
-    /// Creates a settled row on the supplied animation clock.
-    pub(crate) fn new_at(show_progress: bool, reduce_motion: bool, now: Instant) -> Self {
-        Self {
-            height: Tween::settled_at(
-                sidebar_row_height(show_progress),
-                SIDEBAR_ROW_HEIGHT_DURATION,
-                reduce_motion,
-                now,
-            ),
-            fade: StepTextFade::new(reduce_motion),
-        }
-    }
-
-    /// Updates the row height and Step text animation for the current frame.
-    pub(crate) fn prepare(
-        &mut self,
-        show_progress: bool,
-        line: Option<&SidebarProgressLine>,
-        animate: bool,
-        now: Instant,
-    ) {
-        let reduce_motion = !animate;
-        self.height.set_reduce_motion(reduce_motion);
-        self.height
-            .retarget_at(sidebar_row_height(show_progress), now);
-        self.fade.set_reduce_motion(reduce_motion);
-        if show_progress {
-            self.fade.update(line.map(|line| line.text.as_str()), now);
-        }
-    }
-
-    /// Returns the current row height at `now`.
-    pub(crate) fn height_at(&self, now: Instant) -> f32 {
-        self.height.value_at(now)
-    }
-
-    /// Returns `true` while either the row height or Step text still animates.
-    pub(crate) fn active_at(&self, now: Instant) -> bool {
-        self.height.active_at(now) || self.fade.active_at(now)
-    }
-
-    /// Returns the Step text crossfade state.
-    pub(crate) fn fade(&self) -> &StepTextFade {
-        &self.fade
-    }
-}
-
-const fn sidebar_row_height(show_progress: bool) -> f32 {
-    if show_progress {
-        SIDEBAR_ROW_HEIGHT_PROGRESS
-    } else {
-        SIDEBAR_ROW_HEIGHT_SINGLE
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -765,12 +630,10 @@ mod tests {
     };
 
     use super::{
-        MAX_PLAN_SEGMENTS, PlanSegments, ProgressView, SIDEBAR_ROW_HEIGHT_DURATION,
-        SIDEBAR_ROW_HEIGHT_PROGRESS, SIDEBAR_ROW_HEIGHT_SINGLE, SPEC_TITLE_FLEX_SHRINK,
-        STALE_DOT_SIZE, STEP_TEXT_FADE, STEP_TEXT_FLEX_SHRINK, SessionProgressView,
-        SessionStateView, SidebarProgressLine, SidebarRowMotion, SidebarTicket, SpecDetailsView,
-        StepTextFade, TICKET_TITLE_FLEX_SHRINK, TicketDetailsView, TicketPartView, relative_time,
-        ticket_url,
+        MAX_PLAN_SEGMENTS, PlanSegments, ProgressView, SPEC_TITLE_FLEX_SHRINK, STALE_DOT_SIZE,
+        STEP_TEXT_FADE, STEP_TEXT_FLEX_SHRINK, SessionProgressView, SessionStateView,
+        SpecDetailsView, StepTextFade, TICKET_TITLE_FLEX_SHRINK, TicketDetailsView, TicketPartView,
+        relative_time, sidebar_activity_age, ticket_url,
     };
     use crate::theme::colors;
 
@@ -831,30 +694,13 @@ mod tests {
     }
 
     #[test]
-    fn step_view_stays_for_running_and_finished_turns() {
-        let progress = step(
-            2,
-            vec![
-                entry("Read spec", StepStatus::Done),
-                entry("Add a GPUI test", StepStatus::Current),
-            ],
-        );
-        for state in [SessionStateKind::Running, SessionStateKind::Idle] {
-            let view = ProgressView::from_session(Some(&progress), state);
-            assert!(
-                matches!(&view, ProgressView::Step(step) if step.text == "Add a GPUI test"),
-                "{state:?} kept its Step"
-            );
-        }
-        let finished = SessionProgressView::from_session(
-            Some(&progress),
-            SessionStateKind::Idle,
-            "Review changes",
-            NOW_MS,
-            true,
-        );
-        assert_eq!(finished.sidebar_line().position.as_deref(), Some("2/2"));
-        assert_eq!(finished.sidebar_line().text, "Add a GPUI test");
+    fn compact_sidebar_activity_age_uses_minutes_hours_and_days() {
+        assert_eq!(sidebar_activity_age(NOW_MS - 10_000, NOW_MS), "now");
+        assert_eq!(sidebar_activity_age(NOW_MS - 4 * 60_000, NOW_MS), "4m");
+        assert_eq!(sidebar_activity_age(NOW_MS - 19 * 60_000, NOW_MS), "19m");
+        assert_eq!(sidebar_activity_age(NOW_MS - 60 * 60_000, NOW_MS), "1h");
+        assert_eq!(sidebar_activity_age(NOW_MS - 3 * 3_600_000, NOW_MS), "3h");
+        assert_eq!(sidebar_activity_age(NOW_MS - 2 * 86_400_000, NOW_MS), "2d");
     }
 
     #[test]
@@ -956,110 +802,29 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_line_shows_step_position_and_text_from_the_shared_view() {
+    fn step_view_stays_for_running_and_finished_turns() {
         let progress = step(
-            3,
+            2,
             vec![
                 entry("Read spec", StepStatus::Done),
-                entry("Write tests", StepStatus::Done),
                 entry("Add a GPUI test", StepStatus::Current),
-                entry("Commit", StepStatus::Rest),
             ],
         );
-        let view = ProgressView::from_session(Some(&progress), SessionStateKind::Running);
-        assert_eq!(
-            SidebarProgressLine::from_view(&view),
-            SidebarProgressLine {
-                ticket: SidebarTicket::Hidden,
-                position: Some("3/4".to_owned()),
-                text: "Add a GPUI test".to_owned(),
-            }
-        );
-    }
-
-    #[test]
-    fn sidebar_line_without_a_step_shows_only_the_session_state() {
-        let cases = [
-            (SessionStateKind::NeedsYou, "Needs you"),
-            (SessionStateKind::Running, "Running"),
-            (SessionStateKind::WaitingForReply, "Waiting for reply"),
-            (SessionStateKind::Error, "Error"),
-            (SessionStateKind::Idle, "Idle"),
-        ];
-        for (state, label) in cases {
-            let view = ProgressView::from_session(None, state);
-            assert_eq!(
-                SidebarProgressLine::from_view(&view),
-                SidebarProgressLine {
-                    ticket: SidebarTicket::Hidden,
-                    position: None,
-                    text: label.to_owned(),
-                }
+        for state in [SessionStateKind::Running, SessionStateKind::Idle] {
+            let view = ProgressView::from_session(Some(&progress), state);
+            assert!(
+                matches!(&view, ProgressView::Step(step) if step.text == "Add a GPUI test"),
+                "{state:?} kept its Step"
             );
         }
-    }
-
-    #[test]
-    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
-    #[expect(
-        clippy::cognitive_complexity,
-        reason = "The assertions follow a single animation clock through motion changes"
-    )]
-    fn sidebar_row_height_and_step_text_animate_and_honor_reduce_motion() {
-        let t0 = Instant::now();
-        let first = SidebarProgressLine {
-            ticket: SidebarTicket::Hidden,
-            position: Some("1/2".to_owned()),
-            text: "First step".to_owned(),
-        };
-        let second = SidebarProgressLine {
-            ticket: SidebarTicket::Hidden,
-            position: Some("2/2".to_owned()),
-            text: "Second step".to_owned(),
-        };
-        let mut row = SidebarRowMotion::new_at(false, false, t0);
-        assert!((row.height_at(t0) - SIDEBAR_ROW_HEIGHT_SINGLE).abs() < 1e-4);
-
-        row.prepare(true, Some(&first), true, t0);
-        assert_eq!(row.fade().shown(), Some("First step"));
-        assert_eq!(row.fade().previous(), None);
-        assert!(row.active_at(t0));
-        let mid_height = row.height_at(t0 + SIDEBAR_ROW_HEIGHT_DURATION / 2);
-        assert!(mid_height > SIDEBAR_ROW_HEIGHT_SINGLE);
-        assert!(mid_height < SIDEBAR_ROW_HEIGHT_PROGRESS);
-        let t1 = t0 + SIDEBAR_ROW_HEIGHT_DURATION;
-        assert!(
-            !row.active_at(t1),
-            "initial transition settles after 200 ms"
+        let finished = SessionProgressView::from_session(
+            Some(&progress),
+            SessionStateKind::Idle,
+            "Review changes",
+            NOW_MS,
+            true,
         );
-        assert!((row.height_at(t1) - SIDEBAR_ROW_HEIGHT_PROGRESS).abs() < 1e-4);
-
-        row.prepare(true, Some(&second), true, t1);
-        assert_eq!(row.fade().shown(), Some("Second step"));
-        assert_eq!(row.fade().previous(), Some("First step"));
-        assert!(row.fade().active_at(t1));
-        let mid_phase = row.fade().phase_at(t1 + STEP_TEXT_FADE / 2);
-        assert!(mid_phase > 0.0 && mid_phase < 1.0);
-
-        row.prepare(false, Some(&second), true, t1);
-        let mid_down = row.height_at(t1 + SIDEBAR_ROW_HEIGHT_DURATION / 2);
-        assert!(mid_down < SIDEBAR_ROW_HEIGHT_PROGRESS);
-        assert!(mid_down > SIDEBAR_ROW_HEIGHT_SINGLE);
-        assert!(
-            (row.height_at(t1 + SIDEBAR_ROW_HEIGHT_DURATION) - SIDEBAR_ROW_HEIGHT_SINGLE).abs()
-                < 1e-4
-        );
-
-        let mut reduced = SidebarRowMotion::new_at(true, true, t0);
-        assert!((reduced.height_at(t0) - SIDEBAR_ROW_HEIGHT_PROGRESS).abs() < 1e-4);
-        reduced.prepare(true, Some(&first), false, t0);
-        reduced.prepare(true, Some(&second), false, t0);
-        assert_eq!(reduced.fade().shown(), Some("Second step"));
-        assert!((reduced.fade().phase_at(t0) - 1.0).abs() < 1e-4);
-        assert!(!reduced.active_at(t0));
-        reduced.prepare(false, None, false, t0);
-        assert!((reduced.height_at(t0) - SIDEBAR_ROW_HEIGHT_SINGLE).abs() < 1e-4);
-        assert!(!reduced.active_at(t0));
+        assert_eq!(finished.step.step_text(), Some("Add a GPUI test"));
     }
 
     #[test]
@@ -1275,49 +1040,6 @@ mod tests {
             }
         );
         assert!((STALE_DOT_SIZE - 4.0).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn sidebar_line_includes_ticket_part_and_step_part() {
-        let mut progress = bound_progress(42, ticket_data("Add a GPUI test", TicketState::Open));
-        progress.step = step(
-            3,
-            vec![
-                entry("Read spec", StepStatus::Done),
-                entry("Write tests", StepStatus::Done),
-                entry("Add a GPUI test", StepStatus::Current),
-                entry("Commit", StepStatus::Rest),
-            ],
-        )
-        .step;
-        let view = SessionProgressView::from_session(
-            Some(&progress),
-            SessionStateKind::Running,
-            "Review changes",
-            NOW_MS,
-            true,
-        );
-        assert_eq!(
-            view.sidebar_line(),
-            SidebarProgressLine {
-                ticket: SidebarTicket::Bound {
-                    number: 42,
-                    stale: false,
-                    stale_tooltip: None,
-                },
-                position: Some("3/4".to_owned()),
-                text: "Add a GPUI test".to_owned(),
-            }
-        );
-
-        let no_binding = SessionProgressView::from_session(
-            None,
-            SessionStateKind::Idle,
-            "Review changes",
-            NOW_MS,
-            true,
-        );
-        assert_eq!(no_binding.sidebar_line().ticket, SidebarTicket::Hidden);
     }
 
     #[test]

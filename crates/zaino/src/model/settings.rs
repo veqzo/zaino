@@ -115,8 +115,6 @@ pub(crate) struct ClientSettings {
     /// Reduce motion preference (`DESIGN.md` §5.1).
     pub reduce_motion: bool,
     pub(crate) ui_scale: UiScale,
-    /// Show the Session Progress line on sidebar Session rows (`DESIGN.md` §16.2, §16.5).
-    pub show_session_progress_in_sidebar: bool,
 }
 
 impl Default for ClientSettings {
@@ -128,7 +126,6 @@ impl Default for ClientSettings {
             custom_remote_template: String::new(),
             reduce_motion: false,
             ui_scale: UiScale::Normal,
-            show_session_progress_in_sidebar: true,
         }
     }
 }
@@ -723,11 +720,6 @@ impl SettingsViewModel {
         self.client.reduce_motion = reduce_motion;
     }
 
-    /// Sets whether sidebar Session rows show the Session Progress line.
-    pub fn set_show_session_progress_in_sidebar(&mut self, show: bool) {
-        self.client.show_session_progress_in_sidebar = show;
-    }
-
     /// Replaces the draft of a text field.
     pub(crate) fn set_text(&mut self, field: SettingsField, text: String) {
         let draft = match field {
@@ -837,11 +829,6 @@ impl SettingsViewModel {
     pub fn reduce_motion(&self) -> bool {
         self.client.reduce_motion
     }
-
-    /// Returns whether sidebar Session rows show the Session Progress line.
-    pub fn show_session_progress_in_sidebar(&self) -> bool {
-        self.client.show_session_progress_in_sidebar
-    }
 }
 
 #[cfg(test)]
@@ -853,7 +840,7 @@ mod tests {
 
     use super::{
         CLIENT_SETTINGS_FILE, ClientClock, ClientSettings, EditorPreset, SettingsViewModel,
-        client_settings_path_for,
+        UiScale, client_settings_path_for,
     };
     use crate::daemon_client::MockDaemonClient;
     use zaino_config::RetryClock as _;
@@ -1031,42 +1018,35 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_progress_setting_defaults_on_and_old_files_load() {
-        assert!(ClientSettings::default().show_session_progress_in_sidebar);
+    fn client_settings_with_removed_sidebar_progress_setting_load_and_save_without_it() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
         let path = tmp.path().join("client-settings.json");
-        std::fs::write(&path, r#"{"reduce_motion":true}"#).expect("write old settings");
+        std::fs::write(
+            &path,
+            r#"{"show_session_progress_in_sidebar":false,"reduce_motion":true,"editor_preset":"zed","ui_scale":"125","custom_local_template":"my-editor {path}"}"#,
+        )
+        .expect("write old settings");
+
         let loaded = ClientSettings::load_from_path(&path).expect("load old settings");
         assert!(loaded.reduce_motion);
+        assert_eq!(loaded.editor_preset, EditorPreset::Zed);
+        assert_eq!(loaded.ui_scale, UiScale::Large);
+        assert_eq!(loaded.custom_local_template, "my-editor {path}");
+
+        loaded.save_to_path(&path).expect("save settings");
+        let raw = std::fs::read_to_string(&path).expect("read saved settings");
+        let saved: serde_json::Value = serde_json::from_str(&raw).expect("saved JSON");
         assert!(
-            loaded.show_session_progress_in_sidebar,
-            "settings files without the new field default to on"
+            saved.get("show_session_progress_in_sidebar").is_none(),
+            "the removed setting is not saved again: {raw}"
         );
-    }
-
-    #[test]
-    fn client_settings_round_trip_sidebar_progress_setting() {
-        let tmp = tempfile::TempDir::new().expect("temp dir");
-        let path = tmp.path().join("client-settings.json");
-        let mut settings = ClientSettings::default();
-        assert!(settings.show_session_progress_in_sidebar);
-        settings.show_session_progress_in_sidebar = false;
-        settings.save_to_path(&path).expect("save");
-
-        let loaded = ClientSettings::load_from_path(&path).expect("load");
-        assert!(!loaded.show_session_progress_in_sidebar);
-        assert!(!loaded.reduce_motion);
-        assert_eq!(loaded.daemons, settings.daemons);
-    }
-
-    #[test]
-    fn settings_view_model_toggles_sidebar_progress_setting() {
-        let mut model = SettingsViewModel::new(ClientSettings::default());
-        assert!(model.show_session_progress_in_sidebar());
-        model.set_show_session_progress_in_sidebar(false);
-        assert!(!model.show_session_progress_in_sidebar());
-        model.set_show_session_progress_in_sidebar(true);
-        assert!(model.show_session_progress_in_sidebar());
+        assert_eq!(saved["reduce_motion"], true);
+        assert_eq!(saved["editor_preset"], "zed");
+        assert_eq!(saved["ui_scale"], "125");
+        assert_eq!(
+            ClientSettings::load_from_path(&path).expect("reload settings"),
+            loaded
+        );
     }
 
     #[test]

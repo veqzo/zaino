@@ -22,9 +22,6 @@ use gpui::{
 use zaino_protocol::{HarnessKind, SessionStateKind, UsageGetResult};
 
 use crate::assets::{FontFamilies, IconName};
-use crate::model::progress::{
-    SessionProgressView, SidebarProgressLine, SidebarRowMotion, SidebarTicket,
-};
 use crate::model::workspaces::{Tab, Workspaces};
 use crate::model::{NavRoute, SidebarItem, SyncBadge};
 use crate::motion::Tween;
@@ -33,8 +30,10 @@ use crate::theme::{colors, layout, unit};
 use crate::ui::KeyboardControl as _;
 use crate::ui::animation_slot::{AnimationSlot, fill as overlay_fill, overlay};
 use crate::ui::components::icon;
-use crate::ui::relative_clock::{RelativeClock, TicketTime};
-use crate::ui::shell::{ZainoShell, session_status, session_title, workspace_color};
+use crate::ui::relative_clock::RelativeClock;
+use crate::ui::shell::{
+    ZainoShell, session_pulses, session_status, session_title, workspace_color,
+};
 use crate::ui::sync_row::{PulseRing, sync_tooltip};
 use crate::ui::title_bar::TitleBar;
 
@@ -60,10 +59,6 @@ pub(crate) fn daemon_count_label(count: usize) -> String {
 const RING_OUTSET: f32 = (RING_MAX_DIAMETER - DOT_DIAMETER) / 2.0;
 
 /// Sidebar state published by the shell. It holds only what the Sidebar draws.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the Sidebar draws independent connection, tab and setting flags"
-)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SidebarModel {
     pub(crate) route: NavRoute,
@@ -74,7 +69,6 @@ pub(crate) struct SidebarModel {
     pub(crate) daemon_label: Option<String>,
     pub(crate) new_session_active: bool,
     pub(crate) collapsed: BTreeSet<String>,
-    pub(crate) show_progress: bool,
     pub(crate) show_github_tickets: bool,
     pub(crate) sync: SyncBadge,
     pub(crate) context_menu_target: Option<String>,
@@ -155,7 +149,6 @@ pub(crate) struct Sidebar {
     observations: Vec<Subscription>,
     session_focus: BTreeMap<String, FocusHandle>,
     group_motion: BTreeMap<String, Tween>,
-    row_motion: BTreeMap<String, SidebarRowMotion>,
     pulses: BTreeMap<String, Entity<PulseRing>>,
     session_bounds: Rc<RefCell<BTreeMap<String, Bounds<Pixels>>>>,
 }
@@ -187,7 +180,6 @@ impl Sidebar {
             observations: Vec::new(),
             session_focus: BTreeMap::new(),
             group_motion: BTreeMap::new(),
-            row_motion: BTreeMap::new(),
             pulses: BTreeMap::new(),
             session_bounds: Rc::new(RefCell::new(BTreeMap::new())),
         }
@@ -232,7 +224,6 @@ impl Sidebar {
                     .map(|session| session.id.clone())
             })
             .collect();
-        self.row_motion.retain(|id, _| ids.contains(id));
         self.pulses.retain(|id, _| ids.contains(id));
         self.pulse_slots.retain(|id, _| ids.contains(id));
         self.group_motion
@@ -279,7 +270,7 @@ impl Sidebar {
         for (id, slot) in &self.pulse_slots {
             let running = workspaces
                 .session(id)
-                .is_some_and(|session| session.state == SessionStateKind::Running);
+                .is_some_and(|session| session_pulses(session.state));
             if running && let Some(pulse) = self.pulses.get(id) {
                 overlays.extend(ring(slot, pulse));
             }
@@ -318,7 +309,6 @@ impl Sidebar {
             return content;
         }
 
-        let animate = !cx.reduce_motion() && window.is_window_active() && window.is_visible();
         let now_ms = self.clock.read(cx).millis(frame_time);
         let daemon_count = state.daemon_count;
         let daemon_label = state.daemon_label.clone();
@@ -337,13 +327,15 @@ impl Sidebar {
         let frame = rows::RowFrame {
             state,
             model,
-            now,
             now_ms,
-            animate,
         };
         for workspace in model.workspaces() {
             let id = workspace.id.clone();
             let collapsed = state.collapsed.contains(&id);
+            let needs_you = collapsed
+                && model
+                    .sessions_in(&workspace.id)
+                    .any(|session| session.state == SessionStateKind::NeedsYou);
 
             let tag = if workspace.daemon.0.is_some() {
                 daemon_label.clone().or_else(|| workspace.daemon.0.clone())
@@ -362,7 +354,7 @@ impl Sidebar {
                 }
                 motion.value_at(now)
             };
-            let mut group = self.workspace_group(workspace, tag, progress, model, cx);
+            let mut group = self.workspace_group(workspace, tag, progress, needs_you, model, cx);
             if !collapsed || progress > 0.0 {
                 let mut content_height = 0.0_f32;
                 let mut sessions = div()
@@ -375,7 +367,7 @@ impl Sidebar {
                 for session in model.sessions_in(&workspace.id) {
                     let id = session.id.clone();
                     row_ids.push(id.clone());
-                    let (row, height) = self.session_row(session, &frame, window, cx);
+                    let (row, height) = self.session_row(session, &frame, cx);
                     content_height += height;
                     sessions = sessions.child(row);
                 }
@@ -425,7 +417,7 @@ impl Sidebar {
                 ),
         );
         if scroll_tree {
-            content.child(crate::ui::scrollbar::scrolled("workspace-tree", tree))
+            content.child(crate::ui::scrollbar::scrolled("workspace-tree", tree).in_right_gutter())
         } else {
             content.child(tree)
         }
@@ -612,7 +604,8 @@ impl Render for Sidebar {
                 .flex()
                 .flex_col()
                 .child(body);
-            sidebar = sidebar.child(crate::ui::scrollbar::scrolled("workspace-tree", scroll));
+            sidebar = sidebar
+                .child(crate::ui::scrollbar::scrolled("workspace-tree", scroll).in_right_gutter());
         } else {
             sidebar = sidebar
                 .child(brand)
@@ -765,102 +758,6 @@ fn render_sync_row(
     }
 
     row
-}
-
-fn sidebar_progress_line(
-    id: &str,
-    line: &SidebarProgressLine,
-    phase: f32,
-    shown: &str,
-    previous: Option<&str>,
-    fonts: &FontFamilies,
-    time: &TicketTime,
-) -> Div {
-    let line_selector = format!("session-row-progress-{id}");
-    let mut row = div()
-        .debug_selector(move || line_selector.clone())
-        .pl(unit(12.0))
-        .h(unit(14.0))
-        .min_w(unit(0.0))
-        .flex()
-        .items_center()
-        .gap(unit(4.0))
-        .text_size(unit(11.0))
-        .text_color(colors::TEXT_3.to_hsla());
-    if let SidebarTicket::Bound {
-        number,
-        stale,
-        stale_tooltip,
-    } = &line.ticket
-    {
-        let ticket_selector = format!("session-row-ticket-{id}-#{number}");
-        let mut ticket = div()
-            .debug_selector(move || ticket_selector.clone())
-            .flex()
-            .items_center()
-            .gap(unit(4.0))
-            .flex_shrink_0()
-            .font_family(fonts.mono.clone())
-            .text_color(colors::TEXT_MUTED.to_hsla())
-            .child(format!("#{number}"));
-        if *stale {
-            let dot_id = format!("session-row-stale-{id}");
-            let mut dot = div()
-                .id(dot_id.clone())
-                .debug_selector(move || dot_id.clone())
-                .size(unit(crate::model::progress::STALE_DOT_SIZE))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(colors::WARNING.to_hsla());
-            if let Some(tooltip) = stale_tooltip {
-                dot = dot.tooltip(time.tooltip(tooltip));
-            }
-            ticket = ticket.child(dot);
-        }
-        row = row.child(ticket);
-    }
-    if let Some(position) = &line.position {
-        let position_selector = format!("session-row-position-{id}-{position}");
-        row = row.child(
-            div()
-                .debug_selector(move || position_selector.clone())
-                .flex_shrink_0()
-                .font_family(fonts.mono.clone())
-                .text_color(colors::TEXT_MUTED.to_hsla())
-                .child(position.clone()),
-        );
-    }
-    let text_selector = format!("session-row-step-{id}-{shown}");
-    let mut text = div()
-        .relative()
-        .flex_1()
-        .min_w(unit(0.0))
-        .h(unit(14.0))
-        .overflow_hidden()
-        .child(
-            div()
-                .debug_selector(move || text_selector.clone())
-                .truncate()
-                .opacity(phase)
-                .child(shown.to_owned()),
-        );
-    if phase < 1.0
-        && let Some(previous) = previous
-    {
-        let previous_selector = format!("session-row-previous-{id}-{previous}");
-        text = text.child(
-            div()
-                .debug_selector(move || previous_selector.clone())
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .truncate()
-                .opacity(1.0 - phase)
-                .child(previous.to_owned()),
-        );
-    }
-    row.child(text)
 }
 
 #[cfg(test)]

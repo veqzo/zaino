@@ -5446,32 +5446,41 @@ async fn failed_tool_and_stopped_session_rows_show_failed_and_idle(app: &mut Tes
         });
         fixture.emit(seq, event);
     }
-    fixture.wait(format!("session-row-step-{id}-Add a GPUI test").leak());
-    fixture.wait(format!("session-row-position-{id}-3/4").leak());
-
     fixture.click("session-cancel");
-    fixture.wait(format!("session-row-step-{id}-Idle").leak());
+    fixture.wait_until("a stopped Session", |fixture| {
+        fixture.root_shell.read_with(&fixture.view, |shell, _| {
+            shell
+                .workspace_shell
+                .model
+                .session(&id)
+                .is_some_and(|session| session.state == SessionStateKind::Idle)
+        })
+    });
     assert!(
         fixture
             .view
             .drawn_bounds(format!("session-row-position-{id}-3/4").leak())
+            .is_none(),
+        "the sidebar row never shows the plan Step"
+    );
+    assert!(
+        fixture
+            .view
+            .drawn_bounds(format!("session-row-step-{id}-Add a GPUI test").leak())
             .is_none()
     );
 }
 
 #[gpui::test]
-async fn sidebar_row_shows_progress_line_and_setting_off_shrinks_rows_and_keeps_pill(
-    app: &mut TestAppContext,
-) {
+async fn sidebar_row_stays_one_line_and_composer_pill_keeps_the_step(app: &mut TestAppContext) {
     use zaino_protocol::StepStatus;
 
     let mut fixture = Fixture::new(app).await.unwrap();
-    let row_selector: &'static str = format!("session-{}", fixture.session_id).leak();
-    let line_selector: &'static str = format!("session-row-progress-{}", fixture.session_id).leak();
-    let initial = fixture.wait(row_selector);
-    assert_eq!(initial.size.height, px(40.0));
-    fixture.wait(line_selector);
-    fixture.wait(format!("session-row-step-{}-Idle", fixture.session_id).leak());
+    let id = fixture.session_id.clone();
+    let row_selector: &'static str = format!("session-{id}").leak();
+    let line_selector: &'static str = format!("session-row-progress-{id}").leak();
+    assert_eq!(fixture.wait(row_selector).size.height, px(28.0));
+    assert!(fixture.view.drawn_bounds(line_selector).is_none());
 
     fixture.emit(
         1,
@@ -5487,23 +5496,24 @@ async fn sidebar_row_shows_progress_line_and_setting_off_shrinks_rows_and_keeps_
             ),
         },
     );
-    fixture.wait(format!("session-row-step-{}-Add a GPUI test", fixture.session_id).leak());
-    fixture.wait(format!("session-row-position-{}-3/4", fixture.session_id).leak());
-
-    fixture.view.update(|_, cx| cx.set_reduce_motion(true));
-    fixture.root_shell.update(&mut fixture.view, |shell, cx| {
-        shell.settings_page.update(cx, |page, cx| {
-            page.set_show_session_progress_in_sidebar(false, cx);
-        });
-    });
     fixture.view.run_until_parked_with_frame();
-    let single = fixture.wait(row_selector);
-    assert_eq!(single.size.height, px(28.0));
+    assert_eq!(fixture.wait(row_selector).size.height, px(28.0));
     assert!(fixture.view.drawn_bounds(line_selector).is_none());
+    for selector in [
+        format!("session-row-step-{id}-Add a GPUI test"),
+        format!("session-row-position-{id}-3/4"),
+    ] {
+        let selector: &'static str = selector.leak();
+        assert!(
+            fixture.view.drawn_bounds(selector).is_none(),
+            "the sidebar must not show the plan Step: {selector}"
+        );
+    }
 
     fixture.open_session();
     fixture.wait("session-progress-pill");
     fixture.wait("session-progress-step-Add a GPUI test");
+    fixture.wait("session-progress-position-3-4");
 }
 
 #[gpui::test]
@@ -5561,6 +5571,16 @@ fn mock_ticket(title: &str, state: TicketState) -> TicketData {
     }
 }
 
+fn assert_not_drawn(fixture: &mut Fixture, selectors: &[String]) {
+    for selector in selectors {
+        let leaked: &'static str = selector.clone().leak();
+        assert!(
+            fixture.view.drawn_bounds(leaked).is_none(),
+            "{selector} must not render"
+        );
+    }
+}
+
 fn ticket_progress(
     number: u64,
     ticket: Option<TicketData>,
@@ -5604,6 +5624,13 @@ async fn github_off_shows_title_and_step(app: &mut TestAppContext) {
             .drawn_bounds("session-progress-ticket-number-42")
             .is_none()
     );
+    assert!(
+        fixture
+            .view
+            .drawn_bounds(format!("session-row-ticket-{}-#42", fixture.session_id).leak())
+            .is_none(),
+        "the sidebar also hides the Ticket number when GitHub is off"
+    );
 }
 
 #[gpui::test]
@@ -5644,8 +5671,13 @@ async fn mock_scenarios_cover_ticket_step_spec_no_binding_no_plan_failure_and_40
     fixture.wait("session-progress-position-2-4");
     fixture.wait("session-progress-step-Add a GPUI test");
     fixture.wait(format!("session-row-ticket-{id}-#42").leak());
-    fixture.wait(format!("session-row-position-{id}-2/4").leak());
-    fixture.wait(format!("session-row-step-{id}-Add a GPUI test").leak());
+    assert_not_drawn(
+        &mut fixture,
+        &[
+            format!("session-row-position-{id}-2/4"),
+            format!("session-row-step-{id}-Add a GPUI test"),
+        ],
+    );
 
     // Spec bound.
     let mut spec = mock_ticket("Session Progress", TicketState::Open);
@@ -5667,16 +5699,16 @@ async fn mock_scenarios_cover_ticket_step_spec_no_binding_no_plan_failure_and_40
             .is_none()
     );
 
-    // No binding: Session title in the pill, only the Step part in the sidebar.
+    // No binding: Session title in the pill and sidebar; the Step stays only in the pill.
     fixture.set_progress(3, progress_step(1, &[("First step", StepStatus::Current)]));
     fixture.wait("session-progress-ticket-title-Review changes");
     fixture.wait("session-progress-step-First step");
-    fixture.wait(format!("session-row-step-{id}-First step").leak());
-    assert!(
-        fixture
-            .view
-            .drawn_bounds(format!("session-row-ticket-{id}-#28").leak())
-            .is_none()
+    assert_not_drawn(
+        &mut fixture,
+        &[
+            format!("session-row-ticket-{id}-#28"),
+            format!("session-row-step-{id}-First step"),
+        ],
     );
 
     // No plan: Session state instead of the Step.
@@ -5700,7 +5732,8 @@ async fn mock_scenarios_cover_ticket_step_spec_no_binding_no_plan_failure_and_40
         },
     );
     fixture.wait("session-progress-state-Needs you");
-    fixture.wait(format!("session-row-step-{id}-Needs you").leak());
+    fixture.wait(format!("session-row-tag-{id}-Allow?").leak());
+    assert_not_drawn(&mut fixture, &[format!("session-row-step-{id}-Needs you")]);
     assert!(fixture.view.drawn_bounds("session-progress-bar").is_none());
 
     // Refresh failed: stale dot, tooltip tooltip data and recovery step.
@@ -5734,6 +5767,7 @@ async fn mock_scenarios_cover_ticket_step_spec_no_binding_no_plan_failure_and_40
         ticket_progress(42, None, Some(TicketError::NotFound), false, None, None),
     );
     fixture.wait("session-progress-ticket-unavailable");
+    fixture.wait(format!("session-row-ticket-{id}-#42").leak());
     fixture.click("session-progress-pill");
     fixture.wait("ticket-details");
     fixture.wait("ticket-details-header-#42 · Ticket unavailable");
@@ -5747,6 +5781,7 @@ async fn mock_scenarios_cover_ticket_step_spec_no_binding_no_plan_failure_and_40
         ticket_progress(42, None, Some(TicketError::GhMissing), false, None, None),
     );
     fixture.wait("session-progress-ticket-number-42");
+    fixture.wait(format!("session-row-ticket-{id}-#42").leak());
     assert!(
         fixture
             .view

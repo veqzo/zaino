@@ -220,6 +220,7 @@ impl Sidebar {
             colors::SIDEBAR_SESSION_TEXT
         };
         let mut line = div()
+            .flex_1()
             .flex()
             .items_center()
             .gap(unit(8.0))

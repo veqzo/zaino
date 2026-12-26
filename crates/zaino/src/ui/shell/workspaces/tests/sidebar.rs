@@ -955,3 +955,13 @@ async fn sidebar_scrollbar_stays_clear_of_workspace_chevrons_and_tags(app: &mut 
         "scrollbar thumb touches a Session tag: {thumb:?}, {tag:?}"
     );
 }
+
+#[gpui::test]
+async fn a_short_session_title_keeps_its_tag_at_the_right_edge(app: &mut TestAppContext) {
+    let mut fixture = Fixture::with_session(app, None, 1, SessionStateKind::NeedsYou, 0)
+        .await
+        .unwrap();
+    let row = fixture.wait(format!("session-{}", fixture.session_id).leak());
+    let tag = fixture.wait(format!("session-row-tag-{}-Allow?", fixture.session_id).leak());
+    assert_eq!(tag.right(), row.right() - gpui::px(8.0));
+}

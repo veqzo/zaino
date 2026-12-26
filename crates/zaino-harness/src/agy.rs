@@ -995,6 +995,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     hook_matcher,
     usage_source: |_| crate::UsageSource::Command(usage::READER),
     usage_program: Some(usage::READER.program),
+    default_login_mode: crate::LoginMode::Private,
     secret_env_vars: &[],
     account_reader: None,
     limit_signal: failures::limit_signal,
@@ -1047,7 +1048,6 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     acp_launch_spec,
     session_login_requires_program: true,
     session_config: Some(crate::harness::SessionConfigSlot {
-        default_login_mode: crate::LoginMode::Private,
         login: |input| match input.mode {
             crate::LoginMode::Private => Ok(crate::LoginBinding::LinkedFiles(
                 session_credential_links(input.home, input.root),

@@ -131,6 +131,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     hook_matcher: |tool| Some(hook_matcher(tool)),
     usage_source: |_| crate::UsageSource::Http(usage::READER),
     usage_program: None,
+    default_login_mode: crate::LoginMode::Private,
     secret_env_vars: &[session::LOGIN_VAR],
     account_reader: Some(usage::ACCOUNT_READER),
     limit_signal: usage::limit_signal,

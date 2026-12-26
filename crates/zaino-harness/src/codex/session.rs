@@ -32,7 +32,6 @@ const MAX_SKILL_SCAN_DEPTH: usize = 6;
 const MAX_SKILL_DIRS_PER_ROOT: usize = 2000;
 
 pub(super) const CONFIG_SLOT: SessionConfigSlot = SessionConfigSlot {
-    default_login_mode: LoginMode::Shared,
     login: |input| match input.mode {
         LoginMode::Shared => Ok(LoginBinding::NativeHome),
         LoginMode::Private => Err(LoginError::Unsupported),

@@ -220,14 +220,6 @@ impl SessionPlan {
 }
 
 impl Harness {
-    /// Default login mode for new Sessions of this Harness.
-    pub fn default_login_mode(self) -> LoginMode {
-        self.adapter()
-            .session_config
-            .as_ref()
-            .map_or(LoginMode::Private, |slot| slot.default_login_mode)
-    }
-
     /// Select and validate the credential source without exposing its value.
     pub fn resolve_login<'a>(
         self,

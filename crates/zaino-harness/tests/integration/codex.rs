@@ -45,10 +45,15 @@ fn make_ctx<'a>(
 }
 
 #[test]
-fn codex_usage_slot_reports_unsupported_and_login_resolves_shared() {
+fn codex_session_and_usage_slots_report_expected_capabilities() {
     assert!(Harness::Codex.has_session_config());
+    assert_eq!(
+        Harness::Codex.program(ProgramPurpose::Usage),
+        Some(std::path::PathBuf::from("codex"))
+    );
     assert_eq!(Harness::Codex.default_login_mode(), LoginMode::Shared);
-    assert!(Harness::Codex.program(ProgramPurpose::Usage).is_none());
+    assert!(Harness::Codex.secret_env_vars().contains(&"OPENAI_API_KEY"));
+    assert!(Harness::Codex.secret_env_vars().contains(&"CODEX_API_KEY"));
     let secrets = SecretMap::new();
     let shared_inputs = LoginInputs {
         home: Path::new("/tmp/home"),

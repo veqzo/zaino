@@ -1,7 +1,7 @@
 use super::*;
 use gpui::Background;
 
-fn background_at(fixture: &mut Fixture, bounds: Bounds<Pixels>) -> Background {
+fn background_at(fixture: &mut Fixture, bounds: Bounds<Pixels>) -> Option<Background> {
     let scale = fixture.view.update(|window, _| window.scale_factor());
     let target = bounds.scale(scale);
     let quads = fixture.view.update(|window, _| window.painted_quads());
@@ -14,7 +14,6 @@ fn background_at(fixture: &mut Fixture, bounds: Bounds<Pixels>) -> Background {
                 && (quad.bounds.bottom().as_f32() - target.bottom().as_f32()).abs() <= 1.0
         })
         .map(|quad| quad.background)
-        .unwrap()
 }
 
 fn seed_large_effective(client: &MockDaemonClient, drifted: bool) {
@@ -129,10 +128,10 @@ async fn drift_dot_uses_the_same_colour_in_files_and_effective(app: &mut TestApp
     enable_reduce_motion(&mut fixture);
     fixture.click("nav-agent-config");
     let files_dot = fixture.wait("file-drift-dot-skills/pkce/SKILL.md");
-    let files_color = background_at(&mut fixture, files_dot);
+    let files_color = background_at(&mut fixture, files_dot).unwrap();
     compute_effective(&mut fixture);
     let effective_dot = fixture.wait("effective-drift-dot-AT START-0");
-    let effective_color = background_at(&mut fixture, effective_dot);
+    let effective_color = background_at(&mut fixture, effective_dot).unwrap();
     assert_eq!(
         files_color, effective_color,
         "Files and Effective drift dots differ"

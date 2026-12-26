@@ -823,7 +823,7 @@ fn harness_label(harness: HarnessKind) -> Div {
         .items_center()
         .gap(unit(5.0))
         .text_color(colors::TEXT.to_hsla())
-        .child(icon(look.icon, look.color).size(unit(11.0)))
+        .child(icon(look.icon, look.icon_color).size(unit(11.0)))
         .child(harness.display_name())
 }
 

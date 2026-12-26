@@ -1997,7 +1997,7 @@ async fn offline_bar_height_follows_the_connections(app: &mut TestAppContext) {
     });
     fixture.view.run_until_parked_with_frame();
     let offline = height(&mut fixture);
-    assert!((offline - 90.5).abs() <= 1.0, "offline {offline}");
+    assert!((offline - 80.0).abs() <= 1.0, "offline {offline}");
 
     peer.update(&mut fixture.view, |shell, cx| {
         *shell.connection = ConnectionState::Offline {
@@ -2007,7 +2007,7 @@ async fn offline_bar_height_follows_the_connections(app: &mut TestAppContext) {
     });
     fixture.view.run_until_parked_with_frame();
     let both = height(&mut fixture);
-    assert!((both - 101.0).abs() <= 1.0, "both offline {both}");
+    assert!((both - 90.5).abs() <= 1.0, "both offline {both}");
 }
 
 #[gpui::test]

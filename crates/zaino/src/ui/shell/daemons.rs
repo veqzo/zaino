@@ -168,11 +168,11 @@ impl ZainoShell {
 impl Connections {
     fn bar_height_design(&self, cx: &gpui::App) -> f32 {
         let mut height = 13.0;
-        for source in &self.sources {
-            let has_button = source.as_ref().is_some_and(|source| {
-                let state = source.read(cx);
-                state.is_offline() || state.is_connected()
-            });
+        for (index, source) in self.sources.iter().enumerate() {
+            let has_button = index != self.selected
+                && source
+                    .as_ref()
+                    .is_some_and(|source| source.read(cx).is_offline());
             height += if has_button { 42.0 } else { 31.5 };
         }
         let count = self.rows.len();
@@ -284,8 +284,10 @@ impl Render for Connections {
                 continue;
             };
             let state = &**source.read(cx);
+            let selected = index == self.selected;
             let status = match state {
                 ConnectionState::Connected { .. } => "Connected".to_owned(),
+                ConnectionState::Offline { .. } if selected => "Offline".to_owned(),
                 ConnectionState::Offline { reason } => format!("Offline · {reason}"),
                 _ => "Connecting…".to_owned(),
             };
@@ -320,7 +322,7 @@ impl Render for Connections {
                             .on_click(cx.listener(move |this, _, _, cx| this.select(index, cx)))
                             .child(format!("{label} · {status}")),
                     )
-                    .when(state.is_offline() || state.is_connected(), |row| {
+                    .when(state.is_offline() && !selected, |row| {
                         row.child(
                             button(
                                 format!("daemon-reconnect-{index}"),

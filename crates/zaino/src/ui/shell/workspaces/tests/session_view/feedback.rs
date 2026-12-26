@@ -104,6 +104,11 @@ async fn offline_bar_stays_inside_the_rounded_panel(app: &mut TestAppContext) {
             let page = cx.new(|cx| crate::ui::views::SettingsPage::new(rt.clone(), None, cx));
             ZainoShell::build(rt, fonts, page, cx)
         });
+        peer.update(cx, |peer, _| {
+            *peer.connection = ConnectionState::Offline {
+                reason: "gone".into(),
+            };
+        });
         shell.set_remotes(vec![("vps".into(), peer)], cx);
         *shell.connection = ConnectionState::Offline {
             reason: "gone".into(),
@@ -112,7 +117,7 @@ async fn offline_bar_stays_inside_the_rounded_panel(app: &mut TestAppContext) {
     });
     let main = fixture.wait("main-panel");
     let first = fixture.wait("daemon-select-0");
-    let reconnect = fixture.wait("daemon-reconnect-0");
+    let reconnect = fixture.wait("daemon-reconnect-1");
     assert!(first.top() - main.top() >= px(12.0), "{first:?} {main:?}");
     assert!(
         main.right() - reconnect.right() >= px(14.0),

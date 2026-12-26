@@ -80,26 +80,25 @@ impl UsageManager {
                 .refused
                 .is_some_and(|(_, count)| count >= state.refusal_limit)
             {
-                tokio::select! {
-                    () = shutdown.cancelled() => break,
-                    () = demanded(&mut demand, false) => continue,
-                    result = wake.changed() => {
-                        if result.is_ok() {
-                            state.on_manual_refresh();
-                        }
-                        continue;
-                    }
-                    () = tokio::time::sleep(config.poll_interval) => continue,
+                if wait_after_refusal(
+                    &shutdown,
+                    &mut demand,
+                    &mut wake,
+                    &mut state,
+                    config.poll_interval,
+                )
+                .await
+                {
+                    continue;
                 }
+                break;
             }
             let Some(mut child) =
                 spawn_app_server(program, leading_args, reader, self.paths.home_dir())
             else {
-                restart_attempt = restart_attempt.wrapping_add(1);
-                let revision = self.revision(harness).await;
-                self.publish_failure(harness, revision).await;
-                let Some(wait_until) =
-                    restart_backoff.record(restart_attempt, None, Instant::now())
+                let Some(wait_until) = self
+                    .record_restart(harness, &mut restart_attempt, &mut restart_backoff)
+                    .await
                 else {
                     continue;
                 };
@@ -142,11 +141,9 @@ impl UsageManager {
                     if had_success {
                         restart_backoff.reset(restart_attempt.wrapping_add(1));
                     }
-                    restart_attempt = restart_attempt.wrapping_add(1);
-                    let revision = self.revision(harness).await;
-                    self.publish_failure(harness, revision).await;
-                    let Some(wait_until) =
-                        restart_backoff.record(restart_attempt, None, Instant::now())
+                    let Some(wait_until) = self
+                        .record_restart(harness, &mut restart_attempt, &mut restart_backoff)
+                        .await
                     else {
                         continue;
                     };
@@ -166,6 +163,69 @@ impl UsageManager {
         }
     }
 
+    async fn record_restart(
+        &self,
+        harness: Harness,
+        attempt: &mut u64,
+        backoff: &mut Backoff,
+    ) -> Option<Instant> {
+        *attempt = attempt.wrapping_add(1);
+        let revision = self.revision(harness).await;
+        self.publish_failure(harness, revision).await;
+        backoff.record(*attempt, None, Instant::now())
+    }
+    async fn handle_handshake(
+        &self,
+        harness: Harness,
+        state: &mut PollState,
+        login_digest: [u8; 32],
+        handshake: Result<Fetch<()>, tokio::time::error::Elapsed>,
+    ) -> Result<(), AppServerExit> {
+        match handshake {
+            Ok(Fetch::Read(())) => {}
+            Ok(Fetch::Refused) => {
+                if let PollAction::StartPass(pass) =
+                    state.on_token(Some(login_digest), Instant::now())
+                {
+                    state.on_usage_outcome(
+                        pass,
+                        login_digest,
+                        &Fetch::<()>::Refused,
+                        Instant::now(),
+                    );
+                }
+                let revision = self.revision(harness).await;
+                self.publish_failure(harness, revision).await;
+                return Err(
+                    if state
+                        .refused
+                        .is_some_and(|(_, count)| count >= state.refusal_limit)
+                    {
+                        AppServerExit::RefusedStop
+                    } else {
+                        AppServerExit::Exited { had_success: false }
+                    },
+                );
+            }
+            Ok(Fetch::RateLimited(_) | Fetch::Failed) | Err(_) => {
+                return Err(AppServerExit::Exited { had_success: false });
+            }
+        }
+        Ok(())
+    }
+    async fn expire_request(
+        &self,
+        harness: Harness,
+        state: &mut PollState,
+        login_digest: [u8; 32],
+        replies: &mut Replies,
+    ) {
+        if let Some((_, pass, _)) = replies.in_flight.take() {
+            state.on_usage_outcome(pass, login_digest, &Fetch::<()>::Failed, Instant::now());
+            let revision = self.revision(harness).await;
+            self.publish_failure(harness, revision).await;
+        }
+    }
     #[expect(
         clippy::too_many_arguments,
         reason = "keeps persistent app-server connection state explicit without a wrapper struct"
@@ -195,74 +255,44 @@ impl UsageManager {
                 app_server_handshake(&mut stdin, &mut stdout, &mut buffer, reader),
             ) => result,
         };
-        match handshake {
-            Ok(Fetch::Read(())) => {}
-            Ok(Fetch::Refused) => {
-                if let PollAction::StartPass(pass) =
-                    state.on_token(Some(login_digest), Instant::now())
-                {
-                    state.on_usage_outcome(
-                        pass,
-                        login_digest,
-                        &Fetch::<()>::Refused,
-                        Instant::now(),
-                    );
-                }
-                let revision = self.revision(harness).await;
-                self.publish_failure(harness, revision).await;
-                return if state
-                    .refused
-                    .is_some_and(|(_, count)| count >= state.refusal_limit)
-                {
-                    AppServerExit::RefusedStop
-                } else {
-                    AppServerExit::Exited { had_success: false }
-                };
-            }
-            Ok(Fetch::RateLimited(_) | Fetch::Failed) | Err(_) => {
-                return AppServerExit::Exited { had_success: false };
-            }
+        if let Err(exit) = self
+            .handle_handshake(harness, state, login_digest, handshake)
+            .await
+        {
+            return exit;
         }
 
         let mut next_id: i64 = 2;
-        let mut in_flight: Option<(i64, u64, Instant)> = None;
-        let mut last_full: Option<serde_json::Value> = None;
+        let mut replies = Replies::default();
         let mut chunk = [0_u8; 4096];
-        let mut had_success = false;
 
-        // Respect any remaining next_read or rate-limit pause after restart or reconnect.
-        let waiting = state
+        // Respect a rate-limit pause after reconnect.
+        if state
             .effective_deadline()
-            .is_some_and(|at| Instant::now() < at);
-        if !waiting
-            && let PollAction::StartPass(pass) = state.on_token(Some(login_digest), Instant::now())
-        {
-            let id = next_id;
-            next_id += 1;
-            if write_json_line(
+            .is_none_or(|at| Instant::now() >= at)
+            && !try_start_request(
                 &mut stdin,
-                &serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "method": reader.read_method,
-                    "params": (reader.read_params)(),
-                }),
+                reader,
+                &mut next_id,
+                config,
+                state,
+                login_digest,
+                &mut replies,
             )
             .await
-            .is_err()
-            {
-                return AppServerExit::Exited { had_success };
-            }
-            in_flight = Some((id, pass, Instant::now() + config.read_timeout));
+        {
+            return AppServerExit::Exited {
+                had_success: replies.had_success,
+            };
         }
 
         loop {
-            let request_deadline = in_flight.map(|(_, _, deadline)| deadline);
-            let poll_deadline = if in_flight.is_none() {
-                state.effective_deadline()
-            } else {
-                None
-            };
+            let request_deadline = replies.in_flight.map(|(_, _, deadline)| deadline);
+            let poll_deadline = replies
+                .in_flight
+                .is_none()
+                .then(|| state.effective_deadline())
+                .flatten();
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return AppServerExit::Shutdown,
@@ -270,56 +300,25 @@ impl UsageManager {
                 result = wake.changed() => {
                     if result.is_ok() {
                         state.on_manual_refresh();
-                        if in_flight.is_none()
-                            && let PollAction::StartPass(pass) = state.on_token(Some(login_digest), Instant::now())
-                        {
-                            let id = next_id;
-                            next_id += 1;
-                            if write_json_line(
-                                &mut stdin,
-                                &serde_json::json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "method": reader.read_method,
-                                    "params": (reader.read_params)(),
-                                }),
-                            )
-                            .await
-                            .is_err()
-                            {
-                                return AppServerExit::Exited { had_success };
-                            }
-                            in_flight = Some((id, pass, Instant::now() + config.read_timeout));
+                        if replies.in_flight.is_none() && !try_start_request(
+                            &mut stdin, reader, &mut next_id, config, state, login_digest, &mut replies,
+                        ).await {
+                            return AppServerExit::Exited { had_success: replies.had_success };
                         }
                     }
                 }
                 () = sleep_until_opt(request_deadline), if request_deadline.is_some() => {
-                    if let Some((_, pass, _)) = in_flight.take() {
-                        state.on_usage_outcome(pass, login_digest, &Fetch::<()>::Failed, Instant::now());
-                        let revision = self.revision(harness).await;
-                        self.publish_failure(harness, revision).await;
-                    }
+                    self.expire_request(harness, state, login_digest, &mut replies).await;
                 }
                 () = sleep_until_opt(poll_deadline), if poll_deadline.is_some() => {
                     match state.on_token(Some(login_digest), Instant::now()) {
                         PollAction::StartPass(pass) => {
-                            let id = next_id;
-                            next_id += 1;
-                            if write_json_line(
-                                &mut stdin,
-                                &serde_json::json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "method": reader.read_method,
-                                    "params": (reader.read_params)(),
-                                }),
-                            )
-                            .await
-                            .is_err()
-                            {
-                                return AppServerExit::Exited { had_success };
-                            }
-                            in_flight = Some((id, pass, Instant::now() + config.read_timeout));
+                            let Some(request) = send_usage_request(
+                                &mut stdin, reader, &mut next_id, pass, config.read_timeout,
+                            ).await else {
+                                return AppServerExit::Exited { had_success: replies.had_success };
+                            };
+                            replies.in_flight = Some(request);
                         }
                         PollAction::Wait(_) | PollAction::ClearAndWait(_) => {
                             return AppServerExit::RefusedStop;
@@ -327,62 +326,143 @@ impl UsageManager {
                     }
                 }
                 read = stdout.read(&mut chunk) => {
-                    let Ok(read) = read else {
-                        return AppServerExit::Exited { had_success };
+                    let Ok(read @ 1..) = read else {
+                        return AppServerExit::Exited { had_success: replies.had_success };
                     };
-                    if read == 0 {
-                        return AppServerExit::Exited { had_success };
-                    }
                     buffer.extend_from_slice(&chunk[..read]);
-                    while let Some(newline) = buffer.iter().position(|&byte| byte == b'\n') {
-                        let line: Vec<u8> = buffer.drain(..=newline).collect();
-                        if line.len() > MAX_REPLY_BYTES {
-                            return AppServerExit::Exited { had_success };
-                        }
-                        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) else {
-                            return AppServerExit::Exited { had_success };
-                        };
-                        if let Some((req_id, pass, _)) = in_flight
-                            && value["id"].as_i64() == Some(req_id)
-                        {
-                            in_flight = None;
-                            if let Some(error) = value.get("error") {
-                                let outcome = classify_app_server_error(reader, error);
-                                state.on_usage_outcome(pass, login_digest, &outcome, Instant::now());
-                                let revision = self.revision(harness).await;
-                                self.publish_failure(harness, revision).await;
-                                if state
-                                    .refused
-                                    .is_some_and(|(_, count)| count >= state.refusal_limit)
-                                {
-                                    return AppServerExit::RefusedStop;
-                                }
-                            } else {
-                                had_success = true;
-                                let result = value["result"].clone();
-                                last_full = Some(result.clone());
-                                let windows = (reader.parse)(&result);
-                                state.on_usage_outcome(pass, login_digest, &Fetch::Read(()), Instant::now());
-                                // Always publish with the latest revision so updates are not lost
-                                // after an earlier Limited event or concurrent state change.
-                                let revision = self.revision(harness).await;
-                                self.publish_windows(harness, windows, None, revision).await;
-                            }
-                        } else if value["method"].as_str() == Some(reader.update_method) {
-                            let merged = last_full.get_or_insert_with(|| serde_json::json!({}));
-                            (reader.merge)(merged, &value["params"]);
-                            let windows = (reader.parse)(merged);
-                            let revision = self.revision(harness).await;
-                            self.publish_windows(harness, windows, None, revision).await;
-                        }
-                    }
-                    if buffer.len() > MAX_REPLY_BYTES {
-                        return AppServerExit::Exited { had_success };
+                    if let Err(exit) = self.process_replies(
+                        harness, reader, login_digest, state, &mut buffer, &mut replies,
+                    ).await {
+                        return exit;
                     }
                 }
             }
         }
     }
+    async fn record_reply_error(
+        &self,
+        harness: Harness,
+        reader: &AppServerUsageReader,
+        login_digest: [u8; 32],
+        state: &mut PollState,
+        pass: u64,
+        error: &serde_json::Value,
+    ) -> Result<(), AppServerExit> {
+        let outcome = classify_app_server_error(reader, error);
+        state.on_usage_outcome(pass, login_digest, &outcome, Instant::now());
+        let revision = self.revision(harness).await;
+        self.publish_failure(harness, revision).await;
+        if state
+            .refused
+            .is_some_and(|(_, count)| count >= state.refusal_limit)
+        {
+            return Err(AppServerExit::RefusedStop);
+        }
+        Ok(())
+    }
+    async fn process_replies(
+        &self,
+        harness: Harness,
+        reader: &AppServerUsageReader,
+        login_digest: [u8; 32],
+        state: &mut PollState,
+        buffer: &mut Vec<u8>,
+        replies: &mut Replies,
+    ) -> Result<(), AppServerExit> {
+        while let Some(newline) = buffer.iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = buffer.drain(..=newline).collect();
+            if line.len() > MAX_REPLY_BYTES {
+                return Err(AppServerExit::Exited {
+                    had_success: replies.had_success,
+                });
+            }
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) else {
+                return Err(AppServerExit::Exited {
+                    had_success: replies.had_success,
+                });
+            };
+            if let Some((req_id, pass, _)) = replies.in_flight
+                && value["id"].as_i64() == Some(req_id)
+            {
+                replies.in_flight = None;
+                if let Some(error) = value.get("error") {
+                    self.record_reply_error(harness, reader, login_digest, state, pass, error)
+                        .await?;
+                } else {
+                    replies.had_success = true;
+                    let result = value["result"].clone();
+                    replies.last_full = Some(result.clone());
+                    let windows = (reader.parse)(&result);
+                    state.on_usage_outcome(pass, login_digest, &Fetch::Read(()), Instant::now());
+                    // Always publish with the latest revision so updates are not lost
+                    // after an earlier Limited event or concurrent state change.
+                    let revision = self.revision(harness).await;
+                    self.publish_windows(harness, windows, None, revision).await;
+                }
+            } else if value["method"].as_str() == Some(reader.update_method) {
+                let merged = replies
+                    .last_full
+                    .get_or_insert_with(|| serde_json::json!({}));
+                (reader.merge)(merged, &value["params"]);
+                let windows = (reader.parse)(merged);
+                let revision = self.revision(harness).await;
+                self.publish_windows(harness, windows, None, revision).await;
+            }
+        }
+        if buffer.len() > MAX_REPLY_BYTES {
+            return Err(AppServerExit::Exited {
+                had_success: replies.had_success,
+            });
+        }
+        Ok(())
+    }
+}
+#[derive(Default)]
+struct Replies {
+    in_flight: Option<(i64, u64, Instant)>,
+    last_full: Option<serde_json::Value>,
+    had_success: bool,
+}
+async fn wait_after_refusal(
+    shutdown: &CancellationToken,
+    demand: &mut watch::Receiver<usize>,
+    wake: &mut watch::Receiver<u64>,
+    state: &mut PollState,
+    interval: Duration,
+) -> bool {
+    tokio::select! {
+        () = shutdown.cancelled() => false,
+        () = demanded(demand, false) => true,
+        result = wake.changed() => {
+            if result.is_ok() {
+                state.on_manual_refresh();
+            }
+            true
+        }
+        () = tokio::time::sleep(interval) => true,
+    }
+}
+async fn send_usage_request(
+    stdin: &mut tokio::process::ChildStdin,
+    reader: &AppServerUsageReader,
+    next_id: &mut i64,
+    pass: u64,
+    timeout: Duration,
+) -> Option<(i64, u64, Instant)> {
+    let id = *next_id;
+    *next_id += 1;
+    write_json_line(
+        stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": reader.read_method,
+            "params": (reader.read_params)(),
+        }),
+    )
+    .await
+    .ok()?;
+    Some((id, pass, Instant::now() + timeout))
 }
 
 pub(super) fn strip_secret_env(command: &mut Command) {
@@ -601,4 +681,23 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
     } else {
         std::future::pending::<()>().await;
     }
+}
+async fn try_start_request(
+    stdin: &mut tokio::process::ChildStdin,
+    reader: &AppServerUsageReader,
+    next_id: &mut i64,
+    config: AppServerConfig,
+    state: &mut PollState,
+    login_digest: [u8; 32],
+    replies: &mut Replies,
+) -> bool {
+    if let PollAction::StartPass(pass) = state.on_token(Some(login_digest), Instant::now()) {
+        let Some(request) =
+            send_usage_request(stdin, reader, next_id, pass, config.read_timeout).await
+        else {
+            return false;
+        };
+        replies.in_flight = Some(request);
+    }
+    true
 }

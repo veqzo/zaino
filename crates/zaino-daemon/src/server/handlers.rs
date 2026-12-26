@@ -67,6 +67,10 @@ pub(crate) struct ServerState {
     pub(crate) sessions: Arc<SessionManager>,
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "The exhaustive method table keeps each RPC beside its handler for review"
+)]
 #[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) async fn dispatch_request(
     state: &ServerState,

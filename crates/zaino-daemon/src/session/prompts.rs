@@ -28,6 +28,118 @@ pub(super) enum PromptSource {
     },
 }
 
+fn check_admission(dto: &SessionDto, session_id: &str) -> Result<(), SessionError> {
+    if dto.archived {
+        return Err(SessionError::Archived {
+            id: session_id.to_owned(),
+        });
+    }
+    if dto.read_only {
+        return Err(SessionError::ReadOnly {
+            id: session_id.to_owned(),
+            reason: dto
+                .read_only_reason
+                .clone()
+                .unwrap_or_else(|| "session is read-only".to_owned()),
+        });
+    }
+    if matches!(
+        dto.state,
+        SessionStateKind::Running | SessionStateKind::WaitingForReply | SessionStateKind::NeedsYou
+    ) {
+        return Err(SessionError::Busy {
+            id: session_id.to_owned(),
+            state: dto.state,
+        });
+    }
+    Ok(())
+}
+struct PromptCompletion {
+    turn_id: u64,
+    forward: bool,
+}
+impl PromptCompletion {
+    async fn publish(
+        self,
+        result: Result<String, AcpError>,
+        entry_bg: &SessionEntry,
+        notifications: &crate::notify::Notifier,
+        usage: &crate::usage::UsageManager,
+        result_ready: &tokio::sync::Notify,
+    ) {
+        let Self { turn_id, forward } = self;
+        let mut guard = entry_bg.record.lock().await;
+        if guard.dto.archived
+            || guard.dto.state == SessionStateKind::Error
+            || guard
+                .active_turn
+                .as_ref()
+                .is_none_or(|turn| turn.id != turn_id)
+        {
+            return;
+        }
+        match result {
+            Ok(stop_reason) => {
+                if forward && stop_reason != "cancelled" {
+                    let seq = guard.dto.latest_seq + 1;
+                    guard.pending_results.push_back(seq);
+                }
+                let completed = SessionEventKind::TurnCompleted { stop_reason };
+                let progress_changed = progress::reduce(&mut guard.dto.progress, &completed);
+                record_and_emit(&mut guard, notifications, completed);
+                if progress_changed {
+                    let progress = guard.dto.progress.clone().unwrap_or_default();
+                    record_and_emit(
+                        &mut guard,
+                        notifications,
+                        SessionEventKind::ProgressChanged { progress },
+                    );
+                }
+                set_state(
+                    &mut guard,
+                    notifications,
+                    SessionStateKind::Idle,
+                    Some("turn_completed".to_owned()),
+                    None,
+                );
+            }
+            Err(AcpError::Closed { .. }) => {
+                // Process exit / stdout EOF is reported by `AcpIncoming::Exited` with the ExitStatus.
+            }
+            Err(err) => {
+                if guard.dto.state != SessionStateKind::Error {
+                    let message = err.to_string();
+                    let limit = match err {
+                        AcpError::Rpc { limit, .. } => limit.map(|value| *value),
+                        AcpError::Turn(notice) => match *notice {
+                            zaino_harness::TurnFailure::Limited(limit) => Some(limit),
+                            zaino_harness::TurnFailure::Executor => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(limit) = limit
+                        && let Some(harness) = guard.harness
+                    {
+                        usage.observe_limit(harness, limit).await;
+                    }
+                    set_state(
+                        &mut guard,
+                        notifications,
+                        SessionStateKind::Error,
+                        Some("prompt_failed".to_owned()),
+                        Some(message),
+                    );
+                }
+            }
+        }
+        if let Some(turn) = guard.active_turn.take() {
+            for request in turn.deferred_permissions {
+                request_permission(&mut guard, notifications, request);
+            }
+        }
+        result_ready.notify_one();
+    }
+}
 impl SessionManager {
     /// Submits a prompt to the Session, resuming via ACP `session/load` if needed.
     pub(crate) async fn prompt(
@@ -87,32 +199,7 @@ impl SessionManager {
             {
                 return Ok(guard.dto.clone());
             }
-            if guard.dto.archived {
-                return Err(SessionError::Archived {
-                    id: session_id.to_owned(),
-                });
-            }
-            if guard.dto.read_only {
-                return Err(SessionError::ReadOnly {
-                    id: session_id.to_owned(),
-                    reason: guard
-                        .dto
-                        .read_only_reason
-                        .clone()
-                        .unwrap_or_else(|| "session is read-only".to_owned()),
-                });
-            }
-            if matches!(
-                guard.dto.state,
-                SessionStateKind::Running
-                    | SessionStateKind::WaitingForReply
-                    | SessionStateKind::NeedsYou
-            ) {
-                return Err(SessionError::Busy {
-                    id: session_id.to_owned(),
-                    state: guard.dto.state,
-                });
-            }
+            check_admission(&guard.dto, session_id)?;
             if !guard
                 .acp
                 .as_ref()
@@ -216,76 +303,9 @@ impl SessionManager {
         let usage = self.usage.clone();
         tokio::spawn(async move {
             let result = acp.prompt(&agent_session_id, &text, &paths).await;
-            let mut guard = entry_bg.record.lock().await;
-            if guard.dto.archived
-                || guard.dto.state == SessionStateKind::Error
-                || guard
-                    .active_turn
-                    .as_ref()
-                    .is_none_or(|turn| turn.id != turn_id)
-            {
-                return;
-            }
-            match result {
-                Ok(stop_reason) => {
-                    if forward && stop_reason != "cancelled" {
-                        let seq = guard.dto.latest_seq + 1;
-                        guard.pending_results.push_back(seq);
-                    }
-                    let completed = SessionEventKind::TurnCompleted { stop_reason };
-                    let progress_changed = progress::reduce(&mut guard.dto.progress, &completed);
-                    record_and_emit(&mut guard, &notifications, completed);
-                    if progress_changed {
-                        let progress = guard.dto.progress.clone().unwrap_or_default();
-                        record_and_emit(
-                            &mut guard,
-                            &notifications,
-                            SessionEventKind::ProgressChanged { progress },
-                        );
-                    }
-                    set_state(
-                        &mut guard,
-                        &notifications,
-                        SessionStateKind::Idle,
-                        Some("turn_completed".to_owned()),
-                        None,
-                    );
-                }
-                Err(AcpError::Closed { .. }) => {
-                    // Process exit / stdout EOF is reported by `AcpIncoming::Exited` with the ExitStatus.
-                }
-                Err(err) => {
-                    if guard.dto.state != SessionStateKind::Error {
-                        let message = err.to_string();
-                        let limit = match err {
-                            AcpError::Rpc { limit, .. } => limit.map(|value| *value),
-                            AcpError::Turn(notice) => match *notice {
-                                zaino_harness::TurnFailure::Limited(limit) => Some(limit),
-                                zaino_harness::TurnFailure::Executor => None,
-                            },
-                            _ => None,
-                        };
-                        if let Some(limit) = limit
-                            && let Some(harness) = guard.harness
-                        {
-                            usage.observe_limit(harness, limit).await;
-                        }
-                        set_state(
-                            &mut guard,
-                            &notifications,
-                            SessionStateKind::Error,
-                            Some("prompt_failed".to_owned()),
-                            Some(message),
-                        );
-                    }
-                }
-            }
-            if let Some(turn) = guard.active_turn.take() {
-                for request in turn.deferred_permissions {
-                    request_permission(&mut guard, &notifications, request);
-                }
-            }
-            result_ready.notify_one();
+            PromptCompletion { turn_id, forward }
+                .publish(result, &entry_bg, &notifications, &usage, &result_ready)
+                .await;
         });
 
         Ok(dto_snapshot)
@@ -299,32 +319,7 @@ impl SessionManager {
         let _lifecycle = entry.lifecycle.lock().await;
         let (harness_id, cwd, agent_session_id, role, enabled) = {
             let guard = entry.record.lock().await;
-            if guard.dto.archived {
-                return Err(SessionError::Archived {
-                    id: session_id.to_owned(),
-                });
-            }
-            if guard.dto.read_only {
-                return Err(SessionError::ReadOnly {
-                    id: session_id.to_owned(),
-                    reason: guard
-                        .dto
-                        .read_only_reason
-                        .clone()
-                        .unwrap_or_else(|| "session is read-only".to_owned()),
-                });
-            }
-            if matches!(
-                guard.dto.state,
-                SessionStateKind::Running
-                    | SessionStateKind::WaitingForReply
-                    | SessionStateKind::NeedsYou
-            ) {
-                return Err(SessionError::Busy {
-                    id: session_id.to_owned(),
-                    state: guard.dto.state,
-                });
-            }
+            check_admission(&guard.dto, session_id)?;
 
             let Some(agent_session_id) = guard.agent_session_id.clone() else {
                 return Err(SessionError::ReadOnly {
@@ -398,17 +393,7 @@ impl SessionManager {
                 return Err(err.into());
             }
         };
-        let stored_selections = {
-            let guard = entry.record.lock().await;
-            let mut stored = Vec::new();
-            if let Some(selection) = &guard.dto.model {
-                stored.push((SelectionKind::Model, selection.current_id.clone()));
-            }
-            if let Some(selection) = &guard.dto.mode {
-                stored.push((SelectionKind::Mode, selection.current_id.clone()));
-            }
-            stored
-        };
+        let stored_selections = stored_selections(&*entry.record.lock().await);
         let restore_warnings = match acp
             .restore_selections(&agent_session_id, &stored_selections, &mut advertised)
             .await
@@ -455,21 +440,38 @@ impl SessionManager {
         // The tool-discovery wait reports a warning only. Keep a cold resume
         // (and a pending child result) off the two-second timeout.
         if let Some(discovery) = agent.discovery {
-            let notifications = self.notifications.clone();
-            let entry = Arc::clone(entry);
-            tokio::spawn(async move {
-                if !discovery::missing(Some(&discovery)).await {
-                    return;
-                }
-                let mut guard = entry.record.lock().await;
-                if guard.dto.archived || guard.archiving {
-                    return;
-                }
-                warn_missing_tools(&mut guard, &notifications);
-            });
+            spawn_missing_tools_warning(Arc::clone(entry), self.notifications.clone(), discovery);
         }
         Ok((acp, agent_session_id))
     }
+}
+
+fn stored_selections(guard: &super::SessionRecord) -> Vec<(SelectionKind, String)> {
+    let mut stored = Vec::new();
+    if let Some(selection) = &guard.dto.model {
+        stored.push((SelectionKind::Model, selection.current_id.clone()));
+    }
+    if let Some(selection) = &guard.dto.mode {
+        stored.push((SelectionKind::Mode, selection.current_id.clone()));
+    }
+    stored
+}
+
+fn spawn_missing_tools_warning(
+    entry: Arc<SessionEntry>,
+    notifications: crate::notify::Notifier,
+    discovery: discovery::Registration,
+) {
+    tokio::spawn(async move {
+        if !discovery::missing(Some(&discovery)).await {
+            return;
+        }
+        let mut guard = entry.record.lock().await;
+        if guard.dto.archived || guard.archiving {
+            return;
+        }
+        warn_missing_tools(&mut guard, &notifications);
+    });
 }
 
 /// Pauses prompt admission between the live-agent check and the record lock

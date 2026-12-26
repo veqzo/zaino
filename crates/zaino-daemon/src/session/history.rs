@@ -338,24 +338,25 @@ impl SessionRecord {
             .rev()
             .take_while(|event| event.seq > self.dto.latest_seq)
         {
-            if let SessionEventKind::ModelModeChanged { model, mode } = &event.event {
-                self.dto.model.clone_from(model);
-                self.dto.mode.clone_from(mode);
-                for selection in [&mut self.dto.model, &mut self.dto.mode]
-                    .into_iter()
-                    .flatten()
-                {
-                    if selection.current_name.is_none() {
-                        selection.current_name = selection
-                            .available
-                            .iter()
-                            .find(|option| option.id == selection.current_id)
-                            .map(|option| option.name.clone());
-                    }
-                    selection.available.clear();
+            let SessionEventKind::ModelModeChanged { model, mode } = &event.event else {
+                continue;
+            };
+            self.dto.model.clone_from(model);
+            self.dto.mode.clone_from(mode);
+            for selection in [&mut self.dto.model, &mut self.dto.mode]
+                .into_iter()
+                .flatten()
+            {
+                if selection.current_name.is_none() {
+                    selection.current_name = selection
+                        .available
+                        .iter()
+                        .find(|option| option.id == selection.current_id)
+                        .map(|option| option.name.clone());
                 }
-                break;
+                selection.available.clear();
             }
+            break;
         }
 
         self.dto.latest_seq = events.last().map_or(0, |event| event.seq);

@@ -144,29 +144,7 @@ impl SessionManager {
             update["sessionUpdate"].as_str(),
             Some("tool_call" | "tool_call_update")
         ) {
-            let remote = self
-                .workspaces
-                .github_remote(&record.dto.workspace_id)
-                .ok()
-                .flatten();
-            let writes = record
-                .gh_writes
-                .observe(update, remote.as_ref().map(|r| r.repository.as_str()));
-            if !writes.is_empty()
-                && let Some(remote) = remote
-            {
-                self.ticket_writes(&remote.host, &writes).await;
-            }
-            for write in &writes {
-                if record.dto.progress.as_ref().is_some_and(|p| p.pinned) {
-                    let mut signal = None;
-                    if progress::apply_gh_write(&mut signal, write) {
-                        record.observed = signal.and_then(|p| p.binding);
-                    }
-                } else {
-                    changed |= progress::apply_gh_write(&mut record.dto.progress, write);
-                }
-            }
+            changed |= self.observe_writes(record, update).await;
         }
         record_and_emit(record, &self.notifications, event);
         if changed {
@@ -179,6 +157,33 @@ impl SessionManager {
         }
     }
 
+    async fn observe_writes(&self, record: &mut SessionRecord, update: &Value) -> bool {
+        let mut changed = false;
+        let remote = self
+            .workspaces
+            .github_remote(&record.dto.workspace_id)
+            .ok()
+            .flatten();
+        let writes = record
+            .gh_writes
+            .observe(update, remote.as_ref().map(|r| r.repository.as_str()));
+        if !writes.is_empty()
+            && let Some(remote) = remote
+        {
+            self.ticket_writes(&remote.host, &writes).await;
+        }
+        for write in &writes {
+            if record.dto.progress.as_ref().is_some_and(|p| p.pinned) {
+                let mut signal = None;
+                if progress::apply_gh_write(&mut signal, write) {
+                    record.observed = signal.and_then(|p| p.binding);
+                }
+            } else {
+                changed |= progress::apply_gh_write(&mut record.dto.progress, write);
+            }
+        }
+        changed
+    }
     pub(super) fn spawn_incoming_pump(
         self: &Arc<Self>,
         session_id: String,
@@ -188,173 +193,200 @@ impl SessionManager {
     ) {
         let manager = Arc::clone(self);
         tokio::spawn(async move {
-            let mut notice = None;
-            let mut next = None;
-            loop {
-                let msg = match next.take() {
+            manager
+                .pump_messages(&entry, &acp, &mut in_rx, &session_id)
+                .await;
+        });
+    }
+    async fn pump_messages(
+        &self,
+        entry: &SessionEntry,
+        acp: &Arc<AcpClient>,
+        in_rx: &mut mpsc::UnboundedReceiver<AcpIncoming>,
+        session_id: &str,
+    ) {
+        let mut notice = None;
+        let mut next = None;
+        loop {
+            let msg = match next.take() {
+                Some(msg) => msg,
+                None => match in_rx.recv().await {
                     Some(msg) => msg,
-                    None => match in_rx.recv().await {
-                        Some(msg) => msg,
-                        None => break,
-                    },
-                };
-                match msg {
-                    AcpIncoming::Flush(done) => drop(done.send(notice.take())),
-                    AcpIncoming::Update(mut params) => {
-                        let mut guard = entry.record.lock().await;
-                        if !guard
-                            .acp
-                            .as_ref()
-                            .is_some_and(|live| Arc::ptr_eq(live, &acp))
-                        {
-                            continue;
-                        }
-                        // Updates that are already here go into one append.
-                        guard.writes.holding = true;
-                        for count in 1.. {
-                            manager.apply_update(&mut guard, &mut notice, &params).await;
-                            if count == MAX_BATCH {
-                                break;
-                            }
-                            match in_rx.try_recv() {
-                                Ok(AcpIncoming::Update(more)) => params = more,
-                                Ok(other) => {
-                                    next = Some(other);
-                                    break;
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        guard.writes.holding = false;
-                        guard.commit(&manager.notifications);
+                    None => break,
+                },
+            };
+            let (reply, params, in_turn) = match msg {
+                AcpIncoming::Flush(done) => {
+                    drop(done.send(notice.take()));
+                    continue;
+                }
+                AcpIncoming::Update(params) => {
+                    next = self
+                        .commit_updates(entry, acp, in_rx, &mut notice, params)
+                        .await;
+                    continue;
+                }
+                AcpIncoming::SelectionChanged(change) => {
+                    self.apply_selection(entry, acp, change).await;
+                    continue;
+                }
+                AcpIncoming::Exited => {
+                    self.handle_exit(entry, acp).await;
+                    break;
+                }
+                AcpIncoming::PermissionRequest {
+                    reply,
+                    params,
+                    in_turn,
+                } => (reply, params, in_turn),
+            };
+            let perm_seq = self.next_perm_seq.fetch_add(1, Ordering::Relaxed);
+            let request_id = format!("perm-{session_id}-{}-{perm_seq}", self.perm_epoch);
+            let mut guard = entry.record.lock().await;
+            if guard.dto.archived
+                || !guard
+                    .acp
+                    .as_ref()
+                    .is_some_and(|live| Arc::ptr_eq(live, acp))
+            {
+                if let Err(err) = reply.cancel() {
+                    tracing::debug!(?err, "failed to cancel permission for stopped Harness");
+                }
+                continue;
+            }
+            if guard
+                .active_turn
+                .as_ref()
+                .is_some_and(|turn| turn.cancel_requested)
+            {
+                if let Err(err) = reply.cancel() {
+                    tracing::debug!(?err, "failed to cancel permission after turn cancel");
+                }
+                continue;
+            }
+            // A request sent just after the prompt response can beat the
+            // task that publishes Idle. Publish it after the turn boundary.
+            let request = PermissionRequest {
+                request_id,
+                reply,
+                params,
+            };
+            if !in_turn && let Some(turn) = &mut guard.active_turn {
+                turn.deferred_permissions.push(request);
+            } else {
+                request_permission(&mut guard, &self.notifications, request);
+            }
+        }
+    }
+    async fn commit_updates(
+        &self,
+        entry: &SessionEntry,
+        acp: &Arc<AcpClient>,
+        in_rx: &mut mpsc::UnboundedReceiver<AcpIncoming>,
+        notice: &mut Option<zaino_harness::TurnFailure>,
+        mut params: Value,
+    ) -> Option<AcpIncoming> {
+        let mut next = None;
+        let mut guard = entry.record.lock().await;
+        if !guard
+            .acp
+            .as_ref()
+            .is_some_and(|live| Arc::ptr_eq(live, acp))
+        {
+            return None;
+        }
+        // Updates that are already here go into one append.
+        guard.writes.holding = true;
+        for count in 1.. {
+            self.apply_update(&mut guard, notice, &params).await;
+            if count == MAX_BATCH {
+                break;
+            }
+            match in_rx.try_recv() {
+                Ok(AcpIncoming::Update(more)) => params = more,
+                Ok(other) => {
+                    next = Some(other);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        guard.writes.holding = false;
+        guard.commit(&self.notifications);
+        next
+    }
+    async fn apply_selection(
+        &self,
+        entry: &SessionEntry,
+        acp: &Arc<AcpClient>,
+        change: super::acp::SelectionChange,
+    ) {
+        let mut guard = entry.record.lock().await;
+        if !guard
+            .acp
+            .as_ref()
+            .is_some_and(|live| Arc::ptr_eq(live, acp))
+        {
+            return;
+        }
+        if !guard.dto.archived {
+            match change.update {
+                SelectionUpdate::Current {
+                    kind,
+                    requested,
+                    reported_before,
+                } => {
+                    let current = guard.selection_reports.get(&kind).copied().unwrap_or(0);
+                    if current == reported_before {
+                        update_selection(&mut guard, &self.notifications, kind, &requested);
                     }
-                    AcpIncoming::SelectionChanged(change) => {
-                        let mut guard = entry.record.lock().await;
-                        if !guard
-                            .acp
-                            .as_ref()
-                            .is_some_and(|live| Arc::ptr_eq(live, &acp))
-                        {
-                            continue;
-                        }
-                        if !guard.dto.archived {
-                            match change.update {
-                                SelectionUpdate::Current {
-                                    kind,
-                                    requested,
-                                    reported_before,
-                                } => {
-                                    let current =
-                                        guard.selection_reports.get(&kind).copied().unwrap_or(0);
-                                    if current == reported_before {
-                                        update_selection(
-                                            &mut guard,
-                                            &manager.notifications,
-                                            kind,
-                                            &requested,
-                                        );
-                                    }
-                                }
-                                SelectionUpdate::ConfigOptions(options) => {
-                                    if apply_advertisement(
-                                        &mut guard,
-                                        &serde_json::json!({"configOptions": options}),
-                                    ) {
-                                        emit_selections(&mut guard, &manager.notifications);
-                                    }
-                                }
-                            }
-                            drop(change.applied.send(guard.dto.clone()));
-                        }
-                    }
-                    AcpIncoming::PermissionRequest {
-                        reply,
-                        params,
-                        in_turn,
-                    } => {
-                        let perm_seq = manager.next_perm_seq.fetch_add(1, Ordering::Relaxed);
-                        let request_id =
-                            format!("perm-{session_id}-{}-{perm_seq}", manager.perm_epoch);
-                        let mut guard = entry.record.lock().await;
-                        if guard.dto.archived
-                            || !guard
-                                .acp
-                                .as_ref()
-                                .is_some_and(|live| Arc::ptr_eq(live, &acp))
-                        {
-                            if let Err(err) = reply.cancel() {
-                                tracing::debug!(
-                                    ?err,
-                                    "failed to cancel permission for stopped Harness"
-                                );
-                            }
-                            continue;
-                        }
-                        if guard
-                            .active_turn
-                            .as_ref()
-                            .is_some_and(|turn| turn.cancel_requested)
-                        {
-                            if let Err(err) = reply.cancel() {
-                                tracing::debug!(
-                                    ?err,
-                                    "failed to cancel permission after turn cancel"
-                                );
-                            }
-                            continue;
-                        }
-                        // A request sent just after the prompt response can beat the
-                        // task that publishes Idle. Publish it after the turn boundary.
-                        let request = PermissionRequest {
-                            request_id,
-                            reply,
-                            params,
-                        };
-                        if !in_turn && let Some(turn) = &mut guard.active_turn {
-                            turn.deferred_permissions.push(request);
-                        } else {
-                            request_permission(&mut guard, &manager.notifications, request);
-                        }
-                    }
-                    AcpIncoming::Exited => {
-                        let (status, stderr) = acp.wait_exit().await;
-                        let mut guard = entry.record.lock().await;
-                        if guard.archiving
-                            || guard.dto.archived
-                            || !guard
-                                .acp
-                                .as_ref()
-                                .is_some_and(|live| Arc::ptr_eq(live, &acp))
-                        {
-                            break;
-                        }
-                        guard.acp = None;
-                        guard.cancel_open_permissions();
-                        guard.active_turn = None;
-                        let relay = guard.relay.take();
-                        clear_live_selections(&mut guard, &manager.notifications);
-                        let exit_detail = match status {
-                            Some(st) => format!("agent exited with status {st}{stderr}"),
-                            None => "agent exited unexpectedly".to_owned(),
-                        };
-                        set_state(
-                            &mut guard,
-                            &manager.notifications,
-                            SessionStateKind::Error,
-                            Some("agent_exited".to_owned()),
-                            Some(exit_detail),
-                        );
-                        drop(guard);
-                        if let Some(relay) = relay {
-                            relay.stop().await;
-                        }
-                        // Closed can resolve before this pump clears the busy state.
-                        manager.result_ready.notify_one();
-                        break;
+                }
+                SelectionUpdate::ConfigOptions(options) => {
+                    if apply_advertisement(
+                        &mut guard,
+                        &serde_json::json!({"configOptions": options}),
+                    ) {
+                        emit_selections(&mut guard, &self.notifications);
                     }
                 }
             }
-        });
+            drop(change.applied.send(guard.dto.clone()));
+        }
+    }
+    async fn handle_exit(&self, entry: &SessionEntry, acp: &Arc<AcpClient>) {
+        let (status, stderr) = acp.wait_exit().await;
+        let mut guard = entry.record.lock().await;
+        if guard.archiving
+            || guard.dto.archived
+            || !guard
+                .acp
+                .as_ref()
+                .is_some_and(|live| Arc::ptr_eq(live, acp))
+        {
+            return;
+        }
+        guard.acp = None;
+        guard.cancel_open_permissions();
+        guard.active_turn = None;
+        let relay = guard.relay.take();
+        clear_live_selections(&mut guard, &self.notifications);
+        let exit_detail = match status {
+            Some(st) => format!("agent exited with status {st}{stderr}"),
+            None => "agent exited unexpectedly".to_owned(),
+        };
+        set_state(
+            &mut guard,
+            &self.notifications,
+            SessionStateKind::Error,
+            Some("agent_exited".to_owned()),
+            Some(exit_detail),
+        );
+        drop(guard);
+        if let Some(relay) = relay {
+            relay.stop().await;
+        }
+        // Closed can resolve before this pump clears the busy state.
+        self.result_ready.notify_one();
     }
 }
 

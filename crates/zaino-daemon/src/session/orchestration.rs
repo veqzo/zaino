@@ -159,85 +159,87 @@ impl SessionManager {
             self.result_ready.notified().await;
             let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
             for entry in entries {
-                let (parent, session_id, turn, message) = {
-                    let mut guard = entry.record.lock().await;
-                    let Some(seq) = guard.pending_results.front().copied() else {
-                        continue;
-                    };
-                    let Some(parent) = guard.parent_id.clone() else {
-                        continue;
-                    };
-                    let Ok(events) = self.events(&mut guard).await else {
-                        continue;
-                    };
-                    let end = events.partition_point(|event| event.seq <= seq);
-                    if !events[..end].last().is_some_and(|ev| {
-                        ev.seq == seq && matches!(ev.event, SessionEventKind::TurnCompleted { .. })
-                    }) {
-                        continue;
-                    }
-                    let Some(text) = last_result(&events[..end]) else {
-                        continue;
-                    };
-                    (
-                        parent,
-                        guard.dto.id.clone(),
-                        seq,
-                        child_result(&guard.dto.id, seq, &text),
-                    )
+                self.forward_next_result(&entry).await;
+            }
+        }
+    }
+    async fn forward_next_result(self: &Arc<Self>, entry: &super::SessionEntry) {
+        let (parent, session_id, turn, message) = {
+            let mut guard = entry.record.lock().await;
+            let Some(seq) = guard.pending_results.front().copied() else {
+                return;
+            };
+            let Some(parent) = guard.parent_id.clone() else {
+                return;
+            };
+            let Ok(events) = self.events(&mut guard).await else {
+                return;
+            };
+            let end = events.partition_point(|event| event.seq <= seq);
+            if !events[..end].last().is_some_and(|ev| {
+                ev.seq == seq && matches!(ev.event, SessionEventKind::TurnCompleted { .. })
+            }) {
+                return;
+            }
+            let Some(text) = last_result(&events[..end]) else {
+                return;
+            };
+            (
+                parent,
+                guard.dto.id.clone(),
+                seq,
+                child_result(&guard.dto.id, seq, &text),
+            )
+        };
+        // A restart may fall between recording the parent's message
+        // and clearing the child's pending turn.
+        let Ok(target) = self.lookup(&parent).await else {
+            return;
+        };
+        let delivered = {
+            let mut target = target.record.lock().await;
+            // A busy parent wakes this loop at its turn end. Do not read its log now.
+            if matches!(
+                target.dto.state,
+                SessionStateKind::Running
+                    | SessionStateKind::WaitingForReply
+                    | SessionStateKind::NeedsYou
+            ) && !target.dto.archived
+            {
+                return;
+            }
+            // An archived parent takes no result, so the turn retires
+            // without a read. A damaged parent log keeps it pending.
+            if target.dto.archived {
+                true
+            } else {
+                let Ok(events) = self.events(&mut target).await else {
+                    return;
                 };
-                // A restart may fall between recording the parent's message
-                // and clearing the child's pending turn.
-                let Ok(target) = self.lookup(&parent).await else {
-                    continue;
-                };
-                let delivered = {
-                    let mut target = target.record.lock().await;
-                    // A busy parent wakes this loop at its turn end. Do not read its log now.
-                    if matches!(
-                        target.dto.state,
-                        SessionStateKind::Running
-                            | SessionStateKind::WaitingForReply
-                            | SessionStateKind::NeedsYou
-                    ) && !target.dto.archived
-                    {
-                        continue;
-                    }
-                    // An archived parent takes no result, so the turn retires
-                    // without a read. A damaged parent log keeps it pending.
-                    if target.dto.archived {
-                        true
-                    } else {
-                        let Ok(events) = self.events(&mut target).await else {
-                            continue;
-                        };
-                        events.iter().rev().any(|ev| {
+                events.iter().rev().any(|ev| {
                             matches!(&ev.event, SessionEventKind::ChildResultSubmitted { session_id: id, turn: seq, .. } if id == &session_id && *seq == turn)
                         })
-                    }
-                };
-                if !delivered {
-                    match self
-                        .submit(&parent, message, PromptSource::Child { session_id, turn })
-                        .await
-                    {
-                        // A terminal refusal retires the pending turn just like delivery.
-                        Ok(_)
-                        | Err(SessionError::Archived { .. } | SessionError::ReadOnly { .. }) => {}
-                        Err(SessionError::Busy { .. }) => continue,
-                        Err(_) => {
-                            tracing::warn!(%parent,"cannot deliver Session result");
-                            continue;
-                        }
-                    }
-                }
-                let mut child = entry.record.lock().await;
-                child.pending_results.pop_front();
-                child.save_meta("cannot save Session delivery receipt");
-                if !child.pending_results.is_empty() {
-                    self.result_ready.notify_one();
+            }
+        };
+        if !delivered {
+            match self
+                .submit(&parent, message, PromptSource::Child { session_id, turn })
+                .await
+            {
+                // A terminal refusal retires the pending turn just like delivery.
+                Ok(_) | Err(SessionError::Archived { .. } | SessionError::ReadOnly { .. }) => {}
+                Err(SessionError::Busy { .. }) => return,
+                Err(_) => {
+                    tracing::warn!(%parent,"cannot deliver Session result");
+                    return;
                 }
             }
+        }
+        let mut child = entry.record.lock().await;
+        child.pending_results.pop_front();
+        child.save_meta("cannot save Session delivery receipt");
+        if !child.pending_results.is_empty() {
+            self.result_ready.notify_one();
         }
     }
 

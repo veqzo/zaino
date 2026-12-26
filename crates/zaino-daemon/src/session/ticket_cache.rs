@@ -55,6 +55,7 @@ pub(crate) struct Shown {
     pub(crate) sidebar: HashSet<String>,
 }
 
+type Bindings = HashMap<Key, Vec<(String, Arc<SessionEntry>)>>;
 pub(crate) type Visibility = watch::Sender<Shown>;
 
 #[derive(Default)]
@@ -409,199 +410,35 @@ impl SessionManager {
                     std::mem::take(&mut requests.pins),
                 )
             };
-            for mut pin in pins {
-                if pin.reply.is_closed() {
-                    continue;
-                }
-                let mut fresh = Entry::default();
-                let limits = reader.as_ref().and_then(|r| r.limits.get(&pin.key.host));
-                if limits.is_some_and(|l| l.retry_ms > now_epoch_ms()) {
-                    let _sent = pin
-                        .reply
-                        .send(Err(JsonRpcError::domain_error("GitHub rate limited")));
-                    continue;
-                }
-                tokio::select! {
-                ()=pin.reply.closed()=>continue,
-                ()=fresh.refresh(reader.as_mut(), &pin.key, timers)=>{}
-                }
-                if pin.reply.is_closed() || shutdown.is_cancelled() {
-                    continue;
-                }
-                let result = match fresh.error {
-                    Some(TicketError::NotFound) => Err(JsonRpcError::new(
-                        zaino_protocol::UNKNOWN_TICKET,
-                        "Unknown Ticket",
-                    )),
-                    Some(_) => Err(JsonRpcError::domain_error("Ticket validation failed")),
-                    None => {
-                        let snapshot = fresh.snapshot(&cache).unwrap_or_default();
-                        let result = self
-                            .set_pin(&pin.id, true, Some(pin.binding), snapshot)
-                            .await;
-                        if result.is_ok() {
-                            if let Some(old) = cache.remove(&pin.key) {
-                                fresh.bound = old.bound;
-                            }
-                            fresh.bound.insert(pin.id);
-                            if let Some(parent) = fresh.parent() {
-                                cache
-                                    .entry(parent.clone())
-                                    .or_default()
-                                    .schedule(Trigger::BindingOrManual);
-                            }
-                            cache.insert(pin.key, fresh);
-                        }
-                        result
-                    }
-                };
-                let _sent = pin.reply.send(result);
+            for pin in pins {
+                self.validate_pin(pin, &mut reader, &mut cache, timers, &shutdown)
+                    .await;
             }
-            let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
-            let mut bindings: HashMap<Key, Vec<(String, Arc<SessionEntry>)>> = HashMap::new();
-            for entry in entries {
-                let record = entry.record.lock().await;
-                if let Some(key) = self.ticket_key(&record.dto) {
-                    bindings
-                        .entry(key)
-                        .or_default()
-                        .push((record.dto.id.clone(), entry.clone()));
-                }
-            }
-            let mut live = HashSet::new();
-            let mut visible = HashSet::new();
-            let mut forced = HashSet::new();
-            for (key, sessions) in &bindings {
-                let entry = cache.entry(key.clone()).or_default();
-                let bound = sessions
-                    .iter()
-                    .map(|(id, _)| id.clone())
-                    .collect::<HashSet<_>>();
-                let resources = std::iter::once(key).chain(entry.parent()).cloned();
-                if !bound.is_subset(&entry.bound) {
-                    forced.extend(resources.clone());
-                }
-                if !bound.is_disjoint(&shown) {
-                    visible.extend(resources.clone());
-                }
-                live.extend(resources);
-                entry.bound = bound;
-            }
-            cache.retain(|key, e| {
-                if !bindings.contains_key(key) {
-                    e.bound.clear();
-                }
-                live.contains(key)
-            });
-            for (key, done) in manual {
-                if bindings.contains_key(&key) && !done.is_closed() {
-                    forced.insert(key.clone());
-                    forced.extend(cache.get(&key).and_then(Entry::parent).cloned());
-                    waiters.push((key, done));
-                }
-            }
-            for key in writes.intersection(&live) {
-                cache
-                    .entry(key.clone())
-                    .or_default()
-                    .schedule(Trigger::Write);
-            }
-            for key in forced {
-                cache
-                    .entry(key)
-                    .or_default()
-                    .schedule(Trigger::BindingOrManual);
-            }
-            let mut next = u64::MAX;
-            let mut discover = Vec::new();
-            // Without a Client, a read for a binding waits, so a Daemon start makes
-            // no web request. A read after a Session write still runs.
-            let connected = !self.ticket_requests.lock().await.clients.is_empty();
-            for (key, entry) in &mut cache {
-                if !connected && entry.pending == Some(Trigger::BindingOrManual) {
-                    continue;
-                }
-                let limits = reader.as_ref().and_then(|r| r.limits.get(&key.host));
-                let Some(due) = entry.due(visible.contains(key), limits, timers) else {
-                    continue;
-                };
-                if due > now_epoch_ms() {
-                    next = next.min(due);
-                    continue;
-                }
-                if shutdown.is_cancelled() {
-                    return;
-                }
-                let old_parent = entry.parent().cloned();
-                let trigger = entry.pending.unwrap_or(Trigger::Write);
-                entry.refresh(reader.as_mut(), key, timers).await;
-                if shutdown.is_cancelled() {
-                    return;
-                }
-                if bindings.contains_key(key)
-                    && let Some(parent) = entry.parent()
-                    && Some(parent) != old_parent.as_ref()
-                {
-                    discover.push((parent.clone(), trigger));
-                }
-                // Recompute deadlines after response headers or a changed parent.
-                next = 0;
-            }
-            for (parent, trigger) in discover {
-                if let std::collections::hash_map::Entry::Vacant(slot) = cache.entry(parent) {
-                    slot.insert(Entry::default()).schedule(trigger);
-                }
-                next = 0;
-            }
-            for (key, sessions) in &bindings {
-                let Some(entry) = cache.get(key) else {
-                    continue;
-                };
-                if entry.pending == Some(Trigger::BindingOrManual) {
-                    continue;
-                }
-                let Some(snapshot) = entry.snapshot(&cache) else {
-                    continue;
-                };
-                if let Some(entry) = cache.get_mut(key) {
-                    entry.published.clone_from(&snapshot);
-                }
-                for (_, session) in sessions {
-                    // Read the log only for a Session that gets an event.
-                    let stale = |dto: &SessionDto| {
-                        self.ticket_key(dto).as_ref() == Some(key)
-                            && dto.progress.as_ref().is_some_and(|p| p.github != snapshot)
-                    };
-                    if !stale(&session.record.lock().await.dto) {
-                        continue;
-                    }
-                    let Ok(mut record) = self.loaded(session).await else {
-                        continue;
-                    };
-                    if !stale(&record.dto) {
-                        continue;
-                    }
-                    if let Some(progress) = &mut record.dto.progress {
-                        progress.github.clone_from(&snapshot);
-                        let progress = progress.clone();
-                        record_and_emit(
-                            &mut record,
-                            &self.notifications,
-                            SessionEventKind::ProgressChanged { progress },
-                        );
-                    }
-                }
-            }
+            let bindings = self.ticket_bindings().await;
+            let visible = schedule_ticket_refresh(
+                &mut cache,
+                &bindings,
+                &shown,
+                &writes,
+                manual,
+                &mut waiters,
+            );
+            let Some(next) = self
+                .refresh_due(
+                    &mut cache,
+                    &mut reader,
+                    &visible,
+                    &bindings,
+                    timers,
+                    &shutdown,
+                )
+                .await
+            else {
+                return;
+            };
+            self.publish_snapshots(&mut cache, &bindings).await;
             for (_, done) in waiters.extract_if(.., |(key, done)| {
-                done.is_closed()
-                    || !bindings.contains_key(key)
-                    || !cache.get(key).is_some_and(|entry| {
-                        entry.pending.is_some()
-                            || entry
-                                .parent()
-                                .and_then(|p| cache.get(p))
-                                .is_some_and(|parent| parent.pending.is_some())
-                    })
+                done.is_closed() || !bindings.contains_key(key) || !has_pending_ticket(&cache, key)
             }) {
                 let _delivery = done.send(());
             }
@@ -612,6 +449,233 @@ impl SessionManager {
             }
         }
     }
+    async fn validate_pin(
+        &self,
+        mut pin: PinRequest,
+        reader: &mut Option<Reader>,
+        cache: &mut HashMap<Key, Entry>,
+        timers: Timers,
+        shutdown: &CancellationToken,
+    ) {
+        if pin.reply.is_closed() {
+            return;
+        }
+        let mut fresh = Entry::default();
+        let limits = reader.as_ref().and_then(|r| r.limits.get(&pin.key.host));
+        if limits.is_some_and(|l| l.retry_ms > now_epoch_ms()) {
+            let _sent = pin
+                .reply
+                .send(Err(JsonRpcError::domain_error("GitHub rate limited")));
+            return;
+        }
+        tokio::select! {
+        ()=pin.reply.closed()=>return,
+        ()=fresh.refresh(reader.as_mut(), &pin.key, timers)=>{}
+        }
+        if pin.reply.is_closed() || shutdown.is_cancelled() {
+            return;
+        }
+        let result = match fresh.error {
+            Some(TicketError::NotFound) => Err(JsonRpcError::new(
+                zaino_protocol::UNKNOWN_TICKET,
+                "Unknown Ticket",
+            )),
+            Some(_) => Err(JsonRpcError::domain_error("Ticket validation failed")),
+            None => {
+                let snapshot = fresh.snapshot(cache).unwrap_or_default();
+                let result = self
+                    .set_pin(&pin.id, true, Some(pin.binding), snapshot)
+                    .await;
+                if result.is_ok() {
+                    if let Some(old) = cache.remove(&pin.key) {
+                        fresh.bound = old.bound;
+                    }
+                    fresh.bound.insert(pin.id);
+                    if let Some(parent) = fresh.parent() {
+                        cache
+                            .entry(parent.clone())
+                            .or_default()
+                            .schedule(Trigger::BindingOrManual);
+                    }
+                    cache.insert(pin.key, fresh);
+                }
+                result
+            }
+        };
+        let _sent = pin.reply.send(result);
+    }
+    async fn refresh_due(
+        &self,
+        cache: &mut HashMap<Key, Entry>,
+        reader: &mut Option<Reader>,
+        visible: &HashSet<Key>,
+        bindings: &Bindings,
+        timers: Timers,
+        shutdown: &CancellationToken,
+    ) -> Option<u64> {
+        let mut next = u64::MAX;
+        let mut discover = Vec::new();
+        // Without a Client, a read for a binding waits, so a Daemon start makes
+        // no web request. A read after a Session write still runs.
+        let connected = !self.ticket_requests.lock().await.clients.is_empty();
+        for (key, entry) in cache.iter_mut() {
+            if !connected && entry.pending == Some(Trigger::BindingOrManual) {
+                continue;
+            }
+            let limits = reader.as_ref().and_then(|r| r.limits.get(&key.host));
+            let Some(due) = entry.due(visible.contains(key), limits, timers) else {
+                continue;
+            };
+            if due > now_epoch_ms() {
+                next = next.min(due);
+                continue;
+            }
+            if shutdown.is_cancelled() {
+                return None;
+            }
+            let old_parent = entry.parent().cloned();
+            let trigger = entry.pending.unwrap_or(Trigger::Write);
+            entry.refresh(reader.as_mut(), key, timers).await;
+            if shutdown.is_cancelled() {
+                return None;
+            }
+            if bindings.contains_key(key)
+                && let Some(parent) = entry.parent()
+                && Some(parent) != old_parent.as_ref()
+            {
+                discover.push((parent.clone(), trigger));
+            }
+            // Recompute deadlines after response headers or a changed parent.
+            next = 0;
+        }
+        for (parent, trigger) in discover {
+            if let std::collections::hash_map::Entry::Vacant(slot) = cache.entry(parent) {
+                slot.insert(Entry::default()).schedule(trigger);
+            }
+            next = 0;
+        }
+        Some(next)
+    }
+    async fn publish_snapshots(&self, cache: &mut HashMap<Key, Entry>, bindings: &Bindings) {
+        for (key, sessions) in bindings {
+            let Some(entry) = cache.get(key) else {
+                continue;
+            };
+            if entry.pending == Some(Trigger::BindingOrManual) {
+                continue;
+            }
+            let Some(snapshot) = entry.snapshot(cache) else {
+                continue;
+            };
+            if let Some(entry) = cache.get_mut(key) {
+                entry.published.clone_from(&snapshot);
+            }
+            for (_, session) in sessions {
+                // Read the log only for a Session that gets an event.
+                let stale = |dto: &SessionDto| {
+                    self.ticket_key(dto).as_ref() == Some(key)
+                        && dto.progress.as_ref().is_some_and(|p| p.github != snapshot)
+                };
+                if !stale(&session.record.lock().await.dto) {
+                    continue;
+                }
+                let Ok(mut record) = self.loaded(session).await else {
+                    continue;
+                };
+                if !stale(&record.dto) {
+                    continue;
+                }
+                if let Some(progress) = &mut record.dto.progress {
+                    progress.github.clone_from(&snapshot);
+                    let progress = progress.clone();
+                    record_and_emit(
+                        &mut record,
+                        &self.notifications,
+                        SessionEventKind::ProgressChanged { progress },
+                    );
+                }
+            }
+        }
+    }
+    async fn ticket_bindings(&self) -> Bindings {
+        let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
+        let mut bindings: HashMap<Key, Vec<(String, Arc<SessionEntry>)>> = HashMap::new();
+        for entry in entries {
+            let record = entry.record.lock().await;
+            if let Some(key) = self.ticket_key(&record.dto) {
+                bindings
+                    .entry(key)
+                    .or_default()
+                    .push((record.dto.id.clone(), entry.clone()));
+            }
+        }
+        bindings
+    }
+}
+
+fn schedule_ticket_refresh(
+    cache: &mut HashMap<Key, Entry>,
+    bindings: &Bindings,
+    shown: &HashSet<String>,
+    writes: &HashSet<Key>,
+    manual: Vec<(Key, oneshot::Sender<()>)>,
+    waiters: &mut Vec<(Key, oneshot::Sender<()>)>,
+) -> HashSet<Key> {
+    let mut live = HashSet::new();
+    let mut visible = HashSet::new();
+    let mut forced = HashSet::new();
+    for (key, sessions) in bindings {
+        let entry = cache.entry(key.clone()).or_default();
+        let bound = sessions
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<HashSet<_>>();
+        let resources = std::iter::once(key).chain(entry.parent()).cloned();
+        if !bound.is_subset(&entry.bound) {
+            forced.extend(resources.clone());
+        }
+        if !bound.is_disjoint(shown) {
+            visible.extend(resources.clone());
+        }
+        live.extend(resources);
+        entry.bound = bound;
+    }
+    cache.retain(|key, e| {
+        if !bindings.contains_key(key) {
+            e.bound.clear();
+        }
+        live.contains(key)
+    });
+    for (key, done) in manual {
+        if bindings.contains_key(&key) && !done.is_closed() {
+            forced.insert(key.clone());
+            forced.extend(cache.get(&key).and_then(Entry::parent).cloned());
+            waiters.push((key, done));
+        }
+    }
+    for key in writes.intersection(&live) {
+        cache
+            .entry(key.clone())
+            .or_default()
+            .schedule(Trigger::Write);
+    }
+    for key in forced {
+        cache
+            .entry(key)
+            .or_default()
+            .schedule(Trigger::BindingOrManual);
+    }
+    visible
+}
+
+fn has_pending_ticket(cache: &HashMap<Key, Entry>, key: &Key) -> bool {
+    cache.get(key).is_some_and(|entry| {
+        entry.pending.is_some()
+            || entry
+                .parent()
+                .and_then(|p| cache.get(p))
+                .is_some_and(|parent| parent.pending.is_some())
+    })
 }
 
 #[cfg(test)]

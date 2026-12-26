@@ -401,6 +401,113 @@ pub(super) fn import_preview_fingerprint(
     Ok(sha256_hex(&encoded))
 }
 
+fn inspect_changes(
+    store_root: &Path,
+    preview: &ImportPreview,
+    preview_entries: &[(String, PathBuf)],
+    preview_removed: &[String],
+    overwrites: &mut Vec<String>,
+    changes: &mut BTreeMap<String, (PreviewBeforeState, Option<String>)>,
+) -> Result<(), ImportFileFailure> {
+    for (relative, preview_absolute) in preview_entries {
+        let target = store_root.join(relative);
+        refuse_store_symlinks(store_root, &target).map_err(import_error_to_jsonrpc)?;
+        let would_write = read_preview_bytes(preview_absolute).map_err(|err| {
+            JsonRpcError::domain_error(format!(
+                "failed to read import preview for `{relative}`: {err}"
+            ))
+        })?;
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                let existing =
+                    read_bounded_bytes(&target, MAX_STORE_FILE_BYTES).map_err(|err| {
+                        JsonRpcError::domain_error(format!(
+                            "failed to read existing Store file `{relative}`: {err}"
+                        ))
+                    })?;
+                if existing.as_deref() != Some(&would_write) {
+                    overwrites.push(relative.clone());
+                    changes.insert(
+                        relative.clone(),
+                        (
+                            preview_before_state(meta.len(), existing.as_deref()),
+                            Some(sha256_hex(&would_write)),
+                        ),
+                    );
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                changes.insert(
+                    relative.clone(),
+                    (PreviewBeforeState::Missing, Some(sha256_hex(&would_write))),
+                );
+            }
+            Err(err) => {
+                return Err(JsonRpcError::domain_error(format!(
+                    "failed to inspect Store destination `{relative}`: {err}"
+                ))
+                .into());
+            }
+        }
+    }
+    for removed in preview_removed {
+        if preview.paths.store_root().as_path().join(removed).exists() {
+            continue;
+        }
+        let target = store_root.join(removed);
+        refuse_store_symlinks(store_root, &target).map_err(import_error_to_jsonrpc)?;
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if !overwrites.iter().any(|path| path == removed) => {
+                overwrites.push(removed.clone());
+                let existing =
+                    read_bounded_bytes(&target, MAX_STORE_FILE_BYTES).map_err(|err| {
+                        JsonRpcError::domain_error(format!(
+                            "failed to read existing Store file `{removed}`: {err}"
+                        ))
+                    })?;
+                changes.insert(
+                    removed.clone(),
+                    (preview_before_state(meta.len(), existing.as_deref()), None),
+                );
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(JsonRpcError::domain_error(format!(
+                    "failed to inspect Store destination `{removed}`: {err}"
+                ))
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+fn confirm_changes(
+    params: &ConfigImportFileParams,
+    source: &Path,
+    overwrites: &mut Vec<String>,
+    changes: &BTreeMap<String, (PreviewBeforeState, Option<String>)>,
+) -> Result<(), ImportFileFailure> {
+    if !overwrites.is_empty() || (params.confirmed_preview.is_some() && !changes.is_empty()) {
+        // Bind confirmation to the actual Store changes, including additions paired with
+        // replacements. Native bytes outside the imported sections never reach the identifier.
+        let fingerprint = import_preview_fingerprint(source, changes)?;
+        if !params.overwrite {
+            return Err(JsonRpcError::import_destination_exists(overwrites, fingerprint).into());
+        }
+        if params.confirmed_preview.as_deref() != Some(fingerprint.as_str())
+            || overwrites
+                .iter()
+                .any(|path| !params.confirmed_paths.contains(path))
+        {
+            if overwrites.is_empty() {
+                overwrites.extend(changes.keys().cloned());
+            }
+            return Err(JsonRpcError::import_unconfirmed_changes(overwrites, fingerprint).into());
+        }
+    }
+    Ok(())
+}
 fn import_file_into_store(
     paths: &DaemonPaths,
     params: &ConfigImportFileParams,
@@ -489,99 +596,19 @@ fn import_file_into_store(
     let mut overwrites = Vec::new();
     let mut changes = BTreeMap::new();
     let store_root = paths.store_root().as_path();
-    for (relative, preview_absolute) in &preview_entries {
-        let target = store_root.join(relative);
-        refuse_store_symlinks(store_root, &target).map_err(import_error_to_jsonrpc)?;
-        let would_write = read_preview_bytes(preview_absolute).map_err(|err| {
-            JsonRpcError::domain_error(format!(
-                "failed to read import preview for `{relative}`: {err}"
-            ))
-        })?;
-        match std::fs::symlink_metadata(&target) {
-            Ok(meta) => {
-                let existing =
-                    read_bounded_bytes(&target, MAX_STORE_FILE_BYTES).map_err(|err| {
-                        JsonRpcError::domain_error(format!(
-                            "failed to read existing Store file `{relative}`: {err}"
-                        ))
-                    })?;
-                if existing.as_deref() != Some(&would_write) {
-                    overwrites.push(relative.clone());
-                    changes.insert(
-                        relative.clone(),
-                        (
-                            preview_before_state(meta.len(), existing.as_deref()),
-                            Some(sha256_hex(&would_write)),
-                        ),
-                    );
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                changes.insert(
-                    relative.clone(),
-                    (PreviewBeforeState::Missing, Some(sha256_hex(&would_write))),
-                );
-            }
-            Err(err) => {
-                return Err(JsonRpcError::domain_error(format!(
-                    "failed to inspect Store destination `{relative}`: {err}"
-                ))
-                .into());
-            }
-        }
-    }
-    for removed in &preview_removed {
-        if preview.paths.store_root().as_path().join(removed).exists() {
-            continue;
-        }
-        let target = store_root.join(removed);
-        refuse_store_symlinks(store_root, &target).map_err(import_error_to_jsonrpc)?;
-        match std::fs::symlink_metadata(&target) {
-            Ok(meta) if !overwrites.iter().any(|path| path == removed) => {
-                overwrites.push(removed.clone());
-                let existing =
-                    read_bounded_bytes(&target, MAX_STORE_FILE_BYTES).map_err(|err| {
-                        JsonRpcError::domain_error(format!(
-                            "failed to read existing Store file `{removed}`: {err}"
-                        ))
-                    })?;
-                changes.insert(
-                    removed.clone(),
-                    (preview_before_state(meta.len(), existing.as_deref()), None),
-                );
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(JsonRpcError::domain_error(format!(
-                    "failed to inspect Store destination `{removed}`: {err}"
-                ))
-                .into());
-            }
-        }
-    }
+    inspect_changes(
+        store_root,
+        &preview,
+        &preview_entries,
+        &preview_removed,
+        &mut overwrites,
+        &mut changes,
+    )?;
     let expected_before: BTreeMap<String, PreviewBeforeState> = changes
         .iter()
         .map(|(relative, (before, _))| (relative.clone(), before.clone()))
         .collect();
-    if !overwrites.is_empty() || (params.confirmed_preview.is_some() && !changes.is_empty()) {
-        // Bind confirmation to the actual Store changes, including additions paired with
-        // replacements. Native bytes outside the imported sections never reach the identifier.
-        let fingerprint = import_preview_fingerprint(&source, &changes)?;
-        if !params.overwrite {
-            return Err(JsonRpcError::import_destination_exists(&overwrites, fingerprint).into());
-        }
-        if params.confirmed_preview.as_deref() != Some(fingerprint.as_str())
-            || overwrites
-                .iter()
-                .any(|path| !params.confirmed_paths.contains(path))
-        {
-            if overwrites.is_empty() {
-                overwrites.extend(changes.keys().cloned());
-            }
-            return Err(JsonRpcError::import_unconfirmed_changes(&overwrites, fingerprint).into());
-        }
-    }
+    confirm_changes(params, &source, &mut overwrites, &changes)?;
 
     let skipped_secret_count = preview.report.skipped_secrets.len();
     let real_report = match promote_import_preview(

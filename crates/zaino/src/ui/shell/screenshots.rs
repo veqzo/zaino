@@ -1,6 +1,7 @@
 use super::{AgentConfigMode, NavRoute, SidebarItem, ZainoShell, demo};
 use crate::model::settings::UiScale;
 use crate::ui::title_bar::TitleBarOs;
+use crate::ui::views::SettingsPage;
 use crate::{
     assets::{BundledFonts, ZainoAssets, register_bundled_fonts},
     daemon_client::{DaemonClient, MockDaemonClient},
@@ -470,7 +471,27 @@ fn capture_client_views() -> anyhow::Result<()> {
                 .update(cx, |page, cx| page.set_ui_scale(scale, cx));
         })?;
     }
+    use crate::ui::views::settings::Section;
+    for (name, section) in [
+        ("444-general", Section::General),
+        ("444-daemons", Section::Daemons),
+        ("444-daemon", Section::Daemon(0)),
+        ("444-approvals", Section::Approvals),
+        ("444-workspaces", Section::Workspaces),
+    ] {
+        shot(name, &|s, _, cx| {
+            s.settings_page.update(cx, |page, cx| {
+                page.section = section;
+                cx.notify();
+            })
+        })?;
+    }
+    shot("444-save-bar", &|s, _, cx| {
+        s.settings_page
+            .update(cx, SettingsPage::toggle_reduce_motion)
+    })?;
     shot("11-hold-to-delete", &|s, w, cx| {
+        s.settings_page.update(cx, SettingsPage::discard_all);
         let fonts = s.fonts.clone();
         let dialog =
             cx.new(|cx| {

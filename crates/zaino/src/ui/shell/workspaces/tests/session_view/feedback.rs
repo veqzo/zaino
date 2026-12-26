@@ -131,6 +131,8 @@ async fn scrollbar_appears_only_for_long_content_and_follows_the_wheel(app: &mut
         .simulate_resize(gpui::size(px(1280.0), px(3000.0)));
     fixture.view.run_until_parked_with_frame();
     fixture.wait("settings-panel");
+    fixture.click("Daemons");
+    fixture.click("settings-daemon-0");
     assert!(
         fixture
             .view
@@ -163,11 +165,22 @@ async fn settings_scrollbar_stays_clear_of_cards_at_each_supported_width(app: &m
     fixture.freeze_motion();
     fixture.click("nav-settings");
     fixture.wait("settings-panel");
+    fixture.click("Daemons");
+    fixture.click("settings-daemon-0");
     for (width, height) in [(1024.0, 700.0), (1280.0, 800.0), (1920.0, 1080.0)] {
         fixture
             .view
             .simulate_resize(gpui::size(px(width), px(height)));
         fixture.view.run_until_parked_with_frame();
+        if fixture
+            .view
+            .drawn_bounds("scrollbar-settings-scroll")
+            .is_none()
+        {
+            let content = fixture.wait("settings-content");
+            assert!(content.bottom() <= fixture.wait("main-panel").bottom());
+            continue;
+        }
         let thumb = fixture.wait("scrollbar-settings-scroll");
         let card = fixture.wait("Daemon");
         let main = fixture.wait("main-panel");

@@ -5,10 +5,11 @@ pub(crate) mod daemons;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", debug_assertions)))]
 #[path = "../../tests/fixtures/screenshot_demo.rs"]
 pub(super) mod demo;
+mod leave;
 mod lineups;
 pub(crate) mod packages;
 mod palette;
-mod quit;
+pub(crate) mod quit;
 #[cfg(all(test, debug_assertions))]
 mod scale_layout;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -190,6 +191,7 @@ pub struct ZainoShell {
     ssh: Option<crate::daemon_client::ws::SshProcess>,
     connecting: Option<gpui::Task<()>>,
     pub(crate) quitting: bool,
+    leave: leave::Leave,
     files_view: gpui::Entity<AgentConfigFiles>,
     effective_view: gpui::Entity<EffectiveConfigView>,
     root_focus: FocusHandle,
@@ -1241,7 +1243,17 @@ impl ZainoShell {
                 .children(self.offline_draft(window, cx, now)),
             ConnectionState::Connected { .. } => match self.state.route {
                 NavRoute::AgentConfig(_) => self.render_agent_config_page(cx, now),
-                NavRoute::Settings => cached_page(self.settings_page.clone()),
+                NavRoute::Settings => {
+                    let compact = self.drawer_open()
+                        && window.viewport_size().width / window.rem_size() < 75.;
+                    if self.settings_page.read(cx).compact != compact {
+                        self.settings_page.update(cx, |page, cx| {
+                            page.compact = compact;
+                            cx.notify();
+                        });
+                    }
+                    cached_page(self.settings_page.clone())
+                }
                 NavRoute::Workspace => self.render_workspace_content(window, cx, now),
                 NavRoute::Lineups => self.render_lineups(window, cx, now),
                 NavRoute::SkillPackages => cached_page(self.packages.clone()),
@@ -1760,6 +1772,7 @@ impl Render for ZainoShell {
             self.clock.update(cx, |clock, _| clock.hide());
             return div().size_full().child(remote.clone()).into_any_element();
         }
+        self.guard_route(cx);
         let overlays = self.render_overlays(cx);
         // The overlays are siblings of the shell, so its keys and text style are set here.
         crate::theme::typography(crate::theme::TextRole::Body)
@@ -1791,6 +1804,7 @@ impl Render for ZainoShell {
             .child(self.shell_view.clone().cached(overlay_fill()))
             .child(self.wake.clone())
             .children(overlays)
+            .children(self.leave_dialog(window, cx))
             .child(crate::ui::text_input::caret_layer(window, cx))
             .into_any_element()
     }

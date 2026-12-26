@@ -1,4 +1,5 @@
 //! Shell bounds and keyboard focus checks for the Client UI scale.
+use crate::ui::views::{SettingsPage, settings::Section};
 
 mod overlays;
 
@@ -85,7 +86,7 @@ impl Page {
                 "effective-summary",
             ],
             Self::Settings => &[
-                "settings-machine",
+                "settings-reduce-motion",
                 "ui-scale-100",
                 "ui-scale-125",
                 "ui-scale-150",
@@ -255,7 +256,17 @@ impl Fixture {
         self.settle();
     }
 
+    fn settings_section(&mut self, section: Section) {
+        self.shell.update(&mut self.view, |shell, cx| {
+            shell.settings_page.update(cx, |page, cx| {
+                page.section = section;
+                cx.notify();
+            })
+        });
+        self.settle();
+    }
     fn enter_long_workspace_path(&mut self, path: &str) {
+        self.settings_section(Section::Workspaces);
         let main = self.wait("main-panel");
         let field = self.wait("settings-new-workspace");
         let delta = main.center().y - field.top();
@@ -816,6 +827,12 @@ fn settings_fits_without_horizontal_scroll_at_150_percent(app: &mut TestAppConte
     let mut setup = fixture_with_long_settings(app).unwrap();
     let fixture = &mut setup.fixture;
     fixture.show(Page::Settings);
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell
+            .settings_page
+            .update(cx, SettingsPage::toggle_reduce_motion)
+    });
+    fixture.settle();
     fixture.enter_long_workspace_path(&setup.workspace_path);
 
     let main = fixture.wait("main-panel");
@@ -825,6 +842,7 @@ fn settings_fits_without_horizontal_scroll_at_150_percent(app: &mut TestAppConte
         path.left() >= confirm.left() - px(1.0) && path.right() <= confirm.right() + px(1.0),
         "long Workspace path leaves the confirm card: path {path:?}, card {confirm:?}"
     );
+    fixture.settings_section(Section::Daemon(0));
     let directories = fixture.wait("Directories");
     let root = fixture.wait("settings-root-path-0");
     assert!(
@@ -852,6 +870,11 @@ fn settings_fits_without_horizontal_scroll_at_150_percent(app: &mut TestAppConte
         "workspace-confirm-cancel",
         "settings-root-path-0",
     ] {
+        fixture.settings_section(match selector {
+            "settings-restart" | "settings-root-path-0" => Section::Daemon(0),
+            "settings-reduce-motion" => Section::General,
+            _ => Section::Workspaces,
+        });
         let bounds = fixture.wait(selector);
         assert!(
             inside_horizontally(bounds, main),
@@ -869,6 +892,12 @@ fn settings_scrolls_to_complete_right_edge_with_panel_open_at_150_percent(
     fixture.show(Page::Session);
     fixture.open_right_panel();
     fixture.show(Page::Settings);
+    fixture.shell.update(&mut fixture.view, |shell, cx| {
+        shell
+            .settings_page
+            .update(cx, SettingsPage::toggle_reduce_motion)
+    });
+    fixture.settle();
     fixture.enter_long_workspace_path(&setup.workspace_path);
 
     let main = fixture.wait("main-panel");
@@ -906,6 +935,11 @@ fn settings_scrolls_to_complete_right_edge_with_panel_open_at_150_percent(
         "settings-reduce-motion",
         "settings-github-tickets-0",
     ] {
+        fixture.settings_section(match selector {
+            "settings-restart" | "settings-root-path-0" => Section::Daemon(0),
+            "settings-reduce-motion" => Section::General,
+            _ => Section::Workspaces,
+        });
         let bounds = fixture.wait(selector);
         assert!(
             inside_horizontally(bounds, main),
@@ -922,6 +956,7 @@ fn settings_scrolls_to_complete_right_edge_with_panel_open_at_150_percent(
         path.right() <= main.right() + px(1.0),
         "long Workspace path is cut off at the scroll end: {path:?} in {main:?}"
     );
+    fixture.settings_section(Section::Daemon(0));
     let directories = fixture.wait("Directories");
     let root = fixture.wait("settings-root-path-0");
     assert!(
@@ -1025,7 +1060,8 @@ fn a_key_that_changes_nothing_renders_nothing(app: &mut TestAppContext) {
 fn only_typing_or_a_moved_focus_scrolls_back(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).unwrap();
     fixture.show(Page::Settings);
-    let below = fixture.wait("settings-new-workspace");
+    fixture.settings_section(Section::Daemon(0));
+    let below = fixture.wait("settings-new-root");
     let wheel = |fixture: &mut Fixture, delta: gpui::Pixels| {
         fixture.view.simulate_event(gpui::ScrollEvent {
             position: point(px(800.0), px(400.0)), // fixed-px: pointer position
@@ -1036,24 +1072,24 @@ fn only_typing_or_a_moved_focus_scrolls_back(app: &mut TestAppContext) {
     };
     // fixed-px: move the field to the middle of the test window
     wheel(&mut fixture, px(400.0) - below.top()); // fixed-px: pointer position
-    let field = fixture.wait("settings-new-workspace");
+    let field = fixture.wait("settings-new-root");
     fixture
         .view
         .simulate_click(field.center(), gpui::Modifiers::default());
     fixture.view.simulate_input("/work");
     fixture.settle();
-    let shown = fixture.wait("settings-new-workspace");
+    let shown = fixture.wait("settings-new-root");
     wheel(&mut fixture, px(2000.0)); // fixed-px: back to the top of the page
-    let away = fixture.wait("settings-new-workspace");
+    let away = fixture.wait("settings-new-root");
     assert_ne!(away, shown, "the wheel did not scroll the field away");
 
     fixture.view.simulate_keystrokes("f5");
     fixture.settle();
-    assert_eq!(fixture.wait("settings-new-workspace"), away);
+    assert_eq!(fixture.wait("settings-new-root"), away);
 
     fixture.view.simulate_input("x");
     fixture.settle();
-    let back = fixture.wait("settings-new-workspace");
+    let back = fixture.wait("settings-new-root");
     assert!(
         inside(back, window_bounds()),
         "typing did not show the field: {back:?}"

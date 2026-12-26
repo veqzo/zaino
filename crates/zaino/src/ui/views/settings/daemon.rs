@@ -48,6 +48,7 @@ impl SettingsPage {
             let Ok(result) = rx.await else {
                 drop(this.update(cx, |page, cx| {
                     page.busy = false;
+                    cx.emit(SettingsEvent::ClientSettingsChanged);
                     page.model
                         .set_error("Daemon settings task stopped unexpectedly");
                     Self::emit_toast("Daemon settings task stopped unexpectedly", true, cx);
@@ -57,10 +58,11 @@ impl SettingsPage {
             };
             drop(this.update(cx, |page, cx| {
                 page.busy = false;
+                cx.emit(SettingsEvent::ClientSettingsChanged);
                 match result {
                     Ok(snapshot) => {
+                        page.last_seen = Some(cx.background_executor().now());
                         page.model.apply_snapshot(snapshot);
-                        cx.emit(SettingsEvent::ClientSettingsChanged);
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "failed to load Daemon settings");
@@ -88,7 +90,7 @@ impl SettingsPage {
             cx.notify();
             return;
         }
-        self.send_update(self.model.daemon_update_params(), true, cx);
+        self.send_update(self.model.daemon_update_params(), cx);
     }
 
     pub(crate) fn show_github_tickets(&self) -> bool {
@@ -100,20 +102,15 @@ impl SettingsPage {
             return;
         }
         self.model.clear_status();
-        self.send_update(
-            zaino_protocol::SettingsUpdateParams {
-                show_github_tickets: Some(!self.show_github_tickets()),
-                ..Default::default()
-            },
-            false,
-            cx,
-        );
+        self.model.show_github_tickets = Some(!self.show_github_tickets());
+        cx.emit(SettingsEvent::ClientSettingsChanged);
+        cx.notify();
     }
 
     fn send_update(
         &mut self,
         params: zaino_protocol::SettingsUpdateParams,
-        save_draft: bool,
+
         cx: &mut Context<Self>,
     ) {
         let Some(client) = self.client.clone() else {
@@ -131,6 +128,7 @@ impl SettingsPage {
             let Ok(result) = rx.await else {
                 drop(this.update(cx, |page, cx| {
                     page.busy = false;
+                    cx.emit(SettingsEvent::ClientSettingsChanged);
                     page.model
                         .set_error("settings.update task stopped unexpectedly");
                     Self::emit_toast("settings.update task stopped unexpectedly", true, cx);
@@ -140,14 +138,10 @@ impl SettingsPage {
             };
             drop(this.update(cx, |page, cx| {
                 page.busy = false;
+                cx.emit(SettingsEvent::ClientSettingsChanged);
                 match result {
                     Ok(settings) => {
-                        if save_draft {
-                            page.model.apply_saved(&settings, &sent);
-                        } else {
-                            page.model.show_github_tickets = Some(settings.show_github_tickets);
-                        }
-                        cx.emit(SettingsEvent::ClientSettingsChanged);
+                        page.model.apply_saved(&settings, &sent);
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "settings.update failed");
@@ -180,6 +174,7 @@ impl SettingsPage {
             let Ok(result) = rx.await else {
                 drop(this.update(cx, |page, cx| {
                     page.busy = false;
+                    cx.emit(SettingsEvent::ClientSettingsChanged);
                     page.model
                         .set_error("daemon.restart task stopped unexpectedly");
                     Self::emit_toast("daemon.restart task stopped unexpectedly", true, cx);
@@ -189,6 +184,7 @@ impl SettingsPage {
             };
             drop(this.update(cx, |page, cx| {
                 page.busy = false;
+                cx.emit(SettingsEvent::ClientSettingsChanged);
                 match result {
                     Ok(restart) => match page.model.apply_restart(&restart) {
                         Ok(()) => cx.emit(SettingsEvent::RestartAccepted),

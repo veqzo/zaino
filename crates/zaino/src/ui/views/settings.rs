@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -25,7 +24,9 @@ use zaino_protocol::escape_terminal_text;
 
 mod approvals;
 mod client_settings;
+use client_settings::General;
 mod daemon;
+mod draft;
 mod render;
 mod rtk;
 mod scripts;
@@ -81,6 +82,7 @@ impl EventEmitter<SettingsEvent> for SettingsPage {}
 
 /// Focus handles for the editable Settings text fields.
 pub(crate) struct SettingsFocus {
+    approvals: FocusHandle,
     machine: FocusHandle,
     remote: FocusHandle,
     search_root: FocusHandle,
@@ -92,6 +94,7 @@ pub(crate) struct SettingsFocus {
 impl SettingsFocus {
     fn new(cx: &mut Context<SettingsPage>) -> Self {
         Self {
+            approvals: cx.focus_handle(),
             machine: cx.focus_handle().tab_stop(true),
             remote: cx.focus_handle().tab_stop(true),
             search_root: cx.focus_handle().tab_stop(true),
@@ -132,6 +135,12 @@ impl SettingsFocus {
     reason = "Settings page holds independent device and request busy flags"
 )]
 pub(crate) struct SettingsPage {
+    pub(crate) section: Section,
+    pub(crate) compact: bool,
+    peers: Vec<gpui::WeakEntity<Self>>,
+    last_seen: Option<std::time::Instant>,
+    saved_general: General,
+    saving_general: Option<General>,
     pub(crate) host_paths: Option<Arc<std::collections::BTreeMap<String, String>>>,
     // The Local page owns the device settings and serializes all writes.
     local: Option<gpui::Entity<Self>>,
@@ -174,6 +183,7 @@ impl SettingsPage {
         pages: &[gpui::Entity<Self>],
         cx: &mut Context<Self>,
     ) {
+        self.peers = pages.iter().map(gpui::Entity::downgrade).collect();
         self.progress_subscriptions.clear();
         self.progress_subscriptions
             .push(cx.observe(&connections, |_, _, cx| cx.notify()));
@@ -211,6 +221,8 @@ impl SettingsPage {
     }
 
     fn sync_client_settings(&mut self, local: &Self) {
+        self.saved_general.clone_from(&local.saved_general);
+        self.saving_general.clone_from(&local.saving_general);
         self.client_settings_writable = local.client_settings_writable;
         self.model
             .set_client_settings(local.model.client_settings().clone());
@@ -235,7 +247,13 @@ impl SettingsPage {
         cx.observe_self(|page, cx| page.model.client.publish(cx))
             .detach();
         Self {
+            section: Section::General,
+            saved_general: General::default(),
+            saving_general: None,
             local: None,
+            compact: false,
+            peers: Vec::new(),
+            last_seen: None,
             host_paths: None,
             connections: None,
             progress_subscriptions: Vec::new(),
@@ -308,13 +326,6 @@ impl SettingsPage {
                     self.add_root(cx);
                 } else if field == SettingsField::WorkspacePath {
                     self.add_workspace(cx);
-                } else if matches!(
-                    field,
-                    SettingsField::CustomTemplate | SettingsField::RemoteTemplate
-                ) {
-                    self.persist_client_settings(cx);
-                } else {
-                    self.save_daemon(cx);
                 }
                 cx.stop_propagation();
                 cx.notify();
@@ -334,7 +345,7 @@ impl SettingsPage {
             field,
             SettingsField::CustomTemplate | SettingsField::RemoteTemplate
         ) {
-            self.schedule_client_save(cx);
+            self.publish_general(cx);
         }
         cx.notify();
     }
@@ -345,4 +356,13 @@ fn daemon_error_message(error: &DaemonClientError) -> String {
         DaemonClientError::Rpc { message, .. } => message.clone(),
         other => other.to_string(),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Section {
+    General,
+    Daemons,
+    Daemon(usize),
+    Workspaces,
+    Approvals,
 }

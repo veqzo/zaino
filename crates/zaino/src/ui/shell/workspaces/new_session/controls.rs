@@ -452,6 +452,8 @@ impl ZainoShell {
                     .id("model-override")
                     .debug_selector(|| "model-override".into())
                     .track_focus(focus)
+                    .flex()
+                    .items_center()
                     .w_full()
                     .h(unit(30.))
                     .px(unit(8.))

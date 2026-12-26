@@ -5686,11 +5686,11 @@ async fn long_plan_scrolls_inside_the_popover_and_it_dismisses_inside_the_window
         ..Default::default()
     });
     fixture.view.run_until_parked_with_frame();
-    let last = fixture.wait(last_selector);
+    let last_after = fixture.wait(last_selector);
     let list = fixture.wait("ticket-details-plan-steps");
     assert!(
-        last.top() >= list.top() && last.bottom() <= list.bottom(),
-        "the last Step scrolls into the list: {last:?} not in {list:?}"
+        last_after.top() >= list.top() && last_after.bottom() <= list.bottom(),
+        "the last Step scrolls into the list: {last_after:?} not in {list:?}"
     );
     assert!(
         fixture.wait("ticket-details-plan-step-0-done-Step 0").top() < first_before.top(),

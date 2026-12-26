@@ -19,6 +19,15 @@ pub(crate) const TICKET_DETAILS_CHROME_ESTIMATE: f32 = 240.0;
 /// Minimum height of the scrollable step list.
 pub(crate) const TICKET_DETAILS_MIN_LIST_HEIGHT: f32 = 96.0;
 
+/// Height bounds for the Ticket details card and its scrollable step list.
+#[derive(Clone, Copy)]
+pub(crate) struct TicketDetailsSize {
+    /// Maximum height of the whole card.
+    pub(crate) max_height: Pixels,
+    /// Maximum height of the step list inside the card.
+    pub(crate) max_list_height: Pixels,
+}
+
 /// Where the Ticket details popover was opened from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TicketDetailsAnchor {
@@ -275,8 +284,7 @@ fn action_button(
 /// Renders the Ticket details card, anchored by the caller.
 pub(crate) fn render_ticket_details<V: 'static>(
     view: &TicketDetailsView,
-    max_height: Pixels,
-    max_list_height: Pixels,
+    size: TicketDetailsSize,
     first: &gpui::FocusHandle,
     cx: &mut Context<V>,
     on_refresh: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
@@ -287,7 +295,7 @@ pub(crate) fn render_ticket_details<V: 'static>(
         .id("ticket-details")
         .debug_selector(|| "ticket-details".into())
         .w(crate::theme::unit(TICKET_DETAILS_WIDTH))
-        .max_h(max_height)
+        .max_h(size.max_height)
         .p(crate::theme::unit(12.))
         .on_mouse_down(
             MouseButton::Left,
@@ -299,7 +307,7 @@ pub(crate) fn render_ticket_details<V: 'static>(
         .gap(crate::theme::unit(8.0));
 
     if let Some(plan) = &view.plan {
-        card = card.child(plan_section(plan, max_list_height));
+        card = card.child(plan_section(plan, size.max_list_height));
     }
     if let Some(ticket) = &view.ticket {
         card = ticket_rows(ticket, card);

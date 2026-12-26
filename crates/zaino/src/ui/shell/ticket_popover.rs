@@ -11,7 +11,7 @@ use crate::model::progress::TicketDetailsView;
 use crate::theme::{layout, unit};
 use crate::ui::views::ticket_details::{
     TICKET_DETAILS_CHROME_ESTIMATE, TICKET_DETAILS_MIN_LIST_HEIGHT, TICKET_DETAILS_WIDTH,
-    TicketDetailsAnchor, render_ticket_details,
+    TicketDetailsAnchor, TicketDetailsSize, render_ticket_details,
 };
 
 /// What the open popover shows and where it opened.
@@ -64,8 +64,10 @@ impl TicketPopover {
         let placement = placement(model, window);
         let card = render_ticket_details(
             &model.details,
-            px(placement.max_height),
-            px(placement.max_list_height),
+            TicketDetailsSize {
+                max_height: px(placement.max_height),
+                max_list_height: px(placement.max_list_height),
+            },
             &model.first,
             cx,
             move |view: &mut Self, _, cx| {

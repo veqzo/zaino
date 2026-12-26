@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1429,6 +1429,321 @@ fn views_shell_guard_catches_paths_imports_reexports_and_stale_allowlist() -> an
     )?;
     assert_eq!(violations, Vec::<String>::new());
     assert_eq!(stale, ["zaino/src/ui/views/settings.rs"]);
+    Ok(())
+}
+
+const SIZE_CEILINGS: [(&str, usize); 5] = [
+    ("zaino-config", 800),
+    ("zaino-harness", 800),
+    ("zaino-daemon", 800),
+    ("zaino", 800),
+    ("zaino-protocol", 1000),
+];
+const SIZE_SPLIT_GUIDANCE: &str = "extract a cohesive submodule with a narrow pub(crate) API; do not create *_helpers.rs, *_part2.rs, or thin pass-through wrappers; prefer flat module files foo/bar.rs";
+
+fn normalize_source_path(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+fn is_test_only_path(path: &str) -> bool {
+    let components = path.split('/').collect::<Vec<_>>();
+    components.contains(&"tests")
+        || matches!(
+            components.last().copied(),
+            Some("tests.rs" | "mock.rs" | "fake_acp_agent.rs")
+        )
+}
+
+fn is_inline_tests_module(line: &str) -> bool {
+    let code = line.split("//").next().unwrap_or_default().trim();
+    let Some(index) = code.find("mod tests") else {
+        return false;
+    };
+    let mut prefix = code[..index].trim();
+    while let Some(attribute) = prefix.strip_prefix("#[") {
+        let Some(end) = attribute.find(']') else {
+            return false;
+        };
+        prefix = attribute[end + 1..].trim();
+    }
+    let valid_prefix = prefix.is_empty()
+        || prefix == "pub"
+        || (prefix.starts_with("pub(") && prefix.ends_with(')'));
+    if !valid_prefix {
+        return false;
+    }
+    code[index + "mod tests".len()..]
+        .trim_start()
+        .starts_with('{')
+}
+
+fn production_line_count(source: &str) -> usize {
+    let lines = source.lines().collect::<Vec<_>>();
+    let Some(module) = lines.iter().position(|line| is_inline_tests_module(line)) else {
+        return lines.len();
+    };
+    let mut start = module;
+    while start > 0 && lines[start - 1].trim_start().starts_with("#[") {
+        start -= 1;
+    }
+    start
+}
+
+fn check_file_sizes(
+    files: &[(&str, &str)],
+    baseline: &BTreeMap<String, usize>,
+) -> anyhow::Result<Vec<String>> {
+    let mut remaining = baseline
+        .iter()
+        .map(|(path, allowed)| (normalize_source_path(path), *allowed))
+        .collect::<BTreeMap<_, _>>();
+    let mut violations = Vec::new();
+    for &(path, source) in files {
+        let path = normalize_source_path(path);
+        if is_test_only_path(&path) {
+            continue;
+        }
+        let crate_name = path.split('/').next().unwrap_or_default();
+        let ceiling = SIZE_CEILINGS
+            .iter()
+            .find_map(|&(name, ceiling)| (name == crate_name).then_some(ceiling))
+            .with_context(|| format!("{path}: unknown crate `{crate_name}`"))?;
+        let count = production_line_count(source);
+        if let Some(allowed) = remaining.remove(&path) {
+            if count <= ceiling {
+                violations.push(format!(
+                    "{path}: stale size baseline entry; production lines {count} <= ceiling {ceiling}; remove it from tidy_size_baseline.toml"
+                ));
+            } else if count > allowed {
+                violations.push(format!(
+                    "{path}: {count} production lines exceeds baseline limit {allowed} (ceiling {ceiling}); {SIZE_SPLIT_GUIDANCE}"
+                ));
+            }
+            continue;
+        }
+        if count > ceiling {
+            violations.push(format!(
+                "{path}: {count} production lines exceeds ceiling {ceiling}; {SIZE_SPLIT_GUIDANCE}"
+            ));
+        }
+    }
+    for (path, allowed) in remaining {
+        violations.push(format!(
+            "{path}: stale size baseline entry; baseline limit {allowed}, file not found; remove it from tidy_size_baseline.toml"
+        ));
+    }
+    Ok(violations)
+}
+
+#[test]
+fn production_files_respect_size_ceiling_and_shrinking_baseline() -> anyhow::Result<()> {
+    let crates_dir = workspace_root().join("crates");
+    let mut paths = Vec::new();
+    collect_rs_files(&crates_dir, &mut paths)?;
+    paths.sort();
+    let mut files = Vec::new();
+    for path in paths {
+        let relative = path
+            .strip_prefix(&crates_dir)
+            .context("source under crates/")?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let source =
+            fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        files.push((relative, source));
+    }
+    let borrowed = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect::<Vec<_>>();
+    let baseline_path = workspace_root().join("crates/zaino-daemon/tests/tidy_size_baseline.toml");
+    let baseline_contents = fs::read_to_string(&baseline_path)
+        .with_context(|| format!("read {}", baseline_path.display()))?;
+    let baseline: BTreeMap<String, usize> = toml::from_str(&baseline_contents)
+        .with_context(|| format!("parse {}", baseline_path.display()))?;
+    let violations = check_file_sizes(&borrowed, &baseline)?;
+    assert!(
+        violations.is_empty(),
+        "production file size violations:\n{}",
+        violations.join("\n")
+    );
+    Ok(())
+}
+
+fn sized_source(lines: usize) -> String {
+    "fn item() {}\n".repeat(lines)
+}
+
+fn size_baseline(entries: &[(&str, usize)]) -> BTreeMap<String, usize> {
+    entries
+        .iter()
+        .map(|&(path, count)| (path.to_owned(), count))
+        .collect()
+}
+
+#[test]
+fn production_line_count_stops_before_inline_tests_module() {
+    let attributed = "fn one() {}\nfn two() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn fixture() {}\n}\n";
+    assert_eq!(production_line_count(attributed), 3);
+
+    let bare = "fn one() {}\nmod tests {\n}\n";
+    assert_eq!(production_line_count(bare), 1);
+
+    let same_line_attribute = "fn one() {}\n#[cfg(test)] mod tests {\n}\n";
+    assert_eq!(production_line_count(same_line_attribute), 1);
+
+    let declaration = "fn one() {}\nmod tests;\nfn two() {}\n";
+    assert_eq!(production_line_count(declaration), 3);
+
+    let commented = "fn one() {}\n// mod tests {\nfn two() {}\n";
+    assert_eq!(production_line_count(commented), 3);
+}
+
+#[test]
+fn size_guard_skips_test_only_files() {
+    let oversized = sized_source(801);
+    let files = [
+        ("zaino-daemon/tests/integration/big.rs", oversized.as_str()),
+        ("zaino-daemon/src/thing/tests.rs", oversized.as_str()),
+        ("zaino/src/daemon_client/mock.rs", oversized.as_str()),
+        ("zaino-daemon/src/bin/fake_acp_agent.rs", oversized.as_str()),
+    ];
+    let violations = check_file_sizes(&files, &BTreeMap::new()).expect("known crates");
+    assert!(
+        violations.is_empty(),
+        "test-only files counted: {violations:?}"
+    );
+}
+
+#[test]
+fn size_guard_rejects_new_file_over_ceiling_with_split_guidance() -> anyhow::Result<()> {
+    let at_ceiling = sized_source(800);
+    let over = sized_source(801);
+    let files = [
+        ("zaino-daemon/src/fits.rs", at_ceiling.as_str()),
+        ("zaino-daemon/src/over.rs", over.as_str()),
+    ];
+    let violations = check_file_sizes(&files, &BTreeMap::new())?;
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    let message = &violations[0];
+    for expected in [
+        "zaino-daemon/src/over.rs",
+        "801",
+        "800",
+        "cohesive submodule",
+        "pub(crate)",
+        "*_helpers.rs",
+        "*_part2.rs",
+        "foo/bar.rs",
+    ] {
+        assert!(
+            message.contains(expected),
+            "missing {expected:?}: {message}"
+        );
+    }
+
+    let protocol_ok = sized_source(1000);
+    let protocol_over = sized_source(1001);
+    let protocol = [
+        ("zaino-protocol/src/fits.rs", protocol_ok.as_str()),
+        ("zaino-protocol/src/over.rs", protocol_over.as_str()),
+    ];
+    let protocol_violations = check_file_sizes(&protocol, &BTreeMap::new())?;
+    assert_eq!(protocol_violations.len(), 1, "{protocol_violations:?}");
+    assert!(protocol_violations[0].contains("zaino-protocol/src/over.rs"));
+    Ok(())
+}
+
+#[test]
+fn size_guard_rejects_unknown_crate() {
+    let result = check_file_sizes(&[("mystery/src/lib.rs", "fn a() {}\n")], &BTreeMap::new());
+    let error = result.expect_err("unknown crate must fail");
+    let message = format!("{error:#}");
+    assert!(message.contains("mystery"), "{message}");
+    assert!(message.contains("unknown crate"), "{message}");
+}
+
+#[test]
+fn size_guard_ratchets_baseline_down() -> anyhow::Result<()> {
+    let baseline = size_baseline(&[("zaino-daemon/src/legacy.rs", 900)]);
+    let at_baseline = sized_source(900);
+    let passed = check_file_sizes(
+        &[("zaino-daemon\\src\\legacy.rs", at_baseline.as_str())],
+        &baseline,
+    )?;
+    assert!(
+        passed.is_empty(),
+        "normalized baseline match failed: {passed:?}"
+    );
+
+    let grown = sized_source(901);
+    let grown_violations =
+        check_file_sizes(&[("zaino-daemon/src/legacy.rs", grown.as_str())], &baseline)?;
+    assert_eq!(grown_violations.len(), 1, "{grown_violations:?}");
+    let message = &grown_violations[0];
+    for expected in [
+        "zaino-daemon/src/legacy.rs",
+        "901",
+        "900",
+        "cohesive submodule",
+        "pub(crate)",
+        "*_helpers.rs",
+        "*_part2.rs",
+        "foo/bar.rs",
+    ] {
+        assert!(
+            message.contains(expected),
+            "missing {expected:?}: {message}"
+        );
+    }
+
+    let shrunk = sized_source(850);
+    let shrunk_violations = check_file_sizes(
+        &[("zaino-daemon/src/legacy.rs", shrunk.as_str())],
+        &baseline,
+    )?;
+    assert!(
+        shrunk_violations.is_empty(),
+        "shrinking above ceiling must pass: {shrunk_violations:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn size_guard_rejects_stale_baseline_entries() -> anyhow::Result<()> {
+    let baseline = size_baseline(&[
+        ("zaino-daemon/src/at_ceiling.rs", 900),
+        ("zaino-daemon/src/below_ceiling.rs", 900),
+        ("zaino-daemon/src/gone.rs", 900),
+    ]);
+    let at_ceiling = sized_source(800);
+    let below_ceiling = sized_source(650);
+    let violations = check_file_sizes(
+        &[
+            ("zaino-daemon/src/at_ceiling.rs", at_ceiling.as_str()),
+            ("zaino-daemon/src/below_ceiling.rs", below_ceiling.as_str()),
+        ],
+        &baseline,
+    )?;
+    assert_eq!(violations.len(), 3, "{violations:?}");
+    for path in [
+        "zaino-daemon/src/at_ceiling.rs",
+        "zaino-daemon/src/below_ceiling.rs",
+        "zaino-daemon/src/gone.rs",
+    ] {
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains(path) && violation.contains("stale")),
+            "missing stale entry for {path}: {violations:?}"
+        );
+    }
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("800") && violation.contains("stale")),
+        "stale at-ceiling entry must name its count: {violations:?}"
+    );
     Ok(())
 }
 

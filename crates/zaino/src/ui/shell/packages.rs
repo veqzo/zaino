@@ -966,7 +966,6 @@ mod tests {
     }
 
     #[gpui::test]
-    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     async fn package_conflict_hides_update_and_has_the_only_primary_button(
         app: &mut TestAppContext,
     ) {
@@ -1001,7 +1000,6 @@ mod tests {
     }
 
     #[gpui::test]
-    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     async fn package_skill_token_uses_a_thousands_separator(app: &mut TestAppContext) {
         let (runtime, _client, shell, mut view) = open_skill_packages(app).await;
         let view = &mut view;

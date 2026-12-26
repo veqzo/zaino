@@ -14,7 +14,7 @@ fn background_at(fixture: &mut Fixture, bounds: Bounds<Pixels>) -> Background {
                 && (quad.bounds.bottom().as_f32() - target.bottom().as_f32()).abs() <= 1.0
         })
         .map(|quad| quad.background)
-        .expect("a painted element at the bounds rect")
+        .unwrap()
 }
 
 fn seed_large_effective(client: &MockDaemonClient, drifted: bool) {

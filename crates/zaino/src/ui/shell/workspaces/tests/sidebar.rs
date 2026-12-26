@@ -301,7 +301,14 @@ async fn scale_shortcuts_with_focused_search(app: &mut TestAppContext) {
         fixture.view.run_until_parked_with_frame();
         fixture.wait("palette-overlay");
         assert!(
-            (f32::from(fixture.wait("nav-icon-nav-search").size.width) - width).abs() < 0.6,
+            (f32::from(
+                fixture
+                    .wait("nav-icon-nav-search-icons/search.svg")
+                    .size
+                    .width
+            ) - width)
+                .abs()
+                < 0.6,
             "{key}"
         );
     }
@@ -316,7 +323,10 @@ async fn scale_choice_in_settings(app: &mut TestAppContext) {
     fixture.click("nav-settings");
     fixture.click("ui-scale-125");
     assert_eq!(
-        fixture.wait("nav-icon-nav-search").size.width,
+        fixture
+            .wait("nav-icon-nav-search-icons/search.svg")
+            .size
+            .width,
         gpui::px(20.)
     );
 }
@@ -391,10 +401,13 @@ async fn new_session_nav_row_is_active_only_on_its_page(app: &mut TestAppContext
 async fn search_row_opens_palette_and_nav_rows_have_icons_and_shortcuts(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
 
-    for (id, key) in [("new-session-tab", "N"), ("nav-search", "K")] {
+    for (id, key, path) in [
+        ("new-session-tab", "N", "icons/new-session.svg"),
+        ("nav-search", "K", "icons/search.svg"),
+    ] {
         let hint: &'static str = format!("nav-hint-{id}-{}", platform_shortcut(key)).leak();
         fixture.wait(hint);
-        let icon: &'static str = format!("nav-icon-{id}").leak();
+        let icon: &'static str = format!("nav-icon-{id}-{path}").leak();
         let icon = fixture.wait(icon);
         assert_eq!(icon.size.width, gpui::px(16.0));
         assert_eq!(icon.size.height, gpui::px(16.0));
@@ -405,6 +418,21 @@ async fn search_row_opens_palette_and_nav_rows_have_icons_and_shortcuts(app: &mu
     fixture.view.simulate_keystrokes("escape");
     fixture.view.run_until_parked_with_frame();
     assert!(fixture.view.drawn_bounds("palette-overlay").is_none());
+}
+
+#[gpui::test]
+async fn page_nav_rows_show_their_own_icons(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    for (id, path) in [
+        ("nav-agent-config", "icons/agent-config.svg"),
+        ("nav-skill-packages", "icons/skill-packages.svg"),
+        ("nav-lineups", "icons/lineups.svg"),
+    ] {
+        let selector: &'static str = format!("nav-icon-{id}-{path}").leak();
+        let icon = fixture.view.drawn_bounds(selector).expect(selector);
+        assert_eq!(icon.size.width, gpui::px(16.0), "{selector}");
+        assert_eq!(icon.size.height, gpui::px(16.0), "{selector}");
+    }
 }
 
 #[gpui::test]
@@ -434,7 +462,7 @@ async fn nav_rows_scale_with_the_window_rem_size(app: &mut TestAppContext) {
         .view
         .update(|window, _| window.set_rem_size(gpui::px(24.0)));
     fixture.shell.update(&mut fixture.view, |_, cx| cx.notify());
-    let icon = fixture.wait("nav-icon-nav-search");
+    let icon = fixture.wait("nav-icon-nav-search-icons/search.svg");
     assert_eq!(icon.size.width, gpui::px(24.0));
     assert_eq!(icon.size.height, gpui::px(24.0));
     let row = fixture.wait("nav-search");

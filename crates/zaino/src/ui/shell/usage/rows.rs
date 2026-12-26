@@ -34,7 +34,7 @@ impl UsageSidebar {
                     .debug_selector(move || icon_selector.clone())
                     .flex()
                     .items_center()
-                    .child(icon(look.icon, colors::TEXT_MUTED).size(unit(11.0))),
+                    .child(icon(look.icon, look.icon_color).size(unit(11.0))),
             )
             .child(
                 div()
@@ -185,7 +185,7 @@ impl UsageSidebar {
                             .debug_selector(move || icon_selector.clone())
                             .flex()
                             .items_center()
-                            .child(icon(look.icon, colors::TEXT_MUTED).size(unit(11.0))),
+                            .child(icon(look.icon, look.icon_color).size(unit(11.0))),
                     )
                     .child(
                         div()

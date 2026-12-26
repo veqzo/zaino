@@ -54,6 +54,18 @@ fn file_list_sorts_rows_and_exposes_drift_and_token_labels() {
 }
 
 #[test]
+fn token_label_uses_thousands_separators() {
+    let mut model = FilesModel::new();
+    model.set_entries(list(vec![entry(
+        "skills/large.md",
+        ConfigCategoryKind::Skills,
+        Some(1234),
+        false,
+    )]));
+    assert_eq!(model.entries()[0].token_label().as_deref(), Some("≈1,234"));
+}
+
+#[test]
 fn refresh_keeps_a_valid_selection_and_drops_a_missing_one() {
     let mut model = FilesModel::new();
     model.set_entries_and_pick(list(vec![

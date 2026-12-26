@@ -242,6 +242,20 @@ async fn role_click_highlights_and_second_click_clears(app: &mut TestAppContext)
 }
 
 #[gpui::test]
+async fn unknown_harness_shows_the_plain_fallback_icon(app: &mut TestAppContext) {
+    let fixture = LineupListResult {
+        machine: Some("example".into()),
+        active_id: Some("future".into()),
+        lineups: vec![role_lineup("future", "Future", ["future"; 4])],
+    };
+    let (runtime, _client, _shell, mut view) = open_lineups(app, fixture).await;
+    let view = &mut view;
+    let icon = wait_for(&runtime, view, "lineup-role-icon-planner");
+    assert_eq!(icon.size.width, px(15.0));
+    assert_eq!(icon.size.height, px(15.0));
+}
+
+#[gpui::test]
 async fn lineup_controls_activate_from_the_keyboard(app: &mut TestAppContext) {
     let (runtime, _client, shell, mut view) = open_lineups(app, orb_fixture()).await;
     let view = &mut view;

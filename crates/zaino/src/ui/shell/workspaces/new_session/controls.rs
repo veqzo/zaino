@@ -471,7 +471,7 @@ impl ZainoShell {
             .on_click(cx.listener(|shell, _, window, cx| {
                 shell.open_new_session_menu(Menu::Model, window, cx);
             }))
-            .child(icon(look.icon, look.color).size(unit(12.)))
+            .child(icon(look.icon, look.icon_color).size(unit(12.)))
             .child(format!("{} · {model} ▾", harness.display_name()));
         let model_popover = (active_menu == Some(Menu::Model)).then(|| {
             let shell = cx.weak_entity();
@@ -480,6 +480,8 @@ impl ZainoShell {
                     .id("model-override")
                     .debug_selector(|| "model-override".into())
                     .track_focus(focus)
+                    .flex()
+                    .items_center()
                     .w_full()
                     .h(unit(30.))
                     .px(unit(8.))

@@ -1,0 +1,230 @@
+//! Pure native Agent config planning for OpenAI Codex (`CODEX_HOME` or `~/.codex`).
+
+mod config;
+mod rules;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+use zaino_config::{ConditionContext, HookTool, McpServerConfig, RoutingFilter};
+
+use crate::harness::Adapter;
+use crate::import::{PathClassification, canonical_or_raw, skill_rel_parts};
+use crate::markdown::plan_skills;
+use crate::plan::CommandFilter;
+use crate::{GenerationContext, GenerationPlan, Harness, HarnessGenerationError, NativeTargetKind};
+
+const ROOT_INSTRUCTION_NAME: &str = "AGENTS.md";
+const ROOT_OVERRIDE_NAME: &str = "AGENTS.override.md";
+const ROOT_STORE_NAME: &str = "codex.md";
+const CONFIG_FILE_NAME: &str = "config.toml";
+const RULES_FILE_NAME: &str = "zaino.rules";
+
+/// Resolves the Codex native configuration root (`CODEX_HOME` when non-empty, else `~/.codex`).
+pub(crate) fn root_dir(home_dir: &Path) -> PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| home_dir.join(".codex"), PathBuf::from)
+}
+
+fn config_path(home_dir: &Path) -> PathBuf {
+    root_dir(home_dir).join(CONFIG_FILE_NAME)
+}
+
+fn rules_path(home_dir: &Path) -> PathBuf {
+    root_dir(home_dir).join("rules").join(RULES_FILE_NAME)
+}
+
+/// Returns whether a Store entry belongs in the shared `~/.codex` files (no Role restriction).
+pub(super) fn is_shared_routing(ctx: &GenerationContext<'_>, routing: &RoutingFilter) -> bool {
+    routing.roles.is_none() && routing.matches_default_generate(Harness::Codex.as_str(), ctx.machine)
+}
+
+fn plan(
+    ctx: &GenerationContext<'_>,
+    plan: &mut GenerationPlan,
+    allow: &mut CommandFilter<'_>,
+) -> Result<(), HarnessGenerationError> {
+    let root = root_dir(ctx.home_dir);
+    let cond_ctx = ConditionContext {
+        harness: Some(Harness::Codex.as_str()),
+        role: None,
+        machine: Some(ctx.machine.as_str()),
+    };
+
+    rules::plan_agents_md(ctx, &root, &cond_ctx, plan)?;
+
+    plan.files.extend(plan_skills(
+        Harness::Codex,
+        &ctx.store.markdown.skills,
+        &cond_ctx,
+        &root.join("skills"),
+        |skill| is_shared_routing(ctx, &skill.doc.routing) && Harness::Codex.supports_skill(skill),
+    )?);
+
+    rules::plan_zaino_rules(ctx, &root, plan)?;
+    config::plan_config_toml(ctx, &root, plan, allow)?;
+
+    Ok(())
+}
+
+fn classify_relative(rel: &Path) -> Option<NativeTargetKind> {
+    let mut comps = rel.components();
+    let first = comps.next()?.as_os_str().to_str()?;
+    match first {
+        ROOT_INSTRUCTION_NAME if comps.next().is_none() => Some(NativeTargetKind::RootRule {
+            store_name: ROOT_STORE_NAME,
+        }),
+        CONFIG_FILE_NAME if comps.next().is_none() => Some(NativeTargetKind::SettingsWithGuards),
+        "skills" => skill_rel_parts(comps).map(|(skill_name, rel_path)| NativeTargetKind::Skill {
+            skill_name,
+            rel_path,
+        }),
+        _ => None,
+    }
+}
+
+fn classify(home_dir: &Path, _: &crate::NativeOverridePaths, path: &Path) -> PathClassification {
+    let root = canonical_or_raw(&root_dir(home_dir));
+    path.strip_prefix(root)
+        .map_or(PathClassification::OutsideRoot, |relative| {
+            PathClassification::InsideRoot(classify_relative(relative))
+        })
+}
+
+fn scan_files(home_dir: &Path, _: &crate::NativeOverridePaths) -> Vec<PathBuf> {
+    let root = root_dir(home_dir);
+    vec![root.join(ROOT_INSTRUCTION_NAME), root.join(CONFIG_FILE_NAME)]
+}
+
+fn scan_dirs(home_dir: &Path, _: &crate::NativeOverridePaths) -> Vec<PathBuf> {
+    let root = root_dir(home_dir);
+    vec![root.join("skills"), root.join("rules")]
+}
+
+fn partial_json_targets(home_dir: &Path, _: &crate::NativeOverridePaths) -> Vec<PathBuf> {
+    vec![config_path(home_dir)]
+}
+
+fn cleanup_boundaries(home_dir: &Path, _: &crate::NativeOverridePaths) -> Vec<PathBuf> {
+    let root = root_dir(home_dir);
+    vec![root.clone(), root.join("skills"), root.join("rules")]
+}
+
+fn import_layout(home_dir: &Path, _: &crate::NativeOverridePaths) -> crate::import::ImportLayout {
+    let root = root_dir(home_dir);
+    crate::import::ImportLayout {
+        root_rule: root.join(ROOT_INSTRUCTION_NAME),
+        root_store_name: ROOT_STORE_NAME,
+        rules_dir: root.join("rules"),
+        skills_dir: root.join("skills"),
+        routed_markdown: Vec::new(),
+        mcp_config: root.join(CONFIG_FILE_NAME),
+        settings: (
+            root.join(CONFIG_FILE_NAME),
+            NativeTargetKind::SettingsWithGuards,
+        ),
+        hooks: None,
+    }
+}
+
+fn supports_mcp(config: &McpServerConfig) -> bool {
+    matches!(
+        config,
+        McpServerConfig::Stdio { .. } | McpServerConfig::Http { .. }
+    )
+}
+
+fn hook_matcher(tool: HookTool) -> Option<&'static str> {
+    match tool {
+        HookTool::Shell => Some("Bash"),
+        HookTool::Edit => Some("apply_patch"),
+        HookTool::Subagent => None,
+    }
+}
+
+fn native_hooks(section: &Value) -> Vec<crate::NativeHook<'_>> {
+    let mut hooks = Vec::new();
+    for (event, groups) in crate::plan::json_entries(section) {
+        for group in groups.as_array().into_iter().flatten() {
+            for handler in group["hooks"].as_array().into_iter().flatten() {
+                hooks.push(crate::NativeHook {
+                    name: None,
+                    event,
+                    matcher: group["matcher"].as_str(),
+                    handler,
+                });
+            }
+        }
+    }
+    hooks
+}
+
+fn import_hook_event(raw: &str) -> Option<zaino_config::HookEvent> {
+    match raw {
+        "Stop" => Some(zaino_config::HookEvent::SessionEnd),
+        other => crate::import::standard_hook_event(other),
+    }
+}
+
+fn acp_launch_spec() -> crate::AcpLaunchSpec {
+    crate::AcpLaunchSpec {
+        program: PathBuf::from("codex-acp"),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+    }
+}
+
+fn native_rule_frontmatter(
+    frontmatter: &zaino_config::Frontmatter,
+    _: Option<&[String]>,
+    _: Option<&str>,
+    _: &str,
+    _: &str,
+) -> zaino_config::Frontmatter {
+    frontmatter.without_keys(&["harnesses", "roles", "machines", "root", "native_name"])
+}
+
+pub(crate) const ADAPTER: Adapter = Adapter {
+    rtk_processor: None,
+    plan,
+    classify,
+    scan_files,
+    scan_dirs,
+    partial_json_targets,
+    mcp_section: "mcp_servers",
+    parse_mcp: config::parse_native_mcp,
+    hook_section: Some("hooks"),
+    parse_guards: config::parse_guards,
+    visit_guards: config::visit_native_guards,
+    native_hooks,
+    passthrough_targets: |_| Vec::new(),
+    rule_frontmatter: native_rule_frontmatter,
+    hook_matcher,
+    usage_reader: crate::UsageReader::Unsupported,
+    account_reader: None,
+    limit_signal: |_, _| None,
+    turn_failure: |_| None,
+    normalize_acp_update: |_| {},
+    cleanup_boundaries,
+    project_layout: crate::ProjectLayout::Repository {
+        instructions: &[ROOT_INSTRUCTION_NAME, ROOT_OVERRIDE_NAME],
+        local_instructions: &[],
+        rules: [".codex/rules", "rules"],
+        skills: [".codex/skills", ".agents/skills"],
+    },
+    rule_is_on_demand: |_| false,
+    import_policy_mode: None,
+    import_hook_event,
+    root_instruction_name: ROOT_INSTRUCTION_NAME,
+    import_layout,
+    supports_mcp,
+    native_skills: zaino_config::NativeSkills::All,
+    import_frontmatter: |frontmatter, _| frontmatter,
+    carry_over_hooks: None,
+    native_program: "codex",
+    acp_launch_spec,
+    session_login_requires_program: true,
+    session_config: None,
+};

@@ -1,6 +1,156 @@
 //! Merge owned TOML keys into an existing native file.
 
+use std::path::Path;
+
+use serde_json::{Map, Value};
 use toml_edit::DocumentMut;
+
+/// Returns whether a shared native config target uses TOML syntax.
+pub fn is_toml_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+}
+
+/// Parses a TOML document into a JSON object map for shared ownership hashing.
+///
+/// Blank files produce an empty object; invalid UTF-8 or TOML returns an error.
+pub fn parse_toml_as_json_object(bytes: &[u8]) -> Result<Map<String, Value>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|err| err.to_string())?;
+    if text.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    let doc: DocumentMut = text.parse().map_err(|err: toml_edit::TomlError| err.to_string())?;
+    toml_table_to_json(doc.as_table())
+}
+
+/// Removes `removed_keys` and merges `updates` into an existing TOML string, preserving foreign bytes.
+pub fn apply_toml_updates(
+    existing: &str,
+    removed_keys: &[String],
+    updates: &std::collections::BTreeMap<String, Value>,
+) -> Result<String, String> {
+    let mut current = existing.to_owned();
+    let paths: Vec<[&str; 1]> = removed_keys.iter().map(|key| [key.as_str()]).collect();
+    let path_refs: Vec<&[&str]> = paths.iter().map(|p| &p[..]).collect();
+    if !path_refs.is_empty() {
+        current = remove_toml_keys(&current, &path_refs).map_err(|err| err.to_string())?;
+    }
+    if !updates.is_empty() {
+        let mut patch_doc = DocumentMut::new();
+        for (k, v) in updates {
+            patch_doc.insert(k, json_to_toml_item(v)?);
+        }
+        let patch = patch_doc.to_string();
+        // For updated keys that already exist, remove dropped sub-keys while keeping foreign formatting.
+        let update_keys: Vec<[&str; 1]> = updates.keys().map(|key| [key.as_str()]).collect();
+        let update_refs: Vec<&[&str]> = update_keys.iter().map(|p| &p[..]).collect();
+        if !current.trim().is_empty() {
+            current = remove_toml_keys(&current, &update_refs).map_err(|err| err.to_string())?;
+        }
+        current = merge_toml(&current, &patch).map_err(|err| err.to_string())?;
+        if !current.is_empty() && !current.ends_with('\n') && existing.is_empty() {
+            current.push('\n');
+        }
+    }
+    Ok(current)
+}
+
+fn toml_table_to_json(table: &dyn toml_edit::TableLike) -> Result<Map<String, Value>, String> {
+    let mut out = Map::new();
+    for (key, item) in table.iter() {
+        out.insert(key.to_owned(), toml_item_to_json(item)?);
+    }
+    Ok(out)
+}
+
+fn toml_item_to_json(item: &toml_edit::Item) -> Result<Value, String> {
+    match item {
+        toml_edit::Item::None => Ok(Value::Null),
+        toml_edit::Item::Value(val) => toml_val_to_json(val),
+        toml_edit::Item::Table(table) => toml_table_to_json(table).map(Value::Object),
+        toml_edit::Item::ArrayOfTables(tables) => tables
+            .iter()
+            .map(|table| toml_table_to_json(table).map(Value::Object))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array),
+    }
+}
+
+fn toml_val_to_json(value: &toml_edit::Value) -> Result<Value, String> {
+    match value {
+        toml_edit::Value::String(s) => Ok(Value::String(s.value().clone())),
+        toml_edit::Value::Integer(n) => Ok(Value::Number((*n.value()).into())),
+        toml_edit::Value::Float(f) => serde_json::Number::from_f64(*f.value())
+            .map(Value::Number)
+            .ok_or_else(|| "non-finite TOML float".to_owned()),
+        toml_edit::Value::Boolean(b) => Ok(Value::Bool(*b.value())),
+        toml_edit::Value::Datetime(dt) => Ok(Value::String(dt.value().to_string())),
+        toml_edit::Value::Array(items) => items
+            .iter()
+            .map(toml_val_to_json)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array),
+        toml_edit::Value::InlineTable(table) => toml_table_to_json(table).map(Value::Object),
+    }
+}
+
+fn json_to_toml_item(value: &Value) -> Result<toml_edit::Item, String> {
+    match value {
+        Value::Object(map) => {
+            let mut table = toml_edit::Table::new();
+            for (k, v) in map {
+                table.insert(k, json_to_toml_item(v)?);
+            }
+            Ok(toml_edit::Item::Table(table))
+        }
+        Value::Array(items) if !items.is_empty() && items.iter().all(Value::is_object) => {
+            let mut arr = toml_edit::ArrayOfTables::new();
+            for item in items {
+                let Value::Object(map) = item else {
+                    unreachable!("checked all objects");
+                };
+                let mut table = toml_edit::Table::new();
+                for (k, v) in map {
+                    table.insert(k, json_to_toml_item(v)?);
+                }
+                arr.push(table);
+            }
+            Ok(toml_edit::Item::ArrayOfTables(arr))
+        }
+        other => json_to_toml_value(other).map(toml_edit::Item::Value),
+    }
+}
+
+fn json_to_toml_value(value: &Value) -> Result<toml_edit::Value, String> {
+    match value {
+        Value::Null => Err("TOML does not support null values".to_owned()),
+        Value::Bool(b) => Ok(toml_edit::Value::from(*b)),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(toml_edit::Value::from(i))
+            } else if let Some(f) = n.as_f64() {
+                Ok(toml_edit::Value::from(f))
+            } else {
+                Err(format!("unsupported TOML number: {n}"))
+            }
+        }
+        Value::String(s) => Ok(toml_edit::Value::from(s.as_str())),
+        Value::Array(items) => {
+            let mut arr = toml_edit::Array::new();
+            for item in items {
+                arr.push(json_to_toml_value(item)?);
+            }
+            Ok(toml_edit::Value::Array(arr))
+        }
+        Value::Object(map) => {
+            let mut table = toml_edit::InlineTable::new();
+            for (k, v) in map {
+                table.insert(k, json_to_toml_value(v)?);
+            }
+            Ok(toml_edit::Value::InlineTable(table))
+        }
+    }
+}
 
 /// Applies a TOML patch in memory. Callers write only a successful result.
 pub fn merge_toml(existing: &str, patch: &str) -> Result<String, toml_edit::TomlError> {

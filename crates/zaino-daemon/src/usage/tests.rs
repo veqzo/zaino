@@ -19,7 +19,7 @@ fn reader() -> &'static HttpUsageReader {
         .into_iter()
         .find_map(|harness| match harness.usage_reader() {
             UsageReader::Http(reader) => Some(reader),
-            UsageReader::Command(_) => None,
+            UsageReader::Command(_) | UsageReader::Unsupported => None,
         })
         .unwrap()
 }

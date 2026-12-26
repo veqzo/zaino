@@ -170,6 +170,7 @@ impl UsageManager {
                                     .collect();
                             }
                             UsageReader::Command(_) => record.snapshot.manual_refresh = true,
+                            UsageReader::Unsupported => {}
                         }
                         (harness, record)
                     })

@@ -25,6 +25,9 @@ async fn every_harness_survives_every_bad_behavior() -> anyhow::Result<()> {
     for behavior in BadBehavior::ALL {
         assert_eq!(BadBehavior::from_id(behavior.id()), Some(behavior));
         for harness in Harness::ALL {
+            if !harness.has_session_config() {
+                continue;
+            }
             run_case(harness, behavior)
                 .await
                 .with_context(|| format!("{harness} {behavior:?}"))?;

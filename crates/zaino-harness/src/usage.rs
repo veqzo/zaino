@@ -68,6 +68,8 @@ pub enum UsageReader {
     Http(HttpUsageReader),
     /// Read only on user request.
     Command(CommandUsageReader),
+    /// No sessionless Usage reader is available yet.
+    Unsupported,
 }
 
 /// A Harness can report a failed turn as an ordinary ACP message before `end_turn`.

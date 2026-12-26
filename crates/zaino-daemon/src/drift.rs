@@ -518,6 +518,7 @@ pub(crate) fn force_clean_stale_json_sections(
 ) -> Result<ForceCleanOutcome, DriftError> {
     let mut root_obj = parse_json_object(path, existing_raw)?;
     let mut changed = false;
+    let mut removed_keys = Vec::new();
     let mut remaining_sections = BTreeMap::new();
     if let Some(prev_sections) = &old_entry.owned_sections {
         for (old_key, old_hash) in prev_sections {
@@ -526,6 +527,7 @@ pub(crate) fn force_clean_stale_json_sections(
                 continue;
             }
             if root_obj.shift_remove(old_key).is_some() {
+                removed_keys.push(old_key.clone());
                 changed = true;
             }
         }
@@ -548,14 +550,32 @@ pub(crate) fn force_clean_stale_json_sections(
         }
     });
     let bytes = if changed {
-        let mut out = serde_json::to_vec_pretty(&Value::Object(root_obj)).map_err(|source| {
-            DriftError::SerializeJson {
-                path: path.to_path_buf(),
-                source,
-            }
-        })?;
-        out.push(b'\n');
-        Some(out)
+        if zaino_harness::is_toml_path(path) {
+            let existing_str =
+                std::str::from_utf8(existing_raw).map_err(|err| DriftError::ParseJson {
+                    path: path.to_path_buf(),
+                    source: serde::de::Error::custom(err),
+                })?;
+            let paths: Vec<[&str; 1]> = removed_keys.iter().map(|key| [key.as_str()]).collect();
+            let path_refs: Vec<&[&str]> = paths.iter().map(|p| &p[..]).collect();
+            Some(
+                zaino_harness::remove_toml_keys(existing_str, &path_refs)
+                    .map_err(|err| DriftError::SerializeJson {
+                        path: path.to_path_buf(),
+                        source: serde::de::Error::custom(err),
+                    })?
+                    .into_bytes(),
+            )
+        } else {
+            let mut out = serde_json::to_vec_pretty(&Value::Object(root_obj)).map_err(|source| {
+                DriftError::SerializeJson {
+                    path: path.to_path_buf(),
+                    source,
+                }
+            })?;
+            out.push(b'\n');
+            Some(out)
+        }
     } else {
         None
     };
@@ -995,6 +1015,14 @@ fn resolve_cli_path(path: &Path) -> PathBuf {
 }
 
 fn parse_json_object(path: &Path, bytes: &[u8]) -> Result<Map<String, Value>, DriftError> {
+    if zaino_harness::is_toml_path(path) {
+        return zaino_harness::parse_toml_as_json_object(bytes).map_err(|err| {
+            DriftError::ParseJson {
+                path: path.to_path_buf(),
+                source: serde::de::Error::custom(err),
+            }
+        });
+    }
     let parsed: Value = serde_json::from_slice(bytes).map_err(|source| DriftError::ParseJson {
         path: path.to_path_buf(),
         source,

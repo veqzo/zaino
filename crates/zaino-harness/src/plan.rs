@@ -153,6 +153,37 @@ pub enum GenerationWarning {
         /// Referenced variable name substituted into command text.
         var_name: String,
     },
+    /// A native override file causes the Harness to ignore the generated instruction file.
+    InstructionsOverridden {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Generated file that will be ignored.
+        ignored_file: &'static str,
+        /// Existing native file that overrides it.
+        override_file: &'static str,
+    },
+    /// A policy rule could not be expressed safely in the native format and was refused.
+    UnsupportedPolicyRule {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Store-relative policy file path.
+        store_path: String,
+        /// Original Store rule text.
+        rule: String,
+        /// Why the rule cannot be represented safely.
+        reason: String,
+    },
+    /// A hook event has no verified native equivalent for the target Harness and was refused.
+    UnsupportedHookEvent {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Store-relative hook file path.
+        store_path: String,
+        /// Hook identifier.
+        hook_name: String,
+        /// Store hook event name.
+        event: String,
+    },
 }
 
 impl fmt::Display for GenerationWarning {
@@ -235,6 +266,38 @@ impl fmt::Display for GenerationWarning {
                 write!(
                     f,
                     "inline hook `{hook_name}` ({store_path}) for {harness} substitutes `${{{var_name}}}` into command text; read `${var_name}` from the environment at runtime instead"
+                )
+            }
+            Self::InstructionsOverridden {
+                harness,
+                ignored_file,
+                override_file,
+            } => {
+                write!(
+                    f,
+                    "{harness} ignores `{ignored_file}` because `{override_file}` exists; Zaino did not modify `{override_file}`"
+                )
+            }
+            Self::UnsupportedPolicyRule {
+                harness,
+                store_path,
+                rule,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "refusing policy rule `{rule}` ({store_path}) for {harness}: {reason}"
+                )
+            }
+            Self::UnsupportedHookEvent {
+                harness,
+                store_path,
+                hook_name,
+                event,
+            } => {
+                write!(
+                    f,
+                    "refusing hook `{hook_name}` ({store_path}) for {harness}: event `{event}` is unsupported"
                 )
             }
         }

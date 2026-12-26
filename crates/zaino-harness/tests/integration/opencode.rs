@@ -708,5 +708,19 @@ fn apply_json_patch_preserves_mcp_timeout_sibling_key() -> Result<(), Box<dyn st
     assert_eq!(parsed["model"], "keep/me");
     assert_eq!(parsed["mcp"]["timeout"], 30000);
     assert_eq!(parsed["mcp"]["servers"]["srv"]["command"], json!(["demo"]));
+    std::fs::create_dir_all(patch.target_path.parent().ok_or("parent")?)?;
+    std::fs::write(&patch.target_path, &merged.bytes)?;
+    std::fs::remove_file(store_dir.join("mcp/srv.toml"))?;
+    let next = plan_opencode(&store_dir, &home, &SecretMap::new())?;
+    let cleaned = apply_json_patch(
+        Some(&merged.bytes),
+        opencode_patch(&next, &home)?,
+        Some(&merged.manifest_entry),
+        &BTreeSet::new(),
+    )?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cleaned.bytes)?["mcp"],
+        json!({"timeout":30000})
+    );
     Ok(())
 }

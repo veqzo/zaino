@@ -405,6 +405,17 @@ impl PatchMergeState {
             };
             let current_hash = hash_value(&patch.target_path, current_val)?;
             if current_hash == *old_hash {
+                let mut retained = current_val.clone();
+                if let Some(keys) = patch.carryover.preserve_siblings.get(old_key)
+                    && let Some(object) = retained.as_object_mut()
+                {
+                    object.retain(|name, _| keys.contains(name));
+                    if !object.is_empty() {
+                        self.root_obj.insert(old_key.clone(), retained);
+                        self.removed_any_stale = true;
+                        continue;
+                    }
+                }
                 self.root_obj.shift_remove(old_key);
                 self.removed_any_stale = true;
                 self.removed_stale_keys.push(old_key.clone());

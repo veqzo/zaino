@@ -99,7 +99,7 @@ pub(super) fn plan_opencode_json(
             .extend(errored_keys);
     }
 
-    if !sections.is_empty() || !carryover.sections.is_empty() {
+    if target.exists() || !sections.is_empty() || !carryover.sections.is_empty() {
         plan.json_patches.push(PlannedJsonPatch {
             target_path: target,
             harness: Harness::OpenCode,

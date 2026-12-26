@@ -15,8 +15,10 @@ use super::{ZainoShell, harness_display_name};
 use crate::assets::IconName;
 use crate::model::progress::SessionProgressView;
 use crate::theme::{colors, unit};
-use crate::ui::components::{Button, button as shared_button, context_chip, floating_shadow, icon};
+use crate::ui::components::{Button, button as shared_button, context_chip, icon};
 use crate::ui::{KeyboardControl as _, progress_pill, text_input::session_composer_field};
+
+mod dock;
 
 const ZAINO_COMMANDS: &[(&str, &str)] = &[
     ("clear", "Clear the composer draft"),
@@ -169,6 +171,15 @@ impl ZainoShell {
                     .to_owned(),
             );
         }
+        if !self.connection.is_connected() {
+            let Some(draft) = self.workspace_shell.sessions.drafts.get(&session.id) else {
+                return dock;
+            };
+            let Some(focus) = &draft.focus else {
+                return dock;
+            };
+            return dock::disabled_composer(dock, &draft.text, focus, window);
+        }
         let context_row = self.composer_context_row(session, window, cx, now);
         let Some(draft) = self.workspace_shell.sessions.drafts.get(&session.id) else {
             return dock;
@@ -210,11 +221,6 @@ impl ZainoShell {
                 drop(submit_shell.update(cx, |shell, cx| shell.send_prompt(&submit_id, cx)));
             },
         );
-        if !self.connection.is_connected() {
-            return dock
-                .children(self.completion_menu(session, draft, window, cx))
-                .child(composer_surface(window).child(field));
-        }
         let cancelling = draft.cancelling;
         let enabled = !draft.sending && !draft.text.trim().is_empty();
         let action = if active {
@@ -277,7 +283,7 @@ impl ZainoShell {
         dock.child(context_row)
             .children(self.completion_menu(session, draft, window, cx))
             .child(
-                composer_surface(window).child(field).child(
+                dock::composer_surface(window).child(field).child(
                     div()
                         .flex()
                         .items_center()
@@ -775,23 +781,6 @@ fn turn_active(state: SessionStateKind) -> bool {
         state,
         SessionStateKind::Running | SessionStateKind::WaitingForReply | SessionStateKind::NeedsYou
     )
-}
-
-fn composer_surface(window: &Window) -> Div {
-    div()
-        .debug_selector(|| "session-composer-box".into())
-        .flex()
-        .flex_col()
-        .gap(unit(6.0))
-        .pt(unit(12.0))
-        .pr(unit(12.0))
-        .pb(unit(10.0))
-        .pl(unit(15.0))
-        .rounded(unit(16.0))
-        .border_1()
-        .border_color(colors::BORDER_STRONG.to_hsla())
-        .bg(colors::BG_INPUT.to_hsla())
-        .shadow(floating_shadow(14.0, 34.0, 0.4, window))
 }
 
 fn merge_commands(

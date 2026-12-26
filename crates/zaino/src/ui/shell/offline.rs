@@ -90,6 +90,13 @@ impl ZainoShell {
             .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
             .keyboard_control()
             .on_click(cx.listener(|this, _, _, cx| this.retry_daemon(cx)))
-            .child("Reconnect")
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .debug_selector(|| "offline-reconnect-label".into())
+                    .child("Reconnect"),
+            )
     }
 }

@@ -5263,7 +5263,7 @@ async fn composer_prefixes_zaino_commands_on_collision_and_shows_source_labels(
 
 #[gpui::test]
 #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
-async fn composer_shows_only_zaino_commands_when_disconnected(app: &mut TestAppContext) {
+async fn composer_closes_the_completion_menu_when_disconnected(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
     fixture.emit(
@@ -5293,31 +5293,46 @@ async fn composer_shows_only_zaino_commands_when_disconnected(app: &mut TestAppC
         fixture.view.run_until_parked_with_frame();
         if fixture.view.drawn_bounds("completion-/compact").is_none()
             && fixture.view.drawn_bounds("session-send").is_none()
+            && fixture
+                .view
+                .drawn_bounds("session-composer-disabled")
+                .is_some()
         {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "still connected or showing Harness commands"
+            "still connected or showing completions"
         );
         fixture
             .runtime
             .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
     }
 
-    // Offline, the next frame moves focus to Retry.
     fixture.click("session-composer");
     fixture.view.simulate_keystrokes("backspace");
     fixture.view.simulate_input("/");
-    fixture.wait("completion-/clear");
-    fixture.wait("completion-source-/clear-Zaino");
-    assert!(fixture.view.drawn_bounds("completion-/compact").is_none());
-    assert!(
-        fixture
-            .view
-            .drawn_bounds("completion-/zaino:clear")
-            .is_none()
-    );
+    fixture.view.run_until_parked_with_frame();
+    for selector in [
+        "completion-/clear",
+        "completion-source-/clear-Zaino",
+        "completion-/compact",
+        "completion-/zaino:clear",
+    ] {
+        assert!(
+            fixture.view.drawn_bounds(selector).is_none(),
+            "{selector} is visible offline"
+        );
+    }
+    fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        assert_eq!(
+            shell
+                .workspace_shell
+                .sessions
+                .draft_text(&fixture.session_id),
+            Some("/")
+        );
+    });
 }
 
 #[gpui::test]

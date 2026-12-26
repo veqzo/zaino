@@ -40,6 +40,7 @@ impl Multiline {
         placeholder: &str,
         bounds: Bounds<Pixels>,
         window: &mut Window,
+        disabled: bool,
     ) -> Option<Self> {
         let line_height = unit(20.).to_pixels(window.rem_size());
         let empty = editor.text.is_empty();
@@ -52,7 +53,7 @@ impl Multiline {
         let run = TextRun {
             len: text.len(),
             font: style.font(),
-            color: if empty {
+            color: if empty || disabled {
                 colors::TEXT_MUTED
             } else {
                 colors::TEXT

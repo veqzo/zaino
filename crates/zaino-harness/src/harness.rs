@@ -170,18 +170,18 @@ impl Harness {
         self.adapter().default_login_mode
     }
 
-    /// Mode id where this Harness asks before each action.
-    pub const fn asking_mode(self) -> &'static str {
+    /// Mode id where this Harness asks before each action, when it has one.
+    pub const fn asking_mode(self) -> Option<&'static str> {
         self.adapter().asking_mode
     }
 
     /// Whether `mode_id` is the asking mode of this Harness.
     pub fn is_asking_mode(self, mode_id: &str) -> bool {
-        mode_id == self.asking_mode()
+        self.asking_mode() == Some(mode_id)
     }
 
     /// Display label for a mode option. The asking mode reads "Ask first";
-    /// other modes keep the name of the Harness.
+    /// other modes and Harnesses without one keep their own names.
     pub fn mode_label<'a>(self, mode_id: &str, harness_name: &'a str) -> &'a str {
         if self.is_asking_mode(mode_id) {
             ASKING_MODE_LABEL
@@ -403,7 +403,7 @@ pub(crate) struct Adapter {
     pub(crate) usage_source: fn(&crate::ResolvedLogin<'_>) -> crate::UsageSource,
     pub(crate) usage_program: Option<&'static str>,
     pub(crate) default_login_mode: crate::LoginMode,
-    pub(crate) asking_mode: &'static str,
+    pub(crate) asking_mode: Option<&'static str>,
     pub(crate) secret_env_vars: &'static [&'static str],
     pub(crate) account_reader: Option<crate::AccountReader>,
     pub(crate) acp_input_limit: Option<usize>,
@@ -419,18 +419,21 @@ pub(crate) struct Adapter {
 
 #[test]
 fn each_adapter_defines_its_asking_mode_label() {
-    for (harness, mode_id, other_label) in [
-        (Harness::Claude, "default", "Plan"),
-        (Harness::Agy, "default", "accept-edits"),
-        (Harness::Codex, "read-only", "workspace-write"),
-        (Harness::OpenCode, "build", "plan"),
+    for (harness, asking_mode, other_label) in [
+        (Harness::Claude, Some("default"), "Plan"),
+        (Harness::Agy, Some("default"), "accept-edits"),
+        (Harness::Codex, Some("read-only"), "workspace-write"),
+        (Harness::OpenCode, None, "build"),
     ] {
-        assert_eq!(harness.asking_mode(), mode_id);
-        assert!(harness.is_asking_mode(mode_id));
+        assert_eq!(harness.asking_mode(), asking_mode);
+        if let Some(mode_id) = asking_mode {
+            assert!(harness.is_asking_mode(mode_id));
+            assert_eq!(harness.mode_label(mode_id, "Harness default"), "Ask first");
+        }
         assert!(!harness.is_asking_mode(other_label));
-        assert_eq!(harness.mode_label(mode_id, "Harness default"), "Ask first");
         assert_eq!(harness.mode_label(other_label, other_label), other_label);
     }
+    assert_eq!(Harness::OpenCode.mode_label("build", "Build"), "Build");
 }
 
 #[test]

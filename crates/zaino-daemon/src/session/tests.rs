@@ -284,8 +284,28 @@ async fn unknown_persisted_harness_keeps_its_name_without_an_adapter() {
 
 #[test]
 fn mode_labels_name_the_asking_mode_ask_first_for_each_harness() {
-    let asking_ids = ["default", "default", "read-only", "build"];
-    for (harness, asking) in zaino_harness::Harness::ALL.into_iter().zip(asking_ids) {
+    let cases = [
+        (
+            zaino_harness::Harness::ALL[0],
+            "default",
+            "Harness default",
+            "Ask first",
+        ),
+        (
+            zaino_harness::Harness::ALL[1],
+            "default",
+            "Harness default",
+            "Ask first",
+        ),
+        (
+            zaino_harness::Harness::ALL[2],
+            "read-only",
+            "Harness default",
+            "Ask first",
+        ),
+        (zaino_harness::Harness::ALL[3], "build", "Build", "Build"),
+    ];
+    for (harness, asking, harness_name, expected_label) in cases {
         let (mut record, notifications, _tmp) = test_session_record();
         record.harness = Some(harness);
         let advertised = serde_json::json!({
@@ -293,20 +313,20 @@ fn mode_labels_name_the_asking_mode_ask_first_for_each_harness() {
                 "currentModeId": asking,
                 "availableModes": [
                     {"id": "plan", "name": "Plan"},
-                    {"id": asking, "name": "Harness default"}
+                    {"id": asking, "name": harness_name}
                 ]
             }
         });
         assert!(apply_advertisement(&mut record, &advertised));
         let mode = record.dto.mode.as_ref().expect("mode");
         assert_eq!(mode.current_id, asking);
-        assert_eq!(mode.current_name.as_deref(), Some("Ask first"));
+        assert_eq!(mode.current_name.as_deref(), Some(expected_label));
         assert_eq!(
             mode.available
                 .iter()
                 .find(|option| option.id == asking)
                 .map(|option| option.name.as_str()),
-            Some("Ask first")
+            Some(expected_label)
         );
         assert_eq!(
             mode.available
@@ -322,7 +342,7 @@ fn mode_labels_name_the_asking_mode_ask_first_for_each_harness() {
         update_selection(&mut record, &notifications, SelectionKind::Mode, asking);
         let mode = record.dto.mode.as_ref().expect("mode");
         assert_eq!(mode.current_id, asking);
-        assert_eq!(mode.current_name.as_deref(), Some("Ask first"));
+        assert_eq!(mode.current_name.as_deref(), Some(expected_label));
     }
 }
 

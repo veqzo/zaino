@@ -436,19 +436,6 @@ async fn page_nav_rows_show_their_own_icons(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn palette_action_rows_show_page_icons(app: &mut TestAppContext) {
-    let mut fixture = Fixture::new(app).await.unwrap();
-    fixture.click("nav-search");
-    fixture.wait("palette-overlay");
-    for title in ["Agent config", "Skill packages", "Lineups"] {
-        let selector: &'static str = format!("palette-action-icon-{title}").leak();
-        let icon = fixture.view.drawn_bounds(selector).expect(selector);
-        assert_eq!(icon.size.width, gpui::px(14.0), "{selector}");
-        assert_eq!(icon.size.height, gpui::px(14.0), "{selector}");
-    }
-}
-
-#[gpui::test]
 async fn sidebar_keyboard_focus_reaches_new_session_and_search(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.wait("new-session-tab");

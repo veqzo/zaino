@@ -740,6 +740,7 @@ impl NormalizedEntry<'_> {
         (json!(fields).to_string(), hidden)
     }
 }
+
 mod preview;
 use preview::{preview_environment, preview_setting, url_preview};
 

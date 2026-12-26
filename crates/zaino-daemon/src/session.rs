@@ -605,6 +605,7 @@ struct StartedAgent {
     discovery: Option<discovery::Registration>,
     in_rx: mpsc::UnboundedReceiver<AcpIncoming>,
 }
+
 impl StartedAgent {
     async fn start(
         launch: &mut PreparedLaunch,
@@ -631,6 +632,7 @@ impl StartedAgent {
             }
         }
     }
+
     async fn abort(self) {
         self.acp.kill_and_reap().await;
         if let Some(relay) = self.relay {

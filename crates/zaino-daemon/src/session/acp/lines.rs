@@ -350,6 +350,7 @@ impl EnvelopeScanner {
             self.value_buf.push(byte);
         }
     }
+
     fn begin_value(&mut self, byte: u8) {
         if byte.is_ascii_whitespace() {
             return;
@@ -383,6 +384,7 @@ impl EnvelopeScanner {
             _ => self.state = TopState::Done,
         }
     }
+
     fn push_scalar(&mut self, byte: u8) {
         if byte == b',' {
             if self.current_key == Key::Id {
@@ -403,6 +405,7 @@ impl EnvelopeScanner {
             self.value_buf.push(byte);
         }
     }
+
     fn push_container_token(&mut self, byte: u8) {
         match byte {
             b'"' => {
@@ -427,6 +430,7 @@ impl EnvelopeScanner {
             _ => {}
         }
     }
+
     fn begin_key(&mut self) {
         self.key_buf.reset(b'"');
         self.state = TopState::InKey { escaped: false };

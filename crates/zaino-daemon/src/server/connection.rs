@@ -99,6 +99,7 @@ pub(super) async fn handle_connection(
     // Keep the mutation guard until each worker has finished cleanup.
     while requests.tasks.join_next().await.is_some() {}
 }
+
 async fn receive_frame<S: Sink<Message> + Unpin>(
     maybe_msg: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
     mut read_deadline: std::pin::Pin<&mut tokio::time::Sleep>,

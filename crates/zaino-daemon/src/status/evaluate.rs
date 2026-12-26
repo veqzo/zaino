@@ -170,6 +170,7 @@ pub(super) fn evaluate_snapshot(
         on_demand_rows,
     })
 }
+
 fn resolve_preview_role<'a>(
     request: &EffectiveConfigRequest<'_>,
     store: &'a zaino_config::StoreSnapshot,
@@ -206,6 +207,7 @@ fn resolve_preview_role<'a>(
         };
     Ok((role_entry, role_is_machine))
 }
+
 struct RowContext<'a> {
     machine: &'a MachineName,
     store: &'a zaino_config::StoreSnapshot,
@@ -213,6 +215,7 @@ struct RowContext<'a> {
     role_entry: Option<&'a zaino_config::RoleEntry>,
     native: &'a zaino_harness::ImportLayout,
 }
+
 fn append_rules(
     ctx: &RowContext<'_>,
     rows: &mut Vec<EffectiveConfigRow>,
@@ -291,6 +294,7 @@ fn append_rules(
     }
     Ok(())
 }
+
 fn append_skills(
     ctx: &RowContext<'_>,
     rows: &mut Vec<EffectiveConfigRow>,
@@ -368,6 +372,7 @@ fn append_skills(
     }
     Ok(())
 }
+
 fn append_policy(
     ctx: &RowContext<'_>,
     rows: &mut Vec<EffectiveConfigRow>,
@@ -418,6 +423,7 @@ fn append_policy(
     }
     Ok(policy)
 }
+
 fn append_hooks(
     ctx: &RowContext<'_>,
     rows: &mut Vec<EffectiveConfigRow>,
@@ -494,6 +500,7 @@ fn append_hooks(
         });
     }
 }
+
 fn append_servers(
     ctx: &RowContext<'_>,
     rows: &mut Vec<EffectiveConfigRow>,
@@ -553,6 +560,7 @@ fn append_servers(
         });
     }
 }
+
 fn preview_notices(
     paths: &DaemonPaths,
     request: &EffectiveConfigRequest<'_>,

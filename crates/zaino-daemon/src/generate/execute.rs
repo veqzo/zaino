@@ -208,6 +208,7 @@ fn prune_empty_parents(removed_file: &Path, boundaries: &[PathBuf]) {
         current = dir.parent();
     }
 }
+
 fn apply_stale_actions(
     paths: &DaemonPaths,
     actions: Vec<PreparedStaleAction>,

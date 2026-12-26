@@ -190,10 +190,12 @@ pub(super) fn prepare_run(
         entry_errors: plan.entry_errors,
     })
 }
+
 struct StalePlan {
     aliased_old_paths: BTreeMap<PathBuf, Vec<PathBuf>>,
     stale_actions: Vec<PreparedStaleAction>,
 }
+
 fn prepare_stale(
     previous: Option<&StateManifest>,
     options: &GenerateOptions,
@@ -285,6 +287,7 @@ fn prepare_stale(
         stale_actions,
     })
 }
+
 fn canonical_existing_targets<'a>(
     paths: impl IntoIterator<Item = &'a PathBuf>,
 ) -> Result<BTreeMap<PathBuf, PathBuf>, GenerateError> {

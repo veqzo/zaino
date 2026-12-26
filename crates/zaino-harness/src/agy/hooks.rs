@@ -8,6 +8,7 @@ pub(super) fn native_hooks(section: &Value) -> Vec<crate::NativeHook<'_>> {
     }
     hooks
 }
+
 fn collect_event_hooks<'a>(
     hooks: &mut Vec<crate::NativeHook<'a>>,
     name: &'a str,

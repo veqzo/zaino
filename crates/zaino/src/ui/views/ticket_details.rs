@@ -65,6 +65,7 @@ impl TicketDetailsState {
             window.focus(&previous, cx);
         }
     }
+
     /// Closes the popover.
     pub(crate) fn close(&mut self) {
         self.open = None;
@@ -175,6 +176,7 @@ fn ticket_summary<V: 'static>(view: &TicketDetailsView, cx: &mut Context<V>) -> 
     }
     card
 }
+
 /// Renders the Ticket details card, anchored by the caller.
 pub(crate) fn render_ticket_details<V: 'static>(
     view: &TicketDetailsView,

@@ -163,6 +163,7 @@ impl SessionManager {
             }
         }
     }
+
     async fn forward_next_result(self: &Arc<Self>, entry: &super::SessionEntry) {
         let (parent, session_id, turn, message) = {
             let mut guard = entry.record.lock().await;

@@ -2,7 +2,7 @@
 "zaino-daemon/src/drift.rs" = 1131
 "zaino-daemon/src/git.rs" = 995
 "zaino-daemon/src/import.rs" = 1397
-"zaino-daemon/src/package.rs" = 1023
+"zaino-daemon/src/package.rs" = 993
 "zaino-daemon/src/package/cache.rs" = 1113
 "zaino-daemon/src/server/handlers/completion.rs" = 822
 "zaino-daemon/src/status/discovery.rs" = 865

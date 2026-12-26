@@ -1341,6 +1341,7 @@ fn codex_missing_policy_secret_preserves_existing_zaino_rules() -> anyhow::Resul
     assert_eq!(fs::read_to_string(&rules_path)?, original);
     Ok(())
 }
+
 fn run_installed_hook(tmp: &TempDir, settings: &std::path::Path) -> anyhow::Result<String> {
     let native: Value = serde_json::from_slice(&fs::read(settings)?)?;
     let handler = &native["hooks"]["SessionStart"][0]["hooks"][0];
@@ -1356,6 +1357,7 @@ fn run_installed_hook(tmp: &TempDir, settings: &std::path::Path) -> anyhow::Resu
     assert!(output.status.success(), "{}", stderr_text(&output));
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
+
 fn check_override_with_pending_hook(tmp: &TempDir, store: &std::path::Path) -> anyhow::Result<()> {
     let home = tmp.path(); // An override can write independent settings while an unapproved hook stays pending.
     let drifted = json!({"hooks": {"SessionStart": [{"hooks": [
@@ -1388,6 +1390,7 @@ fn check_override_with_pending_hook(tmp: &TempDir, store: &std::path::Path) -> a
     assert_eq!(retained["spinnerTipsEnabled"], false);
     Ok(())
 }
+
 fn check_snapshot_conflict(
     snapshots: &std::path::Path,
     settings: &std::path::Path,

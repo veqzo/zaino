@@ -1409,6 +1409,7 @@ mod tests {
             assert!(!cache.exists(), "{repo}: refusal must not create a cache");
         }
     }
+
     fn check_rejected_clone(programs: &ProgramTable, cache: &Path, repo: &str, parent: &Path) {
         assert!(matches!(
             sync_cache_repo_with_limit(programs, cache, repo, 1),
@@ -1420,6 +1421,7 @@ mod tests {
         assert!(!cache.exists());
         assert_eq!(fs::read_dir(parent).expect("fixture parent").count(), 2);
     }
+
     fn pack_snapshot(packs: &Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
         fs::read_dir(packs)
             .expect("pack directory")

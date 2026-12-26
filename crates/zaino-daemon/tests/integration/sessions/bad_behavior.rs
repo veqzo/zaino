@@ -448,6 +448,7 @@ fn restrict_permissions(path: &Path) -> anyhow::Result<()> {
 fn restrict_permissions(_path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
+
 async fn check_ignores_cancel(
     ws: &mut WsClient,
     next_id: &mut i64,
@@ -488,6 +489,7 @@ async fn check_ignores_cancel(
     );
     Ok(())
 }
+
 async fn check_waits_for_permission_after_cancel(
     ws: &mut WsClient,
     next_id: &mut i64,
@@ -530,6 +532,7 @@ async fn check_waits_for_permission_after_cancel(
     assert_eq!(session_state(&current)?, "idle", "{current}");
     Ok(())
 }
+
 async fn check_sends_unknown_request(
     ws: &mut WsClient,
     next_id: &mut i64,
@@ -543,6 +546,7 @@ async fn check_sends_unknown_request(
     assert!(turn_completed(&events, "end_turn"), "{events:?}");
     Ok(())
 }
+
 async fn check_sends_invalid_utf8_line(
     ws: &mut WsClient,
     next_id: &mut i64,
@@ -556,6 +560,7 @@ async fn check_sends_invalid_utf8_line(
     assert!(turn_completed(&events, "end_turn"), "{events:?}");
     Ok(())
 }
+
 async fn check_sends_line_above_limit(
     ws: &mut WsClient,
     next_id: &mut i64,
@@ -569,6 +574,7 @@ async fn check_sends_line_above_limit(
     assert!(turn_completed(&events, "end_turn"), "{events:?}");
     Ok(())
 }
+
 async fn check_closes_stdout_and_lives(
     ws: &mut WsClient,
     next_id: &mut i64,
@@ -586,6 +592,7 @@ async fn check_closes_stdout_and_lives(
     );
     Ok(())
 }
+
 async fn check_exits_during_turn(
     ws: &mut WsClient,
     next_id: &mut i64,
@@ -604,6 +611,7 @@ async fn check_exits_during_turn(
     );
     Ok(())
 }
+
 async fn check_sends_update_after_turn_end(
     ws: &mut WsClient,
     next_id: &mut i64,
@@ -618,6 +626,7 @@ async fn check_sends_update_after_turn_end(
     assert!(chunk_event(&events, "before end"), "{events:?}");
     Ok(())
 }
+
 async fn check_ignores_stdin_eof(
     ws: &mut WsClient,
     next_id: &mut i64,
@@ -647,6 +656,7 @@ async fn check_ignores_stdin_eof(
     );
     Ok(())
 }
+
 async fn check_model_switch_invalidates_option(
     ws: &mut WsClient,
     next_id: &mut i64,
@@ -705,6 +715,7 @@ async fn check_model_switch_invalidates_option(
     );
     Ok(())
 }
+
 async fn check_command_changes_mode(
     test: &SessionTestHarness,
     ws: &mut WsClient,
@@ -749,6 +760,7 @@ async fn check_command_changes_mode(
     assert_eq!(session["mode"]["current_name"], "Plan", "{current}");
     Ok(())
 }
+
 async fn check_reports_different_selection(
     ws: &mut WsClient,
     next_id: &mut i64,
@@ -788,6 +800,7 @@ async fn check_reports_different_selection(
     }
     Ok(())
 }
+
 async fn check_next_prompt(
     ws: &mut WsClient,
     next_id: &mut i64,
@@ -832,6 +845,7 @@ async fn check_next_prompt(
     );
     Ok(())
 }
+
 async fn check_failed_load(
     mut test: SessionTestHarness,
     mut ws: WsClient,
@@ -865,6 +879,7 @@ async fn check_failed_load(
     );
     Ok((test, ws, next_id))
 }
+
 async fn check_restored_selections(
     mut test: SessionTestHarness,
     mut ws: WsClient,

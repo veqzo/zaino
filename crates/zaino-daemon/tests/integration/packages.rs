@@ -1924,6 +1924,7 @@ fn package_add_rejects_embedded_credentials_and_disallowed_protocols_and_ignores
         stderr_text(&add_out)
     );
 }
+
 fn check_added_manifest(store: &std::path::Path, commit: &str) -> anyhow::Result<()> {
     use anyhow::Context as _;
     // Manifest written under packages/acme-skills.toml.

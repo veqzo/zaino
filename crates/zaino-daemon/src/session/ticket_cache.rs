@@ -449,6 +449,7 @@ impl SessionManager {
             }
         }
     }
+
     async fn validate_pin(
         &self,
         mut pin: PinRequest,
@@ -504,6 +505,7 @@ impl SessionManager {
         };
         let _sent = pin.reply.send(result);
     }
+
     async fn refresh_due(
         &self,
         cache: &mut HashMap<Key, Entry>,
@@ -556,6 +558,7 @@ impl SessionManager {
         }
         Some(next)
     }
+
     async fn publish_snapshots(&self, cache: &mut HashMap<Key, Entry>, bindings: &Bindings) {
         for (key, sessions) in bindings {
             let Some(entry) = cache.get(key) else {
@@ -597,6 +600,7 @@ impl SessionManager {
             }
         }
     }
+
     async fn ticket_bindings(&self) -> Bindings {
         let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
         let mut bindings: HashMap<Key, Vec<(String, Arc<SessionEntry>)>> = HashMap::new();

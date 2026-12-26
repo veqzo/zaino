@@ -1590,6 +1590,7 @@ async fn project_probe_reaps_pipe_waiters_after_cancellation_and_failure() -> an
     }
     Ok(())
 }
+
 async fn check_probe_cleanup(stop: ProbeStop) -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let harness = TestHarness::start().await?;
@@ -1707,6 +1708,7 @@ async fn check_probe_cleanup(stop: ProbeStop) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
 async fn wait_for_sync_helper(ws: &mut WsClient, git_dir: &std::path::Path) -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(30), async {
             loop {
@@ -1732,6 +1734,7 @@ async fn wait_for_sync_helper(ws: &mut WsClient, git_dir: &std::path::Path) -> a
         .context("pre-commit helper did not start")??;
     Ok(())
 }
+
 async fn wait_for_sync_unlock(lock: &std::fs::File) -> anyhow::Result<()> {
     use std::fs;
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -1749,6 +1752,7 @@ async fn wait_for_sync_unlock(lock: &std::fs::File) -> anyhow::Result<()> {
     .context("sync failed to release its Machine-local lock")??;
     Ok(())
 }
+
 async fn check_probe_disconnect(ws: &mut WsClient, stop: ProbeStop) -> anyhow::Result<()> {
     let drained = tokio::time::timeout(Duration::from_secs(2), async {
         loop {

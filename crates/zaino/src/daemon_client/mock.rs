@@ -2124,6 +2124,7 @@ impl DaemonClient for MockDaemonClient {
             })
         })
     }
+
     /// Remove the manual Ticket binding.
     fn session_progress_unpin(
         &self,

@@ -174,6 +174,7 @@ impl UsageManager {
         self.publish_failure(harness, revision).await;
         backoff.record(*attempt, None, Instant::now())
     }
+
     async fn handle_handshake(
         &self,
         harness: Harness,
@@ -213,6 +214,7 @@ impl UsageManager {
         }
         Ok(())
     }
+
     async fn expire_request(
         &self,
         harness: Harness,
@@ -339,6 +341,7 @@ impl UsageManager {
             }
         }
     }
+
     async fn record_reply_error(
         &self,
         harness: Harness,
@@ -360,6 +363,7 @@ impl UsageManager {
         }
         Ok(())
     }
+
     async fn process_replies(
         &self,
         harness: Harness,
@@ -417,12 +421,14 @@ impl UsageManager {
         Ok(())
     }
 }
+
 #[derive(Default)]
 struct Replies {
     in_flight: Option<(i64, u64, Instant)>,
     last_full: Option<serde_json::Value>,
     had_success: bool,
 }
+
 async fn wait_after_refusal(
     shutdown: &CancellationToken,
     demand: &mut watch::Receiver<usize>,
@@ -442,6 +448,7 @@ async fn wait_after_refusal(
         () = tokio::time::sleep(interval) => true,
     }
 }
+
 async fn send_usage_request(
     stdin: &mut tokio::process::ChildStdin,
     reader: &AppServerUsageReader,
@@ -682,6 +689,7 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
         std::future::pending::<()>().await;
     }
 }
+
 async fn try_start_request(
     stdin: &mut tokio::process::ChildStdin,
     reader: &AppServerUsageReader,

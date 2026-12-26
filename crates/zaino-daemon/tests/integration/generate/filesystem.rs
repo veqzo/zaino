@@ -192,6 +192,7 @@ fn case_only_rename_preserves_new_file_on_host_filesystem() {
     assert!(manifest3.entries.contains_key(&claude_caps));
     assert!(!manifest3.entries.contains_key(&claude_lower));
 }
+
 fn check_renamed_manifest(
     manifest_path: &std::path::Path,
     claude_lower: &std::path::Path,

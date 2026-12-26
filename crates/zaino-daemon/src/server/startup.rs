@@ -56,6 +56,7 @@ async fn accept_connections(
     // Wait for connection tasks, active ACP sessions, and watcher to finish cleanly.
     while conn_tasks.join_next().await.is_some() {}
 }
+
 fn remove_token(
     cleanup_path: std::path::PathBuf,
     token_lock: std::fs::File,
@@ -81,6 +82,7 @@ async fn bind_listener(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), Se
         .map_err(|source| ServerError::Bind { addr, source })?;
     Ok((mcp, endpoint))
 }
+
 pub(super) async fn start_with_github(
     config: ServeConfig,
     ping_interval: Duration,

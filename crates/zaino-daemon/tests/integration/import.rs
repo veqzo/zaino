@@ -2358,6 +2358,7 @@ fn opencode_daemon_full_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     assert!(empty_store.join("policies/imported.toml").is_file());
     Ok(())
 }
+
 fn check_converted_rules(store_root: &std::path::Path) -> anyhow::Result<()> {
     use anyhow::Context as _;
     // Root rules + legacy comment conversions
@@ -2388,6 +2389,7 @@ fn check_converted_rules(store_root: &std::path::Path) -> anyhow::Result<()> {
     );
     Ok(())
 }
+
 fn check_imported_secrets(store_root: &std::path::Path) -> anyhow::Result<()> {
     use anyhow::Context as _;
     // Non-interactive import omits secrets and never writes raw values.
@@ -2402,6 +2404,7 @@ fn check_imported_secrets(store_root: &std::path::Path) -> anyhow::Result<()> {
     assert!(!settings_raw.contains("OPENAI_API_KEY"));
     Ok(())
 }
+
 fn check_variant_metadata(store: &std::path::Path) -> anyhow::Result<()> {
     use anyhow::Context as _;
     // Store has both variants; -agy variant records native_name.
@@ -2432,6 +2435,7 @@ fn check_variant_metadata(store: &std::path::Path) -> anyhow::Result<()> {
     );
     Ok(())
 }
+
 fn check_variant_native_files(
     home: &std::path::Path,
     native_agy_rule: &std::path::Path,

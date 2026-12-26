@@ -430,6 +430,7 @@ fn shell_user_option(line: &str, start: usize) -> Option<(usize, Option<Range<us
     });
     Some((next, value))
 }
+
 fn record_shell_user(line: &str, start: usize, result: &mut LineAssignments<'_>) -> Option<usize> {
     let (end, credential) = shell_user_option(line, start)?;
     if let Some(value) = credential {
@@ -440,6 +441,7 @@ fn record_shell_user(line: &str, start: usize, result: &mut LineAssignments<'_>)
     }
     Some(end)
 }
+
 fn scan_assignment<'a>(
     line: &'a str,
     mode: RuleSet,
@@ -499,6 +501,7 @@ fn scan_assignment<'a>(
     }
     end
 }
+
 fn scan_shell_word(
     line: &str,
     start: usize,

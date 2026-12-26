@@ -3664,6 +3664,7 @@ async fn session_switches_only_when_harness_advertises_choices() -> anyhow::Resu
     harness.handle.shutdown().await;
     Ok(())
 }
+
 #[path = "worktrees.rs"]
 mod worktrees;
 

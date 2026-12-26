@@ -278,6 +278,7 @@ fn generate_honors_claude_config_dir_and_writes_nothing_to_home_claude() {
     assert!(!home.join(".claude").exists());
     assert!(!home.join(".claude.json").exists());
 }
+
 fn check_generated_rules(tmp: &TempDir) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let native_config_root = fs::read_to_string(tmp.path().join(".claude").join("CLAUDE.md"))
@@ -321,6 +322,7 @@ fn check_generated_rules(tmp: &TempDir) -> anyhow::Result<()> {
     assert!(!agy_style.contains("machines:"));
     Ok(())
 }
+
 fn check_supporting_files(tmp: &TempDir, binary_asset: &[u8]) -> anyhow::Result<()> {
     use anyhow::Context as _;
     assert!(

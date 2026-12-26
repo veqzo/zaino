@@ -1,4 +1,4 @@
-use super::acp::{AcpClient, AcpIncoming, SelectionKind, SelectionUpdate};
+use super::acp::{AcpClient, AcpIncoming, AcpReply, SelectionKind, SelectionUpdate};
 use super::permissions::{parse_acp_update, request_permission};
 use super::selections::{
     apply_advertisement, clear_live_selections, emit_selections, update_selection,
@@ -20,6 +20,13 @@ const CANCEL_GRACE_TIME: Duration = Duration::from_secs(5);
 
 /// Updates in one append. A batch stays far below the notification channel.
 const MAX_BATCH: usize = 64;
+
+fn cancel_permission_logged(reply: AcpReply, message: &str) {
+    if let Err(err) = reply.cancel() {
+        tracing::debug!(?err, "{message}");
+    }
+}
+
 impl SessionManager {
     /// Answers open permission requests with `cancelled`, then sends `session/cancel`.
     ///
@@ -184,6 +191,7 @@ impl SessionManager {
         }
         changed
     }
+
     pub(super) fn spawn_incoming_pump(
         self: &Arc<Self>,
         session_id: String,
@@ -198,6 +206,7 @@ impl SessionManager {
                 .await;
         });
     }
+
     async fn pump_messages(
         &self,
         entry: &SessionEntry,
@@ -249,9 +258,7 @@ impl SessionManager {
                     .as_ref()
                     .is_some_and(|live| Arc::ptr_eq(live, acp))
             {
-                if let Err(err) = reply.cancel() {
-                    tracing::debug!(?err, "failed to cancel permission for stopped Harness");
-                }
+                cancel_permission_logged(reply, "failed to cancel permission for stopped Harness");
                 continue;
             }
             if guard
@@ -259,9 +266,7 @@ impl SessionManager {
                 .as_ref()
                 .is_some_and(|turn| turn.cancel_requested)
             {
-                if let Err(err) = reply.cancel() {
-                    tracing::debug!(?err, "failed to cancel permission after turn cancel");
-                }
+                cancel_permission_logged(reply, "failed to cancel permission after turn cancel");
                 continue;
             }
             // A request sent just after the prompt response can beat the
@@ -278,6 +283,7 @@ impl SessionManager {
             }
         }
     }
+
     async fn commit_updates(
         &self,
         entry: &SessionEntry,
@@ -315,6 +321,7 @@ impl SessionManager {
         guard.commit(&self.notifications);
         next
     }
+
     async fn apply_selection(
         &self,
         entry: &SessionEntry,
@@ -353,6 +360,7 @@ impl SessionManager {
             drop(change.applied.send(guard.dto.clone()));
         }
     }
+
     async fn handle_exit(&self, entry: &SessionEntry, acp: &Arc<AcpClient>) {
         let (status, stderr) = acp.wait_exit().await;
         let mut guard = entry.record.lock().await;

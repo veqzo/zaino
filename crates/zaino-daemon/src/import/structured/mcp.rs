@@ -462,6 +462,7 @@ fn is_secret_cli_flag(flag: &str) -> bool {
 fn flag_secret_key_hint(flag: &str) -> &str {
     flag.trim_start_matches('-')
 }
+
 fn resolve_command_args(
     source_path: &Path,
     name: &str,

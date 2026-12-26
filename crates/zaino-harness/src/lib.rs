@@ -9,6 +9,7 @@ mod import;
 mod json_merge;
 mod markdown;
 mod mcp;
+mod opencode;
 mod plan;
 mod session;
 mod toml_merge;

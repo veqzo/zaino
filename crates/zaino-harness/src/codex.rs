@@ -236,8 +236,8 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     project_layout: crate::ProjectLayout::Repository {
         instructions: &[ROOT_INSTRUCTION_NAME, ROOT_OVERRIDE_NAME],
         local_instructions: &[],
-        rules: [".codex/rules", "rules"],
-        skills: [".codex/skills", ".agents/skills"],
+        rules: &[],
+        skills: &[".codex/skills", ".agents/skills"],
     },
     rule_is_on_demand: |_| false,
     import_policy_mode: None,

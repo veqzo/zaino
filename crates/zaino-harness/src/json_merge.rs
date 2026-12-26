@@ -30,6 +30,15 @@ pub enum SectionCarryover {
         /// Whether preserving any sub-key requires `FilePermissions::UserOnly`.
         requires_user_only: bool,
     },
+    /// Preserves failed keys inside a nested map section (for example `mcp.servers`).
+    NestedMapKeys {
+        /// Child object key inside the top-level section (for example `"servers"`).
+        child_key: String,
+        /// Failed sub-key name -> Store-relative source path.
+        entries: BTreeMap<String, String>,
+        /// Whether preserving any sub-key requires `FilePermissions::UserOnly`.
+        requires_user_only: bool,
+    },
     /// Preserves failed sub-entries handled by a Harness-specific adapter inside a structured section.
     HarnessSubEntries {
         /// Failed entry identifier -> Store-relative source path.
@@ -50,6 +59,8 @@ pub struct PatchCarryover {
     pub errored_section_requires_user_only: bool,
     /// Keep a native hook section when rejected commands cannot be mapped safely.
     pub protect_unmapped_hooks: bool,
+    /// Sibling keys to preserve inside an existing owned object section (for example `mcp.timeout`).
+    pub preserve_siblings: BTreeMap<String, Vec<String>>,
 }
 
 /// Planned partial update to a shared native JSON file.
@@ -278,6 +289,53 @@ impl PatchMergeState {
                         }
                     }
                 }
+                SectionCarryover::NestedMapKeys {
+                    child_key,
+                    entries,
+                    requires_user_only,
+                } => {
+                    let Some(existing_map) = existing_root
+                        .get(section_key)
+                        .and_then(Value::as_object)
+                        .and_then(|parent| parent.get(child_key))
+                        .and_then(Value::as_object)
+                    else {
+                        continue;
+                    };
+                    for (entry_key, source_path) in entries {
+                        let Some(existing_val) = existing_map.get(entry_key) else {
+                            continue;
+                        };
+                        let parent_obj = self
+                            .resolved_sections
+                            .entry(section_key.clone())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        let Value::Object(parent_map) = parent_obj else {
+                            return Err(JsonMergeError::MalformedSection {
+                                path: target_path.to_path_buf(),
+                                section: section_key.clone(),
+                                expected: "object",
+                            });
+                        };
+                        let child_obj = parent_map
+                            .entry(child_key.clone())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        let Value::Object(dst_map) = child_obj else {
+                            return Err(JsonMergeError::MalformedSection {
+                                path: target_path.to_path_buf(),
+                                section: format!("{section_key}.{child_key}"),
+                                expected: "object",
+                            });
+                        };
+                        dst_map
+                            .entry(entry_key.clone())
+                            .or_insert_with(|| existing_val.clone());
+                        self.effective_sources.insert(source_path.clone());
+                        if *requires_user_only {
+                            self.effective_permissions = FilePermissions::UserOnly;
+                        }
+                    }
+                }
                 SectionCarryover::HarnessSubEntries { entries } => {
                     let prev_section = previous_entry
                         .and_then(|entry| entry.owned_sub_entries.as_ref())
@@ -421,11 +479,24 @@ pub fn apply_json_patch(
     }
 
     for (key, val) in &state.resolved_sections {
-        state.root_obj.insert(key.clone(), val.clone());
+        let mut merged_val = val.clone();
+        if let Some(siblings) = patch.carryover.preserve_siblings.get(key)
+            && let Some(existing_obj) = existing_root.get(key).and_then(Value::as_object)
+            && let Some(dst_obj) = merged_val.as_object_mut()
+        {
+            for sibling in siblings {
+                if !dst_obj.contains_key(sibling)
+                    && let Some(existing_sibling) = existing_obj.get(sibling)
+                {
+                    dst_obj.insert(sibling.clone(), existing_sibling.clone());
+                }
+            }
+        }
+        state.root_obj.insert(key.clone(), merged_val.clone());
         state
             .owned_sections
-            .insert(key.clone(), hash_value(&patch.target_path, val)?);
-        state.hash_projection.insert(key.clone(), val.clone());
+            .insert(key.clone(), hash_value(&patch.target_path, &merged_val)?);
+        state.hash_projection.insert(key.clone(), merged_val);
     }
 
     let changed = !state.resolved_sections.is_empty() || state.removed_any_stale;

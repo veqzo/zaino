@@ -9,7 +9,7 @@ use std::{
 use crate::import::PathClassification;
 use crate::{
     GenerationContext, GenerationPlan, HarnessGenerationError, NativeOverridePaths, agy, claude,
-    codex,
+    codex, opencode,
 };
 use serde::{Deserialize, Serialize};
 use zaino_config::{Frontmatter, HookTool};
@@ -25,6 +25,8 @@ pub enum Harness {
     Agy,
     /// `OpenAI` Codex CLI.
     Codex,
+    /// `OpenCode` CLI.
+    OpenCode,
 }
 
 /// Purpose of an adapter's external program.
@@ -49,7 +51,7 @@ impl Harness {
     }
 
     /// All supported Harnesses in canonical display order.
-    pub const ALL: [Self; 3] = [Self::Claude, Self::Agy, Self::Codex];
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Agy, Self::Codex, Self::OpenCode];
 
     /// Native format used to normalize otherwise unclassified Markdown imports.
     pub const DEFAULT_MARKDOWN_FORMAT: Self = Self::Claude;
@@ -74,6 +76,7 @@ impl Harness {
             Self::Claude => HarnessKind::Claude,
             Self::Agy => HarnessKind::Agy,
             Self::Codex => HarnessKind::Codex,
+            Self::OpenCode => HarnessKind::OpenCode,
         }
     }
 }
@@ -90,6 +93,7 @@ impl From<HarnessKind> for Harness {
             HarnessKind::Claude => Self::Claude,
             HarnessKind::Agy => Self::Agy,
             HarnessKind::Codex => Self::Codex,
+            HarnessKind::OpenCode => Self::OpenCode,
         }
     }
 }
@@ -106,6 +110,7 @@ impl Harness {
             Self::Claude => &claude::ADAPTER,
             Self::Agy => &agy::ADAPTER,
             Self::Codex => &codex::ADAPTER,
+            Self::OpenCode => &opencode::ADAPTER,
         }
     }
 
@@ -132,13 +137,14 @@ impl Harness {
             Self::Claude => paths.root_dir.clone(),
             Self::Agy => agy::root_dir(home),
             Self::Codex => codex::root_dir(home),
+            Self::OpenCode => opencode::root_dir(home),
         }
     }
 
     /// Returns whether hooks are identified by their event and matcher in native files.
     pub const fn hooks_are_anonymous(self) -> bool {
         match self {
-            Self::Claude | Self::Codex => true,
+            Self::Claude | Self::Codex | Self::OpenCode => true,
             Self::Agy => false,
         }
     }
@@ -146,7 +152,7 @@ impl Harness {
     /// Decodes a hook command for its approval preview, when the native format encodes it.
     pub fn decode_hook_preview(self, command: &str) -> Option<String> {
         match self {
-            Self::Claude | Self::Codex => None,
+            Self::Claude | Self::Codex | Self::OpenCode => None,
             Self::Agy => agy::decode_hook_preview(command),
         }
     }

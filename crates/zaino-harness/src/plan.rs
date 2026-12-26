@@ -202,6 +202,26 @@ pub enum GenerationWarning {
         /// Refused `deny` or `ask` rule that caused the drop.
         refused_rule: String,
     },
+    /// A Harness does not support hooks and skipped a routed hook definition.
+    UnsupportedHook {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Store-relative hook file path.
+        store_path: String,
+        /// Hook identifier.
+        hook_name: String,
+        /// Reason the hook was refused.
+        reason: &'static str,
+    },
+    /// Native config generation was refused because an incompatible existing file is present.
+    UnsupportedExistingConfig {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Existing native file name that was left unchanged.
+        native_file: &'static str,
+        /// Reason generation refused to write the config file.
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for GenerationWarning {
@@ -336,6 +356,27 @@ impl fmt::Display for GenerationWarning {
                 write!(
                     f,
                     "dropping allow rule `{rule}` ({store_path}) for {harness}: refused rule `{refused_rule}` could overlap it"
+                )
+            }
+            Self::UnsupportedHook {
+                harness,
+                store_path,
+                hook_name,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "skipping hook `{hook_name}` ({store_path}) for {harness}: {reason}"
+                )
+            }
+            Self::UnsupportedExistingConfig {
+                harness,
+                native_file,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "refusing {harness} config generation because `{native_file}` exists: {reason}"
                 )
             }
         }

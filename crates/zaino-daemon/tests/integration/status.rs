@@ -1864,6 +1864,9 @@ fn native_mcp_pipeline_for_each_harness() -> anyhow::Result<()> {
             Harness::Codex => {
                 "foreign = true\n[mcp_servers.fixture]\ncommand = \"fixture-runner\"\n"
             }
+            Harness::OpenCode => {
+                r#"{"mcp":{"servers":{"fixture":{"type":"local","command":["fixture-runner"]}}},"foreign":true}"#
+            }
         };
         fs::write(&native, fixture)?;
         let report = evaluate_effective_config(

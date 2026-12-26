@@ -1320,13 +1320,24 @@ fn unreadable_native_config_blocks_approval_bootstrap() -> anyhow::Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("missing native directory"))?,
         )?;
         write_file(home, ".zaino/rules/test.md", b"# test")?;
-        for invalid in [
-            "{bad",
-            r#"{"mcpServers":[]}"#,
-            r#"{"mcpServers":false}"#,
-            r#"{"mcpServers":1}"#,
-            r#"{"mcpServers":"none"}"#,
-        ] {
+        let invalid_inputs: &[&str] = match harness {
+            zaino_harness::Harness::OpenCode => &[
+                "{bad",
+                r#"{"mcp":[]}"#,
+                r#"{"mcp":{"servers":[]}}"#,
+                r#"{"mcp":{"servers":false}}"#,
+                r#"{"mcp":{"servers":1}}"#,
+                r#"{"mcp":{"servers":"none"}}"#,
+            ],
+            _ => &[
+                "{bad",
+                r#"{"mcpServers":[]}"#,
+                r#"{"mcpServers":false}"#,
+                r#"{"mcpServers":1}"#,
+                r#"{"mcpServers":"none"}"#,
+            ],
+        };
+        for invalid in invalid_inputs {
             fs::write(&native, invalid)?;
             let output = daemon_cmd(&tmp)
                 .env(ENV_MACHINE, "office")
@@ -1338,7 +1349,7 @@ fn unreadable_native_config_blocks_approval_bootstrap() -> anyhow::Result<()> {
                 "{}",
                 stderr_text(&output)
             );
-            assert_eq!(fs::read_to_string(&native)?, invalid);
+            assert_eq!(fs::read_to_string(&native)?, *invalid);
             assert!(!home.join("data/command-approvals.json").exists());
         }
     }

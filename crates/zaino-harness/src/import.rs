@@ -100,10 +100,10 @@ pub enum ProjectLayout {
         instructions: &'static [&'static str],
         /// Additional instructions loaded only in the target directory.
         local_instructions: &'static [&'static str],
-        /// Topic rule directory relative to each directory.
-        rules: [&'static str; 2],
-        /// Skills directory relative to each directory.
-        skills: [&'static str; 2],
+        /// Topic rule directories relative to each directory.
+        rules: &'static [&'static str],
+        /// Skills directories relative to each directory.
+        skills: &'static [&'static str],
     },
 }
 
@@ -401,12 +401,15 @@ impl Harness {
         } else {
             (self.adapter().parse_guards)(kind, raw.as_bytes())?
         };
-        let (settings, hooks) = match (self.adapter().hook_section, value) {
-            (Some(section), serde_json::Value::Object(mut settings)) => {
+        let (settings, hooks) = match (self.adapter().hook_section, kind, value) {
+            (Some(section), _, serde_json::Value::Object(mut settings)) => {
                 let hooks = settings.remove(section).unwrap_or_default();
                 (settings, hooks)
             }
-            (_, hooks) => (serde_json::Map::new(), hooks),
+            (None, NativeTargetKind::SettingsWithGuards, serde_json::Value::Object(settings)) => {
+                (settings, serde_json::Value::Null)
+            }
+            (_, _, hooks) => (serde_json::Map::new(), hooks),
         };
         Ok(NativeGuards {
             harness: self,

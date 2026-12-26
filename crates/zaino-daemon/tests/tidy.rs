@@ -871,11 +871,13 @@ fn shared_source_adds_no_harness_names() {
                 | "zaino-harness/src/agy.rs"
                 | "zaino-harness/src/claude.rs"
                 | "zaino-harness/src/codex.rs"
+                | "zaino-harness/src/opencode.rs"
                 | "zaino-harness/src/harness.rs"
                 | "zaino-harness/src/lib.rs"
         ) || relative.starts_with("zaino-harness/src/claude/")
             || relative.starts_with("zaino-harness/src/agy/")
             || relative.starts_with("zaino-harness/src/codex/")
+            || relative.starts_with("zaino-harness/src/opencode/")
         {
             continue;
         }

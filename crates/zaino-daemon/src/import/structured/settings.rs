@@ -81,17 +81,46 @@ pub(super) fn import_settings_with_guards(
         })?;
     let root_obj = parsed.settings();
 
-    if let Some(perm_obj) = root_obj.get("permissions").and_then(Value::as_object) {
-        import_permissions(
-            harness,
-            source_path,
-            perm_obj,
-            store_root,
-            settings_file,
-            overwrite,
-            prompter,
-            report,
-        )?;
+    if let Some(perm_val) = root_obj.get("permissions") {
+        if let Some(perm_obj) = perm_val.as_object() {
+            import_permissions(
+                harness,
+                source_path,
+                perm_obj,
+                store_root,
+                settings_file,
+                overwrite,
+                prompter,
+                report,
+            )?;
+        } else if let Some(perm_arr) = perm_val.as_array() {
+            import_permissions_array(
+                harness,
+                source_path,
+                perm_arr,
+                store_root,
+                settings_file,
+                overwrite,
+                prompter,
+                report,
+            )?;
+        }
+    }
+
+    if let Some(mcp_obj) = root_obj
+        .get(harness.mcp_section())
+        .and_then(Value::as_object)
+        && mcp_obj.contains_key("servers")
+    {
+        for key in mcp_obj.keys() {
+            if key != "servers" {
+                report.warnings.push(format!(
+                    "MCP sibling key `{}.{key}` in {} is not stored by Zaino",
+                    harness.mcp_section(),
+                    source_path.display()
+                ));
+            }
+        }
     }
 
     import_hooks(
@@ -218,6 +247,143 @@ fn import_permissions(
             harness.display_name()
         ),
         mode,
+        allow,
+        ask,
+        deny,
+    };
+    let target = store_root.join("policies").join("imported.toml");
+    let rendered =
+        toml::to_string_pretty(&policy_doc).map_err(|source| ImportError::SerializeToml {
+            path: target.clone(),
+            source,
+        })?;
+    write_store_file(
+        store_root,
+        &target,
+        rendered.as_bytes(),
+        FilePermissions::Default,
+        overwrite,
+        report,
+    )?;
+    if settings_file.default_policy.is_none() {
+        settings_file.default_policy = Some("imported".to_owned());
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares source and import state with structured import"
+)]
+fn import_permissions_array(
+    harness: Harness,
+    source_path: &Path,
+    perm_arr: &[Value],
+    store_root: &Path,
+    settings_file: &mut SettingsTomlFile,
+    overwrite: OverwriteMode,
+    prompter: &mut dyn SecretPrompter,
+    report: &mut ImportReport,
+) -> Result<(), ImportError> {
+    let mut allow_raw = Vec::new();
+    let mut ask_raw = Vec::new();
+    let mut deny_raw = Vec::new();
+    let mut strongest_seen: u8 = 0;
+    let mut warned_order = false;
+    for entry in perm_arr {
+        let Some(action) = entry.get("action").and_then(Value::as_str) else {
+            report.warnings.push(format!(
+                "skipping unrecognized permission entry in {}",
+                source_path.display()
+            ));
+            continue;
+        };
+        let Some(resource) = entry.get("resource").and_then(Value::as_str) else {
+            report.warnings.push(format!(
+                "skipping permission entry for `{action}` without string resource in {}",
+                source_path.display()
+            ));
+            continue;
+        };
+        let Some(effect) = entry.get("effect").and_then(Value::as_str) else {
+            report.warnings.push(format!(
+                "skipping permission entry for `{action}` without string effect in {}",
+                source_path.display()
+            ));
+            continue;
+        };
+        if action != "shell" {
+            report.warnings.push(format!(
+                "skipping unsupported permission action `{action}` in {}",
+                source_path.display()
+            ));
+            continue;
+        }
+        let rank = match effect {
+            "allow" => 1,
+            "ask" => 2,
+            "deny" => 3,
+            other => {
+                report.warnings.push(format!(
+                    "skipping permission entry with unknown effect `{other}` in {}",
+                    source_path.display()
+                ));
+                continue;
+            }
+        };
+        if rank < strongest_seen && !warned_order {
+            report.warnings.push(format!(
+                "permissions in {} have a weaker rule after a stricter rule; last-match order is not preserved by Zaino (imported policy orders allow, ask, deny and is stricter)",
+                source_path.display()
+            ));
+            warned_order = true;
+        }
+        strongest_seen = strongest_seen.max(rank);
+        let store_rule = if resource == "*" {
+            "Bash".to_owned()
+        } else if let Some(prefix) = resource.strip_suffix(" *") {
+            format!("Bash({prefix}:*)")
+        } else {
+            format!("Bash({resource})")
+        };
+        match effect {
+            "allow" => allow_raw.push(Value::String(store_rule)),
+            "ask" => ask_raw.push(Value::String(store_rule)),
+            "deny" => deny_raw.push(Value::String(store_rule)),
+            _ => {}
+        }
+    }
+    if allow_raw.is_empty() && ask_raw.is_empty() && deny_raw.is_empty() {
+        return Ok(());
+    }
+    let allow = resolve_string_list(
+        source_path,
+        "permissions.allow",
+        (!allow_raw.is_empty()).then_some(&Value::Array(allow_raw)),
+        prompter,
+        report,
+    )?;
+    let ask = resolve_string_list(
+        source_path,
+        "permissions.ask",
+        (!ask_raw.is_empty()).then_some(&Value::Array(ask_raw)),
+        prompter,
+        report,
+    )?;
+    let deny = resolve_string_list(
+        source_path,
+        "permissions.deny",
+        (!deny_raw.is_empty()).then_some(&Value::Array(deny_raw)),
+        prompter,
+        report,
+    )?;
+    let policy_doc = PolicyTomlFile {
+        name: "Imported Policy".to_owned(),
+        description: format!(
+            "Imported from {} native permissions.",
+            harness.display_name()
+        ),
+        mode: PolicyMode::Default,
         allow,
         ask,
         deny,

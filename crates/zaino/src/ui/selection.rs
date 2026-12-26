@@ -204,22 +204,34 @@ impl SelectableText {
         selection: Option<Selection>,
         painted: Painted,
     ) -> Self {
+        Self::with_highlights(row, part, shown, Vec::new(), selection, painted)
+    }
+
+    pub(crate) fn with_highlights(
+        row: u64,
+        part: usize,
+        shown: Part,
+        mut highlights: Vec<(Range<usize>, HighlightStyle)>,
+        selection: Option<Selection>,
+        painted: Painted,
+    ) -> Self {
         let Part { text, skip } = shown;
-        let highlight = selection
+        if let Some(range) = selection
             .and_then(|selection| selection.range_in(row, part, &text, skip))
             .filter(|range| !range.is_empty())
-            .map(|range| {
-                let style = HighlightStyle {
-                    background_color: Some(colors::SELECTION_BG.to_hsla()),
-                    ..HighlightStyle::default()
-                };
-                (range, style)
-            });
+        {
+            let style = HighlightStyle {
+                background_color: Some(colors::SELECTION_BG.to_hsla()),
+                ..HighlightStyle::default()
+            };
+            highlights.push((range, style));
+        }
+        highlights.sort_by_key(|(range, _)| (range.start, range.end));
         Self {
             row,
             part,
             skip,
-            styled: StyledText::new(text.clone()).with_highlights(highlight),
+            styled: StyledText::new(text.clone()).with_highlights(highlights),
             text,
             painted,
         }

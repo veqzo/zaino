@@ -99,7 +99,9 @@ pub(super) fn plan_opencode_json(
             .extend(errored_keys);
     }
 
-    if target.exists() || !sections.is_empty() || !carryover.sections.is_empty() {
+    // Standalone stale cleanup has no patch metadata. Keep it on the patch
+    // path only if a sibling needs protection, leaving blank files untouched.
+    if !sections.is_empty() || !carryover.sections.is_empty() || needs_sibling_cleanup(&target) {
         plan.json_patches.push(PlannedJsonPatch {
             target_path: target,
             harness: Harness::OpenCode,
@@ -114,6 +116,15 @@ pub(super) fn plan_opencode_json(
         });
     }
     Ok(())
+}
+
+fn needs_sibling_cleanup(target: &Path) -> bool {
+    match std::fs::read(target) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .is_ok_and(|doc| doc["mcp"].get("timeout").is_some()),
+        // Let the normal merge report read errors.
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 fn plan_mcp_section(

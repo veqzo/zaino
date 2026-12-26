@@ -1023,7 +1023,7 @@ fn tidy_checker_flags_violations_and_accepts_clean_code() {
 #[test]
 fn orchestration_caller_uses_constant_time_comparison() -> anyhow::Result<()> {
     // Successful and failed requests alone cannot detect an early-exit comparison.
-    let source = include_str!("../src/session.rs");
+    let source = include_str!("../src/session/orchestration.rs");
     let (_, body) = source
         .split_once("async fn caller(")
         .context("Session caller")?;

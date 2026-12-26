@@ -9,7 +9,6 @@
 "zaino-daemon/src/server.rs" = 1494
 "zaino-daemon/src/server/handlers/completion.rs" = 822
 "zaino-daemon/src/server/handlers/config.rs" = 1554
-"zaino-daemon/src/session.rs" = 3408
 "zaino-daemon/src/session/acp.rs" = 1691
 "zaino-daemon/src/status.rs" = 1028
 "zaino-daemon/src/status/discovery.rs" = 865

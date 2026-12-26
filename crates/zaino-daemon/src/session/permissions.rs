@@ -1,0 +1,290 @@
+use super::MAX_HARNESS_ID_BYTES;
+use super::acp::{AcpError, AcpReply};
+
+use super::{
+    PermissionRequest, SessionError, SessionManager, SessionRecord, record_and_emit, set_state,
+};
+use crate::notify::Notifier;
+use serde_json::Value;
+use std::collections::HashMap;
+use zaino_protocol::{
+    PermissionDecision, PermissionOptionDto, SessionDto, SessionEventKind, SessionPermissionParams,
+    SessionStateKind,
+};
+
+#[must_use = "answer or cancel the pending permission request"]
+pub(super) struct PendingPermission {
+    pub(super) reply: AcpReply,
+    pub(super) options: Vec<PermissionOptionDto>,
+}
+
+impl PendingPermission {
+    fn answer(self, option_id: &str) -> Result<(), AcpError> {
+        self.reply.answer(option_id)
+    }
+
+    fn cancel(self) -> Result<(), AcpError> {
+        self.reply.cancel()
+    }
+}
+
+/// Pending permission requests keyed by request ID.
+///
+/// It has no `clear`: every entry is answered with `cancel` or consumed by
+/// `respond_permission`, so an open request never loses its reply handle.
+#[derive(Default)]
+pub(super) struct PendingPermissions(HashMap<String, PendingPermission>);
+
+impl PendingPermissions {
+    pub(super) fn insert(&mut self, request_id: String, pending: PendingPermission) {
+        self.0.insert(request_id, pending);
+    }
+
+    fn get(&self, request_id: &str) -> Option<&PendingPermission> {
+        self.0.get(request_id)
+    }
+
+    fn remove(&mut self, request_id: &str) -> Option<PendingPermission> {
+        self.0.remove(request_id)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn cancel_all(&mut self) {
+        for (_, pending) in self.0.drain() {
+            if let Err(err) = pending.cancel() {
+                tracing::debug!(?err, "failed to cancel pending permission");
+            }
+        }
+    }
+}
+
+pub(super) fn parse_acp_update(params: &Value) -> SessionEventKind {
+    let update = params
+        .get("update")
+        .cloned()
+        .unwrap_or_else(|| params.clone());
+    if update.get("sessionUpdate").and_then(Value::as_str) == Some("agent_message_chunk")
+        && let Some(text) = update
+            .get("content")
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+    {
+        return SessionEventKind::AgentMessageChunk {
+            text: text.to_owned(),
+        };
+    }
+    SessionEventKind::AgentUpdate { update }
+}
+
+pub(super) fn request_permission(
+    guard: &mut SessionRecord,
+    notifications: &Notifier,
+    request: PermissionRequest,
+) {
+    let PermissionRequest {
+        request_id,
+        reply,
+        params,
+    } = request;
+    let had_options = params
+        .get("options")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    let (tool_call_id, title, options) = parse_permission_request(&params);
+    if request_id.len() > MAX_HARNESS_ID_BYTES
+        || tool_call_id
+            .as_deref()
+            .is_some_and(|id| id.len() > MAX_HARNESS_ID_BYTES)
+        || (had_options && options.is_empty())
+    {
+        tracing::warn!(
+            session_id = %guard.dto.id,
+            request_id_bytes = request_id.len(),
+            tool_call_id_bytes = tool_call_id.as_deref().map_or(0, str::len),
+            had_options,
+            remaining_options = options.len(),
+            limit = MAX_HARNESS_ID_BYTES,
+            "cancelling permission request with oversized identifier from Harness"
+        );
+        if let Err(err) = reply.cancel() {
+            tracing::warn!(
+                session_id = %guard.dto.id,
+                %err,
+                "failed to cancel permission request with oversized identifier"
+            );
+        }
+        return;
+    }
+    guard.pending_permissions.insert(
+        request_id.clone(),
+        PendingPermission {
+            reply,
+            options: options.clone(),
+        },
+    );
+    let policy_files = guard.applied_policies.clone();
+    record_and_emit(
+        guard,
+        notifications,
+        SessionEventKind::PermissionRequested {
+            request_id,
+            tool_call_id,
+            title,
+            policy_files,
+            options,
+        },
+    );
+    set_state(
+        guard,
+        notifications,
+        SessionStateKind::NeedsYou,
+        Some("permission_requested".to_owned()),
+        None,
+    );
+}
+
+pub(super) fn parse_permission_request(
+    params: &Value,
+) -> (Option<String>, String, Vec<PermissionOptionDto>) {
+    let tool_call = params.get("toolCall");
+    let tool_call_id = tool_call
+        .and_then(|tc| tc.get("toolCallId"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let title = tool_call
+        .and_then(|tc| tc.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("Permission requested")
+        .to_owned();
+
+    let options = params
+        .get("options")
+        .and_then(Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(|opt| {
+                    let option_id = opt.get("optionId").and_then(Value::as_str)?;
+                    if option_id.len() > MAX_HARNESS_ID_BYTES {
+                        tracing::warn!(
+                            bytes = option_id.len(),
+                            limit = MAX_HARNESS_ID_BYTES,
+                            "ignoring permission option with oversized optionId from Harness"
+                        );
+                        return None;
+                    }
+                    let option_id = option_id.to_owned();
+                    let name = opt
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&option_id)
+                        .to_owned();
+                    let kind = opt
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    Some(PermissionOptionDto {
+                        option_id,
+                        name,
+                        kind,
+                    })
+                })
+                .collect()
+        });
+
+    (tool_call_id, title, options)
+}
+
+fn pick_permission_option(
+    options: &[PermissionOptionDto],
+    decision: PermissionDecision,
+) -> Option<String> {
+    let prefix = match decision {
+        PermissionDecision::Allow => "allow",
+        PermissionDecision::Deny => "reject",
+    };
+    options
+        .iter()
+        .find(|opt| opt.kind.starts_with(prefix) || opt.option_id.starts_with(prefix))
+        .map(|opt| opt.option_id.clone())
+}
+
+impl SessionManager {
+    /// Answers a pending `session/request_permission` request.
+    pub(crate) async fn respond_permission(
+        &self,
+        params: SessionPermissionParams,
+    ) -> Result<SessionDto, SessionError> {
+        let entry = self.lookup(&params.session_id).await?;
+        let mut guard = entry.record.lock().await;
+        if guard.dto.archived {
+            return Err(SessionError::Archived {
+                id: params.session_id,
+            });
+        }
+        let chosen_option_id = {
+            let Some(pending) = guard.pending_permissions.get(&params.request_id) else {
+                return Err(SessionError::PermissionNotFound {
+                    session_id: params.session_id,
+                    request_id: params.request_id,
+                });
+            };
+            match params.option_id {
+                Some(explicit) => pending
+                    .options
+                    .iter()
+                    .any(|option| option.option_id == explicit)
+                    .then_some(explicit),
+                None => pick_permission_option(&pending.options, params.decision),
+            }
+        };
+        let Some(option_id) = chosen_option_id else {
+            return Err(SessionError::NoMatchingPermissionOption {
+                decision: params.decision,
+            });
+        };
+
+        if guard.acp.is_none() {
+            return Err(SessionError::ReadOnly {
+                id: params.session_id,
+                reason: "no live agent process".to_owned(),
+            });
+        }
+
+        let Some(pending) = guard.pending_permissions.remove(&params.request_id) else {
+            return Err(SessionError::PermissionNotFound {
+                session_id: params.session_id,
+                request_id: params.request_id,
+            });
+        };
+        pending.answer(&option_id)?;
+
+        record_and_emit(
+            &mut guard,
+            &self.notifications,
+            SessionEventKind::PermissionResolved {
+                request_id: params.request_id,
+                decision: params.decision,
+            },
+        );
+        if guard.pending_permissions.is_empty() && guard.dto.state == SessionStateKind::NeedsYou {
+            let state = if guard.active_turn.is_some() {
+                SessionStateKind::Running
+            } else {
+                SessionStateKind::Idle
+            };
+            set_state(
+                &mut guard,
+                &self.notifications,
+                state,
+                Some("permission_resolved".to_owned()),
+                None,
+            );
+        }
+
+        Ok(guard.dto.clone())
+    }
+}

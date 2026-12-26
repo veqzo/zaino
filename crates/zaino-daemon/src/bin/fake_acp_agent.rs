@@ -101,6 +101,21 @@ fn send_update(
     )
 }
 
+fn send_session_update(
+    stdout: &mut impl std::io::Write,
+    session_id: &str,
+    update: &Value,
+) -> std::io::Result<()> {
+    send_json(
+        stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": session_id, "update": update}
+        }),
+    )
+}
+
 fn write_oversized_line(
     stdout: &mut impl std::io::Write,
     prefix: &str,
@@ -138,15 +153,71 @@ fn extract_prompt_text(params: Option<&Value>) -> String {
         .to_owned()
 }
 
-fn config_options(current: &str) -> Value {
-    json!([{
+fn model_config_option(current: &str) -> Value {
+    json!({
         "id": "agent-model", "category": "model", "type": "select",
         "name": "Model", "currentValue": current,
         "options": [
             {"value": "fast", "name": "Fast"},
             {"value": "deep", "name": "Deep"}
         ]
-    }])
+    })
+}
+
+fn mode_config_option(current: &str, id: &str, options: &[(&str, &str)]) -> Value {
+    let options: Vec<Value> = options
+        .iter()
+        .map(|(value, name)| json!({"value": value, "name": name}))
+        .collect();
+    json!({
+        "id": id, "category": "mode", "type": "select",
+        "name": "Mode", "currentValue": current,
+        "options": options
+    })
+}
+
+fn config_options(current: &str) -> Value {
+    json!([model_config_option(current)])
+}
+
+fn bad_config_options(behavior: BadBehavior, current: &str, mode: &str) -> Value {
+    let (mode_id, choices) = match behavior {
+        BadBehavior::ModelSwitchInvalidatesOption if current == "deep" => (
+            "agent-mode-deep",
+            vec![("plan", "Plan"), ("default", "Default")],
+        ),
+        BadBehavior::ModelSwitchInvalidatesOption => (
+            "agent-mode",
+            vec![
+                ("default", "Default"),
+                ("plan", "Plan"),
+                ("review", "Review"),
+            ],
+        ),
+        _ => ("agent-mode", vec![("default", "Default"), ("plan", "Plan")]),
+    };
+    json!([
+        model_config_option(current),
+        mode_config_option(mode, mode_id, &choices)
+    ])
+}
+
+fn mode_option_id(behavior: BadBehavior, current_model: &str) -> &'static str {
+    match behavior {
+        BadBehavior::ModelSwitchInvalidatesOption if current_model == "deep" => "agent-mode-deep",
+        _ => "agent-mode",
+    }
+}
+
+fn is_config_option_behavior(behavior: Option<BadBehavior>) -> bool {
+    matches!(
+        behavior,
+        Some(
+            BadBehavior::ModelSwitchInvalidatesOption
+                | BadBehavior::RestoresSelectionsBeforePrompt
+                | BadBehavior::CommandChangesMode
+        )
+    )
 }
 
 fn model_selection(current: &str, available: &[(&str, &str)]) -> Value {
@@ -396,6 +467,24 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         );
                         result["modes"] = mode_selection(&current_mode);
                     }
+                    if let Some(behavior) = bad_behavior {
+                        match behavior {
+                            BadBehavior::ModelSwitchInvalidatesOption
+                            | BadBehavior::RestoresSelectionsBeforePrompt
+                            | BadBehavior::CommandChangesMode => {
+                                result["configOptions"] =
+                                    bad_config_options(behavior, &current_model, &current_mode);
+                            }
+                            BadBehavior::ReportsDifferentSelection => {
+                                result["models"] = model_selection(
+                                    &current_model,
+                                    &[("fast", "Fast"), ("deep", "Deep")],
+                                );
+                                result["modes"] = mode_selection(&current_mode);
+                            }
+                            _ => {}
+                        }
+                    }
                     send_json(
                         &mut stdout,
                         &json!({
@@ -404,7 +493,10 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     )?;
                 }
             }
-            "session/set_model" | "session/set_mode" if scenario == "model_mode" => {
+            "session/set_model" | "session/set_mode"
+                if scenario == "model_mode"
+                    || bad_behavior == Some(BadBehavior::ReportsDifferentSelection) =>
+            {
                 if let Some(req_id) = id {
                     let accepted = params.is_some_and(|params| {
                         params["sessionId"] == session_id
@@ -417,7 +509,20 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     });
                     let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
                     if accepted {
-                        if method == "session/set_model" {
+                        if bad_behavior == Some(BadBehavior::ReportsDifferentSelection) {
+                            let update = if method == "session/set_model" {
+                                json!({
+                                    "sessionUpdate": "current_model_update",
+                                    "currentModelId": current_model,
+                                })
+                            } else {
+                                json!({
+                                    "sessionUpdate": "current_mode_update",
+                                    "currentModeId": current_mode,
+                                })
+                            };
+                            send_session_update(&mut stdout, &session_id, &update)?;
+                        } else if method == "session/set_model" {
                             if let Some(selected) =
                                 params.and_then(|params| params["modelId"].as_str())
                             {
@@ -436,18 +541,47 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     send_json(&mut stdout, &reply)?;
                 }
             }
-            "session/set_config_option" if scenario == "config_options" => {
+            "session/set_config_option"
+                if scenario == "config_options" || is_config_option_behavior(bad_behavior) =>
+            {
                 if let Some(req_id) = id {
                     let selected = params.and_then(|params| {
-                        (params["sessionId"] == session_id && params["configId"] == "agent-model")
-                            .then(|| params["value"].as_str())
-                            .flatten()
-                            .filter(|value| matches!(*value, "fast" | "deep"))
+                        if params["sessionId"] != session_id {
+                            return None;
+                        }
+                        let config_id = params["configId"].as_str()?;
+                        let value = params["value"].as_str()?;
+                        if config_id == "agent-model" && matches!(value, "fast" | "deep") {
+                            return Some((true, value.to_owned()));
+                        }
+                        let behavior = bad_behavior?;
+                        if is_config_option_behavior(Some(behavior))
+                            && config_id == mode_option_id(behavior, &current_model)
+                            && matches!(value, "default" | "plan")
+                        {
+                            return Some((false, value.to_owned()));
+                        }
+                        None
                     });
                     let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
-                    if let Some(selected) = selected {
-                        selected.clone_into(&mut current_model);
-                        reply["result"] = json!({"configOptions": config_options(selected)});
+                    if let Some((is_model, value)) = selected {
+                        if is_model {
+                            value.clone_into(&mut current_model);
+                            if bad_behavior == Some(BadBehavior::ModelSwitchInvalidatesOption)
+                                && value == "deep"
+                            {
+                                "plan".clone_into(&mut current_mode);
+                            }
+                        } else {
+                            value.clone_into(&mut current_mode);
+                        }
+                        let options = match bad_behavior {
+                            Some(behavior) if is_config_option_behavior(Some(behavior)) => {
+                                bad_config_options(behavior, &current_model, &current_mode)
+                            }
+                            _ => config_options(&current_model),
+                        };
+                        reply["result"] = json!({"configOptions": options});
                     } else {
                         reply["error"] =
                             json!({"code": -32602, "message": "invalid config option"});
@@ -500,7 +634,29 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                             "fast_only_resume" => {
                                 result["models"] = model_selection("fast", &[("fast", "Fast")]);
                             }
-                            _ => {}
+                            _ => {
+                                if let Some(behavior) = bad_behavior {
+                                    match behavior {
+                                        BadBehavior::ModelSwitchInvalidatesOption
+                                        | BadBehavior::RestoresSelectionsBeforePrompt
+                                        | BadBehavior::CommandChangesMode => {
+                                            result["configOptions"] = bad_config_options(
+                                                behavior,
+                                                &current_model,
+                                                &current_mode,
+                                            );
+                                        }
+                                        BadBehavior::ReportsDifferentSelection => {
+                                            result["models"] = model_selection(
+                                                &current_model,
+                                                &[("fast", "Fast"), ("deep", "Deep")],
+                                            );
+                                            result["modes"] = mode_selection(&current_mode);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                         }
                         send_json(
                             &mut stdout,
@@ -641,12 +797,36 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                             send_update(&mut stdout, &session_id, "after end")?;
                             continue;
                         }
+                        BadBehavior::RestoresSelectionsBeforePrompt => {
+                            send_update(&mut stdout, &session_id, &echo)?;
+                            send_update(
+                                &mut stdout,
+                                &session_id,
+                                &format!("state:model={current_model} mode={current_mode}"),
+                            )?;
+                            "end_turn"
+                        }
+                        BadBehavior::CommandChangesMode => {
+                            "plan".clone_into(&mut current_mode);
+                            send_session_update(
+                                &mut stdout,
+                                &session_id,
+                                &json!({
+                                    "sessionUpdate": "current_mode_update",
+                                    "currentModeId": current_mode,
+                                }),
+                            )?;
+                            send_update(&mut stdout, &session_id, &echo)?;
+                            "end_turn"
+                        }
                         BadBehavior::IgnoresCancel
                         | BadBehavior::WaitsForPermissionAfterCancel
                         | BadBehavior::SendsUnknownRequest
                         | BadBehavior::ExitsDuringLoad
                         | BadBehavior::SendsUpdateAfterTurnEnd
-                        | BadBehavior::IgnoresStdinEof => {
+                        | BadBehavior::IgnoresStdinEof
+                        | BadBehavior::ModelSwitchInvalidatesOption
+                        | BadBehavior::ReportsDifferentSelection => {
                             send_update(&mut stdout, &session_id, &echo)?;
                             "end_turn"
                         }

@@ -6,9 +6,10 @@ use serde_json::{Value, json};
 use zaino_config::{MachineName, SecretMap, StoreSnapshot};
 use zaino_harness::{
     FilePermissions, GenerationContext, GenerationWarning, Harness, LoginError, LoginInputs,
-    LoginMode, NativeOverridePaths, NativeTargetKind, TargetPlatform, UsageReader,
-    apply_json_patch, clean_stale_json_sections, load_store, parse_toml_as_json_object,
-    plan_harness_generation, plan_harness_generation_with_command_filter,
+    LoginMode, NativeOverridePaths, NativeTargetKind, TargetPlatform, UnsupportedReason,
+    UsageSource, apply_json_patch, clean_stale_json_sections, load_store,
+    parse_toml_as_json_object, plan_harness_generation,
+    plan_harness_generation_with_command_filter,
 };
 
 fn build_fixture_store(root: &Path) -> Result<StoreSnapshot, Box<dyn std::error::Error>> {
@@ -47,10 +48,6 @@ fn make_ctx<'a>(
 #[test]
 fn codex_session_and_usage_slots_report_unsupported() {
     assert!(!Harness::Codex.has_session_config());
-    assert!(matches!(
-        Harness::Codex.usage_reader(),
-        UsageReader::Unsupported
-    ));
     let secrets = SecretMap::new();
     let inputs = LoginInputs {
         home: Path::new("/tmp/home"),
@@ -61,6 +58,14 @@ fn codex_session_and_usage_slots_report_unsupported() {
     assert!(matches!(
         Harness::Codex.resolve_login(&inputs),
         Err(LoginError::Unsupported)
+    ));
+    let login = zaino_harness::ResolvedLogin {
+        binding: zaino_harness::LoginBinding::NativeHome,
+        secrets: &secrets,
+    };
+    assert!(matches!(
+        Harness::Codex.usage_source(&login),
+        UsageSource::Unsupported(UnsupportedReason::NoSource)
     ));
 }
 

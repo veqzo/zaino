@@ -13,11 +13,15 @@ pub enum BadBehavior {
     ExitsDuringLoad,
     SendsUpdateAfterTurnEnd,
     IgnoresStdinEof,
+    ModelSwitchInvalidatesOption,
+    RestoresSelectionsBeforePrompt,
+    CommandChangesMode,
+    ReportsDifferentSelection,
 }
 
 impl BadBehavior {
     /// Every bad behavior case in the table.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 14] = [
         Self::IgnoresCancel,
         Self::WaitsForPermissionAfterCancel,
         Self::SendsUnknownRequest,
@@ -28,6 +32,10 @@ impl BadBehavior {
         Self::ExitsDuringLoad,
         Self::SendsUpdateAfterTurnEnd,
         Self::IgnoresStdinEof,
+        Self::ModelSwitchInvalidatesOption,
+        Self::RestoresSelectionsBeforePrompt,
+        Self::CommandChangesMode,
+        Self::ReportsDifferentSelection,
     ];
 
     /// Stable scenario identifier shared by the fake ACP agent and the tests.
@@ -43,6 +51,10 @@ impl BadBehavior {
             Self::ExitsDuringLoad => "bad-exits-during-load",
             Self::SendsUpdateAfterTurnEnd => "bad-sends-update-after-turn-end",
             Self::IgnoresStdinEof => "bad-ignores-stdin-eof",
+            Self::ModelSwitchInvalidatesOption => "bad-model-switch-invalidates-option",
+            Self::RestoresSelectionsBeforePrompt => "bad-restores-selections-before-prompt",
+            Self::CommandChangesMode => "bad-command-changes-mode",
+            Self::ReportsDifferentSelection => "bad-reports-different-selection",
         }
     }
 

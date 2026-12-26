@@ -318,4 +318,57 @@ impl SettingsPage {
         cx.emit(SettingsEvent::ClientSettingsChanged);
         cx.notify();
     }
+
+    /// Adds a remote Daemon immediately without writing unsaved General drafts or losing `usage_pins`.
+    pub(crate) fn add_remote_daemon(
+        &mut self,
+        entry: crate::model::settings::RemoteDaemon,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if let Some(local) = self.local.clone() {
+            return local.update(cx, |page, cx| page.add_remote_daemon(entry, cx));
+        }
+        let mut settings = self.model.client_settings().clone();
+        if settings
+            .daemons
+            .iter()
+            .any(|existing| existing.destination == entry.destination)
+        {
+            return Err("Daemon is already added");
+        }
+        settings.daemons.push(entry.clone());
+        self.model.set_client_settings(settings);
+        self.model.clear_status();
+        self.persist_client_settings(cx);
+        cx.emit(SettingsEvent::DaemonAdded(entry));
+        cx.emit(SettingsEvent::ClientSettingsChanged);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Removes a remote Daemon immediately without writing unsaved General drafts or losing `usage_pins`.
+    pub(crate) fn remove_remote_daemon(
+        &mut self,
+        destination: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(local) = self.local.clone() {
+            return local.update(cx, |page, cx| page.remove_remote_daemon(destination, cx));
+        }
+        let mut settings = self.model.client_settings().clone();
+        let before = settings.daemons.len();
+        settings
+            .daemons
+            .retain(|existing| existing.destination != destination);
+        if settings.daemons.len() == before {
+            return false;
+        }
+        self.model.set_client_settings(settings);
+        self.model.clear_status();
+        self.persist_client_settings(cx);
+        cx.emit(SettingsEvent::DaemonRemoved(destination.to_owned()));
+        cx.emit(SettingsEvent::ClientSettingsChanged);
+        cx.notify();
+        true
+    }
 }

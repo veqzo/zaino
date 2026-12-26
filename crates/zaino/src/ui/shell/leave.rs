@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     theme::unit,
-    ui::components::{Button, button},
+    ui::components::{Button, Dialog, button},
 };
 type Continue = Box<dyn FnOnce(&mut gpui::App)>;
 #[derive(Default)]
@@ -9,6 +9,8 @@ pub(super) struct Leave {
     visible: bool,
     pending: Option<Continue>,
     saving: bool,
+    focus: Option<gpui::FocusHandle>,
+    focus_pending: bool,
 }
 impl ZainoShell {
     pub(super) fn render_settings(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
@@ -29,9 +31,19 @@ impl ZainoShell {
         if !self.settings_page.update(cx, |page, cx| page.dirty(cx)) {
             return false;
         }
+        if self.leave.focus.is_none() {
+            self.leave.focus = Some(cx.focus_handle().tab_stop(true));
+        }
         self.leave.pending = Some(Box::new(action));
+        self.leave.focus_pending = true;
         cx.notify();
         true
+    }
+    fn cancel_leave(&mut self, cx: &mut Context<Self>) {
+        self.leave.pending = None;
+        self.leave.saving = false;
+        self.leave.focus_pending = false;
+        cx.notify();
     }
     pub(super) fn guard_route(&mut self, cx: &mut Context<Self>) {
         let route = self.state.route;
@@ -68,83 +80,112 @@ impl ZainoShell {
             && !dirty
         {
             self.leave.visible = false;
+            self.leave.focus_pending = false;
             cx.defer(action);
         }
         cx.notify();
     }
     pub(super) fn leave_dialog(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
+    ) -> Option<Dialog> {
         self.leave.pending.as_ref()?;
+        let focus = self.leave.focus.clone()?;
+        if self.leave.focus_pending {
+            self.leave.focus_pending = false;
+            window.focus(&focus, cx);
+        }
         let enabled = !self.settings_page.update(cx, |page, cx| page.saving(cx));
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .occlude()
-                .bg(gpui::black().opacity(0.55))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .p(unit(20.))
-                        .rounded(unit(12.))
-                        .bg(colors::BG_SELECTED.to_hsla())
-                        .gap(unit(16.))
-                        .child("Save settings before leaving?")
-                        .child(
-                            div()
-                                .flex()
-                                .gap(unit(8.))
-                                .child(
-                                    button("settings-stay", Button::Bordered, true, window, cx)
-                                        .debug_selector(|| "settings-stay".into())
-                                        .on_click(cx.listener(|shell, _, _, cx| {
-                                            shell.leave.pending = None;
-                                            shell.leave.saving = false;
-                                            cx.notify();
-                                        }))
-                                        .child("Stay"),
-                                )
-                                .child(
-                                    button(
-                                        "settings-leave-discard",
-                                        Button::Bordered,
-                                        enabled,
-                                        window,
-                                        cx,
-                                    )
-                                    .debug_selector(|| "settings-leave-discard".into())
-                                    .on_click(cx.listener(|shell, _, _, cx| {
-                                        shell.settings_page.update(cx, SettingsPage::discard_all);
-                                        shell.leave.saving = true;
-                                        shell.finish_leave(cx);
-                                    }))
-                                    .child("Discard"),
-                                )
-                                .child(
-                                    button(
-                                        "settings-leave-save",
-                                        Button::Primary,
-                                        enabled,
-                                        window,
-                                        cx,
-                                    )
-                                    .debug_selector(|| "settings-leave-save".into())
-                                    .on_click(cx.listener(|shell, _, _, cx| {
-                                        shell.settings_page.update(cx, SettingsPage::save_all);
-                                        shell.leave.saving = true;
-                                        shell.finish_leave(cx);
-                                    }))
-                                    .child("Save settings"),
-                                ),
-                        ),
-                ),
-        )
+        let shell_for_scrim = cx.weak_entity();
+        let body = div()
+            .debug_selector(|| "settings-leave-dialog".into())
+            .flex()
+            .flex_col()
+            .gap(unit(16.))
+            .track_focus(&focus)
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_key_down(cx.listener(|shell, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key.as_str() == "escape" {
+                    shell.cancel_leave(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(unit(6.))
+                    .child(
+                        div()
+                            .text_size(unit(18.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(colors::TEXT.to_hsla())
+                            .child("Save settings before leaving?"),
+                    )
+                    .child(
+                        div()
+                            .text_size(unit(13.))
+                            .text_color(colors::TEXT_3.to_hsla())
+                            .child("You have unsaved changes. Save them before you leave Settings, or discard them."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(unit(8.))
+                    .child(
+                        button("settings-stay", Button::Quiet, true, window, cx)
+                            .debug_selector(|| "settings-stay".into())
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                shell.cancel_leave(cx);
+                            }))
+                            .child("Stay"),
+                    )
+                    .child(
+                        button(
+                            "settings-leave-discard",
+                            Button::Bordered,
+                            enabled,
+                            window,
+                            cx,
+                        )
+                        .debug_selector(|| "settings-leave-discard".into())
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            shell.settings_page.update(cx, SettingsPage::discard_all);
+                            shell.leave.saving = true;
+                            shell.finish_leave(cx);
+                        }))
+                        .child("Discard"),
+                    )
+                    .child(
+                        button(
+                            "settings-leave-save",
+                            Button::Primary,
+                            enabled,
+                            window,
+                            cx,
+                        )
+                        .debug_selector(|| "settings-leave-save".into())
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            shell.settings_page.update(cx, SettingsPage::save_all);
+                            shell.leave.saving = true;
+                            shell.finish_leave(cx);
+                        }))
+                        .child("Save settings"),
+                    ),
+            );
+        Some(Dialog {
+            id: "settings-leave-dialog",
+            width: 460.0,
+            body,
+            on_scrim: Some(Box::new(move |_, _, cx| {
+                drop(shell_for_scrim.update(cx, ZainoShell::cancel_leave));
+            })),
+        })
     }
 }

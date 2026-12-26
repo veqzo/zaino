@@ -326,6 +326,12 @@ impl ZainoShell {
                         shell.start_remotes(entries, cx);
                     }
                 }
+                SettingsEvent::DaemonAdded(entry) => {
+                    shell.add_remote(entry, cx);
+                }
+                SettingsEvent::DaemonRemoved(destination) => {
+                    shell.remove_remote(destination, cx);
+                }
                 SettingsEvent::RestartAccepted => {
                     if shell.connection.is_offline() {
                         shell.reconnect_after_restart(cx);

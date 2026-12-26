@@ -5,6 +5,82 @@ use super::{
     head_watcher, orchestration, publish_token, spawn_watcher,
 };
 
+async fn accept_connections(
+    listener: &TcpListener,
+    local_addr: SocketAddr,
+    state: &ServerState,
+    shutdown: &tokio_util::sync::CancellationToken,
+    conn_semaphore: &Arc<Semaphore>,
+    conn_tasks: &mut tokio::task::JoinSet<()>,
+    timeouts: (Duration, Duration),
+) {
+    let (ping_interval, read_timeout) = timeouts;
+    loop {
+        while let Some(res) = conn_tasks.try_join_next() {
+            if let Err(err) = res {
+                tracing::debug!(?err, "connection task ended with join error");
+            }
+        }
+
+        let permit = tokio::select! {
+            () = shutdown.cancelled() => break,
+            permit = conn_semaphore.clone().acquire_owned() => match permit {
+                Ok(p) => p,
+                Err(_) => break,
+            }
+        };
+
+        let Some((stream, _peer)) = accept_with_retry(listener, shutdown).await else {
+            drop(permit);
+            break;
+        };
+        let conn_state = ServerState {
+            completions: state.completions.connection(),
+            ..state.clone()
+        };
+        let conn_shutdown = shutdown.child_token();
+        conn_tasks.spawn(async move {
+            let _permit = permit;
+            handle_connection(
+                stream,
+                local_addr,
+                conn_state,
+                conn_shutdown,
+                ping_interval,
+                read_timeout,
+            )
+            .await;
+        });
+    }
+
+    // Wait for connection tasks, active ACP sessions, and watcher to finish cleanly.
+    while conn_tasks.join_next().await.is_some() {}
+}
+fn remove_token(
+    cleanup_path: std::path::PathBuf,
+    token_lock: std::fs::File,
+) -> Result<(), ServerError> {
+    let result = match std::fs::remove_file(&cleanup_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(ServerError::RemoveToken {
+            path: cleanup_path,
+            source,
+        }),
+    };
+    drop(token_lock);
+    result
+}
+
+async fn bind_listener(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), ServerError> {
+    let mcp = TcpListener::bind(addr)
+        .await
+        .map_err(|source| ServerError::Bind { addr, source })?;
+    let endpoint = mcp
+        .local_addr()
+        .map_err(|source| ServerError::Bind { addr, source })?;
+    Ok((mcp, endpoint))
+}
 pub(super) async fn start_with_github(
     config: ServeConfig,
     ping_interval: Duration,
@@ -15,24 +91,8 @@ pub(super) async fn start_with_github(
 ) -> Result<ServeHandle, ServerError> {
     let started = Instant::now();
     let container_paths = container_paths()?.map(Arc::new);
-    let listener = TcpListener::bind(config.bind_addr)
-        .await
-        .map_err(|source| ServerError::Bind {
-            addr: config.bind_addr,
-            source,
-        })?;
-    let local_addr = listener.local_addr().map_err(|source| ServerError::Bind {
-        addr: config.bind_addr,
-        source,
-    })?;
-
-    let addr = SocketAddr::from(([127, 0, 0, 1], 0));
-    let mcp = TcpListener::bind(addr)
-        .await
-        .map_err(|source| ServerError::Bind { addr, source })?;
-    let endpoint = mcp
-        .local_addr()
-        .map_err(|source| ServerError::Bind { addr, source })?;
+    let (listener, local_addr) = bind_listener(config.bind_addr).await?;
+    let (mcp, endpoint) = bind_listener(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
     let bind_done = started.elapsed();
     let (auth, token_lock) = publish_token(&config.paths).await?;
     let token_done = started.elapsed();
@@ -115,46 +175,16 @@ pub(super) async fn start_with_github(
         });
         let delivery = tokio::spawn(sessions.clone().forward_results());
         let mut conn_tasks = tokio::task::JoinSet::new();
-        loop {
-            while let Some(res) = conn_tasks.try_join_next() {
-                if let Err(err) = res {
-                    tracing::debug!(?err, "connection task ended with join error");
-                }
-            }
-
-            let permit = tokio::select! {
-                () = shutdown.cancelled() => break,
-                permit = conn_semaphore.clone().acquire_owned() => match permit {
-                    Ok(p) => p,
-                    Err(_) => break,
-                }
-            };
-
-            let Some((stream, _peer)) = accept_with_retry(&listener, &shutdown).await else {
-                drop(permit);
-                break;
-            };
-            let conn_state = ServerState {
-                completions: state.completions.connection(),
-                ..state.clone()
-            };
-            let conn_shutdown = shutdown.child_token();
-            conn_tasks.spawn(async move {
-                let _permit = permit;
-                handle_connection(
-                    stream,
-                    local_addr,
-                    conn_state,
-                    conn_shutdown,
-                    ping_interval,
-                    read_timeout,
-                )
-                .await;
-            });
-        }
-
-        // Wait for connection tasks, active ACP sessions, and watcher to finish cleanly.
-        while conn_tasks.join_next().await.is_some() {}
+        accept_connections(
+            &listener,
+            local_addr,
+            &state,
+            &shutdown,
+            &conn_semaphore,
+            &mut conn_tasks,
+            (ping_interval, read_timeout),
+        )
+        .await;
         workspace_jobs.shutdown().await;
         let agent_result = agent_server
             .await
@@ -172,20 +202,9 @@ pub(super) async fn start_with_github(
         if let Err(err) = watcher_task.await {
             tracing::debug!(?err, "watcher task ended with join error");
         }
-        tokio::task::spawn_blocking(move || {
-            let result = match std::fs::remove_file(&cleanup_path) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(source) => Err(ServerError::RemoveToken {
-                    path: cleanup_path,
-                    source,
-                }),
-            };
-            drop(token_lock);
-            result
-        })
-        .await
-        .map_err(ServerError::Task)??;
+        tokio::task::spawn_blocking(move || remove_token(cleanup_path, token_lock))
+            .await
+            .map_err(ServerError::Task)??;
         agent_result.map_err(ServerError::Task)
     });
     let tasks_done = started.elapsed();

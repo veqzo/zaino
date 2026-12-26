@@ -104,11 +104,11 @@ async fn spawn_watcher_with(
                     () = tokio::time::sleep(delay) => {}
                 }
                 match build_watcher(&create, &ev_tx, &overflowed, &paths).await {
+                    Ok(_) if shutdown.is_cancelled() => {
+                        tracing::info!("filesystem watcher retry stopped on shutdown");
+                        return;
+                    }
                     Ok((watcher, roots)) => {
-                        if shutdown.is_cancelled() {
-                            tracing::info!("filesystem watcher retry stopped on shutdown");
-                            return;
-                        }
                         watcher_slot = Some(watcher);
                         registered = roots;
                         tracing::info!("filesystem watcher recovered after retry");
@@ -506,6 +506,19 @@ mod tests {
         Ok(paths)
     }
 
+    async fn receive_refresh(
+        events: &mut tokio::sync::broadcast::Receiver<Outgoing>,
+    ) -> anyhow::Result<Outgoing> {
+        loop {
+            let notification = events
+                .recv()
+                .await
+                .map_err(|err| anyhow::anyhow!("notification channel closed: {err}"))?;
+            if is_full_refresh(&notification) {
+                return Ok(notification);
+            }
+        }
+    }
     fn is_full_refresh(notification: &Outgoing) -> bool {
         notification.method == NOTIFY_CONFIG_CHANGED
             && notification.params.as_ref().is_some_and(|params| {
@@ -559,18 +572,8 @@ mod tests {
         });
 
         let task = spawn_watcher_with(paths, notifier.clone(), shutdown.clone(), factory).await;
-        let refresh = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let notification = events
-                    .recv()
-                    .await
-                    .map_err(|err| anyhow::anyhow!("notification channel closed: {err}"))?;
-                if is_full_refresh(&notification) {
-                    break anyhow::Ok(notification);
-                }
-            }
-        })
-        .await??;
+        let refresh =
+            tokio::time::timeout(Duration::from_secs(5), receive_refresh(&mut events)).await??;
         assert!(is_full_refresh(&refresh));
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
 

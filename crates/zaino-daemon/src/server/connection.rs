@@ -6,15 +6,12 @@ use super::{
     TcpStream, VecDeque, WRITE_TIMEOUT, accept_hdr_async_with_config, broadcast, dispatch_request,
     handlers, validate_upgrade_request, ws_config,
 };
-
-pub(super) async fn handle_connection(
+async fn upgrade(
     stream: TcpStream,
     local_addr: SocketAddr,
-    state: ServerState,
-    shutdown: CancellationToken,
-    ping_interval: Duration,
-    read_timeout: Duration,
-) {
+    state: &ServerState,
+    shutdown: &CancellationToken,
+) -> Option<tokio_tungstenite::WebSocketStream<TcpStream>> {
     let ws_config = ws_config();
 
     let expected_port = local_addr.port();
@@ -36,18 +33,32 @@ pub(super) async fn handle_connection(
     );
 
     let ws_stream = tokio::select! {
-        () = shutdown.cancelled() => return,
+        () = shutdown.cancelled() => return None,
         res = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake_fut) => match res {
             Ok(Ok(ws)) => ws,
             Ok(Err(err)) => {
                 tracing::debug!(?err, "rejected WebSocket upgrade");
-                return;
+                return None;
             }
             Err(_elapsed) => {
                 tracing::debug!("WebSocket upgrade timed out");
-                return;
+                return None;
             }
         }
+    };
+    Some(ws_stream)
+}
+
+pub(super) async fn handle_connection(
+    stream: TcpStream,
+    local_addr: SocketAddr,
+    state: ServerState,
+    shutdown: CancellationToken,
+    ping_interval: Duration,
+    read_timeout: Duration,
+) {
+    let Some(ws_stream) = upgrade(stream, local_addr, &state, &shutdown).await else {
+        return;
     };
 
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
@@ -63,105 +74,143 @@ pub(super) async fn handle_connection(
     let mut heartbeat = tokio::time::interval_at(Instant::now() + ping_interval, ping_interval);
 
     loop {
-        tokio::select! {
+        let connected = tokio::select! {
             () = shutdown.cancelled() => break,
             () = &mut read_deadline => break,
             _ = heartbeat.tick() => {
-                if !send_message(&mut ws_tx, Message::Ping(Vec::new().into())).await {
-                    break;
-                }
+                send_message(&mut ws_tx, Message::Ping(Vec::new().into())).await
             }
             maybe_msg = ws_rx.next() => {
-                let Some(msg_res) = maybe_msg else { break };
-                let msg = match msg_res {
-                    Ok(m) => m,
-                    Err(err) => {
-                        tracing::debug!(?err, "WebSocket read error");
-                        break;
-                    }
-                };
-                read_deadline.as_mut().reset(Instant::now() + read_timeout);
-
-                match msg {
-                    Message::Text(text) => match requests.receive(text.as_ref()).await {
-                        Received::Started => {}
-                        Received::Answer(method, resp) => {
-                            if !send_response(&mut ws_tx, method.as_deref(), &resp).await {
-                                break;
-                            }
-                        }
-                        Received::Overload => {
-                            tracing::debug!("WebSocket request queue full");
-                            break;
-                        }
-                    },
-                    Message::Binary(_) => {
-                        let resp = JsonRpcResponse::err(
-                            None,
-                            JsonRpcError::invalid_request("binary WebSocket frames are not supported"),
-                        );
-                        if !send_response(&mut ws_tx, None, &resp).await {
-                            break;
-                        }
-                    }
-                    Message::Ping(payload) => {
-                        if !send_message(&mut ws_tx, Message::Pong(payload)).await {
-                            break;
-                        }
-                    }
-                    Message::Pong(_) | Message::Frame(_) => {}
-                    Message::Close(_) => break,
-                }
+                receive_frame(maybe_msg, read_deadline.as_mut(), read_timeout, &mut requests, &mut ws_tx).await
             }
             Some(finished) = requests.tasks.join_next_with_id(), if !requests.tasks.is_empty() => {
-                let Some((method, resp, stop)) = requests.finish(finished) else { break };
-                if let Some(resp) = resp {
-                    let sent = send_response(&mut ws_tx, method.as_deref(), &resp).await;
-                    // Flush the acknowledgment before cancellation closes this socket.
-                    if stop {
-                        state.shutdown.cancel();
-                    }
-                    if !sent {
-                        break;
-                    }
-                }
-                if !requests.holds_notifications()
-                    && !send_notifications(&mut ws_tx, &mut held, requests.client.as_ref()).await
-                {
-                    break;
-                }
+                finish_request(finished, &state, &mut requests, &mut ws_tx, &mut held).await
             }
             notif_res = notif_rx.recv() => {
-                match notif_res {
-                    Ok(notif) if requests.client.is_some() => {
-                        held.push_back(notif);
-                        if (held.len() >= MAX_HELD_NOTIFICATIONS
-                            || !requests.holds_notifications())
-                            && !send_notifications(&mut ws_tx, &mut held, requests.client.as_ref()).await
-                        {
-                            break;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(skipped, "notification receiver lagged");
-                        // The missed ones can have announced a list change.
-                        held.push_back(Outgoing::lists_changed());
-                        if !requests.holds_notifications()
-                            && !send_notifications(&mut ws_tx, &mut held, requests.client.as_ref()).await
-                        {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
+                forward_notification(notif_res, &requests, &mut ws_tx, &mut held).await
             }
+        };
+        if !connected {
+            break;
         }
     }
     requests.connection.cancel();
     close_socket(&mut ws_tx).await;
     // Keep the mutation guard until each worker has finished cleanup.
     while requests.tasks.join_next().await.is_some() {}
+}
+async fn receive_frame<S: Sink<Message> + Unpin>(
+    maybe_msg: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+    mut read_deadline: std::pin::Pin<&mut tokio::time::Sleep>,
+    read_timeout: Duration,
+    requests: &mut Requests,
+    socket: &mut S,
+) -> bool {
+    let Some(msg_res) = maybe_msg else {
+        return false;
+    };
+    let msg = match msg_res {
+        Ok(m) => m,
+        Err(err) => {
+            tracing::debug!(?err, "WebSocket read error");
+            return false;
+        }
+    };
+    read_deadline.as_mut().reset(Instant::now() + read_timeout);
+    handle_message(msg, requests, socket).await
+}
+
+async fn handle_message<S: Sink<Message> + Unpin>(
+    msg: Message,
+    requests: &mut Requests,
+    socket: &mut S,
+) -> bool {
+    match msg {
+        Message::Text(text) => match requests.receive(text.as_ref()).await {
+            Received::Started => {}
+            Received::Answer(method, resp) => {
+                if !send_response(socket, method.as_deref(), &resp).await {
+                    return false;
+                }
+            }
+            Received::Overload => {
+                tracing::debug!("WebSocket request queue full");
+                return false;
+            }
+        },
+        Message::Binary(_) => {
+            let resp = JsonRpcResponse::err(
+                None,
+                JsonRpcError::invalid_request("binary WebSocket frames are not supported"),
+            );
+            if !send_response(socket, None, &resp).await {
+                return false;
+            }
+        }
+        Message::Ping(payload) => {
+            if !send_message(socket, Message::Pong(payload)).await {
+                return false;
+            }
+        }
+        Message::Pong(_) | Message::Frame(_) => {}
+        Message::Close(_) => return false,
+    }
+    true
+}
+
+async fn forward_notification<S: Sink<Message> + Unpin>(
+    notif_res: Result<Outgoing, broadcast::error::RecvError>,
+    requests: &Requests,
+    socket: &mut S,
+    held: &mut VecDeque<Outgoing>,
+) -> bool {
+    match notif_res {
+        Ok(notif) if requests.client.is_some() => {
+            held.push_back(notif);
+            if (held.len() >= MAX_HELD_NOTIFICATIONS || !requests.holds_notifications())
+                && !send_notifications(socket, held, requests.client.as_ref()).await
+            {
+                return false;
+            }
+        }
+        Ok(_) => {}
+        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+            tracing::warn!(skipped, "notification receiver lagged");
+            // The missed ones can have announced a list change.
+            held.push_back(Outgoing::lists_changed());
+            if !requests.holds_notifications()
+                && !send_notifications(socket, held, requests.client.as_ref()).await
+            {
+                return false;
+            }
+        }
+        Err(broadcast::error::RecvError::Closed) => return false,
+    }
+    true
+}
+
+async fn finish_request<S: Sink<Message> + Unpin>(
+    finished: Result<(Id, Outcome), tokio::task::JoinError>,
+    state: &ServerState,
+    requests: &mut Requests,
+    socket: &mut S,
+    held: &mut VecDeque<Outgoing>,
+) -> bool {
+    let Some((method, resp, stop)) = requests.finish(finished) else {
+        return false;
+    };
+    if let Some(resp) = resp {
+        let sent = send_response(socket, method.as_deref(), &resp).await;
+        // Flush the acknowledgment before cancellation closes this socket.
+        if stop {
+            state.shutdown.cancel();
+        }
+        if !sent {
+            return false;
+        }
+    }
+    requests.holds_notifications()
+        || send_notifications(socket, held, requests.client.as_ref()).await
 }
 
 /// Returns `false` when the socket is gone.

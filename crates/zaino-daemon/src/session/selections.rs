@@ -3,7 +3,32 @@ use super::acp::SelectionKind;
 use super::{SessionError, SessionManager, SessionRecord, record_and_emit};
 use crate::notify::Notifier;
 use serde_json::Value;
+use zaino_harness::Harness;
 use zaino_protocol::{SessionDto, SessionEventKind, SessionSelection};
+
+pub(super) fn normalize_mode_selection(harness: Option<Harness>, selection: &mut SessionSelection) {
+    let Some(harness) = harness else {
+        return;
+    };
+    for option in &mut selection.available {
+        let label = harness.mode_label(&option.id, &option.name).to_owned();
+        option.name = label;
+    }
+    if let Some(current_name) = &mut selection.current_name {
+        *current_name = harness
+            .mode_label(&selection.current_id, current_name)
+            .to_owned();
+    } else if harness.is_asking_mode(&selection.current_id) {
+        selection.current_name = Some(zaino_harness::ASKING_MODE_LABEL.to_owned());
+    }
+}
+
+pub(super) fn apply_mode_labels(record: &mut SessionRecord) {
+    let harness = record.harness;
+    if let Some(mode) = record.dto.mode.as_mut() {
+        normalize_mode_selection(harness, mode);
+    }
+}
 
 // Retain the last known ID when a live connection stops advertising a choice.
 pub(super) fn apply_advertisement(record: &mut SessionRecord, result: &Value) -> bool {
@@ -11,7 +36,7 @@ pub(super) fn apply_advertisement(record: &mut SessionRecord, result: &Value) ->
     record.config_options.clear();
     for kind in SelectionKind::ALL {
         bump_selection_report(record, kind);
-        let advertised = if result["configOptions"].is_array() {
+        let mut advertised = if result["configOptions"].is_array() {
             kind.config_option(&result["configOptions"])
                 .map(|(id, selection)| {
                     record.config_options.insert(kind, id);
@@ -20,6 +45,11 @@ pub(super) fn apply_advertisement(record: &mut SessionRecord, result: &Value) ->
         } else {
             kind.advertised(result)
         };
+        if kind == SelectionKind::Mode
+            && let Some(advertised) = advertised.as_mut()
+        {
+            normalize_mode_selection(record.harness, advertised);
+        }
         let current = selection_mut(&mut record.dto, kind);
         if let Some(advertised) = advertised {
             changed |= current.as_ref() != Some(&advertised);
@@ -57,6 +87,7 @@ pub(super) fn update_selection(
     id: &str,
 ) {
     bump_selection_report(record, kind);
+    let harness = record.harness;
     let selection = selection_mut(&mut record.dto, kind);
     if selection
         .as_ref()
@@ -71,12 +102,19 @@ pub(super) fn update_selection(
             .iter()
             .find(|option| option.id == id)
             .map(|option| option.name.clone());
+        if kind == SelectionKind::Mode {
+            normalize_mode_selection(harness, selection);
+        }
     } else {
-        *selection = Some(SessionSelection {
+        let mut created = SessionSelection {
             current_id: id.to_owned(),
             current_name: None,
             available: Vec::new(),
-        });
+        };
+        if kind == SelectionKind::Mode {
+            normalize_mode_selection(harness, &mut created);
+        }
+        *selection = Some(created);
     }
     emit_selections(record, notifications);
 }

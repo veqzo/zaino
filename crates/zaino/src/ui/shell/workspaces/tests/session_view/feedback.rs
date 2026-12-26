@@ -1,6 +1,6 @@
 //! Toasts, the usage notice, the offline bar and overlay scrollbars (#252).
 use super::*;
-use crate::daemon_client::DaemonClientError;
+use crate::daemon_client::{DaemonClientError, DaemonNotification};
 use crate::model::ConnectionState;
 
 /// Settles motion without the Reduce motion setting.
@@ -183,7 +183,7 @@ async fn settings_scrollbar_stays_clear_of_cards_at_each_supported_width(app: &m
 }
 
 #[gpui::test]
-async fn scrollbar_covers_the_virtualized_timeline(app: &mut TestAppContext) {
+async fn timeline_scrollbar_stays_in_the_right_gutter(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     for seq in 1..=200 {
         fixture.client.record_session_event(SessionEventEnvelope {
@@ -200,5 +200,47 @@ async fn scrollbar_covers_the_virtualized_timeline(app: &mut TestAppContext) {
     fixture.freeze_motion();
     let thumb = fixture.wait("scrollbar-session-timeline");
     let timeline = fixture.wait("session-timeline");
-    assert!(thumb.bottom() <= timeline.bottom() && thumb.right() == timeline.right() - px(2.0));
+    let column = fixture.wait("session-column");
+    assert!(thumb.bottom() <= timeline.bottom());
+    assert!(
+        thumb.left() >= timeline.right(),
+        "scrollbar covers the timeline: thumb {thumb:?}, timeline {timeline:?}"
+    );
+    assert!(
+        thumb.right() <= column.right(),
+        "scrollbar leaves the column: thumb {thumb:?}, column {column:?}"
+    );
+}
+
+#[gpui::test]
+async fn offline_session_keeps_composer_at_bottom_with_one_reconnect_line(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture
+        .client
+        .emit_notification(DaemonNotification::ConnectionClosed {
+            reason: "connection closed".into(),
+        });
+    let notice = fixture.wait("session-offline-notice");
+    let reason = fixture.wait("session-offline-reason");
+    let composer = fixture.wait("session-composer-box");
+    let main = fixture.wait("main-panel");
+    assert!(fixture.view.drawn_bounds("session-meta").is_none());
+    assert_eq!(reason.left(), composer.left());
+    assert!(notice.bottom() <= composer.top());
+    assert!(composer.bottom() <= main.bottom());
+    assert!(
+        main.bottom() - composer.bottom() <= px(30.0),
+        "composer left the bottom of the page: {composer:?} in {main:?}"
+    );
+    assert!(fixture.view.drawn_bounds("offline-bar").is_none());
+    assert!(fixture.view.drawn_bounds("offline-retry-btn").is_none());
+    assert!(fixture.view.drawn_bounds("Daemon offline").is_none());
+    assert!(fixture.wait("offline-reconnect-btn").size.width > px(0.0));
+    assert!(fixture.view.drawn_bounds("session-cancel").is_none());
+    assert!(fixture.view.drawn_bounds("session-send").is_none());
+    assert!(fixture.view.drawn_bounds("session-progress-pill").is_none());
 }

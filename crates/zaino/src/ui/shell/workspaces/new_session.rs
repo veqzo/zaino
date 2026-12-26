@@ -131,7 +131,7 @@ fn roles(lineup: &LineupDto) -> Vec<&str> {
     roles
 }
 
-fn role_icon(role: &str) -> crate::assets::IconName {
+pub(super) fn role_icon(role: &str) -> crate::assets::IconName {
     use crate::assets::IconName;
     match role.to_ascii_lowercase().as_str() {
         "planner" => IconName::Planner,

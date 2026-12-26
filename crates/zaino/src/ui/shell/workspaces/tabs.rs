@@ -250,6 +250,7 @@ impl ZainoShell {
     pub(super) fn render_selection_control(
         &self,
         session_id: &str,
+        harness: Option<HarnessKind>,
         control: SelectionControl,
         selection: &SessionSelection,
         window: &mut Window,
@@ -258,7 +259,7 @@ impl ZainoShell {
         let menu = (session_id.to_owned(), control);
         let open = self.workspace_shell.selection_menu.as_ref() == Some(&menu);
         let label = control.label();
-        let trigger = self.selection_trigger(session_id, control, selection, window, cx);
+        let trigger = self.selection_trigger(session_id, harness, control, selection, window, cx);
         let option_ids: Vec<String> = selection
             .available
             .iter()
@@ -403,6 +404,7 @@ impl ZainoShell {
     fn selection_trigger(
         &self,
         session_id: &str,
+        harness: Option<HarnessKind>,
         control: SelectionControl,
         selection: &SessionSelection,
         window: &mut Window,
@@ -413,17 +415,32 @@ impl ZainoShell {
         let label = control.label();
         let current = Self::selection_display_name(selection);
         let current_selector = format!("session-current-{label}-{}", selection.current_id);
-        shared_button(label, Button::Quiet, true, window, cx)
+        let current_label_selector = format!("session-current-label-{current}");
+        let mut button = shared_button(label, Button::Quiet, true, window, cx)
             .debug_selector(move || format!("session-select-{label}"))
             .h(unit(28.0))
             .px(unit(11.0))
             .rounded_full()
-            .gap(unit(4.0))
+            .gap(unit(5.0));
+        if control == SelectionControl::Model
+            && let Some(harness) = harness
+        {
+            let look = crate::harness_look::harness_look(harness);
+            button =
+                button.child(div().debug_selector(|| "session-model-icon".into()).child(
+                    crate::ui::components::icon(look.icon, colors::TEXT_2).size(unit(12.0)),
+                ));
+        }
+        button
             .child(
                 div()
                     .id("current-choice")
                     .debug_selector(move || current_selector)
-                    .child(format!("{current} ▾")),
+                    .child(
+                        div()
+                            .debug_selector(move || current_label_selector.clone())
+                            .child(format!("{current} ▾")),
+                    ),
             )
             .on_click(cx.listener(move |shell, _, _, cx| {
                 shell.workspace_shell.selection_menu = (!open).then(|| menu.clone());

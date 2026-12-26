@@ -492,12 +492,28 @@ fn model_mode_event() -> SessionEventKind {
             })
             .collect(),
     };
+    let modes = [
+        ("default", "Ask first"),
+        ("plan", "Plan"),
+        ("acceptEdits", "Accept edits"),
+    ];
     SessionEventKind::ModelModeChanged {
         model: Some(selection(
             "Sonnet 4.5",
             &["Opus 4.1", "Sonnet 4.5", "Codex 5.2", "agy-pro-2"],
         )),
-        mode: Some(selection("Default", &["Default", "Plan", "Accept edits"])),
+        mode: Some(SessionSelection {
+            current_id: "default".into(),
+            current_name: Some("Ask first".into()),
+            available: modes
+                .iter()
+                .map(|(id, name)| SessionSelectionOption {
+                    id: (*id).into(),
+                    name: (*name).into(),
+                    description: None,
+                })
+                .collect(),
+        }),
     }
 }
 

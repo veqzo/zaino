@@ -66,7 +66,11 @@ impl ZainoShell {
     /// The Daemon list above an offline page, inset so it follows the rounded main panel.
     pub(super) fn offline_bar(&mut self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         // The draw of the shell reads each connection, so a change also draws the new height.
-        let height = connections_of(self, cx)?.read(cx).bar_height_design(cx);
+        let connections = connections_of(self, cx)?;
+        let height = connections.read(cx).bar_height_design(cx);
+        if connections.read(cx).rows.len() <= 1 {
+            return None;
+        }
         Some(
             div().w_full().flex_none().h(unit(height)).child(
                 self.offline_bar_view

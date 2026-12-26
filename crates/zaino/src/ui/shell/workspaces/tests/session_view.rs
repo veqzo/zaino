@@ -4057,7 +4057,8 @@ async fn archiving_closes_the_session_tab_and_preserves_history(app: &mut TestAp
     });
     fixture.open_session();
     fixture.wait("session-user-1");
-    fixture.click("session-archive");
+    open_session_context_menu(&mut fixture);
+    fixture.click("context-menu-archive");
     fixture.wait("workspace-no-tabs");
     assert!(fixture.view.drawn_bounds("tab-label-0").is_none());
     let history = fixture
@@ -4350,19 +4351,18 @@ async fn session_view_column_and_user_message_follow_design(app: &mut TestAppCon
     fixture.open_session();
     let user = fixture.wait("session-user-1");
     let reply = fixture.wait("session-agent-2");
-    let meta = fixture.wait("session-meta");
     let column = fixture.wait("session-column");
+    assert!(fixture.view.drawn_bounds("session-meta").is_none());
     assert_eq!(column.size.width, px(660.0));
-    assert_eq!(meta.size.width, px(660.0));
     assert_eq!(
-        meta.right() - user.right(),
+        column.right() - user.right(),
         px(20.0),
         "column has 20px horizontal padding"
     );
     assert_eq!(
-        user.top() - meta.bottom(),
+        user.top() - column.top(),
         px(14.0),
-        "14px gap after the meta line"
+        "14px gap above the first message"
     );
     assert_eq!(
         reply.top() - user.bottom(),
@@ -4393,10 +4393,144 @@ async fn session_view_measurements_scale_with_rem(app: &mut TestAppContext) {
     });
     fixture.view.run_until_parked_with_frame();
     let user = fixture.wait("session-user-1");
-    let meta = fixture.wait("session-meta");
     let column = fixture.wait("session-column");
     assert_eq!(column.size.width, px(990.0));
-    assert_eq!(meta.right() - user.right(), px(30.0));
+    assert_eq!(column.right() - user.right(), px(30.0));
+}
+
+#[gpui::test]
+async fn messages_and_composer_share_edges_at_supported_widths(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 1,
+        timestamp_ms: 0,
+        event: SessionEventKind::PromptSubmitted {
+            text: "First message".into(),
+            prompt_id: None,
+        },
+    });
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 2,
+        timestamp_ms: 0,
+        event: SessionEventKind::AgentMessageChunk {
+            text: "Reply".into(),
+        },
+    });
+    fixture.open_session();
+    fixture.wait("session-agent-2");
+    for (width, height) in [(1024.0, 700.0), (1280.0, 800.0), (1920.0, 1080.0)] {
+        fixture
+            .view
+            .simulate_resize(gpui::size(px(width), px(height)));
+        fixture.view.run_until_parked_with_frame();
+        let reply = fixture.wait("session-agent-2");
+        let composer = fixture.wait("session-composer-box");
+        assert_eq!(
+            composer.left(),
+            reply.left(),
+            "left edges differ at {width}x{height}"
+        );
+        assert_eq!(
+            composer.right(),
+            reply.right(),
+            "right edges differ at {width}x{height}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn composer_model_shows_harness_icon_and_mode_shows_ask_first(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    let mode = zaino_protocol::SessionSelection {
+        current_id: "default".into(),
+        current_name: Some("Ask first".into()),
+        available: vec![
+            zaino_protocol::SessionSelectionOption {
+                id: "default".into(),
+                name: "Ask first".into(),
+                description: None,
+            },
+            zaino_protocol::SessionSelectionOption {
+                id: "plan".into(),
+                name: "Plan".into(),
+                description: None,
+            },
+        ],
+    };
+    set_live_selections(
+        &fixture,
+        live_selection("balanced", &[("fast", "Fast"), ("balanced", "Balanced")]),
+        mode,
+    );
+    fixture.wait("session-current-Mode-default");
+    fixture.wait("session-current-label-Ask first");
+    assert!(fixture.wait("session-model-icon").size.width > px(0.0));
+    assert!(fixture.wait("session-role-icon").size.width > px(0.0));
+    fixture.click("session-select-Mode");
+    fixture.click("session-option-Mode-plan");
+    fixture.wait("session-current-Mode-plan");
+    fixture.click("session-select-Mode");
+    fixture.click("session-option-Mode-default");
+    fixture.wait("session-current-Mode-default");
+    let current = fixture
+        .client
+        .session_get(SessionGetParams {
+            session_id: fixture.session_id,
+        })
+        .await
+        .unwrap()
+        .session;
+    assert_eq!(current.mode.unwrap().current_id, "default");
+}
+
+#[gpui::test]
+async fn composer_role_button_shows_the_role_icon_and_a_capitalized_name(app: &mut TestAppContext) {
+    let runtime = Arc::new(Builder::new_current_thread().enable_all().build().unwrap());
+    let client = Arc::new(MockDaemonClient::new());
+    let workspace = client
+        .workspace_add(WorkspaceAddParams {
+            path: "/work/project".into(),
+            confirmed_common_dir: None,
+        })
+        .await
+        .unwrap()
+        .workspace;
+    let session = client
+        .session_create(SessionCreateParams {
+            workspace_id: workspace.id,
+            title: Some("Review changes".into()),
+            harness: HarnessKind::DEFAULT.as_str().into(),
+            role: Some("implementer".into()),
+            model: None,
+        })
+        .await
+        .unwrap()
+        .session;
+    let init = client.initialize().await.unwrap();
+    let (root_shell, mut view) = app.add_window_view(|_, cx| {
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        ZainoShell::new_with_client(runtime.clone(), fonts, client.clone(), init, cx)
+    });
+    let view = &mut view;
+    let mut fixture = Fixture {
+        runtime,
+        client,
+        root_shell,
+        view: view.clone(),
+        session_id: session.id,
+    };
+    fixture.open_session();
+    let role = fixture.wait("session-role");
+    assert_eq!(role.size.height, px(28.0));
+    assert!(fixture.wait("session-role-icon").size.width > px(0.0));
+    fixture.wait("session-role-label-Implementer");
 }
 
 #[gpui::test]

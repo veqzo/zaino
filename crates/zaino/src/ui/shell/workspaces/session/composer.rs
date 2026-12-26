@@ -157,7 +157,7 @@ impl ZainoShell {
         crate::ui::count_render!(crate::ui::redraw_budget::View::Composer);
         let dock = div()
             .w_full()
-            .max_w(unit(620.0))
+            .max_w(unit(660.0))
             .px(unit(20.0))
             .pb(unit(14.0));
         if session.read_only || session.archived {
@@ -210,9 +210,8 @@ impl ZainoShell {
                 drop(submit_shell.update(cx, |shell, cx| shell.send_prompt(&submit_id, cx)));
             },
         );
-        if self.client.is_none() {
+        if !self.connection.is_connected() {
             return dock
-                .child(context_row)
                 .children(self.completion_menu(session, draft, window, cx))
                 .child(composer_surface(window).child(field));
         }
@@ -411,7 +410,7 @@ impl ZainoShell {
             let Some(session) = self.workspace_shell.model.session(id) else {
                 return;
             };
-            let harness_commands = if self.client.is_some() {
+            let harness_commands = if self.connection.is_connected() {
                 self.workspace_shell
                     .sessions
                     .timelines
@@ -496,7 +495,7 @@ impl ZainoShell {
             return None;
         }
         let is_path_menu = matches!(draft.suggestions.first(), Some(CompletionItem::Path(_)));
-        if is_path_menu && self.client.is_none() {
+        if is_path_menu && !self.connection.is_connected() {
             return None;
         }
         let dismiss_id = session.id.clone();

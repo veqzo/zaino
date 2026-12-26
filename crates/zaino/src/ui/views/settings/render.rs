@@ -65,6 +65,9 @@ impl Render for SettingsPage {
         )
         .in_right_gutter();
 
+        let dirty = self.dirty(cx);
+        let save_bar_shows_local_error =
+            dirty && self.model.daemon_fields_dirty() && self.model.error().is_some();
         let mut page = div()
             .w_full()
             .max_w(unit(810.))
@@ -100,9 +103,7 @@ impl Render for SettingsPage {
                             .child(content),
                     ),
             )
-            .when(self.dirty(cx), |page| {
-                page.child(self.render_save_bar(window, cx))
-            });
+            .when(dirty, |page| page.child(self.render_save_bar(window, cx)));
 
         if let Some(notice) = self.model.notice() {
             let selector = format!("settings-notice-{notice}");
@@ -113,7 +114,7 @@ impl Render for SettingsPage {
                     .child(notice.to_owned()),
             );
         }
-        if let Some(error) = self.model.error() {
+        if !save_bar_shows_local_error && let Some(error) = self.model.error() {
             let selector = format!("settings-error-{error}");
             page = page.child(
                 div()
@@ -126,11 +127,14 @@ impl Render for SettingsPage {
 
         div()
             .debug_selector(|| "settings-panel".into())
+            .relative()
             .size_full()
             .p(unit(24.))
             .flex()
             .justify_center()
             .child(page)
+            .children(self.render_add_daemon_dialog(window, cx))
+            .children(self.render_remove_daemon_dialog(window, cx))
     }
 }
 
@@ -153,7 +157,7 @@ impl SettingsPage {
                 .children(self.render_worktree_cards(window, cx))
                 .children(self.render_script_card(window, cx)),
             Section::Approvals => cards.child(self.render_scripts(window, cx)),
-            Section::Daemons => cards.children(self.daemon_rows(cx)),
+            Section::Daemons => cards.child(self.render_daemons_section(window, cx)),
             Section::Daemon(index) => {
                 let target = self.page_at(index, cx);
                 let detail = if target == cx.entity() {
@@ -163,12 +167,16 @@ impl SettingsPage {
                 };
                 cards
                     .child(
-                        button("settings-back", Button::Bordered, true, window, cx)
-                            .on_click(cx.listener(|page, _, _, cx| {
-                                page.section = Section::Daemons;
-                                cx.notify();
-                            }))
-                            .child("‹ Daemons"),
+                        div().flex().child(
+                            button("settings-back", Button::Quiet, true, window, cx)
+                                .debug_selector(|| "settings-back".into())
+                                .px(unit(0.))
+                                .on_click(cx.listener(|page, _, _, cx| {
+                                    page.section = Section::Daemons;
+                                    cx.notify();
+                                }))
+                                .child("‹ Daemons"),
+                        ),
                     )
                     .child(detail)
             }

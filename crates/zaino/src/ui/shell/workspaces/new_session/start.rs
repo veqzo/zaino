@@ -182,21 +182,7 @@ impl ZainoShell {
                     .gap(unit(6.))
                     .child(attach)
                     .child(control)
-                    .child(
-                        div()
-                            .debug_selector(|| "new-policy".into())
-                            .px(unit(6.))
-                            .text_size(unit(12.))
-                            .text_color(colors::TEXT_MUTED.to_hsla())
-                            .child(
-                                div()
-                                    .debug_selector({
-                                        let selector = format!("new-policy-{policy}");
-                                        move || selector.clone()
-                                    })
-                                    .child(policy),
-                            ),
-                    )
+                    .child(Self::policy_button(&policy, cx))
                     .child(div().flex_1())
                     .child(start),
             )

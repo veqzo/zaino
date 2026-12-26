@@ -14,8 +14,7 @@ pub(crate) fn harness_look(kind: HarnessKind) -> HarnessLook {
     let (usage_tint, segment_width) = match kind {
         HarnessKind::Claude => (colors::USAGE_BAR_LIGHT, 104.0),
         HarnessKind::Agy => (color, 68.0),
-        HarnessKind::Codex => (color, 84.0),
-        HarnessKind::OpenCode => (color, 84.0),
+        HarnessKind::Codex | HarnessKind::OpenCode => (color, 84.0),
     };
     HarnessLook {
         icon: IconName::Harness(kind),

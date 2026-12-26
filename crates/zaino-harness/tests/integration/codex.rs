@@ -92,6 +92,7 @@ fn codex_plan_session_isolates_skills_mcp_secrets_and_matches_on_resume()
         &codex_home.join("rules/zaino.rules"),
         "prefix_rule(pattern=[\"git\", \"status\"], decision=\"allow\")\n",
     )?;
+    write_file(&codex_home.join("hooks.json"), "{\"hooks\":{}}\n")?;
     write_file(
         &codex_home.join("config.toml"),
         "[mcp_servers.foreign_mcp]\ncommand = \"echo\"\nargs = [\"off\"]\n\n[mcp_servers.orchestration]\ncommand = \"echo\"\nargs = [\"user\"]\n",
@@ -166,10 +167,23 @@ fn codex_plan_session_isolates_skills_mcp_secrets_and_matches_on_resume()
             root: &session_dir,
             role: Some("reviewer"),
             generate: Some(&ctx),
-            allow: &|_| false,
+            allow: &|_| true,
         },
         &login,
     )?;
+    let refused_resume = Harness::Codex.plan_session(
+        &zaino_harness::SessionInputs {
+            root: &session_dir,
+            role: Some("reviewer"),
+            generate: Some(&ctx),
+            allow: &|_| false,
+        },
+        &login,
+    );
+    assert!(matches!(
+        refused_resume,
+        Err(zaino_harness::SessionConfigError::Unapproved(_))
+    ));
     let no_ctx_plan = Harness::Codex.plan_session(
         &zaino_harness::SessionInputs {
             root: &session_dir,
@@ -236,7 +250,10 @@ fn codex_plan_session_isolates_skills_mcp_secrets_and_matches_on_resume()
         .collect();
     assert!(disabled_skills.contains(&home_foreign_skill.to_str().unwrap()));
     assert!(disabled_skills.contains(&codex_foreign_skill.to_str().unwrap()));
-    assert!(!disabled_skills.contains(&home_role_skill.to_str().unwrap()));
+    assert!(
+        disabled_skills.contains(&home_role_skill.to_str().unwrap()),
+        "every Skill under ~/.agents/skills must be disabled because Zaino never writes there"
+    );
 
     let no_ctx_config: Value = serde_json::from_str(
         no_ctx_plan
@@ -275,6 +292,7 @@ fn codex_plan_session_isolates_skills_mcp_secrets_and_matches_on_resume()
     assert!(always_names.contains(&"AGENTS.override.md"));
     assert!(!always_names.contains(&"AGENTS.md"));
     assert!(always_names.contains(&"rules/zaino.rules"));
+    assert!(always_names.contains(&"hooks.json"));
     assert!(always_names.contains(&"config.toml"));
 
     assert!(Harness::Codex.limit_signal(-32003, &json!({})).is_some());
@@ -283,6 +301,281 @@ fn codex_plan_session_isolates_skills_mcp_secrets_and_matches_on_resume()
         Harness::Codex
             .auth_error_message(-32000, "Authentication required")
             .is_some()
+    );
+    Ok(())
+}
+
+#[test]
+fn codex_session_errors_on_missing_secret_unsupported_transport_and_broken_config()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let codex_home = home.join(".codex");
+    let session_dir = tmp.path().join("session");
+    let store_dir = tmp.path().join("store");
+    let machine = MachineName::new("test-machine")?;
+    let native_paths = NativeOverridePaths::new(home.join(".claude"), home.join(".claude.json"));
+    let secrets = SecretMap::new();
+
+    // 1. Broken config.toml
+    write_file(&codex_home.join("config.toml"), "not = [valid toml")?;
+    write_file(
+        &store_dir.join("roles/reviewer.toml"),
+        "name = \"Reviewer\"\n",
+    )?;
+    let store_root = Harness::store_root(store_dir.clone());
+    let store = load_store(&store_root)?;
+    let role = store
+        .structured
+        .resolve_role("reviewer")
+        .ok_or("missing role")?;
+    let ctx = GenerationContext {
+        store: &store,
+        store_root: &store_root,
+        hook_script_dir: None,
+        machine: &machine,
+        role: Some(role),
+        home_dir: &home,
+        native_paths: &native_paths,
+        secrets: &secrets,
+        platform: TargetPlatform::Unix,
+    };
+    let login = Harness::Codex.resolve_login(&LoginInputs {
+        home: &home,
+        root: &session_dir,
+        secrets: &secrets,
+        mode: LoginMode::Shared,
+    })?;
+    let err = Harness::Codex
+        .plan_session(
+            &zaino_harness::SessionInputs {
+                root: &session_dir,
+                role: Some("reviewer"),
+                generate: Some(&ctx),
+                allow: &|_| true,
+            },
+            &login,
+        )
+        .err()
+        .ok_or("broken config.toml must fail")?;
+    assert!(
+        err.to_string().contains("config.toml"),
+        "error should name config.toml: {err}"
+    );
+
+    // 2. Missing secret in Role MCP server
+    write_file(&codex_home.join("config.toml"), "")?;
+    write_file(
+        &store_dir.join("mcp/needs-secret.toml"),
+        "roles = [\"reviewer\"]\ntransport = \"http\"\nurl = \"http://127.0.0.1:9999/mcp\"\nheaders = { Authorization = \"Bearer ${MISSING_CODEX_KEY}\" }\n",
+    )?;
+    let store = load_store(&store_root)?;
+    let role = store
+        .structured
+        .resolve_role("reviewer")
+        .ok_or("missing role")?;
+    let ctx = GenerationContext {
+        store: &store,
+        store_root: &store_root,
+        hook_script_dir: None,
+        machine: &machine,
+        role: Some(role),
+        home_dir: &home,
+        native_paths: &native_paths,
+        secrets: &secrets,
+        platform: TargetPlatform::Unix,
+    };
+    let err = Harness::Codex
+        .plan_session(
+            &zaino_harness::SessionInputs {
+                root: &session_dir,
+                role: Some("reviewer"),
+                generate: Some(&ctx),
+                allow: &|_| true,
+            },
+            &login,
+        )
+        .err()
+        .ok_or("missing MCP secret must fail")?;
+    assert!(
+        err.to_string().contains("MISSING_CODEX_KEY"),
+        "error should name missing secret: {err}"
+    );
+
+    // 3. Unsupported SSE transport in Role MCP server
+    fs::remove_file(store_dir.join("mcp/needs-secret.toml"))?;
+    write_file(
+        &store_dir.join("mcp/sse-only.toml"),
+        "roles = [\"reviewer\"]\ntransport = \"sse\"\nurl = \"http://127.0.0.1:9999/sse\"\n",
+    )?;
+    let store = load_store(&store_root)?;
+    let role = store
+        .structured
+        .resolve_role("reviewer")
+        .ok_or("missing role")?;
+    let ctx = GenerationContext {
+        store: &store,
+        store_root: &store_root,
+        hook_script_dir: None,
+        machine: &machine,
+        role: Some(role),
+        home_dir: &home,
+        native_paths: &native_paths,
+        secrets: &secrets,
+        platform: TargetPlatform::Unix,
+    };
+    let err = Harness::Codex
+        .plan_session(
+            &zaino_harness::SessionInputs {
+                root: &session_dir,
+                role: Some("reviewer"),
+                generate: Some(&ctx),
+                allow: &|_| true,
+            },
+            &login,
+        )
+        .err()
+        .ok_or("unsupported SSE MCP must fail")?;
+    assert!(
+        err.to_string().contains("sse-only")
+            || err.to_string().to_ascii_lowercase().contains("sse"),
+        "error should name unsupported SSE server: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn codex_skill_scan_follows_symlinks_nested_dirs_and_keeps_system_skills()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let codex_home = home.join(".codex");
+    let session_dir = tmp.path().join("session");
+    let external = tmp.path().join("external-skill");
+    let nested = codex_home.join("skills/group/sub/nested-skill/SKILL.md");
+    let system = codex_home.join("skills/.system/bundled-skill/SKILL.md");
+    let symlink_dir = home.join(".agents/skills/linked-skill");
+    let external_skill_md = external.join("SKILL.md");
+
+    write_file(&nested, "---\nname: nested-skill\n---\n")?;
+    write_file(&system, "---\nname: bundled-skill\n---\n")?;
+    write_file(&external_skill_md, "---\nname: linked-skill\n---\n")?;
+    if let Some(parent) = symlink_dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&external, &symlink_dir)?;
+
+    let secrets = SecretMap::new();
+    let login = Harness::Codex.resolve_login(&LoginInputs {
+        home: &home,
+        root: &session_dir,
+        secrets: &secrets,
+        mode: LoginMode::Shared,
+    })?;
+    let plan = Harness::Codex.plan_session(
+        &zaino_harness::SessionInputs {
+            root: &session_dir,
+            role: None,
+            generate: None,
+            allow: &|_| true,
+        },
+        &login,
+    )?;
+    let cfg: Value =
+        serde_json::from_str(plan.launch.env.get("CODEX_CONFIG").expect("CODEX_CONFIG"))?;
+    let disabled: Vec<&str> = cfg["skills"]["config"]
+        .as_array()
+        .expect("skills.config")
+        .iter()
+        .filter(|entry| entry["enabled"] == false)
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+
+    assert!(
+        disabled.contains(&nested.to_str().unwrap()),
+        "nested skill must be disabled: {disabled:?}"
+    );
+    #[cfg(unix)]
+    assert!(
+        disabled.contains(&symlink_dir.join("SKILL.md").to_str().unwrap()),
+        "symlinked skill dir must be disabled: {disabled:?}"
+    );
+    assert!(
+        !disabled.contains(&system.to_str().unwrap()),
+        "bundled .system skill must stay enabled: {disabled:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn codex_unavailable_role_parts_report_role_skills_and_hooks()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let session_dir = tmp.path().join("session");
+    let store_dir = tmp.path().join("store");
+    let machine = MachineName::new("test-machine")?;
+    let native_paths = NativeOverridePaths::new(home.join(".claude"), home.join(".claude.json"));
+    let secrets = SecretMap::new();
+
+    write_file(
+        &store_dir.join("roles/reviewer.toml"),
+        "name = \"Reviewer\"\n",
+    )?;
+    write_file(
+        &store_dir.join("skills/role-only-skill/SKILL.md"),
+        "---\nname: role-only-skill\nroles:\n  - reviewer\n---\nbody\n",
+    )?;
+    write_file(
+        &store_dir.join("hooks/role-only-hook.toml"),
+        "roles = [\"reviewer\"]\nevent = \"PreToolUse\"\ncommand = \"echo role\"\n",
+    )?;
+
+    let store_root = Harness::store_root(store_dir);
+    let store = load_store(&store_root)?;
+    let role = store
+        .structured
+        .resolve_role("reviewer")
+        .ok_or("missing role")?;
+    let ctx = GenerationContext {
+        store: &store,
+        store_root: &store_root,
+        hook_script_dir: None,
+        machine: &machine,
+        role: Some(role),
+        home_dir: &home,
+        native_paths: &native_paths,
+        secrets: &secrets,
+        platform: TargetPlatform::Unix,
+    };
+    let login = Harness::Codex.resolve_login(&LoginInputs {
+        home: &home,
+        root: &session_dir,
+        secrets: &secrets,
+        mode: LoginMode::Shared,
+    })?;
+    let plan = Harness::Codex.plan_session(
+        &zaino_harness::SessionInputs {
+            root: &session_dir,
+            role: Some("reviewer"),
+            generate: Some(&ctx),
+            allow: &|_| true,
+        },
+        &login,
+    )?;
+    let names: Vec<&str> = plan
+        .unavailable_parts
+        .iter()
+        .map(|part| part.name.as_str())
+        .collect();
+    assert!(
+        names.iter().any(|name| name.contains("role-only-skill")),
+        "expected role-only-skill in unavailable_parts: {names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name.contains("role-only-hook")),
+        "expected role-only-hook in unavailable_parts: {names:?}"
     );
     Ok(())
 }

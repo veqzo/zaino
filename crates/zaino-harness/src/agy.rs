@@ -675,7 +675,7 @@ fn normalize_step(step: &Value) -> Option<Value> {
 fn session_launch(
     input: &crate::SessionInputs<'_>,
     login: &crate::ResolvedLogin<'_>,
-) -> std::io::Result<crate::SessionPlan> {
+) -> Result<crate::SessionPlan, crate::SessionConfigError> {
     let dir = input.root;
     let path = dir.to_str().ok_or_else(|| {
         std::io::Error::new(

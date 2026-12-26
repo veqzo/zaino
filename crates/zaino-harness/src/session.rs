@@ -181,6 +181,8 @@ pub struct SessionPlan {
     pub native_program_env: Option<&'static str>,
     /// Native inputs loaded independently of the Role.
     pub always_loaded: Vec<SharedPart>,
+    /// Role entries that this Harness cannot load or isolate per Session.
+    pub unavailable_parts: Vec<SharedPart>,
     /// Session-owned files.
     pub files: Vec<SessionConfigFile>,
     /// Approved scripts for new files.
@@ -208,6 +210,7 @@ impl SessionPlan {
             system_prompt: None,
             native_program_env: None,
             always_loaded: Vec::new(),
+            unavailable_parts: Vec::new(),
             files: Vec::new(),
             hook_scripts: None,
             applied_policies: Vec::new(),

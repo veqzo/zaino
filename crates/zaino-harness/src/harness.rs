@@ -296,7 +296,7 @@ pub(crate) struct SessionConfigSlot {
     pub(crate) launch: fn(
         &crate::SessionInputs<'_>,
         &crate::ResolvedLogin<'_>,
-    ) -> std::io::Result<crate::SessionPlan>,
+    ) -> Result<crate::SessionPlan, SessionConfigError>,
     pub(crate) plan: PlanSession,
     pub(crate) credential_links: fn(&Path, &Path) -> Vec<CredentialLink>,
 }

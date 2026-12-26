@@ -2092,6 +2092,13 @@ impl SessionManager {
             return;
         }
         let update = &params["update"];
+        if params["sessionId"].as_str() == record.agent_session_id.as_deref()
+            && let Some(harness) = record.harness
+            && let Some(signal) = harness.limit_signal(0, update)
+        {
+            self.usage.observe_limit(harness, signal).await;
+            return;
+        }
         if update["sessionUpdate"] == "config_option_update" {
             if params["sessionId"].as_str() == record.agent_session_id.as_deref()
                 && update["configOptions"].is_array()

@@ -247,6 +247,7 @@ struct AcpResponse {
 #[derive(Debug)]
 #[must_use = "consume the reply handle with answer, cancel or error"]
 pub(crate) struct AcpReply {
+    input_limit: Option<usize>,
     id: Value,
     outbound: mpsc::UnboundedSender<String>,
 }
@@ -255,6 +256,7 @@ impl AcpReply {
     #[cfg(test)]
     pub(crate) fn test_reply(id: i64, outbound: mpsc::UnboundedSender<String>) -> Self {
         Self {
+            input_limit: None,
             id: json!(id),
             outbound,
         }
@@ -263,6 +265,7 @@ impl AcpReply {
     fn send(self, payload: &Value) -> Result<(), AcpError> {
         let text =
             serde_json::to_string(payload).map_err(|err| AcpError::Write(err.to_string()))?;
+        check_input_line(&text, self.input_limit)?;
         self.outbound
             .send(text)
             .map_err(|_| AcpError::Write("ACP stdin channel closed".to_owned()))
@@ -366,7 +369,24 @@ fn format_error_detail(raw: &str) -> Option<String> {
     }
 }
 
-fn parse_frame(msg: Value, outbound: &mpsc::UnboundedSender<String>) -> Option<AcpFrame> {
+fn check_input_line(text: &str, limit: Option<usize>) -> Result<(), AcpError> {
+    // The stdin pump adds one newline.
+    if let Some(max) = limit
+        && text.len() >= max
+    {
+        return Err(AcpError::Write(format!(
+            "Encoded ACP input exceeds {} MiB including newline",
+            max / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
+fn parse_frame(
+    msg: Value,
+    input_limit: Option<usize>,
+    outbound: &mpsc::UnboundedSender<String>,
+) -> Option<AcpFrame> {
     let object = msg.as_object()?;
     if let Some(method) = object.get("method").and_then(Value::as_str) {
         let method = method.to_owned();
@@ -377,6 +397,7 @@ fn parse_frame(msg: Value, outbound: &mpsc::UnboundedSender<String>) -> Option<A
                 params,
                 reply: AcpReply {
                     id,
+                    input_limit,
                     outbound: outbound.clone(),
                 },
             }),
@@ -762,6 +783,7 @@ fn reap(child: &mut Child, _state: &StdMutex<AcpProcessState>) -> std::io::Resul
 
 /// Running ACP agent subprocess and JSON-RPC 2.0 stdio transport.
 pub(crate) struct AcpClient {
+    input_limit: Option<usize>,
     next_id: AtomicI64,
     outbound: mpsc::UnboundedSender<String>,
     pending: SharedPendingResponses,
@@ -868,6 +890,7 @@ impl AcpClient {
         let reader_pending = Arc::clone(&pending);
         let launch = zaino_config::SecretMap::from_map(spec.env.clone());
 
+        let input_limit = harness.and_then(Harness::acp_input_limit);
         let reply_outbound = out_tx.clone();
         tokio::spawn(async move {
             let mut lines = lines::Lines::new(BufReader::new(stdout));
@@ -893,7 +916,7 @@ impl AcpClient {
                     tracing::debug!("ignoring non-JSON line from ACP agent");
                     continue;
                 };
-                let Some(frame) = parse_frame(msg, &reply_outbound) else {
+                let Some(frame) = parse_frame(msg, input_limit, &reply_outbound) else {
                     tracing::debug!("ignoring non-object JSON-RPC message from ACP agent");
                     continue;
                 };
@@ -1045,6 +1068,7 @@ impl AcpClient {
         Ok((
             Self {
                 next_id: AtomicI64::new(1),
+                input_limit,
                 outbound: out_tx,
                 pending,
                 incoming,
@@ -1112,6 +1136,10 @@ impl AcpClient {
         }))
         .map_err(|err| AcpError::Write(err.to_string()))?;
 
+        if let Err(error) = check_input_line(&payload, self.input_limit) {
+            self.remove_pending(id);
+            return Err(error);
+        }
         if self.outbound.send(payload).is_err() {
             self.remove_pending(id);
             return Err(AcpError::Closed { method });
@@ -1155,6 +1183,7 @@ impl AcpClient {
             "params": params,
         }))
         .map_err(|err| AcpError::Write(err.to_string()))?;
+        check_input_line(&payload, self.input_limit)?;
         self.outbound
             .send(payload)
             .map_err(|_| AcpError::Write("ACP stdin channel closed".to_owned()))
@@ -1849,6 +1878,35 @@ mod tests {
             ),
             "waiting request was not rejected"
         );
+    }
+
+    #[tokio::test]
+    async fn checks_encoded_line_before_sending() -> anyhow::Result<()> {
+        let spec = AcpLaunchSpec {
+            program: "sh".into(),
+            args: vec!["-c".into(), "cat >/dev/null".into()],
+            env: std::collections::BTreeMap::new(),
+            remove_env: Vec::new(),
+        };
+        let (client, _incoming) = AcpClient::spawn(
+            &spec,
+            Path::new("."),
+            None,
+            zaino_harness::Harness::ALL
+                .into_iter()
+                .find(|h| h.acp_input_limit().is_some()),
+        )?;
+        let err = client
+            .request(
+                "session/prompt",
+                serde_json::json!({"text":"\n".repeat(16*1024*1024)}),
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .err()
+            .context("expected refusal")?;
+        assert!(err.to_string().contains("31 MiB"), "{err}");
+        Ok(())
     }
 
     /// A request after the reader ends must return `Closed` without waiting for a reply.

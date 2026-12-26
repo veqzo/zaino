@@ -114,6 +114,8 @@ fn launch_session(
     let unavailable_parts = collect_unavailable_role_parts(input.generate);
 
     Ok(SessionPlan {
+        fresh_dirs: &[],
+        loads_project_config: true,
         root: ConfigRoot::Shared {
             home: codex_home,
             side_dir: input.root.to_path_buf(),

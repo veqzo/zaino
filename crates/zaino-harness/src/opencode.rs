@@ -2,6 +2,7 @@
 
 mod config;
 mod rules;
+mod session;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -232,7 +233,8 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     default_login_mode: crate::LoginMode::Shared,
     secret_env_vars: &[],
     account_reader: None,
-    limit_signal: |_, _| None,
+    acp_input_limit: Some(31 * 1024 * 1024),
+    limit_signal: session::limit_signal,
     auth_error_message: |_, _| None,
     turn_failure: |_| None,
     normalize_acp_update: |_| {},
@@ -255,5 +257,5 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     native_program: "opencode",
     acp_launch_spec,
     session_login_requires_program: true,
-    session_config: None,
+    session_config: Some(session::CONFIG_SLOT),
 };

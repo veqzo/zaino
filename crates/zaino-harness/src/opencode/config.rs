@@ -16,7 +16,7 @@ use crate::{
 use super::rules::plan_permissions;
 use super::{CONFIG_FILE_NAME, CONFIG_JSONC_FILE_NAME, is_shared_routing, supports_mcp};
 
-const RESERVED_KEYS: &[&str] = &["mcp", "permissions", "policies", "agents"];
+pub(super) const RESERVED_KEYS: &[&str] = &["mcp", "permissions", "policies", "agents"];
 
 /// Plans partial-ownership updates to shared `opencode.json`.
 ///
@@ -99,7 +99,9 @@ pub(super) fn plan_opencode_json(
             .extend(errored_keys);
     }
 
-    if !sections.is_empty() || !carryover.sections.is_empty() {
+    // Standalone stale cleanup has no patch metadata. Keep it on the patch
+    // path only if a sibling needs protection, leaving blank files untouched.
+    if !sections.is_empty() || !carryover.sections.is_empty() || needs_sibling_cleanup(&target) {
         plan.json_patches.push(PlannedJsonPatch {
             target_path: target,
             harness: Harness::OpenCode,
@@ -114,6 +116,15 @@ pub(super) fn plan_opencode_json(
         });
     }
     Ok(())
+}
+
+fn needs_sibling_cleanup(target: &Path) -> bool {
+    match std::fs::read(target) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .is_ok_and(|doc| doc["mcp"].get("timeout").is_some()),
+        // Let the normal merge report read errors.
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 fn plan_mcp_section(
@@ -203,7 +214,7 @@ fn plan_mcp_section(
     }
 }
 
-fn render_opencode_mcp(expanded: ExpandedMcp) -> Option<Value> {
+pub(super) fn render_opencode_mcp(expanded: ExpandedMcp) -> Option<Value> {
     let mut obj = Map::new();
     match expanded {
         ExpandedMcp::Stdio { command, args, env } => {

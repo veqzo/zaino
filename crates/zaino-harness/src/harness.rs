@@ -177,6 +177,11 @@ impl Harness {
         self.adapter().account_reader.as_ref()
     }
 
+    /// Maximum encoded ACP input line, including the newline.
+    pub const fn acp_input_limit(self) -> Option<usize> {
+        self.adapter().acp_input_limit
+    }
+
     /// Normalizes a Harness ACP turn error if it reports an account Usage limit.
     pub fn limit_signal(self, code: i64, data: &serde_json::Value) -> Option<crate::LimitSignal> {
         (self.adapter().limit_signal)(code, data)
@@ -377,6 +382,7 @@ pub(crate) struct Adapter {
     pub(crate) default_login_mode: crate::LoginMode,
     pub(crate) secret_env_vars: &'static [&'static str],
     pub(crate) account_reader: Option<crate::AccountReader>,
+    pub(crate) acp_input_limit: Option<usize>,
     pub(crate) limit_signal: crate::usage::ParseLimitSignal,
     pub(crate) auth_error_message: fn(i64, &str) -> Option<&'static str>,
     pub(crate) turn_failure: fn(&str) -> Option<crate::TurnFailure>,

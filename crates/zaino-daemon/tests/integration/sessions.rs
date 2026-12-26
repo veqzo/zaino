@@ -9,6 +9,7 @@ mod history;
 mod lineups;
 mod lists;
 mod load;
+mod opencode;
 mod orchestration;
 mod progress;
 mod rtk;

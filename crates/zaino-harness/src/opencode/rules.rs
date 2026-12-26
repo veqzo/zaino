@@ -77,14 +77,14 @@ pub(super) fn plan_permissions(
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
 ) -> Result<Option<PlannedPermissions>, HarnessGenerationError> {
-    let Some(policy_id) = ctx
-        .store
-        .structured
-        .settings
-        .as_ref()
-        .map(|settings| settings.resolve_for_machine(ctx.machine))
-        .and_then(|resolved| resolved.default_policy)
-    else {
+    let Some(policy_id) = ctx.role.and_then(|r| r.policy.clone()).or_else(|| {
+        ctx.store
+            .structured
+            .settings
+            .as_ref()
+            .map(|settings| settings.resolve_for_machine(ctx.machine))
+            .and_then(|resolved| resolved.default_policy)
+    }) else {
         return Ok(None);
     };
 

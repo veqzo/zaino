@@ -6,15 +6,32 @@ Zaino keeps Agent config in its own format and assembles it for each session by 
 |---|---|---|
 | Claude Code | `CLAUDE_CONFIG_DIR`, plus `claudeMdExcludes` for the home `.claude/` through `--settings` | `CLAUDE_CODE_OAUTH_TOKEN` |
 | agy | `agy acp --gemini-dir` | Windows and macOS: OS keyring, shared by all dirs; the Daemon does nothing. Headless Linux: token file `<home>/.gemini/antigravity-cli/antigravity-oauth-token`; the Daemon links it into each session dir and relays refreshes back (see below) |
-| Codex | **Exception**: shared `~/.codex`, session config through `codex-acp` `-c` overrides | main `~/.codex` |
+| Codex | **Exception**: shared `~/.codex`; Role config through `CODEX_CONFIG`, ACP `systemPrompt` and ACP MCP servers. Private `CODEX_HOME` for API key mode is deferred | Main `~/.codex` subscription login (shared, `LoginMode::Shared`) |
+| OpenCode | Private `HOME` and config/cache/runtime dirs with `OPENCODE_CONFIG_DIR`; shared native XDG data and state roots hold the login, history, saved approvals and locks | Installed `opencode` CLI subscription login in the shared data database (`LoginMode::Shared`) |
 
-Codex cannot keep the subscription login in a second `CODEX_HOME`, and `codex-acp` cannot skip the user-level `AGENTS.md`, `AGENTS.override.md` or `rules/*.rules`. So the Daemon owns these files and writes into them only the part of the Agent config that every Role shares. The Role-specific part goes to a session-level path. Skills, single MCP servers and history writes are switched off by `-c`. When the user sets an `OPENAI_API_KEY`, the Daemon gives each Codex session its own `CODEX_HOME` and isolates it fully, without the subscription.
+Codex uses `@agentclientprotocol/codex-acp` 2.x with `CODEX_PATH` set to the native `codex`; `@zed-industries/codex-acp` is deprecated. `codex-acp` 2.x ignores `-c` arguments, so Session settings go in the `CODEX_CONFIG` JSON environment variable. `CODEX_CONFIG` holds no secret value, because child processes inherit the environment. It disables history persistence, disables foreign Skill paths and disables MCP servers defined in `~/.codex/config.toml` so their names do not filter out ACP servers. Role MCP servers and the orchestration MCP server go in the ACP `session/new` and `session/load` `mcpServers` (stdin), not in `CODEX_CONFIG`. Role instructions go in the ACP `systemPrompt` with `mode: append`, so no command-line limit applies.
+
+Codex cannot keep the subscription login in a second `CODEX_HOME`, and `codex-acp` cannot skip the user-level `AGENTS.md`, `AGENTS.override.md` or `rules/*.rules`. So the Daemon owns these files in shared `~/.codex` and writes into them only the part of the Agent config that every Role shares: `AGENTS.md` (and warns when an existing `AGENTS.override.md` overrides it), `rules/zaino.rules`, `hooks.json`, `config.toml` and shared Skills. They load in each Session and Effective config marks them "always loaded". Role Skills and Role hooks that are not shared appear as "not available for this Harness".
+
+Guards write the shared `default_policy` into `~/.codex/rules/zaino.rules`. A policy selected by a Role cannot be limited to one Session through shared rules, so such a Session sets `policy_rules_unenforced`. Zaino never writes a Role policy into the shared rules file. Subscription Sessions remove `OPENAI_API_KEY` and `CODEX_API_KEY` from the child environment so they cannot fall back to API-key billing. API key mode is deferred; the Session plan types support a private `CODEX_HOME` and `OPENAI_API_KEY` later, while Codex accepts only shared login today.
+
+The login mode is persisted in Session metadata (`meta.json`, omitted for the private default) and a resumed Session reuses the stored mode instead of the current default. A changed Role text does not reach a resumed Codex Session, because `codex-acp` accepts `systemPrompt` on `session/load` but keeps the text from `session/new`.
+
+### OpenCode isolation (#401, #414)
+
+Verified with `opencode` v2.6.6 on Linux. The Daemon starts the installed `opencode acp` with a private `HOME`, XDG config/cache/runtime directories and `OPENCODE_CONFIG_DIR` under the Session directory, recreated on create and resume. Native `XDG_DATA_HOME` and `XDG_STATE_HOME` stay shared, so login, history, saved approvals and lock state in `opencode.db` are shared. `GIT_CONFIG_GLOBAL` points to the main `~/.gitconfig` when it exists. `OPENCODE_DISABLE_AUTOUPDATE`, `OPENCODE_DISABLE_MODELS_FETCH` and `OPENCODE_DISABLE_PROJECT_CONFIG` are set to 1, and inherited `OPENCODE_*` variables that the launch does not set are removed.
+
+OpenCode uses the user's subscription login through the installed `opencode` CLI. Zaino never reads, copies or links the login database or a stale `auth.json`; the login check only requires the `opencode` native program. Role rules, Role instructions and Role Skills go into the private config directory (`AGENTS.md`, `skills/`, `opencode.json`). Project `AGENTS.md` and project Skills are off with `OPENCODE_DISABLE_PROJECT_CONFIG=1` and appear as "not available for this Harness". The shared database (`login`, `history`, `saved approvals`), `login locks`, and the system config directory when it exists appear as "always loaded".
+
+Guards use the private `opencode.json` `permissions` array with action `shell` and last-match-wins order `allow`, `ask`, `deny`. Saved approvals in the shared database can answer an `ask` rule, so a Session with `ask` rules sets `policy_rules_unenforced`. `deny` rules remain enforced. OpenCode has no verified hook equivalent; routed hooks are reported unavailable. OpenCode has no verified sessionless Usage source, so Usage reports unsupported. A turn limit hit comes from the structured `_meta["opencode/retry"]` signal (HTTP 429 or `provider.rate-limit`) without a reset time. The Daemon caps the encoded input line at 31 MiB before writing, below OpenCode's 32 MiB limit.
 
 ## Considered Options
 
 - **Copy credential files into each session dir**: works at first, but the copies diverge, and a Codex copy fails with `refresh_token_reused`.
+- **Codex `-c` overrides**: contradicted by the probe. `codex-acp` 2.x ignores `-c` arguments, so Session settings use `CODEX_CONFIG`.
 - **Codex only with `OPENAI_API_KEY`**: full isolation, but no ChatGPT subscription, which most users will not accept.
 - **Wait for `codex-acp` to pass `ignore_user_config` / `ephemeral`**: blocks on upstream. It stays a separate effort; if it lands, the Codex exception goes away.
+- **Copy or link the OpenCode login database**: the OpenCode v2 login lives in a shared SQLite database with its own lock; copying or relaying individual database files risks refresh conflicts and stale credentials. Zaino keeps the native data and state roots shared instead.
 - **Generate config with rulesync or Ruler**: per repo and CLI only; no Roles, no Effective config, no sync.
 
 ### agy refresh on headless Linux (#172)
@@ -46,9 +63,11 @@ Residual risk:
 
 ## Consequences
 
-- Project files in the cwd (AGENTS.md, CLAUDE.md, `.agents/skills`) always load. The Effective config view shows them.
-- For Codex, the Effective config view marks the shared part as "always loaded".
-- Codex comes after Phase 2. Phase 1 and Phase 2 cover Claude Code and agy (#10, #19). The Codex design above applies when Codex joins.
+- Project files in the cwd (AGENTS.md, CLAUDE.md, `.agents/skills`) load for Claude Code, agy and Codex. OpenCode disables project config for strict Roles and shows project `AGENTS.md` and Skills as not available. The Effective config view shows project files either way.
+- For Codex and OpenCode, the Effective config view marks the shared inputs as "always loaded" and the Role parts the Harness cannot isolate or load as "not available for this Harness".
+- Codex and OpenCode join after Phase 2 (#342) and both use the shared Session path and the adapter slots in ADR 0004. Real Codex subscription login, OpenCode real subscription login, and Windows and macOS checks remain open.
+- Codex subscription Sessions share `~/.codex`; a resumed Session keeps its stored login mode. Role Skills and Role hooks that are not shared are listed as not available, and a changed Role text does not reach a resumed Session.
+- OpenCode saved approvals can answer an `ask` rule, so a Session with `ask` rules sets `policy_rules_unenforced`. OpenCode has no verified sessionless Usage source and reports Usage unsupported; its turn limit signal carries no reset time. The Linux probe (#401, #414) used synthetic credentials and a loopback model server.
 - agy on headless Linux: an empty `--gemini-dir` fails at `session/new`. A linked token file works (#37). A refresh replaces the link; the relay above repairs it.
 - agy 1.6.1 concurrent refresh (#172, 2026-12-20). On Windows 11, two isolated ACP Sessions refreshed the same expired login through the keyring. Both answered and the default login still worked.
 - On headless Debian 12, two agy 1.6.1 ACP processes started 7 ms apart with separate `--gemini-dir` directories after natural expiry. Both answered, but neither Session retained a working link to the shared token file. The shared file received no write or replacement until a third process used the default directory. That process also answered. The link-only design failed refresh propagation. Metadata confirmed path replacement as the cause, which led to the relay above. Keep #172 open until the relay passes the same real expiry check.

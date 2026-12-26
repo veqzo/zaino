@@ -150,6 +150,7 @@ impl ZainoShell {
         for bar in bars {
             bar.update(cx, |bar, cx| bar.set_connections(connections.clone(), cx));
         }
+        self.sync_palette_models(cx);
         cx.notify();
     }
 }

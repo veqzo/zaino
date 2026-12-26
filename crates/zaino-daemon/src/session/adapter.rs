@@ -47,7 +47,7 @@ impl SessionHarnessAdapter for BuiltInHarnessAdapter {
             home: paths.home_dir(),
             root: paths.data_dir(),
             secrets: &secrets,
-            mode: zaino_harness::LoginMode::Private,
+            mode: self.0.default_login_mode(),
         })?;
         if self.0.session_login_requires_program() {
             let program = paths
@@ -126,6 +126,7 @@ impl SessionHarnessAdapter for FakeHarnessAdapter {
             program: self.program.clone(),
             args: self.args.clone(),
             env: self.env.clone(),
+            remove_env: Vec::new(),
         }
     }
 }

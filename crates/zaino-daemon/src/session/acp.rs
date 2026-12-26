@@ -795,6 +795,9 @@ impl AcpClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for var in &spec.remove_env {
+            cmd.env_remove(var);
+        }
         crate::arena::restore(&mut cmd);
 
         #[cfg(unix)]
@@ -992,6 +995,9 @@ impl AcpClient {
                                     secrets.as_ref(),
                                     &launch,
                                 );
+                                let message = harness
+                                    .and_then(|harness| harness.auth_error_message(code, &message))
+                                    .map_or(message, str::to_owned);
                                 let limit = harness
                                     .and_then(|harness| {
                                         harness.limit_signal(code, &err_obj["data"])
@@ -1184,11 +1190,19 @@ impl AcpClient {
         &self,
         cwd: &Path,
         metadata: &Value,
+        system_prompt: Option<&str>,
+        mcp_servers: &[Value],
         model: Option<&str>,
     ) -> Result<(String, Value), AcpError> {
-        let mut params = json!({"cwd": cwd.display().to_string(), "mcpServers": []});
+        let mut params = json!({"cwd": cwd.display().to_string(), "mcpServers": mcp_servers});
         if !metadata.is_null() {
             params["_meta"] = metadata.clone();
+        }
+        if let Some(text) = system_prompt.filter(|text| !text.is_empty()) {
+            params["systemPrompt"] = json!({
+                "mode": "append",
+                "content": [{ "type": "text", "text": text }]
+            });
         }
         let mut result = self
             .request("session/new", params, Some(ACP_HANDSHAKE_TIMEOUT))
@@ -1366,14 +1380,22 @@ impl AcpClient {
         agent_session_id: &str,
         cwd: &Path,
         metadata: &Value,
+        system_prompt: Option<&str>,
+        mcp_servers: &[Value],
     ) -> Result<Value, AcpError> {
         let mut params = json!({
             "sessionId": agent_session_id,
             "cwd": cwd.display().to_string(),
-            "mcpServers": []
+            "mcpServers": mcp_servers
         });
         if !metadata.is_null() {
             params["_meta"] = metadata.clone();
+        }
+        if let Some(text) = system_prompt.filter(|text| !text.is_empty()) {
+            params["systemPrompt"] = json!({
+                "mode": "append",
+                "content": [{ "type": "text", "text": text }]
+            });
         }
         self.request("session/load", params, Some(ACP_HANDSHAKE_TIMEOUT))
             .await
@@ -1836,6 +1858,7 @@ mod tests {
             program: "sh".into(),
             args: vec!["-c".to_owned(), "exit 0".to_owned()],
             env: std::collections::BTreeMap::new(),
+            remove_env: Vec::new(),
         };
         let (client, mut incoming) = AcpClient::spawn(&spec, Path::new("."), None, None)?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1954,6 +1977,7 @@ mod tests {
             program: std::path::PathBuf::from("sh"),
             args: vec!["-c".to_owned(), "exec 1>&-; exec sleep 60".to_owned()],
             env: std::collections::BTreeMap::new(),
+            remove_env: Vec::new(),
         };
         let (client, mut incoming) = AcpClient::spawn(&spec, Path::new("."), None, None)?;
         let exited = tokio::time::timeout(Duration::from_secs(5), incoming.recv())

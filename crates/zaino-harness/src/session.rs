@@ -108,14 +108,39 @@ pub struct JsonMcp {
     pub http_server: fn(String, String) -> serde_json::Value,
 }
 
-/// Render command arguments for an endpoint and authorization.
-pub type McpArgs = fn(String, String) -> Vec<String>;
-/// Transport for orchestration configuration.
+/// One MCP server delivered over ACP `session/new` and `session/load` requests.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AcpMcpServer {
+    /// Server name unique within the Session and outside native config layers.
+    pub name: String,
+    /// ACP transport payload (may contain secret headers or env vars).
+    pub payload: serde_json::Value,
+}
+
+impl std::fmt::Debug for AcpMcpServer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AcpMcpServer")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Orchestration and Role MCP servers sent in ACP `session/new` and `session/load`.
+#[derive(Clone, Debug, Default)]
+pub struct AcpMcp {
+    /// Name of the orchestration HTTP MCP server when enabled.
+    pub orchestration_name: String,
+    /// Resolved Role MCP servers delivered over stdin JSON-RPC.
+    pub servers: Vec<AcpMcpServer>,
+}
+
+/// Transport for orchestration and Role MCP configuration.
 pub enum McpInjection {
     /// Merge into a private JSON file.
     JsonFile(JsonMcp),
-    /// Add fresh command arguments on each launch.
-    LaunchArgs(McpArgs),
+    /// Send in ACP `session/new` and `session/load` requests.
+    AcpSession(AcpMcp),
 }
 
 /// Shared native input shown in Effective config.
@@ -150,8 +175,14 @@ pub struct SessionPlan {
     pub launch: AcpLaunchSpec,
     /// ACP request metadata.
     pub metadata: serde_json::Value,
+    /// Optional role instructions appended via ACP `systemPrompt`.
+    pub system_prompt: Option<String>,
+    /// Optional env var name populated with the resolved native program path.
+    pub native_program_env: Option<&'static str>,
     /// Native inputs loaded independently of the Role.
     pub always_loaded: Vec<SharedPart>,
+    /// Role entries that this Harness cannot load or isolate per Session.
+    pub unavailable_parts: Vec<SharedPart>,
     /// Session-owned files.
     pub files: Vec<SessionConfigFile>,
     /// Approved scripts for new files.
@@ -176,7 +207,10 @@ impl SessionPlan {
             mcp: McpInjection::JsonFile(mcp),
             launch,
             metadata,
+            system_prompt: None,
+            native_program_env: None,
             always_loaded: Vec::new(),
+            unavailable_parts: Vec::new(),
             files: Vec::new(),
             hook_scripts: None,
             applied_policies: Vec::new(),

@@ -890,7 +890,13 @@ impl SessionManager {
         let handshake = async {
             let supports_load_session = acp.initialize().await?;
             let (agent_session_id, advertised) = acp
-                .new_session(&cwd, &launch.metadata, params.model.as_deref())
+                .new_session(
+                    &cwd,
+                    &launch.metadata,
+                    launch.system_prompt.as_deref(),
+                    &launch.mcp_servers,
+                    params.model.as_deref(),
+                )
                 .await?;
             let missing = discovery::missing(agent.discovery.as_ref()).await;
             Ok::<_, AcpError>((supports_load_session, agent_session_id, advertised, missing))
@@ -1432,7 +1438,13 @@ impl SessionManager {
         }
 
         let mut advertised = match acp
-            .load_session(&agent_session_id, &cwd, &launch.metadata)
+            .load_session(
+                &agent_session_id,
+                &cwd,
+                &launch.metadata,
+                launch.system_prompt.as_deref(),
+                &launch.mcp_servers,
+            )
             .await
         {
             Ok(advertised) => advertised,

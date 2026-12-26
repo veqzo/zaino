@@ -1965,3 +1965,20 @@ done
     await_real_time("login-change shutdown", task).await??;
     Ok(())
 }
+
+#[test]
+fn resolve_machine_usage_source_returns_app_server_when_session_config_is_set() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let secrets = zaino_config::SecretMap::new();
+    let app_server_count = Harness::ALL
+        .into_iter()
+        .filter(|harness| {
+            harness.has_session_config()
+                && matches!(
+                    resolve_machine_usage_source(*harness, tmp.path(), &secrets),
+                    Some(UsageSource::AppServer(_))
+                )
+        })
+        .count();
+    assert_eq!(app_server_count, 1);
+}

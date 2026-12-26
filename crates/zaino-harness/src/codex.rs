@@ -2,6 +2,7 @@
 
 mod config;
 mod rules;
+mod session;
 mod usage;
 
 use std::collections::BTreeMap;
@@ -192,6 +193,7 @@ fn acp_launch_spec() -> crate::AcpLaunchSpec {
         program: PathBuf::from("codex-acp"),
         args: Vec::new(),
         env: BTreeMap::new(),
+        remove_env: Vec::new(),
     }
 }
 
@@ -226,7 +228,8 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     default_login_mode: crate::LoginMode::Shared,
     secret_env_vars: &["OPENAI_API_KEY", "CODEX_API_KEY"],
     account_reader: None,
-    limit_signal: |_, _| None,
+    limit_signal: session::limit_signal,
+    auth_error_message: session::auth_error_message,
     turn_failure: |_| None,
     normalize_acp_update: |_| {},
     cleanup_boundaries,
@@ -248,5 +251,5 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     native_program: "codex",
     acp_launch_spec,
     session_login_requires_program: true,
-    session_config: None,
+    session_config: Some(session::CONFIG_SLOT),
 };

@@ -1,8 +1,11 @@
 use super::*;
+use crate::daemon_client::DaemonNotification;
 use crate::model::progress::now_epoch_ms;
 use crate::ui::test_frames::DrawnBounds as _;
 use gpui::{Entity, Modifiers, MouseButton, VisualTestContext};
-use zaino_protocol::{HarnessKind, SessionCreateParams, SessionStateKind, WorkspaceAddParams};
+use zaino_protocol::{
+    HarnessKind, SessionArchiveParams, SessionCreateParams, SessionStateKind, WorkspaceAddParams,
+};
 
 fn primary_shortcut_modifiers() -> Modifiers {
     if cfg!(target_os = "macos") {
@@ -1057,6 +1060,128 @@ async fn palette_toggle_panel_action_has_its_name_and_shortcut(app: &mut TestApp
     view.run_until_parked_with_frame();
     assert!(view.drawn_bounds("palette-overlay").is_none());
     wait_for(&runtime, &mut view, "right-panel");
+}
+
+#[gpui::test]
+async fn palette_selection_stays_valid_when_sessions_are_removed(app: &mut TestAppContext) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let local = Arc::new(MockDaemonClient::new());
+    let remote = Arc::new(MockDaemonClient::new());
+    local.announce_list_changes();
+    remote.announce_list_changes();
+    let now = now_epoch_ms();
+    let ids = add_workspace_sessions(
+        &local,
+        "/work/removed",
+        &[
+            ("Alpha recent", SessionStateKind::Idle, now - 1_000),
+            ("Beta recent", SessionStateKind::Idle, now - 2_000),
+            ("Gamma recent", SessionStateKind::Idle, now - 3_000),
+            ("Delta recent", SessionStateKind::Idle, now - 4_000),
+        ],
+    )
+    .await
+    .unwrap();
+    let (shell, _remote, mut view) =
+        launch_two_daemons(app, runtime.clone(), local.clone(), remote)
+            .await
+            .unwrap();
+    open_palette(&runtime, &mut view);
+    wait_for(&runtime, &mut view, "palette-title-10-Toggle panel");
+
+    // Select the last row, then remove two Sessions so the list is shorter than
+    // the remembered index.
+    view.simulate_keystrokes("up");
+    view.run_until_parked_with_frame();
+    for id in &ids[..2] {
+        local
+            .session_archive(SessionArchiveParams {
+                session_id: id.clone(),
+            })
+            .await
+            .unwrap();
+    }
+    local.emit_notification(DaemonNotification::ListsChanged);
+    wait_for(&runtime, &mut view, "palette-title-8-Toggle panel");
+    assert!(view.drawn_bounds("palette-title-9-Toggle panel").is_none());
+    view.simulate_keystrokes("enter");
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds("palette-overlay").is_none());
+    wait_for(&runtime, &mut view, "right-panel");
+
+    // Remove the selected Session: Enter runs the row highlighted in its place.
+    open_palette(&runtime, &mut view);
+    wait_for(&runtime, &mut view, "palette-title-1-Delta recent");
+    view.simulate_keystrokes("down");
+    view.run_until_parked_with_frame();
+    local
+        .session_archive(SessionArchiveParams {
+            session_id: ids[3].clone(),
+        })
+        .await
+        .unwrap();
+    local.emit_notification(DaemonNotification::ListsChanged);
+    wait_for(&runtime, &mut view, "palette-title-1-New session");
+    view.simulate_keystrokes("enter");
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds("palette-overlay").is_none());
+    shell.read_with(&view, |shell, _| {
+        assert_eq!(shell.workspace_shell.model.active(), Some(&Tab::NewSession));
+    });
+}
+
+#[gpui::test]
+async fn palette_selection_follows_row_when_a_session_needs_you(app: &mut TestAppContext) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let local = Arc::new(MockDaemonClient::new());
+    let remote = Arc::new(MockDaemonClient::new());
+    local.announce_list_changes();
+    remote.announce_list_changes();
+    let now = now_epoch_ms();
+    let ids = add_workspace_sessions(
+        &local,
+        "/work/reordered",
+        &[
+            ("Chosen recent", SessionStateKind::Idle, now - 1_000),
+            ("Moves to needs you", SessionStateKind::Idle, now - 2_000),
+        ],
+    )
+    .await
+    .unwrap();
+    let (shell, _remote, mut view) =
+        launch_two_daemons(app, runtime.clone(), local.clone(), remote)
+            .await
+            .unwrap();
+    open_palette(&runtime, &mut view);
+    wait_for(&runtime, &mut view, "palette-title-0-Chosen recent");
+    wait_for(&runtime, &mut view, "palette-title-1-Moves to needs you");
+
+    view.simulate_keystrokes("down");
+    view.simulate_keystrokes("up");
+    view.run_until_parked_with_frame();
+    local.set_session_state(&ids[1], SessionStateKind::NeedsYou);
+    local.emit_notification(DaemonNotification::ListsChanged);
+    wait_for(&runtime, &mut view, "palette-title-0-Moves to needs you");
+    wait_for(&runtime, &mut view, "palette-title-1-Chosen recent");
+    view.simulate_keystrokes("enter");
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds("palette-overlay").is_none());
+    shell.read_with(&view, |shell, _| {
+        assert_eq!(
+            shell.workspace_shell.model.active(),
+            Some(&Tab::Session(ids[0].clone()))
+        );
+    });
 }
 
 #[gpui::test]

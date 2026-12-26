@@ -37,6 +37,7 @@ pub(super) struct PaletteView {
     open: bool,
     query: String,
     selected: usize,
+    selected_action: Option<PaletteAction>,
     pub(super) focus: FocusHandle,
     return_focus: Option<FocusHandle>,
     focus_pending: bool,
@@ -68,6 +69,7 @@ impl PaletteView {
             open: false,
             query: String::new(),
             selected: 0,
+            selected_action: None,
             focus: cx.focus_handle().tab_stop(true),
             return_focus: None,
             focus_pending: false,
@@ -106,6 +108,7 @@ impl PaletteView {
         self.open = true;
         self.query.clear();
         self.selected = 0;
+        self.selected_action = None;
         self.scroll = ScrollHandle::new();
         self.return_focus = window.focused(cx);
         self.focus_pending = true;
@@ -125,6 +128,7 @@ impl PaletteView {
         self.focus_pending = false;
         self.query.clear();
         self.selected = 0;
+        self.selected_action = None;
         self.scroll = ScrollHandle::new();
         if let Some(prev) = self.return_focus.take() {
             window.focus(&prev, cx);
@@ -137,6 +141,21 @@ impl PaletteView {
         cx.notify();
     }
 
+    fn resolve_selected(&mut self, entries: &[PaletteEntry]) -> usize {
+        let index = self
+            .selected_action
+            .as_ref()
+            .and_then(|action| entries.iter().position(|entry| &entry.action == action))
+            .unwrap_or_else(|| self.selected.min(entries.len().saturating_sub(1)));
+        self.select(entries, index);
+        index
+    }
+
+    fn select(&mut self, entries: &[PaletteEntry], index: usize) {
+        self.selected = index;
+        self.selected_action = entries.get(index).map(|entry| entry.action.clone());
+    }
+
     fn key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> Key {
         if !self.open {
             return Key::NotOpen;
@@ -146,25 +165,30 @@ impl PaletteView {
             "escape" => Key::Close,
             "up" => {
                 if !entries.is_empty() {
-                    self.selected = self.selected.checked_sub(1).unwrap_or(entries.len() - 1);
-                    self.scroll
-                        .scroll_to_item(child_index(&entries, self.selected));
+                    let current = self.resolve_selected(&entries);
+                    let next = current.checked_sub(1).unwrap_or(entries.len() - 1);
+                    self.select(&entries, next);
+                    self.scroll.scroll_to_item(child_index(&entries, next));
                     cx.notify();
                 }
                 Key::Handled
             }
             "down" => {
                 if !entries.is_empty() {
-                    self.selected = (self.selected + 1) % entries.len();
-                    self.scroll
-                        .scroll_to_item(child_index(&entries, self.selected));
+                    let current = self.resolve_selected(&entries);
+                    let next = (current + 1) % entries.len();
+                    self.select(&entries, next);
+                    self.scroll.scroll_to_item(child_index(&entries, next));
                     cx.notify();
                 }
                 Key::Handled
             }
-            "enter" => entries
-                .get(self.selected)
-                .map_or(Key::Handled, |entry| Key::Run(entry.action.clone())),
+            "enter" => {
+                let selected = self.resolve_selected(&entries);
+                entries
+                    .get(selected)
+                    .map_or(Key::Handled, |entry| Key::Run(entry.action.clone()))
+            }
             _ if is_text_keystroke(keystroke) => Key::Text,
             _ => Key::Handled,
         }
@@ -300,6 +324,7 @@ impl PaletteView {
                 view.update(cx, |view, cx| {
                     text.clone_into(&mut view.query);
                     view.selected = 0;
+                    view.selected_action = None;
                     view.scroll = ScrollHandle::new();
                     cx.notify();
                 });
@@ -519,11 +544,7 @@ impl PaletteView {
         let top_offset = PALETTE_TOP + (1.0 - rise_progress) * RISE_DISTANCE;
 
         let entries = self.entries(cx);
-        let selected = if entries.is_empty() {
-            0
-        } else {
-            self.selected.min(entries.len() - 1)
-        };
+        let selected = self.resolve_selected(&entries);
         let input = self.search_input(cx);
         let rem = window.rem_size();
         let top = unit(top_offset).to_pixels(rem);

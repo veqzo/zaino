@@ -90,15 +90,7 @@ impl TicketDetailsState {
     }
 }
 
-/// Renders the Ticket details card, anchored by the caller.
-pub(crate) fn render_ticket_details<V: 'static>(
-    view: &TicketDetailsView,
-    first: &gpui::FocusHandle,
-    cx: &mut Context<V>,
-    on_refresh: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
-    pinned: bool,
-    on_pin: impl Fn(&mut V, bool, &mut Window, &mut Context<V>) + 'static,
-) -> Stateful<Div> {
+fn ticket_summary<V: 'static>(view: &TicketDetailsView, cx: &mut Context<V>) -> Stateful<Div> {
     let mut card = div()
         .id("ticket-details")
         .debug_selector(|| "ticket-details".into())
@@ -181,7 +173,18 @@ pub(crate) fn render_ticket_details<V: 'static>(
                 .child(recovery.clone()),
         );
     }
-
+    card
+}
+/// Renders the Ticket details card, anchored by the caller.
+pub(crate) fn render_ticket_details<V: 'static>(
+    view: &TicketDetailsView,
+    first: &gpui::FocusHandle,
+    cx: &mut Context<V>,
+    on_refresh: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    pinned: bool,
+    on_pin: impl Fn(&mut V, bool, &mut Window, &mut Context<V>) + 'static,
+) -> Stateful<Div> {
+    let card = ticket_summary(view, cx);
     let mut actions = div()
         .flex()
         .items_center()

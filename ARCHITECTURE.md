@@ -20,10 +20,14 @@ Workspaces, the RTK install or one Session. A read of that thing waits for
 the earlier changes. `session.create` waits for earlier Store and Workspace
 changes, and nothing waits for it. `daemon.shutdown` and `daemon.restart`
 wait for all earlier changes except a Session start.
-`workspace.cancel_operation` waits for nothing. The table is in
-[order.rs](crates/zaino-daemon/src/server/order.rs). A new method that
-changes something needs a row there. The Store mutation lock still orders
-changes between connections.
+`workspace.cancel_operation` waits for nothing. The wire parser maps each
+known name to `zaino_protocol::Method`, a closed enum. The ordering table
+in [order.rs](crates/zaino-daemon/src/server/order.rs), the time-limit table
+in `method_rules.rs` and `dispatch_request` match every `Method` variant with
+no wildcard, so a new method does not compile until it has an ordering
+decision, a time limit and repeat rule, and a handler. An unknown name stays
+`None` and returns `method.not_found` after envelope and handshake
+validation. The Store mutation lock still orders changes between connections.
 
 Notifications wait while a running request can emit its own, so a response
 goes out before the notifications that the request causes. A Session start
@@ -76,7 +80,7 @@ timer. A new Session and a new prompt check the folder before a Harness starts.
 | `zaino-daemon` | `zaino-protocol`, `zaino-config`, `zaino-harness` | Store and native I/O, CLI, and WebSocket server |
 | `zaino` | `zaino-protocol`, `zaino-config` | Native GPUI Client for Windows, macOS and Linux. Uses official `gpui` and `gpui_platform`, pinned to [one Git commit](#gpui-source) |
 
-The Client accesses the Store through the Daemon's wire API. The synchronous core computes plans without an async runtime or process globals. The Daemon owns filesystem writes and subprocesses. Async concurrency stays at the Daemon and Client edges. File replacement goes through the atomic helper in `zaino-config`; the Client and Daemon supply the retry clock, so a Windows retry wait does not block an async worker. Directory and link moves keep a reasoned `#[expect]` for the raw rename. [Tidy](crates/zaino-daemon/tests/tidy.rs) checks the manifest dependencies.
+The Client accesses the Store through the Daemon's wire API. The synchronous core computes plans without an async runtime or process globals. The Daemon owns filesystem writes and subprocesses. Async concurrency stays at the Daemon and Client edges. File replacement goes through the atomic helper in `zaino-config`; the Client and Daemon supply the retry clock, so a Windows retry wait does not block an async worker. Directory and link moves keep a reasoned `#[expect]` for the raw rename. `zaino-harness` imports only `zaino_protocol::HarnessKind`, the shared Harness identity used by `Harness`, Session DTOs and the Client. [Tidy](crates/zaino-daemon/tests/tidy.rs) checks the manifest dependencies and that import restriction.
 
 ### GPUI source
 

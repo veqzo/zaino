@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 use zaino_harness::Harness;
 use zaino_protocol::{
     DOMAIN_ERROR, METHOD_SESSION_ARCHIVE, METHOD_SESSION_CANCEL, METHOD_SESSION_CREATE,
-    METHOD_SESSION_GET, METHOD_SESSION_PROMPT, METHOD_WORKSPACE_ADD,
+    METHOD_SESSION_GET, METHOD_SESSION_PROMPT, METHOD_SESSION_SET_MODE, METHOD_SESSION_SET_MODEL,
+    METHOD_SESSION_SUBSCRIBE, METHOD_WORKSPACE_ADD,
 };
 
 use super::{
@@ -258,6 +259,197 @@ async fn run_case(harness: Harness, behavior: BadBehavior) -> anyhow::Result<()>
                 "stdin-eof-ignoring process {old_pid} survived archive"
             );
         }
+        BadBehavior::ModelSwitchInvalidatesOption => {
+            let initial = session_get(&mut ws, &mut next_id, &session_id).await?;
+            assert_eq!(
+                initial["result"]["session"]["model"]["current_id"], "fast",
+                "{initial}"
+            );
+            let switched = rpc(
+                &mut ws,
+                &mut next_id,
+                METHOD_SESSION_SET_MODEL,
+                json!({"session_id": session_id, "model_id": "deep"}),
+            )
+            .await?;
+            assert!(switched["error"].is_null(), "{switched}");
+            let updated = &switched["result"]["session"];
+            assert_eq!(updated["model"]["current_id"], "deep", "{switched}");
+            assert_eq!(updated["mode"]["current_id"], "plan", "{switched}");
+            let modes = available_ids(&updated["mode"])?;
+            assert_eq!(modes, ["plan", "default"], "{switched}");
+            let replay = rpc(
+                &mut ws,
+                &mut next_id,
+                METHOD_SESSION_SUBSCRIBE,
+                json!({"session_id": session_id, "after_seq": 0}),
+            )
+            .await?;
+            let events = replay["result"]["events"].as_array().context("events")?;
+            assert!(
+                events.iter().any(|event| {
+                    event["event"]["kind"] == "model_mode_changed"
+                        && event["event"]["model"]["current_id"] == "deep"
+                        && event["event"]["mode"]["current_id"] == "plan"
+                        && event["event"]["mode"]["available"]
+                            .as_array()
+                            .is_some_and(|available| {
+                                !available.iter().any(|option| option["id"] == "review")
+                            })
+                }),
+                "missing full option state update: {replay}"
+            );
+            let mode = rpc(
+                &mut ws,
+                &mut next_id,
+                METHOD_SESSION_SET_MODE,
+                json!({"session_id": session_id, "mode_id": "default"}),
+            )
+            .await?;
+            assert!(mode["error"].is_null(), "{mode}");
+            assert_eq!(
+                mode["result"]["session"]["mode"]["current_id"], "default",
+                "{mode}"
+            );
+        }
+        BadBehavior::RestoresSelectionsBeforePrompt => {
+            let model = rpc(
+                &mut ws,
+                &mut next_id,
+                METHOD_SESSION_SET_MODEL,
+                json!({"session_id": session_id, "model_id": "deep"}),
+            )
+            .await?;
+            assert!(model["error"].is_null(), "{model}");
+            let mode = rpc(
+                &mut ws,
+                &mut next_id,
+                METHOD_SESSION_SET_MODE,
+                json!({"session_id": session_id, "mode_id": "plan"}),
+            )
+            .await?;
+            assert!(mode["error"].is_null(), "{mode}");
+            drop(ws);
+            test = test.restart().await?;
+            ws = test.connect().await?;
+            initialize_v3(&mut ws, 1).await?;
+            next_id = 2;
+            let prompted = rpc(
+                &mut ws,
+                &mut next_id,
+                METHOD_SESSION_PROMPT,
+                json!({"session_id": session_id, "text": "resumed"}),
+            )
+            .await?;
+            assert!(prompted["error"].is_null(), "{prompted}");
+            let session = &prompted["result"]["session"];
+            assert_eq!(session["model"]["current_id"], "deep", "{prompted}");
+            assert_eq!(session["mode"]["current_id"], "plan", "{prompted}");
+            assert!(!available_ids(&session["model"])?.is_empty(), "{prompted}");
+            assert!(!available_ids(&session["mode"])?.is_empty(), "{prompted}");
+            let events = wait_event(&mut ws, |seen| {
+                chunk_event(seen, "echo:resumed") && chunk_event(seen, "state:model=deep mode=plan")
+            })
+            .await?;
+            assert!(
+                chunk_event(&events, "state:model=deep mode=plan"),
+                "restored selections did not arrive before the prompt: {events:?}"
+            );
+            let replay = rpc(
+                &mut ws,
+                &mut next_id,
+                METHOD_SESSION_SUBSCRIBE,
+                json!({"session_id": session_id, "after_seq": 0}),
+            )
+            .await?;
+            let replayed = replay["result"]["events"].as_array().context("events")?;
+            assert!(
+                replayed.iter().any(|event| {
+                    event["event"]["kind"] == "model_mode_changed"
+                        && event["event"]["model"]["current_id"] == "deep"
+                        && event["event"]["mode"]["current_id"] == "plan"
+                        && event["event"]["model"]["available"]
+                            .as_array()
+                            .is_some_and(|available| !available.is_empty())
+                        && event["event"]["mode"]["available"]
+                            .as_array()
+                            .is_some_and(|available| !available.is_empty())
+                }),
+                "missing restored options: {replay}"
+            );
+        }
+        BadBehavior::CommandChangesMode => {
+            let initial = session_get(&mut ws, &mut next_id, &session_id).await?;
+            let after_seq = initial["result"]["session"]["latest_seq"].clone();
+            let mut listener = test.connect().await?;
+            initialize_v3(&mut listener, 1).await?;
+            let mut listener_id = 2_i64;
+            let subscribed = rpc(
+                &mut listener,
+                &mut listener_id,
+                METHOD_SESSION_SUBSCRIBE,
+                json!({"session_id": session_id, "after_seq": after_seq}),
+            )
+            .await?;
+            assert!(subscribed["error"].is_null(), "{subscribed}");
+            let prompted = rpc(
+                &mut ws,
+                &mut next_id,
+                METHOD_SESSION_PROMPT,
+                json!({"session_id": session_id, "text": "command"}),
+            )
+            .await?;
+            assert!(prompted["error"].is_null(), "{prompted}");
+            let events = wait_event(&mut listener, |seen| {
+                state_event(seen, "idle", "turn_completed")
+            })
+            .await?;
+            assert!(
+                events.iter().any(|event| {
+                    event["event"]["kind"] == "model_mode_changed"
+                        && event["event"]["mode"]["current_id"] == "plan"
+                }),
+                "mode change was not published: {events:?}"
+            );
+            let current = session_get(&mut ws, &mut next_id, &session_id).await?;
+            let session = &current["result"]["session"];
+            assert_eq!(session["mode"]["current_id"], "plan", "{current}");
+            assert_eq!(session["mode"]["current_name"], "Plan", "{current}");
+        }
+        BadBehavior::ReportsDifferentSelection => {
+            for (method, params, requested, reported) in [
+                (
+                    METHOD_SESSION_SET_MODEL,
+                    json!({"session_id": session_id, "model_id": "deep"}),
+                    "deep",
+                    "fast",
+                ),
+                (
+                    METHOD_SESSION_SET_MODE,
+                    json!({"session_id": session_id, "mode_id": "plan"}),
+                    "plan",
+                    "default",
+                ),
+            ] {
+                let reply = rpc(&mut ws, &mut next_id, method, params).await?;
+                assert_eq!(reply["error"]["code"], DOMAIN_ERROR, "{reply}");
+                let message = reply["error"]["message"].as_str().unwrap_or("");
+                assert!(
+                    message.contains(requested) && message.contains(reported),
+                    "error must name requested `{requested}` and reported `{reported}`: {reply}"
+                );
+                let current = session_get(&mut ws, &mut next_id, &session_id).await?;
+                let field = if method == METHOD_SESSION_SET_MODEL {
+                    "model"
+                } else {
+                    "mode"
+                };
+                assert_eq!(
+                    current["result"]["session"][field]["current_id"], reported,
+                    "{current}"
+                );
+            }
+        }
     }
 
     finish_case(
@@ -446,6 +638,15 @@ fn session_state(reply: &Value) -> anyhow::Result<&str> {
     reply["result"]["session"]["state"]
         .as_str()
         .context("Session state")
+}
+
+fn available_ids(selection: &Value) -> anyhow::Result<Vec<&str>> {
+    selection["available"]
+        .as_array()
+        .context("selection available")?
+        .iter()
+        .map(|option| option["id"].as_str().context("selection option id"))
+        .collect()
 }
 
 fn error_message(seen: &[Value], reason: &str) -> String {

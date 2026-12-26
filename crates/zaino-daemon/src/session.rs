@@ -128,6 +128,13 @@ pub(crate) enum SessionError {
     /// The live Harness did not advertise a switch or the requested choice.
     #[error("Harness did not advertise the requested {0}")]
     SelectionNotAdvertised(&'static str),
+    /// The Harness kept a different value than the requested selection.
+    #[error("Harness reported {kind} `{reported}` for requested `{requested}`")]
+    SelectionMismatch {
+        kind: &'static str,
+        requested: String,
+        reported: String,
+    },
     /// Underlying ACP transport error.
     #[error("{0}")]
     Acp(#[from] AcpError),
@@ -252,6 +259,7 @@ struct SessionRecord {
     /// Relays shared login links while `acp` runs.
     relay: Option<CredentialRelay>,
     config_options: HashMap<SelectionKind, String>,
+    selection_reports: HashMap<SelectionKind, u64>,
     // While pinned, keep the latest signal for unpin.
     observed: Option<zaino_protocol::TicketBinding>,
     gh_writes: gh_write::Tracker,
@@ -580,6 +588,7 @@ fn load_persisted_sessions(
             acp: None,
             relay: None,
             config_options: HashMap::new(),
+            selection_reports: HashMap::new(),
             gh_writes: gh_write::Tracker::default(),
             archiving: false,
             store: store.clone(),
@@ -945,6 +954,7 @@ impl SessionManager {
             acp: Some(Arc::clone(&acp)),
             relay: None,
             config_options: HashMap::new(),
+            selection_reports: HashMap::new(),
             observed: None,
             gh_writes: gh_write::Tracker::default(),
             archiving: false,
@@ -1513,7 +1523,7 @@ impl SessionManager {
     ) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
         let _lifecycle = entry.lifecycle.lock().await;
-        let (acp, agent_session_id, config_id) = {
+        let (acp, agent_session_id, config_id, reported_before) = {
             let mut record = entry.record.lock().await;
             if record.dto.archived {
                 return Err(SessionError::Archived {
@@ -1537,11 +1547,29 @@ impl SessionManager {
                 acp,
                 agent_session_id,
                 record.config_options.get(&kind).cloned(),
+                record.selection_reports.get(&kind).copied().unwrap_or(0),
             )
         };
-        Ok(acp
-            .switch_selection(&agent_session_id, kind, id, config_id)
-            .await?)
+        let dto = acp
+            .switch_selection(
+                &agent_session_id,
+                kind,
+                id.clone(),
+                config_id,
+                reported_before,
+            )
+            .await?;
+        let reported = selection(&dto, kind).map(|selection| selection.current_id.clone());
+        if let Some(reported) = reported
+            && reported != id
+        {
+            return Err(SessionError::SelectionMismatch {
+                kind: kind.name(),
+                requested: id,
+                reported,
+            });
+        }
+        Ok(dto)
     }
 
     /// Answers open permission requests with `cancelled`, then sends `session/cancel`.
@@ -2063,7 +2091,6 @@ impl SessionManager {
         }
         if let Some((kind, id)) = SelectionKind::from_update(params) {
             if params.get("sessionId").and_then(Value::as_str) == record.agent_session_id.as_deref()
-                && !record.config_options.contains_key(&kind)
             {
                 update_selection(record, &self.notifications, kind, id);
             }
@@ -2188,8 +2215,21 @@ impl SessionManager {
                         }
                         if !guard.dto.archived {
                             match change.update {
-                                SelectionUpdate::Current(kind, id) => {
-                                    update_selection(&mut guard, &manager.notifications, kind, &id);
+                                SelectionUpdate::Current {
+                                    kind,
+                                    requested,
+                                    reported_before,
+                                } => {
+                                    let current =
+                                        guard.selection_reports.get(&kind).copied().unwrap_or(0);
+                                    if current == reported_before {
+                                        update_selection(
+                                            &mut guard,
+                                            &manager.notifications,
+                                            kind,
+                                            &requested,
+                                        );
+                                    }
                                 }
                                 SelectionUpdate::ConfigOptions(options) => {
                                     if apply_advertisement(
@@ -2429,6 +2469,7 @@ fn apply_advertisement(record: &mut SessionRecord, result: &Value) -> bool {
     let mut changed = false;
     record.config_options.clear();
     for kind in SelectionKind::ALL {
+        bump_selection_report(record, kind);
         let advertised = if result["configOptions"].is_array() {
             kind.config_option(&result["configOptions"])
                 .map(|(id, selection)| {
@@ -2457,12 +2498,24 @@ fn selection_mut(dto: &mut SessionDto, kind: SelectionKind) -> &mut Option<Sessi
     }
 }
 
+fn selection(dto: &SessionDto, kind: SelectionKind) -> Option<&SessionSelection> {
+    match kind {
+        SelectionKind::Model => dto.model.as_ref(),
+        SelectionKind::Mode => dto.mode.as_ref(),
+    }
+}
+
+fn bump_selection_report(record: &mut SessionRecord, kind: SelectionKind) {
+    *record.selection_reports.entry(kind).or_insert(0) += 1;
+}
+
 fn update_selection(
     record: &mut SessionRecord,
     notifications: &Notifier,
     kind: SelectionKind,
     id: &str,
 ) {
+    bump_selection_report(record, kind);
     let selection = selection_mut(&mut record.dto, kind);
     if selection
         .as_ref()
@@ -3637,6 +3690,7 @@ mod tests {
             acp: None,
             relay: None,
             config_options: HashMap::new(),
+            selection_reports: HashMap::new(),
             observed: None,
             gh_writes: gh_write::Tracker::default(),
             archiving: false,

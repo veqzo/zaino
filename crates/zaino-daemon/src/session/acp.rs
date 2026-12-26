@@ -65,7 +65,11 @@ pub(crate) struct SelectionChange {
 
 #[derive(Debug)]
 pub(crate) enum SelectionUpdate {
-    Current(SelectionKind, String),
+    Current {
+        kind: SelectionKind,
+        requested: String,
+        reported_before: u64,
+    },
     ConfigOptions(Value),
 }
 
@@ -169,6 +173,7 @@ impl SelectionKind {
         session_id: &str,
         choice: String,
         config_id: Option<&str>,
+        reported_before: u64,
     ) -> (&'static str, Value, SelectionUpdate) {
         if let Some(config_id) = config_id {
             return (
@@ -186,7 +191,11 @@ impl SelectionKind {
         (
             method,
             json!({"sessionId": session_id, key: choice}),
-            SelectionUpdate::Current(self, choice),
+            SelectionUpdate::Current {
+                kind: self,
+                requested: choice,
+                reported_before,
+            },
         )
     }
 
@@ -1246,7 +1255,7 @@ impl AcpClient {
             )));
         }
         let (method, params, update) =
-            kind.request(agent_session_id, stored.to_owned(), config_id.as_deref());
+            kind.request(agent_session_id, stored.to_owned(), config_id.as_deref(), 0);
         let (applied, _) = oneshot::channel();
         let reply = match self
             .request_with_selection(
@@ -1323,7 +1332,7 @@ impl AcpClient {
         }
         // Keep the acknowledgement ordered after earlier startup updates.
         // The Session pump will apply it once the record is published.
-        let (method, params, update) = kind.request(id, model.to_owned(), config_id.as_deref());
+        let (method, params, update) = kind.request(id, model.to_owned(), config_id.as_deref(), 0);
         let (applied, _) = oneshot::channel();
         let mut reply = self
             .request_with_selection(
@@ -1376,8 +1385,10 @@ impl AcpClient {
         kind: SelectionKind,
         id: String,
         config_id: Option<String>,
+        reported_before: u64,
     ) -> Result<SessionDto, AcpError> {
-        let (method, params, update) = kind.request(agent_session_id, id, config_id.as_deref());
+        let (method, params, update) =
+            kind.request(agent_session_id, id, config_id.as_deref(), reported_before);
         let (applied, committed) = oneshot::channel();
         self.request_with_selection(
             method,

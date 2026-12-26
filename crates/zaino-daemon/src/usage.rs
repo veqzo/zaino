@@ -654,8 +654,16 @@ impl UsageManager {
                     &shutdown,
                 )
                 .await;
-            drop(child.kill().await);
-            drop(child.wait().await);
+            #[cfg(not(windows))]
+            {
+                drop(child.kill().await);
+                drop(child.wait().await);
+            }
+            #[cfg(windows)]
+            {
+                drop(child.job);
+                drop(tokio::task::spawn_blocking(move || child.process.wait()).await);
+            }
             match exit {
                 AppServerExit::Shutdown => break,
                 AppServerExit::NoDemand | AppServerExit::RefusedStop => {
@@ -696,7 +704,7 @@ impl UsageManager {
     async fn drive_persistent_app_server(
         &self,
         harness: Harness,
-        child: &mut tokio::process::Child,
+        child: &mut AppServerChild,
         reader: &AppServerUsageReader,
         config: AppServerConfig,
         login_digest: [u8; 32],
@@ -1394,29 +1402,55 @@ fn login_file_digest(reader: &AppServerUsageReader, home: &Path) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+#[cfg(not(windows))]
+type AppServerChild = tokio::process::Child;
+
+#[cfg(windows)]
+struct AppServerChild {
+    job: win32job::Job,
+    process: std::process::Child,
+    stdin: Option<tokio::process::ChildStdin>,
+    stdout: Option<tokio::process::ChildStdout>,
+}
+
 fn spawn_app_server(
     program: &std::ffi::OsStr,
     leading_args: &[std::ffi::OsString],
     reader: &AppServerUsageReader,
     working_dir: &Path,
-) -> Option<tokio::process::Child> {
+) -> Option<AppServerChild> {
     let mut command = Command::new(program);
     command.args(leading_args);
     command.args(reader.args);
     strip_secret_env(&mut command);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
     command
         .current_dir(working_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()
+        .stderr(Stdio::null());
+    #[cfg(not(windows))]
+    {
+        command.kill_on_drop(true).spawn().ok()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+
+        let job = crate::windows_job::create_kill_on_close().ok()?;
+        let (mut process, job) =
+            crate::windows_job::spawn(command.as_std_mut(), job, |job, child| {
+                job.assign_process(child.as_raw_handle() as isize)
+            })
+            .ok()?;
+        let stdin = tokio::process::ChildStdin::from_std(process.stdin.take()?).ok()?;
+        let stdout = tokio::process::ChildStdout::from_std(process.stdout.take()?).ok()?;
+        Some(AppServerChild {
+            job,
+            process,
+            stdin: Some(stdin),
+            stdout: Some(stdout),
+        })
+    }
 }
 
 async fn write_json_line(

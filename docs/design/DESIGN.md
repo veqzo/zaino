@@ -182,7 +182,7 @@ Offline, the composer stays at the bottom and is disabled. One line above it giv
 
 ### 4.5 Composer dock (max 660, padding 0 20 14)
 - **Context row** above the box, 30px chips: **branch chip** (18px workspace tile, branch icon, branch in mono 11.5) · **Session Progress pill** (§16.3) · spacer · **diff pill** `+40 −5` (opens the drawer on Diff).
-- **Box:** multiline input, placeholder "Ask the agent or reference @files…", model button with the Harness icon, mode button (popovers open upward), role button with the Role icon and a capitalized name ("Implementer", opens drawer), round 30px send. The three buttons use the quiet style of the mockup's model and role buttons. The mode that asks before each action is called "Ask first" for every Harness. Other modes keep the name of their Harness. Enter sends, Shift+Enter inserts a newline.
+- **Box:** multiline input, placeholder "Ask the agent or reference @files…", model button with the Harness icon, mode button (popovers open upward), role button with the Role icon and a capitalized name ("Implementer", opens drawer), round 30px send. The three buttons use the quiet style of the mockup's model and role buttons. The mode that asks before each action is called "Ask first" for every Harness. Other modes keep the name of their Harness. A Harness without a mode that asks before each action (OpenCode) keeps its own mode names. Enter sends, Shift+Enter inserts a newline.
 
 ### 4.6 New session (column 680, vertically centred, gap 14)
 1. Title "New session".

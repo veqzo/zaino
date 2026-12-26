@@ -1,7 +1,8 @@
 //! Toasts, the usage notice, the offline bar and overlay scrollbars (#252).
 use super::*;
-use crate::daemon_client::DaemonClientError;
+use crate::daemon_client::{DaemonClientError, DaemonNotification};
 use crate::model::ConnectionState;
+use crate::model::settings::UiScale;
 
 /// Settles motion without the Reduce motion setting.
 fn settle(fixture: &mut Fixture) {
@@ -104,6 +105,11 @@ async fn offline_bar_stays_inside_the_rounded_panel(app: &mut TestAppContext) {
             let page = cx.new(|cx| crate::ui::views::SettingsPage::new(rt.clone(), None, cx));
             ZainoShell::build(rt, fonts, page, cx)
         });
+        peer.update(cx, |peer, _| {
+            *peer.connection = ConnectionState::Offline {
+                reason: "gone".into(),
+            };
+        });
         shell.set_remotes(vec![("vps".into(), peer)], cx);
         *shell.connection = ConnectionState::Offline {
             reason: "gone".into(),
@@ -112,7 +118,7 @@ async fn offline_bar_stays_inside_the_rounded_panel(app: &mut TestAppContext) {
     });
     let main = fixture.wait("main-panel");
     let first = fixture.wait("daemon-select-0");
-    let reconnect = fixture.wait("daemon-reconnect-0");
+    let reconnect = fixture.wait("daemon-reconnect-1");
     assert!(first.top() - main.top() >= px(12.0), "{first:?} {main:?}");
     assert!(
         main.right() - reconnect.right() >= px(14.0),
@@ -196,7 +202,7 @@ async fn settings_scrollbar_stays_clear_of_cards_at_each_supported_width(app: &m
 }
 
 #[gpui::test]
-async fn scrollbar_covers_the_virtualized_timeline(app: &mut TestAppContext) {
+async fn timeline_scrollbar_stays_in_the_right_gutter(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     for seq in 1..=200 {
         fixture.client.record_session_event(SessionEventEnvelope {
@@ -213,5 +219,197 @@ async fn scrollbar_covers_the_virtualized_timeline(app: &mut TestAppContext) {
     fixture.freeze_motion();
     let thumb = fixture.wait("scrollbar-session-timeline");
     let timeline = fixture.wait("session-timeline");
-    assert!(thumb.bottom() <= timeline.bottom() && thumb.right() == timeline.right() - px(2.0));
+    let column = fixture.wait("session-column");
+    assert!(thumb.bottom() <= timeline.bottom());
+    assert!(
+        thumb.left() >= timeline.right(),
+        "scrollbar covers the timeline: thumb {thumb:?}, timeline {timeline:?}"
+    );
+    assert!(
+        thumb.right() <= column.right(),
+        "scrollbar leaves the column: thumb {thumb:?}, column {column:?}"
+    );
+}
+
+#[gpui::test]
+async fn offline_session_keeps_composer_at_bottom_with_one_reconnect_line(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture
+        .client
+        .emit_notification(DaemonNotification::ConnectionClosed {
+            reason: "connection closed".into(),
+        });
+    let notice = fixture.wait("session-offline-notice");
+    let reason = fixture.wait("session-offline-reason");
+    let composer = fixture.wait("session-composer-box");
+    let main = fixture.wait("main-panel");
+    assert!(fixture.view.drawn_bounds("session-meta").is_none());
+    assert_eq!(reason.left(), composer.left());
+    assert!(notice.bottom() <= composer.top());
+    assert!(composer.bottom() <= main.bottom());
+    assert!(
+        main.bottom() - composer.bottom() <= px(30.0),
+        "composer left the bottom of the page: {composer:?} in {main:?}"
+    );
+    assert!(fixture.view.drawn_bounds("offline-bar").is_none());
+    assert!(fixture.view.drawn_bounds("offline-retry-btn").is_none());
+    assert!(fixture.view.drawn_bounds("Daemon offline").is_none());
+    assert!(fixture.wait("offline-reconnect-btn").size.width > px(0.0));
+    assert!(fixture.view.drawn_bounds("session-cancel").is_none());
+    assert!(fixture.view.drawn_bounds("session-send").is_none());
+    assert!(fixture.view.drawn_bounds("session-progress-pill").is_none());
+}
+
+#[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+async fn offline_composer_is_disabled_and_editable_after_reconnect(app: &mut TestAppContext) {
+    use crate::daemon_client::DaemonClient as _;
+
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    let draft_focus = fixture
+        .root_shell
+        .read_with(&fixture.view, |shell, _| {
+            shell
+                .workspace_shell
+                .sessions
+                .draft_focus(&fixture.session_id)
+        })
+        .expect("draft focus");
+    fixture.click("session-composer");
+    fixture.view.simulate_input("keep this");
+    fixture.wait_until("draft", |f| {
+        f.root_shell.read_with(&f.view, |shell, _| {
+            shell.workspace_shell.sessions.draft_text(&f.session_id) == Some("keep this")
+        })
+    });
+    fixture.root_shell.update(&mut fixture.view, |shell, cx| {
+        *shell.connection = ConnectionState::Offline {
+            reason: "connection closed".into(),
+        };
+        cx.notify();
+    });
+    fixture.wait("session-composer-disabled");
+    assert_ne!(
+        fixture.view.update(|window, cx| window.focused(cx)),
+        Some(draft_focus),
+        "the disabled composer must not show a text cursor"
+    );
+    fixture.click("session-composer");
+    fixture.view.simulate_input(" typed");
+    fixture.view.simulate_keystrokes("enter");
+    fixture.view.platform().write_clipboard(
+        gpui::ClipboardKind::Standard,
+        gpui::ClipboardItem::new_string("pasted".into()),
+    );
+    let paste = if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    };
+    fixture.view.simulate_keystrokes(paste);
+    fixture.view.run_until_parked_with_frame();
+    fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        assert_eq!(
+            shell
+                .workspace_shell
+                .sessions
+                .draft_text(&fixture.session_id),
+            Some("keep this"),
+            "typing, paste and Enter must not change the disabled draft"
+        );
+    });
+    let history = fixture
+        .client
+        .session_subscribe(zaino_protocol::SessionSubscribeParams {
+            session_id: fixture.session_id.clone(),
+            after_seq: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        history
+            .events
+            .iter()
+            .all(|event| !matches!(event.event, SessionEventKind::PromptSubmitted { .. })),
+        "Enter sent the disabled draft"
+    );
+
+    let init = fixture.client.initialize().await.unwrap();
+    let client = fixture.client.clone();
+    fixture.root_shell.update(&mut fixture.view, |shell, cx| {
+        shell.attach_daemon(client, init, None, cx);
+    });
+    fixture.wait_until("connected", |f| {
+        f.root_shell
+            .read_with(&f.view, |shell, _| shell.connection.is_connected())
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.view.run_until_parked_with_frame();
+        if fixture
+            .view
+            .drawn_bounds("session-composer-disabled")
+            .is_none()
+            && fixture.view.drawn_bounds("session-composer").is_some()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "online composer did not appear");
+        fixture
+            .runtime
+            .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+    }
+    fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        assert_eq!(
+            shell
+                .workspace_shell
+                .sessions
+                .draft_text(&fixture.session_id),
+            Some("keep this")
+        );
+    });
+    fixture.click("session-composer");
+    fixture.view.simulate_input(" more");
+    fixture.wait_until("editable draft", |f| {
+        f.root_shell.read_with(&f.view, |shell, _| {
+            shell.workspace_shell.sessions.draft_text(&f.session_id) == Some("keep this more")
+        })
+    });
+}
+
+#[gpui::test]
+async fn offline_reconnect_label_is_centered_at_each_scale(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture
+        .client
+        .emit_notification(DaemonNotification::ConnectionClosed {
+            reason: "connection closed".into(),
+        });
+    fixture.wait("offline-reconnect-btn");
+    for scale in [UiScale::Normal, UiScale::Largest] {
+        fixture.root_shell.update(&mut fixture.view, |shell, cx| {
+            shell
+                .settings_page
+                .update(cx, |page, cx| page.set_ui_scale(scale, cx));
+            cx.notify();
+        });
+        fixture.advance(100);
+        let button = fixture.wait("offline-reconnect-btn");
+        let label = fixture.wait("offline-reconnect-label");
+        let above = label.top() - button.top();
+        let below = button.bottom() - label.bottom();
+        assert!(
+            (above - below).abs() <= px(1.0),
+            "Reconnect label is not centered at {}%: above {above:?}, below {below:?}",
+            scale as u8
+        );
+    }
 }

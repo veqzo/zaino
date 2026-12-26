@@ -451,6 +451,7 @@ impl ZainoShell {
 
     fn render_stored_selection(
         control: SelectionControl,
+        harness_icon: IconName,
         selection: &SessionSelection,
     ) -> gpui::Stateful<Div> {
         let label = control.label();
@@ -460,18 +461,27 @@ impl ZainoShell {
             color: Some(colors::TRANSPARENT.to_hsla()),
             ..Default::default()
         };
-        div()
+        let mut button = div()
             .id(gpui::SharedString::from(format!("session-stored-{label}")))
             .debug_selector(move || format!("session-stored-{label}"))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
+            .gap(unit(5.0))
             .h(unit(28.0))
             .px(unit(11.0))
             .rounded_full()
             .text_size(unit(12.0))
-            .text_color(colors::TEXT_MUTED.to_hsla())
+            .text_color(colors::TEXT_MUTED.to_hsla());
+        if control == SelectionControl::Model {
+            button = button.child(
+                div()
+                    .debug_selector(|| "session-model-icon".into())
+                    .child(icon(harness_icon, colors::TEXT_2).size(unit(12.0))),
+            );
+        }
+        button
             .child(
                 gpui::StyledText::new(gpui::SharedString::from(text))
                     .with_highlights([(arrow, highlight)]),
@@ -486,14 +496,27 @@ impl ZainoShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let label = session.role.as_deref().unwrap_or("Default").to_owned();
+        let role = session.role.as_deref().filter(|name| !name.is_empty());
+        let label = capitalize_role(role);
+        let role_icon = new_session::role_icon(role.unwrap_or("Default"));
+        let label_selector = format!("session-role-label-{label}");
         div().child(
             shared_button("session-role", Button::Quiet, true, window, cx)
                 .debug_selector(|| "session-role".into())
                 .h(unit(28.0))
                 .px(unit(11.0))
                 .rounded_full()
-                .child(label)
+                .gap(unit(6.0))
+                .child(
+                    div()
+                        .debug_selector(|| "session-role-icon".into())
+                        .child(icon(role_icon, colors::TEXT_MUTED).size(unit(14.0))),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || label_selector.clone())
+                        .child(label),
+                )
                 .on_click(cx.listener(|shell, _, _, cx| {
                     shell.workspace_shell.selection_menu = None;
                     shell.open_effective_panel(cx);
@@ -534,7 +557,6 @@ impl ZainoShell {
                 .flex()
                 .flex_col()
                 .items_center()
-                .child(self.render_session_metadata(&session, cx))
                 .children(session.policy_rules_unenforced.then(|| {
                     div()
                         .debug_selector(|| "session-policy-rules-notice".into())
@@ -592,6 +614,7 @@ impl ZainoShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let harness_icon = crate::harness_look::harness_icon(&session.harness);
         let mut controls = div().flex().items_center().gap(unit(6.0));
         for (control, selection) in [
             (SelectionControl::Model, &session.model),
@@ -602,11 +625,16 @@ impl ZainoShell {
             };
             if selection.available.is_empty() {
                 if !selection.current_id.is_empty() {
-                    controls = controls.child(Self::render_stored_selection(control, selection));
+                    controls = controls.child(Self::render_stored_selection(
+                        control,
+                        harness_icon,
+                        selection,
+                    ));
                 }
             } else {
                 controls = controls.child(self.render_selection_control(
                     &session.id,
+                    harness_icon,
                     control,
                     selection,
                     window,
@@ -615,6 +643,15 @@ impl ZainoShell {
             }
         }
         controls.child(Self::render_role_button(session, window, cx))
+    }
+}
+
+fn capitalize_role(role: Option<&str>) -> String {
+    let role = role.unwrap_or("Default");
+    let mut chars = role.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => "Default".to_owned(),
     }
 }
 

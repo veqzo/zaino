@@ -55,7 +55,6 @@ impl Page {
     const fn controls(self) -> &'static [&'static str] {
         match self {
             Self::Session => &[
-                "session-archive",
                 "composer-branch-chip",
                 "session-progress-pill",
                 "session-select-Model",
@@ -561,10 +560,10 @@ fn scaled_main_controls_fit_page_content(app: &mut TestAppContext) {
         }
         for page in Page::ALL {
             fixture.show(page);
-            let content = if page == Page::Settings {
-                fixture.wait("settings-content")
-            } else {
-                fixture.wait("scaled-page-content")
+            let content = match page {
+                Page::Settings => fixture.wait("settings-content"),
+                Page::Session => fixture.wait("main-panel"),
+                _ => fixture.wait("scaled-page-content"),
             };
             for selector in page.controls() {
                 let bounds = fixture.wait(selector);

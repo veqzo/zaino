@@ -163,53 +163,6 @@ pub(super) fn harness_display_name(harness: &str) -> &str {
 }
 
 impl ZainoShell {
-    pub(super) fn render_session_metadata(
-        &self,
-        session: &SessionDto,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let model = &self.workspace_shell.model;
-        let harness = harness_display_name(&session.harness);
-        let metadata = model.workspace(&session.workspace_id).map_or_else(
-            || harness.to_owned(),
-            |workspace| match &workspace.branch {
-                Some(branch) => format!("{} / {branch} · {harness}", workspace.name),
-                None => format!("{} · {harness}", workspace.name),
-            },
-        );
-        let id = session.id.clone();
-        let archiving = self.workspace_shell.sessions.archiving.contains(&id);
-        div()
-            .debug_selector(|| "session-meta".into())
-            .w_full()
-            .max_w(unit(660.0))
-            .px(unit(20.0))
-            .pt(unit(18.0))
-            .pb(unit(8.0))
-            .border_b_1()
-            .border_color(colors::BORDER_FAINT.to_hsla())
-            .text_size(unit(12.0))
-            .text_color(colors::TEXT_3.to_hsla())
-            .flex()
-            .justify_between()
-            .items_center()
-            .child(div().truncate().child(metadata))
-            .child(
-                div()
-                    .id("session-archive")
-                    .debug_selector(|| "session-archive".into())
-                    .keyboard_control()
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .px(unit(8.0))
-                    .py(unit(2.0))
-                    .rounded(unit(7.0))
-                    .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                    .child(if archiving { "Archiving…" } else { "Archive" })
-                    .on_click(cx.listener(move |shell, _, _, cx| shell.archive_session(&id, cx))),
-            )
-    }
-
     pub(in crate::ui::shell) fn archive_session(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -803,35 +756,38 @@ impl ZainoShell {
                         let painted = self.workspace_shell.sessions.selecting.painted.clone();
                         gpui::canvas(|_, _, _| {}, move |_, (), _, _| painted.clear()).absolute()
                     })
-                    .child(crate::ui::scrollbar::scrollbars_for(
-                        "session-timeline",
-                        crate::ui::scrollbar::ScrollSource::List(timeline.list.clone()),
-                        list(timeline.list.clone(), move |index, window, cx| {
-                            let now = cx.background_executor().now();
-                            let reduce = !motion_enabled(window, cx);
-                            let Some(shell) = weak.upgrade() else {
-                                return div().into_any_element();
-                            };
-                            let shell = shell.read(cx);
-                            let sessions = &shell.workspace_shell.sessions;
-                            let row = &sessions.timelines[&id].rows[index];
-                            shell.render_timeline_row(
-                                &id,
-                                index,
-                                row,
-                                &weak,
-                                RowRender {
-                                    window,
-                                    now,
-                                    reduce,
-                                    row: row.id,
-                                    selection: sessions.selecting.selection(&id),
-                                    painted: sessions.selecting.painted.clone(),
-                                },
-                            )
-                        })
-                        .size_full(),
-                    ))
+                    .child(
+                        crate::ui::scrollbar::scrollbars_for(
+                            "session-timeline",
+                            crate::ui::scrollbar::ScrollSource::List(timeline.list.clone()),
+                            list(timeline.list.clone(), move |index, window, cx| {
+                                let now = cx.background_executor().now();
+                                let reduce = !motion_enabled(window, cx);
+                                let Some(shell) = weak.upgrade() else {
+                                    return div().into_any_element();
+                                };
+                                let shell = shell.read(cx);
+                                let sessions = &shell.workspace_shell.sessions;
+                                let row = &sessions.timelines[&id].rows[index];
+                                shell.render_timeline_row(
+                                    &id,
+                                    index,
+                                    row,
+                                    &weak,
+                                    RowRender {
+                                        window,
+                                        now,
+                                        reduce,
+                                        row: row.id,
+                                        selection: sessions.selecting.selection(&id),
+                                        painted: sessions.selecting.painted.clone(),
+                                    },
+                                )
+                            })
+                            .size_full(),
+                        )
+                        .in_right_gutter(),
+                    )
                     .child(selecting::listener(
                         session.id.clone(),
                         timeline.list.clone(),

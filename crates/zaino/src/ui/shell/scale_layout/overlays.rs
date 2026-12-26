@@ -190,3 +190,40 @@ pub(super) fn check_menus(fixture: &mut Fixture) {
     fixture.settle();
     assert!(inside(fixture.wait("effective-suggestions"), content));
 }
+
+#[gpui::test]
+fn session_composer_fits_at_150_percent_on_the_minimum_window(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).unwrap();
+    fixture.show(Page::Session);
+    fixture.view.simulate_resize(size(px(1024.0), px(700.0))); // fixed-px: minimum window size
+    fixture.settle();
+    let main = fixture.wait("main-panel");
+    let composer = fixture.wait("session-composer-box");
+    assert!(
+        inside(composer, window_bounds()),
+        "composer is outside the window: {composer:?}"
+    );
+    assert!(
+        inside(composer, main),
+        "composer is outside the main panel: {composer:?} in {main:?}"
+    );
+    assert!(
+        fixture.view.drawn_bounds("scaled-page-content").is_none(),
+        "the Session page must not scroll as a page"
+    );
+    let page = format!("scaled-page-session-{}", fixture.session);
+    for name in [format!("scrollbar-{page}"), format!("scrollbar-x-{page}")] {
+        let name: &'static str = name.leak();
+        assert!(
+            fixture.view.drawn_bounds(name).is_none(),
+            "{name} shows an outer scrollbar"
+        );
+    }
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("scrollbar-session-timeline")
+            .is_some(),
+        "the timeline is the one scrolling area"
+    );
+}

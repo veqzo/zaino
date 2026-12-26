@@ -231,6 +231,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     usage_source: |_| crate::UsageSource::Unsupported(crate::UnsupportedReason::NoSource),
     usage_program: None,
     default_login_mode: crate::LoginMode::Shared,
+    asking_mode: None,
     secret_env_vars: &[],
     account_reader: None,
     acp_input_limit: Some(31 * 1024 * 1024),

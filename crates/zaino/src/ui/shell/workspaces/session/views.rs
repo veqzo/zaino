@@ -160,7 +160,7 @@ impl ZainoShell {
         // GPUI needs a definite height for a cached view. Measure again after
         // edits, including completion menu changes, before reusing the dock.
         let height = view.read(cx).height.clone();
-        let dock = div().w_full().max_w(unit(620.));
+        let dock = div().w_full().max_w(unit(660.));
         if let Some(h) = height.get() {
             dock.child(view.cached(StyleRefinement::default().w_full().h(h)))
         } else {

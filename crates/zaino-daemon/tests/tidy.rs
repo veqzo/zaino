@@ -821,7 +821,7 @@ fn gpui_check_rejects_direct_work_and_accepts_off_thread_work() {
     );
 }
 
-// These exact lines preserve the Phase 1 Store schema, collision rules, and
+// These exact lines preserve the Phase 1 Store schema and
 // legacy Markdown directives. Each entry covers one line, including duplicates.
 const STORE_FORMAT_HARNESS_NAMES: &[(&str, &str)] = &[
     (
@@ -831,10 +831,6 @@ const STORE_FORMAT_HARNESS_NAMES: &[(&str, &str)] = &[
     (
         "zaino-config/src/conditionals.rs",
         r#""/claude-only" => Some("<!-- /harness -->"),"#,
-    ),
-    (
-        "zaino-config/src/markdown_store.rs",
-        r#"for (harness, needs_implicit_invocation) in [("claude", false), ("agy", true)] {"#,
     ),
     (
         "zaino-config/src/structured_store/settings.rs",
@@ -1038,14 +1034,6 @@ const MCP_LITERAL_KEYS: [&str; 2] = [r#""mcpServers""#, r#""mcp_servers""#];
 // Permanent exception: the ACP protocol request field itself, matched by exact
 // occurrence count so moved lines stay allowed but new uses do not.
 const ACP_MCP_LITERAL_ALLOW: (&str, usize) = ("zaino-daemon/src/session/acp.rs", 2);
-// Shrinking allowlist: existing native config readers until #404 moves them into
-// the Harness adapters. Remove each entry when its file no longer has the key.
-const MCP_LITERAL_SHRINKING_ALLOW: &[&str] = &[
-    "zaino-daemon/src/drift.rs",
-    "zaino-daemon/src/generate/approval.rs",
-    "zaino-daemon/src/import/structured/mcp.rs",
-    "zaino-daemon/src/status/discovery.rs",
-];
 
 fn mcp_literal_hits(src: &str) -> Vec<(usize, &'static str)> {
     let mut hits = Vec::new();
@@ -1122,8 +1110,7 @@ fn shared_daemon_source_adds_no_native_mcp_key_literals() {
         .iter()
         .map(|(relative, src)| (relative.as_str(), src.as_str()))
         .collect::<Vec<_>>();
-    let violations =
-        mcp_literal_violations(&sources, ACP_MCP_LITERAL_ALLOW, MCP_LITERAL_SHRINKING_ALLOW);
+    let violations = mcp_literal_violations(&sources, ACP_MCP_LITERAL_ALLOW, &[]);
     assert!(
         violations.is_empty(),
         "native MCP key literals in shared Daemon code:\n{}",

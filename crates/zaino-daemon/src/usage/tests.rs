@@ -1360,7 +1360,11 @@ fn fake_app_server_reader() -> AppServerUsageReader {
     }
 }
 
-fn write_executable_script(dir: &Path, name: &str, body: &str) -> anyhow::Result<std::path::PathBuf> {
+fn write_executable_script(
+    dir: &Path,
+    name: &str,
+    body: &str,
+) -> anyhow::Result<std::path::PathBuf> {
     let path = dir.join(name);
     std::fs::write(&path, body)?;
     #[cfg(unix)]
@@ -1437,15 +1441,26 @@ done
     wait_published(&mut notifications).await?;
     wait_published(&mut notifications).await?;
     let snapshot = manager.get().await;
-    let entry = snapshot.harnesses.get(harness.as_str()).context("missing")?;
+    let entry = snapshot
+        .harnesses
+        .get(harness.as_str())
+        .context("missing")?;
     assert_eq!(entry.status, UsageStatus::Available);
     assert_eq!(entry.windows.len(), 2);
     assert_eq!(
-        entry.windows.iter().find(|w| w.id == "five_hour").and_then(|w| w.used_percent),
+        entry
+            .windows
+            .iter()
+            .find(|w| w.id == "five_hour")
+            .and_then(|w| w.used_percent),
         Some(55.0)
     );
     assert_eq!(
-        entry.windows.iter().find(|w| w.id == "weekly").and_then(|w| w.used_percent),
+        entry
+            .windows
+            .iter()
+            .find(|w| w.id == "weekly")
+            .and_then(|w| w.used_percent),
         Some(40.0)
     );
 
@@ -1464,14 +1479,25 @@ done
     manager.wake.send_modify(|seq| *seq = seq.wrapping_add(1));
     wait_published(&mut notifications).await?;
     let snapshot = manager.get().await;
-    let entry = snapshot.harnesses.get(harness.as_str()).context("missing")?;
+    let entry = snapshot
+        .harnesses
+        .get(harness.as_str())
+        .context("missing")?;
     assert_eq!(entry.status, UsageStatus::Available);
     assert_eq!(
-        entry.windows.iter().find(|w| w.id == "five_hour").and_then(|w| w.used_percent),
+        entry
+            .windows
+            .iter()
+            .find(|w| w.id == "five_hour")
+            .and_then(|w| w.used_percent),
         Some(75.0)
     );
     assert_eq!(
-        entry.windows.iter().find(|w| w.id == "weekly").and_then(|w| w.used_percent),
+        entry
+            .windows
+            .iter()
+            .find(|w| w.id == "weekly")
+            .and_then(|w| w.used_percent),
         Some(42.0)
     );
 
@@ -1627,7 +1653,10 @@ done
     let crash_script = write_executable_script(
         dir.path(),
         "fake-crash.sh",
-        &format!("#!/bin/sh\necho \"$$\" >> \"{}\"\nexit 1\n", pid_log.display()),
+        &format!(
+            "#!/bin/sh\necho \"$$\" >> \"{}\"\nexit 1\n",
+            pid_log.display()
+        ),
     )?;
     let home3 = tempfile::tempdir()?;
     let manager3 = Arc::new(manager_with_settings(home3.path(), "")?);

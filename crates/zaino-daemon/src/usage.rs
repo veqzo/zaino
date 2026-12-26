@@ -613,7 +613,8 @@ impl UsageManager {
                 restart_attempt = restart_attempt.wrapping_add(1);
                 let revision = self.revision(harness).await;
                 self.publish_failure(harness, revision).await;
-                let Some(wait_until) = restart_backoff.record(restart_attempt, None, Instant::now())
+                let Some(wait_until) =
+                    restart_backoff.record(restart_attempt, None, Instant::now())
                 else {
                     continue;
                 };
@@ -701,9 +702,15 @@ impl UsageManager {
         match handshake {
             Ok(Fetch::Read(())) => {}
             Ok(Fetch::Refused) => {
-                if let PollAction::StartPass(pass) = state.on_token(Some(login_digest), Instant::now())
+                if let PollAction::StartPass(pass) =
+                    state.on_token(Some(login_digest), Instant::now())
                 {
-                    state.on_usage_outcome(pass, login_digest, &Fetch::<()>::Refused, Instant::now());
+                    state.on_usage_outcome(
+                        pass,
+                        login_digest,
+                        &Fetch::<()>::Refused,
+                        Instant::now(),
+                    );
                 }
                 let revision = self.revision(harness).await;
                 self.publish_failure(harness, revision).await;
@@ -1415,7 +1422,10 @@ async fn app_server_handshake(
     }
 }
 
-fn classify_app_server_error(reader: &AppServerUsageReader, error: &serde_json::Value) -> Fetch<()> {
+fn classify_app_server_error(
+    reader: &AppServerUsageReader,
+    error: &serde_json::Value,
+) -> Fetch<()> {
     match (reader.classify_error)(error) {
         UsageErrorKind::Refused => Fetch::Refused,
         UsageErrorKind::RateLimited => Fetch::RateLimited(None),

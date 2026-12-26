@@ -120,6 +120,13 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     scan_files,
     scan_dirs,
     partial_json_targets,
+    mcp_section: "mcpServers",
+    parse_mcp: crate::mcp::parse_json_servers,
+    hook_section: Some("hooks"),
+    parse_guards: crate::import::parse_json_guards,
+    visit_guards: visit_native_guards,
+    native_hooks,
+    passthrough_targets: |paths| vec![paths.mcp_config_path.clone()],
     rule_frontmatter: native_rule_frontmatter,
     hook_matcher: |tool| Some(hook_matcher(tool)),
     usage_source: |_| crate::UsageSource::Http(usage::READER),
@@ -150,7 +157,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     root_instruction_name: ROOT_INSTRUCTION_NAME,
     import_layout,
     supports_mcp: |_| true,
-    supports_skill: |_| true,
+    native_skills: zaino_config::NativeSkills::All,
     import_frontmatter: |frontmatter, _| frontmatter,
     carry_over_hooks: Some(carry_over_hooks),
     native_program: "claude",
@@ -209,4 +216,21 @@ fn normalize_acp_update(update: &mut Value) {
     ) {
         update["_meta"]["subagent"] = Value::Bool(true);
     }
+}
+
+fn native_hooks(section: &Value) -> Vec<crate::NativeHook<'_>> {
+    let mut hooks = Vec::new();
+    for (event, groups) in crate::plan::json_entries(section) {
+        for group in groups.as_array().into_iter().flatten() {
+            for handler in group["hooks"].as_array().into_iter().flatten() {
+                hooks.push(crate::NativeHook {
+                    name: None,
+                    event,
+                    matcher: group["matcher"].as_str(),
+                    handler,
+                });
+            }
+        }
+    }
+    hooks
 }

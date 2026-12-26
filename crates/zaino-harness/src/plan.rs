@@ -556,6 +556,25 @@ pub fn native_cleanup_boundaries(
         .collect()
 }
 
+/// Resolved native filesystem paths for adapter overrides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeOverridePaths {
+    /// Overridden config root.
+    pub root_dir: PathBuf,
+    /// Overridden MCP config.
+    pub mcp_config_path: PathBuf,
+}
+
+impl NativeOverridePaths {
+    /// Builds overridden paths from an explicit config root and user JSON path.
+    pub fn new(root_dir: impl Into<PathBuf>, mcp_config_path: impl Into<PathBuf>) -> Self {
+        Self {
+            root_dir: root_dir.into(),
+            mcp_config_path: mcp_config_path.into(),
+        }
+    }
+}
+
 /// Returns the shared native JSON files subject to partial-key ownership.
 ///
 /// Stale cleanup must never delete these files as a whole.
@@ -572,7 +591,10 @@ pub fn allowed_partial_json_targets(
 /// Returns shared native JSON files whose Zaino-owned keys use pass-through `${VAR}` syntax
 /// rather than substituted secret values.
 pub fn passthrough_partial_json_targets(native_paths: &crate::NativeOverridePaths) -> Vec<PathBuf> {
-    vec![native_paths.mcp_config_path.clone()]
+    Harness::ALL
+        .into_iter()
+        .flat_map(|harness| (harness.adapter().passthrough_targets)(native_paths))
+        .collect()
 }
 
 /// Returns the individually managed native Harness config files to inspect for Drift.
@@ -639,4 +661,13 @@ pub fn visible_approval_spaces(escaped: &str) -> String {
         }
     }
     out
+}
+
+impl Harness {
+    /// Enables Store collision checks for every registered adapter.
+    pub fn store_root(path: PathBuf) -> zaino_config::StoreRoot {
+        zaino_config::StoreRoot::new(path).with_native_targets(
+            Self::ALL.map(|harness| (harness.as_str(), harness.adapter().native_skills)),
+        )
+    }
 }

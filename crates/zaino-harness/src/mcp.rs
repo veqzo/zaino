@@ -224,3 +224,32 @@ fn expand_string_map(
         })
         .collect()
 }
+
+pub(crate) type ParseMcp =
+    fn(&[u8], &str) -> Result<serde_json::Map<String, Value>, serde_json::Error>;
+
+pub(crate) fn parse_json_servers(
+    bytes: &[u8],
+    section: &str,
+) -> Result<serde_json::Map<String, Value>, serde_json::Error> {
+    let mut document: serde_json::Map<String, Value> = serde_json::from_slice(bytes)?;
+    match document.remove(section) {
+        None | Some(Value::Null) => Ok(serde_json::Map::new()),
+        Some(value) => serde_json::from_value(value),
+    }
+}
+
+impl crate::Harness {
+    /// Section recorded in the ownership manifest for MCP entries.
+    pub const fn mcp_section(self) -> &'static str {
+        self.adapter().mcp_section
+    }
+
+    /// Returns only server definitions, keyed by native name.
+    pub fn parse_native_mcp(
+        self,
+        bytes: &[u8],
+    ) -> Result<serde_json::Map<String, Value>, serde_json::Error> {
+        (self.adapter().parse_mcp)(bytes, self.mcp_section())
+    }
+}

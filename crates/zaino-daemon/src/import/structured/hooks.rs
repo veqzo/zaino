@@ -3,12 +3,12 @@
 use std::path::Path;
 
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use zaino_config::{DetectedSecret, HookEvent, HookTool, redact_secret_preview, suggest_var_name};
 use zaino_harness::{FilePermissions, Harness, legacy_sync_script_name, reverse_map_hook_tool};
 
 use super::super::{ImportError, ImportReport, OverwriteMode, SecretPrompter, write_store_file};
-use super::parse_json_config;
+
 use super::sanitize_filename_stem;
 use super::secrets::prompt_and_replace_secret;
 
@@ -27,94 +27,83 @@ struct HookTomlFile {
     command: String,
 }
 
-pub(super) fn import_embedded_hooks(
+pub(super) fn import_hooks(
     harness: Harness,
     source_path: &Path,
-    hooks_obj: &Map<String, Value>,
+    hooks: Vec<zaino_harness::NativeHook<'_>>,
     store_root: &Path,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    for (event_key, groups_val) in hooks_obj {
-        let Some(event) = harness.import_hook_event(event_key) else {
+    let mut counters = std::collections::BTreeMap::new();
+    for hook in hooks {
+        let Some(event) = harness.import_hook_event(hook.event) else {
             continue;
         };
-        let Some(groups) = groups_val.as_array() else {
+        let Some(raw) = hook.handler["command"].as_str() else {
             continue;
         };
-
-        let mut counter = 0usize;
-        for group_val in groups {
-            let Some(group_obj) = group_val.as_object() else {
-                continue;
-            };
-            let raw_matcher = group_obj
-                .get("matcher")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|m| !m.is_empty() && *m != "*");
-
-            let Some(handlers) = group_obj.get("hooks").and_then(Value::as_array) else {
-                continue;
-            };
-            for handler_val in handlers {
-                let Some(handler_obj) = handler_val.as_object() else {
-                    continue;
-                };
-                let Some(cmd_raw) = handler_obj.get("command").and_then(Value::as_str) else {
-                    continue;
-                };
-                let full_cmd = format_command_with_args(cmd_raw, handler_obj.get("args"));
-                if let Some(script_name) = legacy_sync_script_name(&full_cmd) {
-                    report.skipped_legacy_hooks.push(script_name.to_owned());
-                    continue;
-                }
-
-                counter += 1;
-                let hook_name = format!("{harness}-{}-{counter}", event_key.to_ascii_lowercase());
-                let Some(command) = resolve_hook_command(
-                    source_path,
-                    &format!("hooks.{event_key}[{counter}].command"),
-                    &hook_name,
-                    &full_cmd,
-                    prompter,
-                    report,
-                )?
-                else {
-                    continue;
-                };
-
-                let (tool, matcher) = classify_imported_matcher(harness, raw_matcher);
-                let timeout = handler_obj
-                    .get("timeout")
-                    .and_then(Value::as_u64)
-                    .filter(|&t| t > 0);
-                let doc = HookTomlFile {
-                    harnesses: Some(vec![harness.as_str().to_owned()]),
-                    enabled: true,
-                    event,
-                    tool,
-                    matcher,
-                    timeout,
-                    command,
-                };
-                let target = store_root.join("hooks").join(format!("{hook_name}.toml"));
-                let rendered =
-                    toml::to_string_pretty(&doc).map_err(|source| ImportError::SerializeToml {
-                        path: target.clone(),
-                        source,
-                    })?;
-                write_store_file(
-                    store_root,
-                    &target,
-                    rendered.as_bytes(),
-                    FilePermissions::UserOnly,
-                    overwrite,
-                    report,
-                )?;
-            }
+        let full = if hook.name.is_none() {
+            format_command_with_args(raw, hook.handler.get("args"))
+        } else {
+            raw.to_owned()
+        };
+        if let Some(script_name) = legacy_sync_script_name(&full) {
+            report.skipped_legacy_hooks.push(script_name.to_owned());
+            continue;
         }
+        let event_stem = hook.event.to_ascii_lowercase();
+        let (stem, field) = if let Some((name, suffix)) = hook.name {
+            let stem = format!(
+                "{}-{}{suffix}",
+                sanitize_filename_stem(name),
+                sanitize_filename_stem(&event_stem)
+            );
+            let field = format!("hooks.{stem}.command");
+            (stem, field)
+        } else {
+            let counter = counters.entry(hook.event).or_insert(0usize);
+            *counter += 1;
+            (
+                format!("{harness}-{event_stem}-{counter}"),
+                format!("hooks.{}[{counter}].command", hook.event),
+            )
+        };
+        let Some(command) =
+            resolve_hook_command(source_path, &field, &stem, &full, prompter, report)?
+        else {
+            continue;
+        };
+        let raw_matcher = hook
+            .matcher
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != "*");
+        let (tool, matcher) = classify_imported_matcher(harness, raw_matcher);
+        let timeout = hook.handler["timeout"].as_u64().filter(|&t| t > 0);
+        let doc = HookTomlFile {
+            harnesses: Some(vec![harness.as_str().to_owned()]),
+            enabled: true,
+            event,
+            tool,
+            matcher,
+            timeout,
+            command,
+        };
+        let target = store_root.join("hooks").join(format!("{stem}.toml"));
+        let rendered =
+            toml::to_string_pretty(&doc).map_err(|source| ImportError::SerializeToml {
+                path: target.clone(),
+                source,
+            })?;
+        write_store_file(
+            store_root,
+            &target,
+            rendered.as_bytes(),
+            FilePermissions::UserOnly,
+            overwrite,
+            report,
+        )?;
     }
     Ok(())
 }
@@ -128,149 +117,19 @@ pub(super) fn import_named_hooks(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let parsed = parse_json_config(source_path, raw)?;
-    let Some(root_obj) = parsed.as_object() else {
-        return Ok(());
-    };
-
-    for (hook_name, spec_val) in root_obj {
-        let Some(spec_obj) = spec_val.as_object() else {
-            continue;
-        };
-        for (event_key, entries_val) in spec_obj {
-            let Some(event) = harness.import_hook_event(event_key) else {
-                continue;
-            };
-            let Some(entries) = entries_val.as_array() else {
-                continue;
-            };
-            for (idx, item) in entries.iter().enumerate() {
-                let Some(item_obj) = item.as_object() else {
-                    continue;
-                };
-                let event_stem = sanitize_filename_stem(&event_key.to_ascii_lowercase());
-                if let Some(nested_hooks) = item_obj.get("hooks").and_then(Value::as_array) {
-                    let raw_matcher = item_obj
-                        .get("matcher")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|m| !m.is_empty() && *m != "*");
-                    for (h_idx, h_val) in nested_hooks.iter().enumerate() {
-                        let stem = if entries.len() == 1 && nested_hooks.len() == 1 {
-                            format!("{}-{event_stem}", sanitize_filename_stem(hook_name))
-                        } else {
-                            format!(
-                                "{}-{event_stem}-{}-{}",
-                                sanitize_filename_stem(hook_name),
-                                idx + 1,
-                                h_idx + 1
-                            )
-                        };
-                        write_named_hook_handler(
-                            harness,
-                            source_path,
-                            store_root,
-                            &stem,
-                            event,
-                            raw_matcher,
-                            h_val,
-                            overwrite,
-                            prompter,
-                            report,
-                        )?;
-                    }
-                } else {
-                    let stem = if entries.len() == 1 {
-                        format!("{}-{event_stem}", sanitize_filename_stem(hook_name))
-                    } else {
-                        format!(
-                            "{}-{event_stem}-{}",
-                            sanitize_filename_stem(hook_name),
-                            idx + 1
-                        )
-                    };
-                    write_named_hook_handler(
-                        harness,
-                        source_path,
-                        store_root,
-                        &stem,
-                        event,
-                        None,
-                        item,
-                        overwrite,
-                        prompter,
-                        report,
-                    )?;
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper passing parsed hook handler fields"
-)]
-fn write_named_hook_handler(
-    harness: Harness,
-    source_path: &Path,
-    store_root: &Path,
-    stem: &str,
-    event: HookEvent,
-    raw_matcher: Option<&str>,
-    handler_val: &Value,
-    overwrite: OverwriteMode,
-    prompter: &mut dyn SecretPrompter,
-    report: &mut ImportReport,
-) -> Result<(), ImportError> {
-    let Some(handler_obj) = handler_val.as_object() else {
-        return Ok(());
-    };
-    let Some(cmd_raw) = handler_obj.get("command").and_then(Value::as_str) else {
-        return Ok(());
-    };
-    if let Some(script_name) = legacy_sync_script_name(cmd_raw) {
-        report.skipped_legacy_hooks.push(script_name.to_owned());
-        return Ok(());
-    }
-    let Some(command) = resolve_hook_command(
+    let parsed = harness
+        .parse_native_guards(raw)
+        .map_err(|source| ImportError::ParseJson {
+            path: source_path.to_path_buf(),
+            source,
+        })?;
+    import_hooks(
+        harness,
         source_path,
-        &format!("hooks.{stem}.command"),
-        stem,
-        cmd_raw,
-        prompter,
-        report,
-    )?
-    else {
-        return Ok(());
-    };
-    let (tool, matcher) = classify_imported_matcher(harness, raw_matcher);
-    let timeout = handler_obj
-        .get("timeout")
-        .and_then(Value::as_u64)
-        .filter(|&t| t > 0);
-    let doc = HookTomlFile {
-        harnesses: Some(vec![harness.as_str().to_owned()]),
-        enabled: true,
-        event,
-        tool,
-        matcher,
-        timeout,
-        command,
-    };
-    let target = store_root.join("hooks").join(format!("{stem}.toml"));
-    let rendered = toml::to_string_pretty(&doc).map_err(|source| ImportError::SerializeToml {
-        path: target.clone(),
-        source,
-    })?;
-    write_store_file(
+        parsed.hooks(),
         store_root,
-        &target,
-        rendered.as_bytes(),
-        FilePermissions::UserOnly,
         overwrite,
+        prompter,
         report,
     )
 }

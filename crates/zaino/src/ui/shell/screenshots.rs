@@ -278,74 +278,11 @@ fn capture_client_views() -> anyhow::Result<()> {
             cx,
         );
     })?;
-    let demo_plan_progress = |last_updated_ms: Option<u64>| {
-        use zaino_protocol::{
-            BindingSource, SessionProgress, SessionStep, StepEntry, StepStatus, TicketBinding,
-            TicketData, TicketSnapshot, TicketState,
-        };
-        SessionProgress {
-            binding: Some(TicketBinding {
-                repo: "octo/zaino".into(),
-                number: 42,
-                source: BindingSource::Branch,
-            }),
-            github: TicketSnapshot {
-                ticket: Some(TicketData {
-                    title: "Fix GPUI focus ring".into(),
-                    state: TicketState::Open,
-                    spec: None,
-                    counts: None,
-                }),
-                last_updated_ms,
-                ..Default::default()
-            },
-            step: Some(SessionStep {
-                position: 3,
-                count: 4,
-                text: "Add a GPUI test".into(),
-                entries: vec![
-                    StepEntry {
-                        text: "Inspect close_tab and focus wiring".into(),
-                        status: StepStatus::Done,
-                    },
-                    StepEntry {
-                        text: "Restore focus to the adjacent tab".into(),
-                        status: StepStatus::Done,
-                    },
-                    StepEntry {
-                        text: "Add a GPUI test".into(),
-                        status: StepStatus::Current,
-                    },
-                    StepEntry {
-                        text: "Run UI tests and verify".into(),
-                        status: StepStatus::Rest,
-                    },
-                ],
-            }),
-            ..Default::default()
-        }
-    };
     shot("440-session-pill", &|s, _, cx| {
-        s.ticket_details.close();
-        s.publish_ticket_details(cx);
-        s.toast_view.update(cx, super::toast::ToastView::clear);
-        let progress = demo_plan_progress(Some(crate::model::progress::now_epoch_ms()));
-        if let Some(current) = s.workspace_shell.model.session(&session) {
-            let mut dto = (**current).clone();
-            dto.progress = Some(progress);
-            s.workspace_shell.model.refresh_session(dto);
-        }
-        s.change_workspace_tabs(cx, |model| model.open_session(&session, false));
-        cx.notify();
+        plan_pill::prepare_session_pill(s, &session, cx);
     })?;
     shot("440-plan-popover", &|s, w, cx| {
-        s.open_ticket_details(
-            &session,
-            crate::ui::views::ticket_details::TicketDetailsAnchor::Pill,
-            gpui::point(px(720.), px(640.)),
-            w,
-            cx,
-        );
+        plan_pill::open_plan_popover(s, &session, w, cx);
     })?;
     shot("sync-conflict", &|s, _, cx| {
         s.ticket_details.close();
@@ -855,4 +792,5 @@ fn capture_client_views() -> anyhow::Result<()> {
     Ok(())
 }
 
+mod plan_pill;
 mod work_lines;

@@ -105,99 +105,15 @@ pub(super) fn execute_prepared_run(
         }
     }
 
-    for action in prepared.stale_actions {
-        match action {
-            PreparedStaleAction::KeepErrored { path, entry } => {
-                committed_manifest.entries.insert(path, entry);
-            }
-            PreparedStaleAction::KeepDrifted { path, entry } => {
-                skipped_drifted.push(path.clone());
-                committed_manifest.entries.insert(path, entry);
-            }
-            PreparedStaleAction::DropMissing { path } => {
-                committed_manifest.entries.remove(&path);
-            }
-            PreparedStaleAction::CleanPartialJson {
-                path,
-                old_entry,
-                errored_sections,
-                force,
-            } => {
-                // Re-read right before cleaning and persisting to minimize the read-merge-write window.
-                let Some(fresh_existing) = read_optional_bytes(&path)? else {
-                    committed_manifest.entries.remove(&path);
-                    continue;
-                };
-                if force {
-                    let outcome = force_clean_stale_json_sections(
-                        &path,
-                        &fresh_existing,
-                        &old_entry,
-                        &errored_sections,
-                    )?;
-                    if let Some(updated_bytes) = outcome.bytes {
-                        let permissions = stale_json_clean_permissions(
-                            &path,
-                            outcome.remaining_entry.as_ref(),
-                            &paths.native_override_paths(),
-                        );
-                        write_native_atomic(&path, &updated_bytes, permissions)?;
-                        changes.written.push(path.clone());
-                    }
-                    if let Some(remaining_entry) = outcome.remaining_entry {
-                        committed_manifest.entries.insert(path, remaining_entry);
-                    } else {
-                        committed_manifest.entries.remove(&path);
-                    }
-                    continue;
-                }
-                let cleaned = clean_stale_json_sections(
-                    &path,
-                    &fresh_existing,
-                    &old_entry,
-                    &errored_sections,
-                )?;
-                if let Some(updated_bytes) = cleaned.updated_bytes {
-                    let permissions = stale_json_clean_permissions(
-                        &path,
-                        cleaned.remaining_entry.as_ref(),
-                        &paths.native_override_paths(),
-                    );
-                    write_native_atomic(&path, &updated_bytes, permissions)?;
-                    changes.written.push(path.clone());
-                }
-                if !cleaned.drifted_keys.is_empty() {
-                    skipped_drifted.push(path.clone());
-                }
-                if let Some(remaining_entry) = cleaned.remaining_entry {
-                    committed_manifest.entries.insert(path, remaining_entry);
-                } else {
-                    committed_manifest.entries.remove(&path);
-                }
-            }
-            PreparedStaleAction::DeleteStandalone { path } => {
-                if let Some(canon) = canonicalize_if_exists(&path)?
-                    && written_canonical_paths.contains(&canon)
-                {
-                    committed_manifest.entries.remove(&path);
-                    continue;
-                }
-                match std::fs::remove_file(&path) {
-                    Ok(()) => {
-                        committed_manifest.entries.remove(&path);
-                        changes.removed.push(path.clone());
-                        prune_empty_parents(&path, boundaries);
-                    }
-                    Err(err) if err.kind() == ErrorKind::NotFound => {
-                        committed_manifest.entries.remove(&path);
-                    }
-                    Err(source) => {
-                        return Err(GenerateError::RemoveStaleFile { path, source });
-                    }
-                }
-            }
-        }
-    }
+    apply_stale_actions(
+        paths,
+        prepared.stale_actions,
+        boundaries,
+        committed_manifest,
+        changes,
+        &written_canonical_paths,
+        &mut skipped_drifted,
+    )?;
 
     save_manifest(paths, committed_manifest)?;
 
@@ -291,4 +207,108 @@ fn prune_empty_parents(removed_file: &Path, boundaries: &[PathBuf]) {
         }
         current = dir.parent();
     }
+}
+fn apply_stale_actions(
+    paths: &DaemonPaths,
+    actions: Vec<PreparedStaleAction>,
+    boundaries: &[PathBuf],
+    committed_manifest: &mut StateManifest,
+    changes: &mut NativeChanges,
+    written_canonical_paths: &BTreeSet<PathBuf>,
+    skipped_drifted: &mut Vec<PathBuf>,
+) -> Result<(), GenerateError> {
+    for action in actions {
+        match action {
+            PreparedStaleAction::KeepErrored { path, entry } => {
+                committed_manifest.entries.insert(path, entry);
+            }
+            PreparedStaleAction::KeepDrifted { path, entry } => {
+                skipped_drifted.push(path.clone());
+                committed_manifest.entries.insert(path, entry);
+            }
+            PreparedStaleAction::DropMissing { path } => {
+                committed_manifest.entries.remove(&path);
+            }
+            PreparedStaleAction::CleanPartialJson {
+                path,
+                old_entry,
+                errored_sections,
+                force,
+            } => {
+                // Re-read right before cleaning and persisting to minimize the read-merge-write window.
+                let Some(fresh_existing) = read_optional_bytes(&path)? else {
+                    committed_manifest.entries.remove(&path);
+                    continue;
+                };
+                if force {
+                    let outcome = force_clean_stale_json_sections(
+                        &path,
+                        &fresh_existing,
+                        &old_entry,
+                        &errored_sections,
+                    )?;
+                    if let Some(updated_bytes) = outcome.bytes {
+                        let permissions = stale_json_clean_permissions(
+                            &path,
+                            outcome.remaining_entry.as_ref(),
+                            &paths.native_override_paths(),
+                        );
+                        write_native_atomic(&path, &updated_bytes, permissions)?;
+                        changes.written.push(path.clone());
+                    }
+                    if let Some(remaining_entry) = outcome.remaining_entry {
+                        committed_manifest.entries.insert(path, remaining_entry);
+                    } else {
+                        committed_manifest.entries.remove(&path);
+                    }
+                    continue;
+                }
+                let cleaned = clean_stale_json_sections(
+                    &path,
+                    &fresh_existing,
+                    &old_entry,
+                    &errored_sections,
+                )?;
+                if let Some(updated_bytes) = cleaned.updated_bytes {
+                    let permissions = stale_json_clean_permissions(
+                        &path,
+                        cleaned.remaining_entry.as_ref(),
+                        &paths.native_override_paths(),
+                    );
+                    write_native_atomic(&path, &updated_bytes, permissions)?;
+                    changes.written.push(path.clone());
+                }
+                if !cleaned.drifted_keys.is_empty() {
+                    skipped_drifted.push(path.clone());
+                }
+                if let Some(remaining_entry) = cleaned.remaining_entry {
+                    committed_manifest.entries.insert(path, remaining_entry);
+                } else {
+                    committed_manifest.entries.remove(&path);
+                }
+            }
+            PreparedStaleAction::DeleteStandalone { path } => {
+                if let Some(canon) = canonicalize_if_exists(&path)?
+                    && written_canonical_paths.contains(&canon)
+                {
+                    committed_manifest.entries.remove(&path);
+                    continue;
+                }
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        committed_manifest.entries.remove(&path);
+                        changes.removed.push(path.clone());
+                        prune_empty_parents(&path, boundaries);
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        committed_manifest.entries.remove(&path);
+                    }
+                    Err(source) => {
+                        return Err(GenerateError::RemoveStaleFile { path, source });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }

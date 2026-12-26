@@ -166,6 +166,43 @@ pub(super) fn prepare_run(
         });
     }
 
+    let StalePlan {
+        aliased_old_paths,
+        stale_actions,
+    } = prepare_stale(
+        previous,
+        options,
+        &planned_file_paths,
+        &planned_patch_paths,
+        &plan.errored_targets,
+        &plan.errored_json_sections,
+    )?;
+
+    Ok(PreparedRun {
+        hook_scripts: plan.hook_scripts,
+        files,
+        patches,
+        stale_actions,
+        aliased_old_paths,
+        skipped_drifted,
+        skipped_unmanaged,
+        warnings,
+        entry_errors: plan.entry_errors,
+    })
+}
+struct StalePlan {
+    aliased_old_paths: BTreeMap<PathBuf, Vec<PathBuf>>,
+    stale_actions: Vec<PreparedStaleAction>,
+}
+fn prepare_stale(
+    previous: Option<&StateManifest>,
+    options: &GenerateOptions,
+    planned_file_paths: &BTreeSet<PathBuf>,
+    planned_patch_paths: &BTreeSet<PathBuf>,
+    errored_targets: &BTreeSet<PathBuf>,
+    errored_json_sections: &BTreeMap<PathBuf, BTreeSet<String>>,
+) -> Result<StalePlan, GenerateError> {
+    let empty_errored_sections = BTreeSet::new();
     let canonical_planned =
         canonical_existing_targets(planned_file_paths.iter().chain(planned_patch_paths.iter()))?;
     let mut aliased_old_paths: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
@@ -186,7 +223,7 @@ pub(super) fn prepare_run(
                     .push(old_path.clone());
                 continue;
             }
-            if plan.errored_targets.contains(old_path) {
+            if errored_targets.contains(old_path) {
                 stale_actions.push(PreparedStaleAction::KeepErrored {
                     path: old_path.clone(),
                     entry: old_entry.clone(),
@@ -201,8 +238,7 @@ pub(super) fn prepare_run(
                     });
                     continue;
                 };
-                let errored_sections = plan
-                    .errored_json_sections
+                let errored_sections = errored_json_sections
                     .get(old_path)
                     .unwrap_or(&empty_errored_sections);
                 let _dry_clean =
@@ -244,20 +280,11 @@ pub(super) fn prepare_run(
             }
         }
     }
-
-    Ok(PreparedRun {
-        hook_scripts: plan.hook_scripts,
-        files,
-        patches,
-        stale_actions,
+    Ok(StalePlan {
         aliased_old_paths,
-        skipped_drifted,
-        skipped_unmanaged,
-        warnings,
-        entry_errors: plan.entry_errors,
+        stale_actions,
     })
 }
-
 fn canonical_existing_targets<'a>(
     paths: impl IntoIterator<Item = &'a PathBuf>,
 ) -> Result<BTreeMap<PathBuf, PathBuf>, GenerateError> {

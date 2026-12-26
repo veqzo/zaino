@@ -128,45 +128,17 @@ pub(crate) fn adopt_into_source(
     // Both checks use the same generator as `generate`. The first detects independent
     // Store edits or a changed source mapping. The second protects unrendered Store data
     // and rejects native edits that this Harness cannot reproduce.
-    let render = |store: &zaino_config::StoreSnapshot| {
-        let role = role
-            .as_ref()
-            .map(|role| {
-                store.structured.resolve_role(&role.id).ok_or_else(|| {
-                    refuse(format!(
-                        "the active Role `{}` is missing from the Store",
-                        role.id
-                    ))
-                })
-            })
-            .transpose()?;
-        let plan = plan_harness_generation(
-            harness,
-            &GenerationContext {
-                store,
-                store_root: paths.store_root(),
-                hook_script_dir: None,
-                machine: &machine,
-                role,
-                home_dir: paths.home_dir(),
-                native_paths: &native_paths,
-                secrets: &SecretMap::default(),
-                platform: TargetPlatform::current(),
-            },
-        )
-        .map_err(GenerateError::from)?;
-        plan.files
-            .into_iter()
-            .find(|file| paths_lexically_equal(&file.target_path, native))
-            .filter(|file| file.sources == [store_path.as_str()])
-            .map(|file| file.contents)
-            .ok_or_else(|| {
-                refuse(
-                    "the current Store does not generate this path from the recorded source alone",
-                )
-            })
+    let source = AdoptionSource {
+        paths,
+        harness,
+        native_paths: &native_paths,
+        machine: &machine,
+        native,
+        store_path: &store_path,
+        role: role.as_ref().map(|role| role.id.as_str()),
     };
-    let before = render(&store)?;
+
+    let before = source.render(&store)?;
     let bytes = if before == native_bytes {
         // A retry after a manifest write failure can finish without rewriting the Store.
         existing.clone()
@@ -196,7 +168,7 @@ pub(crate) fn adopt_into_source(
                     .map(|role| role.id.as_str()),
             },
         )?;
-        if render(&store)? != native_bytes {
+        if source.render(&store)? != native_bytes {
             return Err(refuse(
                 "generation cannot reproduce the edited native file losslessly",
             ));
@@ -395,6 +367,63 @@ fn markdown_document<'a>(
 
 fn refuse(reason: impl Into<String>) -> ImportError {
     ImportError::IntoSource(reason.into())
+}
+
+struct AdoptionSource<'a> {
+    paths: &'a DaemonPaths,
+    harness: Harness,
+    native_paths: &'a zaino_harness::NativeOverridePaths,
+    machine: &'a zaino_config::MachineName,
+    native: &'a Path,
+    store_path: &'a str,
+    role: Option<&'a str>,
+}
+impl AdoptionSource<'_> {
+    fn render(&self, store: &zaino_config::StoreSnapshot) -> Result<Vec<u8>, ImportError> {
+        let Self {
+            paths,
+            harness,
+            native_paths,
+            machine,
+            native,
+            store_path,
+            role,
+        } = *self;
+        let role = role
+            .map(|role| {
+                store.structured.resolve_role(role).ok_or_else(|| {
+                    refuse(format!(
+                        "the active Role `{role}` is missing from the Store"
+                    ))
+                })
+            })
+            .transpose()?;
+        let plan = plan_harness_generation(
+            harness,
+            &GenerationContext {
+                store,
+                store_root: paths.store_root(),
+                hook_script_dir: None,
+                machine,
+                role,
+                home_dir: paths.home_dir(),
+                native_paths,
+                secrets: &SecretMap::default(),
+                platform: TargetPlatform::current(),
+            },
+        )
+        .map_err(GenerateError::from)?;
+        plan.files
+            .into_iter()
+            .find(|file| paths_lexically_equal(&file.target_path, native))
+            .filter(|file| file.sources == [store_path])
+            .map(|file| file.contents)
+            .ok_or_else(|| {
+                refuse(
+                    "the current Store does not generate this path from the recorded source alone",
+                )
+            })
+    }
 }
 
 #[cfg(test)]

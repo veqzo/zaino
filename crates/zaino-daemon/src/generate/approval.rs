@@ -733,68 +733,15 @@ impl NormalizedEntry<'_> {
                 fields.insert("env_keys", json!(self.env_keys));
                 hidden = true;
             } else {
-                let visible = Value::Object(
-                    object(env)
-                        .map(|(key, value)| {
-                            let shown =
-                                if value.as_str().is_some_and(zaino_config::is_only_var_refs) {
-                                    value.clone()
-                                } else {
-                                    hidden = true;
-                                    json!("[redacted]")
-                                };
-                            (key.to_owned(), shown)
-                        })
-                        .collect(),
-                );
+                let visible = preview_environment(env, &mut hidden);
                 fields.insert("env", visible);
             }
         }
         (json!(fields).to_string(), hidden)
     }
 }
-
-fn preview_setting(key: &str, value: &Value, secrets: &SecretMap) -> Value {
-    if matches!(key, "env" | "headers") {
-        let keys: BTreeSet<_> = object(value).map(|(key, _)| key).collect();
-        return json!({ "keys": keys, "values": "[redacted]" });
-    }
-    match value {
-        Value::Object(fields) => Value::Object(
-            fields
-                .iter()
-                .map(|(key, value)| (key.clone(), preview_setting(key, value, secrets)))
-                .collect(),
-        ),
-        Value::Array(values) => Value::Array(
-            values
-                .iter()
-                .map(|value| preview_setting(key, value, secrets))
-                .collect(),
-        ),
-        Value::String(text) => preview_value(key, text, secrets),
-        _ => value.clone(),
-    }
-}
-
-fn preview_value(key: &str, text: &str, secrets: &SecretMap) -> Value {
-    if zaino_config::secret_key_value(key, text, false, false) {
-        json!("[redacted]")
-    } else {
-        json!(secrets.redact_approval(text))
-    }
-}
-
-fn url_preview(url: &str) -> String {
-    let Some((scheme, tail)) = url.split_once("://") else {
-        return "[redacted]".to_owned();
-    };
-    let authority = tail.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority.rsplit('@').next().unwrap_or_default();
-    let path = tail.get(authority.len()..).unwrap_or_default();
-    let path = path.split(['?', '#']).next().unwrap_or_default();
-    format!("{scheme}://{host}{path}")
-}
+mod preview;
+use preview::{preview_environment, preview_setting, url_preview};
 
 fn approval_text(text: &str) -> String {
     zaino_harness::visible_approval_spaces(&escape_terminal_text(text))

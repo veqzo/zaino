@@ -19,6 +19,10 @@ and host administrator credentials outside the container.
 
    For Claude Code, install `claude`, `claude-agent-acp` and their runtime
    dependencies on PATH in the same stage. Pin the versions you use.
+   For Codex, install Node and `@agentclientprotocol/codex-acp` 2.x (it
+   provides `codex` and `codex-acp`). The old `@zed-industries/codex-acp`
+   package is deprecated. For OpenCode, install `opencode` only. Pin the
+   versions you use.
    Keep login files and tokens out of the build context.
 3. If you bind mount an existing checkout, set `ZAINO_UID` and `ZAINO_GID`
    to its non-root owner before building. Both default to 1000. Changing
@@ -30,7 +34,25 @@ and host administrator credentials outside the container.
 Supply `CLAUDE_CODE_OAUTH_TOKEN` through the deployment environment at
 runtime for Claude Code. For agy, sign in inside the deployment with
 `docker compose run --rm --entrypoint agy daemon` after building.
-The `.gemini` volume retains the deployment's login.
+The `.gemini` volume retains the deployment's login. For Codex, sign in
+inside the deployment after building:
+
+```sh
+docker compose run --rm --entrypoint codex daemon login --device-auth
+```
+
+`CODEX_HOME` is `/home/zaino/.codex`. The `codex` volume holds the Codex
+subscription login. Do not set `OPENAI_API_KEY` for subscription login.
+For OpenCode, sign in inside the deployment after building:
+
+```sh
+docker compose run --rm --entrypoint opencode daemon auth login
+```
+
+`opencode-config` (`/home/zaino/.config/opencode`) holds the OpenCode
+configuration. `opencode-data` (`/home/zaino/.local/share/opencode`)
+holds the login database. `opencode-state` (`/home/zaino/.local/state/opencode`)
+holds the refresh locks. Keep the data and state volumes together.
 
 ```sh
 docker compose config -q

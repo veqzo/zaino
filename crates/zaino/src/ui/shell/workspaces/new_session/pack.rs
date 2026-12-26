@@ -100,6 +100,9 @@ fn pack_summary(config: &EffectiveComputeResult) -> String {
     if let Some(tokens) = count_part(config.total_at_start_tokens, "token", "tokens") {
         parts.push(format!("≈{tokens}"));
     }
+    if parts.is_empty() {
+        return "Nothing loads at start".into();
+    }
     parts.join(" · ")
 }
 
@@ -451,13 +454,16 @@ mod tests {
     }
 
     #[test]
-    fn pack_summary_is_empty_when_all_parts_are_zero() {
-        assert_eq!(pack_summary(&config(Vec::new(), 0)), "");
+    fn pack_summary_says_so_when_nothing_loads_at_start() {
+        assert_eq!(
+            pack_summary(&config(Vec::new(), 0)),
+            "Nothing loads at start"
+        );
         let on_demand = config(
             vec![(ConfigCategoryKind::Skills, LoadTimingKind::OnDemand)],
             0,
         );
-        assert_eq!(pack_summary(&on_demand), "");
+        assert_eq!(pack_summary(&on_demand), "Nothing loads at start");
     }
 
     #[test]

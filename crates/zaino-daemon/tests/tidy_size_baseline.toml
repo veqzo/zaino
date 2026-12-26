@@ -14,7 +14,6 @@
 "zaino-daemon/src/status.rs" = 1028
 "zaino-daemon/src/status/discovery.rs" = 865
 "zaino-daemon/src/sync.rs" = 868
-"zaino-daemon/src/usage.rs" = 1634
 "zaino-daemon/src/workspace.rs" = 862
 "zaino-daemon/src/workspace/worktree.rs" = 1145
 "zaino-harness/src/agy.rs" = 1164

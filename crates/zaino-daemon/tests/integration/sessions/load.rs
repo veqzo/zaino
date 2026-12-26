@@ -6,20 +6,23 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use futures_util::{SinkExt as _, StreamExt as _};
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use zaino_config::{LocalSettings, MachineName, init_store};
 use zaino_daemon::{DaemonPaths, PathOverrides, ServeConfig, ServerError, save_local_settings};
+use zaino_harness::{Harness, LoginMode};
 use zaino_protocol::{
     DaemonAuth, METHOD_INITIALIZE, METHOD_SESSION_CREATE, METHOD_SESSION_LIST,
-    METHOD_WORKSPACE_ADD, PROTOCOL_VERSION,
+    METHOD_SESSION_PROMPT, METHOD_WORKSPACE_ADD, PROTOCOL_VERSION,
 };
 
+use super::codex::{configure_fake_program, write_file};
 use super::{
-    SessionTestHarness, WsClient, init_git_repo, initialize_v3, register_fake_harness, send_rpc,
+    SessionTestHarness, WsClient, agy_test_login, init_git_repo, initialize_v3,
+    register_fake_harness, rerun_without_claude_login, send_rpc,
 };
 
 fn paths_for(tmp: &TempDir) -> anyhow::Result<DaemonPaths> {
@@ -395,5 +398,153 @@ async fn damaged_workspaces_json_stops_start_and_names_file_and_next_step() -> a
         "message must name the next step: {message}"
     );
     assert_eq!(fs::read(&file)?, broken);
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_start_resume_parity() -> anyhow::Result<()> {
+    if rerun_without_claude_login("sessions::load::session_start_resume_parity")? {
+        return Ok(());
+    }
+
+    for harness in Harness::ALL {
+        let test = SessionTestHarness::start().await?;
+        let home = test.tmp.path().to_path_buf();
+        let store = home.join(".zaino");
+        let launch_record = home.join("launch.json");
+
+        write_file(
+            &home.join("config/.env"),
+            "CLAUDE_CODE_OAUTH_TOKEN=synthetic-fixture\n", // secret-scan:allow
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(home.join("config/.env"), fs::Permissions::from_mode(0o600))?;
+        }
+        agy_test_login(&home)?;
+        write_file(
+            &store.join("roles/reviewer.toml"),
+            "name = \"Reviewer\"\ninstructions = \"Parity role instructions.\"\n",
+        )?;
+
+        let program_key = harness.acp_launch_spec().program;
+        let program_key = program_key
+            .to_str()
+            .context("ACP program name must be valid UTF-8")?;
+        configure_fake_program(
+            &home,
+            program_key,
+            &[
+                "--record-launch".to_owned(),
+                launch_record.display().to_string(),
+            ],
+        )?;
+
+        let test = test.restart().await?;
+        let repo = home.join("repo");
+        init_git_repo(&repo)?;
+        let mut ws = test.connect().await?;
+        initialize_v3(&mut ws, 1).await?;
+        let added = send_rpc(
+            &mut ws,
+            2,
+            METHOD_WORKSPACE_ADD,
+            Some(json!({"path": repo})),
+        )
+        .await?;
+        let workspace_id = added["result"]["workspace"]["id"]
+            .as_str()
+            .context("workspace id")?
+            .to_owned();
+
+        let created = send_rpc(
+            &mut ws,
+            3,
+            METHOD_SESSION_CREATE,
+            Some(json!({
+                "workspace_id": workspace_id,
+                "harness": harness.as_str(),
+                "role": "reviewer",
+            })),
+        )
+        .await?;
+        assert!(
+            created["error"].is_null(),
+            "{}: session.create failed: {created}",
+            harness.as_str()
+        );
+        let session_id = created["result"]["session"]["id"]
+            .as_str()
+            .context("session id")?
+            .to_owned();
+
+        let start_launch: Value = serde_json::from_slice(&fs::read(&launch_record)?)?;
+        fs::remove_file(&launch_record)?;
+
+        let config_dir = home.join("data/sessions").join(&session_id).join("config");
+        let sentinel = config_dir.join("parity-sentinel.txt");
+        if harness.default_login_mode() == LoginMode::Private {
+            assert!(
+                config_dir.is_dir(),
+                "{}: expected private config dir at {}",
+                harness.as_str(),
+                config_dir.display()
+            );
+            fs::write(&sentinel, "keep-across-resume\n")?;
+        }
+        drop(ws);
+
+        let test = test.restart().await?;
+        let mut ws = test.connect().await?;
+        initialize_v3(&mut ws, 1).await?;
+        let prompted = send_rpc(
+            &mut ws,
+            2,
+            METHOD_SESSION_PROMPT,
+            Some(json!({
+                "session_id": session_id,
+                "text": "resume parity check",
+            })),
+        )
+        .await?;
+        assert!(
+            prompted["error"].is_null(),
+            "{}: resume prompt failed: {prompted}",
+            harness.as_str()
+        );
+
+        let resume_launch: Value = serde_json::from_slice(&fs::read(&launch_record)?)?;
+        assert_eq!(
+            resume_launch["argv"],
+            start_launch["argv"],
+            "{}: launch argv drifted on resume",
+            harness.as_str()
+        );
+        assert_eq!(
+            resume_launch["cwd"],
+            start_launch["cwd"],
+            "{}: launch cwd drifted on resume",
+            harness.as_str()
+        );
+        assert_eq!(
+            resume_launch["env_names"],
+            start_launch["env_names"],
+            "{}: launch env_names drifted on resume",
+            harness.as_str()
+        );
+        if harness.default_login_mode() == LoginMode::Private {
+            assert_eq!(
+                fs::read_to_string(&sentinel)?,
+                "keep-across-resume\n",
+                "{}: private config dir was overwritten on resume",
+                harness.as_str()
+            );
+        }
+
+        drop(ws);
+        test.handle.shutdown().await;
+    }
+
     Ok(())
 }

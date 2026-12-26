@@ -290,6 +290,12 @@ impl TitleBar {
                     cx.stop_propagation();
                 }
                 if click.action {
+                    if close
+                        && let Some(Some(owner)) = window.root::<crate::ui::shell::ZainoShell>()
+                        && crate::ui::shell::ZainoShell::confirm_quit(&owner, cx)
+                    {
+                        return;
+                    }
                     action(window);
                 }
             })

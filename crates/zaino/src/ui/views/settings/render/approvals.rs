@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 
 impl SettingsPage {
     pub(super) fn schedule_approval_refresh(
@@ -8,8 +9,6 @@ impl SettingsPage {
     ) {
         if self.scripts.is_some() && self.client.is_some() && self.approval_refresh.timer.is_none()
         {
-            // CLI approvals have no Daemon notification. Check the always-present
-            // Machine field because the shell keeps hidden Settings pages alive.
             let page = cx.weak_entity();
             self.approval_refresh.timer = Some(window.spawn(cx, async move |cx| {
                 loop {
@@ -26,7 +25,7 @@ impl SettingsPage {
     }
 
     fn refresh_visible_scripts(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
-        if self.scripts.is_none() || !self.focus.machine.is_rendered(window) {
+        if self.scripts.is_none() || !self.focus.approvals.is_rendered(window) {
             self.approval_refresh.timer = None;
             return false;
         }

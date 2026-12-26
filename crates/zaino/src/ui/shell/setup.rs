@@ -79,6 +79,7 @@ impl ZainoShell {
             ssh: None,
             connecting: None,
             quitting: false,
+            leave: leave::Leave::default(),
             files_view: views.files_view,
             effective_view: views.effective_view,
             root_focus: cx.focus_handle(),
@@ -313,6 +314,7 @@ impl ZainoShell {
         .detach();
         let settings_page = shell.settings_page.clone();
         cx.observe(&settings_page, |shell, _, cx| {
+            shell.finish_leave(cx);
             shell.publish_models(cx);
         })
         .detach();

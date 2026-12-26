@@ -211,6 +211,7 @@ async fn added_workspace_notice_goes_on_leave_and_next_action_but_errors_stay(
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.click("nav-settings");
     fixture.wait("settings-panel");
+    fixture.click("Workspaces");
     fixture.wait("settings-new-workspace");
 
     fixture.click("settings-new-workspace");

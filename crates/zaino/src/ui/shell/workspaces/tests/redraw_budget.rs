@@ -1887,6 +1887,10 @@ async fn sidebar_sync_label_is_current_after_a_remote_daemon(app: &mut TestAppCo
         shell.state.navigate(crate::model::NavRoute::Settings);
         cx.notify();
     });
+    let list = fixture.wait("Daemons");
+    fixture
+        .view
+        .simulate_click(list.center(), Modifiers::default());
     let remote = fixture.wait("daemon-select-1");
     fixture
         .view

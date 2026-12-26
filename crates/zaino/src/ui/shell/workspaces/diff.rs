@@ -644,6 +644,10 @@ impl ZainoShell {
         })
     }
 
+    pub(in crate::ui::shell) fn drawer_open(&self) -> bool {
+        self.workspace_shell.drawer.open
+    }
+
     pub(in crate::ui::shell) fn render_right_panel(
         &mut self,
         window: &mut Window,

@@ -521,6 +521,12 @@ pub(crate) enum AcpIncoming {
 /// Errors produced by the ACP stdio transport.
 #[derive(Debug, Error)]
 pub(crate) enum AcpError {
+    #[cfg(any(test, windows))]
+    #[error("Windows {launcher} command line exceeds {limit} UTF-16 code units")]
+    CommandTooLong {
+        launcher: &'static str,
+        limit: usize,
+    },
     /// Failed to spawn the ACP subprocess.
     #[error("failed to spawn ACP agent `{program}`: {source}")]
     Spawn {
@@ -770,7 +776,10 @@ impl AcpClient {
         // runs a resolved `.cmd`/`.bat` through `cmd.exe` with its batch-safe quoting.
         // Arguments stay in `Command::args`; never assemble a shell command line here.
         let program = resolve_program_in_env(&spec.program, &spec.env);
-        let mut cmd = Command::new(program.as_deref().unwrap_or(spec.program.as_path()));
+        let executable = program.as_deref().unwrap_or(spec.program.as_path());
+        #[cfg(windows)]
+        check_windows_command(executable, &spec.args)?;
+        let mut cmd = Command::new(executable);
         cmd.args(&spec.args)
             .current_dir(cwd)
             .envs(&spec.env)
@@ -1540,6 +1549,81 @@ impl Drop for AcpClient {
         if let Err(err) = reap(&mut child, &self.process.state) {
             tracing::debug!(?err, "failed to reap ACP child on drop");
         }
+    }
+}
+
+#[cfg(any(test, windows))]
+fn check_windows_command(program: &Path, args: &[String]) -> Result<(), AcpError> {
+    let batch = program
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+    // Rust wraps a quoted script and its arguments in another pair of quotes.
+    // CreateProcessW includes the terminating NUL, cmd.exe counts the command text.
+    let (launcher, limit, overhead) = if batch {
+        ("cmd.exe", 8191, "cmd.exe /e:ON /v:OFF /d /c ".len() + 4)
+    } else {
+        ("CreateProcessW", 32767, 3)
+    };
+    #[cfg(not(windows))]
+    let mut length = program.to_string_lossy().encode_utf16().count() + overhead;
+    #[cfg(windows)]
+    let mut length = {
+        use std::os::windows::ffi::OsStrExt as _;
+        program.as_os_str().encode_wide().count() + overhead
+    };
+    for arg in args {
+        let quoted = arg.is_empty()
+            || if batch {
+                arg.ends_with('\\')
+                    || arg.chars().any(|c| {
+                        c.is_control()
+                            || (c.is_ascii()
+                                && !c.is_ascii_alphanumeric()
+                                && !r"#$*+-./:?@\_".contains(c))
+                    })
+            } else {
+                arg.contains([' ', '\t'])
+            };
+        length += 1 + arg.encode_utf16().count() + 2 * usize::from(quoted);
+        let mut slashes = 0;
+        for byte in arg.bytes() {
+            if byte == b'\\' {
+                slashes += 1;
+                continue;
+            }
+            if byte == b'"' {
+                length += slashes + 1;
+            } else if batch && byte == b'%' {
+                // Rust inserts a no-op expansion to prevent variable substitution.
+                length += "%%cd:~,".len();
+            }
+            slashes = 0;
+        }
+        if quoted {
+            length += slashes;
+        }
+    }
+    if length > limit {
+        return Err(AcpError::CommandTooLong { launcher, limit });
+    }
+    Ok(())
+}
+
+#[test]
+fn windows_command_boundaries() {
+    // One space and a trailing backslash force quoting and a doubled final slash.
+    for (name, limit, overhead) in [
+        ("x.exe", 32767, 14),
+        ("x.CmD", 8191, 42),
+        ("x.BAT", 8191, 42),
+    ] {
+        let program = Path::new(name);
+        let argument = |size| format!("{} \\", "a".repeat(size));
+        let capacity = limit - overhead;
+        check_windows_command(program, &[argument(capacity)]).expect("exact boundary");
+        let error = check_windows_command(program, &[argument(capacity + 1)])
+            .expect_err("one over the limit");
+        assert!(error.to_string().contains(&limit.to_string()));
     }
 }
 

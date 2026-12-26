@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use zaino_config::{
     ConditionContext, ConditionalError, ExpansionMode, MachineName, McpServerConfig, SecretMap,
-    StateManifest, StoreLoadError, estimate_tokens, evaluate_conditionals, expand_str, load_store,
+    StateManifest, StoreLoadError, estimate_tokens, evaluate_conditionals, expand_str,
     parse_dotenv, sha256_hex,
 };
+use zaino_harness::load_store;
 use zaino_harness::{
     GenerationContext, Harness, NativeTargetKind, TargetPlatform,
     plan_harness_generation_with_command_filter,

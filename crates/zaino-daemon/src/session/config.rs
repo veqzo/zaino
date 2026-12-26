@@ -5,7 +5,8 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, ensure};
 use serde_json::Value;
-use zaino_config::{SecretMap, load_store};
+use zaino_config::SecretMap;
+use zaino_harness::load_store;
 use zaino_harness::{
     AcpLaunchSpec, FilePermissions, GenerationContext, SessionConfigError, TargetPlatform,
 };

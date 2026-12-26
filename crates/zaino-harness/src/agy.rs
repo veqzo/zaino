@@ -498,8 +498,11 @@ fn plan_config_json(ctx: &GenerationContext<'_>, root: &Path, plan: &mut Generat
     let Some(settings) = &ctx.store.structured.settings else {
         return;
     };
-    let resolved = settings.resolve_for_machine(ctx.machine);
-    if resolved.standalone_settings.is_empty() {
+    let mut resolved = settings.resolve_for_machine(ctx.machine);
+    let Some(section) = resolved.harnesses.remove(Harness::Agy.as_str()) else {
+        return;
+    };
+    if section.is_empty() {
         return;
     }
 
@@ -512,7 +515,7 @@ fn plan_config_json(ctx: &GenerationContext<'_>, root: &Path, plan: &mut Generat
         ..PatchCarryover::default()
     };
 
-    for (key, val) in resolved.standalone_settings {
+    for (key, val) in section {
         match expand_json_value(&val, ctx.secrets, ExpansionMode::Substitute) {
             Ok((expanded, sub)) => {
                 any_substituted |= sub;
@@ -884,7 +887,8 @@ fn session_settings(
     // Session settings take precedence over config/config.json, even over native denies.
     if !settings
         .as_ref()
-        .is_some_and(|s| s.standalone_settings.contains_key("permissions"))
+        .and_then(|s| s.harnesses.get(Harness::Agy.as_str()))
+        .is_some_and(|section| section.contains_key("permissions"))
     {
         let permissions = session_permissions(&policy);
         if permissions.as_object().is_some_and(|p| !p.is_empty()) {

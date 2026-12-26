@@ -6,9 +6,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zaino_config::{
-    HookEvent, HookTool, PolicyMode, StoreRoot, load_store, parse_markdown_document,
-};
+use zaino_config::{HookEvent, HookTool, PolicyMode, StoreRoot, parse_markdown_document};
 use zaino_daemon::{
     ConfigCategory, DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE,
     ENV_NATIVE_CONFIG_DIR, ENV_ROLE, ENV_STORE_DIR, EffectiveConfigRequest, GenerateOptions,
@@ -17,6 +15,7 @@ use zaino_daemon::{
     run_generate_with_options, run_import, run_import_with_options,
 };
 use zaino_harness::Harness;
+use zaino_harness::load_store;
 
 struct NoopMcpProber;
 
@@ -692,6 +691,22 @@ fn unrelated_import_preserves_each_harness_settings_section() {
             table.get("theme").and_then(toml::Value::as_str),
             Some("dark"),
             "settings.toml must keep [{section}] keys after an unrelated import: {raw}"
+        );
+
+        let original = format!(
+            "foreign  = 'keep' # custom\n\n[{section}] # original\nmodel  = 'sample-model'\ntheme = 'dark'\n"
+        );
+        write_fixture(&settings_path, &original);
+
+        import_path(&paths, &layout.settings.0, &mut prompter).expect("import with foreign keys");
+        let raw = fs::read_to_string(&settings_path).expect("read settings.toml");
+        assert!(raw.contains("unrelatedImportKey"), "{raw}");
+        assert!(raw.contains(&original), "{raw}");
+        write_fixture(&layout.settings.0, "{invalid");
+        assert!(import_path(&paths, &layout.settings.0, &mut prompter).is_err());
+        assert_eq!(
+            fs::read_to_string(&settings_path).expect("unchanged settings"),
+            raw
         );
     }
 }

@@ -1413,7 +1413,7 @@ async fn assert_native_hook_parity(home: &Path, store: &Path) -> anyhow::Result<
     std::fs::write(store.join("hooks/scripts").join(script), body)?;
     let hook_path = store.join("hooks/parity.toml");
     std::fs::write(&hook_path, config)?;
-    let loaded = zaino_config::load_store(&zaino_config::StoreRoot::new(store.to_path_buf()))?;
+    let loaded = zaino_harness::load_store(&zaino_config::StoreRoot::new(store.to_path_buf()))?;
     let hook = loaded
         .structured
         .hooks
@@ -5412,7 +5412,7 @@ async fn config_import_file_routes_agy_variant_to_the_disambiguated_store_entry(
         "Updated Agy guide\n"
     );
 
-    zaino_config::load_store(harness.paths.store_root()).expect("store still loads");
+    zaino_harness::load_store(harness.paths.store_root()).expect("store still loads");
 
     harness.handle.shutdown().await;
 }
@@ -5478,7 +5478,7 @@ async fn config_import_file_reimports_a_generated_skill_support_file_without_nes
         !store.join("skills/foo/scripts/run.sh").exists(),
         "re-import must not write the agy support file into the Claude skill"
     );
-    zaino_config::load_store(harness.paths.store_root()).expect("store still loads");
+    zaino_harness::load_store(harness.paths.store_root()).expect("store still loads");
 
     harness.handle.shutdown().await;
 }

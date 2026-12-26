@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 use zaino_config::PolicyMode;
 use zaino_harness::{FilePermissions, Harness};
@@ -27,16 +27,36 @@ struct PolicyTomlFile {
     deny: Vec<String>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+type Section = BTreeMap<String, toml::Value>;
+
+#[derive(Default)]
 pub(super) struct SettingsTomlFile {
-    #[serde(skip)]
-    original: Option<toml_edit::DocumentMut>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original: Option<(toml_edit::DocumentMut, toml::Table)>,
     default_policy: Option<String>,
-    #[serde(default, rename = "claude", skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) settings_with_guards: BTreeMap<String, toml::Value>,
-    #[serde(default, rename = "agy", skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) standalone_settings: BTreeMap<String, toml::Value>,
+    sections: BTreeMap<&'static str, Section>,
+}
+
+impl SettingsTomlFile {
+    pub(super) fn section(&mut self, harness: Harness) -> &mut Section {
+        self.sections.entry(harness.as_str()).or_default()
+    }
+}
+
+impl Serialize for SettingsTomlFile {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(policy) = &self.default_policy {
+            map.serialize_entry("default_policy", policy)?;
+        }
+        // Harness order preserves the original Store bytes and approval IDs.
+        for id in Harness::ALL.map(Harness::as_str) {
+            if let Some(section) = self.sections.get(id).filter(|s| !s.is_empty()) {
+                map.serialize_entry(id, section)?;
+            }
+        }
+        map.end()
+    }
 }
 
 #[expect(
@@ -99,7 +119,7 @@ pub(super) fn import_settings_with_guards(
                     report,
                 )?;
                 if !resolved_env.is_empty() {
-                    let mut tbl = match (overwrite, settings_file.settings_with_guards.get("env")) {
+                    let mut tbl = match (overwrite, settings_file.section(harness).get("env")) {
                         (OverwriteMode::SkipConflicts, Some(toml::Value::Table(existing))) => {
                             existing.clone()
                         }
@@ -113,7 +133,7 @@ pub(super) fn import_settings_with_guards(
                         }
                     }
                     settings_file
-                        .settings_with_guards
+                        .section(harness)
                         .insert("env".to_owned(), toml::Value::Table(tbl));
                 }
             }
@@ -130,12 +150,10 @@ pub(super) fn import_settings_with_guards(
             report,
         )? {
             if overwrite == OverwriteMode::Overwrite {
-                settings_file
-                    .settings_with_guards
-                    .insert(key.clone(), toml_val);
+                settings_file.section(harness).insert(key.clone(), toml_val);
             } else {
                 settings_file
-                    .settings_with_guards
+                    .section(harness)
                     .entry(key.clone())
                     .or_insert(toml_val);
             }
@@ -248,12 +266,10 @@ pub(super) fn import_standalone_settings(
             report,
         )? {
             if overwrite == OverwriteMode::Overwrite {
-                settings_file
-                    .standalone_settings
-                    .insert(key.clone(), toml_val);
+                settings_file.section(harness).insert(key.clone(), toml_val);
             } else {
                 settings_file
-                    .standalone_settings
+                    .section(harness)
                     .entry(key.clone())
                     .or_insert(toml_val);
             }
@@ -267,18 +283,37 @@ pub(super) fn load_existing_settings(store_root: &Path) -> Result<SettingsTomlFi
     let Some(raw) = read_optional_utf8(&target)? else {
         return Ok(SettingsTomlFile::default());
     };
-    let mut settings: SettingsTomlFile =
-        toml::from_str(&raw).map_err(|source| ImportError::ParseToml {
-            path: target.clone(),
-            source,
-        })?;
-    let document = parse_document(&target, &raw)?;
-    if document
-        .iter()
-        .any(|(key, _)| !import_keys().any(|owned| owned == key))
+    let parse_error = |source| ImportError::ParseToml {
+        path: target.clone(),
+        source,
+    };
+    let mut tables: toml::Table = toml::from_str(&raw).map_err(parse_error)?;
+    let original = if tables
+        .keys()
+        .any(|key| !import_keys().any(|owned| owned == key))
+        || raw.contains('#')
     {
-        settings.original = Some(document);
+        Some((parse_document(&target, &raw)?, tables.clone()))
+    } else {
+        None
+    };
+    let mut settings = SettingsTomlFile {
+        original,
+        default_policy: tables
+            .remove("default_policy")
+            .map(toml::Value::try_into)
+            .transpose()
+            .map_err(parse_error)?,
+        ..SettingsTomlFile::default()
+    };
+    for id in Harness::ALL.map(Harness::as_str) {
+        if let Some(table) = tables.remove(id) {
+            settings
+                .sections
+                .insert(id, table.try_into().map_err(parse_error)?);
+        }
     }
+
     Ok(settings)
 }
 
@@ -300,8 +335,7 @@ pub(super) fn write_settings_if_nonempty(
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     if settings_file.default_policy.is_none()
-        && settings_file.settings_with_guards.is_empty()
-        && settings_file.standalone_settings.is_empty()
+        && settings_file.sections.values().all(Section::is_empty)
     {
         return Ok(());
     }
@@ -311,10 +345,18 @@ pub(super) fn write_settings_if_nonempty(
             path: target.clone(),
             source,
         })?;
-    // Keep Phase 1 output identical unless the file contains foreign keys.
-    if let Some(mut document) = settings_file.original.clone() {
+    // Replacing an unchanged table would discard its comments and formatting.
+    if let Some((mut document, before)) = settings_file.original.clone() {
         let mut imported = parse_document(&target, &rendered)?;
+        let after: toml::Table =
+            toml::from_str(&rendered).map_err(|source| ImportError::ParseToml {
+                path: target.clone(),
+                source,
+            })?;
         for key in import_keys() {
+            if before.get(key) == after.get(key) {
+                continue;
+            }
             if let Some(item) = imported.remove(key) {
                 document.insert(key, item);
             } else {

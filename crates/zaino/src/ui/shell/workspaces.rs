@@ -667,11 +667,20 @@ pub(crate) fn session_status(
 ) {
     match state {
         SessionStateKind::NeedsYou => (colors::ACCENT, Some("Allow?"), colors::ACCENT_TEXT),
-        SessionStateKind::Running => (colors::SUCCESS, Some("now"), colors::TEXT_MUTED),
-        SessionStateKind::WaitingForReply => (colors::INFO, Some("Reply"), colors::TEXT_MUTED),
+        SessionStateKind::Running | SessionStateKind::WaitingForReply => {
+            (colors::SUCCESS, None, colors::TEXT_MUTED)
+        }
         SessionStateKind::Error => (colors::DANGER, Some("Error"), colors::DANGER),
         SessionStateKind::Idle => (colors::IDLE, None, colors::TEXT_MUTED),
     }
+}
+
+/// Waiting for a reply looks like a running Session (`DESIGN.md` §2, §4.1).
+pub(crate) const fn session_pulses(state: SessionStateKind) -> bool {
+    matches!(
+        state,
+        SessionStateKind::Running | SessionStateKind::WaitingForReply
+    )
 }
 
 #[cfg(all(test, debug_assertions))]

@@ -22,7 +22,7 @@ mod usage;
 mod window_actions;
 mod workspaces;
 pub(crate) use packages::SkillPackagesPage;
-pub(crate) use workspaces::{session_status, session_title, workspace_color};
+pub(crate) use workspaces::{session_pulses, session_status, session_title, workspace_color};
 
 use crate::ui::KeyboardControl as _;
 use std::cell::Cell;
@@ -688,10 +688,6 @@ impl ZainoShell {
 
     fn publish_sidebar_model(&mut self, cx: &mut Context<Self>) {
         let show_github_tickets = self.settings_page.read(cx).show_github_tickets();
-        let show_progress = self
-            .settings_page
-            .read(cx)
-            .show_session_progress_in_sidebar();
         let new_session_active = self.state.route == NavRoute::Workspace
             && self.workspace_shell.model.active() == Some(&Tab::NewSession);
         let model = SidebarModel {
@@ -703,7 +699,6 @@ impl ZainoShell {
             daemon_label: self.daemon_label.clone(),
             new_session_active,
             collapsed: self.workspace_shell.collapsed.clone(),
-            show_progress,
             show_github_tickets,
             sync: (*self.state.sync).clone(),
             context_menu_target: self.context_menu_view.read(cx).target().map(str::to_owned),

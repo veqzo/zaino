@@ -845,7 +845,6 @@ fn settings_fits_without_horizontal_scroll_at_150_percent(app: &mut TestAppConte
         "settings-add-workspace",
         archive,
         "settings-reduce-motion",
-        "settings-session-progress-sidebar",
         "settings-github-tickets-0",
         "workspace-confirm-path",
         "workspace-confirm-common-dir",
@@ -905,7 +904,6 @@ fn settings_scrolls_to_complete_right_edge_with_panel_open_at_150_percent(
         "settings-add-workspace",
         archive,
         "settings-reduce-motion",
-        "settings-session-progress-sidebar",
         "settings-github-tickets-0",
     ] {
         let bounds = fixture.wait(selector);

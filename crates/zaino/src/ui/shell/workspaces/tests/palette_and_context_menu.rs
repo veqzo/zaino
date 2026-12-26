@@ -328,7 +328,9 @@ async fn keyboard_context_menu_opens_at_focused_row_far_down_and_stays_in_window
     view.simulate_resize(gpui::size(gpui::px(1280.0), gpui::px(800.0)));
     view.update(|_, cx| cx.set_reduce_motion(true));
     wait_for(&runtime, view, first_selector);
-    let tree = wait_for(&runtime, view, "scrollbar-workspace-tree");
+    // The scrollbar thumb is in the right gutter, so wheel over the list itself.
+    wait_for(&runtime, view, "scrollbar-workspace-tree");
+    let list_point = wait_for(&runtime, view, first_selector).center();
 
     // Scroll until the target row, far down in the list, is near the middle of
     // the window. Its bounds must follow the scroll position.
@@ -343,7 +345,7 @@ async fn keyboard_context_menu_opens_at_focused_row_far_down_and_stays_in_window
             break;
         }
         view.simulate_event(gpui::ScrollEvent {
-            position: tree.center(),
+            position: list_point,
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-40.0))),
             ..Default::default()
         });

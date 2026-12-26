@@ -206,6 +206,7 @@ struct PatchMergeState {
     effective_sub_entries: BTreeMap<String, BTreeMap<String, ManifestSubEntry>>,
     effective_permissions: FilePermissions,
     removed_any_stale: bool,
+    removed_stale_keys: Vec<String>,
 }
 
 impl PatchMergeState {
@@ -220,6 +221,7 @@ impl PatchMergeState {
             effective_sub_entries: patch.carryover.owned_sub_entries.clone(),
             effective_permissions: patch.permissions,
             removed_any_stale: false,
+            removed_stale_keys: Vec::new(),
         }
     }
 
@@ -347,6 +349,7 @@ impl PatchMergeState {
             if current_hash == *old_hash {
                 self.root_obj.shift_remove(old_key);
                 self.removed_any_stale = true;
+                self.removed_stale_keys.push(old_key.clone());
             } else {
                 self.drifted_stale_keys.push(old_key.clone());
                 self.owned_sections
@@ -427,7 +430,35 @@ pub fn apply_json_patch(
 
     let changed = !state.resolved_sections.is_empty() || state.removed_any_stale;
     let content_hash = hash_value(&patch.target_path, &Value::Object(state.hash_projection))?;
-    let bytes = serialize_pretty_json(&patch.target_path, &Value::Object(state.root_obj))?;
+    let bytes = if crate::is_toml_path(&patch.target_path) {
+        let existing_str = match existing_raw {
+            Some(raw) => std::str::from_utf8(raw).map_err(|err| JsonMergeError::ParseExisting {
+                path: patch.target_path.clone(),
+                source: serde::de::Error::custom(err),
+            })?,
+            None => "",
+        };
+        let mut updates = BTreeMap::new();
+        for (key, val) in &state.resolved_sections {
+            let unchanged = match existing_root.get(key) {
+                Some(prev) => {
+                    hash_value(&patch.target_path, prev)? == hash_value(&patch.target_path, val)?
+                }
+                None => false,
+            };
+            if !unchanged {
+                updates.insert(key.clone(), val.clone());
+            }
+        }
+        crate::apply_toml_updates(existing_str, &state.removed_stale_keys, &updates)
+            .map_err(|err| JsonMergeError::Serialize {
+                path: patch.target_path.clone(),
+                source: serde::de::Error::custom(err),
+            })?
+            .into_bytes()
+    } else {
+        serialize_pretty_json(&patch.target_path, &Value::Object(state.root_obj))?
+    };
 
     let owned_sub_entries =
         (!state.effective_sub_entries.is_empty()).then_some(state.effective_sub_entries);
@@ -520,6 +551,7 @@ pub fn clean_stale_json_sections(
     let mut root_obj = parse_json_object(path, existing_raw)?;
     let mut remaining_sections = BTreeMap::new();
     let mut drifted_keys = Vec::new();
+    let mut removed_keys = Vec::new();
     let mut changed = false;
 
     if let Some(prev_sections) = &old_entry.owned_sections {
@@ -534,6 +566,7 @@ pub fn clean_stale_json_sections(
             let current_hash = hash_value(path, current_val)?;
             if current_hash == *old_hash {
                 root_obj.shift_remove(old_key);
+                removed_keys.push(old_key.clone());
                 changed = true;
             } else {
                 drifted_keys.push(old_key.clone());
@@ -543,7 +576,25 @@ pub fn clean_stale_json_sections(
     }
 
     let updated_bytes = if changed {
-        Some(serialize_pretty_json(path, &Value::Object(root_obj))?)
+        if crate::is_toml_path(path) {
+            let existing_str =
+                std::str::from_utf8(existing_raw).map_err(|err| JsonMergeError::ParseExisting {
+                    path: path.to_path_buf(),
+                    source: serde::de::Error::custom(err),
+                })?;
+            let paths: Vec<[&str; 1]> = removed_keys.iter().map(|key| [key.as_str()]).collect();
+            let path_refs: Vec<&[&str]> = paths.iter().map(|p| &p[..]).collect();
+            Some(
+                crate::remove_toml_keys(existing_str, &path_refs)
+                    .map_err(|err| JsonMergeError::Serialize {
+                        path: path.to_path_buf(),
+                        source: serde::de::Error::custom(err),
+                    })?
+                    .into_bytes(),
+            )
+        } else {
+            Some(serialize_pretty_json(path, &Value::Object(root_obj))?)
+        }
     } else {
         None
     };
@@ -576,6 +627,14 @@ pub fn clean_stale_json_sections(
 }
 
 fn parse_json_object(path: &Path, bytes: &[u8]) -> Result<Map<String, Value>, JsonMergeError> {
+    if crate::is_toml_path(path) {
+        return crate::parse_toml_as_json_object(bytes).map_err(|err| {
+            JsonMergeError::ParseExisting {
+                path: path.to_path_buf(),
+                source: serde::de::Error::custom(err),
+            }
+        });
+    }
     let parsed: Value =
         serde_json::from_slice(bytes).map_err(|source| JsonMergeError::ParseExisting {
             path: path.to_path_buf(),

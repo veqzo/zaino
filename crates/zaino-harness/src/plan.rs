@@ -153,6 +153,55 @@ pub enum GenerationWarning {
         /// Referenced variable name substituted into command text.
         var_name: String,
     },
+    /// A native override file causes the Harness to ignore the generated instruction file.
+    InstructionsOverridden {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Generated file that will be ignored.
+        ignored_file: &'static str,
+        /// Existing native file that overrides it.
+        override_file: &'static str,
+    },
+    /// A policy rule could not be expressed safely in the native format and was refused.
+    UnsupportedPolicyRule {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Store-relative policy file path.
+        store_path: String,
+        /// Original Store rule text.
+        rule: String,
+        /// Why the rule cannot be represented safely.
+        reason: String,
+    },
+    /// A path-scoped rule was skipped because the Harness only loads always-on shared rules.
+    SkippedScopedRule {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Store-relative rule file path.
+        store_path: String,
+        /// Reason the rule was skipped.
+        reason: &'static str,
+    },
+    /// A `[<harness>]` settings key is reserved and cannot override a generated section.
+    ReservedSettingsKey {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Store-relative settings file path.
+        store_path: String,
+        /// Reserved top-level key name.
+        key: String,
+    },
+    /// An `allow` policy rule was dropped because a refused `deny` or `ask` rule could overlap it.
+    DroppedAllowRule {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Store-relative policy file path.
+        store_path: String,
+        /// Dropped `allow` rule text.
+        rule: String,
+        /// Refused `deny` or `ask` rule that caused the drop.
+        refused_rule: String,
+    },
 }
 
 impl fmt::Display for GenerationWarning {
@@ -235,6 +284,58 @@ impl fmt::Display for GenerationWarning {
                 write!(
                     f,
                     "inline hook `{hook_name}` ({store_path}) for {harness} substitutes `${{{var_name}}}` into command text; read `${var_name}` from the environment at runtime instead"
+                )
+            }
+            Self::InstructionsOverridden {
+                harness,
+                ignored_file,
+                override_file,
+            } => {
+                write!(
+                    f,
+                    "{harness} ignores `{ignored_file}` because `{override_file}` exists; Zaino did not modify `{override_file}`"
+                )
+            }
+            Self::UnsupportedPolicyRule {
+                harness,
+                store_path,
+                rule,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "refusing policy rule `{rule}` ({store_path}) for {harness}: {reason}"
+                )
+            }
+            Self::SkippedScopedRule {
+                harness,
+                store_path,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "skipping scoped rule `{store_path}` for {harness}: {reason}"
+                )
+            }
+            Self::ReservedSettingsKey {
+                harness,
+                store_path,
+                key,
+            } => {
+                write!(
+                    f,
+                    "refusing reserved {harness} settings key `{key}` ({store_path})"
+                )
+            }
+            Self::DroppedAllowRule {
+                harness,
+                store_path,
+                rule,
+                refused_rule,
+            } => {
+                write!(
+                    f,
+                    "dropping allow rule `{rule}` ({store_path}) for {harness}: refused rule `{refused_rule}` could overlap it"
                 )
             }
         }

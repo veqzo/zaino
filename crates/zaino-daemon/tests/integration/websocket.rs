@@ -899,8 +899,13 @@ async fn phase1_rpc_parity_and_live_notifications() {
     // Register native watches at startup. Otherwise regeneration can upgrade them
     // in the Store edit's batch, which sends a full refresh without individual paths.
     let harness = TestHarness::start_with_prepare(None, |home| {
-        std::fs::create_dir_all(home.join(".claude"))?;
-        std::fs::create_dir_all(home.join(".gemini/config"))?;
+        let native_paths = zaino_harness::NativeOverridePaths::new(
+            home.join(".claude"),
+            home.join(".claude.json"),
+        );
+        for harness in zaino_harness::Harness::ALL {
+            std::fs::create_dir_all(harness.native_root(home, &native_paths))?;
+        }
         Ok(())
     })
     .await

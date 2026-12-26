@@ -151,6 +151,7 @@ fn warns_when_inline_hook_substitutes_env_var_without_changing_output() {
         vec![
             (Harness::Claude, "01-inline-var", "INLINE_VAR"),
             (Harness::Agy, "01-inline-var", "INLINE_VAR"),
+            (Harness::Codex, "01-inline-var", "INLINE_VAR"),
         ]
     );
 

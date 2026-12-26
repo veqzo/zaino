@@ -9,6 +9,7 @@ use std::{
 use crate::import::PathClassification;
 use crate::{
     GenerationContext, GenerationPlan, HarnessGenerationError, NativeOverridePaths, agy, claude,
+    codex,
 };
 use serde::{Deserialize, Serialize};
 use zaino_config::{Frontmatter, HookTool};
@@ -22,6 +23,8 @@ pub enum Harness {
     Claude,
     /// Antigravity (`agy`) CLI.
     Agy,
+    /// `OpenAI` Codex CLI.
+    Codex,
 }
 
 /// Purpose of an adapter's external program.
@@ -45,8 +48,8 @@ impl Harness {
         }
     }
 
-    /// All Phase 1 Harnesses in canonical display order.
-    pub const ALL: [Self; 2] = [Self::Claude, Self::Agy];
+    /// All supported Harnesses in canonical display order.
+    pub const ALL: [Self; 3] = [Self::Claude, Self::Agy, Self::Codex];
 
     /// Native format used to normalize otherwise unclassified Markdown imports.
     pub const DEFAULT_MARKDOWN_FORMAT: Self = Self::Claude;
@@ -70,6 +73,7 @@ impl Harness {
         match self {
             Self::Claude => HarnessKind::Claude,
             Self::Agy => HarnessKind::Agy,
+            Self::Codex => HarnessKind::Codex,
         }
     }
 }
@@ -85,6 +89,7 @@ impl From<HarnessKind> for Harness {
         match value {
             HarnessKind::Claude => Self::Claude,
             HarnessKind::Agy => Self::Agy,
+            HarnessKind::Codex => Self::Codex,
         }
     }
 }
@@ -100,6 +105,7 @@ impl Harness {
         match self {
             Self::Claude => &claude::ADAPTER,
             Self::Agy => &agy::ADAPTER,
+            Self::Codex => &codex::ADAPTER,
         }
     }
 
@@ -125,13 +131,14 @@ impl Harness {
         match self {
             Self::Claude => paths.root_dir.clone(),
             Self::Agy => agy::root_dir(home),
+            Self::Codex => codex::root_dir(home),
         }
     }
 
     /// Returns whether hooks are identified by their event and matcher in native files.
     pub const fn hooks_are_anonymous(self) -> bool {
         match self {
-            Self::Claude => true,
+            Self::Claude | Self::Codex => true,
             Self::Agy => false,
         }
     }
@@ -139,7 +146,7 @@ impl Harness {
     /// Decodes a hook command for its approval preview, when the native format encodes it.
     pub fn decode_hook_preview(self, command: &str) -> Option<String> {
         match self {
-            Self::Claude => None,
+            Self::Claude | Self::Codex => None,
             Self::Agy => agy::decode_hook_preview(command),
         }
     }
@@ -182,6 +189,11 @@ impl Harness {
     /// Whether the login check also requires the native executable.
     pub fn session_login_requires_program(self) -> bool {
         self.adapter().session_login_requires_program
+    }
+
+    /// Returns whether this Harness currently supports isolated Session config planning.
+    pub const fn has_session_config(self) -> bool {
+        self.adapter().session_config.is_some()
     }
 
     /// Returns the shared login links for a private Session directory.
@@ -321,7 +333,8 @@ pub(crate) struct Adapter {
     pub(crate) mcp_section: &'static str,
     pub(crate) parse_mcp: crate::mcp::ParseMcp,
     pub(crate) hook_section: Option<&'static str>,
-    pub(crate) parse_guards: fn(&[u8]) -> Result<serde_json::Value, serde_json::Error>,
+    pub(crate) parse_guards:
+        fn(&crate::NativeTargetKind, &[u8]) -> Result<serde_json::Value, serde_json::Error>,
     pub(crate) visit_guards: crate::import::VisitGuards,
     pub(crate) native_hooks: fn(&serde_json::Value) -> Vec<crate::NativeHook<'_>>,
     pub(crate) passthrough_targets: fn(&NativeOverridePaths) -> Vec<PathBuf>,

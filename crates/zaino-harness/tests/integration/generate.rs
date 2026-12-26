@@ -232,7 +232,17 @@ fn plans_claude_and_agy_with_root_concatenation_routing_and_conditionals() {
     };
 
     let plan = plan_md_all(&store, &ws, home).expect("plan generation");
-    assert_eq!(plan.warnings, Vec::new());
+    assert!(
+        plan.warnings.iter().all(|w| matches!(
+            w,
+            GenerationWarning::SkippedScopedRule {
+                harness: Harness::Codex,
+                ..
+            }
+        )),
+        "unexpected warnings: {:?}",
+        plan.warnings
+    );
 
     let claude_root = file_text(
         find_file(&plan.files, &home.join(".claude").join("CLAUDE.md")).expect("claude root"),
@@ -642,7 +652,7 @@ fn native_skill_collisions_follow_adapter_support() -> Result<(), Box<dyn std::e
         }
         let loaded = zaino_config::load_markdown_store(&root);
         match harness {
-            Harness::Claude => assert!(matches!(
+            Harness::Claude | Harness::Codex => assert!(matches!(
                 loaded,
                 Err(zaino_config::StoreLoadError::NativePathCollision { .. })
             )),

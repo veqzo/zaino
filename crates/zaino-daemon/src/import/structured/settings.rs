@@ -106,7 +106,7 @@ pub(super) fn import_settings_with_guards(
 
     let secret_prefix = harness.as_str().to_ascii_uppercase();
     for (key, val) in root_obj {
-        if key == "permissions" {
+        if key == "permissions" || key == harness.mcp_section() {
             continue;
         }
         if key == "env" {

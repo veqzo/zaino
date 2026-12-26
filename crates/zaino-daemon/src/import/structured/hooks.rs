@@ -118,7 +118,7 @@ pub(super) fn import_named_hooks(
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let parsed = harness
-        .parse_native_guards(raw)
+        .parse_native_hooks(raw)
         .map_err(|source| ImportError::ParseJson {
             path: source_path.to_path_buf(),
             source,

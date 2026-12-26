@@ -1531,7 +1531,7 @@ while IFS= read -r line; do
       if [ "$count" -eq 1 ]; then
         printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"Invalid request: unknown variant\"}}"
       else
-        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"codex account authentication required\"}}"
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"account authentication required\"}}"
       fi
       ;;
   esac

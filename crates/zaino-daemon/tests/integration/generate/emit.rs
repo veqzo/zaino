@@ -266,7 +266,10 @@ fn agy_20k_always_on_budget_warns_while_model_decision_does_not() {
     assert!(init_out.status.success());
 
     let store = tmp.path().join(".zaino");
-    let big_model_decision = format!("---\npaths: [\"**/*.rs\"]\n---\n\n{}\n", "m".repeat(20_000));
+    let big_model_decision = format!(
+        "---\nharnesses: [agy]\npaths: [\"**/*.rs\"]\n---\n\n{}\n",
+        "m".repeat(20_000)
+    );
     for idx in 1..=4 {
         write_store_file(
             &store,

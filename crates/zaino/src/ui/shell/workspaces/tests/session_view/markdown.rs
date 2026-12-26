@@ -1,0 +1,231 @@
+//! Agent message Markdown view, copy, scroll, and link-safety tests (#441).
+
+use super::*;
+use gpui::{ClipboardItem, ClipboardKind, MouseButton, point};
+
+use crate::model::agent_config::markdown::FileRef;
+use crate::ui::shell::workspaces::session::agent_markdown::resolve_file_link;
+
+const COPY: &str = if cfg!(target_os = "macos") {
+    "cmd-c"
+} else {
+    "ctrl-c"
+};
+
+fn read_clipboard(fixture: &mut Fixture) -> String {
+    fixture
+        .view
+        .platform()
+        .read_clipboard(ClipboardKind::Standard)
+        .and_then(|item| item.text())
+        .unwrap_or_default()
+}
+
+fn clear_clipboard(fixture: &mut Fixture) {
+    fixture.view.platform().write_clipboard(
+        ClipboardKind::Standard,
+        ClipboardItem::new_string("kept".into()),
+    );
+}
+
+#[gpui::test]
+async fn code_block_copy_and_copy_message_give_expected_text(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+
+    let source = "# Focus\n\nThe bug is **fixed**.\n\n```rust\nfn next() -> usize { 1 }\n```\n";
+    fixture.emit(
+        1,
+        SessionEventKind::AgentMessageChunk {
+            text: source.into(),
+        },
+    );
+    fixture.wait("session-agent-1");
+
+    // Copy button on the code block copies only the raw code.
+    let copy_code = fixture.wait("md-code-copy-agent-1-2-2");
+    clear_clipboard(&mut fixture);
+    fixture
+        .view
+        .simulate_mouse_down(copy_code.center(), MouseButton::Left, Modifiers::default());
+    fixture
+        .view
+        .simulate_mouse_up(copy_code.center(), MouseButton::Left, Modifiers::default());
+    fixture.view.run_until_parked_with_frame();
+    assert_eq!(read_clipboard(&mut fixture), "fn next() -> usize { 1 }");
+
+    // "Copy message" copies the full original Markdown source.
+    let copy_msg = fixture.wait("session-copy-message-1");
+    clear_clipboard(&mut fixture);
+    fixture
+        .view
+        .simulate_mouse_down(copy_msg.center(), MouseButton::Left, Modifiers::default());
+    fixture
+        .view
+        .simulate_mouse_up(copy_msg.center(), MouseButton::Left, Modifiers::default());
+    fixture.view.run_until_parked_with_frame();
+    assert_eq!(read_clipboard(&mut fixture), source);
+}
+
+#[gpui::test]
+async fn selection_across_markdown_blocks_copies_rendered_text(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+
+    fixture.emit(
+        1,
+        SessionEventKind::AgentMessageChunk {
+            text: "# Heading\n\nPlain **bold** and `code`.\n\n> Quoted line\n".into(),
+        },
+    );
+    let top = fixture.wait("md-block-agent-1-0-0");
+    let bottom = fixture.wait("md-block-agent-1-2-2");
+    clear_clipboard(&mut fixture);
+    fixture.view.simulate_mouse_down(
+        point(top.left() + px(1.), top.center().y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    fixture.view.simulate_mouse_move(
+        point(bottom.right() - px(1.), bottom.center().y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    fixture.view.run_until_parked_with_frame();
+    fixture.view.simulate_mouse_up(
+        point(bottom.right() - px(1.), bottom.center().y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    fixture.view.run_until_parked_with_frame();
+    fixture.view.simulate_keystrokes(COPY);
+    assert_eq!(
+        read_clipboard(&mut fixture),
+        "Heading\nPlain bold and code.\nQuoted line"
+    );
+}
+
+#[gpui::test]
+async fn wide_code_and_tables_scroll_horizontally_inside_their_own_box(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+
+    let long_code = format!("```rust\nlet x = \"{}\";\n```\n", "a".repeat(200));
+    let wide_table = "| Col1 | Col2 | Col3 | Col4 | Col5 | Col6 | Col7 |\n| --- | --- | --- | --- | --- | --- | --- |\n| one | two | three | four | five | six | seven |\n";
+    fixture.emit(
+        1,
+        SessionEventKind::AgentMessageChunk {
+            text: format!("{long_code}\n{wide_table}"),
+        },
+    );
+    fixture.wait("md-block-agent-1-0-0");
+    let code_thumb = fixture.wait("scrollbar-x-md-code-agent-1-0-0");
+    let table_thumb = fixture.wait("scrollbar-x-md-table-agent-1-1-1");
+    let column = fixture.wait("session-column");
+    assert!(code_thumb.right() <= column.right());
+    assert!(table_thumb.right() <= column.right());
+}
+
+#[gpui::test]
+async fn user_message_keeps_plain_text_and_show_more_fold(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+
+    let lines = (1..=24)
+        .map(|i| format!("**line {i}**"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fixture.emit(
+        1,
+        SessionEventKind::PromptSubmitted {
+            text: lines,
+            prompt_id: None,
+        },
+    );
+    fixture.wait("session-user-1");
+    fixture.wait("session-user-fold-1");
+}
+
+#[test]
+fn file_link_resolution_respects_editor_rules_and_rejects_option_injection() {
+    use crate::editor::Editor;
+    use crate::model::ClientSettings;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let local = Editor::new(&ClientSettings::default(), None, None);
+    let resolved = resolve_file_link(
+        &local,
+        Some("/repo"),
+        &FileRef {
+            path: "src/tab_bar.rs".into(),
+            line: Some(142),
+        },
+    );
+    assert_eq!(
+        resolved,
+        Ok(("/repo/src/tab_bar.rs".into(), "tab_bar.rs".into()))
+    );
+
+    // Paths starting with '-' must never become editor options.
+    assert!(
+        resolve_file_link(
+            &local,
+            Some("/repo"),
+            &FileRef {
+                path: "--install-extension".into(),
+                line: None,
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        resolve_file_link(
+            &local,
+            Some("/repo"),
+            &FileRef {
+                path: "-n".into(),
+                line: Some(1),
+            },
+        )
+        .is_err()
+    );
+
+    // Remote + Docker path mapping uses the existing Editor::path logic.
+    let paths = BTreeMap::from([("/work".into(), "/srv/host".into())]);
+    let docker = Editor::new(
+        &ClientSettings::default(),
+        Some("me@dev".into()),
+        Some(Arc::new(paths)),
+    );
+    assert_eq!(
+        resolve_file_link(
+            &docker,
+            Some("/work"),
+            &FileRef {
+                path: "crates/a.rs".into(),
+                line: Some(7),
+            },
+        ),
+        Ok(("/srv/host/crates/a.rs".into(), "a.rs".into()))
+    );
+    assert!(
+        resolve_file_link(
+            &docker,
+            Some("/unmapped"),
+            &FileRef {
+                path: "a.rs".into(),
+                line: Some(1),
+            },
+        )
+        .is_err()
+    );
+}

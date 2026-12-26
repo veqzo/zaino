@@ -208,11 +208,32 @@ fn pin_change_saves_at_once_without_writing_settings_drafts(app: &mut TestAppCon
         assert_eq!(page.model.machine(), "draft-machine");
     });
 
+    // A pin change does not write an unsaved General draft, and Discard keeps the pins.
+    app.update(|cx| {
+        page.update(cx, |page, cx| {
+            page.model.set_reduce_motion(true);
+            page.set_usage_pins(vec!["beta".into()], cx);
+        });
+    });
+    wait(app, &|_| {
+        ClientSettings::load_from_path(&path)
+            .is_ok_and(|settings| settings.usage_pins == Some(vec!["beta".into()]))
+    });
+    assert!(!ClientSettings::load_from_path(&path).unwrap().reduce_motion);
+    app.update(|cx| {
+        page.update(cx, |page, cx| {
+            assert!(page.general_dirty());
+            page.discard_general(cx);
+            assert!(!page.model.reduce_motion());
+            assert_eq!(page.usage_pins(), Some(vec!["beta".into()]));
+        });
+    });
+
     // A later Settings save keeps the pins.
     app.update(|cx| {
         page.update(cx, |page, cx| {
             page.model.set_reduce_motion(true);
-            page.persist_client_settings(cx);
+            page.save_general(cx);
         });
     });
     wait(app, &|_| {
@@ -220,7 +241,7 @@ fn pin_change_saves_at_once_without_writing_settings_drafts(app: &mut TestAppCon
             .is_ok_and(|settings| settings.reduce_motion && settings.usage_pins.is_some())
     });
     let loaded = ClientSettings::load_from_path(&path).unwrap();
-    assert_eq!(loaded.usage_pins, Some(vec!["alpha".into()]));
+    assert_eq!(loaded.usage_pins, Some(vec!["beta".into()]));
     assert!(loaded.reduce_motion);
 }
 

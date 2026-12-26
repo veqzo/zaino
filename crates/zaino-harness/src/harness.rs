@@ -10,10 +10,11 @@ use crate::import::PathClassification;
 use crate::{ClaudePaths, GenerationContext, GenerationPlan, HarnessGenerationError, agy, claude};
 use serde::{Deserialize, Serialize};
 use zaino_config::{Frontmatter, HookTool};
+use zaino_protocol::HarnessKind;
 
 /// Supported coding-agent Harnesses in Phase 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(from = "HarnessKind", into = "HarnessKind")]
 pub enum Harness {
     /// Claude Code CLI.
     Claude,
@@ -30,10 +31,7 @@ impl Harness {
 
     /// Returns the lowercase config identifier used in Store routing keys.
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Agy => "agy",
-        }
+        self.kind().as_str()
     }
 
     /// Parses the lowercase identifier used in Session DTOs and Store routing keys.
@@ -43,9 +41,28 @@ impl Harness {
 
     /// Returns the human-facing Harness name.
     pub const fn display_name(self) -> &'static str {
+        self.kind().display_name()
+    }
+
+    const fn kind(self) -> HarnessKind {
         match self {
-            Self::Claude => "Claude Code",
-            Self::Agy => "agy",
+            Self::Claude => HarnessKind::Claude,
+            Self::Agy => HarnessKind::Agy,
+        }
+    }
+}
+
+impl From<Harness> for HarnessKind {
+    fn from(value: Harness) -> Self {
+        value.kind()
+    }
+}
+
+impl From<HarnessKind> for Harness {
+    fn from(value: HarnessKind) -> Self {
+        match value {
+            HarnessKind::Claude => Self::Claude,
+            HarnessKind::Agy => Self::Agy,
         }
     }
 }
@@ -363,4 +380,19 @@ pub(crate) struct Adapter {
     pub(crate) session_login_requires_program: bool,
     pub(crate) session_login_file: fn(&Path) -> Option<PathBuf>,
     pub(crate) session_config: Option<SessionConfigSlot>,
+}
+
+#[test]
+fn harness_identity_round_trips() {
+    for harness in Harness::ALL {
+        let kind = HarnessKind::from(harness);
+        assert_eq!(Harness::from(kind), harness);
+        assert_eq!(
+            serde_json::to_string(&harness).expect("adapter"),
+            serde_json::to_string(&kind).expect("wire")
+        );
+    }
+    for kind in HarnessKind::ALL {
+        assert_eq!(HarnessKind::from(Harness::from(kind)), kind);
+    }
 }

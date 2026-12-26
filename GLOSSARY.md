@@ -106,3 +106,19 @@ _Avoid_: quota, rate limit, cap
 **Effective config**:
 The **Agent config** that one session actually loads, after its **Role**, **Harness** and directory are applied.
 _Avoid_: resolved config, active config
+
+**Heartbeat**:
+A recurring, one-shot, or **Usage limit**-reset trigger on a **Daemon** that wakes an existing **Session** with a saved prompt.
+_Avoid_: check-in, ping, cron
+
+**Schedule**:
+A recurring, one-shot, or **Usage limit**-reset trigger on a **Daemon** that starts a new **Session** in its own **Workspace** using a **Role** and the active **Lineup**.
+_Avoid_: automation, cron job, scheduled task
+
+**Peer**:
+A remote **Daemon** paired with another **Daemon** over the **Relay** or an SSH **Bridge** to run cross-Daemon **Sessions** and share opt-in **Setup telemetry**.
+_Avoid_: remote host, node, worker daemon
+
+**Setup telemetry**:
+Machine-local, secret-free metadata about **Guard** decisions, **Session** errors, and **Usage limits** used to optimize **Agent config**.
+_Avoid_: analytics, tracking, logs

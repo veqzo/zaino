@@ -36,6 +36,8 @@ fn harness_metadata_matches_wire_ids_and_client_assets() {
     let expected = [
         (HarnessKind::Claude, "claude", "Claude Code", 0x8b_7c_ff),
         (HarnessKind::Agy, "agy", "agy", 0xf5_e5_3b),
+        (HarnessKind::Codex, "codex", "Codex", 0x10_a3_7f),
+        (HarnessKind::OpenCode, "opencode", "OpenCode", 0x3b_82_f6),
     ];
     assert_eq!(HarnessKind::ALL, expected.map(|row| row.0));
     for (kind, id, label, colour) in expected {

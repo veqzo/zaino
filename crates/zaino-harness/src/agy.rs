@@ -498,8 +498,11 @@ fn plan_config_json(ctx: &GenerationContext<'_>, root: &Path, plan: &mut Generat
     let Some(settings) = &ctx.store.structured.settings else {
         return;
     };
-    let resolved = settings.resolve_for_machine(ctx.machine);
-    if resolved.standalone_settings.is_empty() {
+    let mut resolved = settings.resolve_for_machine(ctx.machine);
+    let Some(section) = resolved.harnesses.remove(Harness::Agy.as_str()) else {
+        return;
+    };
+    if section.is_empty() {
         return;
     }
 
@@ -512,7 +515,7 @@ fn plan_config_json(ctx: &GenerationContext<'_>, root: &Path, plan: &mut Generat
         ..PatchCarryover::default()
     };
 
-    for (key, val) in resolved.standalone_settings {
+    for (key, val) in section {
         match expand_json_value(&val, ctx.secrets, ExpansionMode::Substitute) {
             Ok((expanded, sub)) => {
                 any_substituted |= sub;
@@ -621,6 +624,7 @@ pub(crate) fn acp_launch_spec() -> crate::AcpLaunchSpec {
         program: PathBuf::from("agy"),
         args: vec!["acp".to_owned()],
         env: BTreeMap::new(),
+        remove_env: Vec::new(),
     }
 }
 
@@ -668,7 +672,11 @@ fn normalize_step(step: &Value) -> Option<Value> {
     }))
 }
 
-fn session_launch(dir: &Path) -> std::io::Result<crate::SessionConfigLaunch> {
+fn session_launch(
+    input: &crate::SessionInputs<'_>,
+    login: &crate::ResolvedLogin<'_>,
+) -> Result<crate::SessionPlan, crate::SessionConfigError> {
+    let dir = input.root;
     let path = dir.to_str().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -679,12 +687,17 @@ fn session_launch(dir: &Path) -> std::io::Result<crate::SessionConfigLaunch> {
     launch
         .args
         .extend(["--gemini-dir".to_owned(), path.to_owned()]);
-    Ok(crate::SessionConfigLaunch {
-        mcp_path: "config/mcp_config.json",
-        http_server: |url, auth| serde_json::json!({"url":url,"headers":{"Authorization":auth}}),
+    Ok(crate::SessionPlan::private(
+        dir,
+        login,
         launch,
-        metadata: Value::Null,
-    })
+        Value::Null,
+        crate::JsonMcp {
+            servers: "mcpServers",
+            mcp_path: "config/mcp_config.json",
+            http_server: |url, auth| serde_json::json!({"url":url,"headers":{"Authorization":auth}}),
+        },
+    ))
 }
 
 fn session_login_file(home: &Path) -> Option<PathBuf> {
@@ -875,7 +888,8 @@ fn session_settings(
     // Session settings take precedence over config/config.json, even over native denies.
     if !settings
         .as_ref()
-        .is_some_and(|s| s.standalone_settings.contains_key("permissions"))
+        .and_then(|s| s.harnesses.get(Harness::Agy.as_str()))
+        .is_some_and(|section| section.contains_key("permissions"))
     {
         let permissions = session_permissions(&policy);
         if permissions.as_object().is_some_and(|p| !p.is_empty()) {
@@ -893,7 +907,7 @@ fn session_settings(
 }
 
 use crate::NativeTargetKind;
-use crate::harness::{Adapter, Phase2Slots};
+use crate::harness::Adapter;
 use crate::import::{PathClassification, canonical_or_raw, single_md_filename, skill_rel_parts};
 const ROOT_INSTRUCTION_NAME: &str = "AGENTS.md";
 const ROOT_STORE_NAME: &str = "agents.md";
@@ -920,14 +934,14 @@ fn classify_relative(rel: &Path) -> Option<NativeTargetKind> {
     }
 }
 
-fn classify(home: &Path, _: &crate::ClaudePaths, path: &Path) -> PathClassification {
+fn classify(home: &Path, _: &crate::NativeOverridePaths, path: &Path) -> PathClassification {
     path.strip_prefix(canonical_or_raw(&root_dir(home)))
         .map_or(PathClassification::OutsideRoot, |relative| {
             PathClassification::InsideRoot(classify_relative(relative))
         })
 }
 
-fn scan_files(home: &Path, _: &crate::ClaudePaths) -> Vec<PathBuf> {
+fn scan_files(home: &Path, _: &crate::NativeOverridePaths) -> Vec<PathBuf> {
     vec![
         root_dir(home).join(ROOT_INSTRUCTION_NAME),
         mcp_config_path(home),
@@ -936,12 +950,12 @@ fn scan_files(home: &Path, _: &crate::ClaudePaths) -> Vec<PathBuf> {
     ]
 }
 
-fn scan_dirs(home: &Path, _: &crate::ClaudePaths) -> Vec<PathBuf> {
+fn scan_dirs(home: &Path, _: &crate::NativeOverridePaths) -> Vec<PathBuf> {
     let root = root_dir(home);
     vec![root.join("rules"), root.join("skills")]
 }
 
-fn partial_json_targets(home: &Path, _: &crate::ClaudePaths) -> Vec<PathBuf> {
+fn partial_json_targets(home: &Path, _: &crate::NativeOverridePaths) -> Vec<PathBuf> {
     vec![config_path(home)]
 }
 
@@ -970,20 +984,31 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     scan_files,
     scan_dirs,
     partial_json_targets,
+    mcp_section: "mcpServers",
+    parse_mcp: crate::mcp::parse_json_servers,
+    hook_section: None,
+    parse_guards: crate::import::parse_json_guards,
+    visit_guards: visit_native_guards,
+    native_hooks,
+    passthrough_targets: |_| Vec::new(),
     rule_frontmatter: native_rule_frontmatter,
     hook_matcher,
-    phase2: Phase2Slots::NOT_SUPPORTED_YET,
-    usage_reader: crate::UsageReader::Command(usage::READER),
+    usage_source: |_| crate::UsageSource::Command(usage::READER),
+    usage_program: Some(usage::READER.program),
+    default_login_mode: crate::LoginMode::Private,
+    secret_env_vars: &[],
     account_reader: None,
+    acp_input_limit: None,
     limit_signal: failures::limit_signal,
+    auth_error_message: |_, _| None,
     turn_failure: failures::turn_failure,
     normalize_acp_update,
     cleanup_boundaries: |home, _| cleanup_boundaries(home),
     project_layout: crate::ProjectLayout::Repository {
         instructions: &["AGENTS.md", "GEMINI.md"],
         local_instructions: &["CLAUDE.md"],
-        rules: [".gemini", "rules"],
-        skills: [".agents", "skills"],
+        rules: &[".gemini/rules"],
+        skills: &[".agents/skills"],
     },
     rule_is_on_demand: |frontmatter| {
         let trigger = frontmatter
@@ -1011,7 +1036,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     root_instruction_name: ROOT_INSTRUCTION_NAME,
     import_layout,
     supports_mcp,
-    supports_skill: |skill| skill.allows_implicit_invocation(Harness::Agy.as_str()),
+    native_skills: zaino_config::NativeSkills::ImplicitOnly,
     import_frontmatter: |frontmatter, is_root| {
         if is_root {
             frontmatter
@@ -1020,18 +1045,23 @@ pub(crate) const ADAPTER: Adapter = Adapter {
         }
     },
     carry_over_hooks: None,
+    native_program: "agy",
     acp_launch_spec,
     session_login_requires_program: true,
-    session_login_file,
     session_config: Some(crate::harness::SessionConfigSlot {
-        login_var: None,
+        login: |input| match input.mode {
+            crate::LoginMode::Private => Ok(crate::LoginBinding::LinkedFiles(
+                session_credential_links(input.home, input.root),
+            )),
+            crate::LoginMode::Shared => Err(crate::LoginError::Unsupported),
+        },
         launch: session_launch,
         plan: session_plan,
         credential_links: session_credential_links,
     }),
 };
 
-fn import_layout(home: &Path, _: &crate::ClaudePaths) -> crate::import::ImportLayout {
+fn import_layout(home: &Path, _: &crate::NativeOverridePaths) -> crate::import::ImportLayout {
     let root = root_dir(home);
     crate::import::ImportLayout {
         root_rule: root.join(ROOT_INSTRUCTION_NAME),
@@ -1090,4 +1120,45 @@ pub(crate) fn visit_native_guards<'a>(
             }
         }
     }
+}
+
+fn native_hooks(section: &Value) -> Vec<crate::NativeHook<'_>> {
+    let mut hooks = Vec::new();
+    for (name, spec) in crate::plan::json_entries(section) {
+        for (event, groups) in crate::plan::json_entries(spec) {
+            let Some(entries) = groups.as_array() else {
+                continue;
+            };
+            for (index, group) in entries.iter().enumerate() {
+                if let Some(handlers) = group["hooks"].as_array() {
+                    for (position, handler) in handlers.iter().enumerate() {
+                        let suffix = if entries.len() == 1 && handlers.len() == 1 {
+                            String::new()
+                        } else {
+                            format!("-{}-{}", index + 1, position + 1)
+                        };
+                        hooks.push(crate::NativeHook {
+                            name: Some((name, suffix)),
+                            event,
+                            matcher: group["matcher"].as_str(),
+                            handler,
+                        });
+                    }
+                } else {
+                    let suffix = if entries.len() == 1 {
+                        String::new()
+                    } else {
+                        format!("-{}", index + 1)
+                    };
+                    hooks.push(crate::NativeHook {
+                        name: Some((name, suffix)),
+                        event,
+                        matcher: None,
+                        handler: group,
+                    });
+                }
+            }
+        }
+    }
+    hooks
 }

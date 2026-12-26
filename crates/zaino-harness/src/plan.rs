@@ -153,6 +153,75 @@ pub enum GenerationWarning {
         /// Referenced variable name substituted into command text.
         var_name: String,
     },
+    /// A native override file causes the Harness to ignore the generated instruction file.
+    InstructionsOverridden {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Generated file that will be ignored.
+        ignored_file: &'static str,
+        /// Existing native file that overrides it.
+        override_file: &'static str,
+    },
+    /// A policy rule could not be expressed safely in the native format and was refused.
+    UnsupportedPolicyRule {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Store-relative policy file path.
+        store_path: String,
+        /// Original Store rule text.
+        rule: String,
+        /// Why the rule cannot be represented safely.
+        reason: String,
+    },
+    /// A path-scoped rule was skipped because the Harness only loads always-on shared rules.
+    SkippedScopedRule {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Store-relative rule file path.
+        store_path: String,
+        /// Reason the rule was skipped.
+        reason: &'static str,
+    },
+    /// A `[<harness>]` settings key is reserved and cannot override a generated section.
+    ReservedSettingsKey {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Store-relative settings file path.
+        store_path: String,
+        /// Reserved top-level key name.
+        key: String,
+    },
+    /// An `allow` policy rule was dropped because a refused `deny` or `ask` rule could overlap it.
+    DroppedAllowRule {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Store-relative policy file path.
+        store_path: String,
+        /// Dropped `allow` rule text.
+        rule: String,
+        /// Refused `deny` or `ask` rule that caused the drop.
+        refused_rule: String,
+    },
+    /// A Harness does not support hooks and skipped a routed hook definition.
+    UnsupportedHook {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Store-relative hook file path.
+        store_path: String,
+        /// Hook identifier.
+        hook_name: String,
+        /// Reason the hook was refused.
+        reason: &'static str,
+    },
+    /// Native config generation was refused because an incompatible existing file is present.
+    UnsupportedExistingConfig {
+        /// Harness that reported this condition.
+        harness: Harness,
+        /// Existing native file name that was left unchanged.
+        native_file: &'static str,
+        /// Reason generation refused to write the config file.
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for GenerationWarning {
@@ -235,6 +304,79 @@ impl fmt::Display for GenerationWarning {
                 write!(
                     f,
                     "inline hook `{hook_name}` ({store_path}) for {harness} substitutes `${{{var_name}}}` into command text; read `${var_name}` from the environment at runtime instead"
+                )
+            }
+            Self::InstructionsOverridden {
+                harness,
+                ignored_file,
+                override_file,
+            } => {
+                write!(
+                    f,
+                    "{harness} ignores `{ignored_file}` because `{override_file}` exists; Zaino did not modify `{override_file}`"
+                )
+            }
+            Self::UnsupportedPolicyRule {
+                harness,
+                store_path,
+                rule,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "refusing policy rule `{rule}` ({store_path}) for {harness}: {reason}"
+                )
+            }
+            Self::SkippedScopedRule {
+                harness,
+                store_path,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "skipping scoped rule `{store_path}` for {harness}: {reason}"
+                )
+            }
+            Self::ReservedSettingsKey {
+                harness,
+                store_path,
+                key,
+            } => {
+                write!(
+                    f,
+                    "refusing reserved {harness} settings key `{key}` ({store_path})"
+                )
+            }
+            Self::DroppedAllowRule {
+                harness,
+                store_path,
+                rule,
+                refused_rule,
+            } => {
+                write!(
+                    f,
+                    "dropping allow rule `{rule}` ({store_path}) for {harness}: refused rule `{refused_rule}` could overlap it"
+                )
+            }
+            Self::UnsupportedHook {
+                harness,
+                store_path,
+                hook_name,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "skipping hook `{hook_name}` ({store_path}) for {harness}: {reason}"
+                )
+            }
+            Self::UnsupportedExistingConfig {
+                harness,
+                native_file,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "refusing {harness} config generation because `{native_file}` exists: {reason}"
                 )
             }
         }
@@ -556,6 +698,25 @@ pub fn native_cleanup_boundaries(
         .collect()
 }
 
+/// Resolved native filesystem paths for adapter overrides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeOverridePaths {
+    /// Overridden config root.
+    pub root_dir: PathBuf,
+    /// Overridden MCP config.
+    pub mcp_config_path: PathBuf,
+}
+
+impl NativeOverridePaths {
+    /// Builds overridden paths from an explicit config root and user JSON path.
+    pub fn new(root_dir: impl Into<PathBuf>, mcp_config_path: impl Into<PathBuf>) -> Self {
+        Self {
+            root_dir: root_dir.into(),
+            mcp_config_path: mcp_config_path.into(),
+        }
+    }
+}
+
 /// Returns the shared native JSON files subject to partial-key ownership.
 ///
 /// Stale cleanup must never delete these files as a whole.
@@ -572,7 +733,10 @@ pub fn allowed_partial_json_targets(
 /// Returns shared native JSON files whose Zaino-owned keys use pass-through `${VAR}` syntax
 /// rather than substituted secret values.
 pub fn passthrough_partial_json_targets(native_paths: &crate::NativeOverridePaths) -> Vec<PathBuf> {
-    vec![native_paths.mcp_config_path.clone()]
+    Harness::ALL
+        .into_iter()
+        .flat_map(|harness| (harness.adapter().passthrough_targets)(native_paths))
+        .collect()
 }
 
 /// Returns the individually managed native Harness config files to inspect for Drift.
@@ -639,4 +803,13 @@ pub fn visible_approval_spaces(escaped: &str) -> String {
         }
     }
     out
+}
+
+impl Harness {
+    /// Enables Store collision checks for every registered adapter.
+    pub fn store_root(path: PathBuf) -> zaino_config::StoreRoot {
+        zaino_config::StoreRoot::new(path).with_native_targets(
+            Self::ALL.map(|harness| (harness.as_str(), harness.adapter().native_skills)),
+        )
+    }
 }

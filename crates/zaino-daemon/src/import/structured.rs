@@ -87,7 +87,7 @@ pub(super) fn import_settings_with_guards_file(
 ) -> Result<(), ImportError> {
     let raw = source.text()?;
     let mut settings_file = load_existing_settings(store_root)?;
-    settings_file.settings_with_guards.clear();
+    settings_file.section(harness).clear();
     import_settings_with_guards(
         harness,
         source.path,
@@ -130,7 +130,7 @@ pub(super) fn import_standalone_settings_file(
 ) -> Result<(), ImportError> {
     let raw = source.text()?;
     let mut settings_file = load_existing_settings(store_root)?;
-    settings_file.standalone_settings.clear();
+    settings_file.section(harness).clear();
     import_standalone_settings(
         harness,
         source.path,

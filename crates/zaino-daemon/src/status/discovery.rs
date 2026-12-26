@@ -83,7 +83,8 @@ pub(crate) fn discover_project_items(
                     (false, true) => ProjectMcpTrust::OptedIn,
                     (false, false) => ProjectMcpTrust::Untrusted,
                 };
-                discover_mcp_json(
+                discover_project_mcp(
+                    harness,
                     &canonical_path,
                     cache,
                     prober,
@@ -323,8 +324,8 @@ fn discover_ancestor_dir(
 fn discover_repository_dir<'a>(
     dir: &Path,
     instructions: impl Iterator<Item = &'a str>,
-    [rules_root, rules]: [&str; 2],
-    [skills_root, skills]: [&str; 2],
+    rules_dirs: &[&str],
+    skills_dirs: &[&str],
     harness: Harness,
     discovery: &mut ProjectDiscovery,
 ) {
@@ -342,24 +343,28 @@ fn discover_repository_dir<'a>(
         }
     }
 
-    for (dir_name, skill_md) in list_skill_mds(&dir.join(skills_root).join(skills)) {
-        if let Some(content) = read_optional_string(&skill_md) {
-            push_project_skill(&dir_name, &skill_md, &content, discovery);
+    for skills in skills_dirs {
+        for (dir_name, skill_md) in list_skill_mds(&dir.join(skills)) {
+            if let Some(content) = read_optional_string(&skill_md) {
+                push_project_skill(&dir_name, &skill_md, &content, discovery);
+            }
         }
     }
 
-    for rule_path in list_files_with_ext(&dir.join(rules_root).join(rules), "md") {
-        if let Some(content) = read_optional_string(&rule_path) {
-            let name = file_name_string(&rule_path);
-            let (timing, tokens) = classify_rule(harness, &content);
-            discovery.rows.push(EffectiveConfigRow {
-                name,
-                path: display_path(&rule_path),
-                category: ConfigCategory::Rules,
-                timing,
-                source: ItemSource::Project,
-                tokens: TokenEstimate::Exact(tokens),
-            });
+    for rules in rules_dirs {
+        for rule_path in list_files_with_ext(&dir.join(rules), "md") {
+            if let Some(content) = read_optional_string(&rule_path) {
+                let name = file_name_string(&rule_path);
+                let (timing, tokens) = classify_rule(harness, &content);
+                discovery.rows.push(EffectiveConfigRow {
+                    name,
+                    path: display_path(&rule_path),
+                    category: ConfigCategory::Rules,
+                    timing,
+                    source: ItemSource::Project,
+                    tokens: TokenEstimate::Exact(tokens),
+                });
+            }
         }
     }
 }
@@ -452,7 +457,8 @@ enum ProjectMcpTrust {
     Untrusted,
 }
 
-fn discover_mcp_json(
+fn discover_project_mcp(
+    harness: Harness,
     path: &Path,
     cache: &mut McpSchemaCache,
     prober: &dyn McpProber,
@@ -463,13 +469,10 @@ fn discover_mcp_json(
     let Some(content) = read_optional_string(path) else {
         return;
     };
-    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&content) else {
+    let Ok(servers) = harness.parse_native_mcp(content.as_bytes()) else {
         return;
     };
-    let Some(Value::Object(servers)) = root.get("mcpServers") else {
-        return;
-    };
-    for (server_name, server_val) in servers {
+    for (server_name, server_val) in &servers {
         discovery.project_mcp.insert(server_name.clone());
         let tokens = match (trust, probe_target_from_json(server_val)) {
             (ProjectMcpTrust::Store, _) => TokenEstimate::Unknown {
@@ -578,20 +581,22 @@ pub(crate) fn discover_unmanaged_items(
         });
     }
 
-    for rule_path in list_files_with_ext(&layout.rules_dir, "md") {
-        if is_managed(&rule_path) {
-            continue;
-        }
-        if let Some(content) = read_optional_string(&rule_path) {
-            let (timing, tokens) = classify_rule(harness, &content);
-            rows.push(EffectiveConfigRow {
-                name: file_name_string(&rule_path),
-                path: display_path(&rule_path),
-                category: ConfigCategory::Rules,
-                timing,
-                source: ItemSource::Unmanaged,
-                tokens: TokenEstimate::Exact(tokens),
-            });
+    if !layout.rules_dir.as_os_str().is_empty() {
+        for rule_path in list_files_with_ext(&layout.rules_dir, "md") {
+            if is_managed(&rule_path) {
+                continue;
+            }
+            if let Some(content) = read_optional_string(&rule_path) {
+                let (timing, tokens) = classify_rule(harness, &content);
+                rows.push(EffectiveConfigRow {
+                    name: file_name_string(&rule_path),
+                    path: display_path(&rule_path),
+                    category: ConfigCategory::Rules,
+                    timing,
+                    source: ItemSource::Unmanaged,
+                    tokens: TokenEstimate::Exact(tokens),
+                });
+            }
         }
     }
 
@@ -651,6 +656,7 @@ pub(crate) fn discover_unmanaged_items(
     }
 
     collect_unmanaged_mcp_entries(
+        harness,
         &layout.mcp_config,
         managed_entry(manifest, &layout.mcp_config),
         cache,
@@ -675,6 +681,7 @@ pub(super) fn managed_entry<'a>(
 }
 
 fn collect_unmanaged_mcp_entries(
+    harness: Harness,
     path: &Path,
     manifest_entry: Option<&zaino_config::ManifestEntry>,
     cache: &mut McpSchemaCache,
@@ -685,15 +692,12 @@ fn collect_unmanaged_mcp_entries(
     let Some(content) = read_optional_string(path) else {
         return;
     };
-    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&content) else {
-        return;
-    };
-    let Some(Value::Object(servers)) = root.get("mcpServers") else {
+    let Ok(servers) = harness.parse_native_mcp(content.as_bytes()) else {
         return;
     };
     let managed_names: BTreeSet<&str> = manifest_entry
         .and_then(|entry| entry.owned_sub_entries.as_ref())
-        .and_then(|subs| subs.get("mcpServers"))
+        .and_then(|subs| subs.get(harness.mcp_section()))
         .map_or_default(|map| map.keys().map(String::as_str).collect());
     let whole_section_managed = manifest_entry.is_some_and(|e| !e.is_partial_json());
 
@@ -701,7 +705,7 @@ fn collect_unmanaged_mcp_entries(
         return;
     }
 
-    for (server_name, server_val) in servers {
+    for (server_name, server_val) in &servers {
         if managed_names.contains(server_name.as_str()) {
             continue;
         }

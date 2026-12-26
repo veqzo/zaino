@@ -518,6 +518,7 @@ pub(crate) fn force_clean_stale_json_sections(
 ) -> Result<ForceCleanOutcome, DriftError> {
     let mut root_obj = parse_json_object(path, existing_raw)?;
     let mut changed = false;
+    let mut removed_keys = Vec::new();
     let mut remaining_sections = BTreeMap::new();
     if let Some(prev_sections) = &old_entry.owned_sections {
         for (old_key, old_hash) in prev_sections {
@@ -526,6 +527,7 @@ pub(crate) fn force_clean_stale_json_sections(
                 continue;
             }
             if root_obj.shift_remove(old_key).is_some() {
+                removed_keys.push(old_key.clone());
                 changed = true;
             }
         }
@@ -548,14 +550,33 @@ pub(crate) fn force_clean_stale_json_sections(
         }
     });
     let bytes = if changed {
-        let mut out = serde_json::to_vec_pretty(&Value::Object(root_obj)).map_err(|source| {
-            DriftError::SerializeJson {
-                path: path.to_path_buf(),
-                source,
-            }
-        })?;
-        out.push(b'\n');
-        Some(out)
+        if zaino_harness::is_toml_path(path) {
+            let existing_str =
+                std::str::from_utf8(existing_raw).map_err(|err| DriftError::ParseJson {
+                    path: path.to_path_buf(),
+                    source: serde::de::Error::custom(err),
+                })?;
+            let paths: Vec<[&str; 1]> = removed_keys.iter().map(|key| [key.as_str()]).collect();
+            let path_refs: Vec<&[&str]> = paths.iter().map(|p| &p[..]).collect();
+            Some(
+                zaino_harness::remove_toml_keys(existing_str, &path_refs)
+                    .map_err(|err| DriftError::SerializeJson {
+                        path: path.to_path_buf(),
+                        source: serde::de::Error::custom(err),
+                    })?
+                    .into_bytes(),
+            )
+        } else {
+            let mut out =
+                serde_json::to_vec_pretty(&Value::Object(root_obj)).map_err(|source| {
+                    DriftError::SerializeJson {
+                        path: path.to_path_buf(),
+                        source,
+                    }
+                })?;
+            out.push(b'\n');
+            Some(out)
+        }
     } else {
         None
     };
@@ -731,6 +752,7 @@ fn update_partial_json_entry(
         })?;
     entry.owned_sub_entries = refresh_owned_sub_entries(
         path,
+        kind,
         entry.owned_sub_entries.as_ref(),
         disk_obj,
         &updated_sections,
@@ -740,14 +762,14 @@ fn update_partial_json_entry(
 }
 
 fn managed_partial_sections(kind: Option<&NativeTarget>) -> Option<BTreeSet<String>> {
-    match kind.map(|target| &target.kind) {
-        Some(NativeTargetKind::SharedMcpConfig) => Some(BTreeSet::from(["mcpServers".to_owned()])),
-        _ => None,
-    }
+    let target = kind?;
+    (target.kind == NativeTargetKind::SharedMcpConfig)
+        .then(|| BTreeSet::from([target.harness.mcp_section().to_owned()]))
 }
 
 fn refresh_owned_sub_entries(
     path: &Path,
+    kind: Option<&NativeTarget>,
     previous: Option<&OwnedSubEntries>,
     disk_obj: &Map<String, Value>,
     updated_sections: &BTreeMap<String, String>,
@@ -761,8 +783,11 @@ fn refresh_owned_sub_entries(
             continue;
         }
         let mut refreshed = sub_entries.clone();
-        if section == "hooks" {
-            refresh_hook_sub_entries(path, &mut refreshed, disk_obj.get(section))?;
+        if section == "hooks"
+            && let (Some(target), Some(value)) = (kind, disk_obj.get(section))
+        {
+            let hooks = target.harness.native_hooks(value);
+            refresh_hook_sub_entries(path, &mut refreshed, &hooks)?;
         }
         if !refreshed.is_empty() {
             refreshed_sections.insert(section.clone(), refreshed);
@@ -774,11 +799,8 @@ fn refresh_owned_sub_entries(
 fn refresh_hook_sub_entries(
     path: &Path,
     sub_entries: &mut BTreeMap<String, ManifestSubEntry>,
-    disk_section: Option<&Value>,
+    hooks: &[zaino_harness::NativeHook<'_>],
 ) -> Result<(), DriftError> {
-    let Some(hooks_obj) = disk_section.and_then(Value::as_object) else {
-        return Ok(());
-    };
     let mut by_locator: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
     for (hook_name, sub_entry) in sub_entries.iter() {
         by_locator
@@ -787,7 +809,7 @@ fn refresh_hook_sub_entries(
             .push(hook_name.clone());
     }
     for (locator, hook_names) in by_locator {
-        let mut available = hook_handler_hashes(path, hooks_obj, &locator)?;
+        let mut available = hook_handler_hashes(path, hooks, &locator)?;
         let mut unresolved = Vec::new();
         for hook_name in &hook_names {
             let old_hash = &sub_entries[hook_name].content_hash;
@@ -813,40 +835,30 @@ fn refresh_hook_sub_entries(
 
 fn hook_handler_hashes(
     path: &Path,
-    hooks_obj: &Map<String, Value>,
+    hooks: &[zaino_harness::NativeHook<'_>],
     locator: &[String],
 ) -> Result<Vec<String>, DriftError> {
     let Some(event) = locator.first() else {
         return Ok(Vec::new());
     };
     let expected_matcher_hash = locator.get(1).map(String::as_str);
-    let Some(groups) = hooks_obj.get(event).and_then(Value::as_array) else {
-        return Ok(Vec::new());
-    };
-    let mut out = Vec::new();
-    for group in groups {
-        let Some(group_obj) = group.as_object() else {
-            continue;
-        };
-        let matcher_hash = group_obj
-            .get("matcher")
-            .and_then(Value::as_str)
-            .map(|matcher| sha256_hex(matcher.as_bytes()));
-        if matcher_hash.as_deref() != expected_matcher_hash {
-            continue;
-        }
-        let Some(handlers) = group_obj.get("hooks").and_then(Value::as_array) else {
-            continue;
-        };
-        for handler in handlers {
-            let hash = canonical_json_hash(handler).map_err(|source| DriftError::Hash {
+    hooks
+        .iter()
+        .filter(|hook| {
+            hook.event == event
+                && hook
+                    .matcher
+                    .map(|matcher| sha256_hex(matcher.as_bytes()))
+                    .as_deref()
+                    == expected_matcher_hash
+        })
+        .map(|hook| {
+            canonical_json_hash(hook.handler).map_err(|source| DriftError::Hash {
                 path: path.to_path_buf(),
                 source,
-            })?;
-            out.push(hash);
-        }
-    }
-    Ok(out)
+            })
+        })
+        .collect()
 }
 
 fn classify_tracked_entry(
@@ -1004,6 +1016,14 @@ fn resolve_cli_path(path: &Path) -> PathBuf {
 }
 
 fn parse_json_object(path: &Path, bytes: &[u8]) -> Result<Map<String, Value>, DriftError> {
+    if zaino_harness::is_toml_path(path) {
+        return zaino_harness::parse_toml_as_json_object(bytes).map_err(|err| {
+            DriftError::ParseJson {
+                path: path.to_path_buf(),
+                source: serde::de::Error::custom(err),
+            }
+        });
+    }
     let parsed: Value = serde_json::from_slice(bytes).map_err(|source| DriftError::ParseJson {
         path: path.to_path_buf(),
         source,

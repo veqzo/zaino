@@ -99,8 +99,10 @@ pub(super) fn plan_settings_json(
 
     plan_claude_hooks(ctx, &mut settings, plan, allow)?;
 
-    if let Some(resolved) = resolved_settings {
-        for (key, val) in resolved.settings_with_guards {
+    if let Some(section) =
+        resolved_settings.and_then(|mut s| s.harnesses.remove(Harness::Claude.as_str()))
+    {
+        for (key, val) in section {
             if key == "env" {
                 if let Some(env_obj) = val.as_object() {
                     let mut valid_env = Map::new();
@@ -235,22 +237,18 @@ pub(crate) fn visit_native_guards<'a>(
     if *kind != crate::NativeTargetKind::SettingsWithGuards {
         return;
     }
-    for (event, groups) in crate::plan::json_entries(&value["hooks"]) {
-        for group in groups.as_array().into_iter().flatten() {
-            for handler in group["hooks"].as_array().into_iter().flatten() {
-                visit(PlannedCommand {
-                    harness: Harness::Claude,
-                    store_path: "",
-                    name: "",
-                    kind: CommandKind::Hook {
-                        event,
-                        matcher: group["matcher"].as_str(),
-                        script_hash: None,
-                    },
-                    value: handler,
-                });
-            }
-        }
+    for hook in super::native_hooks(&value["hooks"]) {
+        visit(PlannedCommand {
+            harness: Harness::Claude,
+            store_path: "",
+            name: "",
+            kind: CommandKind::Hook {
+                event: hook.event,
+                matcher: hook.matcher,
+                script_hash: None,
+            },
+            value: hook.handler,
+        });
     }
     for (key, setting) in crate::plan::json_entries(value) {
         if !matches!(key, "permissions" | "hooks") && claude_setting_requires_approval(key, setting)

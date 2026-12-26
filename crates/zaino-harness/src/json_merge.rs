@@ -30,6 +30,15 @@ pub enum SectionCarryover {
         /// Whether preserving any sub-key requires `FilePermissions::UserOnly`.
         requires_user_only: bool,
     },
+    /// Preserves failed keys inside a nested map section (for example `mcp.servers`).
+    NestedMapKeys {
+        /// Child object key inside the top-level section (for example `"servers"`).
+        child_key: String,
+        /// Failed sub-key name -> Store-relative source path.
+        entries: BTreeMap<String, String>,
+        /// Whether preserving any sub-key requires `FilePermissions::UserOnly`.
+        requires_user_only: bool,
+    },
     /// Preserves failed sub-entries handled by a Harness-specific adapter inside a structured section.
     HarnessSubEntries {
         /// Failed entry identifier -> Store-relative source path.
@@ -50,6 +59,8 @@ pub struct PatchCarryover {
     pub errored_section_requires_user_only: bool,
     /// Keep a native hook section when rejected commands cannot be mapped safely.
     pub protect_unmapped_hooks: bool,
+    /// Sibling keys to preserve inside an existing owned object section (for example `mcp.timeout`).
+    pub preserve_siblings: BTreeMap<String, Vec<String>>,
 }
 
 /// Planned partial update to a shared native JSON file.
@@ -206,6 +217,7 @@ struct PatchMergeState {
     effective_sub_entries: BTreeMap<String, BTreeMap<String, ManifestSubEntry>>,
     effective_permissions: FilePermissions,
     removed_any_stale: bool,
+    removed_stale_keys: Vec<String>,
 }
 
 impl PatchMergeState {
@@ -220,6 +232,7 @@ impl PatchMergeState {
             effective_sub_entries: patch.carryover.owned_sub_entries.clone(),
             effective_permissions: patch.permissions,
             removed_any_stale: false,
+            removed_stale_keys: Vec::new(),
         }
     }
 
@@ -271,6 +284,53 @@ impl PatchMergeState {
                                 .or_default()
                                 .insert(entry_key.clone(), prev_sub.clone());
                         }
+                        if *requires_user_only {
+                            self.effective_permissions = FilePermissions::UserOnly;
+                        }
+                    }
+                }
+                SectionCarryover::NestedMapKeys {
+                    child_key,
+                    entries,
+                    requires_user_only,
+                } => {
+                    let Some(existing_map) = existing_root
+                        .get(section_key)
+                        .and_then(Value::as_object)
+                        .and_then(|parent| parent.get(child_key))
+                        .and_then(Value::as_object)
+                    else {
+                        continue;
+                    };
+                    for (entry_key, source_path) in entries {
+                        let Some(existing_val) = existing_map.get(entry_key) else {
+                            continue;
+                        };
+                        let parent_obj = self
+                            .resolved_sections
+                            .entry(section_key.clone())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        let Value::Object(parent_map) = parent_obj else {
+                            return Err(JsonMergeError::MalformedSection {
+                                path: target_path.to_path_buf(),
+                                section: section_key.clone(),
+                                expected: "object",
+                            });
+                        };
+                        let child_obj = parent_map
+                            .entry(child_key.clone())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        let Value::Object(dst_map) = child_obj else {
+                            return Err(JsonMergeError::MalformedSection {
+                                path: target_path.to_path_buf(),
+                                section: format!("{section_key}.{child_key}"),
+                                expected: "object",
+                            });
+                        };
+                        dst_map
+                            .entry(entry_key.clone())
+                            .or_insert_with(|| existing_val.clone());
+                        self.effective_sources.insert(source_path.clone());
                         if *requires_user_only {
                             self.effective_permissions = FilePermissions::UserOnly;
                         }
@@ -345,8 +405,20 @@ impl PatchMergeState {
             };
             let current_hash = hash_value(&patch.target_path, current_val)?;
             if current_hash == *old_hash {
+                let mut retained = current_val.clone();
+                if let Some(keys) = patch.carryover.preserve_siblings.get(old_key)
+                    && let Some(object) = retained.as_object_mut()
+                {
+                    object.retain(|name, _| keys.contains(name));
+                    if !object.is_empty() {
+                        self.root_obj.insert(old_key.clone(), retained);
+                        self.removed_any_stale = true;
+                        continue;
+                    }
+                }
                 self.root_obj.shift_remove(old_key);
                 self.removed_any_stale = true;
+                self.removed_stale_keys.push(old_key.clone());
             } else {
                 self.drifted_stale_keys.push(old_key.clone());
                 self.owned_sections
@@ -418,16 +490,57 @@ pub fn apply_json_patch(
     }
 
     for (key, val) in &state.resolved_sections {
-        state.root_obj.insert(key.clone(), val.clone());
+        let mut merged_val = val.clone();
+        if let Some(siblings) = patch.carryover.preserve_siblings.get(key)
+            && let Some(existing_obj) = existing_root.get(key).and_then(Value::as_object)
+            && let Some(dst_obj) = merged_val.as_object_mut()
+        {
+            for sibling in siblings {
+                if !dst_obj.contains_key(sibling)
+                    && let Some(existing_sibling) = existing_obj.get(sibling)
+                {
+                    dst_obj.insert(sibling.clone(), existing_sibling.clone());
+                }
+            }
+        }
+        state.root_obj.insert(key.clone(), merged_val.clone());
         state
             .owned_sections
-            .insert(key.clone(), hash_value(&patch.target_path, val)?);
-        state.hash_projection.insert(key.clone(), val.clone());
+            .insert(key.clone(), hash_value(&patch.target_path, &merged_val)?);
+        state.hash_projection.insert(key.clone(), merged_val);
     }
 
     let changed = !state.resolved_sections.is_empty() || state.removed_any_stale;
     let content_hash = hash_value(&patch.target_path, &Value::Object(state.hash_projection))?;
-    let bytes = serialize_pretty_json(&patch.target_path, &Value::Object(state.root_obj))?;
+    let bytes = if crate::is_toml_path(&patch.target_path) {
+        let existing_str = match existing_raw {
+            Some(raw) => std::str::from_utf8(raw).map_err(|err| JsonMergeError::ParseExisting {
+                path: patch.target_path.clone(),
+                source: serde::de::Error::custom(err),
+            })?,
+            None => "",
+        };
+        let mut updates = BTreeMap::new();
+        for (key, val) in &state.resolved_sections {
+            let unchanged = match existing_root.get(key) {
+                Some(prev) => {
+                    hash_value(&patch.target_path, prev)? == hash_value(&patch.target_path, val)?
+                }
+                None => false,
+            };
+            if !unchanged {
+                updates.insert(key.clone(), val.clone());
+            }
+        }
+        crate::apply_toml_updates(existing_str, &state.removed_stale_keys, &updates)
+            .map_err(|err| JsonMergeError::Serialize {
+                path: patch.target_path.clone(),
+                source: serde::de::Error::custom(err),
+            })?
+            .into_bytes()
+    } else {
+        serialize_pretty_json(&patch.target_path, &Value::Object(state.root_obj))?
+    };
 
     let owned_sub_entries =
         (!state.effective_sub_entries.is_empty()).then_some(state.effective_sub_entries);
@@ -520,6 +633,7 @@ pub fn clean_stale_json_sections(
     let mut root_obj = parse_json_object(path, existing_raw)?;
     let mut remaining_sections = BTreeMap::new();
     let mut drifted_keys = Vec::new();
+    let mut removed_keys = Vec::new();
     let mut changed = false;
 
     if let Some(prev_sections) = &old_entry.owned_sections {
@@ -534,6 +648,7 @@ pub fn clean_stale_json_sections(
             let current_hash = hash_value(path, current_val)?;
             if current_hash == *old_hash {
                 root_obj.shift_remove(old_key);
+                removed_keys.push(old_key.clone());
                 changed = true;
             } else {
                 drifted_keys.push(old_key.clone());
@@ -543,7 +658,25 @@ pub fn clean_stale_json_sections(
     }
 
     let updated_bytes = if changed {
-        Some(serialize_pretty_json(path, &Value::Object(root_obj))?)
+        if crate::is_toml_path(path) {
+            let existing_str =
+                std::str::from_utf8(existing_raw).map_err(|err| JsonMergeError::ParseExisting {
+                    path: path.to_path_buf(),
+                    source: serde::de::Error::custom(err),
+                })?;
+            let paths: Vec<[&str; 1]> = removed_keys.iter().map(|key| [key.as_str()]).collect();
+            let path_refs: Vec<&[&str]> = paths.iter().map(|p| &p[..]).collect();
+            Some(
+                crate::remove_toml_keys(existing_str, &path_refs)
+                    .map_err(|err| JsonMergeError::Serialize {
+                        path: path.to_path_buf(),
+                        source: serde::de::Error::custom(err),
+                    })?
+                    .into_bytes(),
+            )
+        } else {
+            Some(serialize_pretty_json(path, &Value::Object(root_obj))?)
+        }
     } else {
         None
     };
@@ -576,6 +709,14 @@ pub fn clean_stale_json_sections(
 }
 
 fn parse_json_object(path: &Path, bytes: &[u8]) -> Result<Map<String, Value>, JsonMergeError> {
+    if crate::is_toml_path(path) {
+        return crate::parse_toml_as_json_object(bytes).map_err(|err| {
+            JsonMergeError::ParseExisting {
+                path: path.to_path_buf(),
+                source: serde::de::Error::custom(err),
+            }
+        });
+    }
     let parsed: Value =
         serde_json::from_slice(bytes).map_err(|source| JsonMergeError::ParseExisting {
             path: path.to_path_buf(),

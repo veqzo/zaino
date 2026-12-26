@@ -4,26 +4,11 @@
 //! `workspace.run_script` returns a receipt at once and runs its script in the
 //! background, so its request class is `Quick`.
 
+#![deny(clippy::wildcard_enum_match_arm)]
+
 use std::time::Duration;
 
-use crate::{
-    METHOD_COMPLETE_PATHS, METHOD_CONFIG_ADOPT, METHOD_CONFIG_ADOPT_INTO_SOURCE,
-    METHOD_CONFIG_APPROVE, METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ,
-    METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART, METHOD_DAEMON_SHUTDOWN, METHOD_DAEMON_STATUS,
-    METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE,
-    METHOD_LINEUP_ACTIVATE, METHOD_LINEUP_LIST, METHOD_PACKAGES_ADD, METHOD_PACKAGES_CHECK_UPDATES,
-    METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST, METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE,
-    METHOD_REQUEST_CANCEL, METHOD_RTK_INSTALL, METHOD_RTK_STATUS, METHOD_RTK_WIRE,
-    METHOD_SESSION_ARCHIVE, METHOD_SESSION_CANCEL, METHOD_SESSION_CREATE, METHOD_SESSION_GET,
-    METHOD_SESSION_LIST, METHOD_SESSION_PERMISSION, METHOD_SESSION_PROGRESS_PIN,
-    METHOD_SESSION_PROGRESS_REFRESH, METHOD_SESSION_PROGRESS_SHOWN, METHOD_SESSION_PROGRESS_UNPIN,
-    METHOD_SESSION_PROMPT, METHOD_SESSION_SET_MODE, METHOD_SESSION_SET_MODEL,
-    METHOD_SESSION_SUBSCRIBE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN,
-    METHOD_SYNC_STATUS, METHOD_USAGE_GET, METHOD_USAGE_REFRESH, METHOD_WORKSPACE_ADD,
-    METHOD_WORKSPACE_ARCHIVE, METHOD_WORKSPACE_CANCEL_OPERATION, METHOD_WORKSPACE_CREATE_WORKTREE,
-    METHOD_WORKSPACE_DIFF, METHOD_WORKSPACE_FILE_DIFF, METHOD_WORKSPACE_LIST,
-    METHOD_WORKSPACE_RUN_SCRIPT, SESSION_RESUME_TIMEOUT, SESSION_START_TIMEOUT,
-};
+use crate::{Method, SESSION_RESUME_TIMEOUT, SESSION_START_TIMEOUT};
 
 /// Longest time the Client waits for a `Quick` request.
 pub const QUICK_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -146,90 +131,88 @@ impl MethodRule {
     }
 }
 
-/// Time limit class and repeat rule of every request method.
-pub const METHOD_RULES: &[MethodRule] = &[
-    MethodRule::quick(METHOD_INITIALIZE, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_DAEMON_STATUS, RepeatRule::Read),
-    MethodRule::quick(METHOD_DAEMON_RESTART, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_DAEMON_SHUTDOWN, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_CONFIG_LIST, RepeatRule::Read),
-    MethodRule::quick(METHOD_CONFIG_READ, RepeatRule::Read),
-    MethodRule::quick(METHOD_CONFIG_ADOPT, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_CONFIG_ADOPT_INTO_SOURCE, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_CONFIG_REGENERATE, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_CONFIG_IMPORT_FILE, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_CONFIG_APPROVE, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_EFFECTIVE_COMPUTE, RepeatRule::Read),
-    MethodRule::quick(METHOD_DIRECTORIES_SUGGEST, RepeatRule::Read),
-    MethodRule::quick(METHOD_COMPLETE_PATHS, RepeatRule::Read),
-    MethodRule::quick(METHOD_PACKAGES_LIST, RepeatRule::Read),
-    MethodRule::quick(METHOD_PACKAGES_DISCOVER, RepeatRule::Read),
-    MethodRule::quick(METHOD_PACKAGES_ADD, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_PACKAGES_CHECK_UPDATES, RepeatRule::Read),
-    MethodRule::quick(METHOD_PACKAGES_UPDATE, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_PACKAGES_REMOVE, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_SYNC_STATUS, RepeatRule::Read),
-    MethodRule::quick(METHOD_SYNC_RUN, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_SETTINGS_GET, RepeatRule::Read),
-    MethodRule::quick(METHOD_SETTINGS_UPDATE, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_WORKSPACE_ADD, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_WORKSPACE_LIST, RepeatRule::Read),
-    MethodRule::quick(METHOD_WORKSPACE_DIFF, RepeatRule::Read),
-    MethodRule::quick(METHOD_WORKSPACE_FILE_DIFF, RepeatRule::Read),
-    MethodRule::quick(METHOD_WORKSPACE_CREATE_WORKTREE, RepeatRule::NeedsId),
-    // The request waits behind a running Workspace script.
-    MethodRule::runs_script(
-        METHOD_WORKSPACE_ARCHIVE,
-        RepeatRule::Idempotent,
-        WORKSPACE_SCRIPT_TIMEOUT,
-    ),
-    // The request returns an operation receipt at once.
-    MethodRule::quick(METHOD_WORKSPACE_RUN_SCRIPT, RepeatRule::NeedsId),
-    MethodRule::quick(METHOD_WORKSPACE_CANCEL_OPERATION, RepeatRule::Idempotent),
-    MethodRule::starts_harness(
-        METHOD_SESSION_CREATE,
-        RepeatRule::NeedsId,
-        SESSION_START_TIMEOUT,
-    ),
-    MethodRule::quick(METHOD_SESSION_LIST, RepeatRule::Read),
-    MethodRule::quick(METHOD_SESSION_GET, RepeatRule::Read),
-    // A prompt can resume the Harness before it submits the turn.
-    MethodRule::starts_harness(
-        METHOD_SESSION_PROMPT,
-        RepeatRule::NeedsId,
-        SESSION_RESUME_TIMEOUT,
-    ),
-    MethodRule::quick(METHOD_SESSION_CANCEL, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_SESSION_SET_MODEL, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_SESSION_SET_MODE, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_SESSION_PERMISSION, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_SESSION_ARCHIVE, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_SESSION_SUBSCRIBE, RepeatRule::Read),
-    MethodRule::quick(METHOD_SESSION_PROGRESS_REFRESH, RepeatRule::Read),
-    MethodRule::quick(METHOD_SESSION_PROGRESS_SHOWN, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_SESSION_PROGRESS_PIN, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_SESSION_PROGRESS_UNPIN, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_LINEUP_LIST, RepeatRule::Read),
-    MethodRule::quick(METHOD_LINEUP_ACTIVATE, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_USAGE_GET, RepeatRule::Read),
-    MethodRule::quick(METHOD_USAGE_REFRESH, RepeatRule::Read),
-    MethodRule::quick(METHOD_RTK_STATUS, RepeatRule::Read),
-    MethodRule::runs_script(
-        METHOD_RTK_INSTALL,
-        RepeatRule::Idempotent,
-        RTK_INSTALL_TIMEOUT,
-    ),
-    MethodRule::quick(METHOD_RTK_WIRE, RepeatRule::Idempotent),
-    MethodRule::quick(METHOD_REQUEST_CANCEL, RepeatRule::Idempotent),
-];
+impl Method {
+    pub(crate) const fn rule(self) -> MethodRule {
+        match self {
+            Self::Initialize
+            | Self::DaemonRestart
+            | Self::DaemonShutdown
+            | Self::ConfigAdopt
+            | Self::ConfigAdoptIntoSource
+            | Self::ConfigRegenerate
+            | Self::ConfigImportFile
+            | Self::ConfigApprove
+            | Self::PackagesAdd
+            | Self::PackagesUpdate
+            | Self::PackagesRemove
+            | Self::SyncRun
+            | Self::SettingsUpdate
+            | Self::WorkspaceAdd
+            | Self::WorkspaceCancelOperation
+            | Self::SessionCancel
+            | Self::SessionSetModel
+            | Self::SessionSetMode
+            | Self::SessionPermission
+            | Self::SessionArchive
+            | Self::SessionProgressShown
+            | Self::SessionProgressPin
+            | Self::SessionProgressUnpin
+            | Self::LineupActivate
+            | Self::RtkWire
+            | Self::RequestCancel => MethodRule::quick(self.as_str(), RepeatRule::Idempotent),
+            Self::DaemonStatus
+            | Self::ConfigList
+            | Self::ConfigRead
+            | Self::EffectiveCompute
+            | Self::DirectoriesSuggest
+            | Self::CompletePaths
+            | Self::PackagesList
+            | Self::PackagesDiscover
+            | Self::PackagesCheckUpdates
+            | Self::SyncStatus
+            | Self::SettingsGet
+            | Self::WorkspaceList
+            | Self::WorkspaceDiff
+            | Self::WorkspaceFileDiff
+            | Self::SessionList
+            | Self::SessionGet
+            | Self::SessionSubscribe
+            | Self::SessionProgressRefresh
+            | Self::LineupList
+            | Self::UsageGet
+            | Self::UsageRefresh
+            | Self::RtkStatus => MethodRule::quick(self.as_str(), RepeatRule::Read),
+            Self::WorkspaceCreateWorktree | Self::WorkspaceRunScript => {
+                MethodRule::quick(self.as_str(), RepeatRule::NeedsId)
+            }
+            // Archive waits behind a running Workspace script.
+            Self::WorkspaceArchive => MethodRule::runs_script(
+                self.as_str(),
+                RepeatRule::Idempotent,
+                WORKSPACE_SCRIPT_TIMEOUT,
+            ),
+            Self::SessionCreate => MethodRule::starts_harness(
+                self.as_str(),
+                RepeatRule::NeedsId,
+                SESSION_START_TIMEOUT,
+            ),
+            // A prompt can resume the Harness before it submits the turn.
+            Self::SessionPrompt => MethodRule::starts_harness(
+                self.as_str(),
+                RepeatRule::NeedsId,
+                SESSION_RESUME_TIMEOUT,
+            ),
+            Self::RtkInstall => {
+                MethodRule::runs_script(self.as_str(), RepeatRule::Idempotent, RTK_INSTALL_TIMEOUT)
+            }
+        }
+    }
+}
 
 /// Returns the rule of an RPC method, or `None` when the table has no entry.
 #[must_use]
 pub fn method_rule(method: &str) -> Option<MethodRule> {
-    METHOD_RULES
-        .iter()
-        .find(|rule| rule.method == method)
-        .copied()
+    Method::parse(method).map(Method::rule)
 }
 
 /// Extra Client message after a timeout of `method`, if it has a rule.
@@ -251,6 +234,10 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
+    use crate::{
+        METHOD_RTK_INSTALL, METHOD_RULES, METHOD_SESSION_CREATE, METHOD_SESSION_LIST,
+        METHOD_SESSION_PROMPT, METHOD_WORKSPACE_ARCHIVE,
+    };
 
     fn collect_rs_files(dir: &Path, files: &mut Vec<PathBuf>) {
         for entry in fs::read_dir(dir).expect("read protocol source tree") {
@@ -289,6 +276,10 @@ mod tests {
     #[test]
     fn every_method_constant_is_in_the_table() {
         let constants = method_constants();
+        for name in &constants {
+            let method = Method::parse(name).expect("known method");
+            assert_eq!(method.as_str(), name);
+        }
         let table: BTreeSet<&str> = METHOD_RULES.iter().map(|rule| rule.method).collect();
         let missing: Vec<_> = constants
             .iter()

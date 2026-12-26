@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use zaino_config::{SecretMap, StateManifest, load_store, parse_dotenv, sha256_hex};
+use zaino_config::{SecretMap, StateManifest, parse_dotenv, sha256_hex};
+use zaino_harness::load_store;
 use zaino_harness::{
     GenerationContext, TargetPlatform, allowed_partial_json_targets, apply_json_patch,
     apply_standalone_json_carryover, clean_stale_json_sections, plan_generation,

@@ -1,5 +1,6 @@
 mod appends;
 mod bad_behavior;
+mod codex;
 mod completion;
 #[cfg(unix)]
 mod github;
@@ -8,6 +9,7 @@ mod history;
 mod lineups;
 mod lists;
 mod load;
+mod opencode;
 mod orchestration;
 mod progress;
 mod rtk;
@@ -918,6 +920,9 @@ async fn claude_session_uses_private_role_config_and_removes_it_on_archive() -> 
     let settings_file = Path::new(argv[flag + 1].as_str().context("settings path")?);
     let config_dir = settings_file.parent().context("Session config dir")?;
     assert!(config_dir.starts_with(harness.tmp.path().join("data")));
+    let meta = std::fs::read_to_string(config_dir.parent().context("session")?.join("meta.json"))?;
+    assert!(!meta.contains("synthetic-fixture"));
+    assert!(!meta.contains("login_mode"));
     let env_names = record["env_names"].as_array().context("env names")?;
     assert!(env_names.contains(&json!("CLAUDE_CONFIG_DIR")));
     assert!(env_names.contains(&json!("CLAUDE_CODE_OAUTH_TOKEN")));
@@ -3676,6 +3681,36 @@ async fn wait_until(mut done: impl FnMut() -> bool) -> anyhow::Result<()> {
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn failed_resume_final_pass() -> anyhow::Result<()> {
+    let (harness, mut ws, params) = agy_fixture_with_args(
+        env!("CARGO_BIN_EXE_fake-acp-agent"),
+        &["--scenario", "refresh_then_fail"],
+    )
+    .await?;
+    let token = agy_test_login(harness.tmp.path())?;
+    let created = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    let id = created["result"]["session"]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("create failed"))?;
+    drop(ws);
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id":id,"text":"resume"})),
+    )
+    .await?;
+    assert!(!prompt["error"].is_null());
+    assert_eq!(std::fs::read(token)?, br#"{"token":"synthetic-refreshed"}"#);
+    harness.handle.shutdown().await;
     Ok(())
 }
 

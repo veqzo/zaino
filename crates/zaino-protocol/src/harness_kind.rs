@@ -8,11 +8,16 @@ pub enum HarnessKind {
     Claude,
     /// Antigravity (`agy`).
     Agy,
+    /// `OpenAI` Codex CLI.
+    Codex,
+    /// `OpenCode` CLI.
+    #[serde(rename = "opencode")]
+    OpenCode,
 }
 
 impl HarnessKind {
     /// Supported Harnesses in Client display order.
-    pub const ALL: [Self; 2] = [Self::Claude, Self::Agy];
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Agy, Self::Codex, Self::OpenCode];
 
     /// Initial Harness selected by the Effective config view.
     pub const DEFAULT: Self = Self::Claude;
@@ -22,6 +27,8 @@ impl HarnessKind {
         match self {
             Self::Claude => "claude",
             Self::Agy => "agy",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
         }
     }
 
@@ -30,6 +37,8 @@ impl HarnessKind {
         match self {
             Self::Claude => "Claude Code",
             Self::Agy => "agy",
+            Self::Codex => "Codex",
+            Self::OpenCode => "OpenCode",
         }
     }
 
@@ -38,6 +47,8 @@ impl HarnessKind {
         match self {
             Self::Claude => "icons/claude.svg",
             Self::Agy => "icons/agy.svg",
+            Self::Codex => "icons/codex.svg",
+            Self::OpenCode => "icons/opencode.svg",
         }
     }
 
@@ -46,6 +57,8 @@ impl HarnessKind {
         match self {
             Self::Claude => 0x8b_7c_ff,
             Self::Agy => 0xf5_e5_3b,
+            Self::Codex => 0x10_a3_7f,
+            Self::OpenCode => 0x3b_82_f6,
         }
     }
 }

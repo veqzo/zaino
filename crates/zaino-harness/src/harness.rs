@@ -7,33 +7,58 @@ use std::{
 };
 
 use crate::import::PathClassification;
-use crate::{ClaudePaths, GenerationContext, GenerationPlan, HarnessGenerationError, agy, claude};
+use crate::{
+    GenerationContext, GenerationPlan, HarnessGenerationError, NativeOverridePaths, agy, claude,
+    codex, opencode,
+};
 use serde::{Deserialize, Serialize};
 use zaino_config::{Frontmatter, HookTool};
+use zaino_protocol::HarnessKind;
 
 /// Supported coding-agent Harnesses in Phase 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(from = "HarnessKind", into = "HarnessKind")]
 pub enum Harness {
     /// Claude Code CLI.
     Claude,
     /// Antigravity (`agy`) CLI.
     Agy,
+    /// `OpenAI` Codex CLI.
+    Codex,
+    /// `OpenCode` CLI.
+    OpenCode,
+}
+
+/// Purpose of an adapter's external program.
+#[derive(Clone, Copy)]
+pub enum ProgramPurpose {
+    /// Native command line interface.
+    Native,
+    /// Session runner.
+    Acp,
+    /// Sessionless quota command, when available.
+    Usage,
 }
 
 impl Harness {
-    /// All Phase 1 Harnesses in canonical display order.
-    pub const ALL: [Self; 2] = [Self::Claude, Self::Agy];
+    /// Returns the executable name used for settings and PATH lookup.
+    pub fn program(self, purpose: ProgramPurpose) -> Option<PathBuf> {
+        match purpose {
+            ProgramPurpose::Native => Some(self.adapter().native_program.into()),
+            ProgramPurpose::Acp => Some(self.acp_launch_spec().program),
+            ProgramPurpose::Usage => self.adapter().usage_program.map(PathBuf::from),
+        }
+    }
+
+    /// All supported Harnesses in canonical display order.
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Agy, Self::Codex, Self::OpenCode];
 
     /// Native format used to normalize otherwise unclassified Markdown imports.
     pub const DEFAULT_MARKDOWN_FORMAT: Self = Self::Claude;
 
     /// Returns the lowercase config identifier used in Store routing keys.
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Agy => "agy",
-        }
+        self.kind().as_str()
     }
 
     /// Parses the lowercase identifier used in Session DTOs and Store routing keys.
@@ -43,9 +68,32 @@ impl Harness {
 
     /// Returns the human-facing Harness name.
     pub const fn display_name(self) -> &'static str {
+        self.kind().display_name()
+    }
+
+    const fn kind(self) -> HarnessKind {
         match self {
-            Self::Claude => "Claude Code",
-            Self::Agy => "agy",
+            Self::Claude => HarnessKind::Claude,
+            Self::Agy => HarnessKind::Agy,
+            Self::Codex => HarnessKind::Codex,
+            Self::OpenCode => HarnessKind::OpenCode,
+        }
+    }
+}
+
+impl From<Harness> for HarnessKind {
+    fn from(value: Harness) -> Self {
+        value.kind()
+    }
+}
+
+impl From<HarnessKind> for Harness {
+    fn from(value: HarnessKind) -> Self {
+        match value {
+            HarnessKind::Claude => Self::Claude,
+            HarnessKind::Agy => Self::Agy,
+            HarnessKind::Codex => Self::Codex,
+            HarnessKind::OpenCode => Self::OpenCode,
         }
     }
 }
@@ -61,6 +109,8 @@ impl Harness {
         match self {
             Self::Claude => &claude::ADAPTER,
             Self::Agy => &agy::ADAPTER,
+            Self::Codex => &codex::ADAPTER,
+            Self::OpenCode => &opencode::ADAPTER,
         }
     }
 
@@ -73,7 +123,7 @@ impl Harness {
 
     /// Returns whether a routed skill is supported by this native format.
     pub fn supports_skill(self, skill: &zaino_config::SkillEntry) -> bool {
-        (self.adapter().supports_skill)(skill)
+        self.adapter().native_skills.includes(self.as_str(), skill)
     }
 
     /// Returns whether the native MCP format supports the provided transport.
@@ -82,17 +132,19 @@ impl Harness {
     }
 
     /// Returns the native configuration root, including the machine override.
-    pub fn native_root(self, home: &Path, paths: &ClaudePaths) -> PathBuf {
+    pub fn native_root(self, home: &Path, paths: &NativeOverridePaths) -> PathBuf {
         match self {
             Self::Claude => paths.root_dir.clone(),
             Self::Agy => agy::root_dir(home),
+            Self::Codex => codex::root_dir(home),
+            Self::OpenCode => opencode::root_dir(home),
         }
     }
 
     /// Returns whether hooks are identified by their event and matcher in native files.
     pub const fn hooks_are_anonymous(self) -> bool {
         match self {
-            Self::Claude => true,
+            Self::Claude | Self::Codex | Self::OpenCode => true,
             Self::Agy => false,
         }
     }
@@ -100,32 +152,24 @@ impl Harness {
     /// Decodes a hook command for its approval preview, when the native format encodes it.
     pub fn decode_hook_preview(self, command: &str) -> Option<String> {
         match self {
-            Self::Claude => None,
+            Self::Claude | Self::Codex | Self::OpenCode => None,
             Self::Agy => agy::decode_hook_preview(command),
         }
     }
 
-    /// Visits commands that are embedded in native hooks or settings.
-    pub fn visit_native_guards<'a>(
-        self,
-        kind: &crate::NativeTargetKind,
-        value: &'a serde_json::Value,
-        visit: &mut dyn FnMut(crate::PlannedCommand<'a>),
-    ) {
-        match self {
-            Self::Claude => claude::visit_native_guards(kind, value, visit),
-            Self::Agy => agy::visit_native_guards(kind, value, visit),
-        }
+    /// Supplies the sessionless Usage source for the resolved Machine login.
+    pub fn usage_source(self, login: &crate::ResolvedLogin<'_>) -> crate::UsageSource {
+        (self.adapter().usage_source)(login)
     }
 
-    /// Reports which Phase 2 slots the adapter supplies.
-    pub const fn phase2(self) -> Phase2Slots {
-        self.adapter().phase2
+    /// Returns the default Machine login mode for sessionless Usage resolution.
+    pub const fn default_login_mode(self) -> crate::LoginMode {
+        self.adapter().default_login_mode
     }
 
-    /// Supplies the sessionless Usage limit reader and its refresh rule.
-    pub const fn usage_reader(self) -> &'static crate::UsageReader {
-        &self.adapter().usage_reader
+    /// Declares secret environment variable names owned by this Harness.
+    pub const fn secret_env_vars(self) -> &'static [&'static str] {
+        self.adapter().secret_env_vars
     }
 
     /// Supplies the sessionless command that reports the active account, if supported.
@@ -133,9 +177,19 @@ impl Harness {
         self.adapter().account_reader.as_ref()
     }
 
+    /// Maximum encoded ACP input line, including the newline.
+    pub const fn acp_input_limit(self) -> Option<usize> {
+        self.adapter().acp_input_limit
+    }
+
     /// Normalizes a Harness ACP turn error if it reports an account Usage limit.
     pub fn limit_signal(self, code: i64, data: &serde_json::Value) -> Option<crate::LimitSignal> {
         (self.adapter().limit_signal)(code, data)
+    }
+
+    /// Maps a Harness-specific authentication error to a login message.
+    pub fn auth_error_message(self, code: i64, message: &str) -> Option<&'static str> {
+        (self.adapter().auth_error_message)(code, message)
     }
 
     /// Identifies a standalone failure notice sent as a text chunk during a turn.
@@ -153,34 +207,14 @@ impl Harness {
         (self.adapter().acp_launch_spec)()
     }
 
-    /// Returns launch overrides for a private Session directory, when supported.
-    pub fn session_config_launch(
-        self,
-        root: &Path,
-    ) -> std::io::Result<Option<SessionConfigLaunch>> {
-        self.adapter()
-            .session_config
-            .as_ref()
-            .map(|slot| (slot.launch)(root))
-            .transpose()
-    }
-
-    /// Returns the required login variable, if any.
-    pub fn session_login_var(self) -> Option<&'static str> {
-        self.adapter()
-            .session_config
-            .as_ref()
-            .and_then(|slot| slot.login_var)
-    }
-
     /// Whether the login check also requires the native executable.
     pub fn session_login_requires_program(self) -> bool {
         self.adapter().session_login_requires_program
     }
 
-    /// Returns the shared native login file, if the adapter uses one on this OS.
-    pub fn session_login_file(self, home: &Path) -> Option<PathBuf> {
-        (self.adapter().session_login_file)(home)
+    /// Returns whether this Harness currently supports isolated Session config planning.
+    pub const fn has_session_config(self) -> bool {
+        self.adapter().session_config.is_some()
     }
 
     /// Returns the shared login links for a private Session directory.
@@ -204,18 +238,6 @@ impl Harness {
             .map(|slot| (slot.plan)(ctx, root, allow))
             .transpose()
     }
-}
-
-/// Native launch overrides for a Session with an isolated config directory.
-pub struct SessionConfigLaunch {
-    /// Relative native MCP file under the private Session root.
-    pub mcp_path: &'static str,
-    /// Native HTTP server entry with the Session authorization header.
-    pub http_server: fn(String, String) -> serde_json::Value,
-    /// Launch program, arguments and environment for this Session.
-    pub launch: AcpLaunchSpec,
-    /// Adapter-specific ACP request metadata for new and resumed Sessions.
-    pub metadata: serde_json::Value,
 }
 
 /// One private file in the Session config directory.
@@ -256,6 +278,12 @@ pub struct CredentialLink {
 /// Failure to plan native files for a Session.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionConfigError {
+    /// Invalid login selection.
+    #[error(transparent)]
+    Login(#[from] crate::LoginError),
+    /// Native launch path error.
+    #[error(transparent)]
+    Path(#[from] std::io::Error),
     /// The selected Agent config could not be rendered.
     #[error(transparent)]
     Generation(#[from] HarnessGenerationError),
@@ -279,8 +307,11 @@ type PlanSession = fn(
 ) -> Result<SessionConfigFiles, SessionConfigError>;
 
 pub(crate) struct SessionConfigSlot {
-    pub(crate) login_var: Option<&'static str>,
-    pub(crate) launch: fn(&Path) -> std::io::Result<SessionConfigLaunch>,
+    pub(crate) login: fn(&crate::LoginInputs<'_>) -> Result<crate::LoginBinding, crate::LoginError>,
+    pub(crate) launch: fn(
+        &crate::SessionInputs<'_>,
+        &crate::ResolvedLogin<'_>,
+    ) -> Result<crate::SessionPlan, SessionConfigError>,
     pub(crate) plan: PlanSession,
     pub(crate) credential_links: fn(&Path, &Path) -> Vec<CredentialLink>,
 }
@@ -294,6 +325,8 @@ pub struct AcpLaunchSpec {
     pub args: Vec<String>,
     /// Additional environment variables required by the Harness adapter.
     pub env: BTreeMap<String, String>,
+    /// Environment variable names removed from the child process environment.
+    pub remove_env: Vec<String>,
 }
 
 impl fmt::Debug for AcpLaunchSpec {
@@ -301,31 +334,14 @@ impl fmt::Debug for AcpLaunchSpec {
         formatter
             .debug_struct("AcpLaunchSpec")
             .field("program", &self.program)
-            .field("args", &self.args)
+            .field("argument_count", &self.args.len())
             .field("env_names", &self.env.keys().collect::<Vec<_>>())
+            .field("remove_env", &self.remove_env)
             .finish()
     }
 }
 
-/// A Phase 2 slot whose implementation is pending.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("not supported yet")]
-pub struct NotSupportedYet;
-
-/// Phase 2 adapter slots that are pending implementation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Phase2Slots {
-    /// Native Session permission policies and hooks.
-    pub guards: NotSupportedYet,
-}
-
-impl Phase2Slots {
-    pub(crate) const NOT_SUPPORTED_YET: Self = Self {
-        guards: NotSupportedYet,
-    };
-}
-
-type NativePaths = fn(&Path, &ClaudePaths) -> Vec<PathBuf>;
+type NativePaths = fn(&Path, &NativeOverridePaths) -> Vec<PathBuf>;
 type RuleFrontmatter = fn(&Frontmatter, Option<&[String]>, Option<&str>, &str, &str) -> Frontmatter;
 
 pub(crate) struct Adapter {
@@ -335,9 +351,17 @@ pub(crate) struct Adapter {
         &mut crate::plan::CommandFilter<'_>,
     ) -> Result<(), HarnessGenerationError>,
     // InsideRoot claims the root, even for an unrecognized file under that root.
-    pub(crate) classify: fn(&Path, &ClaudePaths, &Path) -> PathClassification,
+    pub(crate) classify: fn(&Path, &NativeOverridePaths, &Path) -> PathClassification,
     pub(crate) cleanup_boundaries: NativePaths,
     pub(crate) partial_json_targets: NativePaths,
+    pub(crate) mcp_section: &'static str,
+    pub(crate) parse_mcp: crate::mcp::ParseMcp,
+    pub(crate) hook_section: Option<&'static str>,
+    pub(crate) parse_guards:
+        fn(&crate::NativeTargetKind, &[u8]) -> Result<serde_json::Value, serde_json::Error>,
+    pub(crate) visit_guards: crate::import::VisitGuards,
+    pub(crate) native_hooks: fn(&serde_json::Value) -> Vec<crate::NativeHook<'_>>,
+    pub(crate) passthrough_targets: fn(&NativeOverridePaths) -> Vec<PathBuf>,
     pub(crate) scan_files: NativePaths,
     pub(crate) scan_dirs: NativePaths,
     pub(crate) rule_frontmatter: RuleFrontmatter,
@@ -346,21 +370,40 @@ pub(crate) struct Adapter {
     pub(crate) import_policy_mode: Option<fn(&str) -> Option<zaino_config::PolicyMode>>,
     pub(crate) import_hook_event: fn(&str) -> Option<zaino_config::HookEvent>,
     pub(crate) root_instruction_name: &'static str,
-    pub(crate) import_layout: fn(&Path, &ClaudePaths) -> crate::import::ImportLayout,
+    pub(crate) import_layout: fn(&Path, &NativeOverridePaths) -> crate::import::ImportLayout,
     pub(crate) supports_mcp: fn(&zaino_config::McpServerConfig) -> bool,
-    pub(crate) supports_skill: fn(&zaino_config::SkillEntry) -> bool,
+    pub(crate) native_skills: zaino_config::NativeSkills,
     pub(crate) import_frontmatter: fn(Frontmatter, bool) -> Frontmatter,
     pub(crate) rtk_processor: Option<&'static str>,
     pub(crate) hook_matcher: fn(HookTool) -> Option<&'static str>,
     pub(crate) carry_over_hooks: Option<crate::json_merge::CarryOverHooks>,
-    pub(crate) phase2: Phase2Slots,
-    pub(crate) usage_reader: crate::UsageReader,
+    pub(crate) usage_source: fn(&crate::ResolvedLogin<'_>) -> crate::UsageSource,
+    pub(crate) usage_program: Option<&'static str>,
+    pub(crate) default_login_mode: crate::LoginMode,
+    pub(crate) secret_env_vars: &'static [&'static str],
     pub(crate) account_reader: Option<crate::AccountReader>,
+    pub(crate) acp_input_limit: Option<usize>,
     pub(crate) limit_signal: crate::usage::ParseLimitSignal,
+    pub(crate) auth_error_message: fn(i64, &str) -> Option<&'static str>,
     pub(crate) turn_failure: fn(&str) -> Option<crate::TurnFailure>,
     pub(crate) normalize_acp_update: fn(&mut serde_json::Value),
+    pub(crate) native_program: &'static str,
     pub(crate) acp_launch_spec: fn() -> AcpLaunchSpec,
     pub(crate) session_login_requires_program: bool,
-    pub(crate) session_login_file: fn(&Path) -> Option<PathBuf>,
     pub(crate) session_config: Option<SessionConfigSlot>,
+}
+
+#[test]
+fn harness_identity_round_trips() {
+    for harness in Harness::ALL {
+        let kind = HarnessKind::from(harness);
+        assert_eq!(Harness::from(kind), harness);
+        assert_eq!(
+            serde_json::to_string(&harness).expect("adapter"),
+            serde_json::to_string(&kind).expect("wire")
+        );
+    }
+    for kind in HarnessKind::ALL {
+        assert_eq!(HarnessKind::from(Harness::from(kind)), kind);
+    }
 }

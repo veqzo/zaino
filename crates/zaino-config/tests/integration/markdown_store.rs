@@ -315,10 +315,15 @@ fn native_name_accepts_com0_but_rejects_other_windows_ports() {
     }
 }
 
+const TEST_TARGETS: [(&str, zaino_config::NativeSkills); 2] = [
+    ("claude", zaino_config::NativeSkills::All),
+    ("agy", zaino_config::NativeSkills::ImplicitOnly),
+];
+
 #[test]
 fn disjoint_roles_still_collide_for_the_same_native_path() {
     let tmp = TempDir::new().expect("tempdir");
-    let root = StoreRoot::new(tmp.path().join("role-collision"));
+    let root = StoreRoot::new(tmp.path().join("role-collision")).with_native_targets(TEST_TARGETS);
     init_store(&root).expect("init store");
     fs::write(
         root.as_path().join("rules").join("per-role-a.md"),
@@ -344,7 +349,8 @@ fn native_name_collision_for_same_harness_is_rejected_with_both_files() {
     let tmp = TempDir::new().expect("tempdir");
 
     // 1. Colliding rules: shared rule + agy variant with native_name targeting the same path.
-    let rule_root = StoreRoot::new(tmp.path().join("rule-collision"));
+    let rule_root =
+        StoreRoot::new(tmp.path().join("rule-collision")).with_native_targets(TEST_TARGETS);
     init_store(&rule_root).expect("init rule store");
     fs::write(
         rule_root.as_path().join("rules").join("coding-style.md"),
@@ -370,7 +376,8 @@ fn native_name_collision_for_same_harness_is_rejected_with_both_files() {
     );
 
     // 2. Colliding skills: shared skill + agy variant with native_name targeting the same dir.
-    let skill_root = StoreRoot::new(tmp.path().join("skill-collision"));
+    let skill_root =
+        StoreRoot::new(tmp.path().join("skill-collision")).with_native_targets(TEST_TARGETS);
     init_store(&skill_root).expect("init skill store");
     for (dir_name, fm) in [
         ("paseo-advisor", "---\n---\n"),
@@ -394,7 +401,8 @@ fn native_name_collision_for_same_harness_is_rejected_with_both_files() {
     );
 
     // 3. A plain harness-tagged rule colliding with an agy variant says `for agy`.
-    let tagged_root = StoreRoot::new(tmp.path().join("tagged-collision"));
+    let tagged_root =
+        StoreRoot::new(tmp.path().join("tagged-collision")).with_native_targets(TEST_TARGETS);
     init_store(&tagged_root).expect("init tagged store");
     fs::write(
         tagged_root.as_path().join("rules").join("coding-style.md"),
@@ -419,7 +427,8 @@ fn native_name_collision_for_same_harness_is_rejected_with_both_files() {
     );
 
     // 4. Native path comparison is case-insensitive (Windows/macOS file systems).
-    let case_root = StoreRoot::new(tmp.path().join("case-collision"));
+    let case_root =
+        StoreRoot::new(tmp.path().join("case-collision")).with_native_targets(TEST_TARGETS);
     init_store(&case_root).expect("init case store");
     fs::write(
         case_root.as_path().join("rules").join("coding-style.md"),
@@ -444,7 +453,7 @@ fn native_name_collision_for_same_harness_is_rejected_with_both_files() {
     );
 
     // 5. Disjoint harnesses or disjoint machines do not collide.
-    let ok_root = StoreRoot::new(tmp.path().join("disjoint-ok"));
+    let ok_root = StoreRoot::new(tmp.path().join("disjoint-ok")).with_native_targets(TEST_TARGETS);
     init_store(&ok_root).expect("init ok store");
     fs::write(
         ok_root.as_path().join("rules").join("coding-style.md"),

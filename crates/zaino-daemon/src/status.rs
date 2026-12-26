@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use zaino_config::{
     ConditionContext, ConditionalError, ExpansionMode, MachineName, McpServerConfig, SecretMap,
-    StateManifest, StoreLoadError, estimate_tokens, evaluate_conditionals, expand_str, load_store,
+    StateManifest, StoreLoadError, estimate_tokens, evaluate_conditionals, expand_str,
     parse_dotenv, sha256_hex,
 };
+use zaino_harness::load_store;
 use zaino_harness::{
     GenerationContext, Harness, NativeTargetKind, TargetPlatform,
     plan_harness_generation_with_command_filter,
@@ -258,9 +259,34 @@ pub(crate) fn session_config(
     paths: &DaemonPaths,
     machine: &MachineName,
     store: &zaino_config::StoreSnapshot,
+    plan: &zaino_harness::SessionPlan,
     request: &EffectiveConfigRequest<'_>,
 ) -> Result<zaino_protocol::SessionEffectiveConfig, StatusError> {
-    let report = evaluate_snapshot(paths, machine, request, &CachedOnly, store, true)?;
+    let mut report = evaluate_snapshot(paths, machine, request, &CachedOnly, store, Some(plan))?;
+    for part in &plan.always_loaded {
+        report.at_start_rows.push(EffectiveConfigRow {
+            name: format!("{} (always loaded)", part.name),
+            path: display_path(&part.path),
+            category: ConfigCategory::Rules,
+            timing: LoadTiming::AtStart,
+            source: ItemSource::Unmanaged,
+            tokens: TokenEstimate::Unknown {
+                hint: "Shared native configuration".into(),
+            },
+        });
+    }
+    for part in &plan.unavailable_parts {
+        report.at_start_rows.push(EffectiveConfigRow {
+            name: format!("{} (not available for this Harness)", part.name),
+            path: display_path(&part.path),
+            category: ConfigCategory::Rules,
+            timing: LoadTiming::AtStart,
+            source: ItemSource::Unmanaged,
+            tokens: TokenEstimate::Unknown {
+                hint: "Cannot be isolated per Session".into(),
+            },
+        });
+    }
     Ok(zaino_protocol::SessionEffectiveConfig {
         rows: report
             .at_start_rows
@@ -280,7 +306,7 @@ pub fn evaluate_effective_config(
     prober: &dyn McpProber,
 ) -> Result<EffectiveConfigReport, StatusError> {
     let store = load_store(paths.store_root())?;
-    evaluate_snapshot(paths, machine, request, prober, &store, false)
+    evaluate_snapshot(paths, machine, request, prober, &store, None)
 }
 
 fn evaluate_snapshot(
@@ -289,8 +315,11 @@ fn evaluate_snapshot(
     request: &EffectiveConfigRequest<'_>,
     prober: &dyn McpProber,
     store: &zaino_config::StoreSnapshot,
-    private_session: bool,
+    session: Option<&zaino_harness::SessionPlan>,
 ) -> Result<EffectiveConfigReport, StatusError> {
+    let skip_project = session.is_some_and(|p| !p.loads_project_config);
+    let private_session = skip_project
+        || session.is_some_and(|p| matches!(p.root, zaino_harness::ConfigRoot::Private(_)));
     let explicit_role = request.role;
     let role_is_machine = explicit_role.is_none_or(|role| {
         request
@@ -322,7 +351,11 @@ fn evaluate_snapshot(
             None => None,
         };
 
-    let harness_installed = is_harness_installed(request.harness);
+    let harness_installed = is_harness_installed(
+        paths.programs(),
+        request.harness,
+        &std::collections::BTreeMap::new(),
+    );
     let harness_notice = (!harness_installed).then(|| {
         format!(
             "{} is not installed on this Machine. This is what it would load.",
@@ -345,7 +378,7 @@ fn evaluate_snapshot(
     let manifest = load_optional_manifest(paths);
     let (mut cache, mut cache_dirty) = McpSchemaCache::load(paths);
 
-    let project_discovery = if directory_issue.is_none() {
+    let project_discovery = if !skip_project && directory_issue.is_none() {
         Some(discover_project_items(
             request.dir,
             paths.home_dir(),
@@ -907,38 +940,17 @@ fn check_directory(dir: &Path) -> Option<String> {
     }
 }
 
-fn is_harness_installed(harness: Harness) -> bool {
-    let bin = harness.as_str();
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
-        if has_executable_in_dir(&dir, bin) {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(unix)]
-fn has_executable_in_dir(dir: &Path, bin: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt as _;
-    let candidate = dir.join(bin);
-    let Ok(meta) = std::fs::metadata(&candidate) else {
-        return false;
-    };
-    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(windows)]
-fn has_executable_in_dir(dir: &Path, bin: &str) -> bool {
-    for ext in ["", ".exe", ".cmd", ".bat"] {
-        let candidate = dir.join(format!("{bin}{ext}"));
-        if candidate.is_file() {
-            return true;
-        }
-    }
-    false
+fn is_harness_installed(
+    programs: &crate::programs::ProgramTable,
+    harness: Harness,
+    env: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    programs
+        .resolve(harness, zaino_harness::ProgramPurpose::Acp)
+        .is_some_and(|program| {
+            crate::session::program::resolve_program_in_env(Path::new(program.command()), env)
+                .is_some()
+        })
 }
 
 fn load_optional_manifest(paths: &DaemonPaths) -> Option<StateManifest> {
@@ -1016,6 +1028,44 @@ fn build_store_mcp_target(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_runner_discovery() -> anyhow::Result<()> {
+        use crate::programs::ProgramTable;
+        let dir = tempfile::tempdir()?;
+        let harness = super::Harness::ALL[0];
+        let runner = harness.acp_launch_spec().program;
+        let env = std::collections::BTreeMap::from([(
+            "PATH".into(),
+            dir.path().to_string_lossy().into_owned(),
+        )]);
+        let executable = |name: &std::path::Path| {
+            dir.path()
+                .join(name)
+                .with_extension(std::env::consts::EXE_EXTENSION)
+        };
+        let path = executable(&runner);
+        std::fs::write(&path, [])?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+        }
+        assert!(super::is_harness_installed(
+            &ProgramTable::default(),
+            harness,
+            &env
+        ));
+        let settings = dir.path().join("daemon.toml");
+        std::fs::write(
+            &settings,
+            format!("[programs.{}]\ncommand = 'replacement'", runner.display()),
+        )?;
+        let programs = ProgramTable::from_settings_file(&settings)?;
+        assert!(!super::is_harness_installed(&programs, harness, &env));
+        std::fs::copy(path, executable(std::path::Path::new("replacement")))?;
+        assert!(super::is_harness_installed(&programs, harness, &env));
+        Ok(())
+    }
     use super::{
         ConfigCategory, EffectiveConfigRow, ItemSource, LoadTiming, TokenEstimate, write_row,
     };

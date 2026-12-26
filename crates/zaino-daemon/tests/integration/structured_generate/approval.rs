@@ -1262,3 +1262,132 @@ fn approval_list_follows_workspace_scripts() -> anyhow::Result<()> {
     assert_listed(&listed(&tmp)?, &ids, false);
     Ok(())
 }
+
+#[test]
+fn blank_native_files_and_null_servers_allow_generate() -> anyhow::Result<()> {
+    for harness in zaino_harness::Harness::ALL {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        let paths = zaino_harness::NativeOverridePaths::from_home(home);
+        let layout = harness.import_layout(home, &paths);
+        let guards = layout.hooks.unwrap_or(layout.settings.0);
+        write_file(home, ".zaino/rules/test.md", b"# test")?;
+        for file in [&layout.mcp_config, &guards] {
+            fs::create_dir_all(
+                file.parent()
+                    .ok_or_else(|| anyhow::anyhow!("missing native directory"))?,
+            )?;
+        }
+        let samples: &[&str] = if zaino_harness::is_toml_path(&layout.mcp_config) {
+            &["", " \t\r\n", "# comment only\n"]
+        } else {
+            &["", " \t\r\n", r#"{"mcpServers":null}"#]
+        };
+        for &content in samples {
+            fs::write(&layout.mcp_config, content)?;
+            let blank = if content.is_empty() { "" } else { " \t\r\n" };
+            if guards != layout.mcp_config {
+                fs::write(&guards, blank)?;
+            }
+            let output = daemon_cmd(&tmp)
+                .env(ENV_MACHINE, "office")
+                .arg("generate")
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{harness} {content:?}: {}",
+                stderr_text(&output)
+            );
+            assert_eq!(fs::read_to_string(&layout.mcp_config)?, content);
+            if guards != layout.mcp_config {
+                assert_eq!(fs::read_to_string(&guards)?, blank);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unreadable_native_config_blocks_approval_bootstrap() -> anyhow::Result<()> {
+    for harness in zaino_harness::Harness::ALL {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        let paths = zaino_harness::NativeOverridePaths::from_home(home);
+        let native = harness.import_layout(home, &paths).mcp_config;
+        fs::create_dir_all(
+            native
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("missing native directory"))?,
+        )?;
+        write_file(home, ".zaino/rules/test.md", b"# test")?;
+        let invalid_inputs: &[&str] = match harness {
+            zaino_harness::Harness::OpenCode => &[
+                "{bad",
+                r#"{"mcp":[]}"#,
+                r#"{"mcp":{"servers":[]}}"#,
+                r#"{"mcp":{"servers":false}}"#,
+                r#"{"mcp":{"servers":1}}"#,
+                r#"{"mcp":{"servers":"none"}}"#,
+            ],
+            _ => &[
+                "{bad",
+                r#"{"mcpServers":[]}"#,
+                r#"{"mcpServers":false}"#,
+                r#"{"mcpServers":1}"#,
+                r#"{"mcpServers":"none"}"#,
+            ],
+        };
+        for invalid in invalid_inputs {
+            fs::write(&native, invalid)?;
+            let output = daemon_cmd(&tmp)
+                .env(ENV_MACHINE, "office")
+                .arg("generate")
+                .output()?;
+            assert!(!output.status.success(), "{harness}");
+            assert!(
+                stderr_text(&output).contains(&native.display().to_string()),
+                "{}",
+                stderr_text(&output)
+            );
+            assert_eq!(fs::read_to_string(&native)?, *invalid);
+            assert!(!home.join("data/command-approvals.json").exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_missing_policy_secret_preserves_existing_zaino_rules() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    let rules_path = home.join(".codex/rules/zaino.rules");
+    write_file(home, ".zaino/settings.toml", b"default_policy = \"p\"\n")?;
+    write_file(
+        home,
+        ".zaino/policies/p.toml",
+        b"name = \"P\"\nmode = \"default\"\ndeny = [\"Bash(git ${SYNTH_POLICY_ARG})\"]\n",
+    )?;
+
+    let first = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .env("SYNTH_POLICY_ARG", "push")
+        .arg("generate")
+        .output()?;
+    assert!(first.status.success(), "{}", stderr_text(&first));
+    let original = fs::read_to_string(&rules_path)?;
+    assert!(original.contains("\"push\""), "{original}");
+
+    // Re-generate without SYNTH_POLICY_ARG: zaino.rules must stay on disk.
+    let second = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .env_remove("SYNTH_POLICY_ARG")
+        .arg("generate")
+        .output()?;
+    assert!(
+        !second.status.success() || stderr_text(&second).contains("SYNTH_POLICY_ARG"),
+        "{}",
+        stderr_text(&second)
+    );
+    assert_eq!(fs::read_to_string(&rules_path)?, original);
+    Ok(())
+}

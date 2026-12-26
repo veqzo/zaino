@@ -23,7 +23,7 @@ const MESSAGE_TEXT_SITES: [(&str, &str); 2] = [
 const DEPENDENCY_DIRECTIONS: [(&str, &[&str]); 5] = [
     ("zaino-protocol", &[]),
     ("zaino-config", &[]),
-    ("zaino-harness", &["zaino-config"]),
+    ("zaino-harness", &["zaino-config", "zaino-protocol"]),
     ("zaino", &["zaino-protocol", "zaino-config"]),
     (
         "zaino-daemon",
@@ -821,7 +821,7 @@ fn gpui_check_rejects_direct_work_and_accepts_off_thread_work() {
     );
 }
 
-// These exact lines preserve the Phase 1 Store schema, collision rules, and
+// These exact lines preserve the Phase 1 Store schema and
 // legacy Markdown directives. Each entry covers one line, including duplicates.
 const STORE_FORMAT_HARNESS_NAMES: &[(&str, &str)] = &[
     (
@@ -833,36 +833,8 @@ const STORE_FORMAT_HARNESS_NAMES: &[(&str, &str)] = &[
         r#""/claude-only" => Some("<!-- /harness -->"),"#,
     ),
     (
-        "zaino-config/src/markdown_store.rs",
-        r#"for (harness, needs_implicit_invocation) in [("claude", false), ("agy", true)] {"#,
-    ),
-    (
         "zaino-config/src/structured_store/settings.rs",
         r#"const GUARDED_SECTION: &str = "claude";"#,
-    ),
-    (
-        "zaino-config/src/structured_store/settings.rs",
-        r#"#[serde(default, rename = "claude")]"#,
-    ),
-    (
-        "zaino-config/src/structured_store/settings.rs",
-        r#"#[serde(default, rename = "agy")]"#,
-    ),
-    (
-        "zaino-config/src/structured_store/settings.rs",
-        r#"#[serde(default, rename = "claude")]"#,
-    ),
-    (
-        "zaino-config/src/structured_store/settings.rs",
-        r#"#[serde(default, rename = "agy")]"#,
-    ),
-    (
-        "zaino-daemon/src/import/structured/settings.rs",
-        r#"#[serde(default, rename = "claude", skip_serializing_if = "BTreeMap::is_empty")]"#,
-    ),
-    (
-        "zaino-daemon/src/import/structured/settings.rs",
-        r#"#[serde(default, rename = "agy", skip_serializing_if = "BTreeMap::is_empty")]"#,
     ),
 ];
 
@@ -895,12 +867,17 @@ fn shared_source_adds_no_harness_names() {
         if matches!(
             relative.as_str(),
             "zaino-protocol/src/harness_kind.rs"
+                | "zaino/src/harness_look.rs"
                 | "zaino-harness/src/agy.rs"
                 | "zaino-harness/src/claude.rs"
+                | "zaino-harness/src/codex.rs"
+                | "zaino-harness/src/opencode.rs"
                 | "zaino-harness/src/harness.rs"
                 | "zaino-harness/src/lib.rs"
         ) || relative.starts_with("zaino-harness/src/claude/")
             || relative.starts_with("zaino-harness/src/agy/")
+            || relative.starts_with("zaino-harness/src/codex/")
+            || relative.starts_with("zaino-harness/src/opencode/")
         {
             continue;
         }
@@ -936,7 +913,7 @@ fn harness_name_check_catches_variants_identifiers_and_literals() {
         Harness::Claude
         let config = ".agy";
         let native = CLAUDE_CONFIG_DIR;
-        adapter.phase2()
+        adapter.usage_reader()
     "#;
     assert_eq!(harness_name_lines(source).collect::<Vec<_>>(), [2, 3, 4]);
 }
@@ -1053,4 +1030,419 @@ fn orchestration_caller_uses_constant_time_comparison() -> anyhow::Result<()> {
     let (caller, _) = body.split_once("\n    }").context("caller body")?;
     assert!(caller.contains(".ct_eq("));
     Ok(())
+}
+
+// Shared Daemon code must not spell native MCP config keys: each Harness adapter
+// owns its own config format (JSON `mcpServers` or TOML `mcp_servers`).
+const MCP_LITERAL_KEYS: [&str; 2] = [r#""mcpServers""#, r#""mcp_servers""#];
+// Permanent exception: the ACP protocol request field itself, matched by exact
+// occurrence count so moved lines stay allowed but new uses do not.
+const ACP_MCP_LITERAL_ALLOW: (&str, usize) = ("zaino-daemon/src/session/acp.rs", 2);
+
+fn mcp_literal_hits(src: &str) -> Vec<(usize, &'static str)> {
+    let mut hits = Vec::new();
+    for (idx, line) in src.lines().enumerate() {
+        for key in MCP_LITERAL_KEYS {
+            for _ in 0..line.matches(key).count() {
+                hits.push((idx + 1, key));
+            }
+        }
+    }
+    hits
+}
+
+fn mcp_literal_violations(
+    sources: &[(&str, &str)],
+    permanent_allow: (&str, usize),
+    shrinking_allow: &[&str],
+) -> Vec<String> {
+    let (permanent_path, expected_permanent) = permanent_allow;
+    let mut remaining = shrinking_allow.to_vec();
+    let mut permanent_hits = 0usize;
+    let mut violations = Vec::new();
+    for &(relative, src) in sources {
+        let hits = mcp_literal_hits(src);
+        if relative == permanent_path {
+            permanent_hits += hits.len();
+            continue;
+        }
+        if let Some(index) = remaining.iter().position(|&path| path == relative) {
+            remaining.swap_remove(index);
+            if hits.is_empty() {
+                violations.push(format!(
+                    "{relative}: remove stale shrinking allowlist entry (no MCP key literal remains)"
+                ));
+            }
+            continue;
+        }
+        for (line, key) in hits {
+            violations.push(format!(
+                "{relative}:{line}: raw native MCP key {key}; parse it in the Harness adapter"
+            ));
+        }
+    }
+    if permanent_hits != expected_permanent {
+        violations.push(format!(
+            "{permanent_path}: expected {expected_permanent} ACP protocol MCP key literal(s), found {permanent_hits}"
+        ));
+    }
+    for stale in remaining {
+        violations.push(format!(
+            "{stale}: remove stale shrinking allowlist entry (file not found)"
+        ));
+    }
+    violations
+}
+
+#[test]
+fn shared_daemon_source_adds_no_native_mcp_key_literals() {
+    let crates = workspace_root().join("crates");
+    let mut files = Vec::new();
+    collect_rs_files(&crates.join("zaino-daemon/src"), &mut files).expect("walk daemon source");
+    files.sort();
+    let mut sources = Vec::new();
+    for file in files {
+        let relative = file
+            .strip_prefix(&crates)
+            .expect("file under crates/")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let src = fs::read_to_string(&file).expect("read Rust source");
+        sources.push((relative, src));
+    }
+    let sources = sources
+        .iter()
+        .map(|(relative, src)| (relative.as_str(), src.as_str()))
+        .collect::<Vec<_>>();
+    let violations = mcp_literal_violations(&sources, ACP_MCP_LITERAL_ALLOW, &[]);
+    assert!(
+        violations.is_empty(),
+        "native MCP key literals in shared Daemon code:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn mcp_literal_guard_catches_macro_literals_and_stale_allowlists() {
+    let permanent = ("zaino-daemon/src/session/acp.rs", 2);
+    let shrinking = &["zaino-daemon/src/drift.rs"];
+    let synthetic = [
+        ("zaino-daemon/src/new.rs", "let key = \"mcpServers\";\n"),
+        (
+            "zaino-daemon/src/other.rs",
+            "let params = serde_json::json!({\"mcp_servers\": {}});\n",
+        ),
+        (
+            "zaino-daemon/src/session/acp.rs",
+            "json!({\"mcpServers\": []});\njson!({\"mcpServers\": []});\n",
+        ),
+        ("zaino-daemon/src/drift.rs", "let key = \"mcpServers\";\n"),
+    ];
+    let violations = mcp_literal_violations(&synthetic, permanent, shrinking);
+    assert_eq!(violations.len(), 2, "unexpected violations: {violations:?}");
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("zaino-daemon/src/new.rs:1") && v.contains("\"mcpServers\"")),
+        "missed plain literal: {violations:?}"
+    );
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("zaino-daemon/src/other.rs:1") && v.contains("\"mcp_servers\"")),
+        "missed json! macro literal: {violations:?}"
+    );
+
+    let cleaned = [
+        ("zaino-daemon/src/drift.rs", "let cleaned = 1;\n"),
+        (
+            "zaino-daemon/src/session/acp.rs",
+            "json!({\"mcpServers\": []});\njson!({\"mcpServers\": []});\n",
+        ),
+    ];
+    let stale = mcp_literal_violations(&cleaned, permanent, shrinking);
+    assert_eq!(stale.len(), 1, "unexpected violations: {stale:?}");
+    assert!(
+        stale[0].contains("zaino-daemon/src/drift.rs")
+            && stale[0].contains("stale shrinking allowlist"),
+        "stale shrinking entry was not reported: {stale:?}"
+    );
+
+    let extra_acp = [(
+        "zaino-daemon/src/session/acp.rs",
+        "json!({\"mcpServers\": []});\njson!({\"mcpServers\": []});\njson!({\"mcpServers\": []});\n",
+    )];
+    let shifted = mcp_literal_violations(&extra_acp, permanent, &[]);
+    assert_eq!(shifted.len(), 1, "unexpected violations: {shifted:?}");
+    assert!(
+        shifted[0].contains("expected 2"),
+        "permanent allowance must keep an exact count: {shifted:?}"
+    );
+}
+
+#[test]
+fn harness_protocol_guard_rejects_other_imports() -> syn::Result<()> {
+    for source in [
+        "use zaino_protocol::SessionDto;",
+        "use zaino_protocol::{HarnessKind, SessionDto as Dto};",
+        "use zaino_protocol::*;",
+        "use zaino_protocol as wire;",
+        "extern crate zaino_protocol as wire;",
+        "type Dto = zaino_protocol::SessionDto;",
+    ] {
+        assert!(!valid_harness_imports(source)?, "{source}");
+    }
+    assert!(valid_harness_imports("use zaino_protocol::HarnessKind;")?);
+    Ok(())
+}
+
+#[test]
+fn harness_only_imports_protocol_identity() -> anyhow::Result<()> {
+    let mut files = Vec::new();
+    collect_rs_files(
+        &workspace_root().join("crates/zaino-harness/src"),
+        &mut files,
+    )?;
+    for file in files {
+        assert!(
+            valid_harness_imports(&fs::read_to_string(&file)?)?,
+            "{}: only use zaino_protocol::HarnessKind is allowed",
+            file.display()
+        );
+    }
+    Ok(())
+}
+
+fn valid_harness_imports(source: &str) -> syn::Result<bool> {
+    struct Imports {
+        valid: bool,
+    }
+
+    impl<'ast> Visit<'ast> for Imports {
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            if let syn::UseTree::Path(path) = &item.tree
+                && path.ident == "zaino_protocol"
+                && let syn::UseTree::Name(name) = &*path.tree
+                && name.ident == "HarnessKind"
+            {
+                return;
+            }
+            visit::visit_item_use(self, item);
+        }
+
+        fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+            if ident == "zaino_protocol" || ident == "r#zaino_protocol" {
+                self.valid = false;
+            }
+        }
+    }
+
+    let mut imports = Imports { valid: true };
+    imports.visit_file(&syn::parse_file(source)?);
+    Ok(imports.valid)
+}
+
+// Files under `crates/zaino/src/ui/views/` must not depend on `ui/shell` or
+// `ZainoShell`. Each entry is a file that still does; delete the entry when the file
+// stops referencing the shell, so the list only shrinks.
+// `crates/zaino/src/ui/sidebar.rs:35` stays a known exception until #314 (outside views/).
+const VIEW_SHELL_ALLOWLIST: [&str; 2] = [
+    "zaino/src/ui/views/settings.rs",
+    "zaino/src/ui/views/skill_packages.rs",
+];
+
+#[derive(Default)]
+struct ViewShellPaths {
+    violations: Vec<String>,
+}
+
+impl ViewShellPaths {
+    fn check(&mut self, segments: &[String]) {
+        let forbidden = segments.iter().any(|segment| segment == "ZainoShell")
+            || segments.iter().enumerate().any(|(index, segment)| {
+                segment == "shell"
+                    && segments[..index]
+                        .last()
+                        .is_some_and(|part| part == "ui" || part == "super")
+            });
+        if forbidden {
+            self.violations.push(segments.join("::"));
+        }
+    }
+
+    fn check_import(&mut self, tree: &syn::UseTree, segments: &mut Vec<String>) {
+        match tree {
+            syn::UseTree::Path(path) => {
+                segments.push(path.ident.to_string());
+                self.check_import(&path.tree, segments);
+                segments.pop();
+            }
+            syn::UseTree::Group(group) => {
+                for item in &group.items {
+                    self.check_import(item, segments);
+                }
+            }
+            leaf => {
+                let name = match leaf {
+                    syn::UseTree::Name(name) => name.ident.to_string(),
+                    syn::UseTree::Rename(rename) => rename.ident.to_string(),
+                    syn::UseTree::Glob(_) => "*".to_owned(),
+                    _ => unreachable!("path and group handled above"),
+                };
+                let adds_segment = name != "self";
+                if adds_segment {
+                    segments.push(name);
+                }
+                self.check(segments);
+                if adds_segment {
+                    segments.pop();
+                }
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for ViewShellPaths {
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        self.check_import(&item.tree, &mut Vec::new());
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        self.check(&path_segments(path));
+        visit::visit_path(self, path);
+    }
+}
+
+fn view_shell_references(src: &str) -> syn::Result<Vec<String>> {
+    let mut check = ViewShellPaths::default();
+    check.visit_file(&syn::parse_file(src)?);
+    Ok(check.violations)
+}
+
+fn check_views_for_shell(
+    files: &[(&str, &str)],
+    allowlist: &[&str],
+) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let mut stale = allowlist
+        .iter()
+        .map(|allowed| (*allowed).to_owned())
+        .collect::<Vec<_>>();
+    let mut violations = Vec::new();
+    for (path, src) in files {
+        let found = view_shell_references(src).with_context(|| format!("parse {path}"))?;
+        if found.is_empty() {
+            continue;
+        }
+        if let Some(position) = stale.iter().position(|allowed| allowed == path) {
+            stale.remove(position);
+        } else {
+            violations.extend(found.into_iter().map(|found| format!("{path}: {found}")));
+        }
+    }
+    Ok((violations, stale))
+}
+
+#[test]
+fn views_do_not_reference_shell() -> anyhow::Result<()> {
+    let crates_dir = workspace_root().join("crates");
+    let mut paths = Vec::new();
+    collect_rs_files(&crates_dir.join("zaino/src/ui/views"), &mut paths).expect("walk views");
+    paths.sort();
+    let mut files = Vec::new();
+    for path in paths {
+        let relative = path
+            .strip_prefix(&crates_dir)
+            .context("view under crates/")?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let src = fs::read_to_string(&path).expect("read view source");
+        files.push((relative, src));
+    }
+    let borrowed = files
+        .iter()
+        .map(|(path, src)| (path.as_str(), src.as_str()))
+        .collect::<Vec<_>>();
+    let (violations, stale) = check_views_for_shell(&borrowed, &VIEW_SHELL_ALLOWLIST)?;
+    assert!(
+        stale.is_empty(),
+        "remove stale view shell allowlist entries: {stale:?}"
+    );
+    assert!(
+        violations.is_empty(),
+        "views must not reference ui::shell or ZainoShell:\n{}",
+        violations.join("\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn views_shell_guard_catches_paths_imports_reexports_and_stale_allowlist() -> anyhow::Result<()> {
+    let cases = [
+        (
+            "crate::ui::shell import",
+            "use crate::ui::shell::SkillPackagesPage;",
+        ),
+        (
+            "super::...::shell import",
+            "use super::super::shell::daemons::Connections;",
+        ),
+        (
+            "grouped import",
+            "use crate::ui::{components::icon, shell};",
+        ),
+        ("re-export import", "use crate::ui::ZainoShell;"),
+        (
+            "path reference",
+            "fn render(connections: crate::ui::shell::daemons::Connections) {}",
+        ),
+    ];
+    for (label, src) in cases {
+        let (violations, stale) =
+            check_views_for_shell(&[("zaino/src/ui/views/new.rs", src)], &[])?;
+        assert!(!violations.is_empty(), "{label} must be caught: {src}");
+        assert!(stale.is_empty(), "{label}: no allowlist entries");
+    }
+
+    let unrelated = "use crate::ui::sidebar::Sidebar;\nuse crate::ui::components::icon;";
+    let (violations, stale) =
+        check_views_for_shell(&[("zaino/src/ui/views/new.rs", unrelated)], &[])?;
+    assert!(
+        violations.is_empty(),
+        "unrelated import flagged: {violations:?}"
+    );
+    assert_eq!(stale, Vec::<String>::new());
+
+    let allowed = "use crate::ui::shell::daemons::Connections;";
+    let (violations, stale) = check_views_for_shell(
+        &[("zaino/src/ui/views/settings.rs", allowed)],
+        &["zaino/src/ui/views/settings.rs"],
+    )?;
+    assert!(
+        violations.is_empty(),
+        "allowlisted file flagged: {violations:?}"
+    );
+    assert!(stale.is_empty(), "used allowlist entry reported stale");
+
+    let (violations, stale) = check_views_for_shell(
+        &[("zaino/src/ui/views/new.rs", "fn render() {}")],
+        &["zaino/src/ui/views/settings.rs"],
+    )?;
+    assert_eq!(violations, Vec::<String>::new());
+    assert_eq!(stale, ["zaino/src/ui/views/settings.rs"]);
+    Ok(())
+}
+
+#[test]
+fn usage_app_server_uses_windows_job() {
+    let source = include_str!("../src/usage.rs");
+    let spawn = source
+        .split("fn spawn_app_server(")
+        .nth(1)
+        .unwrap_or_default()
+        .split("async fn write_json_line")
+        .next()
+        .unwrap_or_default();
+    assert!(spawn.contains("windows_job::create_kill_on_close("));
+    assert!(spawn.contains("windows_job::spawn("));
+    assert!(spawn.contains("assign_process("));
 }

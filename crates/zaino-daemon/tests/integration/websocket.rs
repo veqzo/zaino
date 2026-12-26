@@ -869,7 +869,10 @@ async fn jsonrpc_validation_and_initialize_handshake() {
     let unknown = send_rpc(&mut ws, 5, "no.such.method", None)
         .await
         .expect("rpc");
-    assert_eq!(unknown["error"]["code"], METHOD_NOT_FOUND);
+    assert_eq!(
+        unknown,
+        json!({"jsonrpc":"2.0","id":5,"error":{"code":METHOD_NOT_FOUND,"message":"method `no.such.method` not found"}})
+    );
 
     // Invalid params -> -32602
     let bad_params = send_rpc(&mut ws, 6, METHOD_CONFIG_READ, Some(json!({})))
@@ -896,8 +899,13 @@ async fn phase1_rpc_parity_and_live_notifications() {
     // Register native watches at startup. Otherwise regeneration can upgrade them
     // in the Store edit's batch, which sends a full refresh without individual paths.
     let harness = TestHarness::start_with_prepare(None, |home| {
-        std::fs::create_dir_all(home.join(".claude"))?;
-        std::fs::create_dir_all(home.join(".gemini/config"))?;
+        let native_paths = zaino_harness::NativeOverridePaths::new(
+            home.join(".claude"),
+            home.join(".claude.json"),
+        );
+        for harness in zaino_harness::Harness::ALL {
+            std::fs::create_dir_all(harness.native_root(home, &native_paths))?;
+        }
         Ok(())
     })
     .await
@@ -1410,7 +1418,7 @@ async fn assert_native_hook_parity(home: &Path, store: &Path) -> anyhow::Result<
     std::fs::write(store.join("hooks/scripts").join(script), body)?;
     let hook_path = store.join("hooks/parity.toml");
     std::fs::write(&hook_path, config)?;
-    let loaded = zaino_config::load_store(&zaino_config::StoreRoot::new(store.to_path_buf()))?;
+    let loaded = zaino_harness::load_store(&zaino_config::StoreRoot::new(store.to_path_buf()))?;
     let hook = loaded
         .structured
         .hooks
@@ -5409,7 +5417,7 @@ async fn config_import_file_routes_agy_variant_to_the_disambiguated_store_entry(
         "Updated Agy guide\n"
     );
 
-    zaino_config::load_store(harness.paths.store_root()).expect("store still loads");
+    zaino_harness::load_store(harness.paths.store_root()).expect("store still loads");
 
     harness.handle.shutdown().await;
 }
@@ -5475,7 +5483,7 @@ async fn config_import_file_reimports_a_generated_skill_support_file_without_nes
         !store.join("skills/foo/scripts/run.sh").exists(),
         "re-import must not write the agy support file into the Claude skill"
     );
-    zaino_config::load_store(harness.paths.store_root()).expect("store still loads");
+    zaino_harness::load_store(harness.paths.store_root()).expect("store still loads");
 
     harness.handle.shutdown().await;
 }

@@ -42,29 +42,29 @@ impl SessionHarnessAdapter for BuiltInHarnessAdapter {
     }
 
     fn check_login(&self, paths: &DaemonPaths) -> anyhow::Result<()> {
-        if let Some(name) = self.0.session_login_var() {
-            let (secrets, _) = load_secrets(paths)?;
-            anyhow::ensure!(
-                secrets
-                    .get(name)
-                    .is_some_and(|token| !token.trim().is_empty()),
-                "{name} is required to start this Session"
-            );
-        }
+        let (secrets, _) = load_secrets(paths)?;
+        let login = self.0.resolve_login(&zaino_harness::LoginInputs {
+            home: paths.home_dir(),
+            root: paths.data_dir(),
+            secrets: &secrets,
+            mode: self.0.default_login_mode(),
+        })?;
         if self.0.session_login_requires_program() {
-            let launch = self.0.acp_launch_spec();
-            let executable = paths
+            let program = paths
                 .programs()
-                .session_override(&launch.program)
-                .map_or(launch.program.as_path(), |spec| Path::new(spec.command()));
+                .resolve(self.0, zaino_harness::ProgramPurpose::Native)
+                .ok_or_else(|| anyhow::anyhow!("missing native program"))?;
+            let executable = Path::new(program.command());
             anyhow::ensure!(
                 program_exists(executable),
                 "program `{}` is unavailable",
                 executable.display()
             );
         }
-        if let Some(file) = self.0.session_login_file(paths.home_dir()) {
-            super::config::validate_login_file(&file)?;
+        if let zaino_harness::LoginBinding::LinkedFiles(links) = login.binding() {
+            for link in links {
+                super::config::validate_login_file(&link.source)?;
+            }
         }
         Ok(())
     }
@@ -126,6 +126,7 @@ impl SessionHarnessAdapter for FakeHarnessAdapter {
             program: self.program.clone(),
             args: self.args.clone(),
             env: self.env.clone(),
+            remove_env: Vec::new(),
         }
     }
 }

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use thiserror::Error;
+use zaino_harness::{Harness, ProgramPurpose};
 
 /// An external program that the Daemon can start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -102,8 +103,14 @@ impl ProgramTable {
         self.usage.get(id)
     }
 
-    pub(crate) fn session_override(&self, program: &Path) -> Option<&ProgramSpec> {
-        self.session.get(program.to_str()?)
+    pub(crate) fn resolve(&self, harness: Harness, purpose: ProgramPurpose) -> Option<ProgramSpec> {
+        let name = harness.program(purpose)?;
+        Some(
+            self.session
+                .get(name.to_str()?)
+                .cloned()
+                .unwrap_or_else(|| ProgramSpec::new(name, Vec::<OsString>::new())),
+        )
     }
 
     /// Returns the command specification for `program`.
@@ -146,9 +153,15 @@ impl ProgramTable {
         for (key, entry) in settings.programs {
             let program = ExternalProgram::from_settings_key(&key);
             if program.is_none()
-                && !zaino_harness::Harness::ALL
+                && !zaino_harness::Harness::ALL.into_iter().any(|harness| {
+                    [
+                        ProgramPurpose::Native,
+                        ProgramPurpose::Acp,
+                        ProgramPurpose::Usage,
+                    ]
                     .into_iter()
-                    .any(|harness| harness.acp_launch_spec().program == Path::new(&key))
+                    .any(|purpose| harness.program(purpose).as_deref() == Some(Path::new(&key)))
+                })
             {
                 return Err(ProgramFileError::UnknownProgram { program: key });
             }

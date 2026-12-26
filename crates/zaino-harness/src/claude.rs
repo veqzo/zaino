@@ -23,7 +23,7 @@ pub use paths::{ClaudePaths, ENV_NATIVE_CONFIG_DIR};
 use plan::plan;
 
 use crate::NativeTargetKind;
-use crate::harness::{Adapter, Phase2Slots};
+use crate::harness::Adapter;
 use crate::import::{PathClassification, canonical_or_raw, single_md_filename, skill_rel_parts};
 const ROOT_INSTRUCTION_NAME: &str = "CLAUDE.md";
 const ROOT_STORE_NAME: &str = "claude.md";
@@ -120,12 +120,23 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     scan_files,
     scan_dirs,
     partial_json_targets,
+    mcp_section: "mcpServers",
+    parse_mcp: crate::mcp::parse_json_servers,
+    hook_section: Some("hooks"),
+    parse_guards: crate::import::parse_json_guards,
+    visit_guards: visit_native_guards,
+    native_hooks,
+    passthrough_targets: |paths| vec![paths.mcp_config_path.clone()],
     rule_frontmatter: native_rule_frontmatter,
     hook_matcher: |tool| Some(hook_matcher(tool)),
-    phase2: Phase2Slots::NOT_SUPPORTED_YET,
-    usage_reader: crate::UsageReader::Http(usage::READER),
+    usage_source: |_| crate::UsageSource::Http(usage::READER),
+    usage_program: None,
+    default_login_mode: crate::LoginMode::Private,
+    secret_env_vars: &[session::LOGIN_VAR],
     account_reader: Some(usage::ACCOUNT_READER),
+    acp_input_limit: None,
     limit_signal: usage::limit_signal,
+    auth_error_message: |_, _| None,
     turn_failure: |_| None,
     normalize_acp_update,
     cleanup_boundaries: |_, paths| cleanup_boundaries(paths),
@@ -149,12 +160,12 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     root_instruction_name: ROOT_INSTRUCTION_NAME,
     import_layout,
     supports_mcp: |_| true,
-    supports_skill: |_| true,
+    native_skills: zaino_config::NativeSkills::All,
     import_frontmatter: |frontmatter, _| frontmatter,
     carry_over_hooks: Some(carry_over_hooks),
+    native_program: "claude",
     acp_launch_spec,
     session_login_requires_program: false,
-    session_login_file: |_| None,
     session_config: Some(session::CONFIG_SLOT),
 };
 impl NativeTargetKind {
@@ -193,6 +204,7 @@ pub(crate) fn acp_launch_spec() -> crate::AcpLaunchSpec {
         program: PathBuf::from("claude-agent-acp"),
         args: Vec::new(),
         env: BTreeMap::new(),
+        remove_env: Vec::new(),
     }
 }
 
@@ -208,4 +220,21 @@ fn normalize_acp_update(update: &mut Value) {
     ) {
         update["_meta"]["subagent"] = Value::Bool(true);
     }
+}
+
+fn native_hooks(section: &Value) -> Vec<crate::NativeHook<'_>> {
+    let mut hooks = Vec::new();
+    for (event, groups) in crate::plan::json_entries(section) {
+        for group in groups.as_array().into_iter().flatten() {
+            for handler in group["hooks"].as_array().into_iter().flatten() {
+                hooks.push(crate::NativeHook {
+                    name: None,
+                    event,
+                    matcher: group["matcher"].as_str(),
+                    handler,
+                });
+            }
+        }
+    }
+    hooks
 }

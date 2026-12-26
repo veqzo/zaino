@@ -100,10 +100,10 @@ pub enum ProjectLayout {
         instructions: &'static [&'static str],
         /// Additional instructions loaded only in the target directory.
         local_instructions: &'static [&'static str],
-        /// Topic rule directory relative to each directory.
-        rules: [&'static str; 2],
-        /// Skills directory relative to each directory.
-        skills: [&'static str; 2],
+        /// Topic rule directories relative to each directory.
+        rules: &'static [&'static str],
+        /// Skills directories relative to each directory.
+        skills: &'static [&'static str],
     },
 }
 
@@ -298,4 +298,123 @@ pub fn reverse_map_hook_tool(harness: Harness, raw_matcher: &str) -> Option<Hook
     [HookTool::Shell, HookTool::Edit, HookTool::Subagent]
         .into_iter()
         .find(|tool| (harness.adapter().hook_matcher)(*tool) == Some(raw_matcher))
+}
+
+pub(crate) type VisitGuards =
+    for<'a> fn(&NativeTargetKind, &'a serde_json::Value, &mut dyn FnMut(crate::PlannedCommand<'a>));
+
+impl Harness {
+    /// Visits installed commands only after the adapter can read the entire file.
+    pub fn visit_native_commands(
+        self,
+        kind: &NativeTargetKind,
+        bytes: &[u8],
+        visit: &mut dyn FnMut(crate::PlannedCommand<'_>),
+    ) -> Result<(), serde_json::Error> {
+        if str::from_utf8(bytes).is_ok_and(|text| text.trim().is_empty()) {
+            return Ok(());
+        }
+        if matches!(
+            kind,
+            NativeTargetKind::McpConfig | NativeTargetKind::SharedMcpConfig
+        ) {
+            for (name, value) in &self.parse_native_mcp(bytes)? {
+                visit(crate::PlannedCommand {
+                    harness: self,
+                    store_path: "",
+                    name,
+                    kind: crate::CommandKind::McpServer,
+                    value,
+                });
+            }
+        } else {
+            let value = (self.adapter().parse_guards)(kind, bytes)?;
+            (self.adapter().visit_guards)(kind, &value, visit);
+        }
+        Ok(())
+    }
+}
+
+/// A command handler flattened from its native event group.
+pub struct NativeHook<'a> {
+    /// Native name and disambiguating suffix for named handlers.
+    pub name: Option<(&'a str, String)>,
+    /// Native event spelling.
+    pub event: &'a str,
+    /// Native matcher, before Store translation.
+    pub matcher: Option<&'a str>,
+    /// Handler definition used for ownership hashes.
+    pub handler: &'a serde_json::Value,
+}
+
+impl Harness {
+    /// Enumerates handlers in native order, preserving duplicate handlers.
+    pub fn native_hooks(self, section: &serde_json::Value) -> Vec<NativeHook<'_>> {
+        (self.adapter().native_hooks)(section)
+    }
+}
+
+pub(crate) fn parse_json_guards(
+    _: &NativeTargetKind,
+    bytes: &[u8],
+) -> Result<serde_json::Value, serde_json::Error> {
+    serde_json::from_slice(bytes).map(serde_json::Value::Object)
+}
+
+/// Native settings and hooks available for Store import.
+pub struct NativeGuards {
+    harness: Harness,
+    settings: serde_json::Map<String, serde_json::Value>,
+    hooks: serde_json::Value,
+}
+
+impl NativeGuards {
+    /// Settings outside the hook section.
+    pub fn settings(&self) -> &serde_json::Map<String, serde_json::Value> {
+        &self.settings
+    }
+
+    /// Handlers in source order.
+    pub fn hooks(&self) -> Vec<NativeHook<'_>> {
+        self.harness.native_hooks(&self.hooks)
+    }
+}
+
+impl Harness {
+    /// Separates hook handlers from unrelated native settings.
+    pub fn parse_native_guards(self, raw: &str) -> Result<NativeGuards, serde_json::Error> {
+        self.parse_guards_for_kind(&NativeTargetKind::SettingsWithGuards, raw)
+    }
+
+    /// Parses a standalone native hooks file.
+    pub fn parse_native_hooks(self, raw: &str) -> Result<NativeGuards, serde_json::Error> {
+        self.parse_guards_for_kind(&NativeTargetKind::Hooks, raw)
+    }
+
+    fn parse_guards_for_kind(
+        self,
+        kind: &NativeTargetKind,
+        raw: &str,
+    ) -> Result<NativeGuards, serde_json::Error> {
+        let value = if raw.trim().is_empty() {
+            serde_json::Value::Null
+        } else {
+            (self.adapter().parse_guards)(kind, raw.as_bytes())?
+        };
+        let (settings, hooks) = match (self.adapter().hook_section, kind, value) {
+            (Some(section), _, serde_json::Value::Object(mut settings)) => {
+                let hooks = settings.remove(section).unwrap_or_default();
+                (settings, hooks)
+            }
+            (None, NativeTargetKind::SettingsWithGuards, serde_json::Value::Object(settings)) => {
+                (settings, serde_json::Value::Null)
+            }
+            (_, _, hooks) => (serde_json::Map::new(), hooks),
+        };
+        Ok(NativeGuards {
+            harness: self,
+            settings,
+            hooks,
+        })
+    }
 }

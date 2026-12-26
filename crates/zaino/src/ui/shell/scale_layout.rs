@@ -648,6 +648,14 @@ fn dialogs_and_popovers_stay_inside_window_at_150_percent(app: &mut TestAppConte
     let mut fixture = Fixture::new(app).unwrap();
     fixture.set_scale(UiScale::Largest);
 
+    let sidebar = fixture.wait("usage-sidebar");
+    if sidebar.bottom() > window_bounds().bottom() {
+        let delta = window_bounds().bottom() - sidebar.bottom() - px(48.0); // fixed-px: test scroll offset
+        fixture.scroll(
+            point(sidebar.center().x, px(WINDOW_HEIGHT * 0.5)), // fixed-px: test scroll origin
+            point(px(0.0), delta),
+        );
+    }
     fixture.shell.update(&mut fixture.view, |shell, cx| {
         shell.usage.pins_open = true;
         cx.notify();

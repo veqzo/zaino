@@ -12,13 +12,14 @@ use super::super::markdown::read_optional_utf8;
 use super::super::{
     ImportError, ImportReport, ImportSource, OverwriteMode, SecretPrompter, write_store_file,
 };
-use super::parse_json_config;
+
 use super::sanitize_filename_stem;
 use super::secrets::{resolve_secret_string, resolve_secret_string_map};
 
 #[derive(Debug, Clone)]
 struct ImportedMcp {
     harnesses: Option<Vec<String>>,
+    enabled: bool,
     transport: &'static str,
     command: Option<String>,
     args: Vec<String>,
@@ -31,7 +32,7 @@ impl ImportedMcp {
     fn into_toml_doc(self) -> McpTomlFile {
         McpTomlFile {
             harnesses: self.harnesses,
-            enabled: true,
+            enabled: self.enabled,
             transport: self.transport.to_owned(),
             command: self.command,
             args: self.args,
@@ -76,7 +77,7 @@ pub(super) fn import_all_mcp(
     for (harness, layout) in imports {
         let path = &layout.mcp_config;
         let entries = match read_optional_utf8(path)? {
-            Some(raw) => parse_mcp_servers_json(path, &raw, *harness, prompter, report)?,
+            Some(raw) => parse_mcp_servers(path, &raw, *harness, prompter, report)?,
             None => BTreeMap::new(),
         };
         groups.push((*harness, entries));
@@ -131,7 +132,7 @@ pub(in crate::import) fn import_mcp_file(
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let raw = source.text()?;
-    let servers = parse_mcp_servers_json(source.path, raw, harness, prompter, report)?;
+    let servers = parse_mcp_servers(source.path, raw, harness, prompter, report)?;
     let mut used_stems = HashSet::new();
     for (name, mcp) in servers {
         write_single_mcp_toml(store_root, &name, mcp, harness, &mut used_stems, report)?;
@@ -140,7 +141,8 @@ pub(in crate::import) fn import_mcp_file(
 }
 
 fn mcp_configs_equal(left: &ImportedMcp, right: &ImportedMcp) -> bool {
-    left.transport == right.transport
+    left.enabled == right.enabled
+        && left.transport == right.transport
         && left.command == right.command
         && left.args == right.args
         && left.env == right.env
@@ -149,7 +151,8 @@ fn mcp_configs_equal(left: &ImportedMcp, right: &ImportedMcp) -> bool {
 }
 
 fn mcp_toml_configs_equal(left: &McpTomlFile, right: &McpTomlFile) -> bool {
-    left.transport == right.transport
+    left.enabled == right.enabled
+        && left.transport == right.transport
         && left.command == right.command
         && left.args == right.args
         && left.env == right.env
@@ -157,20 +160,26 @@ fn mcp_toml_configs_equal(left: &McpTomlFile, right: &McpTomlFile) -> bool {
         && left.headers == right.headers
 }
 
-fn parse_mcp_servers_json(
+fn parse_mcp_servers(
     source_path: &Path,
     raw: &str,
     harness: Harness,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<BTreeMap<String, ImportedMcp>, ImportError> {
-    let parsed = parse_json_config(source_path, raw)?;
-    let Some(servers_obj) = parsed.get("mcpServers").and_then(Value::as_object) else {
+    if raw.trim().is_empty() {
         return Ok(BTreeMap::new());
-    };
+    }
+    let servers_obj =
+        harness
+            .parse_native_mcp(raw.as_bytes())
+            .map_err(|source| ImportError::ParseJson {
+                path: source_path.to_path_buf(),
+                source,
+            })?;
 
     let mut out = BTreeMap::new();
-    for (name, entry_val) in servers_obj {
+    for (name, entry_val) in &servers_obj {
         let Some(obj) = entry_val.as_object() else {
             continue;
         };
@@ -189,11 +198,13 @@ fn parse_single_mcp(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<Option<ImportedMcp>, ImportError> {
+    let section = harness.mcp_section();
     let explicit_type = obj.get("type").and_then(Value::as_str);
+    let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     if let Some(raw_cmd) = obj.get("command").and_then(Value::as_str) {
         let Some(command) = resolve_secret_string(
             source_path,
-            &format!("mcpServers.{name}.command"),
+            &format!("{section}.{name}.command"),
             name,
             Some("COMMAND"),
             raw_cmd,
@@ -209,7 +220,7 @@ fn parse_single_mcp(
             let mut prev_secret_flag: Option<&str> = None;
             for (idx, item) in raw_args.iter().enumerate() {
                 if let Some(arg_str) = item.as_str() {
-                    let field_path = format!("mcpServers.{name}.args[{idx}]");
+                    let field_path = format!("{section}.{name}.args[{idx}]");
                     if let Some((flag, value)) = arg_str.split_once('=')
                         && is_secret_cli_flag(flag)
                     {
@@ -262,15 +273,23 @@ fn parse_single_mcp(
 
         let env = resolve_secret_string_map(
             source_path,
-            &format!("mcpServers.{name}.env"),
+            &format!("{section}.{name}.env"),
             name,
             obj.get("env").and_then(Value::as_object),
             prompter,
             report,
         )?;
 
+        warn_unsupported_mcp_fields(
+            report,
+            name,
+            obj,
+            &["type", "command", "args", "env", "enabled"],
+        );
+
         return Ok(Some(ImportedMcp {
             harnesses: Some(vec![harness.as_str().to_owned()]),
+            enabled,
             transport: "stdio",
             command: Some(command),
             args,
@@ -283,7 +302,7 @@ fn parse_single_mcp(
     if let Some(raw_url) = obj.get("url").and_then(Value::as_str) {
         let Some(url) = resolve_secret_string(
             source_path,
-            &format!("mcpServers.{name}.url"),
+            &format!("{section}.{name}.url"),
             name,
             Some("URL"),
             raw_url,
@@ -296,12 +315,14 @@ fn parse_single_mcp(
 
         let headers = resolve_secret_string_map(
             source_path,
-            &format!("mcpServers.{name}.headers"),
+            &format!("{section}.{name}.headers"),
             name,
             obj.get("headers").and_then(Value::as_object),
             prompter,
             report,
         )?;
+
+        warn_unsupported_mcp_fields(report, name, obj, &["type", "url", "headers", "enabled"]);
 
         let transport = if explicit_type == Some("sse") {
             "sse"
@@ -311,6 +332,7 @@ fn parse_single_mcp(
 
         return Ok(Some(ImportedMcp {
             harnesses: Some(vec![harness.as_str().to_owned()]),
+            enabled,
             transport,
             command: None,
             args: Vec::new(),
@@ -321,6 +343,25 @@ fn parse_single_mcp(
     }
 
     Ok(None)
+}
+
+fn warn_unsupported_mcp_fields(
+    report: &mut ImportReport,
+    name: &str,
+    obj: &Map<String, Value>,
+    supported: &[&str],
+) {
+    let unsupported: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !supported.contains(key))
+        .collect();
+    if !unsupported.is_empty() {
+        report.warnings.push(format!(
+            "MCP server `{name}` has fields unsupported by the Store that were skipped: {}",
+            unsupported.join(", ")
+        ));
+    }
 }
 
 fn write_mcp_toml(

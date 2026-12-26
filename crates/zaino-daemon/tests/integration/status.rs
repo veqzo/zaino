@@ -1842,3 +1842,81 @@ fn role_preview_exclude_mcp_hides_generated_claude_mcp_server() {
     assert_eq!(kept.len(), 1, "kept MCP server rows: {kept:?}");
     assert!(matches!(kept[0].source, ItemSource::Zaino { .. }));
 }
+
+#[test]
+fn native_mcp_pipeline_for_each_harness() -> anyhow::Result<()> {
+    for harness in Harness::ALL {
+        let tmp = TempDir::new()?;
+        let (paths, machine) = mcp_status_paths(&tmp);
+        let native = harness
+            .import_layout(tmp.path(), &paths.native_override_paths())
+            .mcp_config;
+        fs::create_dir_all(
+            native
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("missing native directory"))?,
+        )?;
+        let fixture = match harness {
+            Harness::Claude => {
+                r#"{"mcpServers":{"fixture":{"command":"fixture-runner"}},"foreign":true}"#
+            }
+            Harness::Agy => r#"{"mcpServers":{"fixture":{"command":"fixture-runner"}}}"#,
+            Harness::Codex => {
+                "foreign = true\n[mcp_servers.fixture]\ncommand = \"fixture-runner\"\n"
+            }
+            Harness::OpenCode => {
+                r#"{"mcp":{"servers":{"fixture":{"type":"local","command":["fixture-runner"]}}},"foreign":true}"#
+            }
+        };
+        fs::write(&native, fixture)?;
+        let report = evaluate_effective_config(
+            &paths,
+            &machine,
+            &EffectiveConfigRequest {
+                dir: tmp.path(),
+                harness,
+                role: None,
+                machine_role: None,
+                probe_project_mcp: false,
+            },
+            &FakeMcpProber::new(BTreeMap::from([("fixture".to_owned(), Ok(7))])),
+        )?;
+        assert!(
+            report
+                .at_start_rows
+                .iter()
+                .any(|row| row.name == "fixture" && row.source == ItemSource::Unmanaged),
+            "{harness}"
+        );
+        let run = |args: &[&str]| -> anyhow::Result<_> {
+            let output = daemon_cmd(&tmp)
+                .env(ENV_MACHINE, machine.as_str())
+                .args(args)
+                .output()?;
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{harness} {diagnostic}");
+            assert!(!diagnostic.contains("Pending approval"), "{diagnostic}");
+            Ok(())
+        };
+        run(&["import", "--non-interactive"])?;
+        assert!(
+            fs::read_to_string(tmp.path().join(".zaino/mcp/fixture.toml"))?
+                .contains("fixture-runner")
+        );
+        run(&["generate", "--overwrite", &native.to_string_lossy()])?;
+        assert!(
+            zaino_daemon::detect_drift(&paths)?
+                .in_sync
+                .iter()
+                .any(|entry| entry.path == native)
+        );
+        fs::write(&native, fixture.replace("fixture-runner", "edited-runner"))?;
+        assert!(
+            zaino_daemon::detect_drift(&paths)?
+                .drifted
+                .iter()
+                .any(|entry| entry.path == native)
+        );
+    }
+    Ok(())
+}

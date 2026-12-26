@@ -21,6 +21,10 @@ services:
     volumes:
       - claude:/home/zaino/.claude
       - agy:/home/zaino/.gemini
+      - codex:/home/zaino/.codex
+      - opencode-config:/home/zaino/.config/opencode
+      - opencode-data:/home/zaino/.local/share/opencode
+      - opencode-state:/home/zaino/.local/state/opencode
       - store:/home/zaino/.zaino
       - workspaces:/workspaces
       - state:/var/lib/zaino
@@ -28,6 +32,10 @@ services:
 volumes:
   claude:
   agy:
+  codex:
+  opencode-config:
+  opencode-data:
+  opencode-state:
   store:
   workspaces:
   state:

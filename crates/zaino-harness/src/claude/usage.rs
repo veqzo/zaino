@@ -20,6 +20,7 @@ pub(super) const READER: HttpUsageReader = HttpUsageReader {
     headers: &[("anthropic-beta", "oauth-2025-04-20")],
     interval_seconds: 300,
     default_thresholds: &[("five_hour", 80)],
+    refusal_limit: 2,
     parse,
 };
 

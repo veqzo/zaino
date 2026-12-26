@@ -4,7 +4,15 @@ use zaino_harness::Harness;
 
 #[test]
 fn harness_identifiers_and_serde_round_trip() {
-    assert_eq!(Harness::ALL, [Harness::Claude, Harness::Agy]);
+    assert_eq!(
+        Harness::ALL,
+        [
+            Harness::Claude,
+            Harness::Agy,
+            Harness::Codex,
+            Harness::OpenCode,
+        ]
+    );
     assert_eq!(Harness::Claude.as_str(), "claude");
     assert_eq!(Harness::Claude.display_name(), "Claude Code");
     assert_eq!(Harness::Agy.as_str(), "agy");
@@ -39,27 +47,59 @@ fn harness_acp_launch_specs_are_defined_per_adapter() {
 }
 
 #[test]
-fn adapters_report_pending_guards_slot() {
-    use zaino_harness::{NotSupportedYet, Phase2Slots};
+fn shared_session_writes_only_to_side_directory() {
+    use zaino_harness::ConfigRoot;
+    let root = ConfigRoot::Shared {
+        home: "native".into(),
+        side_dir: "private".into(),
+    };
+    assert_eq!(root.writable(), Path::new("private"));
+}
 
-    for harness in Harness::ALL {
-        assert_eq!(
-            harness.phase2(),
-            Phase2Slots {
-                guards: NotSupportedYet,
-            },
-        );
-    }
+#[test]
+fn launch_debug_omits_secret_arguments_and_environment_values() {
+    let mut launch = Harness::ALL[0].acp_launch_spec();
+    launch.args.push("synthetic-authorization".into());
+    launch
+        .env
+        .insert("LOGIN".into(), "synthetic-credential".into());
+    let output = format!("{launch:?}");
+    assert!(!output.contains("synthetic-authorization"));
+    assert!(!output.contains("synthetic-credential"));
+}
+
+#[test]
+fn resolve_login_rejects_empty_secret() {
+    use zaino_harness::{LoginInputs, LoginMode};
+    let mut secrets = zaino_config::SecretMap::new();
+    secrets.insert_env("CLAUDE_CODE_OAUTH_TOKEN".into(), "  ".into());
+    let input = LoginInputs {
+        home: Path::new("home"),
+        root: Path::new("private"),
+        secrets: &secrets,
+        mode: LoginMode::Private,
+    };
+    assert!(Harness::Claude.resolve_login(&input).is_err());
 }
 
 #[test]
 fn agy_usage_labels_describe_the_consumed_share() -> Result<(), &'static str> {
     use serde_json::json;
-    use zaino_harness::UsageReader;
+    use zaino_harness::{LoginInputs, LoginMode, UsageSource};
 
-    let UsageReader::Command(reader) = Harness::Agy.usage_reader() else {
+    let secrets = zaino_config::SecretMap::new();
+    let login = Harness::Agy
+        .resolve_login(&LoginInputs {
+            home: Path::new("home"),
+            root: Path::new("private"),
+            secrets: &secrets,
+            mode: LoginMode::Private,
+        })
+        .map_err(|_| "agy login should resolve")?;
+    let UsageSource::Command(reader) = Harness::Agy.usage_source(&login) else {
         return Err("agy usage requires a manual command");
     };
+    assert_eq!(reader.refusal_limit, 2);
     let group = |name: &str, short: f64, week: f64| {
         json!({
             "name": name,
@@ -181,4 +221,31 @@ fn agy_update_steps_fixture_maps_to_claude_plan_and_unknown_shapes_stay_unchange
         Harness::Agy.normalize_acp_update(&mut update);
         assert_eq!(update, original);
     }
+}
+
+#[test]
+fn harnesses_declare_secret_env_vars_and_usage_refusal_limits() -> Result<(), &'static str> {
+    use zaino_harness::{LoginInputs, LoginMode, UsageSource};
+
+    assert_eq!(
+        Harness::Claude.secret_env_vars(),
+        &["CLAUDE_CODE_OAUTH_TOKEN"]
+    );
+    assert_eq!(Harness::Agy.secret_env_vars(), [] as [&str; 0]);
+
+    let mut secrets = zaino_config::SecretMap::new();
+    secrets.insert_env("CLAUDE_CODE_OAUTH_TOKEN".into(), "synthetic-value".into());
+    let login = Harness::Claude
+        .resolve_login(&LoginInputs {
+            home: Path::new("home"),
+            root: Path::new("private"),
+            secrets: &secrets,
+            mode: LoginMode::Private,
+        })
+        .map_err(|_| "claude login resolves")?;
+    let UsageSource::Http(reader) = Harness::Claude.usage_source(&login) else {
+        return Err("claude usage source must be Http");
+    };
+    assert_eq!(reader.refusal_limit, 2);
+    Ok(())
 }

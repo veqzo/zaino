@@ -65,7 +65,11 @@ pub(crate) struct SelectionChange {
 
 #[derive(Debug)]
 pub(crate) enum SelectionUpdate {
-    Current(SelectionKind, String),
+    Current {
+        kind: SelectionKind,
+        requested: String,
+        reported_before: u64,
+    },
     ConfigOptions(Value),
 }
 
@@ -169,6 +173,7 @@ impl SelectionKind {
         session_id: &str,
         choice: String,
         config_id: Option<&str>,
+        reported_before: u64,
     ) -> (&'static str, Value, SelectionUpdate) {
         if let Some(config_id) = config_id {
             return (
@@ -186,7 +191,11 @@ impl SelectionKind {
         (
             method,
             json!({"sessionId": session_id, key: choice}),
-            SelectionUpdate::Current(self, choice),
+            SelectionUpdate::Current {
+                kind: self,
+                requested: choice,
+                reported_before,
+            },
         )
     }
 
@@ -238,6 +247,7 @@ struct AcpResponse {
 #[derive(Debug)]
 #[must_use = "consume the reply handle with answer, cancel or error"]
 pub(crate) struct AcpReply {
+    input_limit: Option<usize>,
     id: Value,
     outbound: mpsc::UnboundedSender<String>,
 }
@@ -246,6 +256,7 @@ impl AcpReply {
     #[cfg(test)]
     pub(crate) fn test_reply(id: i64, outbound: mpsc::UnboundedSender<String>) -> Self {
         Self {
+            input_limit: None,
             id: json!(id),
             outbound,
         }
@@ -254,6 +265,7 @@ impl AcpReply {
     fn send(self, payload: &Value) -> Result<(), AcpError> {
         let text =
             serde_json::to_string(payload).map_err(|err| AcpError::Write(err.to_string()))?;
+        check_input_line(&text, self.input_limit)?;
         self.outbound
             .send(text)
             .map_err(|_| AcpError::Write("ACP stdin channel closed".to_owned()))
@@ -357,7 +369,24 @@ fn format_error_detail(raw: &str) -> Option<String> {
     }
 }
 
-fn parse_frame(msg: Value, outbound: &mpsc::UnboundedSender<String>) -> Option<AcpFrame> {
+fn check_input_line(text: &str, limit: Option<usize>) -> Result<(), AcpError> {
+    // The stdin pump adds one newline.
+    if let Some(max) = limit
+        && text.len() >= max
+    {
+        return Err(AcpError::Write(format!(
+            "Encoded ACP input exceeds {} MiB including newline",
+            max / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
+fn parse_frame(
+    msg: Value,
+    input_limit: Option<usize>,
+    outbound: &mpsc::UnboundedSender<String>,
+) -> Option<AcpFrame> {
     let object = msg.as_object()?;
     if let Some(method) = object.get("method").and_then(Value::as_str) {
         let method = method.to_owned();
@@ -368,6 +397,7 @@ fn parse_frame(msg: Value, outbound: &mpsc::UnboundedSender<String>) -> Option<A
                 params,
                 reply: AcpReply {
                     id,
+                    input_limit,
                     outbound: outbound.clone(),
                 },
             }),
@@ -521,6 +551,12 @@ pub(crate) enum AcpIncoming {
 /// Errors produced by the ACP stdio transport.
 #[derive(Debug, Error)]
 pub(crate) enum AcpError {
+    #[cfg(any(test, windows))]
+    #[error("Windows {launcher} command line exceeds {limit} UTF-16 code units")]
+    CommandTooLong {
+        launcher: &'static str,
+        limit: usize,
+    },
     /// Failed to spawn the ACP subprocess.
     #[error("failed to spawn ACP agent `{program}`: {source}")]
     Spawn {
@@ -747,6 +783,7 @@ fn reap(child: &mut Child, _state: &StdMutex<AcpProcessState>) -> std::io::Resul
 
 /// Running ACP agent subprocess and JSON-RPC 2.0 stdio transport.
 pub(crate) struct AcpClient {
+    input_limit: Option<usize>,
     next_id: AtomicI64,
     outbound: mpsc::UnboundedSender<String>,
     pending: SharedPendingResponses,
@@ -770,13 +807,19 @@ impl AcpClient {
         // runs a resolved `.cmd`/`.bat` through `cmd.exe` with its batch-safe quoting.
         // Arguments stay in `Command::args`; never assemble a shell command line here.
         let program = resolve_program_in_env(&spec.program, &spec.env);
-        let mut cmd = Command::new(program.as_deref().unwrap_or(spec.program.as_path()));
+        let executable = program.as_deref().unwrap_or(spec.program.as_path());
+        #[cfg(windows)]
+        check_windows_command(executable, &spec.args)?;
+        let mut cmd = Command::new(executable);
         cmd.args(&spec.args)
             .current_dir(cwd)
             .envs(&spec.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for var in &spec.remove_env {
+            cmd.env_remove(var);
+        }
         crate::arena::restore(&mut cmd);
 
         #[cfg(unix)]
@@ -847,6 +890,7 @@ impl AcpClient {
         let reader_pending = Arc::clone(&pending);
         let launch = zaino_config::SecretMap::from_map(spec.env.clone());
 
+        let input_limit = harness.and_then(Harness::acp_input_limit);
         let reply_outbound = out_tx.clone();
         tokio::spawn(async move {
             let mut lines = lines::Lines::new(BufReader::new(stdout));
@@ -872,7 +916,7 @@ impl AcpClient {
                     tracing::debug!("ignoring non-JSON line from ACP agent");
                     continue;
                 };
-                let Some(frame) = parse_frame(msg, &reply_outbound) else {
+                let Some(frame) = parse_frame(msg, input_limit, &reply_outbound) else {
                     tracing::debug!("ignoring non-object JSON-RPC message from ACP agent");
                     continue;
                 };
@@ -974,6 +1018,9 @@ impl AcpClient {
                                     secrets.as_ref(),
                                     &launch,
                                 );
+                                let message = harness
+                                    .and_then(|harness| harness.auth_error_message(code, &message))
+                                    .map_or(message, str::to_owned);
                                 let limit = harness
                                     .and_then(|harness| {
                                         harness.limit_signal(code, &err_obj["data"])
@@ -1021,6 +1068,7 @@ impl AcpClient {
         Ok((
             Self {
                 next_id: AtomicI64::new(1),
+                input_limit,
                 outbound: out_tx,
                 pending,
                 incoming,
@@ -1088,6 +1136,10 @@ impl AcpClient {
         }))
         .map_err(|err| AcpError::Write(err.to_string()))?;
 
+        if let Err(error) = check_input_line(&payload, self.input_limit) {
+            self.remove_pending(id);
+            return Err(error);
+        }
         if self.outbound.send(payload).is_err() {
             self.remove_pending(id);
             return Err(AcpError::Closed { method });
@@ -1131,6 +1183,7 @@ impl AcpClient {
             "params": params,
         }))
         .map_err(|err| AcpError::Write(err.to_string()))?;
+        check_input_line(&payload, self.input_limit)?;
         self.outbound
             .send(payload)
             .map_err(|_| AcpError::Write("ACP stdin channel closed".to_owned()))
@@ -1166,11 +1219,19 @@ impl AcpClient {
         &self,
         cwd: &Path,
         metadata: &Value,
+        system_prompt: Option<&str>,
+        mcp_servers: &[Value],
         model: Option<&str>,
     ) -> Result<(String, Value), AcpError> {
-        let mut params = json!({"cwd": cwd.display().to_string(), "mcpServers": []});
+        let mut params = json!({"cwd": cwd.display().to_string(), "mcpServers": mcp_servers});
         if !metadata.is_null() {
             params["_meta"] = metadata.clone();
+        }
+        if let Some(text) = system_prompt.filter(|text| !text.is_empty()) {
+            params["systemPrompt"] = json!({
+                "mode": "append",
+                "content": [{ "type": "text", "text": text }]
+            });
         }
         let mut result = self
             .request("session/new", params, Some(ACP_HANDSHAKE_TIMEOUT))
@@ -1237,7 +1298,7 @@ impl AcpClient {
             )));
         }
         let (method, params, update) =
-            kind.request(agent_session_id, stored.to_owned(), config_id.as_deref());
+            kind.request(agent_session_id, stored.to_owned(), config_id.as_deref(), 0);
         let (applied, _) = oneshot::channel();
         let reply = match self
             .request_with_selection(
@@ -1314,7 +1375,7 @@ impl AcpClient {
         }
         // Keep the acknowledgement ordered after earlier startup updates.
         // The Session pump will apply it once the record is published.
-        let (method, params, update) = kind.request(id, model.to_owned(), config_id.as_deref());
+        let (method, params, update) = kind.request(id, model.to_owned(), config_id.as_deref(), 0);
         let (applied, _) = oneshot::channel();
         let mut reply = self
             .request_with_selection(
@@ -1348,14 +1409,22 @@ impl AcpClient {
         agent_session_id: &str,
         cwd: &Path,
         metadata: &Value,
+        system_prompt: Option<&str>,
+        mcp_servers: &[Value],
     ) -> Result<Value, AcpError> {
         let mut params = json!({
             "sessionId": agent_session_id,
             "cwd": cwd.display().to_string(),
-            "mcpServers": []
+            "mcpServers": mcp_servers
         });
         if !metadata.is_null() {
             params["_meta"] = metadata.clone();
+        }
+        if let Some(text) = system_prompt.filter(|text| !text.is_empty()) {
+            params["systemPrompt"] = json!({
+                "mode": "append",
+                "content": [{ "type": "text", "text": text }]
+            });
         }
         self.request("session/load", params, Some(ACP_HANDSHAKE_TIMEOUT))
             .await
@@ -1367,8 +1436,10 @@ impl AcpClient {
         kind: SelectionKind,
         id: String,
         config_id: Option<String>,
+        reported_before: u64,
     ) -> Result<SessionDto, AcpError> {
-        let (method, params, update) = kind.request(agent_session_id, id, config_id.as_deref());
+        let (method, params, update) =
+            kind.request(agent_session_id, id, config_id.as_deref(), reported_before);
         let (applied, committed) = oneshot::channel();
         self.request_with_selection(
             method,
@@ -1540,6 +1611,81 @@ impl Drop for AcpClient {
         if let Err(err) = reap(&mut child, &self.process.state) {
             tracing::debug!(?err, "failed to reap ACP child on drop");
         }
+    }
+}
+
+#[cfg(any(test, windows))]
+fn check_windows_command(program: &Path, args: &[String]) -> Result<(), AcpError> {
+    let batch = program
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+    // Rust wraps a quoted script and its arguments in another pair of quotes.
+    // CreateProcessW includes the terminating NUL, cmd.exe counts the command text.
+    let (launcher, limit, overhead) = if batch {
+        ("cmd.exe", 8191, "cmd.exe /e:ON /v:OFF /d /c ".len() + 4)
+    } else {
+        ("CreateProcessW", 32767, 3)
+    };
+    #[cfg(not(windows))]
+    let mut length = program.to_string_lossy().encode_utf16().count() + overhead;
+    #[cfg(windows)]
+    let mut length = {
+        use std::os::windows::ffi::OsStrExt as _;
+        program.as_os_str().encode_wide().count() + overhead
+    };
+    for arg in args {
+        let quoted = arg.is_empty()
+            || if batch {
+                arg.ends_with('\\')
+                    || arg.chars().any(|c| {
+                        c.is_control()
+                            || (c.is_ascii()
+                                && !c.is_ascii_alphanumeric()
+                                && !r"#$*+-./:?@\_".contains(c))
+                    })
+            } else {
+                arg.contains([' ', '\t'])
+            };
+        length += 1 + arg.encode_utf16().count() + 2 * usize::from(quoted);
+        let mut slashes = 0;
+        for byte in arg.bytes() {
+            if byte == b'\\' {
+                slashes += 1;
+                continue;
+            }
+            if byte == b'"' {
+                length += slashes + 1;
+            } else if batch && byte == b'%' {
+                // Rust inserts a no-op expansion to prevent variable substitution.
+                length += "%%cd:~,".len();
+            }
+            slashes = 0;
+        }
+        if quoted {
+            length += slashes;
+        }
+    }
+    if length > limit {
+        return Err(AcpError::CommandTooLong { launcher, limit });
+    }
+    Ok(())
+}
+
+#[test]
+fn windows_command_boundaries() {
+    // One space and a trailing backslash force quoting and a doubled final slash.
+    for (name, limit, overhead) in [
+        ("x.exe", 32767, 14),
+        ("x.CmD", 8191, 42),
+        ("x.BAT", 8191, 42),
+    ] {
+        let program = Path::new(name);
+        let argument = |size| format!("{} \\", "a".repeat(size));
+        let capacity = limit - overhead;
+        check_windows_command(program, &[argument(capacity)]).expect("exact boundary");
+        let error = check_windows_command(program, &[argument(capacity + 1)])
+            .expect_err("one over the limit");
+        assert!(error.to_string().contains(&limit.to_string()));
     }
 }
 
@@ -1734,6 +1880,35 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn checks_encoded_line_before_sending() -> anyhow::Result<()> {
+        let spec = AcpLaunchSpec {
+            program: "sh".into(),
+            args: vec!["-c".into(), "cat >/dev/null".into()],
+            env: std::collections::BTreeMap::new(),
+            remove_env: Vec::new(),
+        };
+        let (client, _incoming) = AcpClient::spawn(
+            &spec,
+            Path::new("."),
+            None,
+            zaino_harness::Harness::ALL
+                .into_iter()
+                .find(|h| h.acp_input_limit().is_some()),
+        )?;
+        let err = client
+            .request(
+                "session/prompt",
+                serde_json::json!({"text":"\n".repeat(16*1024*1024)}),
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .err()
+            .context("expected refusal")?;
+        assert!(err.to_string().contains("31 MiB"), "{err}");
+        Ok(())
+    }
+
     /// A request after the reader ends must return `Closed` without waiting for a reply.
     #[tokio::test]
     async fn request_after_reader_end_returns_closed() -> anyhow::Result<()> {
@@ -1741,6 +1916,7 @@ mod tests {
             program: "sh".into(),
             args: vec!["-c".to_owned(), "exit 0".to_owned()],
             env: std::collections::BTreeMap::new(),
+            remove_env: Vec::new(),
         };
         let (client, mut incoming) = AcpClient::spawn(&spec, Path::new("."), None, None)?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1859,6 +2035,7 @@ mod tests {
             program: std::path::PathBuf::from("sh"),
             args: vec!["-c".to_owned(), "exec 1>&-; exec sleep 60".to_owned()],
             env: std::collections::BTreeMap::new(),
+            remove_env: Vec::new(),
         };
         let (client, mut incoming) = AcpClient::spawn(&spec, Path::new("."), None, None)?;
         let exited = tokio::time::timeout(Duration::from_secs(5), incoming.recv())

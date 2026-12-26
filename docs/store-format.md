@@ -301,10 +301,22 @@ EXAMPLE_VAR = "${EXAMPLE_VAR}"
 [agy]
 # Optional agy config.json keys
 
+[codex]
+model = "gpt-5.2"
+approval_policy = "on-request"
+
+[opencode]
+model = "provider/model"
+update = "disable"
+
 [machines.vps.claude]
+# Optional Machine-specific overrides
+
+[machines.vps.codex]
 # Optional Machine-specific overrides
 ```
 
-- **Partial ownership and Drift:** on `~/.claude/settings.json`, `generate` writes and drift-checks only `permissions`, `hooks` and keys declared in `settings.toml`; undeclared runtime/UI keys stay untouched. `~/.gemini/config/config.json` stays untouched unless `[agy]` declares keys.
-- **Approval:** each `[claude]` key and Machine override needs local approval for its full value, except a boolean `spinnerTipsEnabled`. This includes plugin settings and unknown keys. Policy and hook files supply the reserved `permissions` and `hooks` sections. Existing approval IDs stay valid. Newly gated values without approval become pending on initialized Machines. See [ADR 0004](adr/0004-approve-native-commands-per-machine.md).
-- **Effective config:** the active policy, active hooks and Project `.claude/settings*.json` (`permissions` and `hooks`) appear in `Effective config` (`At start`, `policy` category).
+- **Harness-keyed tables:** `settings.toml` accepts one top-level table per Harness ID (`claude`, `agy`, `codex`, `opencode`), and the same Harness tables under `[machines.<name>]`. An unknown top-level section or Machine Harness key fails Store validation. `default_policy` is the only non-Harness key. Each Harness table holds native setting keys; `[machines.<name>.<harness>]` merges over the base table key by key. `[claude]` reserves `permissions` and `hooks` at load time and requires `[claude.env]` to map names to strings. `[codex]` accepts arbitrary keys and skips `mcp_servers` and `hooks` with a warning during generation. `[opencode]` accepts arbitrary keys and skips `mcp`, `permissions`, `policies` and `agents` with a warning during generation. Other Harness tables pass values through TOML-to-JSON conversion, which rejects non-finite floats.
+- **Partial ownership and Drift:** on `~/.claude/settings.json`, `generate` writes and drift-checks only `permissions`, `hooks` and keys declared in `settings.toml`; undeclared runtime/UI keys stay untouched. `~/.gemini/config/config.json` stays untouched unless `[agy]` declares keys. On `~/.codex/config.toml` (or `$CODEX_HOME/config.toml` when set), `generate` writes and drift-checks only `mcp_servers` and keys declared in `[codex]`; hooks go to `$CODEX_HOME/hooks.json` so Codex `[hooks.state]` trust entries stay untouched. On `opencode.json` (in `$OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`), `generate` writes and drift-checks only `mcp.servers`, `permissions` and keys declared in `[opencode]`; foreign keys and a sibling `mcp.timeout` stay preserved. When only `opencode.jsonc` exists, generation skips the config with a warning instead of creating a second file; when both files exist, it warns that `opencode.jsonc` can override generated Guards.
+- **Approval:** each `[claude]` key and Machine override needs local approval for its full value, except a boolean `spinnerTipsEnabled`. This includes plugin settings and unknown keys. Policy and hook files supply the reserved `permissions` and `hooks` sections. Each `[codex]` and `[opencode]` key and Machine override also needs its own local approval, including unknown keys, because these native formats can run commands or weaken policy. Existing approval IDs stay valid. Newly gated values without approval become pending on initialized Machines. See [ADR 0004](adr/0004-approve-native-commands-per-machine.md).
+- **Effective config:** the active policy, active hooks and Project `.claude/settings*.json` (`permissions` and `hooks`) appear in `Effective config` (`At start`, `policy` category). A Session's Effective config also lists shared native inputs as "always loaded" and Role parts the Harness cannot load or isolate as "not available for this Harness" (ADR 0003).

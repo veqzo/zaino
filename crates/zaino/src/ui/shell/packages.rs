@@ -1002,6 +1002,30 @@ mod tests {
 
     #[gpui::test]
     #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+    async fn package_skill_token_uses_a_thousands_separator(app: &mut TestAppContext) {
+        let (runtime, _client, shell, mut view) = open_skill_packages(app).await;
+        let view = &mut view;
+        shell.update(view, |shell, cx| {
+            shell.packages.update(cx, |page, cx| {
+                if let Some(card) = page.model.packages.first_mut()
+                    && let Some(skill) = card.skills.first_mut()
+                {
+                    skill.approx_tokens = Some(1234);
+                }
+                cx.notify();
+            });
+        });
+        view.run_until_parked_with_frame();
+        let _ = wait_for_bounds(&runtime, view, "packages-skill-0-0");
+        assert!(
+            view.drawn_bounds("packages-skill-token-0-0-≈ 1,234")
+                .is_some(),
+            "Skill package token lacks a thousands separator"
+        );
+    }
+
+    #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     async fn add_package_dialog_honors_reduce_motion_and_keyboard(app: &mut TestAppContext) {
         let (runtime, client, shell, mut view) = open_skill_packages(app).await;
         let view = &mut view;

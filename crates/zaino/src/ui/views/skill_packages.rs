@@ -350,9 +350,11 @@ fn render_skill_row(
     cx: &mut Context<SkillPackagesPage>,
 ) -> impl gpui::IntoElement {
     let store_path = skill.store_path.clone();
-    let token_label = skill
-        .approx_tokens
-        .map_or_else(|| "≈?".to_owned(), |tokens| format!("≈ {tokens}"));
+    let token_label = skill.approx_tokens.map_or_else(
+        || "≈?".to_owned(),
+        |tokens| format!("≈ {}", crate::model::format_tokens(tokens)),
+    );
+    let token_selector = format!("packages-skill-token-{card_index}-{skill_index}-{token_label}");
     let selector = format!("packages-skill-{card_index}-{skill_index}");
 
     let mut rights = div().flex().items_center().gap(unit(8.0));
@@ -373,6 +375,7 @@ fn render_skill_row(
     }
     rights = rights.child(
         div()
+            .debug_selector(move || token_selector.clone())
             .font_family(fonts.mono.clone())
             .text_size(unit(11.0))
             .text_color(colors::TEXT_3.to_hsla())

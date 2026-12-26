@@ -818,7 +818,9 @@ pub fn import_params(row: &EffectiveConfigRowDto) -> Option<ConfigImportFilePara
 #[must_use]
 pub fn token_label(row: &EffectiveConfigRowDto) -> String {
     match &row.tokens {
-        TokenEstimateDto::Exact { tokens } => format!("≈{tokens}"),
+        TokenEstimateDto::Exact { tokens } => {
+            format!("≈{}", crate::model::format_tokens(*tokens))
+        }
         TokenEstimateDto::Unknown { .. } => "≈?".to_owned(),
     }
 }

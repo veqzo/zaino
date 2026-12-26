@@ -230,3 +230,42 @@ async fn new_session_model_field_text_is_centred_at_both_scales(app: &mut TestAp
         );
     }
 }
+
+#[gpui::test]
+async fn effective_numbers_use_thousands_separators_and_harness_names_fit(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    seed_large_effective(&fixture.client, false);
+    enable_reduce_motion(&mut fixture);
+    fixture.click("nav-agent-config");
+    compute_effective(&mut fixture);
+    fixture.wait("effective-total");
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("effective-total-value-≈1,200")
+            .is_some(),
+        "Effective total lacks a thousands separator"
+    );
+    fixture.wait("effective-row-AT START-0");
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("effective-token-AT START-0-≈1,050")
+            .is_some(),
+        "Effective row tokens lack a thousands separator"
+    );
+    for harness in HarnessKind::ALL {
+        let cell_selector: &'static str = format!("effective-harness-{}", harness.as_str()).leak();
+        let name_selector: &'static str =
+            format!("effective-harness-name-{}", harness.as_str()).leak();
+        let cell = fixture.wait(cell_selector);
+        let name = fixture.wait(name_selector);
+        assert!(
+            name.left() >= cell.left() && cell.right() - name.right() >= px(2.0),
+            "{} name does not fit in its Harness switch cell: name {name:?}, cell {cell:?}",
+            harness.as_str()
+        );
+    }
+}

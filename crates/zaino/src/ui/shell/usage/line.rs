@@ -215,6 +215,14 @@ mod tests {
         }
     }
 
+    const A: HarnessKind = HarnessKind::ALL[0];
+    const B: HarnessKind = HarnessKind::ALL[1];
+    const C: HarnessKind = HarnessKind::ALL[2];
+
+    fn pin(harness: HarnessKind) -> String {
+        harness.as_str().to_owned()
+    }
+
     fn usage(entries: &[(HarnessKind, UsageSnapshot)]) -> UsageGetResult {
         UsageGetResult {
             harnesses: entries
@@ -227,21 +235,21 @@ mod tests {
     #[test]
     fn without_a_saved_choice_the_line_shows_only_harnesses_with_data() {
         let observed = usage(&[
-            (HarnessKind::Claude, snapshot(Some(86.0), Some(41.0))),
-            (HarnessKind::Agy, UsageSnapshot::default()),
-            (HarnessKind::Codex, snapshot(None, Some(28.0))),
+            (A, snapshot(Some(86.0), Some(41.0))),
+            (B, UsageSnapshot::default()),
+            (C, snapshot(None, Some(28.0))),
         ]);
         let entries = line_entries(Some(&observed), None);
         assert_eq!(
             entries,
             vec![
                 UsageLineEntry {
-                    harness: HarnessKind::Claude,
+                    harness: A,
                     five_hour: Some(86.0),
                     weekly: Some(41.0),
                 },
                 UsageLineEntry {
-                    harness: HarnessKind::Codex,
+                    harness: C,
                     five_hour: None,
                     weekly: Some(28.0),
                 },
@@ -254,69 +262,55 @@ mod tests {
 
     #[test]
     fn saved_pins_show_pinned_harnesses_even_without_data_and_empty_is_distinct() {
-        let observed = usage(&[(HarnessKind::Claude, snapshot(Some(86.0), Some(41.0)))]);
-        let pinned = vec!["agy".to_owned(), "claude".to_owned()];
+        let observed = usage(&[(A, snapshot(Some(86.0), Some(41.0)))]);
+        let pinned = vec![pin(B), pin(A)];
         let entries = line_entries(Some(&observed), Some(&pinned));
         assert_eq!(
             entries,
             vec![
                 UsageLineEntry {
-                    harness: HarnessKind::Claude,
+                    harness: A,
                     five_hour: Some(86.0),
                     weekly: Some(41.0),
                 },
                 UsageLineEntry {
-                    harness: HarnessKind::Agy,
+                    harness: B,
                     five_hour: None,
                     weekly: None,
                 },
             ]
         );
         assert_eq!(line_entries(Some(&observed), Some(&[])).len(), 0);
-        let unknown = vec!["claude".to_owned(), "future-harness".to_owned()];
+        let unknown = vec![pin(A), "future".to_owned()];
         assert_eq!(
             line_entries(Some(&observed), Some(&unknown))
                 .iter()
                 .map(|entry| entry.harness)
                 .collect::<Vec<_>>(),
-            vec![HarnessKind::Claude]
+            vec![A]
         );
     }
 
     #[test]
     fn toggling_pins_starts_from_the_shown_harnesses_and_reaches_an_empty_choice() {
         let observed = usage(&[
-            (HarnessKind::Claude, snapshot(Some(86.0), Some(41.0))),
-            (HarnessKind::Codex, snapshot(Some(10.0), Some(20.0))),
+            (A, snapshot(Some(86.0), Some(41.0))),
+            (C, snapshot(Some(10.0), Some(20.0))),
         ]);
         assert_eq!(
-            toggled_pins(Some(&observed), None, HarnessKind::Agy),
-            vec!["claude", "agy", "codex"]
+            toggled_pins(Some(&observed), None, B),
+            vec![pin(A), pin(B), pin(C)]
         );
+        assert_eq!(toggled_pins(Some(&observed), None, A), vec![pin(C)]);
         assert_eq!(
-            toggled_pins(Some(&observed), None, HarnessKind::Claude),
-            vec!["codex"]
-        );
-        assert_eq!(
-            toggled_pins(
-                Some(&observed),
-                Some(&["claude".to_owned(), "future".to_owned()]),
-                HarnessKind::Claude
-            ),
+            toggled_pins(Some(&observed), Some(&[pin(A), "future".to_owned()]), A),
             vec!["future"]
         );
-        assert_eq!(
-            toggled_pins(Some(&observed), Some(&[]), HarnessKind::Agy),
-            vec!["agy"]
-        );
-        assert!(is_pinned(Some(&observed), None, HarnessKind::Claude));
-        assert!(!is_pinned(Some(&observed), None, HarnessKind::Agy));
-        assert!(is_pinned(
-            Some(&observed),
-            Some(&["agy".into()]),
-            HarnessKind::Agy
-        ));
-        assert!(!is_pinned(Some(&observed), Some(&[]), HarnessKind::Claude));
+        assert_eq!(toggled_pins(Some(&observed), Some(&[]), B), vec![pin(B)]);
+        assert!(is_pinned(Some(&observed), None, A));
+        assert!(!is_pinned(Some(&observed), None, B));
+        assert!(is_pinned(Some(&observed), Some(&[pin(B)]), B));
+        assert!(!is_pinned(Some(&observed), Some(&[]), A));
     }
 
     #[test]

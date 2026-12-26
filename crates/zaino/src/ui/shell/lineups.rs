@@ -4,6 +4,8 @@ mod rows;
 #[cfg(all(test, debug_assertions))]
 mod tests;
 
+use rows::{harness_details, orb_roles, role_label, sorted_roles};
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -754,77 +756,4 @@ impl LineupsPage {
             .child(left)
             .when(total != 0, |card| card.child(orb_column))
     }
-}
-
-fn sorted_roles(lineup: &LineupDto) -> Vec<(&str, &LineupAssignmentDto)> {
-    let mut roles: Vec<(&str, &LineupAssignmentDto)> = lineup
-        .roles
-        .iter()
-        .map(|(role, assignment)| (role.as_str(), assignment))
-        .collect();
-    roles.sort_by_key(|(role, _)| (role_order(role), *role));
-    roles
-}
-
-fn role_order(role: &str) -> u8 {
-    match role.to_ascii_lowercase().as_str() {
-        "planner" => 0,
-        "implementer" => 1,
-        "explorer" => 2,
-        "reviewer" => 3,
-        _ => 4,
-    }
-}
-
-fn role_label(role: &str) -> String {
-    let mut label = role.to_owned();
-    if let Some(first) = label.get_mut(..1) {
-        first.make_ascii_uppercase();
-    }
-    label
-}
-
-fn harness_rank(id: &str) -> usize {
-    HarnessKind::ALL
-        .into_iter()
-        .position(|harness| harness.as_str() == id)
-        .unwrap_or(usize::MAX)
-}
-
-fn orb_roles(lineup: &LineupDto) -> Vec<OrbRole> {
-    sorted_roles(lineup)
-        .into_iter()
-        .map(|(role, assignment)| {
-            let (_, color, _, _) = harness_details(&assignment.harness);
-            OrbRole {
-                id: role.to_owned(),
-                color: color.to_hsla(),
-            }
-        })
-        .collect()
-}
-
-fn harness_details(id: &str) -> (String, ColorToken, IconName, ColorToken) {
-    HarnessKind::ALL
-        .into_iter()
-        .find(|harness| harness.as_str() == id)
-        .map_or_else(
-            || {
-                (
-                    id.to_owned(),
-                    colors::IDLE,
-                    harness_icon(id),
-                    colors::TEXT_2,
-                )
-            },
-            |harness| {
-                let look = harness_look(harness);
-                (
-                    harness.display_name().to_owned(),
-                    look.color,
-                    look.icon,
-                    look.icon_color,
-                )
-            },
-        )
 }

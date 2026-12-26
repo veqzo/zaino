@@ -147,12 +147,12 @@ fn pin_change_saves_at_once_without_writing_settings_drafts(app: &mut TestAppCon
             page.model.set_machine("draft-machine");
         });
         page.update(cx, |page, cx| {
-            page.set_usage_pins(vec!["claude".into()], cx);
+            page.set_usage_pins(vec!["alpha".into()], cx);
         });
     });
     wait(app, &|_| {
         ClientSettings::load_from_path(&path)
-            .is_ok_and(|settings| settings.usage_pins == Some(vec!["claude".into()]))
+            .is_ok_and(|settings| settings.usage_pins == Some(vec!["alpha".into()]))
     });
     assert_eq!(client.settings_update_count(), 0);
     app.update(|cx| {
@@ -173,7 +173,7 @@ fn pin_change_saves_at_once_without_writing_settings_drafts(app: &mut TestAppCon
             .is_ok_and(|settings| settings.reduce_motion && settings.usage_pins.is_some())
     });
     let loaded = ClientSettings::load_from_path(&path).unwrap();
-    assert_eq!(loaded.usage_pins, Some(vec!["claude".into()]));
+    assert_eq!(loaded.usage_pins, Some(vec!["alpha".into()]));
     assert!(loaded.reduce_motion);
 }
 

@@ -1078,10 +1078,10 @@ mod tests {
         let loaded = ClientSettings::load_from_path(&path).expect("reload empty choice");
         assert_eq!(loaded.usage_pins, Some(Vec::new()));
 
-        chosen.usage_pins = Some(vec!["claude".into(), "agy".into()]);
+        chosen.usage_pins = Some(vec!["alpha".into(), "beta".into()]);
         chosen.save_to_path(&path).expect("save pins");
         let loaded = ClientSettings::load_from_path(&path).expect("reload pins");
-        assert_eq!(loaded.usage_pins, Some(vec!["claude".into(), "agy".into()]));
+        assert_eq!(loaded.usage_pins, Some(vec!["alpha".into(), "beta".into()]));
 
         std::fs::write(
             &path,
@@ -1100,13 +1100,13 @@ mod tests {
         let path = tmp.path().join("client-settings.json");
         std::fs::write(
             &path,
-            r#"{"usage_pins":["claude","future-harness"],"reduce_motion":true,"editor_preset":"cursor","ui_scale":"110"}"#,
+            r#"{"usage_pins":["alpha","future-harness"],"reduce_motion":true,"editor_preset":"cursor","ui_scale":"110"}"#,
         )
         .expect("write settings");
         let loaded = ClientSettings::load_from_path(&path).expect("load settings");
         assert_eq!(
             loaded.usage_pins,
-            Some(vec!["claude".into(), "future-harness".into()])
+            Some(vec!["alpha".into(), "future-harness".into()])
         );
         assert!(loaded.reduce_motion);
         assert_eq!(loaded.editor_preset, EditorPreset::Cursor);

@@ -189,6 +189,24 @@ fn codex_plan_session_isolates_skills_mcp_secrets_and_matches_on_resume()
         refused_resume,
         Err(zaino_harness::SessionConfigError::Unapproved(_))
     ));
+    let empty_secrets = SecretMap::new();
+    let missing_secret_ctx = GenerationContext {
+        secrets: &empty_secrets,
+        ..ctx
+    };
+    let refused_before_secret = Harness::Codex.plan_session(
+        &zaino_harness::SessionInputs {
+            root: &session_dir,
+            role: Some("reviewer"),
+            generate: Some(&missing_secret_ctx),
+            allow: &|_| false,
+        },
+        &login,
+    );
+    assert!(matches!(
+        refused_before_secret,
+        Err(zaino_harness::SessionConfigError::Unapproved(_))
+    ));
     let no_ctx_plan = Harness::Codex.plan_session(
         &zaino_harness::SessionInputs {
             root: &session_dir,

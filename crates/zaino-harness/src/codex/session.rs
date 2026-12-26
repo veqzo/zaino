@@ -321,7 +321,7 @@ fn build_acp_mcp_servers(
     let Some(ctx) = generate else {
         return Ok(Vec::new());
     };
-    let mut out = Vec::new();
+    let mut approved = Vec::new();
     let mut pending = BTreeSet::new();
 
     for server in &ctx.store.structured.mcp_servers {
@@ -337,12 +337,6 @@ fn build_acp_mcp_servers(
                 ),
             )));
         }
-        let (expanded, _) = crate::mcp::expand_mcp_entry(
-            server,
-            ctx.secrets,
-            ExpansionMode::Substitute,
-            Harness::Codex,
-        )?;
         let template = mcp_approval_template(&server.config);
         let command = PlannedCommand {
             harness: Harness::Codex,
@@ -357,6 +351,23 @@ fn build_acp_mcp_servers(
             ));
             continue;
         }
+        approved.push(server);
+    }
+
+    if !pending.is_empty() {
+        return Err(SessionConfigError::Unapproved(
+            pending.into_iter().collect::<Vec<_>>().join(", "),
+        ));
+    }
+
+    let mut out = Vec::with_capacity(approved.len());
+    for server in approved {
+        let (expanded, _) = crate::mcp::expand_mcp_entry(
+            server,
+            ctx.secrets,
+            ExpansionMode::Substitute,
+            Harness::Codex,
+        )?;
         let fallback = format!("zaino_{}", server.name);
         let name = pick_unique_name(&server.name, &fallback, used_names);
         let payload = match expanded {
@@ -397,11 +408,6 @@ fn build_acp_mcp_servers(
         out.push(AcpMcpServer { name, payload });
     }
 
-    if !pending.is_empty() {
-        return Err(SessionConfigError::Unapproved(
-            pending.into_iter().collect::<Vec<_>>().join(", "),
-        ));
-    }
     Ok(out)
 }
 

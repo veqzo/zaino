@@ -17,8 +17,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zaino_harness::{
     AccountReader, AppServerUsageReader, CommandUsageReader, Harness, HttpUsageReader, LimitSignal,
-    LoginError, LoginInputs, LoginMode, UnsupportedReason, UsageErrorKind, UsageSource,
-    UsageWindow,
+    LoginError, LoginInputs, UnsupportedReason, UsageErrorKind, UsageSource, UsageWindow,
 };
 use zaino_protocol::{
     HarnessKind, JsonRpcError, JsonRpcNotification, NOTIFY_USAGE_CHANGED, UsageGetResult,
@@ -209,6 +208,21 @@ impl PollState {
 
     fn next_read(&self) -> Option<Instant> {
         self.next_read
+    }
+
+    fn effective_deadline(&self) -> Option<Instant> {
+        self.next_read
+            .into_iter()
+            .chain(self.rate_limited_until)
+            .max()
+    }
+
+    fn sync_login(&mut self, login_digest: [u8; 32]) {
+        if let Some((digest, _)) = self.refused
+            && digest != login_digest
+        {
+            self.refused = None;
+        }
     }
 }
 
@@ -581,7 +595,6 @@ impl UsageManager {
         let mut state = PollState::new(config.poll_interval, reader.refusal_limit);
         let mut restart_backoff = Backoff::default();
         let mut restart_attempt: u64 = 0;
-        let login_digest = [0_u8; 32];
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => break,
@@ -591,6 +604,8 @@ impl UsageManager {
                 let _ = wake.borrow_and_update();
                 state.on_manual_refresh();
             }
+            let login_digest = login_file_digest(reader, self.paths.home_dir());
+            state.sync_login(login_digest);
             // Do not spawn while stopped by consecutive refusals.
             if state
                 .refused
@@ -605,6 +620,7 @@ impl UsageManager {
                         }
                         continue;
                     }
+                    () = tokio::time::sleep(config.poll_interval) => continue,
                 }
             }
             let Some(mut child) =
@@ -645,7 +661,10 @@ impl UsageManager {
                 AppServerExit::NoDemand | AppServerExit::RefusedStop => {
                     restart_backoff.reset(restart_attempt.wrapping_add(1));
                 }
-                AppServerExit::Exited => {
+                AppServerExit::Exited { had_success } => {
+                    if had_success {
+                        restart_backoff.reset(restart_attempt.wrapping_add(1));
+                    }
                     restart_attempt = restart_attempt.wrapping_add(1);
                     let revision = self.revision(harness).await;
                     self.publish_failure(harness, revision).await;
@@ -687,7 +706,7 @@ impl UsageManager {
         shutdown: &CancellationToken,
     ) -> AppServerExit {
         let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            return AppServerExit::Exited;
+            return AppServerExit::Exited { had_success: false };
         };
         let mut buffer = Vec::new();
         let handshake = tokio::select! {
@@ -720,19 +739,27 @@ impl UsageManager {
                 {
                     AppServerExit::RefusedStop
                 } else {
-                    AppServerExit::Exited
+                    AppServerExit::Exited { had_success: false }
                 };
             }
-            Ok(Fetch::RateLimited(_) | Fetch::Failed) | Err(_) => return AppServerExit::Exited,
+            Ok(Fetch::RateLimited(_) | Fetch::Failed) | Err(_) => {
+                return AppServerExit::Exited { had_success: false };
+            }
         }
 
         let mut next_id: i64 = 2;
         let mut in_flight: Option<(i64, u64, Instant)> = None;
         let mut last_full: Option<serde_json::Value> = None;
         let mut chunk = [0_u8; 4096];
+        let mut had_success = false;
 
-        // Trigger the initial read immediately after handshake.
-        if let PollAction::StartPass(pass) = state.on_token(Some(login_digest), Instant::now()) {
+        // Respect any remaining next_read or rate-limit pause after restart or reconnect.
+        let waiting = state
+            .effective_deadline()
+            .is_some_and(|at| Instant::now() < at);
+        if !waiting
+            && let PollAction::StartPass(pass) = state.on_token(Some(login_digest), Instant::now())
+        {
             let id = next_id;
             next_id += 1;
             if write_json_line(
@@ -747,7 +774,7 @@ impl UsageManager {
             .await
             .is_err()
             {
-                return AppServerExit::Exited;
+                return AppServerExit::Exited { had_success };
             }
             in_flight = Some((id, pass, Instant::now() + config.read_timeout));
         }
@@ -755,7 +782,7 @@ impl UsageManager {
         loop {
             let request_deadline = in_flight.map(|(_, _, deadline)| deadline);
             let poll_deadline = if in_flight.is_none() {
-                state.next_read()
+                state.effective_deadline()
             } else {
                 None
             };
@@ -783,7 +810,7 @@ impl UsageManager {
                             .await
                             .is_err()
                             {
-                                return AppServerExit::Exited;
+                                return AppServerExit::Exited { had_success };
                             }
                             in_flight = Some((id, pass, Instant::now() + config.read_timeout));
                         }
@@ -813,7 +840,7 @@ impl UsageManager {
                             .await
                             .is_err()
                             {
-                                return AppServerExit::Exited;
+                                return AppServerExit::Exited { had_success };
                             }
                             in_flight = Some((id, pass, Instant::now() + config.read_timeout));
                         }
@@ -824,19 +851,19 @@ impl UsageManager {
                 }
                 read = stdout.read(&mut chunk) => {
                     let Ok(read) = read else {
-                        return AppServerExit::Exited;
+                        return AppServerExit::Exited { had_success };
                     };
                     if read == 0 {
-                        return AppServerExit::Exited;
+                        return AppServerExit::Exited { had_success };
                     }
                     buffer.extend_from_slice(&chunk[..read]);
                     while let Some(newline) = buffer.iter().position(|&byte| byte == b'\n') {
                         let line: Vec<u8> = buffer.drain(..=newline).collect();
                         if line.len() > MAX_REPLY_BYTES {
-                            return AppServerExit::Exited;
+                            return AppServerExit::Exited { had_success };
                         }
                         let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) else {
-                            return AppServerExit::Exited;
+                            return AppServerExit::Exited { had_success };
                         };
                         if let Some((req_id, pass, _)) = in_flight
                             && value["id"].as_i64() == Some(req_id)
@@ -854,6 +881,7 @@ impl UsageManager {
                                     return AppServerExit::RefusedStop;
                                 }
                             } else {
+                                had_success = true;
                                 let result = value["result"].clone();
                                 last_full = Some(result.clone());
                                 let windows = (reader.parse)(&result);
@@ -872,7 +900,7 @@ impl UsageManager {
                         }
                     }
                     if buffer.len() > MAX_REPLY_BYTES {
-                        return AppServerExit::Exited;
+                        return AppServerExit::Exited { had_success };
                     }
                 }
             }
@@ -1276,7 +1304,7 @@ fn resolve_machine_usage_source(
         home,
         root: home,
         secrets,
-        mode: LoginMode::Private,
+        mode: harness.default_login_mode(),
     };
     match harness.resolve_login(&inputs) {
         Ok(login) => Some(harness.usage_source(&login)),
@@ -1326,7 +1354,44 @@ enum AppServerExit {
     Shutdown,
     NoDemand,
     RefusedStop,
-    Exited,
+    Exited { had_success: bool },
+}
+
+/// Computes a digest from login file metadata (identity and change time) without reading contents.
+fn login_file_digest(reader: &AppServerUsageReader, home: &Path) -> [u8; 32] {
+    let Some(path) = (reader.login_path)(home) else {
+        return [0_u8; 32];
+    };
+    let mut hasher = Sha256::new();
+    match std::fs::metadata(&path) {
+        Ok(meta) => {
+            hasher.update(b"present");
+            hasher.update(meta.len().to_le_bytes());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                hasher.update(meta.dev().to_le_bytes());
+                hasher.update(meta.ino().to_le_bytes());
+                hasher.update(meta.mtime().to_le_bytes());
+                hasher.update(meta.mtime_nsec().to_le_bytes());
+                hasher.update(meta.ctime().to_le_bytes());
+                hasher.update(meta.ctime_nsec().to_le_bytes());
+            }
+            #[cfg(not(unix))]
+            {
+                if let Ok(modified) = meta.modified()
+                    && let Ok(duration) = modified.duration_since(UNIX_EPOCH)
+                {
+                    hasher.update(duration.as_secs().to_le_bytes());
+                    hasher.update(duration.subsec_nanos().to_le_bytes());
+                }
+            }
+        }
+        Err(_) => {
+            hasher.update(b"absent");
+        }
+    }
+    hasher.finalize().into()
 }
 
 fn spawn_app_server(

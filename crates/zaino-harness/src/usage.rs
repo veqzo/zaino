@@ -84,6 +84,10 @@ pub struct AppServerUsageReader {
     pub parse: fn(&serde_json::Value) -> Vec<UsageWindow>,
     /// Classifies a JSON-RPC `error` object returned for a read or handshake request.
     pub classify_error: fn(&serde_json::Value) -> UsageErrorKind,
+    /// Returns the native login file path whose metadata identifies login changes.
+    ///
+    /// Callers must only inspect file metadata (identity and timestamps), never read contents.
+    pub login_path: fn(&std::path::Path) -> Option<std::path::PathBuf>,
     /// Consecutive refusals for one login that stop automatic reads.
     pub refusal_limit: u32,
 }

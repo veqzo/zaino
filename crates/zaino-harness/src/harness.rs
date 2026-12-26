@@ -156,6 +156,11 @@ impl Harness {
         (self.adapter().usage_source)(login)
     }
 
+    /// Returns the default Machine login mode for sessionless Usage resolution.
+    pub const fn default_login_mode(self) -> crate::LoginMode {
+        self.adapter().default_login_mode
+    }
+
     /// Declares secret environment variable names owned by this Harness.
     pub const fn secret_env_vars(self) -> &'static [&'static str] {
         self.adapter().secret_env_vars
@@ -355,6 +360,7 @@ pub(crate) struct Adapter {
     pub(crate) carry_over_hooks: Option<crate::json_merge::CarryOverHooks>,
     pub(crate) usage_source: fn(&crate::ResolvedLogin<'_>) -> crate::UsageSource,
     pub(crate) usage_program: Option<&'static str>,
+    pub(crate) default_login_mode: crate::LoginMode,
     pub(crate) secret_env_vars: &'static [&'static str],
     pub(crate) account_reader: Option<crate::AccountReader>,
     pub(crate) limit_signal: crate::usage::ParseLimitSignal,

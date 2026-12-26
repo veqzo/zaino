@@ -130,6 +130,9 @@ pub enum StructuredStoreError {
     /// `settings.toml` set `default_policy` to an empty string.
     #[error("`default_policy` in `settings.toml` cannot be empty")]
     EmptyDefaultPolicy,
+    /// Settings table names must match a registered Harness.
+    #[error("unknown settings section `{0}`")]
+    UnknownSettingsSection(String),
     /// `settings.toml` declared a key owned by `policies/` or `hooks/`.
     #[error(
         "`{section}.{key}` cannot be declared in `settings.toml` because Zaino owns `{key}` via policies/hooks"
@@ -184,9 +187,9 @@ pub enum StructuredStoreError {
 }
 
 /// Loads both Markdown and structured TOML entries from `root`.
-pub fn load_store(root: &StoreRoot) -> Result<StoreSnapshot, StoreLoadError> {
+pub fn load_store(root: &StoreRoot, harness_ids: &[&str]) -> Result<StoreSnapshot, StoreLoadError> {
     let markdown = load_markdown_store(root)?;
-    let structured = load_structured_store(root)?;
+    let structured = load_structured_store(root, harness_ids)?;
     Ok(StoreSnapshot {
         markdown,
         structured,
@@ -199,6 +202,7 @@ pub fn load_store(root: &StoreRoot) -> Result<StoreSnapshot, StoreLoadError> {
 pub fn load_command_file(
     root: &StoreRoot,
     store_path: &str,
+    harness_ids: &[&str],
 ) -> Result<StructuredStore, StoreLoadError> {
     let root_path = root.as_path();
     let mut store = StructuredStore::default();
@@ -221,7 +225,7 @@ pub fn load_command_file(
             )?];
         }
         None if store_path == "settings.toml" => {
-            store.settings = load_settings_file(&root_path.join(store_path))?;
+            store.settings = load_settings_file(&root_path.join(store_path), harness_ids)?;
         }
         _ => {}
     }
@@ -270,7 +274,10 @@ pub fn load_lineups(root: &StoreRoot) -> Result<Vec<LineupEntry>, StoreLoadError
 }
 
 /// Loads and validates `mcp/*.toml`, `policies/*.toml`, `hooks/*.toml`, `hooks/scripts/`, and `settings.toml`.
-pub fn load_structured_store(root: &StoreRoot) -> Result<StructuredStore, StoreLoadError> {
+pub fn load_structured_store(
+    root: &StoreRoot,
+    harness_ids: &[&str],
+) -> Result<StructuredStore, StoreLoadError> {
     let root_path = root.as_path();
     ensure_store_root_exists(root_path)?;
 
@@ -280,7 +287,7 @@ pub fn load_structured_store(root: &StoreRoot) -> Result<StructuredStore, StoreL
     let policies = load_toml_dir(root_path, "policies", policies::parse_policy_entry)?;
     let hooks = load_toml_dir(root_path, "hooks", hooks::parse_hook_entry)?;
     let hook_scripts = load_hook_scripts(&root_path.join("hooks").join("scripts"))?;
-    let settings = load_settings_file(&root_path.join("settings.toml"))?;
+    let settings = load_settings_file(&root_path.join("settings.toml"), harness_ids)?;
 
     Ok(StructuredStore {
         mcp_servers,
@@ -379,7 +386,10 @@ fn collect_script_paths(
     Ok(())
 }
 
-fn load_settings_file(path: &Path) -> Result<Option<StoreSettings>, StoreLoadError> {
+fn load_settings_file(
+    path: &Path,
+    harness_ids: &[&str],
+) -> Result<Option<StoreSettings>, StoreLoadError> {
     if optional_metadata_no_symlink(path)?.is_none() {
         return Ok(None);
     }
@@ -389,7 +399,7 @@ fn load_settings_file(path: &Path) -> Result<Option<StoreSettings>, StoreLoadErr
         source,
     })?;
 
-    settings::parse_settings_toml(&raw)
+    settings::parse_settings_toml(&raw, harness_ids)
         .map(Some)
         .map_err(|source| StoreLoadError::Structured {
             store_path: "settings.toml".to_owned(),

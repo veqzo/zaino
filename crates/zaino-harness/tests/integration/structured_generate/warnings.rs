@@ -2,7 +2,8 @@ use std::fs;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zaino_config::{MachineName, SecretMap, StoreRoot, init_store, load_store};
+use zaino_config::{MachineName, SecretMap, StoreRoot, init_store};
+use zaino_harness::load_store;
 use zaino_harness::{
     GenerationContext, GenerationWarning, Harness, TargetPlatform, plan_generation,
 };

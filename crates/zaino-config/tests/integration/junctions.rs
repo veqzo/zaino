@@ -96,7 +96,7 @@ fn junction_loop_in_hook_scripts_is_rejected() {
     let link = scripts.join("loop");
     create_junction(&scripts, &link).expect("create junction");
 
-    let err = load_structured_store(&root).expect_err("hook scripts junction loop must fail");
+    let err = load_structured_store(&root, &[]).expect_err("hook scripts junction loop must fail");
     assert!(matches!(
         err,
         StoreLoadError::SymlinkNotAllowed { ref path } if path == &link

@@ -215,7 +215,7 @@ fn mcp_args_secret_flags_and_equals_forms_are_detected_and_sanitized() -> Result
     assert_eq!(report.replaced_secrets.len(), 2);
 
     let store =
-        zaino_config::load_store(&StoreRoot::new(paths.store_root().as_path().to_path_buf()))?;
+        zaino_harness::load_store(&StoreRoot::new(paths.store_root().as_path().to_path_buf()))?;
     let mcp = store
         .structured
         .mcp_servers
@@ -281,7 +281,7 @@ fn hook_commands_and_json_numbers_with_secret_hints_are_prompted() -> Result<(),
     );
 
     let store =
-        zaino_config::load_store(&StoreRoot::new(paths.store_root().as_path().to_path_buf()))?;
+        zaino_harness::load_store(&StoreRoot::new(paths.store_root().as_path().to_path_buf()))?;
     assert_eq!(store.structured.hooks.len(), 5);
     assert!(store.structured.hooks.iter().any(
         |h| matches!(&h.command, zaino_config::HookCommand::Inline(c) if c.contains("${SAFE_VAR}"))

@@ -30,7 +30,7 @@ fn lineup_suggestions_round_trip_without_rewriting_sources() {
         )
         .unwrap();
     }
-    assert_eq!(load_structured_store(&copy).unwrap().lineups, entries);
+    assert_eq!(load_structured_store(&copy, &[]).unwrap().lineups, entries);
     assert_eq!(fs::read(path).unwrap(), original.as_bytes());
 }
 
@@ -45,7 +45,7 @@ fn invalid_fallback_identifies_both_lineups_and_preserves_input() {
         fs::write(&path, &raw).unwrap();
         for error in [
             load_lineups(&root).unwrap_err(),
-            load_store(&root).unwrap_err(),
+            load_store(&root, &[]).unwrap_err(),
         ] {
             let message = error.to_string();
             assert!(
@@ -107,7 +107,7 @@ harness = "agy"
     )
     .expect("write lineup");
 
-    let store = load_structured_store(&root).expect("load structured store");
+    let store = load_structured_store(&root, &[]).expect("load structured store");
     assert_eq!(store.roles.len(), 2);
 
     let imp = store.resolve_role("implementer").expect("implementer role");
@@ -224,7 +224,7 @@ exclude_mcp = ["blocked-mcp"]
     )
     .expect("write blocked mcp");
 
-    let snapshot = load_store(&root).expect("load store");
+    let snapshot = load_store(&root, &[]).expect("load store");
     let role = snapshot
         .structured
         .resolve_role("reviewer")
@@ -271,7 +271,7 @@ fn rejects_invalid_role_and_lineup_fields() {
     )
     .expect("write bad role");
 
-    let err = load_structured_store(&root).expect_err("empty policy should fail");
+    let err = load_structured_store(&root, &[]).expect_err("empty policy should fail");
     assert!(matches!(
         err,
         StoreLoadError::Structured {
@@ -287,7 +287,7 @@ fn rejects_invalid_role_and_lineup_fields() {
     )
     .expect("write bad lineup");
 
-    let err = load_structured_store(&root).expect_err("empty harness should fail");
+    let err = load_structured_store(&root, &[]).expect_err("empty harness should fail");
     assert!(matches!(
         err,
         StoreLoadError::Structured {

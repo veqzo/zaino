@@ -6,7 +6,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use zaino_config::{MachineName, RemoteUrlError, StoreLoadError, load_store, validate_remote_url};
+use zaino_config::{MachineName, RemoteUrlError, StoreLoadError, validate_remote_url};
+use zaino_harness::load_store;
 use zaino_protocol::{SyncRunResult, SyncStatusResult};
 
 use crate::generate::{GenerateError, GenerateOptions, GenerateReport, run_generate_with_options};

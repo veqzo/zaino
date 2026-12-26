@@ -11,6 +11,30 @@ use zaino_config::{
 };
 
 #[test]
+fn settings_accept_only_registered_harnesses_at_both_levels() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let root = StoreRoot::new(tmp.path().join(".zaino"));
+    init_store(&root).expect("init store");
+    let path = root.as_path().join("settings.toml");
+    for section in ["cluade", "machines.work.cluade"] {
+        fs::write(&path, format!("[{section}]\nmodel = 'test'\n")).expect("write typo");
+        let err = load_structured_store(&root, &["sample"]).expect_err("unknown Harness");
+        assert!(err.to_string().contains("cluade"), "{err}");
+    }
+    fs::write(
+        &path,
+        "[sample]\nmodel = 'base'\n[machines.work.sample]\nmodel = 'custom'\n",
+    )
+    .expect("write settings");
+    let settings = load_structured_store(&root, &["sample"])
+        .expect("registered Harness")
+        .settings
+        .expect("settings");
+    let resolved = settings.resolve_for_machine(&MachineName::new("work").expect("Machine"));
+    assert_eq!(resolved.harnesses["sample"]["model"], "custom");
+}
+
+#[test]
 fn loads_mcp_policies_hooks_scripts_and_settings_with_machine_overrides() {
     let tmp = TempDir::new().expect("temp dir");
     let root = StoreRoot::new(tmp.path().join(".zaino"));
@@ -139,7 +163,7 @@ flip = true
     )
     .expect("write settings.toml");
 
-    let snapshot = load_store(&root).expect("load full store");
+    let snapshot = load_store(&root, &["claude", "agy"]).expect("load full store");
     let structured = snapshot.structured;
 
     assert_eq!(structured.mcp_servers.len(), 3);
@@ -209,11 +233,11 @@ flip = true
     let ws_resolved = settings.resolve_for_machine(&ws);
     assert_eq!(ws_resolved.default_policy.as_deref(), Some("standard-dev"));
     assert_eq!(
-        ws_resolved.settings_with_guards.get("model"),
+        ws_resolved.harnesses["claude"].get("model"),
         Some(&json!("sonnet"))
     );
     assert_eq!(
-        ws_resolved.settings_with_guards.get("env"),
+        ws_resolved.harnesses["claude"].get("env"),
         Some(&json!({
             "BASE_ENV": "base",
             "OVERRIDE_ENV": "from-base"
@@ -227,11 +251,11 @@ flip = true
         Some("readonly-audit")
     );
     assert_eq!(
-        vps_resolved.settings_with_guards.get("model"),
+        vps_resolved.harnesses["claude"].get("model"),
         Some(&json!("opus"))
     );
     assert_eq!(
-        vps_resolved.settings_with_guards.get("env"),
+        vps_resolved.harnesses["claude"].get("env"),
         Some(&json!({
             "BASE_ENV": "base",
             "OVERRIDE_ENV": "from-vps",
@@ -239,7 +263,7 @@ flip = true
         }))
     );
     assert_eq!(
-        vps_resolved.standalone_settings.get("nested"),
+        vps_resolved.harnesses["agy"].get("nested"),
         Some(&json!({
             "keep": true,
             "flip": true
@@ -258,7 +282,7 @@ fn rejects_invalid_mcp_hooks_and_reserved_settings_keys() {
         "command = \"npx\"\nurl = \"https://example.com\"\n",
     )
     .expect("write bad mcp");
-    let mcp_err = load_structured_store(&root).expect_err("ambiguous mcp must fail");
+    let mcp_err = load_structured_store(&root, &[]).expect_err("ambiguous mcp must fail");
     assert!(matches!(
         mcp_err,
         StoreLoadError::Structured {
@@ -273,7 +297,7 @@ fn rejects_invalid_mcp_hooks_and_reserved_settings_keys() {
         "event = \"PreToolUse\"\ntool = \"shell\"\nmatcher = \"Bash\"\ncommand = \"echo hi\"\n",
     )
     .expect("write bad hook");
-    let hook_err = load_structured_store(&root).expect_err("conflicting matcher must fail");
+    let hook_err = load_structured_store(&root, &[]).expect_err("conflicting matcher must fail");
     assert!(matches!(
         hook_err,
         StoreLoadError::Structured {
@@ -288,7 +312,7 @@ fn rejects_invalid_mcp_hooks_and_reserved_settings_keys() {
         "event = \"SessionStart\"\n[command]\nscript = \"../escape.sh\"\n",
     )
     .expect("write traversal hook");
-    let path_err = load_structured_store(&root).expect_err("traversal script path must fail");
+    let path_err = load_structured_store(&root, &[]).expect_err("traversal script path must fail");
     assert!(matches!(
         path_err,
         StoreLoadError::Structured {
@@ -303,7 +327,8 @@ fn rejects_invalid_mcp_hooks_and_reserved_settings_keys() {
         "[claude]\npermissions = { defaultMode = \"auto\" }\n",
     )
     .expect("write reserved claude key");
-    let settings_err = load_structured_store(&root).expect_err("reserved claude key must fail");
+    let settings_err =
+        load_structured_store(&root, &["claude"]).expect_err("reserved claude key must fail");
     assert!(matches!(
         settings_err,
         StoreLoadError::Structured {
@@ -374,7 +399,7 @@ fn rejects_symlinks_in_structured_store_and_hook_scripts() {
     if !try_symlink_file(&outside, &script_link).expect("create script symlink") {
         return;
     }
-    let err1 = load_structured_store(&root1).expect_err("script symlink must fail");
+    let err1 = load_structured_store(&root1, &[]).expect_err("script symlink must fail");
     assert!(matches!(
         err1,
         StoreLoadError::SymlinkNotAllowed { ref path } if path == &script_link
@@ -387,7 +412,7 @@ fn rejects_symlinks_in_structured_store_and_hook_scripts() {
     if !try_symlink_dir(Path::new(".."), &loop_link).expect("create script loop symlink") {
         return;
     }
-    let err2 = load_structured_store(&root2).expect_err("script dir loop must fail");
+    let err2 = load_structured_store(&root2, &[]).expect_err("script dir loop must fail");
     assert!(matches!(
         err2,
         StoreLoadError::SymlinkNotAllowed { ref path } if path == &loop_link
@@ -400,7 +425,7 @@ fn rejects_symlinks_in_structured_store_and_hook_scripts() {
     if !try_symlink_file(&outside, &mcp_link).expect("create mcp symlink") {
         return;
     }
-    let err3 = load_structured_store(&root3).expect_err("mcp symlink must fail");
+    let err3 = load_structured_store(&root3, &[]).expect_err("mcp symlink must fail");
     assert!(matches!(
         err3,
         StoreLoadError::SymlinkNotAllowed { ref path } if path == &mcp_link
@@ -413,7 +438,7 @@ fn rejects_symlinks_in_structured_store_and_hook_scripts() {
     if !try_symlink_file(&outside, &settings_link).expect("create settings symlink") {
         return;
     }
-    let err4 = load_structured_store(&root4).expect_err("settings.toml symlink must fail");
+    let err4 = load_structured_store(&root4, &[]).expect_err("settings.toml symlink must fail");
     assert!(matches!(
         err4,
         StoreLoadError::SymlinkNotAllowed { ref path } if path == &settings_link

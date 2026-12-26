@@ -44,3 +44,10 @@ pub use plan::{
     plan_harness_generation, plan_harness_generation_with_command_filter, visible_approval_spaces,
 };
 pub use zaino_config::FilePermissions;
+
+/// Loads the Store with all registered Harness settings enabled.
+pub fn load_store(
+    root: &zaino_config::StoreRoot,
+) -> Result<zaino_config::StoreSnapshot, zaino_config::StoreLoadError> {
+    zaino_config::load_store(root, &Harness::ALL.map(Harness::as_str))
+}

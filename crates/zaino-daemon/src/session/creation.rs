@@ -27,28 +27,10 @@ impl SessionManager {
         self.create_with_parent(params, None, None, &signals).await
     }
 
-    pub(crate) async fn create_with_parent(
-        self: &Arc<Self>,
-        mut params: SessionCreateParams,
-        parent_id: Option<String>,
-        slot: Option<ChildSlotGuard>,
-        signals: &StartSignals,
-    ) -> Result<SessionDto, SessionError> {
-        let stop = &signals.stop;
-        tokio::select! {
-            () = stop.cancelled() => return Err(SessionError::StartCancelled),
-            loaded = self.wait_loaded() => loaded?,
-        }
-        let workspace = self.workspaces.get(&params.workspace_id)?;
-        self.require_folder(&workspace.id).await?;
-        let remote = self.workspaces.github_remote(&workspace.id)?;
-        let binding = workspace.branch.as_deref().and_then(|branch| {
-            progress::ticket_binding(
-                branch,
-                remote.as_ref().map(|r| r.repository.as_str()),
-                zaino_protocol::BindingSource::Branch,
-            )
-        });
+    async fn select_lineup(
+        &self,
+        params: &mut SessionCreateParams,
+    ) -> Result<Option<String>, SessionError> {
         let paths = self.paths.clone();
         let requested_role = params.role.clone();
         let env_role = self.env_role.clone();
@@ -64,6 +46,75 @@ impl SessionManager {
             params.role = Some(selection.role);
             selection.id
         });
+        Ok(lineup_id)
+    }
+    async fn start_session(
+        agent: &StartedAgent,
+        launch: &super::PreparedLaunch,
+        cwd: &std::path::Path,
+        model: Option<&str>,
+        signals: &StartSignals,
+    ) -> Result<(bool, String, serde_json::Value, bool), SessionError> {
+        let acp = &agent.acp;
+        let stop = &signals.stop;
+        let handshake = async {
+            let supports_load_session = acp.initialize().await?;
+            let (agent_session_id, advertised) = acp
+                .new_session(
+                    cwd,
+                    &launch.metadata,
+                    launch.system_prompt.as_deref(),
+                    &launch.mcp_servers,
+                    model,
+                )
+                .await?;
+            let missing = discovery::missing(agent.discovery.as_ref()).await;
+            Ok::<_, AcpError>((supports_load_session, agent_session_id, advertised, missing))
+        };
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => Err(SessionError::StartCancelled),
+            result = handshake => result.map_err(SessionError::from),
+        }
+    }
+    fn emit_created(&self, record: &mut SessionRecord) {
+        record_and_emit(
+            record,
+            &self.notifications,
+            SessionEventKind::StateChanged {
+                state: SessionStateKind::Idle,
+                reason: Some("created".to_owned()),
+                error: None,
+            },
+        );
+        if let Some(progress) = record.dto.progress.clone() {
+            record_and_emit(
+                record,
+                &self.notifications,
+                SessionEventKind::ProgressChanged { progress },
+            );
+        }
+    }
+    pub(crate) async fn create_with_parent(
+        self: &Arc<Self>,
+        mut params: SessionCreateParams,
+        parent_id: Option<String>,
+        slot: Option<ChildSlotGuard>,
+        signals: &StartSignals,
+    ) -> Result<SessionDto, SessionError> {
+        let stop = &signals.stop;
+        tokio::select! {
+            () = stop.cancelled() => return Err(SessionError::StartCancelled),
+            loaded = self.wait_loaded() => loaded?,
+        }
+        let workspace = self.workspaces.get(&params.workspace_id)?;
+        self.require_folder(&workspace.id).await?;
+        let remote = self.workspaces.github_remote(&workspace.id)?;
+        let binding = branch_binding(
+            workspace.branch.as_deref(),
+            remote.as_ref().map(|r| r.repository.as_str()),
+        );
+        let lineup_id = self.select_lineup(&mut params).await?;
         let adapter = self.harnesses.resolve(&params.harness).ok_or_else(|| {
             SessionError::UnknownHarness {
                 harness: params.harness.clone(),
@@ -83,25 +134,8 @@ impl SessionManager {
         let agent = StartedAgent::start(&mut launch, &cwd, harness, &self.discovery).await?;
         let acp = Arc::clone(&agent.acp);
 
-        let handshake = async {
-            let supports_load_session = acp.initialize().await?;
-            let (agent_session_id, advertised) = acp
-                .new_session(
-                    &cwd,
-                    &launch.metadata,
-                    launch.system_prompt.as_deref(),
-                    &launch.mcp_servers,
-                    params.model.as_deref(),
-                )
-                .await?;
-            let missing = discovery::missing(agent.discovery.as_ref()).await;
-            Ok::<_, AcpError>((supports_load_session, agent_session_id, advertised, missing))
-        };
-        let started = tokio::select! {
-            biased;
-            () = stop.cancelled() => Err(SessionError::StartCancelled),
-            result = handshake => result.map_err(SessionError::from),
-        };
+        let started =
+            Self::start_session(&agent, &launch, &cwd, params.model.as_deref(), signals).await;
         let (supports_load_session, agent_session_id, advertised, missing) = match started {
             Ok(started) => started,
             Err(err) => {
@@ -176,39 +210,18 @@ impl SessionManager {
             agent.abort().await;
             return Err(SessionError::StartCancelled);
         }
-        if let Some(pid) = record.parent_id.as_ref() {
-            let parent_live = if let Some(parent_entry) = sessions.get(pid) {
-                let parent_record = parent_entry.record.lock().await;
-                !parent_record.dto.archived && !parent_record.archiving
-            } else {
-                false
-            };
-            if !parent_live {
-                drop(sessions);
-                drop(tree);
-                agent.abort().await;
-                return Err(SessionError::Archived { id: pid.clone() });
-            }
+        if let Some(pid) = record.parent_id.as_ref()
+            && !parent_is_live(&sessions, pid).await
+        {
+            drop(sessions);
+            drop(tree);
+            agent.abort().await;
+            return Err(SessionError::Archived { id: pid.clone() });
         }
         record.relay = agent.relay;
         let in_rx = agent.in_rx;
         signals.publishing.cancel();
-        record_and_emit(
-            &mut record,
-            &self.notifications,
-            SessionEventKind::StateChanged {
-                state: SessionStateKind::Idle,
-                reason: Some("created".to_owned()),
-                error: None,
-            },
-        );
-        if let Some(progress) = record.dto.progress.clone() {
-            record_and_emit(
-                &mut record,
-                &self.notifications,
-                SessionEventKind::ProgressChanged { progress },
-            );
-        }
+        self.emit_created(&mut record);
         if missing {
             warn_missing_tools(&mut record, &self.notifications);
         }
@@ -237,4 +250,24 @@ impl SessionManager {
         launch.keep_config();
         Ok(final_dto)
     }
+}
+
+fn branch_binding(
+    branch: Option<&str>,
+    repository: Option<&str>,
+) -> Option<zaino_protocol::TicketBinding> {
+    branch.and_then(|branch| {
+        progress::ticket_binding(branch, repository, zaino_protocol::BindingSource::Branch)
+    })
+}
+
+async fn parent_is_live(
+    sessions: &std::collections::BTreeMap<String, Arc<SessionEntry>>,
+    parent_id: &str,
+) -> bool {
+    let Some(parent_entry) = sessions.get(parent_id) else {
+        return false;
+    };
+    let parent_record = parent_entry.record.lock().await;
+    !parent_record.dto.archived && !parent_record.archiving
 }

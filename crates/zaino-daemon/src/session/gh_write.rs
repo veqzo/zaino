@@ -451,22 +451,33 @@ fn parse_api(args: &[String], workspace_repo: Option<&str>) -> Option<GhWrite> {
             index += 1;
         }
     }
-
-    let method = method.unwrap_or_else(|| {
-        if has_body {
-            "POST".to_owned()
-        } else {
-            "GET".to_owned()
-        }
-    });
-    if !matches!(method.as_str(), "POST" | "PATCH" | "PUT" | "DELETE") {
+    classify_api_write(
+        endpoint,
+        workspace_repo,
+        &method.unwrap_or_else(|| {
+            if has_body {
+                "POST".to_owned()
+            } else {
+                "GET".to_owned()
+            }
+        }),
+        &fields,
+    )
+}
+fn classify_api_write(
+    endpoint: Option<&str>,
+    workspace_repo: Option<&str>,
+    method: &str,
+    fields: &HashMap<String, String>,
+) -> Option<GhWrite> {
+    if !matches!(method, "POST" | "PATCH" | "PUT" | "DELETE") {
         return None;
     }
     let (repo, number, rest) = parse_api_endpoint(endpoint?, workspace_repo)?;
     let source = if rest.is_empty() {
-        match method.as_str() {
-            "PATCH" | "PUT" if state_closed(&fields) => Some(BindingSource::GhClose),
-            "PATCH" | "PUT" if adds_assignee(&fields) => Some(BindingSource::GhClaim),
+        match method {
+            "PATCH" | "PUT" if state_closed(fields) => Some(BindingSource::GhClose),
+            "PATCH" | "PUT" if adds_assignee(fields) => Some(BindingSource::GhClaim),
             _ => None,
         }
     } else if rest.len() == 1 && rest[0] == "comments" {

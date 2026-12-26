@@ -242,17 +242,16 @@ where
         .len())
         .map(|_| std::sync::OnceLock::new())
         .collect();
+    let read_next = || loop {
+        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if index >= paths.len() {
+            break;
+        }
+        let _set = slots[index].set(read(&paths[index]));
+    };
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if index >= paths.len() {
-                        break;
-                    }
-                    let _set = slots[index].set(read(&paths[index]));
-                }
-            });
+            scope.spawn(read_next);
         }
     });
     slots

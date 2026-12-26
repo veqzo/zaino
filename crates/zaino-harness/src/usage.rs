@@ -21,6 +21,7 @@ pub(crate) fn reset_timestamp(value: &serde_json::Value) -> Option<u64> {
 }
 
 /// Sessionless HTTP usage read with a recurring refresh.
+#[derive(Clone, Copy)]
 pub struct HttpUsageReader {
     /// Default service origin.
     pub base_url: &'static str,
@@ -34,21 +35,55 @@ pub struct HttpUsageReader {
     pub interval_seconds: u64,
     /// Thresholds for the Client to use when the active Lineup supplies no override.
     pub default_thresholds: &'static [(&'static str, u8)],
+    /// Consecutive 401 or 403 refusals for one login that stop automatic reads.
+    pub refusal_limit: u32,
     /// Translates service JSON to normalized windows.
     pub parse: fn(&serde_json::Value) -> Vec<UsageWindow>,
 }
 
 /// Sessionless command run only on a manual refresh.
+#[derive(Clone, Copy)]
 pub struct CommandUsageReader {
     /// External program name.
     pub program: &'static str,
     /// Fixed arguments placed after any Daemon override arguments.
     pub args: &'static [&'static str],
+    /// Consecutive 401 or 403 refusals for one login that stop automatic reads.
+    pub refusal_limit: u32,
     /// Translates command JSON to normalized windows.
     pub parse: fn(&serde_json::Value) -> Vec<UsageWindow>,
 }
 
+/// Persistent app-server Usage reader supplied as pure adapter data.
+#[derive(Clone, Copy)]
+pub struct AppServerUsageReader {
+    /// External program name.
+    pub program: &'static str,
+    /// Fixed arguments placed after any Daemon override arguments.
+    pub args: &'static [&'static str],
+    /// JSON-RPC method used to read current rate limits.
+    pub read_method: &'static str,
+    /// JSON-RPC notification method carrying updated rate limits.
+    pub update_method: &'static str,
+    /// Translates a response or notification payload to normalized windows.
+    pub parse: fn(&serde_json::Value) -> Vec<UsageWindow>,
+    /// Consecutive 401 or 403 refusals for one login that stop automatic reads.
+    pub refusal_limit: u32,
+}
+
+/// Why the current Machine login exposes no sessionless Usage reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsupportedReason {
+    /// The Harness adapter has no sessionless Usage source.
+    NoSource,
+    /// The selected login mode does not expose Usage limits.
+    LoginMode,
+    /// A required credential is not configured on this Machine.
+    MissingCredential,
+}
+
 /// Sessionless HTTP account read using the Harness's bearer credential.
+#[derive(Clone, Copy)]
 pub struct AccountReader {
     /// Default service origin.
     pub base_url: &'static str,
@@ -62,12 +97,17 @@ pub struct AccountReader {
     pub parse: fn(&serde_json::Value) -> Option<String>,
 }
 
-/// The transport and refresh rule supplied by a Harness adapter.
-pub enum UsageReader {
-    /// Read on a timer.
+/// The transport and refresh rule supplied by a Harness adapter for a resolved login.
+#[derive(Clone, Copy)]
+pub enum UsageSource {
+    /// Read on a timer over HTTP.
     Http(HttpUsageReader),
-    /// Read only on user request.
+    /// Read only on user request via a short-lived command.
     Command(CommandUsageReader),
+    /// Read via a persistent JSON-RPC app-server process.
+    AppServer(AppServerUsageReader),
+    /// The current Machine login does not support Usage limit reads.
+    Unsupported(UnsupportedReason),
 }
 
 /// A Harness can report a failed turn as an ordinary ACP message before `end_turn`.

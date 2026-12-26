@@ -47,13 +47,6 @@ enum Period {
 impl Period {
     const ALL: [Self; 2] = [Self::FiveHours, Self::Week];
 
-    const fn seconds(self) -> u32 {
-        match self {
-            Self::FiveHours => 5 * 3600,
-            Self::Week => 7 * 86400,
-        }
-    }
-
     const fn id(self) -> &'static str {
         match self {
             Self::FiveHours => "5h",
@@ -79,6 +72,51 @@ impl Period {
         match self {
             Self::FiveHours => 0,
             Self::Week => 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowLength {
+    FiveHours,
+    Weekly,
+    Monthly,
+    Unknown,
+}
+
+impl WindowLength {
+    const fn classify(duration_seconds: Option<u32>) -> Self {
+        match duration_seconds {
+            // Accept ±60 seconds (299..=301 min for 5h, 10,079..=10,081 min for weekly).
+            Some(17_940..=18_060) => Self::FiveHours,
+            Some(604_740..=604_860) => Self::Weekly,
+            Some(2_419_200..=2_678_400) => Self::Monthly,
+            Some(_) | None => Self::Unknown,
+        }
+    }
+
+    const fn matches_period(self, period: Period) -> bool {
+        match (self, period) {
+            (Self::FiveHours, Period::FiveHours) | (Self::Weekly, Period::Week) => true,
+            (Self::FiveHours, Period::Week)
+            | (Self::Weekly, Period::FiveHours)
+            | (Self::Monthly | Self::Unknown, _) => false,
+        }
+    }
+
+    const fn is_extra_row(self) -> bool {
+        match self {
+            Self::FiveHours | Self::Weekly => false,
+            Self::Monthly | Self::Unknown => true,
+        }
+    }
+
+    const fn row_label(self) -> &'static str {
+        match self {
+            Self::FiveHours => "5-hour",
+            Self::Weekly => "Weekly",
+            Self::Monthly => "Monthly",
+            Self::Unknown => "Window unknown",
         }
     }
 }
@@ -256,7 +294,11 @@ pub(super) fn table_height_design(usage: &UsageView) -> Option<f32> {
             } else {
                 0.0
             }
-            + if snapshot.is_some_and(|entry| entry.status == UsageStatus::Limited) {
+            + if snapshot.is_some_and(|entry| {
+                entry.status == UsageStatus::Limited
+                    || entry.status == UsageStatus::Unsupported
+                    || entry.stale
+            }) {
                 USAGE_LINE_11
             } else {
                 0.0
@@ -267,7 +309,9 @@ pub(super) fn table_height_design(usage: &UsageView) -> Option<f32> {
                 entry
                     .windows
                     .iter()
-                    .filter(|window| window.duration_seconds == Some(period.seconds()))
+                    .filter(|window| {
+                        WindowLength::classify(window.duration_seconds).matches_period(period)
+                    })
                     .collect()
             });
             let cell = if windows.is_empty() {
@@ -291,7 +335,7 @@ pub(super) fn table_height_design(usage: &UsageView) -> Option<f32> {
             let count = entry
                 .windows
                 .iter()
-                .filter(|window| window.duration_seconds.is_none())
+                .filter(|window| WindowLength::classify(window.duration_seconds).is_extra_row())
                 .count();
             f32::from(u16::try_from(count).unwrap_or(u16::MAX)) * (5.0 + USAGE_LINE_13)
         });
@@ -606,7 +650,9 @@ impl Render for UsageSidebar {
                     .get(harness.as_str())
                     .map_or(&[][..], |entry| &entry.windows)
                     .iter()
-                    .filter(|window| window.duration_seconds == Some(period.seconds()))
+                    .filter(|window| {
+                        WindowLength::classify(window.duration_seconds).matches_period(period)
+                    })
                     .filter_map(|window| window.used_percent)
                     .max_by(f64::total_cmp);
                 let percent = percent_label(value, "unknown");
@@ -874,12 +920,33 @@ impl Render for UsageTable {
                                 .child("Limit reached"),
                         )
                     },
-                );
+                )
+                .when(
+                    entry.is_some_and(|snapshot| snapshot.status == UsageStatus::Unsupported),
+                    |label| {
+                        label.child(
+                            div()
+                                .text_size(unit(11.0))
+                                .text_color(colors::TEXT_MUTED.to_hsla())
+                                .child("Unsupported"),
+                        )
+                    },
+                )
+                .when(entry.is_some_and(|snapshot| snapshot.stale), |label| {
+                    label.child(
+                        div()
+                            .text_size(unit(11.0))
+                            .text_color(colors::TEXT_MUTED.to_hsla())
+                            .child("Stale"),
+                    )
+                });
             let windows = entry.map_or(&[][..], |snapshot| &snapshot.windows);
             let periods = Period::ALL.map(|period| {
                 let mut windows = windows
                     .iter()
-                    .filter(|window| window.duration_seconds == Some(period.seconds()))
+                    .filter(|window| {
+                        WindowLength::classify(window.duration_seconds).matches_period(period)
+                    })
                     .peekable();
                 let mut cell = div()
                     .flex_1()
@@ -915,8 +982,9 @@ impl Render for UsageTable {
             });
             let models = windows
                 .iter()
-                .filter(|window| window.duration_seconds.is_none())
+                .filter(|window| WindowLength::classify(window.duration_seconds).is_extra_row())
                 .map(|window| {
+                    let length = WindowLength::classify(window.duration_seconds);
                     let target = percent_label(window.used_percent, "—");
                     let displayed = fill_label(window.used_percent, progress, "—");
                     div()
@@ -929,7 +997,7 @@ impl Render for UsageTable {
                                 .w(unit(170.0))
                                 .flex_none()
                                 .text_color(colors::TEXT_2.to_hsla())
-                                .child("Window unknown"),
+                                .child(length.row_label()),
                         )
                         .child(div().flex_1().min_w(unit(0.0)).child(window.label.clone()))
                         .child(
@@ -1198,6 +1266,48 @@ mod tests {
     use crate::daemon_client::{DaemonClient as _, MockDaemonClient};
     use gpui::{AppContext as _, TestAppContext};
     use std::sync::Arc;
+
+    #[test]
+    fn window_length_accepts_one_minute_tolerance_and_never_guesses_unknown() {
+        assert_eq!(
+            WindowLength::classify(Some(299 * 60)),
+            WindowLength::FiveHours
+        );
+        assert_eq!(
+            WindowLength::classify(Some(300 * 60)),
+            WindowLength::FiveHours
+        );
+        assert_eq!(
+            WindowLength::classify(Some(301 * 60)),
+            WindowLength::FiveHours
+        );
+        assert_eq!(
+            WindowLength::classify(Some(302 * 60)),
+            WindowLength::Unknown
+        );
+        assert_eq!(
+            WindowLength::classify(Some(10_079 * 60)),
+            WindowLength::Weekly
+        );
+        assert_eq!(
+            WindowLength::classify(Some(10_080 * 60)),
+            WindowLength::Weekly
+        );
+        assert_eq!(
+            WindowLength::classify(Some(10_081 * 60)),
+            WindowLength::Weekly
+        );
+        assert_eq!(
+            WindowLength::classify(Some(30 * 86_400)),
+            WindowLength::Monthly
+        );
+        assert_eq!(WindowLength::classify(None), WindowLength::Unknown);
+        assert_eq!(WindowLength::Monthly.row_label(), "Monthly");
+        assert_eq!(WindowLength::Unknown.row_label(), "Window unknown");
+        assert!(WindowLength::Monthly.is_extra_row());
+        assert!(WindowLength::Unknown.is_extra_row());
+        assert!(!WindowLength::FiveHours.is_extra_row());
+    }
 
     #[test]
     fn usage_fill_starts_at_zero_and_reaches_the_target() {

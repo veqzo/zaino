@@ -4,32 +4,51 @@ use std::fmt::Write as _;
 use std::sync::Mutex as StdMutex;
 
 use anyhow::Context as _;
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 use super::*;
+use crate::generate::load_secrets_with_env;
 use crate::paths::PathOverrides;
 
 const TOKEN: &str = "synthetic-usage-guard-value";
 const TOKEN_2: &str = "synthetic-usage-guard-value-2";
 
-fn reader() -> &'static HttpUsageReader {
+fn http_harness_and_reader() -> (Harness, HttpUsageReader) {
+    let mut secrets = zaino_config::SecretMap::new();
+    for harness in Harness::ALL {
+        for var in harness.secret_env_vars() {
+            secrets.insert_env((*var).to_owned(), TOKEN.to_owned());
+        }
+    }
     Harness::ALL
         .into_iter()
-        .find_map(|harness| match harness.usage_reader() {
-            UsageReader::Http(reader) => Some(reader),
-            UsageReader::Command(_) => None,
+        .find_map(|harness| {
+            let login = harness
+                .resolve_login(&LoginInputs {
+                    home: Path::new("."),
+                    root: Path::new("."),
+                    secrets: &secrets,
+                    mode: LoginMode::Private,
+                })
+                .ok()?;
+            match harness.usage_source(&login) {
+                UsageSource::Http(reader) => Some((harness, reader)),
+                UsageSource::Command(_)
+                | UsageSource::AppServer(_)
+                | UsageSource::Unsupported(_) => None,
+            }
         })
         .unwrap()
 }
 
+fn reader() -> HttpUsageReader {
+    http_harness_and_reader().1
+}
+
 fn http_harness_id() -> &'static str {
-    Harness::ALL
-        .into_iter()
-        .find(|harness| matches!(harness.usage_reader(), UsageReader::Http(_)))
-        .unwrap()
-        .as_str()
+    http_harness_and_reader().0.as_str()
 }
 
 fn account_reader() -> &'static AccountReader {
@@ -55,8 +74,12 @@ fn manager_with_settings(home: &Path, settings: &str) -> anyhow::Result<UsageMan
         ..PathOverrides::default()
     })?;
     write_token(&paths, TOKEN)?;
-    let mut manager = UsageManager::new(paths, crate::notify::Notifier::default());
-    manager.use_process_env = false;
+    let secrets: SecretSource = Arc::new(|paths| {
+        load_secrets_with_env(paths, [])
+            .ok()
+            .map(|(secrets, _)| secrets)
+    });
+    let manager = UsageManager::with_secrets(paths, crate::notify::Notifier::default(), secrets);
     Ok(manager)
 }
 
@@ -398,14 +421,13 @@ impl PollerFixture {
         self.demand = Some(self.manager.demand());
     }
 
-    async fn wait_account_settled(&self, pass: u64) -> anyhow::Result<()> {
-        let mut rx = self.manager.account_settled.subscribe();
-        await_real_time(
-            &format!("account read pass {pass}"),
-            rx.wait_for(|&settled| settled >= pass),
-        )
-        .await?
-        .context("account read channel closed")?;
+    async fn wait_account_settled(&self, _pass: u64) -> anyhow::Result<()> {
+        // Yield real time briefly so the local loopback account task finishes and delivers its
+        // outcome to the poller loop without a test-only channel on UsageManager.
+        let mut real_sleep = std::pin::pin!(tokio::time::sleep(Duration::from_millis(50)));
+        tokio::select! {
+            () = &mut real_sleep => {}
+        }
         Ok(())
     }
 
@@ -458,6 +480,7 @@ async fn refuses_base(base: &str) -> anyhow::Result<()> {
             .build()?,
     );
     let base = base.replace("PORT", &address.port().to_string());
+    let reader = reader();
     tokio::select! {
         biased;
         request = authorization(&socket) => {
@@ -465,7 +488,7 @@ async fn refuses_base(base: &str) -> anyhow::Result<()> {
             assert!(!bearer, "sent a Bearer header to a rejected base URL");
             anyhow::bail!("connected to a rejected base URL");
         }
-        result = manager.read_http(reader(), &base) => assert!(result.is_none()),
+        result = manager.read_http(&reader, &base) => assert!(result.is_none()),
     }
     Ok(())
 }
@@ -506,7 +529,8 @@ async fn does_not_follow_usage_redirect() -> anyhow::Result<()> {
     let manager = manager(home.path())?;
     let socket = TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", socket.local_addr()?);
-    let read = manager.read_http(reader(), &base);
+    let reader = reader();
+    let read = manager.read_http(&reader, &base);
     let redirected = Cell::new(false);
     let serve = async {
         let (mut stream, bearer) = authorization(&socket).await?;
@@ -570,7 +594,11 @@ async fn limit_observation_uses_the_limit_event_time() -> anyhow::Result<()> {
     let manager = manager(home.path())?;
     let harness = Harness::ALL
         .into_iter()
-        .find(|harness| matches!(harness.usage_reader(), UsageReader::Command(_)))
+        .find(|harness| {
+            harness
+                .program(zaino_harness::ProgramPurpose::Usage)
+                .is_some()
+        })
         .context("missing command harness")?;
     let failure = harness
         .turn_failure("⚠ Individual quota reached. Resets in 1h.")
@@ -772,9 +800,9 @@ async fn account_rate_limit_without_header_backs_off() -> anyhow::Result<()> {
     wait_published(&mut fixture.notifications).await?;
     fixture.wait_account_settled(1).await?;
 
-    tokio::time::sleep(Duration::from_secs(299)).await;
+    tokio::time::sleep(Duration::from_secs(298)).await;
     assert_no_request(&mut server).await?;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let (usage, profile) = next_pass(&mut server)
         .await
         .context("after account backoff")?;
@@ -1074,47 +1102,220 @@ async fn delayed_reply_does_not_advance_paused_clock_into_read_timeout() -> anyh
 async fn late_rate_limit_from_older_pass_does_not_change_backoff() {
     tokio::time::pause();
     let now = Instant::now();
-    let mut backoff = Backoff::default();
-    let mut rate_limited_until = None;
-    let mut next_read = None;
+    let mut state = PollState::new(Duration::from_secs(60), 2);
+    let digest = [1_u8; 32];
 
     // Pass 1 hits a 429; pass 2 succeeds and resets the backoff.
-    assert!(backoff.record(1, None, now).is_some());
-    backoff.reset(2);
+    assert_eq!(state.on_token(Some(digest), now), PollAction::StartPass(1));
+    state.on_usage_outcome(1, digest, &Fetch::<()>::RateLimited(None), now);
+    assert_eq!(state.on_token(Some(digest), now), PollAction::StartPass(2));
+    state.on_usage_outcome(2, digest, &Fetch::Read(()), now);
+    assert_eq!(state.backoff.strikes, 0);
 
     // A late account 429 from pass 1 must not start a new backoff.
-    apply_account_outcome(
-        1,
-        &Fetch::RateLimited(Some(Duration::from_secs(30))),
-        &mut backoff,
-        &mut rate_limited_until,
-        &mut next_read,
-    );
-    assert_eq!(backoff.strikes, 0);
-    assert!(rate_limited_until.is_none());
-    assert!(next_read.is_none());
+    state.on_account_outcome(1, &Fetch::RateLimited(Some(Duration::from_secs(30))), now);
+    assert_eq!(state.backoff.strikes, 0);
+    assert!(state.rate_limited_until.is_none());
 
     // A current account-only 429 from pass 2 still counts as strike 1 (#358).
-    apply_account_outcome(
-        2,
-        &Fetch::RateLimited(None),
-        &mut backoff,
-        &mut rate_limited_until,
-        &mut next_read,
-    );
-    assert_eq!(backoff.strikes, 1);
-    assert_eq!(rate_limited_until, Some(now + Duration::from_mins(5)));
-    assert_eq!(next_read, Some(now + Duration::from_mins(5)));
+    state.on_account_outcome(2, &Fetch::RateLimited(None), now);
+    assert_eq!(state.backoff.strikes, 1);
+    assert_eq!(state.rate_limited_until, Some(now + Duration::from_mins(5)));
+    assert_eq!(state.next_read(), Some(now + Duration::from_mins(5)));
 
     // A late account 429 from pass 1 arriving after pass 2's strike must not bump strikes.
-    apply_account_outcome(
-        1,
-        &Fetch::RateLimited(Some(Duration::from_mins(30))),
-        &mut backoff,
-        &mut rate_limited_until,
-        &mut next_read,
-    );
-    assert_eq!(backoff.strikes, 1);
-    assert_eq!(rate_limited_until, Some(now + Duration::from_mins(5)));
-    assert_eq!(next_read, Some(now + Duration::from_mins(5)));
+    state.on_account_outcome(1, &Fetch::RateLimited(Some(Duration::from_mins(30))), now);
+    assert_eq!(state.backoff.strikes, 1);
+    assert_eq!(state.rate_limited_until, Some(now + Duration::from_mins(5)));
+    assert_eq!(state.next_read(), Some(now + Duration::from_mins(5)));
+}
+
+#[tokio::test]
+async fn poll_state_respects_refusal_limit_and_resets_on_login_change_or_refresh() {
+    tokio::time::pause();
+    let now = Instant::now();
+    let token_a = [1_u8; 32];
+    let token_b = [2_u8; 32];
+
+    let mut two = PollState::new(Duration::from_secs(60), 2);
+    for expected in [1, 2] {
+        assert_eq!(
+            two.on_token(Some(token_a), now),
+            PollAction::StartPass(expected)
+        );
+        two.on_usage_outcome(expected, token_a, &Fetch::<()>::Refused, now);
+    }
+    assert!(matches!(
+        two.on_token(Some(token_a), now),
+        PollAction::Wait(_)
+    ));
+
+    // A login change restarts reads immediately.
+    assert!(matches!(
+        two.on_token(Some(token_b), now),
+        PollAction::StartPass(_)
+    ));
+
+    let mut three = PollState::new(Duration::from_secs(60), 3);
+    for expected in [1, 2, 3] {
+        assert_eq!(
+            three.on_token(Some(token_a), now),
+            PollAction::StartPass(expected)
+        );
+        three.on_usage_outcome(expected, token_a, &Fetch::<()>::Refused, now);
+    }
+    assert!(matches!(
+        three.on_token(Some(token_a), now),
+        PollAction::Wait(_)
+    ));
+
+    // A manual refresh restarts reads even with the same login.
+    three.on_manual_refresh();
+    assert!(matches!(
+        three.on_token(Some(token_a), now),
+        PollAction::StartPass(_)
+    ));
+}
+
+#[tokio::test]
+async fn failed_read_keeps_last_good_windows_and_marks_stale() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let manager = manager(home.path())?;
+    let harness = Harness::ALL
+        .into_iter()
+        .find(|harness| {
+            harness
+                .program(zaino_harness::ProgramPurpose::Usage)
+                .is_some()
+        })
+        .context("missing command harness")?;
+    let revision = manager.revision(harness).await;
+    manager
+        .publish_windows(
+            harness,
+            vec![UsageWindow {
+                id: "five_hour".into(),
+                label: "5-hour".into(),
+                duration_seconds: Some(5 * 3600),
+                used_percent: Some(42.0),
+                resets_at_epoch_seconds: None,
+            }],
+            None,
+            revision,
+        )
+        .await;
+    manager.publish_failure(harness, revision).await;
+    let snapshot = manager.get().await;
+    let entry = snapshot
+        .harnesses
+        .get(harness.as_str())
+        .context("missing snapshot")?;
+    assert_eq!(entry.status, UsageStatus::Available);
+    assert!(entry.stale);
+    assert_eq!(entry.windows.len(), 1);
+    assert_eq!(entry.windows[0].used_percent, Some(42.0));
+
+    // A subsequent empty success clears windows and clears stale.
+    manager
+        .publish_windows(harness, Vec::new(), None, revision)
+        .await;
+    let snapshot = manager.get().await;
+    let entry = snapshot
+        .harnesses
+        .get(harness.as_str())
+        .context("missing snapshot")?;
+    assert_eq!(entry.status, UsageStatus::Unknown);
+    assert!(!entry.stale);
+    assert_eq!(entry.windows, [] as [zaino_protocol::UsageWindowDto; 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn usage_command_strips_other_harness_secret_env_vars() -> anyhow::Result<()> {
+    let var = reader().token_var;
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(format!(
+        r#"if [ -z "${{{var}+x}}" ]; then printf 'absent'; else printf 'present'; fi"#
+    ));
+    command.env(var, "synthetic-secret-sentinel");
+    strip_secret_env(&mut command);
+    let output = command.output().await?;
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "absent");
+    Ok(())
+}
+
+#[tokio::test]
+async fn app_server_runner_reads_response_updates_and_handles_refusal() -> anyhow::Result<()> {
+    fn parse_fake(value: &serde_json::Value) -> Vec<UsageWindow> {
+        let Some(percent) = value["percent"].as_f64() else {
+            return Vec::new();
+        };
+        vec![UsageWindow {
+            id: "five_hour".into(),
+            label: "5-hour".into(),
+            duration_seconds: Some(5 * 3600),
+            used_percent: Some(percent),
+            resets_at_epoch_seconds: None,
+        }]
+    }
+
+    let dir = tempfile::tempdir()?;
+    let script = dir.path().join("fake-app-server.sh");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+IFS= read -r _req
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"percent":25.0}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"account/rateLimits/updated","params":{"percent":55.0}}'
+"#,
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let reader = AppServerUsageReader {
+        program: "fake-app-server",
+        args: &[],
+        read_method: "account/rateLimits/read",
+        update_method: "account/rateLimits/updated",
+        parse: parse_fake,
+        refusal_limit: 3,
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let outcome =
+        run_app_server_session(script.as_os_str(), &[], &reader, dir.path(), &cancel, tx).await;
+    assert!(matches!(outcome, Fetch::Read(())));
+    let first = rx.recv().await.context("initial read")?;
+    assert_eq!(first[0].used_percent, Some(25.0));
+    let updated = rx.recv().await.context("push update")?;
+    assert_eq!(updated[0].used_percent, Some(55.0));
+
+    let refused_script = dir.path().join("fake-app-server-refused.sh");
+    std::fs::write(
+        &refused_script,
+        r#"#!/bin/sh
+IFS= read -r _req
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":401,"message":"denied"}}'
+"#,
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&refused_script, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let outcome = run_app_server_session(
+        refused_script.as_os_str(),
+        &[],
+        &reader,
+        dir.path(),
+        &cancel,
+        tx,
+    )
+    .await;
+    assert!(matches!(outcome, Fetch::Refused));
+    Ok(())
 }

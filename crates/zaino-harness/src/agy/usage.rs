@@ -5,6 +5,7 @@ use crate::usage::{CommandUsageReader, UsageWindow, reset_timestamp};
 pub(super) const READER: CommandUsageReader = CommandUsageReader {
     program: "agy",
     args: &["-p", "/usage", "--output-format", "json"],
+    refusal_limit: 2,
     parse,
 };
 

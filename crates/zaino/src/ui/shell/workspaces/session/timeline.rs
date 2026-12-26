@@ -196,6 +196,7 @@ pub(super) struct AgentBlockRow {
     pub(super) block: std::sync::Arc<crate::model::agent_config::markdown::MarkdownBlock>,
     pub(super) block_index: usize,
     pub(super) is_first: bool,
+    pub(super) prev_is_list: bool,
 }
 
 pub(super) struct AgentStreamState {

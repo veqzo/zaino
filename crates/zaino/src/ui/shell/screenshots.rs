@@ -673,18 +673,7 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.settings_page
             .update(cx, |page, cx| page.set_ui_scale(UiScale::Largest, cx));
     })?;
-    shot("441-agent-markdown", &|s, _, cx| {
-        s.settings_page
-            .update(cx, |page, cx| page.set_ui_scale(UiScale::Normal, cx));
-        s.change_workspace_tabs(cx, |m| m.open_session(&md_full, false));
-    })?;
-    shot("441-agent-streaming", &|s, _, cx| {
-        s.change_workspace_tabs(cx, |m| m.open_session(&md_streaming, false));
-    })?;
-    shot("441-skill-preview", &|s, w, cx| {
-        s.activate_sidebar(SidebarItem::AgentConfig, w, cx);
-        s.set_agent_config_mode(AgentConfigMode::Files, cx);
-    })?;
+    agent_markdown::capture_agent_markdown_shots(&md_full, &md_streaming, &mut shot)?;
     shot("05-island-collapsed", &|s, _, cx| {
         s.settings_page
             .update(cx, |page, cx| page.set_ui_scale(UiScale::Normal, cx));

@@ -896,7 +896,7 @@ impl ZainoShell {
         };
         let gap = match &row.content {
             Content::WorkGroup(_) => 4.0,
-            Content::AgentBlock(_) => 8.0,
+            Content::AgentBlock(_) => 0.0,
             _ => 14.0,
         };
         div()

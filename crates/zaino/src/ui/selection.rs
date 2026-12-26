@@ -8,7 +8,7 @@ use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use gpui::{
     App, Bounds, Element, ElementId, GlobalElementId, HighlightStyle, InspectorElementId, LayoutId,
-    Pixels, Point, SharedString, StyledText, TextLayout, Window, point, px,
+    Pixels, Point, SharedString, StyledText, TextLayout, TextRun, Window, point, px,
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -194,6 +194,7 @@ pub(crate) struct SelectableText {
     text: SharedString,
     styled: StyledText,
     painted: Painted,
+    layout_sink: Option<Rc<RefCell<Option<TextLayout>>>>,
 }
 
 impl SelectableText {
@@ -234,8 +235,78 @@ impl SelectableText {
             styled: StyledText::new(text.clone()).with_highlights(highlights),
             text,
             painted,
+            layout_sink: None,
         }
     }
+
+    pub(crate) fn with_runs(
+        row: u64,
+        part: usize,
+        shown: Part,
+        runs: Vec<TextRun>,
+        selection: Option<Selection>,
+        painted: Painted,
+    ) -> Self {
+        let Part { text, skip } = shown;
+        let selected = selection
+            .and_then(|selection| selection.range_in(row, part, &text, skip))
+            .filter(|range| !range.is_empty());
+        let runs = apply_selection_to_runs(runs, selected);
+        Self {
+            row,
+            part,
+            skip,
+            styled: StyledText::new(text.clone()).with_runs(runs),
+            text,
+            painted,
+            layout_sink: None,
+        }
+    }
+
+    pub(crate) fn with_layout_sink(mut self, sink: Rc<RefCell<Option<TextLayout>>>) -> Self {
+        self.layout_sink = Some(sink);
+        self
+    }
+}
+
+fn apply_selection_to_runs(runs: Vec<TextRun>, selected: Option<Range<usize>>) -> Vec<TextRun> {
+    let Some(sel) = selected else {
+        return runs;
+    };
+    let bg = colors::SELECTION_BG.to_hsla();
+    let mut out = Vec::with_capacity(runs.len() + 2);
+    let mut offset = 0;
+    for run in runs {
+        let start = offset;
+        let end = offset + run.len;
+        offset = end;
+        if end <= sel.start || start >= sel.end {
+            out.push(run);
+            continue;
+        }
+        if start < sel.start {
+            out.push(TextRun {
+                len: sel.start - start,
+                ..run.clone()
+            });
+        }
+        let mid_start = start.max(sel.start);
+        let mid_end = end.min(sel.end);
+        if mid_end > mid_start {
+            out.push(TextRun {
+                len: mid_end - mid_start,
+                background_color: Some(bg),
+                ..run.clone()
+            });
+        }
+        if sel.end < end {
+            out.push(TextRun {
+                len: end - sel.end,
+                ..run
+            });
+        }
+    }
+    out
 }
 
 impl Element for SelectableText {
@@ -285,12 +356,16 @@ impl Element for SelectableText {
     ) {
         self.styled
             .paint(id, inspector_id, bounds, state, prepaint, window, cx);
+        let layout = self.styled.layout().clone();
+        if let Some(sink) = &self.layout_sink {
+            *sink.borrow_mut() = Some(layout.clone());
+        }
         self.painted.0.borrow_mut().push(Drawn {
             row: self.row,
             part: self.part,
             skip: self.skip,
             text: self.text.clone(),
-            layout: self.styled.layout().clone(),
+            layout,
         });
     }
 }

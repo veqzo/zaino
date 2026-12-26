@@ -12,7 +12,7 @@ use super::{RowRender, ZainoShell, marked};
 use crate::model::agent_config::markdown::{FileRef, MarkdownBlock, parse_file_ref};
 use crate::theme::{colors, unit};
 use crate::ui::markdown::{
-    MarkdownActions, MarkdownSelection, MarkdownStyle, render_standalone_block,
+    MarkdownActions, MarkdownSelection, MarkdownStyle, markdown_block_top, render_standalone_block,
 };
 use crate::ui::selection::Part;
 
@@ -112,19 +112,34 @@ impl Timeline {
 
         // Reuse existing open-tail row slots (and their Row IDs) in order so a
         // selection anchored on a streaming block stays on that block when it commits.
+        let prev_is_list_at = |finished_idx: usize, open_idx: Option<usize>| -> bool {
+            let absolute = open_idx.map_or(finished_idx, |oi| finished.len() + oi);
+            if absolute == 0 {
+                return false;
+            }
+            let prev_idx = absolute - 1;
+            let prev_block = if prev_idx < finished.len() {
+                &finished[prev_idx]
+            } else {
+                &open[prev_idx - finished.len()]
+            };
+            matches!(prev_block.as_ref(), MarkdownBlock::ListItem { .. })
+        };
         for i in 0..common {
             let row_index = state.open_start + i;
             let block_index = state.finished_rows + i;
-            let block = if i < new_finished {
-                &finished[block_index]
+            let (block, prev_is_list) = if i < new_finished {
+                (&finished[block_index], prev_is_list_at(block_index, None))
             } else {
-                &open[i - new_finished]
+                let oi = i - new_finished;
+                (&open[oi], prev_is_list_at(block_index, Some(oi)))
             };
             self.rows[row_index].content = Content::AgentBlock(AgentBlockRow {
                 msg_id: state.msg_id,
                 block: std::sync::Arc::clone(block),
                 block_index,
                 is_first: block_index == 0,
+                prev_is_list,
             });
         }
         if total_needed > total_existing {
@@ -132,10 +147,11 @@ impl Timeline {
             let mut extra_rows = Vec::with_capacity(total_needed - total_existing);
             for i in total_existing..total_needed {
                 let block_index = state.finished_rows + i;
-                let block = if i < new_finished {
-                    &finished[block_index]
+                let (block, prev_is_list) = if i < new_finished {
+                    (&finished[block_index], prev_is_list_at(block_index, None))
                 } else {
-                    &open[i - new_finished]
+                    let oi = i - new_finished;
+                    (&open[oi], prev_is_list_at(block_index, Some(oi)))
                 };
                 self.next_row += 1;
                 extra_rows.push(Row {
@@ -146,6 +162,7 @@ impl Timeline {
                         block: std::sync::Arc::clone(block),
                         block_index,
                         is_first: block_index == 0,
+                        prev_is_list,
                     }),
                     fresh: std::cell::Cell::new(fresh && block_index == 0),
                     rise: std::cell::RefCell::new(super::motion::RiseState::default()),
@@ -189,9 +206,7 @@ impl Timeline {
             AgentStreamState {
                 msg_id: self.next_agent_msg,
                 msg_seq: self.seq,
-                stream:
-                    crate::model::agent_config::markdown_streaming::StreamingMarkdown::for_timeline(
-                    ),
+                stream: crate::model::agent_config::markdown_streaming::StreamingMarkdown::new(),
                 finished_rows: 0,
                 open_start: self.rows.len(),
                 open_count: 0,
@@ -253,6 +268,7 @@ impl ZainoShell {
 
         let session_id = id.to_owned();
         let file_shell = shell.clone();
+        let can_shell = shell.clone();
         let actions = MarkdownActions {
             on_file_link: Some(Rc::new(move |file_ref, _, cx| {
                 drop(file_shell.update(cx, |shell, cx| {
@@ -262,6 +278,11 @@ impl ZainoShell {
             on_copy_code: Some(Rc::new(|code, _, cx| {
                 cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(code));
             })),
+            can_open_link: Some(Rc::new(move |event, cx| {
+                can_shell
+                    .upgrade()
+                    .is_some_and(|shell| !shell.read(cx).click_selected_text(event))
+            })),
         };
         let selection = MarkdownSelection {
             row: render.row,
@@ -269,10 +290,16 @@ impl ZainoShell {
             painted: render.painted.clone(),
         };
         let id_prefix = format!("agent-{}-{}", block_row.msg_id, block_row.block_index);
+        let top = if block_row.is_first {
+            0.0
+        } else {
+            markdown_block_top(&block_row.block, block_row.prev_is_list)
+        };
         let content = render_standalone_block(
             &block_row.block,
             &id_prefix,
             block_row.block_index,
+            top,
             &self.fonts,
             MarkdownStyle::agent_message(),
             Some(&selection),

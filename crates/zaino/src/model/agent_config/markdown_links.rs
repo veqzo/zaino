@@ -25,7 +25,8 @@ pub fn is_allowed_web_url(url: &str) -> bool {
 
 /// Parses a relative or absolute file link with an optional `:line` suffix.
 ///
-/// Rejects URL schemes, control characters, parent traversal, and paths starting with `-`.
+/// Rejects URL schemes, UNC paths (`\\host\share` and `//host/share`), control characters,
+/// parent traversal, and paths starting with `-`.
 #[must_use]
 pub fn parse_file_ref(target: &str) -> Option<FileRef> {
     if target.is_empty()
@@ -34,11 +35,11 @@ pub fn parse_file_ref(target: &str) -> Option<FileRef> {
     {
         return None;
     }
-    if target.starts_with('-') {
+    if target.starts_with('-') || is_unc_path(target) {
         return None;
     }
     let (raw_path, line) = split_line_suffix(target);
-    if raw_path.is_empty() || raw_path.starts_with('-') {
+    if raw_path.is_empty() || raw_path.starts_with('-') || is_unc_path(raw_path) {
         return None;
     }
     let is_windows_drive = matches!(
@@ -58,6 +59,21 @@ pub fn parse_file_ref(target: &str) -> Option<FileRef> {
         path: raw_path.to_owned(),
         line,
     })
+}
+
+fn is_unc_path(path: &str) -> bool {
+    path.starts_with("\\\\") || path.starts_with("//")
+}
+
+fn has_file_extension(path: &str) -> bool {
+    let last = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if let Some((stem, ext)) = last.rsplit_once('.') {
+        return !stem.is_empty()
+            && !ext.is_empty()
+            && ext.len() <= 10
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric());
+    }
+    false
 }
 
 fn split_line_suffix(target: &str) -> (&str, Option<u32>) {
@@ -117,8 +133,14 @@ pub(super) fn linkify_block_file_refs(block: &mut MarkdownBlock) {
 fn linkify_spans(spans: &[InlineSpan]) -> Vec<InlineSpan> {
     let mut out = Vec::with_capacity(spans.len());
     for span in spans {
-        if span.link.is_some() || span.file_link.is_some() || span.code {
+        if span.link.is_some() || span.file_link.is_some() {
             out.push(span.clone());
+            continue;
+        }
+        if span.code {
+            let mut next = span.clone();
+            next.file_link = candidate_file_ref(span.text.trim());
+            out.push(next);
             continue;
         }
         let mut cursor = 0;
@@ -197,11 +219,17 @@ fn word_tokens(text: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-/// Detects inline bare file references like `tab_bar.rs:142` or `src/main.rs:10`.
+/// Detects inline bare file references like `tab_bar.rs:142` or `src/main.rs`.
+///
+/// Requires either a `:line` suffix on a path with an extension/separator (rejecting
+/// `localhost:8080` and `12:30`), or a path separator whose last segment has a file extension
+/// (rejecting `and/or`, `TCP/IP`, `1/2`, `/verify`, and `src/`).
 fn candidate_file_ref(token: &str) -> Option<FileRef> {
     let file_ref = parse_file_ref(token)?;
-    if file_ref.line.is_some() || file_ref.path.contains('/') {
-        return Some(file_ref);
+    let has_sep = file_ref.path.contains('/') || file_ref.path.contains('\\');
+    let has_ext = has_file_extension(&file_ref.path);
+    if file_ref.line.is_some() {
+        return (has_ext || has_sep).then_some(file_ref);
     }
-    None
+    (has_sep && has_ext).then_some(file_ref)
 }

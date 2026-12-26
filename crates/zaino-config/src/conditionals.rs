@@ -269,21 +269,7 @@ pub fn merge_conditional_body(
             // Appending at the end of the rendered native view maps after the last visible
             // Store line. Skip the hidden tail of a block that is still open there so the new
             // text stays outside it, and stop before a following hidden top-level block.
-            let mut insert_after = rendered_lines
-                .last()
-                .map_or(0, |line| line.store_idx.saturating_add(1));
-            let open_depth = rendered_lines
-                .last()
-                .map_or(0, |line| store_lines[line.store_idx].depth);
-            if open_depth > 0 {
-                while insert_after < store_lines.len() {
-                    let depth = store_lines[insert_after].depth;
-                    insert_after += 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-            }
+            let insert_after = insertion_after_block(&rendered_lines, &store_lines);
             for line in &store_lines[s_cursor..insert_after] {
                 merged.push(line.raw.clone());
             }
@@ -352,12 +338,7 @@ pub fn merge_conditional_body(
 /// it contains no conditional directives.
 fn canonical_body(body: &str) -> String {
     let normalized = body.replace("\r\n", "\n");
-    let content = normalized.strip_suffix('\n').unwrap_or(&normalized);
-    let lines: Vec<&str> = if content.is_empty() && normalized.is_empty() {
-        Vec::new()
-    } else {
-        content.split('\n').collect()
-    };
+    let lines = body_lines(&normalized);
     if lines.iter().all(|line| line.is_empty()) {
         return String::new();
     }
@@ -366,92 +347,15 @@ fn canonical_body(body: &str) -> String {
     out
 }
 
-#[derive(Debug, Clone, Copy)]
-struct DiffHunk {
-    base_start: usize,
-    base_end: usize,
-    edit_start: usize,
-    edit_end: usize,
-}
-
-fn diff_hunks(base: &[&str], edited: &[&str]) -> Vec<DiffHunk> {
-    let mut prefix = 0usize;
-    while prefix < base.len() && prefix < edited.len() && base[prefix] == edited[prefix] {
-        prefix += 1;
-    }
-
-    let mut suffix = 0usize;
-    while prefix + suffix < base.len()
-        && prefix + suffix < edited.len()
-        && base[base.len() - 1 - suffix] == edited[edited.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-
-    let mid_base = &base[prefix..base.len() - suffix];
-    let mid_edit = &edited[prefix..edited.len() - suffix];
-
-    if mid_base.is_empty() && mid_edit.is_empty() {
-        return Vec::new();
-    }
-
-    if mid_base.len().saturating_mul(mid_edit.len()) > 4_000_000 {
-        return vec![DiffHunk {
-            base_start: prefix,
-            base_end: base.len() - suffix,
-            edit_start: prefix,
-            edit_end: edited.len() - suffix,
-        }];
-    }
-
-    let m = mid_base.len();
-    let n = mid_edit.len();
-    let cols = n + 1;
-    let mut dp = vec![0usize; (m + 1) * cols];
-    for i in (0..m).rev() {
-        for j in (0..n).rev() {
-            dp[i * cols + j] = if mid_base[i] == mid_edit[j] {
-                dp[(i + 1) * cols + (j + 1)] + 1
-            } else {
-                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
-            };
-        }
-    }
-
-    let mut hunks = Vec::new();
-    let mut i = 0usize;
-    let mut j = 0usize;
-    while i < m || j < n {
-        if i < m && j < n && mid_base[i] == mid_edit[j] {
-            i += 1;
-            j += 1;
-            continue;
-        }
-        let b_start = prefix + i;
-        let e_start = prefix + j;
-        while (i < m || j < n) && !(i < m && j < n && mid_base[i] == mid_edit[j]) {
-            if i < m && (j == n || dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
-                i += 1;
-            } else {
-                j += 1;
-            }
-        }
-        hunks.push(DiffHunk {
-            base_start: b_start,
-            base_end: prefix + i,
-            edit_start: e_start,
-            edit_end: prefix + j,
-        });
-    }
-    hunks
-}
+mod diff;
+use diff::diff_hunks;
 
 fn evaluate_lines(
     body: &str,
     ctx: &ConditionContext<'_>,
 ) -> Result<(Vec<StoreLine>, Vec<RenderedLine>), ConditionalError> {
     let normalized = body.replace("\r\n", "\n");
-    let content = normalized.strip_suffix('\n').unwrap_or(&normalized);
+
     let mut fence = FenceTracker::default();
     let mut stack: Vec<OpenFrame> = Vec::new();
     let mut store_lines: Vec<StoreLine> = Vec::new();
@@ -459,13 +363,7 @@ fn evaluate_lines(
     let mut last_was_blank = false;
     let mut saw_removed_boundary = false;
 
-    let raw_lines: Vec<&str> = if content.is_empty() && normalized.is_empty() {
-        Vec::new()
-    } else {
-        content.split('\n').collect()
-    };
-
-    for (idx, raw_line) in raw_lines.into_iter().enumerate() {
+    for (idx, raw_line) in body_lines(&normalized).into_iter().enumerate() {
         let lineno = idx + 1;
 
         let stack_matches = stack.iter().all(|frame| frame.matched);
@@ -496,9 +394,7 @@ fn evaluate_lines(
         }
 
         let segments = tokenize_line(raw_line, lineno)?;
-        let has_directives = segments
-            .iter()
-            .any(|seg| matches!(seg, Segment::Open { .. } | Segment::Close { .. }));
+        let has_directives = contains_directives(&segments);
 
         if !has_directives {
             if stack_matches {
@@ -507,24 +403,13 @@ fn evaluate_lines(
                     kind: StoreLineKind::MatchedContent,
                     depth: stack.len(),
                 });
-                if raw_line.trim().is_empty() {
-                    if !((out_lines.is_empty() || last_was_blank) && saw_removed_boundary) {
-                        out_lines.push(RenderedLine {
-                            text: String::new(),
-                            store_idx: idx,
-                            is_mixed: false,
-                        });
-                        last_was_blank = true;
-                    }
-                } else {
-                    out_lines.push(RenderedLine {
-                        text: raw_line.to_owned(),
-                        store_idx: idx,
-                        is_mixed: false,
-                    });
-                    last_was_blank = false;
-                    saw_removed_boundary = false;
-                }
+                (last_was_blank, saw_removed_boundary) = render_plain_line(
+                    &mut out_lines,
+                    idx,
+                    raw_line,
+                    last_was_blank,
+                    saw_removed_boundary,
+                );
             } else {
                 store_lines.push(StoreLine {
                     raw: raw_line.to_owned(),
@@ -848,4 +733,66 @@ fn convert_legacy_line(line: &str) -> String {
     }
 
     out
+}
+
+fn render_plain_line(
+    out_lines: &mut Vec<RenderedLine>,
+    idx: usize,
+    raw_line: &str,
+    mut last_was_blank: bool,
+    mut saw_removed_boundary: bool,
+) -> (bool, bool) {
+    if raw_line.trim().is_empty() {
+        if !((out_lines.is_empty() || last_was_blank) && saw_removed_boundary) {
+            out_lines.push(RenderedLine {
+                text: String::new(),
+                store_idx: idx,
+                is_mixed: false,
+            });
+            last_was_blank = true;
+        }
+    } else {
+        out_lines.push(RenderedLine {
+            text: raw_line.to_owned(),
+            store_idx: idx,
+            is_mixed: false,
+        });
+        last_was_blank = false;
+        saw_removed_boundary = false;
+    }
+    (last_was_blank, saw_removed_boundary)
+}
+
+fn insertion_after_block(rendered_lines: &[RenderedLine], store_lines: &[StoreLine]) -> usize {
+    let mut insert_after = rendered_lines
+        .last()
+        .map_or(0, |line| line.store_idx.saturating_add(1));
+    let open_depth = rendered_lines
+        .last()
+        .map_or(0, |line| store_lines[line.store_idx].depth);
+    if open_depth > 0 {
+        while insert_after < store_lines.len() {
+            let depth = store_lines[insert_after].depth;
+            insert_after += 1;
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+    insert_after
+}
+
+fn body_lines(normalized: &str) -> Vec<&str> {
+    let content = normalized.strip_suffix('\n').unwrap_or(normalized);
+    if content.is_empty() && normalized.is_empty() {
+        Vec::new()
+    } else {
+        content.split('\n').collect()
+    }
+}
+
+fn contains_directives(segments: &[Segment<'_>]) -> bool {
+    segments
+        .iter()
+        .any(|seg| matches!(seg, Segment::Open { .. } | Segment::Close { .. }))
 }

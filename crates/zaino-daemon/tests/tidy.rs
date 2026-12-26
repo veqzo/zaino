@@ -162,16 +162,7 @@ fn workspace_manifests_respect_architecture() -> anyhow::Result<()> {
                     continue;
                 };
                 for (key, declaration) in dependencies {
-                    let declaration = if declaration.get("workspace") == Some(&Value::Boolean(true))
-                    {
-                        &workspace["dependencies"][key.as_str()]
-                    } else {
-                        declaration
-                    };
-                    let package = declaration
-                        .get("package")
-                        .and_then(Value::as_str)
-                        .unwrap_or(key);
+                    let package = dependency_package(&workspace, key, declaration);
                     // A crate may depend on itself only as a dev-dependency, to enable
                     // test-only features for its integration tests.
                     let is_self_dev_dependency = kind == "dev-dependencies" && package == name;
@@ -1760,4 +1751,16 @@ fn usage_app_server_uses_windows_job() {
     assert!(spawn.contains("windows_job::create_kill_on_close("));
     assert!(spawn.contains("windows_job::spawn("));
     assert!(spawn.contains("assign_process("));
+}
+
+fn dependency_package<'a>(workspace: &'a Value, key: &'a str, declaration: &'a Value) -> &'a str {
+    let declaration = if declaration.get("workspace") == Some(&Value::Boolean(true)) {
+        &workspace["dependencies"][key]
+    } else {
+        declaration
+    };
+    declaration
+        .get("package")
+        .and_then(Value::as_str)
+        .unwrap_or(key)
 }

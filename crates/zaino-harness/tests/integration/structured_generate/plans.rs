@@ -16,96 +16,7 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
     let tmp = TempDir::new().expect("temp dir");
     let home = tmp.path();
     let store_root = StoreRoot::new(home.join(".zaino"));
-    init_store(&store_root).expect("init store");
-
-    fs::write(
-        store_root.as_path().join("mcp").join("01-stdio.toml"),
-        "command = \"npx\"\nargs = [\"-y\", \"mcp-server\"]\n[env]\nAPI_TOKEN = \"${API_TOKEN}\"\nESCAPED = \"$${LITERAL}\"\n",
-    )
-    .expect("write stdio mcp");
-    fs::write(
-        store_root.as_path().join("mcp").join("02-http.toml"),
-        "url = \"https://mcp.example.com/mcp\"\n[headers]\nAuthorization = \"Bearer ${HTTP_TOKEN}\"\n",
-    )
-    .expect("write http mcp");
-    fs::write(
-        store_root.as_path().join("mcp").join("03-sse.toml"),
-        "transport = \"sse\"\nurl = \"https://legacy.example.com/sse\"\n",
-    )
-    .expect("write sse mcp");
-    fs::write(
-        store_root.as_path().join("mcp").join("04-disabled.toml"),
-        "enabled = false\ncommand = \"disabled\"\n",
-    )
-    .expect("write disabled mcp");
-
-    fs::create_dir_all(store_root.as_path().join("hooks").join("scripts"))
-        .expect("create scripts dir");
-    fs::write(
-        store_root
-            .as_path()
-            .join("hooks")
-            .join("scripts")
-            .join("guard.js"),
-        "console.log('{}');\n",
-    )
-    .expect("write guard script");
-    fs::write(
-        store_root
-            .as_path()
-            .join("hooks")
-            .join("scripts")
-            .join("sync.sh"),
-        "#!/bin/sh\n",
-    )
-    .expect("write legacy sync script");
-
-    fs::write(
-        store_root.as_path().join("hooks").join("01-shell.toml"),
-        "event = \"PreToolUse\"\ntool = \"shell\"\ntimeout = 60\n[command]\nruntime = \"node\"\nscript = \"guard.js\"\nargs = [\"--agent={harness}\", \"--key=${API_TOKEN}\"]\n",
-    )
-    .expect("write shell hook");
-    fs::write(
-        store_root.as_path().join("hooks").join("02-edit.toml"),
-        "event = \"PostToolUse\"\ntool = \"edit\"\ncommand = \"echo {harness} edited\"\n",
-    )
-    .expect("write edit hook");
-    fs::write(
-        store_root.as_path().join("hooks").join("03-subagent.toml"),
-        "harnesses = [\"claude\", \"agy\"]\nevent = \"PreToolUse\"\ntool = \"subagent\"\ncommand = \"echo subagent\"\n",
-    )
-    .expect("write subagent hook");
-    fs::write(
-        store_root.as_path().join("hooks").join("04-start.toml"),
-        "event = \"SessionStart\"\ncommand = \"echo start-{harness}\"\n",
-    )
-    .expect("write session start hook");
-    fs::write(
-        store_root.as_path().join("hooks").join("05-end.toml"),
-        "event = \"SessionEnd\"\ncommand = \"echo stop-{harness}\"\n",
-    )
-    .expect("write session end hook");
-    fs::write(
-        store_root
-            .as_path()
-            .join("hooks")
-            .join("06-legacy-sync.toml"),
-        "event = \"SessionEnd\"\n[command]\nscript = \"sync.sh\"\n",
-    )
-    .expect("write legacy sync hook");
-
-    fs::write(
-        store_root.as_path().join("settings.toml"),
-        "default_policy = \"standard-dev\"\n\n[claude]\nmodel = \"sonnet\"\n\n[claude.env]\nTOKEN = \"${API_TOKEN}\"\n\n[agy]\nquiet = true\n\n[machines.vps]\ndefault_policy = \"readonly-audit\"\n\n[machines.vps.claude]\nmodel = \"opus\"\n",
-    )
-    .expect("write settings.toml");
-
-    fs::write(
-        store_root.as_path().join("rules").join("note.md"),
-        "Markdown ignores ${API_TOKEN} and ${DOES_NOT_EXIST}.\n",
-    )
-    .expect("write markdown rule");
-
+    write_platform_fixture(&store_root).expect("structured fixture");
     let store = load_store(&store_root).expect("load store");
     let ws = MachineName::new("workstation").expect("valid machine");
     let mut secrets = SecretMap::new();
@@ -141,167 +52,8 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
         GenerationWarning::SkippedLegacySyncHook { store_path } if store_path == "hooks/06-legacy-sync.toml"
     )));
 
-    // Markdown body untouched by ${VAR}.
-    let claude_rule = std::str::from_utf8(
-        &find_file(
-            &win_plan,
-            &home.join(".claude").join("rules").join("note.md"),
-        )
-        .expect("claude note.md")
-        .contents,
-    )
-    .expect("utf-8");
-    assert!(claude_rule.contains("${API_TOKEN} and ${DOES_NOT_EXIST}"));
-
-    // Claude ~/.claude.json keeps ${API_TOKEN} pass-through while unescaping $${LITERAL} -> ${LITERAL}.
-    let claude_json_patch =
-        find_patch(&win_plan, &home.join(".claude.json")).expect("claude.json patch");
-    assert_eq!(claude_json_patch.permissions, FilePermissions::Default);
-    let claude_mcp = &claude_json_patch.sections["mcpServers"];
-    assert_eq!(
-        claude_mcp["01-stdio"]["env"]["API_TOKEN"],
-        json!("${API_TOKEN}")
-    );
-    assert_eq!(
-        claude_mcp["01-stdio"]["env"]["ESCAPED"],
-        json!("${LITERAL}")
-    );
-    assert_eq!(claude_mcp["02-http"]["type"], json!("http"));
-    assert_eq!(claude_mcp["03-sse"]["type"], json!("sse"));
-    assert!(claude_mcp.get("04-disabled").is_none());
-
-    // Claude ~/.claude/settings.json substitutes ${API_TOKEN} and marks UserOnly.
-    let claude_settings_patch = find_patch(&win_plan, &home.join(".claude").join("settings.json"))
-        .expect("claude settings.json patch");
-    assert_eq!(claude_settings_patch.permissions, FilePermissions::UserOnly);
-    assert_eq!(
-        claude_settings_patch.sections["permissions"],
-        json!({ "defaultMode": "auto" })
-    );
-    assert_eq!(claude_settings_patch.sections["model"], json!("sonnet"));
-    assert_eq!(
-        claude_settings_patch.sections["env"],
-        json!({ "TOKEN": "tok-123" })
-    );
-    let claude_hooks = &claude_settings_patch.sections["hooks"];
-    assert_eq!(
-        claude_hooks["PreToolUse"][0]["matcher"],
-        json!("Bash|PowerShell")
-    );
-    let expected_claude_script = store_root
-        .as_path()
-        .join("hooks")
-        .join("scripts")
-        .join("guard.js");
-    assert_eq!(
-        claude_hooks["PreToolUse"][0]["hooks"][0]["command"],
-        json!("node")
-    );
-    assert_eq!(
-        claude_hooks["PreToolUse"][0]["hooks"][0]["args"],
-        json!([
-            expected_claude_script.to_string_lossy(),
-            "--agent=claude",
-            "--key=tok-123"
-        ])
-    );
-    assert_eq!(
-        claude_hooks["PreToolUse"][1]["matcher"],
-        json!("Agent|Task")
-    );
-    assert_eq!(
-        claude_hooks["PostToolUse"][0]["matcher"],
-        json!("Edit|Write")
-    );
-    assert_eq!(
-        claude_hooks["PostToolUse"][0]["hooks"][0]["command"],
-        json!("echo claude edited")
-    );
-    assert!(
-        claude_hooks["PostToolUse"][0]["hooks"][0]
-            .get("args")
-            .is_none()
-    );
-
-    // agy mcp_config.json substitutes secrets, skips sse, marks UserOnly.
-    let agy_mcp_file = find_file(
-        &win_plan,
-        &home.join(".gemini").join("config").join("mcp_config.json"),
-    )
-    .expect("agy mcp_config.json");
-    assert_eq!(agy_mcp_file.permissions, FilePermissions::UserOnly);
-    let agy_mcp: Value = serde_json::from_slice(&agy_mcp_file.contents).expect("parse agy mcp");
-    assert_eq!(
-        agy_mcp["mcpServers"]["01-stdio"]["env"]["API_TOKEN"],
-        json!("tok-123")
-    );
-    assert_eq!(
-        agy_mcp["mcpServers"]["01-stdio"]["env"]["ESCAPED"],
-        json!("${LITERAL}")
-    );
-    assert_eq!(
-        agy_mcp["mcpServers"]["02-http"]["headers"]["Authorization"],
-        json!("Bearer http-456")
-    );
-    assert!(agy_mcp["mcpServers"]["02-http"].get("type").is_none());
-    assert!(agy_mcp["mcpServers"].get("03-sse").is_none());
-
-    // agy hooks.json on Windows uses PowerShell -EncodedCommand and flat vs grouped layouts.
-    let agy_hooks_file = find_file(
-        &win_plan,
-        &home.join(".gemini").join("config").join("hooks.json"),
-    )
-    .expect("agy hooks.json");
-    assert_eq!(agy_hooks_file.permissions, FilePermissions::UserOnly);
-    let agy_hooks: Value =
-        serde_json::from_slice(&agy_hooks_file.contents).expect("parse agy hooks");
-    assert_eq!(
-        agy_hooks["01-shell"]["PreToolUse"][0]["matcher"],
-        json!("run_command")
-    );
-    let decoded_shell = decode_powershell_encoded_command(
-        agy_hooks["01-shell"]["PreToolUse"][0]["hooks"][0]["command"]
-            .as_str()
-            .expect("command str"),
-    )
-    .expect("decode shell command");
-    let expected_script = store_root
-        .as_path()
-        .join("hooks")
-        .join("scripts")
-        .join("guard.js");
-    assert_eq!(
-        decoded_shell,
-        format!(
-            "& 'node' '{}' '--agent=agy' '--key=tok-123'; if (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}; exit $LASTEXITCODE",
-            expected_script.to_string_lossy()
-        )
-    );
-    assert_eq!(
-        agy_hooks["02-edit"]["PostToolUse"][0]["matcher"],
-        json!("write_to_file|replace_file_content|multi_replace_file_content")
-    );
-    let decoded_edit = decode_powershell_encoded_command(
-        agy_hooks["02-edit"]["PostToolUse"][0]["hooks"][0]["command"]
-            .as_str()
-            .expect("edit cmd str"),
-    )
-    .expect("decode edit command");
-    assert_eq!(decoded_edit, "echo agy edited");
-    assert!(agy_hooks["04-start"]["SessionStart"].is_array());
-    assert!(agy_hooks["05-end"]["Stop"].is_array());
-    assert!(agy_hooks.get("03-subagent").is_none());
-    assert!(agy_hooks.get("06-legacy-sync").is_none());
-
-    // agy config.json patch only sets [agy] keys (`quiet: true`), with Default permissions since no ${VAR} was substituted.
-    let agy_cfg_patch = find_patch(
-        &win_plan,
-        &home.join(".gemini").join("config").join("config.json"),
-    )
-    .expect("agy config.json patch");
-    assert_eq!(agy_cfg_patch.permissions, FilePermissions::Default);
-    assert_eq!(agy_cfg_patch.sections["quiet"], json!(true));
-
+    assert_claude_plan(&win_plan, home, &store_root).expect("structured fixture");
+    assert_agy_plan(&win_plan, home, &store_root).expect("structured fixture");
     // Unix platform emits direct POSIX commands for agy hooks.
     let unix_plan = plan_harness_generation(
         Harness::Agy,
@@ -707,4 +459,253 @@ deny = ["mcp(fixture/ping)"]
         !warning,
         "agy session without allow/ask/deny rules must not flag policy_rules_unenforced"
     );
+}
+
+fn write_platform_fixture(store_root: &StoreRoot) -> Result<(), Box<dyn std::error::Error>> {
+    init_store(store_root)?;
+
+    fs::write(
+        store_root.as_path().join("mcp").join("01-stdio.toml"),
+        "command = \"npx\"\nargs = [\"-y\", \"mcp-server\"]\n[env]\nAPI_TOKEN = \"${API_TOKEN}\"\nESCAPED = \"$${LITERAL}\"\n",
+    )?;
+    fs::write(
+        store_root.as_path().join("mcp").join("02-http.toml"),
+        "url = \"https://mcp.example.com/mcp\"\n[headers]\nAuthorization = \"Bearer ${HTTP_TOKEN}\"\n",
+    )?;
+    fs::write(
+        store_root.as_path().join("mcp").join("03-sse.toml"),
+        "transport = \"sse\"\nurl = \"https://legacy.example.com/sse\"\n",
+    )?;
+    fs::write(
+        store_root.as_path().join("mcp").join("04-disabled.toml"),
+        "enabled = false\ncommand = \"disabled\"\n",
+    )?;
+
+    fs::create_dir_all(store_root.as_path().join("hooks").join("scripts"))?;
+    fs::write(
+        store_root
+            .as_path()
+            .join("hooks")
+            .join("scripts")
+            .join("guard.js"),
+        "console.log('{}');\n",
+    )?;
+    fs::write(
+        store_root
+            .as_path()
+            .join("hooks")
+            .join("scripts")
+            .join("sync.sh"),
+        "#!/bin/sh\n",
+    )?;
+
+    fs::write(
+        store_root.as_path().join("hooks").join("01-shell.toml"),
+        "event = \"PreToolUse\"\ntool = \"shell\"\ntimeout = 60\n[command]\nruntime = \"node\"\nscript = \"guard.js\"\nargs = [\"--agent={harness}\", \"--key=${API_TOKEN}\"]\n",
+    )?;
+    fs::write(
+        store_root.as_path().join("hooks").join("02-edit.toml"),
+        "event = \"PostToolUse\"\ntool = \"edit\"\ncommand = \"echo {harness} edited\"\n",
+    )?;
+    fs::write(
+        store_root.as_path().join("hooks").join("03-subagent.toml"),
+        "harnesses = [\"claude\", \"agy\"]\nevent = \"PreToolUse\"\ntool = \"subagent\"\ncommand = \"echo subagent\"\n",
+    )?;
+    fs::write(
+        store_root.as_path().join("hooks").join("04-start.toml"),
+        "event = \"SessionStart\"\ncommand = \"echo start-{harness}\"\n",
+    )?;
+    fs::write(
+        store_root.as_path().join("hooks").join("05-end.toml"),
+        "event = \"SessionEnd\"\ncommand = \"echo stop-{harness}\"\n",
+    )?;
+    fs::write(
+        store_root
+            .as_path()
+            .join("hooks")
+            .join("06-legacy-sync.toml"),
+        "event = \"SessionEnd\"\n[command]\nscript = \"sync.sh\"\n",
+    )?;
+
+    fs::write(
+        store_root.as_path().join("settings.toml"),
+        "default_policy = \"standard-dev\"\n\n[claude]\nmodel = \"sonnet\"\n\n[claude.env]\nTOKEN = \"${API_TOKEN}\"\n\n[agy]\nquiet = true\n\n[machines.vps]\ndefault_policy = \"readonly-audit\"\n\n[machines.vps.claude]\nmodel = \"opus\"\n",
+    )?;
+
+    fs::write(
+        store_root.as_path().join("rules").join("note.md"),
+        "Markdown ignores ${API_TOKEN} and ${DOES_NOT_EXIST}.\n",
+    )?;
+    Ok(())
+}
+
+fn assert_claude_plan(
+    win_plan: &zaino_harness::GenerationPlan,
+    home: &std::path::Path,
+    store_root: &StoreRoot,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Markdown body untouched by ${VAR}.
+    let claude_rule = std::str::from_utf8(
+        &find_file(
+            win_plan,
+            &home.join(".claude").join("rules").join("note.md"),
+        )
+        .ok_or("claude note.md")?
+        .contents,
+    )?;
+    assert!(claude_rule.contains("${API_TOKEN} and ${DOES_NOT_EXIST}"));
+
+    // Claude ~/.claude.json keeps ${API_TOKEN} pass-through while unescaping $${LITERAL} -> ${LITERAL}.
+    let claude_json_patch =
+        find_patch(win_plan, &home.join(".claude.json")).ok_or("claude.json patch")?;
+    assert_eq!(claude_json_patch.permissions, FilePermissions::Default);
+    let claude_mcp = &claude_json_patch.sections["mcpServers"];
+    assert_eq!(
+        claude_mcp["01-stdio"]["env"]["API_TOKEN"],
+        json!("${API_TOKEN}")
+    );
+    assert_eq!(
+        claude_mcp["01-stdio"]["env"]["ESCAPED"],
+        json!("${LITERAL}")
+    );
+    assert_eq!(claude_mcp["02-http"]["type"], json!("http"));
+    assert_eq!(claude_mcp["03-sse"]["type"], json!("sse"));
+    assert!(claude_mcp.get("04-disabled").is_none());
+
+    // Claude ~/.claude/settings.json substitutes ${API_TOKEN} and marks UserOnly.
+    let claude_settings_patch = find_patch(win_plan, &home.join(".claude").join("settings.json"))
+        .ok_or("claude settings.json patch")?;
+    assert_eq!(claude_settings_patch.permissions, FilePermissions::UserOnly);
+    assert_eq!(
+        claude_settings_patch.sections["permissions"],
+        json!({ "defaultMode": "auto" })
+    );
+    assert_eq!(claude_settings_patch.sections["model"], json!("sonnet"));
+    assert_eq!(
+        claude_settings_patch.sections["env"],
+        json!({ "TOKEN": "tok-123" })
+    );
+    let claude_hooks = &claude_settings_patch.sections["hooks"];
+    assert_eq!(
+        claude_hooks["PreToolUse"][0]["matcher"],
+        json!("Bash|PowerShell")
+    );
+    let expected_claude_script = store_root
+        .as_path()
+        .join("hooks")
+        .join("scripts")
+        .join("guard.js");
+    assert_eq!(
+        claude_hooks["PreToolUse"][0]["hooks"][0]["command"],
+        json!("node")
+    );
+    assert_eq!(
+        claude_hooks["PreToolUse"][0]["hooks"][0]["args"],
+        json!([
+            expected_claude_script.to_string_lossy(),
+            "--agent=claude",
+            "--key=tok-123"
+        ])
+    );
+    assert_eq!(
+        claude_hooks["PreToolUse"][1]["matcher"],
+        json!("Agent|Task")
+    );
+    assert_eq!(
+        claude_hooks["PostToolUse"][0]["matcher"],
+        json!("Edit|Write")
+    );
+    assert_eq!(
+        claude_hooks["PostToolUse"][0]["hooks"][0]["command"],
+        json!("echo claude edited")
+    );
+    assert!(
+        claude_hooks["PostToolUse"][0]["hooks"][0]
+            .get("args")
+            .is_none()
+    );
+    Ok(())
+}
+
+fn assert_agy_plan(
+    win_plan: &zaino_harness::GenerationPlan,
+    home: &std::path::Path,
+    store_root: &StoreRoot,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // agy mcp_config.json substitutes secrets, skips sse, marks UserOnly.
+    let agy_mcp_file = find_file(
+        win_plan,
+        &home.join(".gemini").join("config").join("mcp_config.json"),
+    )
+    .ok_or("agy mcp_config.json")?;
+    assert_eq!(agy_mcp_file.permissions, FilePermissions::UserOnly);
+    let agy_mcp: Value = serde_json::from_slice(&agy_mcp_file.contents)?;
+    assert_eq!(
+        agy_mcp["mcpServers"]["01-stdio"]["env"]["API_TOKEN"],
+        json!("tok-123")
+    );
+    assert_eq!(
+        agy_mcp["mcpServers"]["01-stdio"]["env"]["ESCAPED"],
+        json!("${LITERAL}")
+    );
+    assert_eq!(
+        agy_mcp["mcpServers"]["02-http"]["headers"]["Authorization"],
+        json!("Bearer http-456")
+    );
+    assert!(agy_mcp["mcpServers"]["02-http"].get("type").is_none());
+    assert!(agy_mcp["mcpServers"].get("03-sse").is_none());
+
+    // agy hooks.json on Windows uses PowerShell -EncodedCommand and flat vs grouped layouts.
+    let agy_hooks_file = find_file(
+        win_plan,
+        &home.join(".gemini").join("config").join("hooks.json"),
+    )
+    .ok_or("agy hooks.json")?;
+    assert_eq!(agy_hooks_file.permissions, FilePermissions::UserOnly);
+    let agy_hooks: Value = serde_json::from_slice(&agy_hooks_file.contents)?;
+    assert_eq!(
+        agy_hooks["01-shell"]["PreToolUse"][0]["matcher"],
+        json!("run_command")
+    );
+    let decoded_shell = decode_powershell_encoded_command(
+        agy_hooks["01-shell"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .ok_or("command str")?,
+    )?;
+    let expected_script = store_root
+        .as_path()
+        .join("hooks")
+        .join("scripts")
+        .join("guard.js");
+    assert_eq!(
+        decoded_shell,
+        format!(
+            "& 'node' '{}' '--agent=agy' '--key=tok-123'; if (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}; exit $LASTEXITCODE",
+            expected_script.to_string_lossy()
+        )
+    );
+    assert_eq!(
+        agy_hooks["02-edit"]["PostToolUse"][0]["matcher"],
+        json!("write_to_file|replace_file_content|multi_replace_file_content")
+    );
+    let decoded_edit = decode_powershell_encoded_command(
+        agy_hooks["02-edit"]["PostToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .ok_or("edit cmd str")?,
+    )?;
+    assert_eq!(decoded_edit, "echo agy edited");
+    assert!(agy_hooks["04-start"]["SessionStart"].is_array());
+    assert!(agy_hooks["05-end"]["Stop"].is_array());
+    assert!(agy_hooks.get("03-subagent").is_none());
+    assert!(agy_hooks.get("06-legacy-sync").is_none());
+
+    // agy config.json patch only sets [agy] keys (`quiet: true`), with Default permissions since no ${VAR} was substituted.
+    let agy_cfg_patch = find_patch(
+        win_plan,
+        &home.join(".gemini").join("config").join("config.json"),
+    )
+    .ok_or("agy config.json patch")?;
+    assert_eq!(agy_cfg_patch.permissions, FilePermissions::Default);
+    assert_eq!(agy_cfg_patch.sections["quiet"], json!(true));
+    Ok(())
 }

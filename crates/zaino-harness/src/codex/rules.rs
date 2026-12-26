@@ -131,25 +131,15 @@ pub(super) fn plan_zaino_rules(
             match translate_policy_rule(&expanded, false) {
                 Ok(pattern) => deny_ask_lines.push(format_prefix_rule(&pattern, decision)),
                 Err(reason) => {
-                    plan.warnings
-                        .push(GenerationWarning::UnsupportedPolicyRule {
-                            harness: Harness::Codex,
-                            store_path: store_path.clone(),
-                            rule: raw_rule.clone(),
-                            reason: reason.to_owned(),
-                        });
-                    if is_shell_rule(&expanded) {
-                        match first_literal_token(&expanded) {
-                            Some(token) => {
-                                blocked_first_tokens
-                                    .entry(token)
-                                    .or_insert_with(|| raw_rule.clone());
-                            }
-                            None => {
-                                drop_all_allows.get_or_insert_with(|| raw_rule.clone());
-                            }
-                        }
-                    }
+                    record_unsupported_rule(
+                        plan,
+                        &store_path,
+                        raw_rule,
+                        reason,
+                        &expanded,
+                        &mut blocked_first_tokens,
+                        &mut drop_all_allows,
+                    );
                 }
             }
         }
@@ -406,6 +396,35 @@ pub(super) fn translate_policy_rule(
     Ok(tokens)
 }
 
+fn record_unsupported_rule(
+    plan: &mut GenerationPlan,
+    store_path: &str,
+    raw_rule: &str,
+    reason: &str,
+    expanded: &str,
+    blocked_first_tokens: &mut BTreeMap<String, String>,
+    drop_all_allows: &mut Option<String>,
+) {
+    plan.warnings
+        .push(GenerationWarning::UnsupportedPolicyRule {
+            harness: Harness::Codex,
+            store_path: store_path.to_owned(),
+            rule: raw_rule.to_owned(),
+            reason: reason.to_owned(),
+        });
+    if is_shell_rule(expanded) {
+        match first_literal_token(expanded) {
+            Some(token) => {
+                blocked_first_tokens
+                    .entry(token)
+                    .or_insert_with(|| raw_rule.to_owned());
+            }
+            None => {
+                drop_all_allows.get_or_insert_with(|| raw_rule.to_owned());
+            }
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::escape_starlark_string;

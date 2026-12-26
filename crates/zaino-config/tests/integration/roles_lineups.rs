@@ -131,15 +131,7 @@ harness = "agy"
     assert_eq!(minimal.instructions, None);
     assert_eq!(minimal.skills_mode, SkillsMode::All);
 
-    assert_eq!(store.lineups.len(), 1);
-    let lineup = store
-        .resolve_lineup("claude-orchestrates")
-        .expect("lineup present");
-    assert_eq!(lineup.name, "Claude orchestrates");
-    assert_eq!(lineup.roles["planner"].harness, "claude");
-    assert_eq!(lineup.roles["planner"].model.as_deref(), Some("opus"));
-    assert_eq!(lineup.roles["explorer"].harness, "agy");
-    assert_eq!(lineup.roles["explorer"].model, None);
+    assert_lineup_defaults(&store).expect("structured fixture");
 }
 
 #[test]
@@ -297,4 +289,19 @@ fn rejects_invalid_role_and_lineup_fields() {
             ..
         }
     ));
+}
+
+fn assert_lineup_defaults(
+    store: &zaino_config::StructuredStore,
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(store.lineups.len(), 1);
+    let lineup = store
+        .resolve_lineup("claude-orchestrates")
+        .ok_or("lineup present")?;
+    assert_eq!(lineup.name, "Claude orchestrates");
+    assert_eq!(lineup.roles["planner"].harness, "claude");
+    assert_eq!(lineup.roles["planner"].model.as_deref(), Some("opus"));
+    assert_eq!(lineup.roles["explorer"].harness, "agy");
+    assert_eq!(lineup.roles["explorer"].model, None);
+    Ok(())
 }

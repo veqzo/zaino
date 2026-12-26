@@ -18,21 +18,10 @@ use tokio_util::sync::CancellationToken;
 use zaino_config::MachineName;
 use zaino_protocol::{
     ConfigChangedNotification, DaemonAuth, DaemonShutdownResult, JSONRPC_VERSION, JsonRpcError,
-    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, METHOD_CONFIG_ADOPT,
-    METHOD_CONFIG_ADOPT_INTO_SOURCE, METHOD_CONFIG_APPROVE, METHOD_CONFIG_IMPORT_FILE,
-    METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART,
-    METHOD_DAEMON_SHUTDOWN, METHOD_DAEMON_STATUS, METHOD_DIRECTORIES_SUGGEST,
-    METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
-    METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
-    METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SESSION_ARCHIVE, METHOD_SESSION_CANCEL,
-    METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST, METHOD_SESSION_PERMISSION,
-    METHOD_SESSION_PROMPT, METHOD_SESSION_SET_MODE, METHOD_SESSION_SET_MODEL,
-    METHOD_SESSION_SUBSCRIBE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN,
-    METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST, NOTIFY_CONFIG_CHANGED,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, Method, NOTIFY_CONFIG_CHANGED,
     NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED, PackagesChangedNotification,
     SyncStatusChangedNotification,
 };
-use zaino_protocol::{METHOD_LINEUP_ACTIVATE, METHOD_LINEUP_LIST};
 
 use crate::git::with_git_cancellation;
 use crate::identity::{read_env_machine, resolve_machine_identity};
@@ -78,11 +67,13 @@ pub(crate) struct ServerState {
     pub(crate) sessions: Arc<SessionManager>,
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) async fn dispatch_request(
     state: &ServerState,
     visibility: &crate::session::ticket_cache::Visibility,
     client: &mut Option<zaino_protocol::ClientCapabilities>,
     req: JsonRpcRequest,
+    method: Option<Method>,
     cancellation: CancellationToken,
     publishing: &CancellationToken,
 ) -> Option<(JsonRpcResponse, bool)> {
@@ -99,104 +90,92 @@ pub(crate) async fn dispatch_request(
     // Notifications from client without `id` do not expect a response, except invalid requests.
     let id = req.id?;
 
-    if req.method != METHOD_INITIALIZE && client.is_none() {
+    if method != Some(Method::Initialize) && client.is_none() {
         return Some((
             JsonRpcResponse::err(Some(id), JsonRpcError::not_initialized()),
             false,
         ));
     }
 
-    let result = match req.method.as_str() {
-        METHOD_INITIALIZE => handle_initialize(state, client, req.params).await,
-        METHOD_DAEMON_STATUS => handle_daemon_status(state, req.params).await,
-        METHOD_DAEMON_RESTART => handle_daemon_restart(state, req.params),
-        METHOD_DAEMON_SHUTDOWN => reject_unexpected_params(req.params)
+    let Some(method) = method else {
+        return Some((
+            JsonRpcResponse::err(Some(id), JsonRpcError::method_not_found(&req.method)),
+            false,
+        ));
+    };
+    let result = match method {
+        Method::Initialize => handle_initialize(state, client, req.params).await,
+        Method::DaemonStatus => handle_daemon_status(state, req.params).await,
+        Method::DaemonRestart => handle_daemon_restart(state, req.params),
+        Method::DaemonShutdown => reject_unexpected_params(req.params)
             .and_then(|()| to_json(&DaemonShutdownResult { accepted: true })),
-        METHOD_CONFIG_LIST => handle_config_list(state, req.params).await,
-        METHOD_CONFIG_READ => handle_config_read(state, req.params).await,
-        METHOD_CONFIG_ADOPT => handle_config_adopt(state, req.params).await,
-        METHOD_CONFIG_ADOPT_INTO_SOURCE => {
+        Method::ConfigList => handle_config_list(state, req.params).await,
+        Method::ConfigRead => handle_config_read(state, req.params).await,
+        Method::ConfigAdopt => handle_config_adopt(state, req.params).await,
+        Method::ConfigAdoptIntoSource => {
             handle_config_adopt_into_source(state, req.params, cancellation).await
         }
-        METHOD_CONFIG_REGENERATE => handle_config_regenerate(state, req.params).await,
-        METHOD_CONFIG_APPROVE => handle_config_approve(state, req.params).await,
-        METHOD_CONFIG_IMPORT_FILE => handle_config_import_file(state, req.params).await,
-        METHOD_EFFECTIVE_COMPUTE => handle_effective_compute(state, req.params, cancellation).await,
-        METHOD_DIRECTORIES_SUGGEST => handle_directories_suggest(state, req.params).await,
-        METHOD_PACKAGES_LIST => handle_packages_list(state, req.params, cancellation).await,
-        METHOD_PACKAGES_DISCOVER => handle_packages_discover(state, req.params, cancellation).await,
-        METHOD_PACKAGES_ADD => handle_packages_add(state, req.params, cancellation).await,
-        METHOD_PACKAGES_CHECK_UPDATES => {
+        Method::ConfigRegenerate => handle_config_regenerate(state, req.params).await,
+        Method::ConfigApprove => handle_config_approve(state, req.params).await,
+        Method::ConfigImportFile => handle_config_import_file(state, req.params).await,
+        Method::EffectiveCompute => handle_effective_compute(state, req.params, cancellation).await,
+        Method::DirectoriesSuggest => handle_directories_suggest(state, req.params).await,
+        Method::PackagesList => handle_packages_list(state, req.params, cancellation).await,
+        Method::PackagesDiscover => handle_packages_discover(state, req.params, cancellation).await,
+        Method::PackagesAdd => handle_packages_add(state, req.params, cancellation).await,
+        Method::PackagesCheckUpdates => {
             handle_packages_check_updates(state, req.params, cancellation).await
         }
-        METHOD_PACKAGES_UPDATE => handle_packages_update(state, req.params, cancellation).await,
-        METHOD_PACKAGES_REMOVE => handle_packages_remove(state, req.params, cancellation).await,
-        METHOD_SYNC_STATUS => handle_sync_status(state, req.params, cancellation).await,
-        METHOD_SYNC_RUN => handle_sync_run(state, req.params, cancellation).await,
-        METHOD_SETTINGS_GET => handle_settings_get(state, req.params).await,
-        METHOD_SETTINGS_UPDATE => handle_settings_update(state, req.params).await,
-        METHOD_WORKSPACE_ADD => handle_workspace_add(state, req.params).await,
-        zaino_protocol::METHOD_COMPLETE_PATHS => {
-            completion::complete(state, req.params, cancellation).await
-        }
-        zaino_protocol::METHOD_WORKSPACE_DIFF | zaino_protocol::METHOD_WORKSPACE_FILE_DIFF => {
+        Method::PackagesUpdate => handle_packages_update(state, req.params, cancellation).await,
+        Method::PackagesRemove => handle_packages_remove(state, req.params, cancellation).await,
+        Method::SyncStatus => handle_sync_status(state, req.params, cancellation).await,
+        Method::SyncRun => handle_sync_run(state, req.params, cancellation).await,
+        Method::SettingsGet => handle_settings_get(state, req.params).await,
+        Method::SettingsUpdate => handle_settings_update(state, req.params).await,
+        Method::WorkspaceAdd => handle_workspace_add(state, req.params).await,
+        Method::CompletePaths => completion::complete(state, req.params, cancellation).await,
+        Method::WorkspaceDiff | Method::WorkspaceFileDiff => {
             workspace::diff(
                 state,
                 req.params,
-                req.method == zaino_protocol::METHOD_WORKSPACE_FILE_DIFF,
+                method == Method::WorkspaceFileDiff,
                 cancellation,
             )
             .await
         }
-        zaino_protocol::METHOD_WORKSPACE_CREATE_WORKTREE => {
-            workspace::create_worktree(state, req.params)
-        }
-        zaino_protocol::METHOD_WORKSPACE_ARCHIVE => {
-            workspace::archive(state, req.params, cancellation).await
-        }
-        zaino_protocol::METHOD_WORKSPACE_RUN_SCRIPT => {
+        Method::WorkspaceCreateWorktree => workspace::create_worktree(state, req.params),
+        Method::WorkspaceArchive => workspace::archive(state, req.params, cancellation).await,
+        Method::WorkspaceRunScript => {
             workspace::check_script(state, req.params, cancellation).await
         }
-        zaino_protocol::METHOD_WORKSPACE_CANCEL_OPERATION => {
-            workspace::cancel_operation(state, req.params)
-        }
-        METHOD_WORKSPACE_LIST => handle_workspace_list(state, req.params).await,
-        METHOD_LINEUP_LIST => lineup::list(state, req.params).await,
-        METHOD_LINEUP_ACTIVATE => lineup::activate(state, req.params).await,
-        zaino_protocol::METHOD_USAGE_GET => match reject_unexpected_params(req.params) {
+        Method::WorkspaceCancelOperation => workspace::cancel_operation(state, req.params),
+        Method::WorkspaceList => handle_workspace_list(state, req.params).await,
+        Method::LineupList => lineup::list(state, req.params).await,
+        Method::LineupActivate => lineup::activate(state, req.params).await,
+        Method::UsageGet => match reject_unexpected_params(req.params) {
             Ok(()) => to_json(&state.usage.get().await),
             Err(error) => Err(error),
         },
-        zaino_protocol::METHOD_USAGE_REFRESH => {
-            handle_usage_refresh(state, req.params, &cancellation).await
-        }
-        zaino_protocol::METHOD_RTK_STATUS
-        | zaino_protocol::METHOD_RTK_INSTALL
-        | zaino_protocol::METHOD_RTK_WIRE => {
+        Method::UsageRefresh => handle_usage_refresh(state, req.params, &cancellation).await,
+        Method::RtkStatus | Method::RtkInstall | Method::RtkWire => {
             rtk::handle(state, &req.method, req.params, cancellation).await
         }
-        METHOD_SESSION_CREATE => {
+        Method::SessionCreate => {
             handle_session_create(state, req.params, cancellation, publishing).await
         }
-        METHOD_SESSION_LIST => handle_session_list(state, req.params).await,
-        METHOD_SESSION_GET => handle_session_get(state, req.params).await,
-        METHOD_SESSION_PROMPT => handle_session_prompt(state, req.params).await,
-        METHOD_SESSION_CANCEL => handle_session_cancel(state, req.params).await,
-        METHOD_SESSION_SET_MODEL => handle_session_set_model(state, req.params).await,
-        METHOD_SESSION_SET_MODE => handle_session_set_mode(state, req.params).await,
-        METHOD_SESSION_PERMISSION => handle_session_permission(state, req.params).await,
-        METHOD_SESSION_ARCHIVE => handle_session_archive(state, req.params).await,
-        zaino_protocol::METHOD_SESSION_PROGRESS_PIN => {
-            session::pin(state, req.params, cancellation).await
-        }
-        zaino_protocol::METHOD_SESSION_PROGRESS_UNPIN => session::unpin(state, req.params).await,
-        zaino_protocol::METHOD_SESSION_PROGRESS_REFRESH => {
-            session::refresh(state, req.params, cancellation).await
-        }
-        zaino_protocol::METHOD_SESSION_PROGRESS_SHOWN => {
-            session::shown(state, visibility, req.params)
-        }
-        METHOD_SESSION_SUBSCRIBE => {
+        Method::SessionList => handle_session_list(state, req.params).await,
+        Method::SessionGet => handle_session_get(state, req.params).await,
+        Method::SessionPrompt => handle_session_prompt(state, req.params).await,
+        Method::SessionCancel => handle_session_cancel(state, req.params).await,
+        Method::SessionSetModel => handle_session_set_model(state, req.params).await,
+        Method::SessionSetMode => handle_session_set_mode(state, req.params).await,
+        Method::SessionPermission => handle_session_permission(state, req.params).await,
+        Method::SessionArchive => handle_session_archive(state, req.params).await,
+        Method::SessionProgressPin => session::pin(state, req.params, cancellation).await,
+        Method::SessionProgressUnpin => session::unpin(state, req.params).await,
+        Method::SessionProgressRefresh => session::refresh(state, req.params, cancellation).await,
+        Method::SessionProgressShown => session::shown(state, visibility, req.params),
+        Method::SessionSubscribe => {
             handle_session_subscribe(
                 state,
                 visibility,
@@ -205,10 +184,10 @@ pub(crate) async fn dispatch_request(
             )
             .await
         }
-        other => Err(JsonRpcError::method_not_found(other)),
+        Method::RequestCancel => Err(JsonRpcError::method_not_found(&req.method)),
     };
 
-    let stop = result.is_ok() && req.method == METHOD_DAEMON_SHUTDOWN;
+    let stop = result.is_ok() && method == Method::DaemonShutdown;
     let response = match result {
         Ok(val) => JsonRpcResponse::ok(id, val),
         Err(err) => JsonRpcResponse::err(Some(id), err),

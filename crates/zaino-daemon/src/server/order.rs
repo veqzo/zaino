@@ -1,10 +1,12 @@
 //! Order of the requests of one connection (ARCHITECTURE.md, "Request order").
 
+#![deny(clippy::wildcard_enum_match_arm)]
+
 use std::collections::HashMap;
 
 use serde_json::Value;
 use tokio_util::sync::{CancellationToken, DropGuard};
-use zaino_protocol as rpc;
+use zaino_protocol::Method;
 
 /// A thing that requests change. Changes to the same thing keep their arrival order.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -24,7 +26,7 @@ struct Rule {
     changes: Option<Lane>,
 }
 
-fn rule(method: &str, params: Option<&Value>) -> Rule {
+fn rule(method: Method, params: Option<&Value>) -> Rule {
     let session = || {
         params
             .and_then(|params| params.get("session_id"))
@@ -40,68 +42,72 @@ fn rule(method: &str, params: Option<&Value>) -> Rule {
         ..Rule::default()
     };
     match method {
-        rpc::METHOD_CONFIG_ADOPT
-        | rpc::METHOD_CONFIG_ADOPT_INTO_SOURCE
-        | rpc::METHOD_CONFIG_REGENERATE
-        | rpc::METHOD_CONFIG_APPROVE
-        | rpc::METHOD_CONFIG_IMPORT_FILE
-        | rpc::METHOD_SETTINGS_UPDATE
-        | rpc::METHOD_LINEUP_ACTIVATE
-        | rpc::METHOD_PACKAGES_ADD
-        | rpc::METHOD_PACKAGES_DISCOVER
-        | rpc::METHOD_PACKAGES_CHECK_UPDATES
-        | rpc::METHOD_PACKAGES_UPDATE
-        | rpc::METHOD_PACKAGES_REMOVE
-        | rpc::METHOD_SYNC_RUN => changes(Lane::Store),
-        rpc::METHOD_CONFIG_LIST
-        | rpc::METHOD_CONFIG_READ
-        | rpc::METHOD_SETTINGS_GET
-        | rpc::METHOD_PACKAGES_LIST
-        | rpc::METHOD_SYNC_STATUS
-        | rpc::METHOD_LINEUP_LIST => follows(vec![Lane::Store]),
-        rpc::METHOD_WORKSPACE_ADD
-        | rpc::METHOD_WORKSPACE_CREATE_WORKTREE
-        | rpc::METHOD_WORKSPACE_ARCHIVE
-        | rpc::METHOD_WORKSPACE_RUN_SCRIPT => changes(Lane::Workspaces),
-        rpc::METHOD_WORKSPACE_LIST
-        | rpc::METHOD_WORKSPACE_DIFF
-        | rpc::METHOD_WORKSPACE_FILE_DIFF
-        | rpc::METHOD_DIRECTORIES_SUGGEST
-        | rpc::METHOD_COMPLETE_PATHS => follows(vec![Lane::Workspaces]),
+        Method::ConfigAdopt
+        | Method::ConfigAdoptIntoSource
+        | Method::ConfigRegenerate
+        | Method::ConfigApprove
+        | Method::ConfigImportFile
+        | Method::SettingsUpdate
+        | Method::LineupActivate
+        | Method::PackagesAdd
+        | Method::PackagesDiscover
+        | Method::PackagesCheckUpdates
+        | Method::PackagesUpdate
+        | Method::PackagesRemove
+        | Method::SyncRun => changes(Lane::Store),
+        Method::ConfigList
+        | Method::ConfigRead
+        | Method::SettingsGet
+        | Method::PackagesList
+        | Method::SyncStatus
+        | Method::LineupList => follows(vec![Lane::Store]),
+        Method::WorkspaceAdd
+        | Method::WorkspaceCreateWorktree
+        | Method::WorkspaceArchive
+        | Method::WorkspaceRunScript => changes(Lane::Workspaces),
+        Method::WorkspaceList
+        | Method::WorkspaceDiff
+        | Method::WorkspaceFileDiff
+        | Method::DirectoriesSuggest
+        | Method::CompletePaths => follows(vec![Lane::Workspaces]),
         // A start reads the Store and the Workspaces. Nothing waits for it.
-        rpc::METHOD_SESSION_CREATE | rpc::METHOD_EFFECTIVE_COMPUTE => {
+        Method::SessionCreate | Method::EffectiveCompute => {
             follows(vec![Lane::Store, Lane::Workspaces])
         }
-        rpc::METHOD_RTK_INSTALL => changes(Lane::Rtk),
-        rpc::METHOD_RTK_WIRE => Rule {
+        Method::RtkInstall => changes(Lane::Rtk),
+        Method::RtkWire => Rule {
             follows: vec![Lane::Rtk],
             changes: Some(Lane::Store),
             ..Rule::default()
         },
-        rpc::METHOD_RTK_STATUS => follows(vec![Lane::Rtk, Lane::Store]),
-        rpc::METHOD_SESSION_PROMPT
-        | rpc::METHOD_SESSION_CANCEL
-        | rpc::METHOD_SESSION_SET_MODEL
-        | rpc::METHOD_SESSION_SET_MODE
-        | rpc::METHOD_SESSION_PERMISSION
-        | rpc::METHOD_SESSION_ARCHIVE
-        | rpc::METHOD_SESSION_PROGRESS_PIN
-        | rpc::METHOD_SESSION_PROGRESS_UNPIN
-        | rpc::METHOD_SESSION_PROGRESS_REFRESH => Rule {
+        Method::RtkStatus => follows(vec![Lane::Rtk, Lane::Store]),
+        Method::SessionPrompt
+        | Method::SessionCancel
+        | Method::SessionSetModel
+        | Method::SessionSetMode
+        | Method::SessionPermission
+        | Method::SessionArchive
+        | Method::SessionProgressPin
+        | Method::SessionProgressUnpin
+        | Method::SessionProgressRefresh => Rule {
             changes: session(),
             ..Rule::default()
         },
-        rpc::METHOD_SESSION_GET | rpc::METHOD_SESSION_SUBSCRIBE => {
-            follows(session().into_iter().collect())
-        }
-        rpc::METHOD_SESSION_PROGRESS_SHOWN => changes(Lane::Shown),
-        rpc::METHOD_DAEMON_SHUTDOWN | rpc::METHOD_DAEMON_RESTART => Rule {
+        Method::SessionGet | Method::SessionSubscribe => follows(session().into_iter().collect()),
+        Method::SessionProgressShown => changes(Lane::Shown),
+        Method::DaemonShutdown | Method::DaemonRestart => Rule {
             follows: vec![Lane::Store, Lane::Workspaces, Lane::Rtk],
             follows_sessions: true,
             ..Rule::default()
         },
         // `workspace.cancel_operation` must pass the operations it stops.
-        _ => Rule::default(),
+        Method::Initialize
+        | Method::DaemonStatus
+        | Method::SessionList
+        | Method::UsageGet
+        | Method::UsageRefresh
+        | Method::WorkspaceCancelOperation
+        | Method::RequestCancel => Rule::default(),
     }
 }
 
@@ -119,8 +125,8 @@ pub(super) struct Turn {
 
 impl Order {
     /// Call this in arrival order.
-    pub(super) fn enter(&mut self, method: &str, params: Option<&Value>) -> Turn {
-        let rule = rule(method, params);
+    pub(super) fn enter(&mut self, method: Option<Method>, params: Option<&Value>) -> Turn {
+        let rule = method.map_or_else(Rule::default, |method| rule(method, params));
         let done = CancellationToken::new();
         let after = self
             .0
@@ -158,6 +164,23 @@ impl Turn {
 mod tests {
     use super::*;
 
+    #[test]
+    fn independent_requests_have_no_ordering_constraints() {
+        for method in [
+            Method::Initialize,
+            Method::DaemonStatus,
+            Method::SessionList,
+            Method::UsageGet,
+            Method::UsageRefresh,
+            Method::WorkspaceCancelOperation,
+        ] {
+            let rule = rule(method, None);
+            assert!(rule.follows.is_empty());
+            assert!(!rule.follows_sessions);
+            assert!(rule.changes.is_none());
+        }
+    }
+
     async fn ready(turn: &Turn) -> bool {
         tokio::time::timeout(std::time::Duration::from_millis(20), turn.wait())
             .await
@@ -169,11 +192,11 @@ mod tests {
         let mut order = Order::default();
         let one = serde_json::json!({"session_id": "sess-1"});
         let two = serde_json::json!({"session_id": "sess-2"});
-        let prompt = order.enter(rpc::METHOD_SESSION_PROMPT, Some(&one));
-        let permission = order.enter(rpc::METHOD_SESSION_PERMISSION, Some(&one));
-        let get = order.enter(rpc::METHOD_SESSION_GET, Some(&one));
-        let other = order.enter(rpc::METHOD_SESSION_PROMPT, Some(&two));
-        let shutdown = order.enter(rpc::METHOD_DAEMON_SHUTDOWN, None);
+        let prompt = order.enter(Some(Method::SessionPrompt), Some(&one));
+        let permission = order.enter(Some(Method::SessionPermission), Some(&one));
+        let get = order.enter(Some(Method::SessionGet), Some(&one));
+        let other = order.enter(Some(Method::SessionPrompt), Some(&two));
+        let shutdown = order.enter(Some(Method::DaemonShutdown), None);
 
         assert!(ready(&prompt).await && ready(&other).await);
         assert!(!ready(&permission).await && !ready(&get).await);
@@ -188,15 +211,15 @@ mod tests {
     #[tokio::test]
     async fn a_start_follows_changes_and_blocks_nothing() {
         let mut order = Order::default();
-        let settings = order.enter(rpc::METHOD_SETTINGS_UPDATE, None);
-        let create = order.enter(rpc::METHOD_SESSION_CREATE, None);
-        let diff = order.enter(rpc::METHOD_WORKSPACE_DIFF, None);
-        let list = order.enter(rpc::METHOD_SESSION_LIST, None);
+        let settings = order.enter(Some(Method::SettingsUpdate), None);
+        let create = order.enter(Some(Method::SessionCreate), None);
+        let diff = order.enter(Some(Method::WorkspaceDiff), None);
+        let list = order.enter(Some(Method::SessionList), None);
         assert!(!ready(&create).await);
         assert!(ready(&diff).await && ready(&list).await);
         drop(settings);
         assert!(ready(&create).await);
-        let next = order.enter(rpc::METHOD_SETTINGS_UPDATE, None);
+        let next = order.enter(Some(Method::SettingsUpdate), None);
         assert!(ready(&next).await);
     }
 }

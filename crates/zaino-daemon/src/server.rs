@@ -28,7 +28,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::sync::CancellationToken;
 use zaino_protocol::{
     BindAddrError, Frame, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES,
-    NOTIFY_LISTS_CHANGED, RequestId, WS_PING_INTERVAL, WS_READ_TIMEOUT, receiver_limits,
+    Method, NOTIFY_LISTS_CHANGED, RequestId, WS_PING_INTERVAL, WS_READ_TIMEOUT, receiver_limits,
     resolve_bind_addr as resolve_shared_bind_addr,
 };
 
@@ -1073,25 +1073,27 @@ impl Requests {
             Ok(request) => request,
             Err(resp) => return Received::Answer(None, resp),
         };
+        let method = Method::parse(&request.method);
         if request.id.is_none() {
-            self.notification(request);
+            self.notification(method, request);
             return Received::Started;
         }
         let cancel = self.connection.child_token();
         // Later requests need the capabilities, so `initialize` runs in place.
-        if request.method == zaino_protocol::METHOD_INITIALIZE {
-            let method = request.method.clone();
+        if method == Some(Method::Initialize) {
+            let name = request.method.clone();
             let outcome = dispatch_request(
                 &self.state,
                 &self.visibility,
                 &mut self.client,
                 request,
+                method,
                 cancel,
                 &CancellationToken::new(),
             )
             .await;
             return outcome.map_or(Received::Started, |(resp, _)| {
-                Received::Answer(Some(method), Box::new(resp))
+                Received::Answer(Some(name), Box::new(resp))
             });
         }
         // The oldest open request does not count against the byte limit.
@@ -1107,14 +1109,14 @@ impl Requests {
             return Received::Overload;
         }
         // A new completion replaces the one before it.
-        if request.method == zaino_protocol::METHOD_COMPLETE_PATHS
+        if method == Some(Method::CompletePaths)
             && let Some(previous) = self.completion.replace(cancel.clone())
         {
             previous.cancel();
         }
-        let turn = self.order.enter(&request.method, request.params.as_ref());
+        let turn = self.order.enter(method, request.params.as_ref());
         let id = request.id.clone();
-        let method = request.method.clone();
+        let name = request.method.clone();
         let (state, visibility) = (self.state.clone(), self.visibility.clone());
         let mut client = self.client.clone();
         let (connection, token) = (self.connection.clone(), cancel.clone());
@@ -1142,10 +1144,19 @@ impl Requests {
                 return Some((JsonRpcResponse::err(request.id, error), false));
             }
             // A start emits only when it publishes the Session, which can be much later.
-            if request.method != zaino_protocol::METHOD_SESSION_CREATE {
+            if method != Some(Method::SessionCreate) {
                 started.cancel();
             }
-            dispatch_request(&state, &visibility, &mut client, request, token, &started).await
+            dispatch_request(
+                &state,
+                &visibility,
+                &mut client,
+                request,
+                method,
+                token,
+                &started,
+            )
+            .await
         });
         self.open.insert(
             task.id(),
@@ -1153,7 +1164,7 @@ impl Requests {
                 number: self.next_number,
                 bytes: raw.len(),
                 id,
-                method,
+                method: name,
                 cancel,
                 emitting,
             },
@@ -1162,8 +1173,8 @@ impl Requests {
         Received::Started
     }
 
-    fn notification(&self, request: JsonRpcRequest) {
-        if self.client.is_none() || request.method != zaino_protocol::METHOD_REQUEST_CANCEL {
+    fn notification(&self, method: Option<Method>, request: JsonRpcRequest) {
+        if self.client.is_none() || method != Some(Method::RequestCancel) {
             return;
         }
         let Some(Ok(params)) = request

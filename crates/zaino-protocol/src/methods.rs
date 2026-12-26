@@ -5,6 +5,96 @@ use serde::{Deserialize, Serialize};
 
 use crate::ProtocolVersion;
 
+macro_rules! methods {
+    ($($variant:ident => $name:ident,)+) => {
+        /// Known JSON-RPC methods sent to the Daemon.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum Method {
+            $(#[doc = concat!("See [`crate::", stringify!($name), "`].")]
+            $variant,)+
+        }
+
+        impl Method {
+            /// Recognizes an exact wire name.
+            #[must_use]
+            pub fn parse(name: &str) -> Option<Self> {
+                match name {
+                    $(crate::$name => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
+            /// Returns the wire name.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => crate::$name,)+
+                }
+            }
+        }
+
+        /// Time limit class and repeat rule of every request method.
+        pub const METHOD_RULES: &[crate::MethodRule] = &[$(Method::$variant.rule(),)+];
+    };
+}
+
+methods! {
+    Initialize => METHOD_INITIALIZE,
+    DaemonStatus => METHOD_DAEMON_STATUS,
+    DaemonRestart => METHOD_DAEMON_RESTART,
+    DaemonShutdown => METHOD_DAEMON_SHUTDOWN,
+    ConfigList => METHOD_CONFIG_LIST,
+    ConfigRead => METHOD_CONFIG_READ,
+    ConfigAdopt => METHOD_CONFIG_ADOPT,
+    ConfigAdoptIntoSource => METHOD_CONFIG_ADOPT_INTO_SOURCE,
+    ConfigRegenerate => METHOD_CONFIG_REGENERATE,
+    ConfigImportFile => METHOD_CONFIG_IMPORT_FILE,
+    ConfigApprove => METHOD_CONFIG_APPROVE,
+    EffectiveCompute => METHOD_EFFECTIVE_COMPUTE,
+    DirectoriesSuggest => METHOD_DIRECTORIES_SUGGEST,
+    CompletePaths => METHOD_COMPLETE_PATHS,
+    PackagesList => METHOD_PACKAGES_LIST,
+    PackagesDiscover => METHOD_PACKAGES_DISCOVER,
+    PackagesAdd => METHOD_PACKAGES_ADD,
+    PackagesCheckUpdates => METHOD_PACKAGES_CHECK_UPDATES,
+    PackagesUpdate => METHOD_PACKAGES_UPDATE,
+    PackagesRemove => METHOD_PACKAGES_REMOVE,
+    SyncStatus => METHOD_SYNC_STATUS,
+    SyncRun => METHOD_SYNC_RUN,
+    SettingsGet => METHOD_SETTINGS_GET,
+    SettingsUpdate => METHOD_SETTINGS_UPDATE,
+    WorkspaceAdd => METHOD_WORKSPACE_ADD,
+    WorkspaceList => METHOD_WORKSPACE_LIST,
+    WorkspaceDiff => METHOD_WORKSPACE_DIFF,
+    WorkspaceFileDiff => METHOD_WORKSPACE_FILE_DIFF,
+    WorkspaceCreateWorktree => METHOD_WORKSPACE_CREATE_WORKTREE,
+    WorkspaceArchive => METHOD_WORKSPACE_ARCHIVE,
+    WorkspaceRunScript => METHOD_WORKSPACE_RUN_SCRIPT,
+    WorkspaceCancelOperation => METHOD_WORKSPACE_CANCEL_OPERATION,
+    SessionCreate => METHOD_SESSION_CREATE,
+    SessionList => METHOD_SESSION_LIST,
+    SessionGet => METHOD_SESSION_GET,
+    SessionPrompt => METHOD_SESSION_PROMPT,
+    SessionCancel => METHOD_SESSION_CANCEL,
+    SessionSetModel => METHOD_SESSION_SET_MODEL,
+    SessionSetMode => METHOD_SESSION_SET_MODE,
+    SessionPermission => METHOD_SESSION_PERMISSION,
+    SessionArchive => METHOD_SESSION_ARCHIVE,
+    SessionSubscribe => METHOD_SESSION_SUBSCRIBE,
+    SessionProgressRefresh => METHOD_SESSION_PROGRESS_REFRESH,
+    SessionProgressShown => METHOD_SESSION_PROGRESS_SHOWN,
+    SessionProgressPin => METHOD_SESSION_PROGRESS_PIN,
+    SessionProgressUnpin => METHOD_SESSION_PROGRESS_UNPIN,
+    LineupList => METHOD_LINEUP_LIST,
+    LineupActivate => METHOD_LINEUP_ACTIVATE,
+    UsageGet => METHOD_USAGE_GET,
+    UsageRefresh => METHOD_USAGE_REFRESH,
+    RtkStatus => METHOD_RTK_STATUS,
+    RtkInstall => METHOD_RTK_INSTALL,
+    RtkWire => METHOD_RTK_WIRE,
+    RequestCancel => METHOD_REQUEST_CANCEL,
+}
+
 /// Method name for connection handshake and capability negotiation.
 pub const METHOD_INITIALIZE: &str = "initialize";
 /// Method name for Daemon health and environment status.

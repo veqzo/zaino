@@ -976,7 +976,7 @@ impl RightPanel {
                     .mt(unit(8.0))
                     .text_size(unit(34.0))
                     .text_color(colors::TEXT.to_hsla())
-                    .child(format!("≈{}", format_tokens(estimate))),
+                    .child(format!("≈{}", crate::model::format_tokens(estimate))),
             )
             .child(
                 div()
@@ -1196,18 +1196,6 @@ impl RightPanel {
                 }
             }))
     }
-}
-
-pub(super) fn format_tokens(tokens: usize) -> String {
-    let digits = tokens.to_string();
-    let mut formatted = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, character) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            formatted.push(',');
-        }
-        formatted.push(character);
-    }
-    formatted
 }
 
 fn panel_shortcut() -> String {

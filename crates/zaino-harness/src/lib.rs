@@ -51,7 +51,7 @@ pub use plan::{
     passthrough_partial_json_targets, plan_generation, plan_generation_with_command_filter,
     plan_harness_generation, plan_harness_generation_with_command_filter, visible_approval_spaces,
 };
-pub use toml_merge::merge_toml;
+pub use toml_merge::{merge_toml, remove_toml_keys};
 pub use zaino_config::FilePermissions;
 
 /// Loads the Store with all registered Harness settings enabled.

@@ -11,11 +11,144 @@ pub fn merge_toml(existing: &str, patch: &str) -> Result<String, toml_edit::Toml
     if !existing.is_empty() && !existing.ends_with('\n') && output.ends_with('\n') {
         output.pop();
     }
-    if existing.contains("\r\n") {
-        output = output.replace('\n', "\r\n");
-    }
+    output = restore_line_endings(existing, &output);
     drop(output.parse::<DocumentMut>()?);
     Ok(output)
+}
+
+/// Removes owned TOML key paths in memory, pruning parent tables emptied by removal.
+pub fn remove_toml_keys(existing: &str, paths: &[&[&str]]) -> Result<String, toml_edit::TomlError> {
+    let mut document = existing.parse::<DocumentMut>()?;
+    for path in paths {
+        if !path.is_empty() {
+            remove_path(document.as_table_mut(), path);
+        }
+    }
+    let mut output = document.to_string();
+    if !existing.is_empty() && !existing.ends_with('\n') && output.ends_with('\n') {
+        output.pop();
+    }
+    output = restore_line_endings(existing, &output);
+    drop(output.parse::<DocumentMut>()?);
+    Ok(output)
+}
+
+fn split_lines_with_eol(text: &str) -> Vec<(&str, &str)> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let bytes = text.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\n' {
+            let (end, eol) = if idx > start && bytes[idx - 1] == b'\r' {
+                (idx - 1, "\r\n")
+            } else {
+                (idx, "\n")
+            };
+            lines.push((&text[start..end], eol));
+            start = idx + 1;
+        }
+        idx += 1;
+    }
+    if start < text.len() {
+        lines.push((&text[start..], ""));
+    }
+    lines
+}
+
+fn restore_line_endings(existing: &str, edited: &str) -> String {
+    if !existing.contains("\r\n") {
+        return edited.to_owned();
+    }
+    if is_crlf_only(existing) {
+        return normalize_newlines_to_crlf(edited);
+    }
+
+    let orig = split_lines_with_eol(existing);
+    let next = split_lines_with_eol(edited);
+    let mut out = String::with_capacity(edited.len() + orig.len());
+    let mut oi = 0usize;
+    let mut ni = 0usize;
+    while ni < next.len() {
+        let (text, out_eol) = next[ni];
+        let matched = orig[oi..].iter().position(|(o_text, _)| *o_text == text);
+        let chosen_eol = if out_eol.is_empty() {
+            ""
+        } else if let Some(rel) = matched {
+            let orig_eol = orig[oi + rel].1;
+            oi += rel + 1;
+            if orig_eol.is_empty() {
+                out_eol
+            } else {
+                orig_eol
+            }
+        } else if let Some(orig_eol) = orig.get(oi).map(|(_, eol)| *eol).filter(|e| !e.is_empty()) {
+            // Unmatched edited line inherits the EOL of the original line at the cursor.
+            if next
+                .get(ni + 1)
+                .is_some_and(|(n_text, _)| orig.get(oi + 1).is_some_and(|(o, _)| o == n_text))
+            {
+                oi += 1;
+            }
+            orig_eol
+        } else {
+            out_eol
+        };
+        out.push_str(text);
+        out.push_str(chosen_eol);
+        ni += 1;
+    }
+    out
+}
+
+fn is_crlf_only(text: &str) -> bool {
+    let mut saw_crlf = false;
+    let bytes = text.as_bytes();
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte == b'\n' {
+            if idx > 0 && bytes[idx - 1] == b'\r' {
+                saw_crlf = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_crlf
+}
+
+fn normalize_newlines_to_crlf(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_cr = false;
+    for ch in text.chars() {
+        if ch == '\n' && !prev_cr {
+            out.push('\r');
+        }
+        out.push(ch);
+        prev_cr = ch == '\r';
+    }
+    out
+}
+
+fn remove_path(table: &mut dyn toml_edit::TableLike, path: &[&str]) -> bool {
+    let Some((&head, tail)) = path.split_first() else {
+        return false;
+    };
+    if tail.is_empty() {
+        return table.remove(head).is_some();
+    }
+    let Some(item) = table.get_mut(head) else {
+        return false;
+    };
+    let (removed, emptied) = if let Some(child) = item.as_table_like_mut() {
+        let removed = remove_path(child, tail);
+        (removed, removed && child.is_empty())
+    } else {
+        (false, false)
+    };
+    if emptied {
+        table.remove(head);
+    }
+    removed
 }
 
 fn merge_table(target: &mut dyn toml_edit::TableLike, updates: &dyn toml_edit::TableLike) {
@@ -52,6 +185,28 @@ mod tests {
                 assert_eq!(output, input.replace("'old'", "'new'"));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn toml_merge_preserves_mixed_line_endings() -> Result<(), toml_edit::TomlError> {
+        let input = "# unix\na = 1\n# windows\r\nb = 'old'\r\nc = 3\n";
+        let output = merge_toml(input, "b = 'new'")?;
+        assert_eq!(output, "# unix\na = 1\n# windows\r\nb = 'new'\r\nc = 3\n");
+        Ok(())
+    }
+
+    #[test]
+    fn toml_remove_deletes_only_owned_keys_and_empty_parents() -> Result<(), toml_edit::TomlError> {
+        let input = "# header\nforeign = 1\n[mcp_servers.keep]\ncommand = 'k'\n[mcp_servers.drop]\ncommand = 'd'\n[other]\nx = 2\r\n";
+        let output =
+            super::remove_toml_keys(input, &[&["mcp_servers", "drop"][..], &["missing"][..]])?;
+        assert_eq!(
+            output,
+            "# header\nforeign = 1\n[mcp_servers.keep]\ncommand = 'k'\n[other]\nx = 2\r\n"
+        );
+        let output2 = super::remove_toml_keys(&output, &[&["mcp_servers", "keep"][..]])?;
+        assert_eq!(output2, "# header\nforeign = 1\n[other]\nx = 2\r\n");
         Ok(())
     }
 

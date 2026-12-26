@@ -18,86 +18,7 @@ fn env_var_matrix_covers_precedence_escaping_markdown_passthrough_and_per_entry_
     assert!(init_out.status.success());
 
     let store = tmp.path().join(".zaino");
-    // Markdown bodies must never scan or expand ${VAR}.
-    write_file(
-        &store,
-        "rules/docs.md",
-        b"# Docs\n\nKeep ${MISSING_MD_VAR} and ${SHARED_VAR} and $${LITERAL_MD} verbatim.\n",
-    )
-    .expect("write rule");
-    write_file(
-        &store,
-        "skills/demo/SKILL.md",
-        b"---\nname: demo\n---\n\nSkill mentions ${MISSING_SKILL_VAR}.\n",
-    )
-    .expect("write skill");
-
-    write_file(
-        &store,
-        "mcp/good.toml",
-        br#"
-command = "npx"
-args = ["--token=${SHARED_VAR}"]
-
-[env]
-FROM_DOTENV = "${DOTENV_ONLY}"
-ESCAPED = "$${LITERAL_VAR}"
-"#,
-    )
-    .expect("write good mcp");
-    write_file(
-        &store,
-        "mcp/broken.toml",
-        br#"
-command = "npx"
-
-[env]
-BROKEN = "${MISSING_MCP_VAR}"
-"#,
-    )
-    .expect("write broken mcp");
-
-    write_file(
-        &store,
-        "hooks/good-hook.toml",
-        br#"
-event = "SessionStart"
-command = "echo ${SHARED_VAR}-$${NO_EXPAND}"
-"#,
-    )
-    .expect("write good hook");
-    write_file(
-        &store,
-        "hooks/broken-hook.toml",
-        br#"
-event = "SessionEnd"
-command = "echo ${MISSING_HOOK_VAR}"
-"#,
-    )
-    .expect("write broken hook");
-
-    write_file(
-        &store,
-        "settings.toml",
-        br#"
-default_policy = "standard-dev"
-
-[claude]
-model = "sonnet"
-brokenKey = "${MISSING_SETTING_VAR}"
-
-[claude.env]
-PROC_WINS = "${SHARED_VAR}"
-FROM_FILE = "${DOTENV_ONLY}"
-LITERAL_VAL = "$${UNSET_ESCAPED}"
-BROKEN_ENV = "${MISSING_CLAUDE_ENV_VAR}"
-
-[agy]
-okKey = "${DOTENV_ONLY}"
-badAgyKey = "${MISSING_AGY_VAR}"
-"#,
-    )
-    .expect("write settings.toml");
+    write_expansion_fixture(&store).expect("write expansion fixture");
 
     // Local .env outside ~/.zaino in OS config dir.
     let env_file = tmp.path().join("config").join(".env");
@@ -150,106 +71,9 @@ badAgyKey = "${MISSING_AGY_VAR}"
         );
     }
 
-    // Markdown files stay untouched.
-    let claude_rule = fs::read_to_string(tmp.path().join(".claude").join("rules").join("docs.md"))
-        .expect("read claude docs.md");
-    assert!(claude_rule.contains("${MISSING_MD_VAR} and ${SHARED_VAR} and $${LITERAL_MD}"));
-    let claude_skill = fs::read_to_string(
-        tmp.path()
-            .join(".claude")
-            .join("skills")
-            .join("demo")
-            .join("SKILL.md"),
-    )
-    .expect("read claude skill");
-    assert!(claude_skill.contains("${MISSING_SKILL_VAR}"));
+    check_claude_expansion(&tmp).expect("check claude expansion");
 
-    // Claude ~/.claude.json passes ${SHARED_VAR} & ${DOTENV_ONLY} through unchanged while unescaping $${LITERAL_VAR}.
-    let claude_json: Value = serde_json::from_str(
-        &fs::read_to_string(tmp.path().join(".claude.json")).expect("read .claude.json"),
-    )
-    .expect("parse .claude.json");
-    assert_eq!(
-        claude_json["mcpServers"]["good"]["args"],
-        json!(["--token=${SHARED_VAR}"])
-    );
-    assert_eq!(
-        claude_json["mcpServers"]["good"]["env"]["FROM_DOTENV"],
-        json!("${DOTENV_ONLY}")
-    );
-    assert_eq!(
-        claude_json["mcpServers"]["good"]["env"]["ESCAPED"],
-        json!("${LITERAL_VAR}")
-    );
-    assert!(claude_json["mcpServers"].get("broken").is_none());
-
-    // Claude ~/.claude/settings.json substitutes valid entries and omits broken ones.
-    let claude_settings: Value = serde_json::from_str(
-        &fs::read_to_string(tmp.path().join(".claude").join("settings.json"))
-            .expect("read claude settings.json"),
-    )
-    .expect("parse claude settings.json");
-    assert_eq!(claude_settings["model"], json!("sonnet"));
-    assert!(claude_settings.get("brokenKey").is_none());
-    assert_eq!(
-        claude_settings["env"],
-        json!({
-            "PROC_WINS": "proc-override-secret",
-            "FROM_FILE": "dotenv-only-secret",
-            "LITERAL_VAL": "${UNSET_ESCAPED}"
-        })
-    );
-    assert_eq!(
-        claude_settings["hooks"]["SessionStart"][0]["hooks"][0]["command"],
-        json!("echo proc-override-secret-${NO_EXPAND}")
-    );
-    assert!(claude_settings["hooks"].get("SessionEnd").is_none());
-
-    // agy mcp_config.json, hooks.json, and config.json substitute valid entries and skip broken ones.
-    let agy_mcp: Value = serde_json::from_str(
-        &fs::read_to_string(
-            tmp.path()
-                .join(".gemini")
-                .join("config")
-                .join("mcp_config.json"),
-        )
-        .expect("read agy mcp_config.json"),
-    )
-    .expect("parse agy mcp_config.json");
-    assert_eq!(
-        agy_mcp["mcpServers"]["good"]["args"],
-        json!(["--token=proc-override-secret"])
-    );
-    assert_eq!(
-        agy_mcp["mcpServers"]["good"]["env"]["FROM_DOTENV"],
-        json!("dotenv-only-secret")
-    );
-    assert_eq!(
-        agy_mcp["mcpServers"]["good"]["env"]["ESCAPED"],
-        json!("${LITERAL_VAR}")
-    );
-    assert!(agy_mcp["mcpServers"].get("broken").is_none());
-
-    let agy_hooks: Value = serde_json::from_str(
-        &fs::read_to_string(tmp.path().join(".gemini").join("config").join("hooks.json"))
-            .expect("read agy hooks.json"),
-    )
-    .expect("parse agy hooks.json");
-    assert!(agy_hooks.get("good-hook").is_some());
-    assert!(agy_hooks.get("broken-hook").is_none());
-
-    let agy_cfg: Value = serde_json::from_str(
-        &fs::read_to_string(
-            tmp.path()
-                .join(".gemini")
-                .join("config")
-                .join("config.json"),
-        )
-        .expect("read agy config.json"),
-    )
-    .expect("parse agy config.json");
-    assert_eq!(agy_cfg["okKey"], json!("dotenv-only-secret"));
-    assert!(agy_cfg.get("badAgyKey").is_none());
+    check_agy_expansion(&tmp).expect("check agy expansion");
 
     // All entries failing on an existing standalone target preserves the previous valid file.
     fs::remove_file(store.join("mcp").join("good.toml")).expect("remove good mcp");
@@ -294,79 +118,7 @@ fn missing_var_preserves_previous_native_entries_across_all_targets_and_manifest
     assert!(init_out.status.success(), "{}", stderr_text(&init_out));
 
     let store = tmp.path().join(".zaino");
-    write_file(
-        &store,
-        "mcp/a.toml",
-        br#"
-command = "npx"
-args = ["-y", "a-v1"]
-
-[env]
-TOK = "${VAR_A}"
-"#,
-    )
-    .expect("write mcp a");
-    write_file(
-        &store,
-        "mcp/b.toml",
-        br#"
-command = "npx"
-args = ["-y", "b-v1"]
-
-[env]
-TOK = "${VAR_B}"
-"#,
-    )
-    .expect("write mcp b");
-
-    write_file(
-        &store,
-        "hooks/01-a.toml",
-        br#"
-event = "PreToolUse"
-tool = "shell"
-command = "echo a-${VAR_A}"
-"#,
-    )
-    .expect("write hook a");
-    write_file(
-        &store,
-        "hooks/02-b.toml",
-        br#"
-event = "PreToolUse"
-tool = "shell"
-command = "echo b-${VAR_B}"
-"#,
-    )
-    .expect("write hook b");
-    write_file(
-        &store,
-        "hooks/03-end-b.toml",
-        br#"
-event = "SessionEnd"
-command = "echo end-${VAR_B}"
-"#,
-    )
-    .expect("write hook end-b");
-
-    write_file(
-        &store,
-        "settings.toml",
-        br#"
-[claude]
-topA = "${VAR_A}"
-topB = "${VAR_B}"
-
-[claude.env]
-KEY_A = "${VAR_A}"
-KEY_B = "${VAR_B}"
-
-[agy]
-agyA = "${VAR_A}"
-agyB = "${VAR_B}"
-"#,
-    )
-    .expect("write settings.toml");
+    write_partial_failure_fixture(&store).expect("write partial failure fixture");
 
     // Run 1: both VAR_A and VAR_B set -> all entries generated cleanly.
     let run1 = crate::with_fixture_approval(
@@ -411,117 +163,11 @@ TOK = "${VAR_A}"
     assert!(!run2_err.contains("a2"));
     assert!(!run2_err.contains("b1"));
 
-    let claude_json: Value = serde_json::from_str(
-        &fs::read_to_string(tmp.path().join(".claude.json")).expect("read .claude.json"),
-    )
-    .expect("parse .claude.json");
-    assert_eq!(
-        claude_json["mcpServers"]["a"]["args"],
-        json!(["-y", "a-v2"])
-    );
-    assert_eq!(
-        claude_json["mcpServers"]["b"]["args"],
-        json!(["-y", "b-v1"])
-    );
+    check_claude_after_failure(&tmp).expect("check claude after failure");
 
-    let claude_settings: Value = serde_json::from_str(
-        &fs::read_to_string(tmp.path().join(".claude").join("settings.json"))
-            .expect("read claude settings.json"),
-    )
-    .expect("parse claude settings.json");
-    assert_eq!(claude_settings["topA"], json!("a2"));
-    assert_eq!(claude_settings["topB"], json!("b1"));
-    assert_eq!(claude_settings["env"]["KEY_A"], json!("a2"));
-    assert_eq!(claude_settings["env"]["KEY_B"], json!("b1"));
+    check_agy_after_failure(&tmp).expect("check agy after failure");
 
-    let pre_handlers = claude_settings["hooks"]["PreToolUse"][0]["hooks"]
-        .as_array()
-        .expect("PreToolUse handlers array");
-    let pre_cmds: Vec<&str> = pre_handlers
-        .iter()
-        .filter_map(|h| h.get("command").and_then(Value::as_str))
-        .collect();
-    assert!(
-        pre_cmds.contains(&"echo a-a2"),
-        "expected updated hook a in {pre_cmds:?}"
-    );
-    assert!(
-        pre_cmds.contains(&"echo b-b1"),
-        "expected preserved hook b in {pre_cmds:?}"
-    );
-    assert_eq!(
-        claude_settings["hooks"]["SessionEnd"][0]["hooks"][0]["command"],
-        json!("echo end-b1")
-    );
-
-    let agy_mcp: Value = serde_json::from_str(
-        &fs::read_to_string(
-            tmp.path()
-                .join(".gemini")
-                .join("config")
-                .join("mcp_config.json"),
-        )
-        .expect("read agy mcp_config.json"),
-    )
-    .expect("parse agy mcp_config.json");
-    assert_eq!(agy_mcp["mcpServers"]["a"]["env"]["TOK"], json!("a2"));
-    assert_eq!(agy_mcp["mcpServers"]["b"]["env"]["TOK"], json!("b1"));
-
-    let agy_hooks: Value = serde_json::from_str(
-        &fs::read_to_string(tmp.path().join(".gemini").join("config").join("hooks.json"))
-            .expect("read agy hooks.json"),
-    )
-    .expect("parse agy hooks.json");
-    assert!(agy_hooks.get("01-a").is_some());
-    assert!(agy_hooks.get("02-b").is_some());
-    assert!(agy_hooks.get("03-end-b").is_some());
-
-    let agy_cfg: Value = serde_json::from_str(
-        &fs::read_to_string(
-            tmp.path()
-                .join(".gemini")
-                .join("config")
-                .join("config.json"),
-        )
-        .expect("read agy config.json"),
-    )
-    .expect("parse agy config.json");
-    assert_eq!(agy_cfg["agyA"], json!("a2"));
-    assert_eq!(agy_cfg["agyB"], json!("b1"));
-
-    let manifest_path = tmp.path().join("data").join("state-manifest.json");
-    let manifest_after_run2 =
-        StateManifest::from_json_str(&fs::read_to_string(&manifest_path).expect("read manifest"))
-            .expect("parse manifest");
-    let c_json_entry = manifest_after_run2
-        .entries
-        .get(&tmp.path().join(".claude.json"))
-        .expect(".claude.json manifest entry");
-    assert!(c_json_entry.sources.contains(&"mcp/b.toml".to_owned()));
-    let c_settings_entry = manifest_after_run2
-        .entries
-        .get(&tmp.path().join(".claude").join("settings.json"))
-        .expect("claude settings manifest entry");
-    assert!(
-        c_settings_entry
-            .sources
-            .contains(&"hooks/02-b.toml".to_owned())
-    );
-    assert!(
-        c_settings_entry
-            .sources
-            .contains(&"hooks/03-end-b.toml".to_owned())
-    );
-    let agy_mcp_entry = manifest_after_run2
-        .entries
-        .get(
-            &tmp.path()
-                .join(".gemini")
-                .join("config")
-                .join("mcp_config.json"),
-        )
-        .expect("agy mcp_config manifest entry");
-    assert!(agy_mcp_entry.sources.contains(&"mcp/b.toml".to_owned()));
+    check_manifest_after_failure(&tmp).expect("check manifest after failure");
 
     // Run 3: VAR_B STILL unset across repeated failing runs -> B still preserved!
     let run3 = crate::with_fixture_approval(
@@ -749,4 +395,393 @@ fn insecure_dotenv_warning_formats_path_and_mode_without_secrets() {
     assert!(rendered.contains(".env"), "missing path: {rendered}");
     assert!(rendered.contains("0644"), "missing mode: {rendered}");
     assert!(rendered.contains("0600"), "missing 0600 hint: {rendered}");
+}
+fn write_expansion_fixture(store: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    // Markdown bodies must never scan or expand ${VAR}.
+    write_file(
+        store,
+        "rules/docs.md",
+        b"# Docs\n\nKeep ${MISSING_MD_VAR} and ${SHARED_VAR} and $${LITERAL_MD} verbatim.\n",
+    )
+    .context("write rule")?;
+    write_file(
+        store,
+        "skills/demo/SKILL.md",
+        b"---\nname: demo\n---\n\nSkill mentions ${MISSING_SKILL_VAR}.\n",
+    )
+    .context("write skill")?;
+
+    write_file(
+        store,
+        "mcp/good.toml",
+        br#"
+command = "npx"
+args = ["--token=${SHARED_VAR}"]
+
+[env]
+FROM_DOTENV = "${DOTENV_ONLY}"
+ESCAPED = "$${LITERAL_VAR}"
+"#,
+    )
+    .context("write good mcp")?;
+    write_file(
+        store,
+        "mcp/broken.toml",
+        br#"
+command = "npx"
+
+[env]
+BROKEN = "${MISSING_MCP_VAR}"
+"#,
+    )
+    .context("write broken mcp")?;
+
+    write_file(
+        store,
+        "hooks/good-hook.toml",
+        br#"
+event = "SessionStart"
+command = "echo ${SHARED_VAR}-$${NO_EXPAND}"
+"#,
+    )
+    .context("write good hook")?;
+    write_file(
+        store,
+        "hooks/broken-hook.toml",
+        br#"
+event = "SessionEnd"
+command = "echo ${MISSING_HOOK_VAR}"
+"#,
+    )
+    .context("write broken hook")?;
+
+    write_file(
+        store,
+        "settings.toml",
+        br#"
+default_policy = "standard-dev"
+
+[claude]
+model = "sonnet"
+brokenKey = "${MISSING_SETTING_VAR}"
+
+[claude.env]
+PROC_WINS = "${SHARED_VAR}"
+FROM_FILE = "${DOTENV_ONLY}"
+LITERAL_VAL = "$${UNSET_ESCAPED}"
+BROKEN_ENV = "${MISSING_CLAUDE_ENV_VAR}"
+
+[agy]
+okKey = "${DOTENV_ONLY}"
+badAgyKey = "${MISSING_AGY_VAR}"
+"#,
+    )
+    .context("write settings.toml")?;
+    Ok(())
+}
+fn check_claude_expansion(tmp: &TempDir) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    // Markdown files stay untouched.
+    let claude_rule = fs::read_to_string(tmp.path().join(".claude").join("rules").join("docs.md"))
+        .context("read claude docs.md")?;
+    assert!(claude_rule.contains("${MISSING_MD_VAR} and ${SHARED_VAR} and $${LITERAL_MD}"));
+    let claude_skill = fs::read_to_string(
+        tmp.path()
+            .join(".claude")
+            .join("skills")
+            .join("demo")
+            .join("SKILL.md"),
+    )
+    .context("read claude skill")?;
+    assert!(claude_skill.contains("${MISSING_SKILL_VAR}"));
+
+    // Claude ~/.claude.json passes ${SHARED_VAR} & ${DOTENV_ONLY} through unchanged while unescaping $${LITERAL_VAR}.
+    let claude_json: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join(".claude.json")).context("read .claude.json")?,
+    )
+    .context("parse .claude.json")?;
+    assert_eq!(
+        claude_json["mcpServers"]["good"]["args"],
+        json!(["--token=${SHARED_VAR}"])
+    );
+    assert_eq!(
+        claude_json["mcpServers"]["good"]["env"]["FROM_DOTENV"],
+        json!("${DOTENV_ONLY}")
+    );
+    assert_eq!(
+        claude_json["mcpServers"]["good"]["env"]["ESCAPED"],
+        json!("${LITERAL_VAR}")
+    );
+    assert!(claude_json["mcpServers"].get("broken").is_none());
+
+    // Claude ~/.claude/settings.json substitutes valid entries and omits broken ones.
+    let claude_settings: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join(".claude").join("settings.json"))
+            .context("read claude settings.json")?,
+    )
+    .context("parse claude settings.json")?;
+    assert_eq!(claude_settings["model"], json!("sonnet"));
+    assert!(claude_settings.get("brokenKey").is_none());
+    assert_eq!(
+        claude_settings["env"],
+        json!({
+            "PROC_WINS": "proc-override-secret",
+            "FROM_FILE": "dotenv-only-secret",
+            "LITERAL_VAL": "${UNSET_ESCAPED}"
+        })
+    );
+    assert_eq!(
+        claude_settings["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+        json!("echo proc-override-secret-${NO_EXPAND}")
+    );
+    assert!(claude_settings["hooks"].get("SessionEnd").is_none());
+    Ok(())
+}
+fn check_agy_expansion(tmp: &TempDir) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    // agy mcp_config.json, hooks.json, and config.json substitute valid entries and skip broken ones.
+    let agy_mcp: Value = serde_json::from_str(
+        &fs::read_to_string(
+            tmp.path()
+                .join(".gemini")
+                .join("config")
+                .join("mcp_config.json"),
+        )
+        .context("read agy mcp_config.json")?,
+    )
+    .context("parse agy mcp_config.json")?;
+    assert_eq!(
+        agy_mcp["mcpServers"]["good"]["args"],
+        json!(["--token=proc-override-secret"])
+    );
+    assert_eq!(
+        agy_mcp["mcpServers"]["good"]["env"]["FROM_DOTENV"],
+        json!("dotenv-only-secret")
+    );
+    assert_eq!(
+        agy_mcp["mcpServers"]["good"]["env"]["ESCAPED"],
+        json!("${LITERAL_VAR}")
+    );
+    assert!(agy_mcp["mcpServers"].get("broken").is_none());
+
+    let agy_hooks: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join(".gemini").join("config").join("hooks.json"))
+            .context("read agy hooks.json")?,
+    )
+    .context("parse agy hooks.json")?;
+    assert!(agy_hooks.get("good-hook").is_some());
+    assert!(agy_hooks.get("broken-hook").is_none());
+
+    let agy_cfg: Value = serde_json::from_str(
+        &fs::read_to_string(
+            tmp.path()
+                .join(".gemini")
+                .join("config")
+                .join("config.json"),
+        )
+        .context("read agy config.json")?,
+    )
+    .context("parse agy config.json")?;
+    assert_eq!(agy_cfg["okKey"], json!("dotenv-only-secret"));
+    assert!(agy_cfg.get("badAgyKey").is_none());
+    Ok(())
+}
+fn write_partial_failure_fixture(store: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    write_file(
+        store,
+        "mcp/a.toml",
+        br#"
+command = "npx"
+args = ["-y", "a-v1"]
+
+[env]
+TOK = "${VAR_A}"
+"#,
+    )
+    .context("write mcp a")?;
+    write_file(
+        store,
+        "mcp/b.toml",
+        br#"
+command = "npx"
+args = ["-y", "b-v1"]
+
+[env]
+TOK = "${VAR_B}"
+"#,
+    )
+    .context("write mcp b")?;
+
+    write_file(
+        store,
+        "hooks/01-a.toml",
+        br#"
+event = "PreToolUse"
+tool = "shell"
+command = "echo a-${VAR_A}"
+"#,
+    )
+    .context("write hook a")?;
+    write_file(
+        store,
+        "hooks/02-b.toml",
+        br#"
+event = "PreToolUse"
+tool = "shell"
+command = "echo b-${VAR_B}"
+"#,
+    )
+    .context("write hook b")?;
+    write_file(
+        store,
+        "hooks/03-end-b.toml",
+        br#"
+event = "SessionEnd"
+command = "echo end-${VAR_B}"
+"#,
+    )
+    .context("write hook end-b")?;
+
+    write_file(
+        store,
+        "settings.toml",
+        br#"
+[claude]
+topA = "${VAR_A}"
+topB = "${VAR_B}"
+
+[claude.env]
+KEY_A = "${VAR_A}"
+KEY_B = "${VAR_B}"
+
+[agy]
+agyA = "${VAR_A}"
+agyB = "${VAR_B}"
+"#,
+    )
+    .context("write settings.toml")?;
+    Ok(())
+}
+fn check_claude_after_failure(tmp: &TempDir) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let claude_json: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join(".claude.json")).context("read .claude.json")?,
+    )
+    .context("parse .claude.json")?;
+    assert_eq!(
+        claude_json["mcpServers"]["a"]["args"],
+        json!(["-y", "a-v2"])
+    );
+    assert_eq!(
+        claude_json["mcpServers"]["b"]["args"],
+        json!(["-y", "b-v1"])
+    );
+
+    let claude_settings: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join(".claude").join("settings.json"))
+            .context("read claude settings.json")?,
+    )
+    .context("parse claude settings.json")?;
+    assert_eq!(claude_settings["topA"], json!("a2"));
+    assert_eq!(claude_settings["topB"], json!("b1"));
+    assert_eq!(claude_settings["env"]["KEY_A"], json!("a2"));
+    assert_eq!(claude_settings["env"]["KEY_B"], json!("b1"));
+
+    let pre_handlers = claude_settings["hooks"]["PreToolUse"][0]["hooks"]
+        .as_array()
+        .context("PreToolUse handlers array")?;
+    let pre_cmds: Vec<&str> = pre_handlers
+        .iter()
+        .filter_map(|h| h.get("command").and_then(Value::as_str))
+        .collect();
+    assert!(
+        pre_cmds.contains(&"echo a-a2"),
+        "expected updated hook a in {pre_cmds:?}"
+    );
+    assert!(
+        pre_cmds.contains(&"echo b-b1"),
+        "expected preserved hook b in {pre_cmds:?}"
+    );
+    assert_eq!(
+        claude_settings["hooks"]["SessionEnd"][0]["hooks"][0]["command"],
+        json!("echo end-b1")
+    );
+    Ok(())
+}
+fn check_agy_after_failure(tmp: &TempDir) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let agy_mcp: Value = serde_json::from_str(
+        &fs::read_to_string(
+            tmp.path()
+                .join(".gemini")
+                .join("config")
+                .join("mcp_config.json"),
+        )
+        .context("read agy mcp_config.json")?,
+    )
+    .context("parse agy mcp_config.json")?;
+    assert_eq!(agy_mcp["mcpServers"]["a"]["env"]["TOK"], json!("a2"));
+    assert_eq!(agy_mcp["mcpServers"]["b"]["env"]["TOK"], json!("b1"));
+
+    let agy_hooks: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join(".gemini").join("config").join("hooks.json"))
+            .context("read agy hooks.json")?,
+    )
+    .context("parse agy hooks.json")?;
+    assert!(agy_hooks.get("01-a").is_some());
+    assert!(agy_hooks.get("02-b").is_some());
+    assert!(agy_hooks.get("03-end-b").is_some());
+
+    let agy_cfg: Value = serde_json::from_str(
+        &fs::read_to_string(
+            tmp.path()
+                .join(".gemini")
+                .join("config")
+                .join("config.json"),
+        )
+        .context("read agy config.json")?,
+    )
+    .context("parse agy config.json")?;
+    assert_eq!(agy_cfg["agyA"], json!("a2"));
+    assert_eq!(agy_cfg["agyB"], json!("b1"));
+    Ok(())
+}
+fn check_manifest_after_failure(tmp: &TempDir) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let manifest_path = tmp.path().join("data").join("state-manifest.json");
+    let manifest_after_run2 =
+        StateManifest::from_json_str(&fs::read_to_string(&manifest_path).context("read manifest")?)
+            .context("parse manifest")?;
+    let c_json_entry = manifest_after_run2
+        .entries
+        .get(&tmp.path().join(".claude.json"))
+        .context(".claude.json manifest entry")?;
+    assert!(c_json_entry.sources.contains(&"mcp/b.toml".to_owned()));
+    let c_settings_entry = manifest_after_run2
+        .entries
+        .get(&tmp.path().join(".claude").join("settings.json"))
+        .context("claude settings manifest entry")?;
+    assert!(
+        c_settings_entry
+            .sources
+            .contains(&"hooks/02-b.toml".to_owned())
+    );
+    assert!(
+        c_settings_entry
+            .sources
+            .contains(&"hooks/03-end-b.toml".to_owned())
+    );
+    let agy_mcp_entry = manifest_after_run2
+        .entries
+        .get(
+            &tmp.path()
+                .join(".gemini")
+                .join("config")
+                .join("mcp_config.json"),
+        )
+        .context("agy mcp_config manifest entry")?;
+    assert!(agy_mcp_entry.sources.contains(&"mcp/b.toml".to_owned()));
+    Ok(())
 }

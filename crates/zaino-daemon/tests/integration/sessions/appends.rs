@@ -255,6 +255,10 @@ impl Drop for Killed {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Linear restart-recovery scenario; keeping setup, kill, restart, and assertions together reads sequentially"
+)]
 async fn restart_closes_an_interrupted_turn_once() -> anyhow::Result<()> {
     let daemon = SessionTestHarness::start().await?;
     let home = daemon.tmp.path().to_path_buf();

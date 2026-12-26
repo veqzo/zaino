@@ -47,7 +47,38 @@ async fn run_case(harness: Harness, behavior: BadBehavior) -> anyhow::Result<()>
     test = test.restart().await?;
 
     let repo = home.join("repo");
-    init_git_repo(&repo)?;
+    let (mut test, mut ws, mut next_id, session_id, mut recorded_pids) =
+        start_case(test, &repo, harness, &pid_path).await?;
+
+    run_behavior(
+        behavior,
+        &mut test,
+        &mut ws,
+        &mut next_id,
+        &session_id,
+        &pid_path,
+        &mut recorded_pids,
+    )
+    .await?;
+
+    finish_case(
+        test,
+        &mut ws,
+        &session_id,
+        &pid_path,
+        &mut recorded_pids,
+        &mut next_id,
+    )
+    .await
+}
+
+async fn start_case(
+    test: SessionTestHarness,
+    repo: &Path,
+    harness: Harness,
+    pid_path: &Path,
+) -> anyhow::Result<(SessionTestHarness, WsClient, i64, String, Vec<u32>)> {
+    init_git_repo(repo)?;
     let mut ws = test.connect().await?;
     initialize_v3(&mut ws, 1).await?;
     let mut next_id = 2_i64;
@@ -78,392 +109,77 @@ async fn run_case(harness: Harness, behavior: BadBehavior) -> anyhow::Result<()>
         .as_str()
         .context("session id")?
         .to_owned();
-    let mut recorded_pids = vec![wait_agent_pid(&pid_path).await?];
+    let recorded_pids = vec![wait_agent_pid(pid_path).await?];
+    Ok((test, ws, next_id, session_id, recorded_pids))
+}
 
+async fn run_behavior(
+    behavior: BadBehavior,
+    test: &mut SessionTestHarness,
+    ws: &mut WsClient,
+    next_id: &mut i64,
+    session_id: &str,
+    pid_path: &Path,
+    recorded_pids: &mut Vec<u32>,
+) -> anyhow::Result<()> {
     match behavior {
         BadBehavior::IgnoresCancel => {
-            let prompted = rpc(
-                &mut ws,
-                &mut next_id,
-                METHOD_SESSION_PROMPT,
-                json!({"session_id": session_id, "text": "first"}),
-            )
-            .await?;
-            assert!(prompted["error"].is_null(), "{prompted}");
-            let events = wait_event(&mut ws, |seen| chunk_event(seen, "holding open")).await?;
-            assert!(chunk_event(&events, "holding open"), "{events:?}");
-            let cancel = rpc(
-                &mut ws,
-                &mut next_id,
-                METHOD_SESSION_CANCEL,
-                json!({"session_id": session_id}),
-            )
-            .await?;
-            assert!(cancel["error"].is_null(), "{cancel}");
-            advance_past_cancel_grace().await;
-            let events =
-                wait_event(&mut ws, |seen| state_event(seen, "idle", "turn_cancelled")).await?;
-            assert!(turn_completed(&events, "cancelled"), "{events:?}");
-            assert!(
-                !events.iter().any(|event| {
-                    event["event"]["kind"] == "state_changed" && event["event"]["state"] == "error"
-                }),
-                "{events:?}"
-            );
-            assert!(
-                !process_alive(recorded_pids[0])?,
-                "ignored-cancel process {} survived",
-                recorded_pids[0]
-            );
+            check_ignores_cancel(ws, next_id, session_id, recorded_pids).await?;
         }
         BadBehavior::WaitsForPermissionAfterCancel => {
-            let prompted = rpc(
-                &mut ws,
-                &mut next_id,
-                METHOD_SESSION_PROMPT,
-                json!({"session_id": session_id, "text": "run"}),
-            )
-            .await?;
-            assert!(prompted["error"].is_null(), "{prompted}");
-            let events = wait_event(&mut ws, |seen| {
-                seen.iter()
-                    .any(|event| event["event"]["kind"] == "permission_requested")
-                    && state_event(seen, "needs_you", "permission_requested")
-            })
-            .await?;
-            assert!(
-                events
-                    .iter()
-                    .any(|event| event["event"]["kind"] == "permission_requested"),
-                "{events:?}"
-            );
-            let cancel = rpc(
-                &mut ws,
-                &mut next_id,
-                METHOD_SESSION_CANCEL,
-                json!({"session_id": session_id}),
-            )
-            .await?;
-            assert!(cancel["error"].is_null(), "{cancel}");
-            let events = wait_event(&mut ws, |seen| {
-                chunk_event(seen, "permission:cancelled")
-                    && state_event(seen, "idle", "turn_completed")
-            })
-            .await?;
-            assert!(turn_completed(&events, "cancelled"), "{events:?}");
-            let current = session_get(&mut ws, &mut next_id, &session_id).await?;
-            assert_eq!(session_state(&current)?, "idle", "{current}");
+            check_waits_for_permission_after_cancel(ws, next_id, session_id).await?;
         }
         BadBehavior::SendsUnknownRequest => {
-            prompt_once(&mut ws, &mut next_id, &session_id).await?;
-            let events = wait_event(&mut ws, |seen| {
-                chunk_event(seen, "acp-check:ok") && state_event(seen, "idle", "turn_completed")
-            })
-            .await?;
-            assert!(turn_completed(&events, "end_turn"), "{events:?}");
+            check_sends_unknown_request(ws, next_id, session_id).await?;
         }
         BadBehavior::SendsInvalidUtf8Line => {
-            prompt_once(&mut ws, &mut next_id, &session_id).await?;
-            let events = wait_event(&mut ws, |seen| {
-                chunk_event(seen, "echo:check") && state_event(seen, "idle", "turn_completed")
-            })
-            .await?;
-            assert!(turn_completed(&events, "end_turn"), "{events:?}");
+            check_sends_invalid_utf8_line(ws, next_id, session_id).await?;
         }
         BadBehavior::SendsLineAboveLimit => {
-            prompt_once(&mut ws, &mut next_id, &session_id).await?;
-            let events = wait_event(&mut ws, |seen| {
-                chunk_event(seen, "oversized-reply:-32600")
-                    && state_event(seen, "idle", "turn_completed")
-            })
-            .await?;
-            assert!(turn_completed(&events, "end_turn"), "{events:?}");
+            check_sends_line_above_limit(ws, next_id, session_id).await?;
         }
         BadBehavior::ClosesStdoutAndLives => {
-            prompt_once(&mut ws, &mut next_id, &session_id).await?;
-            let events =
-                wait_event(&mut ws, |seen| state_event(seen, "error", "agent_exited")).await?;
-            let message = error_message(&events, "agent_exited");
-            assert!(message.contains("agent exited"), "{message}");
-            assert!(
-                !process_alive(recorded_pids[0])?,
-                "closed-stdout process {} survived",
-                recorded_pids[0]
-            );
+            check_closes_stdout_and_lives(ws, next_id, session_id, recorded_pids).await?;
         }
         BadBehavior::ExitsDuringTurn => {
-            prompt_once(&mut ws, &mut next_id, &session_id).await?;
-            let events =
-                wait_event(&mut ws, |seen| state_event(seen, "error", "agent_exited")).await?;
-            let message = error_message(&events, "agent_exited");
-            assert!(message.contains("agent exited"), "{message}");
-            assert!(message.contains("17"), "{message}");
-            assert!(
-                !process_alive(recorded_pids[0])?,
-                "exited-turn process {} survived",
-                recorded_pids[0]
-            );
+            check_exits_during_turn(ws, next_id, session_id, recorded_pids).await?;
         }
         BadBehavior::ExitsDuringLoad => {
-            drop(ws);
-            test = test.restart().await?;
-            ws = test.connect().await?;
-            initialize_v3(&mut ws, 1).await?;
-            next_id = 2;
-            let failed = rpc(
-                &mut ws,
-                &mut next_id,
-                METHOD_SESSION_PROMPT,
-                json!({"session_id": session_id, "text": "first"}),
-            )
-            .await?;
-            assert_eq!(failed["error"]["code"], DOMAIN_ERROR, "{failed}");
-            let message = failed["error"]["message"].as_str().unwrap_or("");
-            assert!(
-                message.contains("session/load") || message.contains("closed"),
-                "{failed}"
-            );
-            let load_pid = wait_agent_pid(&pid_path).await?;
-            recorded_pids.push(load_pid);
-            assert!(
-                !process_alive(load_pid)?,
-                "failed-load process {load_pid} survived"
-            );
+            let owned_test = std::mem::replace(test, SessionTestHarness::start().await?);
+            let owned_ws = std::mem::replace(ws, test.connect().await?);
+            let (new_test, new_ws, new_next_id) =
+                check_failed_load(owned_test, owned_ws, session_id, pid_path, recorded_pids)
+                    .await?;
+            *test = new_test;
+            *ws = new_ws;
+            *next_id = new_next_id;
         }
         BadBehavior::SendsUpdateAfterTurnEnd => {
-            prompt_once(&mut ws, &mut next_id, &session_id).await?;
-            let events = wait_event(&mut ws, |seen| {
-                chunk_event(seen, "after end") && state_event(seen, "idle", "turn_completed")
-            })
-            .await?;
-            assert!(turn_completed(&events, "end_turn"), "{events:?}");
-            assert!(chunk_event(&events, "before end"), "{events:?}");
+            check_sends_update_after_turn_end(ws, next_id, session_id).await?;
         }
         BadBehavior::IgnoresStdinEof => {
-            let old_pid = recorded_pids[0];
-            prompt_once(&mut ws, &mut next_id, &session_id).await?;
-            let events = wait_event(&mut ws, |seen| {
-                chunk_event(seen, "echo:check") && state_event(seen, "idle", "turn_completed")
-            })
-            .await?;
-            assert!(turn_completed(&events, "end_turn"), "{events:?}");
-            assert!(process_alive(old_pid)?);
-            let archived = rpc(
-                &mut ws,
-                &mut next_id,
-                METHOD_SESSION_ARCHIVE,
-                json!({"session_id": session_id}),
-            )
-            .await?;
-            assert!(archived["error"].is_null(), "{archived}");
-            assert_eq!(archived["result"]["session"]["archived"], true);
-            assert!(
-                !process_alive(old_pid)?,
-                "stdin-eof-ignoring process {old_pid} survived archive"
-            );
+            check_ignores_stdin_eof(ws, next_id, session_id, recorded_pids).await?;
         }
         BadBehavior::ModelSwitchInvalidatesOption => {
-            let initial = session_get(&mut ws, &mut next_id, &session_id).await?;
-            assert_eq!(
-                initial["result"]["session"]["model"]["current_id"], "fast",
-                "{initial}"
-            );
-            let switched = rpc(
-                &mut ws,
-                &mut next_id,
-                METHOD_SESSION_SET_MODEL,
-                json!({"session_id": session_id, "model_id": "deep"}),
-            )
-            .await?;
-            assert!(switched["error"].is_null(), "{switched}");
-            let updated = &switched["result"]["session"];
-            assert_eq!(updated["model"]["current_id"], "deep", "{switched}");
-            assert_eq!(updated["mode"]["current_id"], "plan", "{switched}");
-            let modes = available_ids(&updated["mode"])?;
-            assert_eq!(modes, ["plan", "default"], "{switched}");
-            let replay = rpc(
-                &mut ws,
-                &mut next_id,
-                METHOD_SESSION_SUBSCRIBE,
-                json!({"session_id": session_id, "after_seq": 0}),
-            )
-            .await?;
-            let events = replay["result"]["events"].as_array().context("events")?;
-            assert!(
-                events.iter().any(|event| {
-                    event["event"]["kind"] == "model_mode_changed"
-                        && event["event"]["model"]["current_id"] == "deep"
-                        && event["event"]["mode"]["current_id"] == "plan"
-                        && event["event"]["mode"]["available"]
-                            .as_array()
-                            .is_some_and(|available| {
-                                !available.iter().any(|option| option["id"] == "review")
-                            })
-                }),
-                "missing full option state update: {replay}"
-            );
-            let mode = rpc(
-                &mut ws,
-                &mut next_id,
-                METHOD_SESSION_SET_MODE,
-                json!({"session_id": session_id, "mode_id": "default"}),
-            )
-            .await?;
-            assert!(mode["error"].is_null(), "{mode}");
-            assert_eq!(
-                mode["result"]["session"]["mode"]["current_id"], "default",
-                "{mode}"
-            );
+            check_model_switch_invalidates_option(ws, next_id, session_id).await?;
         }
         BadBehavior::RestoresSelectionsBeforePrompt => {
-            let model = rpc(
-                &mut ws,
-                &mut next_id,
-                METHOD_SESSION_SET_MODEL,
-                json!({"session_id": session_id, "model_id": "deep"}),
-            )
-            .await?;
-            assert!(model["error"].is_null(), "{model}");
-            let mode = rpc(
-                &mut ws,
-                &mut next_id,
-                METHOD_SESSION_SET_MODE,
-                json!({"session_id": session_id, "mode_id": "plan"}),
-            )
-            .await?;
-            assert!(mode["error"].is_null(), "{mode}");
-            drop(ws);
-            test = test.restart().await?;
-            ws = test.connect().await?;
-            initialize_v3(&mut ws, 1).await?;
-            next_id = 2;
-            let prompted = rpc(
-                &mut ws,
-                &mut next_id,
-                METHOD_SESSION_PROMPT,
-                json!({"session_id": session_id, "text": "resumed"}),
-            )
-            .await?;
-            assert!(prompted["error"].is_null(), "{prompted}");
-            let session = &prompted["result"]["session"];
-            assert_eq!(session["model"]["current_id"], "deep", "{prompted}");
-            assert_eq!(session["mode"]["current_id"], "plan", "{prompted}");
-            assert!(!available_ids(&session["model"])?.is_empty(), "{prompted}");
-            assert!(!available_ids(&session["mode"])?.is_empty(), "{prompted}");
-            let events = wait_event(&mut ws, |seen| {
-                chunk_event(seen, "echo:resumed") && chunk_event(seen, "state:model=deep mode=plan")
-            })
-            .await?;
-            assert!(
-                chunk_event(&events, "state:model=deep mode=plan"),
-                "restored selections did not arrive before the prompt: {events:?}"
-            );
-            let replay = rpc(
-                &mut ws,
-                &mut next_id,
-                METHOD_SESSION_SUBSCRIBE,
-                json!({"session_id": session_id, "after_seq": 0}),
-            )
-            .await?;
-            let replayed = replay["result"]["events"].as_array().context("events")?;
-            assert!(
-                replayed.iter().any(|event| {
-                    event["event"]["kind"] == "model_mode_changed"
-                        && event["event"]["model"]["current_id"] == "deep"
-                        && event["event"]["mode"]["current_id"] == "plan"
-                        && event["event"]["model"]["available"]
-                            .as_array()
-                            .is_some_and(|available| !available.is_empty())
-                        && event["event"]["mode"]["available"]
-                            .as_array()
-                            .is_some_and(|available| !available.is_empty())
-                }),
-                "missing restored options: {replay}"
-            );
+            let owned_test = std::mem::replace(test, SessionTestHarness::start().await?);
+            let owned_ws = std::mem::replace(ws, test.connect().await?);
+            let (new_test, new_ws, new_next_id) =
+                check_restored_selections(owned_test, owned_ws, *next_id, session_id).await?;
+            *test = new_test;
+            *ws = new_ws;
+            *next_id = new_next_id;
         }
         BadBehavior::CommandChangesMode => {
-            let initial = session_get(&mut ws, &mut next_id, &session_id).await?;
-            let after_seq = initial["result"]["session"]["latest_seq"].clone();
-            let mut listener = test.connect().await?;
-            initialize_v3(&mut listener, 1).await?;
-            let mut listener_id = 2_i64;
-            let subscribed = rpc(
-                &mut listener,
-                &mut listener_id,
-                METHOD_SESSION_SUBSCRIBE,
-                json!({"session_id": session_id, "after_seq": after_seq}),
-            )
-            .await?;
-            assert!(subscribed["error"].is_null(), "{subscribed}");
-            let prompted = rpc(
-                &mut ws,
-                &mut next_id,
-                METHOD_SESSION_PROMPT,
-                json!({"session_id": session_id, "text": "command"}),
-            )
-            .await?;
-            assert!(prompted["error"].is_null(), "{prompted}");
-            let events = wait_event(&mut listener, |seen| {
-                state_event(seen, "idle", "turn_completed")
-            })
-            .await?;
-            assert!(
-                events.iter().any(|event| {
-                    event["event"]["kind"] == "model_mode_changed"
-                        && event["event"]["mode"]["current_id"] == "plan"
-                }),
-                "mode change was not published: {events:?}"
-            );
-            let current = session_get(&mut ws, &mut next_id, &session_id).await?;
-            let session = &current["result"]["session"];
-            assert_eq!(session["mode"]["current_id"], "plan", "{current}");
-            assert_eq!(session["mode"]["current_name"], "Plan", "{current}");
+            check_command_changes_mode(test, ws, next_id, session_id).await?;
         }
         BadBehavior::ReportsDifferentSelection => {
-            for (method, params, requested, reported) in [
-                (
-                    METHOD_SESSION_SET_MODEL,
-                    json!({"session_id": session_id, "model_id": "deep"}),
-                    "deep",
-                    "fast",
-                ),
-                (
-                    METHOD_SESSION_SET_MODE,
-                    json!({"session_id": session_id, "mode_id": "plan"}),
-                    "plan",
-                    "default",
-                ),
-            ] {
-                let reply = rpc(&mut ws, &mut next_id, method, params).await?;
-                assert_eq!(reply["error"]["code"], DOMAIN_ERROR, "{reply}");
-                let message = reply["error"]["message"].as_str().unwrap_or("");
-                assert!(
-                    message.contains(requested) && message.contains(reported),
-                    "error must name requested `{requested}` and reported `{reported}`: {reply}"
-                );
-                let current = session_get(&mut ws, &mut next_id, &session_id).await?;
-                let field = if method == METHOD_SESSION_SET_MODEL {
-                    "model"
-                } else {
-                    "mode"
-                };
-                assert_eq!(
-                    current["result"]["session"][field]["current_id"], reported,
-                    "{current}"
-                );
-            }
+            check_reports_different_selection(ws, next_id, session_id).await?;
         }
     }
-
-    finish_case(
-        test,
-        &mut ws,
-        &session_id,
-        &pid_path,
-        &mut recorded_pids,
-        &mut next_id,
-    )
-    .await
+    Ok(())
 }
 
 async fn finish_case(
@@ -485,43 +201,7 @@ async fn finish_case(
         .as_bool()
         .unwrap_or(false);
 
-    let next = rpc(
-        ws,
-        next_id,
-        METHOD_SESSION_PROMPT,
-        json!({"session_id": session_id, "text": "next"}),
-    )
-    .await?;
-    if next["error"].is_null() {
-        let events = wait_event(ws, |seen| state_event(seen, "idle", "turn_completed")).await?;
-        assert!(
-            turn_completed(&events, "end_turn"),
-            "next prompt did not end cleanly: {events:?}"
-        );
-        assert!(chunk_event(&events, "echo:next"), "{events:?}");
-    } else {
-        assert_eq!(
-            next["error"]["code"], DOMAIN_ERROR,
-            "next prompt failed unexpectedly: {next}"
-        );
-        let message = next["error"]["message"].as_str().unwrap_or("");
-        assert!(!message.is_empty(), "{next}");
-        assert!(
-            !message.to_ascii_lowercase().contains("busy"),
-            "next prompt refused as busy: {next}"
-        );
-    }
-
-    let after_prompt = session_get(ws, next_id, session_id).await?;
-    assert!(
-        after_prompt["error"].is_null(),
-        "session.get failed: {after_prompt}"
-    );
-    let state = session_state(&after_prompt)?;
-    assert!(
-        !matches!(state, "running" | "waiting_for_reply" | "needs_you"),
-        "Session stayed busy after the next prompt: {after_prompt}"
-    );
+    check_next_prompt(ws, next_id, session_id).await?;
 
     let cancel = rpc(
         ws,
@@ -767,4 +447,493 @@ fn restrict_permissions(path: &Path) -> anyhow::Result<()> {
 )]
 fn restrict_permissions(_path: &Path) -> anyhow::Result<()> {
     Ok(())
+}
+async fn check_ignores_cancel(
+    ws: &mut WsClient,
+    next_id: &mut i64,
+    session_id: &str,
+    recorded_pids: &[u32],
+) -> anyhow::Result<()> {
+    let prompted = rpc(
+        ws,
+        next_id,
+        METHOD_SESSION_PROMPT,
+        json!({"session_id": session_id, "text": "first"}),
+    )
+    .await?;
+    assert!(prompted["error"].is_null(), "{prompted}");
+    let events = wait_event(ws, |seen| chunk_event(seen, "holding open")).await?;
+    assert!(chunk_event(&events, "holding open"), "{events:?}");
+    let cancel = rpc(
+        ws,
+        next_id,
+        METHOD_SESSION_CANCEL,
+        json!({"session_id": session_id}),
+    )
+    .await?;
+    assert!(cancel["error"].is_null(), "{cancel}");
+    advance_past_cancel_grace().await;
+    let events = wait_event(ws, |seen| state_event(seen, "idle", "turn_cancelled")).await?;
+    assert!(turn_completed(&events, "cancelled"), "{events:?}");
+    assert!(
+        !events.iter().any(|event| {
+            event["event"]["kind"] == "state_changed" && event["event"]["state"] == "error"
+        }),
+        "{events:?}"
+    );
+    assert!(
+        !process_alive(recorded_pids[0])?,
+        "ignored-cancel process {} survived",
+        recorded_pids[0]
+    );
+    Ok(())
+}
+async fn check_waits_for_permission_after_cancel(
+    ws: &mut WsClient,
+    next_id: &mut i64,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    let prompted = rpc(
+        ws,
+        next_id,
+        METHOD_SESSION_PROMPT,
+        json!({"session_id": session_id, "text": "run"}),
+    )
+    .await?;
+    assert!(prompted["error"].is_null(), "{prompted}");
+    let events = wait_event(ws, |seen| {
+        seen.iter()
+            .any(|event| event["event"]["kind"] == "permission_requested")
+            && state_event(seen, "needs_you", "permission_requested")
+    })
+    .await?;
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"]["kind"] == "permission_requested"),
+        "{events:?}"
+    );
+    let cancel = rpc(
+        ws,
+        next_id,
+        METHOD_SESSION_CANCEL,
+        json!({"session_id": session_id}),
+    )
+    .await?;
+    assert!(cancel["error"].is_null(), "{cancel}");
+    let events = wait_event(ws, |seen| {
+        chunk_event(seen, "permission:cancelled") && state_event(seen, "idle", "turn_completed")
+    })
+    .await?;
+    assert!(turn_completed(&events, "cancelled"), "{events:?}");
+    let current = session_get(ws, next_id, session_id).await?;
+    assert_eq!(session_state(&current)?, "idle", "{current}");
+    Ok(())
+}
+async fn check_sends_unknown_request(
+    ws: &mut WsClient,
+    next_id: &mut i64,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    prompt_once(ws, next_id, session_id).await?;
+    let events = wait_event(ws, |seen| {
+        chunk_event(seen, "acp-check:ok") && state_event(seen, "idle", "turn_completed")
+    })
+    .await?;
+    assert!(turn_completed(&events, "end_turn"), "{events:?}");
+    Ok(())
+}
+async fn check_sends_invalid_utf8_line(
+    ws: &mut WsClient,
+    next_id: &mut i64,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    prompt_once(ws, next_id, session_id).await?;
+    let events = wait_event(ws, |seen| {
+        chunk_event(seen, "echo:check") && state_event(seen, "idle", "turn_completed")
+    })
+    .await?;
+    assert!(turn_completed(&events, "end_turn"), "{events:?}");
+    Ok(())
+}
+async fn check_sends_line_above_limit(
+    ws: &mut WsClient,
+    next_id: &mut i64,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    prompt_once(ws, next_id, session_id).await?;
+    let events = wait_event(ws, |seen| {
+        chunk_event(seen, "oversized-reply:-32600") && state_event(seen, "idle", "turn_completed")
+    })
+    .await?;
+    assert!(turn_completed(&events, "end_turn"), "{events:?}");
+    Ok(())
+}
+async fn check_closes_stdout_and_lives(
+    ws: &mut WsClient,
+    next_id: &mut i64,
+    session_id: &str,
+    recorded_pids: &[u32],
+) -> anyhow::Result<()> {
+    prompt_once(ws, next_id, session_id).await?;
+    let events = wait_event(ws, |seen| state_event(seen, "error", "agent_exited")).await?;
+    let message = error_message(&events, "agent_exited");
+    assert!(message.contains("agent exited"), "{message}");
+    assert!(
+        !process_alive(recorded_pids[0])?,
+        "closed-stdout process {} survived",
+        recorded_pids[0]
+    );
+    Ok(())
+}
+async fn check_exits_during_turn(
+    ws: &mut WsClient,
+    next_id: &mut i64,
+    session_id: &str,
+    recorded_pids: &[u32],
+) -> anyhow::Result<()> {
+    prompt_once(ws, next_id, session_id).await?;
+    let events = wait_event(ws, |seen| state_event(seen, "error", "agent_exited")).await?;
+    let message = error_message(&events, "agent_exited");
+    assert!(message.contains("agent exited"), "{message}");
+    assert!(message.contains("17"), "{message}");
+    assert!(
+        !process_alive(recorded_pids[0])?,
+        "exited-turn process {} survived",
+        recorded_pids[0]
+    );
+    Ok(())
+}
+async fn check_sends_update_after_turn_end(
+    ws: &mut WsClient,
+    next_id: &mut i64,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    prompt_once(ws, next_id, session_id).await?;
+    let events = wait_event(ws, |seen| {
+        chunk_event(seen, "after end") && state_event(seen, "idle", "turn_completed")
+    })
+    .await?;
+    assert!(turn_completed(&events, "end_turn"), "{events:?}");
+    assert!(chunk_event(&events, "before end"), "{events:?}");
+    Ok(())
+}
+async fn check_ignores_stdin_eof(
+    ws: &mut WsClient,
+    next_id: &mut i64,
+    session_id: &str,
+    recorded_pids: &[u32],
+) -> anyhow::Result<()> {
+    let old_pid = recorded_pids[0];
+    prompt_once(ws, next_id, session_id).await?;
+    let events = wait_event(ws, |seen| {
+        chunk_event(seen, "echo:check") && state_event(seen, "idle", "turn_completed")
+    })
+    .await?;
+    assert!(turn_completed(&events, "end_turn"), "{events:?}");
+    assert!(process_alive(old_pid)?);
+    let archived = rpc(
+        ws,
+        next_id,
+        METHOD_SESSION_ARCHIVE,
+        json!({"session_id": session_id}),
+    )
+    .await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    assert_eq!(archived["result"]["session"]["archived"], true);
+    assert!(
+        !process_alive(old_pid)?,
+        "stdin-eof-ignoring process {old_pid} survived archive"
+    );
+    Ok(())
+}
+async fn check_model_switch_invalidates_option(
+    ws: &mut WsClient,
+    next_id: &mut i64,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    let initial = session_get(ws, next_id, session_id).await?;
+    assert_eq!(
+        initial["result"]["session"]["model"]["current_id"], "fast",
+        "{initial}"
+    );
+    let switched = rpc(
+        ws,
+        next_id,
+        METHOD_SESSION_SET_MODEL,
+        json!({"session_id": session_id, "model_id": "deep"}),
+    )
+    .await?;
+    assert!(switched["error"].is_null(), "{switched}");
+    let updated = &switched["result"]["session"];
+    assert_eq!(updated["model"]["current_id"], "deep", "{switched}");
+    assert_eq!(updated["mode"]["current_id"], "plan", "{switched}");
+    let modes = available_ids(&updated["mode"])?;
+    assert_eq!(modes, ["plan", "default"], "{switched}");
+    let replay = rpc(
+        ws,
+        next_id,
+        METHOD_SESSION_SUBSCRIBE,
+        json!({"session_id": session_id, "after_seq": 0}),
+    )
+    .await?;
+    let events = replay["result"]["events"].as_array().context("events")?;
+    assert!(
+        events.iter().any(|event| {
+            event["event"]["kind"] == "model_mode_changed"
+                && event["event"]["model"]["current_id"] == "deep"
+                && event["event"]["mode"]["current_id"] == "plan"
+                && event["event"]["mode"]["available"]
+                    .as_array()
+                    .is_some_and(|available| {
+                        !available.iter().any(|option| option["id"] == "review")
+                    })
+        }),
+        "missing full option state update: {replay}"
+    );
+    let mode = rpc(
+        ws,
+        next_id,
+        METHOD_SESSION_SET_MODE,
+        json!({"session_id": session_id, "mode_id": "default"}),
+    )
+    .await?;
+    assert!(mode["error"].is_null(), "{mode}");
+    assert_eq!(
+        mode["result"]["session"]["mode"]["current_id"], "default",
+        "{mode}"
+    );
+    Ok(())
+}
+async fn check_command_changes_mode(
+    test: &SessionTestHarness,
+    ws: &mut WsClient,
+    next_id: &mut i64,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    let initial = session_get(ws, next_id, session_id).await?;
+    let after_seq = initial["result"]["session"]["latest_seq"].clone();
+    let mut listener = test.connect().await?;
+    initialize_v3(&mut listener, 1).await?;
+    let mut listener_id = 2_i64;
+    let subscribed = rpc(
+        &mut listener,
+        &mut listener_id,
+        METHOD_SESSION_SUBSCRIBE,
+        json!({"session_id": session_id, "after_seq": after_seq}),
+    )
+    .await?;
+    assert!(subscribed["error"].is_null(), "{subscribed}");
+    let prompted = rpc(
+        ws,
+        next_id,
+        METHOD_SESSION_PROMPT,
+        json!({"session_id": session_id, "text": "command"}),
+    )
+    .await?;
+    assert!(prompted["error"].is_null(), "{prompted}");
+    let events = wait_event(&mut listener, |seen| {
+        state_event(seen, "idle", "turn_completed")
+    })
+    .await?;
+    assert!(
+        events.iter().any(|event| {
+            event["event"]["kind"] == "model_mode_changed"
+                && event["event"]["mode"]["current_id"] == "plan"
+        }),
+        "mode change was not published: {events:?}"
+    );
+    let current = session_get(ws, next_id, session_id).await?;
+    let session = &current["result"]["session"];
+    assert_eq!(session["mode"]["current_id"], "plan", "{current}");
+    assert_eq!(session["mode"]["current_name"], "Plan", "{current}");
+    Ok(())
+}
+async fn check_reports_different_selection(
+    ws: &mut WsClient,
+    next_id: &mut i64,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    for (method, params, requested, reported) in [
+        (
+            METHOD_SESSION_SET_MODEL,
+            json!({"session_id": session_id, "model_id": "deep"}),
+            "deep",
+            "fast",
+        ),
+        (
+            METHOD_SESSION_SET_MODE,
+            json!({"session_id": session_id, "mode_id": "plan"}),
+            "plan",
+            "default",
+        ),
+    ] {
+        let reply = rpc(ws, next_id, method, params).await?;
+        assert_eq!(reply["error"]["code"], DOMAIN_ERROR, "{reply}");
+        let message = reply["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains(requested) && message.contains(reported),
+            "error must name requested `{requested}` and reported `{reported}`: {reply}"
+        );
+        let current = session_get(ws, next_id, session_id).await?;
+        let field = if method == METHOD_SESSION_SET_MODEL {
+            "model"
+        } else {
+            "mode"
+        };
+        assert_eq!(
+            current["result"]["session"][field]["current_id"], reported,
+            "{current}"
+        );
+    }
+    Ok(())
+}
+async fn check_next_prompt(
+    ws: &mut WsClient,
+    next_id: &mut i64,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    let next = rpc(
+        ws,
+        next_id,
+        METHOD_SESSION_PROMPT,
+        json!({"session_id": session_id, "text": "next"}),
+    )
+    .await?;
+    if next["error"].is_null() {
+        let events = wait_event(ws, |seen| state_event(seen, "idle", "turn_completed")).await?;
+        assert!(
+            turn_completed(&events, "end_turn"),
+            "next prompt did not end cleanly: {events:?}"
+        );
+        assert!(chunk_event(&events, "echo:next"), "{events:?}");
+    } else {
+        assert_eq!(
+            next["error"]["code"], DOMAIN_ERROR,
+            "next prompt failed unexpectedly: {next}"
+        );
+        let message = next["error"]["message"].as_str().unwrap_or("");
+        assert!(!message.is_empty(), "{next}");
+        assert!(
+            !message.to_ascii_lowercase().contains("busy"),
+            "next prompt refused as busy: {next}"
+        );
+    }
+
+    let after_prompt = session_get(ws, next_id, session_id).await?;
+    assert!(
+        after_prompt["error"].is_null(),
+        "session.get failed: {after_prompt}"
+    );
+    let state = session_state(&after_prompt)?;
+    assert!(
+        !matches!(state, "running" | "waiting_for_reply" | "needs_you"),
+        "Session stayed busy after the next prompt: {after_prompt}"
+    );
+    Ok(())
+}
+async fn check_failed_load(
+    mut test: SessionTestHarness,
+    mut ws: WsClient,
+    session_id: &str,
+    pid_path: &Path,
+    recorded_pids: &mut Vec<u32>,
+) -> anyhow::Result<(SessionTestHarness, WsClient, i64)> {
+    drop(ws);
+    test = test.restart().await?;
+    ws = test.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let mut next_id = 2;
+    let failed = rpc(
+        &mut ws,
+        &mut next_id,
+        METHOD_SESSION_PROMPT,
+        json!({"session_id": session_id, "text": "first"}),
+    )
+    .await?;
+    assert_eq!(failed["error"]["code"], DOMAIN_ERROR, "{failed}");
+    let message = failed["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("session/load") || message.contains("closed"),
+        "{failed}"
+    );
+    let load_pid = wait_agent_pid(pid_path).await?;
+    recorded_pids.push(load_pid);
+    assert!(
+        !process_alive(load_pid)?,
+        "failed-load process {load_pid} survived"
+    );
+    Ok((test, ws, next_id))
+}
+async fn check_restored_selections(
+    mut test: SessionTestHarness,
+    mut ws: WsClient,
+    mut next_id: i64,
+    session_id: &str,
+) -> anyhow::Result<(SessionTestHarness, WsClient, i64)> {
+    let model = rpc(
+        &mut ws,
+        &mut next_id,
+        METHOD_SESSION_SET_MODEL,
+        json!({"session_id": session_id, "model_id": "deep"}),
+    )
+    .await?;
+    assert!(model["error"].is_null(), "{model}");
+    let mode = rpc(
+        &mut ws,
+        &mut next_id,
+        METHOD_SESSION_SET_MODE,
+        json!({"session_id": session_id, "mode_id": "plan"}),
+    )
+    .await?;
+    assert!(mode["error"].is_null(), "{mode}");
+    drop(ws);
+    test = test.restart().await?;
+    ws = test.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    next_id = 2;
+    let prompted = rpc(
+        &mut ws,
+        &mut next_id,
+        METHOD_SESSION_PROMPT,
+        json!({"session_id": session_id, "text": "resumed"}),
+    )
+    .await?;
+    assert!(prompted["error"].is_null(), "{prompted}");
+    let session = &prompted["result"]["session"];
+    assert_eq!(session["model"]["current_id"], "deep", "{prompted}");
+    assert_eq!(session["mode"]["current_id"], "plan", "{prompted}");
+    assert!(!available_ids(&session["model"])?.is_empty(), "{prompted}");
+    assert!(!available_ids(&session["mode"])?.is_empty(), "{prompted}");
+    let events = wait_event(&mut ws, |seen| {
+        chunk_event(seen, "echo:resumed") && chunk_event(seen, "state:model=deep mode=plan")
+    })
+    .await?;
+    assert!(
+        chunk_event(&events, "state:model=deep mode=plan"),
+        "restored selections did not arrive before the prompt: {events:?}"
+    );
+    let replay = rpc(
+        &mut ws,
+        &mut next_id,
+        METHOD_SESSION_SUBSCRIBE,
+        json!({"session_id": session_id, "after_seq": 0}),
+    )
+    .await?;
+    let replayed = replay["result"]["events"].as_array().context("events")?;
+    assert!(
+        replayed.iter().any(|event| {
+            event["event"]["kind"] == "model_mode_changed"
+                && event["event"]["model"]["current_id"] == "deep"
+                && event["event"]["mode"]["current_id"] == "plan"
+                && event["event"]["model"]["available"]
+                    .as_array()
+                    .is_some_and(|available| !available.is_empty())
+                && event["event"]["mode"]["available"]
+                    .as_array()
+                    .is_some_and(|available| !available.is_empty())
+        }),
+        "missing restored options: {replay}"
+    );
+    Ok((test, ws, next_id))
 }

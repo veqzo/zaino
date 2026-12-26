@@ -24,6 +24,10 @@ fn rerun_with_config_overrides(test: &str) -> anyhow::Result<bool> {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Linear OpenCode approval and launch scenario; splitting breaks the sequential flow"
+)]
 async fn opencode_unapproved_role_mcp_refuses_start_records_pending_and_runs_after_approval()
 -> anyhow::Result<()> {
     if rerun_with_config_overrides(

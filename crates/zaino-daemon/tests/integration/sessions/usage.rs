@@ -604,11 +604,12 @@ async fn manual_usage_refresh_notifies_other_clients() -> anyhow::Result<()> {
     refresh_agy(&mut ws).await?;
     let notification = tokio::time::timeout(WATCHDOG, async {
         while let Some(frame) = observer.next().await {
-            if let Message::Text(payload) = frame? {
-                let message: Value = serde_json::from_str(&payload)?;
-                if message["method"] == "usage.changed" && message["params"]["harness"] == "agy" {
-                    return Ok::<(), anyhow::Error>(());
-                }
+            let Message::Text(payload) = frame? else {
+                continue;
+            };
+            let message: Value = serde_json::from_str(&payload)?;
+            if message["method"] == "usage.changed" && message["params"]["harness"] == "agy" {
+                return Ok::<(), anyhow::Error>(());
             }
         }
         anyhow::bail!("observer disconnected");

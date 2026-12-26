@@ -353,6 +353,10 @@ async fn codex_unapproved_role_mcp_refuses_start_records_pending_and_runs_after_
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Linear Codex daemon launch and secret-redaction scenario (151/150 lines)"
+)]
 async fn codex_daemon_passes_system_prompt_and_mcp_strips_api_keys_keeps_home_unchanged_and_hides_secret()
 -> anyhow::Result<()> {
     if rerun_with_codex_api_keys(

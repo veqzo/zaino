@@ -14,6 +14,7 @@ pub(super) fn preview_environment(env: &Value, hidden: &mut bool) -> Value {
             .collect(),
     )
 }
+
 pub(super) fn preview_setting(key: &str, value: &Value, secrets: &SecretMap) -> Value {
     if matches!(key, "env" | "headers") {
         let keys: BTreeSet<_> = object(value).map(|(key, _)| key).collect();

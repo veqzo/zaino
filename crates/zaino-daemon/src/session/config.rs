@@ -215,12 +215,14 @@ pub(super) fn prepare(
     }
     Ok(launch)
 }
+
 struct Generation<'a> {
     paths: &'a DaemonPaths,
     root: &'a Path,
     cwd: &'a Path,
     secrets: &'a zaino_config::SecretMap,
 }
+
 fn generate_plan(
     input: &Generation<'_>,
     launch: &mut PreparedLaunch,
@@ -300,12 +302,14 @@ fn generate_plan(
     )?);
     Ok((files, enabled))
 }
+
 struct Installation {
     config_exists: bool,
     reuse_config: bool,
     enabled: bool,
     endpoint: std::net::SocketAddr,
 }
+
 fn install_plan(
     paths: &DaemonPaths,
     root: &Path,
@@ -440,6 +444,7 @@ fn write_plan_files(
     }
     Ok(())
 }
+
 fn authorization() -> anyhow::Result<String> {
     use base64::Engine as _;
     let mut bytes = [0; 32];
@@ -451,6 +456,7 @@ fn authorization() -> anyhow::Result<String> {
     );
     Ok(auth)
 }
+
 fn configure_server(
     root: &Path,
     native: &zaino_harness::JsonMcp,

@@ -191,6 +191,7 @@ impl SessionManager {
         }
         changed
     }
+
     pub(super) fn spawn_incoming_pump(
         self: &Arc<Self>,
         session_id: String,
@@ -205,6 +206,7 @@ impl SessionManager {
                 .await;
         });
     }
+
     async fn pump_messages(
         &self,
         entry: &SessionEntry,
@@ -281,6 +283,7 @@ impl SessionManager {
             }
         }
     }
+
     async fn commit_updates(
         &self,
         entry: &SessionEntry,
@@ -318,6 +321,7 @@ impl SessionManager {
         guard.commit(&self.notifications);
         next
     }
+
     async fn apply_selection(
         &self,
         entry: &SessionEntry,
@@ -356,6 +360,7 @@ impl SessionManager {
             drop(change.applied.send(guard.dto.clone()));
         }
     }
+
     async fn handle_exit(&self, entry: &SessionEntry, acp: &Arc<AcpClient>) {
         let (status, stderr) = acp.wait_exit().await;
         let mut guard = entry.record.lock().await;

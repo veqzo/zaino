@@ -358,6 +358,7 @@ impl EffectiveConfigView {
         cx.stop_propagation();
         cx.notify();
     }
+
     pub(super) fn handle_view_key_down(
         &mut self,
         event: &KeyDownEvent,

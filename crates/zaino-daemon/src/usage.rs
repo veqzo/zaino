@@ -194,6 +194,7 @@ impl UsageManager {
             }
         }
     }
+
     async fn run_resolved_poller(
         self: Arc<Self>,
         harness: Harness,

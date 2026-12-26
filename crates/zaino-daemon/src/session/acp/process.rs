@@ -223,6 +223,7 @@ fn reply_error_logged(reply: AcpReply, code: i64, message: &str, log_message: &s
         tracing::debug!(?err, "{log_message}");
     }
 }
+
 fn forward_notification(
     notification: AcpNotification,
     harness: Option<Harness>,
@@ -259,6 +260,7 @@ fn forward_notification(
         tracing::debug!(method = %method, "ignoring unknown ACP notification");
     }
 }
+
 fn resolve_response(
     response: AcpResponse,
     harness: Option<Harness>,
@@ -305,6 +307,7 @@ fn resolve_response(
         }
     }
 }
+
 fn send_result(
     payload: &Value,
     selection: Option<SelectionChange>,
@@ -328,11 +331,13 @@ fn send_result(
     }
     drop(reply.send(Ok(result)));
 }
+
 enum InputLine {
     Text(String),
     Skip,
     Stop,
 }
+
 fn classify_line(
     event: lines::Line,
     reader_pending: &SharedPendingResponses,
@@ -353,6 +358,7 @@ fn classify_line(
         }
     }
 }
+
 fn decode_frame(
     line: &str,
     input_limit: Option<usize>,
@@ -372,6 +378,7 @@ fn decode_frame(
     };
     Some(frame)
 }
+
 impl AcpClient {
     /// Spawns the ACP subprocess described by `spec` in `cwd` and starts its stdio pumps.
     pub(crate) fn spawn(

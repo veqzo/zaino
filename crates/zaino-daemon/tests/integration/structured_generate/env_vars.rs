@@ -396,6 +396,7 @@ fn insecure_dotenv_warning_formats_path_and_mode_without_secrets() {
     assert!(rendered.contains("0644"), "missing mode: {rendered}");
     assert!(rendered.contains("0600"), "missing 0600 hint: {rendered}");
 }
+
 fn write_expansion_fixture(store: &std::path::Path) -> anyhow::Result<()> {
     use anyhow::Context as _;
     // Markdown bodies must never scan or expand ${VAR}.
@@ -480,6 +481,7 @@ badAgyKey = "${MISSING_AGY_VAR}"
     .context("write settings.toml")?;
     Ok(())
 }
+
 fn check_claude_expansion(tmp: &TempDir) -> anyhow::Result<()> {
     use anyhow::Context as _;
     // Markdown files stay untouched.
@@ -538,6 +540,7 @@ fn check_claude_expansion(tmp: &TempDir) -> anyhow::Result<()> {
     assert!(claude_settings["hooks"].get("SessionEnd").is_none());
     Ok(())
 }
+
 fn check_agy_expansion(tmp: &TempDir) -> anyhow::Result<()> {
     use anyhow::Context as _;
     // agy mcp_config.json, hooks.json, and config.json substitute valid entries and skip broken ones.
@@ -587,6 +590,7 @@ fn check_agy_expansion(tmp: &TempDir) -> anyhow::Result<()> {
     assert!(agy_cfg.get("badAgyKey").is_none());
     Ok(())
 }
+
 fn write_partial_failure_fixture(store: &std::path::Path) -> anyhow::Result<()> {
     use anyhow::Context as _;
     write_file(
@@ -664,6 +668,7 @@ agyB = "${VAR_B}"
     .context("write settings.toml")?;
     Ok(())
 }
+
 fn check_claude_after_failure(tmp: &TempDir) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let claude_json: Value = serde_json::from_str(
@@ -710,6 +715,7 @@ fn check_claude_after_failure(tmp: &TempDir) -> anyhow::Result<()> {
     );
     Ok(())
 }
+
 fn check_agy_after_failure(tmp: &TempDir) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let agy_mcp: Value = serde_json::from_str(
@@ -748,6 +754,7 @@ fn check_agy_after_failure(tmp: &TempDir) -> anyhow::Result<()> {
     assert_eq!(agy_cfg["agyB"], json!("b1"));
     Ok(())
 }
+
 fn check_manifest_after_failure(tmp: &TempDir) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let manifest_path = tmp.path().join("data").join("state-manifest.json");

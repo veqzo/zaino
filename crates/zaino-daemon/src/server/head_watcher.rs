@@ -83,6 +83,7 @@ impl Watches {
             self.sync(workspaces, programs);
         }
     }
+
     fn unwatch(&mut self, id: &str) {
         if let Some((dir, _)) = self.watched.remove(id) {
             // Git removes the directory of an archived worktree itself.

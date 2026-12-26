@@ -497,6 +497,7 @@ fn serve(args: &[std::ffi::OsString]) -> Result<ExitCode, Box<dyn std::error::Er
 
     Ok(ExitCode::SUCCESS)
 }
+
 type AgentResult = Result<Option<ExitCode>, Box<dyn std::error::Error>>;
 struct Agent<'a> {
     args: &'a [std::ffi::OsString],
@@ -515,6 +516,7 @@ struct Agent<'a> {
     loaded: bool,
     bad_done: bool,
 }
+
 impl Agent<'_> {
     fn fail_start(&mut self, id: Option<Value>) -> std::io::Result<()> {
         if let Some(req_id) = id {
@@ -529,6 +531,7 @@ impl Agent<'_> {
         }
         Ok(())
     }
+
     fn load_options(&self) -> Value {
         let mut result = json!({});
         match self.scenario.as_str() {
@@ -575,6 +578,7 @@ impl Agent<'_> {
         }
         result
     }
+
     fn initialize(&mut self, id: Option<Value>, msg: &Value) -> AgentResult {
         if self.scenario == "require_plan"
             && !msg["params"]["clientCapabilities"]["plan"].is_object()
@@ -681,6 +685,7 @@ impl Agent<'_> {
         }
         Ok(None)
     }
+
     fn set_selection(
         &mut self,
         id: Option<Value>,
@@ -727,6 +732,7 @@ impl Agent<'_> {
 
         Ok(None)
     }
+
     fn set_config_option(&mut self, id: Option<Value>, params: Option<&Value>) -> AgentResult {
         let Some(req_id) = id else { return Ok(None) };
         let selected = params.and_then(|params| {
@@ -773,6 +779,7 @@ impl Agent<'_> {
 
         Ok(None)
     }
+
     fn load_session(
         &mut self,
         id: Option<Value>,
@@ -820,6 +827,7 @@ impl Agent<'_> {
 
         Ok(None)
     }
+
     fn prompt(&mut self, id: Option<Value>, params: Option<&Value>) -> AgentResult {
         if self.scenario == "text_only"
             && params
@@ -935,6 +943,7 @@ impl Agent<'_> {
         }
         self.play_turn(&req_id, &prompt_text)
     }
+
     fn play_turn(&mut self, req_id: &Value, prompt_text: &str) -> AgentResult {
         let stop_reason = match self.scenario.as_str() {
             _ if prompt_text == "replace_login" => {
@@ -1080,6 +1089,7 @@ impl Agent<'_> {
         }
         Ok(None)
     }
+
     fn bad_turn(
         &mut self,
         behavior: BadBehavior,
@@ -1202,6 +1212,7 @@ impl Agent<'_> {
         )?;
         Ok(None)
     }
+
     fn slow_reply(&mut self) -> Result<&'static str, Box<dyn std::error::Error>> {
         Ok({
             let cancelled_early = wait_or_cancel(&self.rx, Duration::from_millis(250));
@@ -1217,6 +1228,7 @@ impl Agent<'_> {
             }
         })
     }
+
     fn permission_choice(&mut self) -> Result<&'static str, Box<dyn std::error::Error>> {
         Ok({
             send_update(&mut self.stdout, &self.session_id, "requesting permission")?;
@@ -1242,6 +1254,7 @@ impl Agent<'_> {
             }
         })
     }
+
     fn permission_answer(&mut self) -> Result<&'static str, Box<dyn std::error::Error>> {
         Ok({
             send_update(&mut self.stdout, &self.session_id, "requesting permission")?;
@@ -1266,6 +1279,7 @@ impl Agent<'_> {
             }
         })
     }
+
     fn permission_after_cancel(&mut self) -> Result<&'static str, Box<dyn std::error::Error>> {
         Ok({
             send_update(&mut self.stdout, &self.session_id, "holding open")?;
@@ -1290,6 +1304,7 @@ impl Agent<'_> {
             "cancelled"
         })
     }
+
     fn flood(&mut self, prompt_text: &str) -> Result<&'static str, Box<dyn std::error::Error>> {
         for idx in 1..=1000 {
             send_update(&mut self.stdout, &self.session_id, &format!("chunk-{idx}"))?;
@@ -1304,6 +1319,7 @@ impl Agent<'_> {
         }
         Ok("end_turn")
     }
+
     fn echo(&mut self, prompt_text: &str) -> Result<&'static str, Box<dyn std::error::Error>> {
         Ok({
             let reply = match self.scenario.as_str() {
@@ -1320,6 +1336,7 @@ impl Agent<'_> {
             "end_turn"
         })
     }
+
     fn wait_after_cancel(&mut self) -> Result<&'static str, Box<dyn std::error::Error>> {
         Ok({
             self.bad_done = true;
@@ -1344,6 +1361,7 @@ impl Agent<'_> {
             }
         })
     }
+
     fn above_limit(&mut self, echo: &str) -> Result<&'static str, Box<dyn std::error::Error>> {
         Ok({
             if self.bad_done {

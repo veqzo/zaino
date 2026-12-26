@@ -378,6 +378,7 @@ struct AdoptionSource<'a> {
     store_path: &'a str,
     role: Option<&'a str>,
 }
+
 impl AdoptionSource<'_> {
     fn render(&self, store: &zaino_config::StoreSnapshot) -> Result<Vec<u8>, ImportError> {
         let Self {

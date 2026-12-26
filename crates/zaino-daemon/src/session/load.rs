@@ -242,6 +242,7 @@ impl SessionManager {
         }
     }
 }
+
 impl SessionRecord {
     /// Closes a turn that a Daemon crash left open so replay ends idle.
     fn recover_interrupted_turn(&mut self, events: &[SessionEventEnvelope]) {

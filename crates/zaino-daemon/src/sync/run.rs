@@ -160,6 +160,7 @@ pub(super) fn run_sync_inner(
         head_moved,
     })
 }
+
 fn fetch_branch(
     programs: &ProgramTable,
     store_root: &Path,

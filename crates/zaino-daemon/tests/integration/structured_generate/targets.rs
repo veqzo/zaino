@@ -461,6 +461,7 @@ sound = true
     .context("write settings.toml")?;
     Ok(())
 }
+
 fn check_claude_targets(tmp: &TempDir) -> anyhow::Result<std::path::PathBuf> {
     use anyhow::Context as _;
     let claude_json: Value = serde_json::from_str(
@@ -538,6 +539,7 @@ fn check_claude_targets(tmp: &TempDir) -> anyhow::Result<std::path::PathBuf> {
     );
     Ok(expected_claude_script)
 }
+
 fn check_agy_targets(
     tmp: &TempDir,
     _expected_claude_script: &std::path::Path,
@@ -624,6 +626,7 @@ fn check_agy_targets(
     assert!(agy_config.get("permissions").is_none());
     Ok(())
 }
+
 fn check_preserved_preferences(
     agy_config_path: &std::path::Path,
     untouched_agy_bytes: &str,
@@ -654,6 +657,7 @@ fn check_preserved_preferences(
     assert_eq!(c_settings["permissions"], json!({ "defaultMode": "auto" }));
     Ok(())
 }
+
 fn check_cleanup(
     tmp: &TempDir,
     native_user_json: &std::path::Path,
@@ -695,6 +699,7 @@ fn check_cleanup(
     assert_eq!(after_clean_agy["userPreference"], json!("keep-exact-bytes"));
     Ok(())
 }
+
 fn check_forged_manifest_refusal(
     tmp: &TempDir,
     manifest_path: &std::path::Path,

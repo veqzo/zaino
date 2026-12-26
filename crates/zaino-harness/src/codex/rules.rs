@@ -425,6 +425,7 @@ fn record_unsupported_rule(
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::escape_starlark_string;

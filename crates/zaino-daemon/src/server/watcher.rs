@@ -536,6 +536,7 @@ mod tests {
             }
         }
     }
+
     fn is_full_refresh(notification: &Outgoing) -> bool {
         notification.method == NOTIFY_CONFIG_CHANGED
             && notification.params.as_ref().is_some_and(|params| {

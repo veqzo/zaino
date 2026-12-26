@@ -110,10 +110,12 @@ fn check_admission(dto: &SessionDto, session_id: &str) -> Result<(), SessionErro
     }
     Ok(())
 }
+
 struct PromptCompletion {
     turn_id: u64,
     forward: bool,
 }
+
 impl PromptCompletion {
     async fn publish(
         self,
@@ -196,6 +198,7 @@ impl PromptCompletion {
         result_ready.notify_one();
     }
 }
+
 impl SessionManager {
     /// Submits a prompt to the Session, resuming via ACP `session/load` if needed.
     pub(crate) async fn prompt(

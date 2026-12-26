@@ -21,6 +21,7 @@ fn drain_accounts(
         state.on_account_outcome(pass, &outcome, Instant::now());
     }
 }
+
 async fn wait_for_poll(
     shutdown: &CancellationToken,
     demand: &mut tokio::sync::watch::Receiver<usize>,
@@ -61,6 +62,7 @@ async fn wait_for_poll(
     drain_accounts(account_rx, state);
     Some(state.next_read().is_none_or(|at| Instant::now() >= at))
 }
+
 impl UsageManager {
     async fn start_http_pass(
         &self,
@@ -93,6 +95,7 @@ impl UsageManager {
             },
         )
     }
+
     async fn record_account(
         &self,
         harness: Harness,
@@ -111,6 +114,7 @@ impl UsageManager {
             Fetch::Failed => Fetch::Failed,
         }
     }
+
     pub(super) async fn run_http_poller(
         self: Arc<Self>,
         harness: Harness,

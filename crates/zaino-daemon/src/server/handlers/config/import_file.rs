@@ -482,6 +482,7 @@ fn inspect_changes(
     }
     Ok(())
 }
+
 fn confirm_changes(
     params: &ConfigImportFileParams,
     source: &Path,
@@ -508,6 +509,7 @@ fn confirm_changes(
     }
     Ok(())
 }
+
 fn import_file_into_store(
     paths: &DaemonPaths,
     params: &ConfigImportFileParams,

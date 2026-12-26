@@ -80,6 +80,7 @@ fn retain_line(
         }
     }
 }
+
 async fn drain(mut pipe: impl AsyncRead + Unpin, known: &SecretMap, launch: &SecretMap) -> String {
     let mut tail = VecDeque::<String>::new();
     let mut size = 0;

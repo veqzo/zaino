@@ -361,6 +361,7 @@ mod tests {
         assert_eq!(style.font_size, Some(unit(13.).into()));
         assert_eq!(style.line_height, Some(relative(1.5)));
     }
+
     #[test]
     fn client_typography_digits() {
         let mut root = typography(Body);
@@ -374,6 +375,7 @@ mod tests {
             &[(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)]
         );
     }
+
     #[test]
     fn client_typography_section() {
         let mut element = typography(Section);
@@ -388,6 +390,7 @@ mod tests {
         assert_eq!(text.font_size, Some(unit(26.).into()));
         assert_eq!(text.font_weight, Some(FontWeight::MEDIUM));
     }
+
     #[test]
     fn client_typography_big_number() {
         let mut element = typography(BigNumber);

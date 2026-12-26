@@ -5,6 +5,7 @@ pub(super) struct DiffHunk {
     pub(super) edit_start: usize,
     pub(super) edit_end: usize,
 }
+
 pub(super) fn diff_hunks(base: &[&str], edited: &[&str]) -> Vec<DiffHunk> {
     let mut prefix = 0usize;
     while prefix < base.len() && prefix < edited.len() && base[prefix] == edited[prefix] {

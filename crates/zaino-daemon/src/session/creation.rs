@@ -48,6 +48,7 @@ impl SessionManager {
         });
         Ok(lineup_id)
     }
+
     async fn start_session(
         agent: &StartedAgent,
         launch: &super::PreparedLaunch,
@@ -77,6 +78,7 @@ impl SessionManager {
             result = handshake => result.map_err(SessionError::from),
         }
     }
+
     fn emit_created(&self, record: &mut SessionRecord) {
         record_and_emit(
             record,
@@ -95,6 +97,7 @@ impl SessionManager {
             );
         }
     }
+
     pub(crate) async fn create_with_parent(
         self: &Arc<Self>,
         mut params: SessionCreateParams,

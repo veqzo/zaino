@@ -464,6 +464,7 @@ fn parse_api(args: &[String], workspace_repo: Option<&str>) -> Option<GhWrite> {
         &fields,
     )
 }
+
 fn classify_api_write(
     endpoint: Option<&str>,
     workspace_repo: Option<&str>,

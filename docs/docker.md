@@ -19,8 +19,9 @@ and host administrator credentials outside the container.
 
    For Claude Code, install `claude`, `claude-agent-acp` and their runtime
    dependencies on PATH in the same stage. Pin the versions you use.
-   For Codex, install Node and `@agentclientprotocol/codex-acp` 2.x (it
-   provides `codex` and `codex-acp`). The old `@zed-industries/codex-acp`
+   For Codex, install Node, `@openai/codex` (provides `codex`) and
+   `@agentclientprotocol/codex-acp` 2.x (provides `codex-acp`). The adapter
+   package does not put `codex` on PATH. The old `@zed-industries/codex-acp`
    package is deprecated. For OpenCode, install `opencode` only. Pin the
    versions you use.
    Keep login files and tokens out of the build context.

@@ -8,8 +8,8 @@ use gpui::{
 
 use crate::assets::FontFamilies;
 use crate::model::packages::{
-    AddDialogPhase, ConflictState, PackageBusy, PackageCard, PackageSkillRow,
-    SkillPackagesViewModel, UpdateState, short_commit,
+    AddDialogPhase, PackageBusy, PackageCard, PackageSkillRow, SkillPackagesViewModel, UpdateState,
+    short_commit,
 };
 use crate::theme::{colors, layout, tabular_figures, unit};
 use crate::ui::KeyboardControl as _;
@@ -17,6 +17,9 @@ use crate::ui::components::{Button, Dialog, button, surface};
 use crate::ui::shell::SkillPackagesPage;
 use crate::ui::shell::packages::PackagesEvent;
 use crate::ui::text_input::text_field;
+
+mod conflict;
+use conflict::render_conflict_card;
 
 const COLUMN_MAX_WIDTH: f32 = 900.0;
 const DIALOG_WIDTH: f32 = 460.0;
@@ -63,7 +66,16 @@ pub(crate) fn render_skill_packages_page(
     window: &mut Window,
     cx: &mut Context<SkillPackagesPage>,
 ) -> Div {
-    let add_button = button(("packages-add", 0usize), Button::Primary, true, window, cx)
+    let conflict_open = view_model
+        .packages
+        .iter()
+        .any(|card| card.conflict.is_some());
+    let add_kind = if conflict_open {
+        Button::Bordered
+    } else {
+        Button::Primary
+    };
+    let add_button = button(("packages-add", 0usize), add_kind, true, window, cx)
         .debug_selector(|| "packages-add".into())
         .on_click(cx.listener(|this, _, window, cx| this.packages_open_dialog(window, cx)))
         .child("Add package");
@@ -102,7 +114,14 @@ pub(crate) fn render_skill_packages_page(
         column = column.child(render_empty_state(window, cx));
     } else {
         for (index, card) in view_model.packages.iter().enumerate() {
-            column = column.child(render_package_card(card, index, fonts, window, cx));
+            column = column.child(render_package_card(
+                card,
+                index,
+                conflict_open,
+                fonts,
+                window,
+                cx,
+            ));
         }
     }
 
@@ -166,6 +185,7 @@ fn render_empty_state(window: &mut Window, cx: &mut Context<SkillPackagesPage>) 
 fn render_package_card(
     card: &PackageCard,
     index: usize,
+    conflict_open: bool,
     fonts: &FontFamilies,
     window: &mut Window,
     cx: &mut Context<SkillPackagesPage>,
@@ -179,7 +199,14 @@ fn render_package_card(
         .flex_col()
         .gap(unit(8.0));
 
-    container = container.child(render_package_head(card, index, fonts, window, cx));
+    container = container.child(render_package_head(
+        card,
+        index,
+        conflict_open,
+        fonts,
+        window,
+        cx,
+    ));
 
     for (skill_index, skill) in card.skills.iter().enumerate() {
         container = container.child(render_skill_row(skill, index, skill_index, fonts, cx));
@@ -197,6 +224,7 @@ fn render_package_card(
 fn render_package_head(
     card: &PackageCard,
     index: usize,
+    conflict_open: bool,
     fonts: &FontFamilies,
     window: &mut Window,
     cx: &mut Context<SkillPackagesPage>,
@@ -238,68 +266,69 @@ fn render_package_head(
     } else if card.busy == PackageBusy::Removing {
         head = head.child(muted_label("Removing…"));
     } else {
-        match &card.update {
-            UpdateState::UpdateAvailable { commit } => {
-                let selector = format!("packages-update-{index}");
-                head = head.child(
-                    button(
-                        ("packages-update", index),
-                        Button::Primary,
-                        true,
-                        window,
-                        cx,
-                    )
-                    .debug_selector(move || selector.clone())
-                    .h(unit(28.0))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.packages_update(&update_name, cx);
-                    }))
-                    .child(format!("Update to {}", short_commit(commit))),
-                );
-            }
-            UpdateState::Checking => {
-                head = head.child(muted_label("Checking…"));
-            }
-            UpdateState::CheckFailed { reason } => {
-                head = head.child(
-                    div()
-                        .text_size(unit(11.0))
-                        .text_color(colors::DANGER.to_hsla())
-                        .child(reason.clone()),
-                );
-                let selector = format!("packages-recheck-{index}");
-                head = head.child(
-                    button(
-                        ("packages-recheck", index),
-                        Button::Bordered,
-                        true,
-                        window,
-                        cx,
-                    )
-                    .debug_selector(move || selector.clone())
-                    .h(unit(28.0))
-                    .on_click(cx.listener(|this, _, _, cx| this.packages_check_updates(cx)))
-                    .child("Check for updates"),
-                );
-            }
-            UpdateState::UpToDate | UpdateState::Pinned => {
-                head = head.child(muted_label("Up to date"));
-            }
-            UpdateState::NotChecked => {
-                let selector = format!("packages-check-{index}");
-                head = head.child(
-                    button(
-                        ("packages-check", index),
-                        Button::Bordered,
-                        true,
-                        window,
-                        cx,
-                    )
-                    .debug_selector(move || selector.clone())
-                    .h(unit(28.0))
-                    .on_click(cx.listener(|this, _, _, cx| this.packages_check_updates(cx)))
-                    .child("Check for updates"),
-                );
+        if card.conflict.is_none() {
+            match &card.update {
+                UpdateState::UpdateAvailable { commit } => {
+                    let selector = format!("packages-update-{index}");
+                    let kind = if conflict_open {
+                        Button::Bordered
+                    } else {
+                        Button::Primary
+                    };
+                    head = head.child(
+                        button(("packages-update", index), kind, true, window, cx)
+                            .debug_selector(move || selector.clone())
+                            .h(unit(28.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.packages_update(&update_name, cx);
+                            }))
+                            .child(format!("Update to {}", short_commit(commit))),
+                    );
+                }
+                UpdateState::Checking => {
+                    head = head.child(muted_label("Checking…"));
+                }
+                UpdateState::CheckFailed { reason } => {
+                    head = head.child(
+                        div()
+                            .text_size(unit(11.0))
+                            .text_color(colors::DANGER.to_hsla())
+                            .child(reason.clone()),
+                    );
+                    let selector = format!("packages-recheck-{index}");
+                    head = head.child(
+                        button(
+                            ("packages-recheck", index),
+                            Button::Bordered,
+                            true,
+                            window,
+                            cx,
+                        )
+                        .debug_selector(move || selector.clone())
+                        .h(unit(28.0))
+                        .on_click(cx.listener(|this, _, _, cx| this.packages_check_updates(cx)))
+                        .child("Check for updates"),
+                    );
+                }
+                UpdateState::UpToDate | UpdateState::Pinned => {
+                    head = head.child(muted_label("Up to date"));
+                }
+                UpdateState::NotChecked => {
+                    let selector = format!("packages-check-{index}");
+                    head = head.child(
+                        button(
+                            ("packages-check", index),
+                            Button::Bordered,
+                            true,
+                            window,
+                            cx,
+                        )
+                        .debug_selector(move || selector.clone())
+                        .h(unit(28.0))
+                        .on_click(cx.listener(|this, _, _, cx| this.packages_check_updates(cx)))
+                        .child("Check for updates"),
+                    );
+                }
             }
         }
 
@@ -324,9 +353,11 @@ fn render_skill_row(
     cx: &mut Context<SkillPackagesPage>,
 ) -> impl gpui::IntoElement {
     let store_path = skill.store_path.clone();
-    let token_label = skill
-        .approx_tokens
-        .map_or_else(|| "≈?".to_owned(), |tokens| format!("≈ {tokens}"));
+    let token_label = skill.approx_tokens.map_or_else(
+        || "≈?".to_owned(),
+        |tokens| format!("≈ {}", crate::model::format_tokens(tokens)),
+    );
+    let token_selector = format!("packages-skill-token-{card_index}-{skill_index}-{token_label}");
     let selector = format!("packages-skill-{card_index}-{skill_index}");
 
     let mut rights = div().flex().items_center().gap(unit(8.0));
@@ -347,6 +378,7 @@ fn render_skill_row(
     }
     rights = rights.child(
         div()
+            .debug_selector(move || token_selector.clone())
             .font_family(fonts.mono.clone())
             .text_size(unit(11.0))
             .text_color(colors::TEXT_3.to_hsla())
@@ -390,109 +422,6 @@ fn render_skill_row(
         )
         .child(div().flex_1())
         .child(rights)
-}
-
-fn render_conflict_card(
-    card: &PackageCard,
-    conflict: &ConflictState,
-    index: usize,
-    fonts: &FontFamilies,
-    window: &mut Window,
-    cx: &mut Context<SkillPackagesPage>,
-) -> Div {
-    let file_count = conflict.files.len();
-    let noun = if file_count == 1 { "file" } else { "files" };
-    let first_file = conflict.files.first().cloned();
-    let name = card.name.clone();
-    let dismiss_name = card.name.clone();
-    let selector = format!("packages-conflict-{index}");
-
-    let mut files = div().flex().flex_col().gap(unit(2.0));
-    for file in &conflict.files {
-        files = files.child(
-            div()
-                .font_family(fonts.mono.clone())
-                .text_size(unit(11.0))
-                .text_color(colors::DANGER.to_hsla())
-                .child(file.clone()),
-        );
-    }
-
-    let editor_selector = format!("packages-conflict-editor-{index}");
-    let mut actions = div().flex().items_center().gap(unit(8.0)).child(
-        button(
-            ("packages-conflict-editor", index),
-            Button::Bordered,
-            true,
-            window,
-            cx,
-        )
-        .debug_selector(move || editor_selector.clone())
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.packages_open_conflict_in_editor(first_file.clone(), cx);
-        }))
-        .child("Open in editor"),
-    );
-
-    if !conflict.markers_written {
-        let markers_selector = format!("packages-conflict-markers-{index}");
-        actions = actions.child(
-            button(
-                ("packages-conflict-markers", index),
-                Button::Primary,
-                true,
-                window,
-                cx,
-            )
-            .debug_selector(move || markers_selector.clone())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.packages_write_conflict_markers(&name, cx);
-            }))
-            .child("Write conflict markers"),
-        );
-    }
-
-    let dismiss_selector = format!("packages-conflict-dismiss-{index}");
-    actions = actions.child(
-        button(
-            ("packages-conflict-dismiss", index),
-            Button::Quiet,
-            true,
-            window,
-            cx,
-        )
-        .debug_selector(move || dismiss_selector.clone())
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.packages_dismiss_conflict(&dismiss_name, cx);
-        }))
-        .child("Dismiss"),
-    );
-
-    let mut card_body = div()
-        .debug_selector(move || selector.clone())
-        .bg(colors::DANGER_BG.to_hsla())
-        .border_1()
-        .border_color(colors::DANGER_BORDER.to_hsla())
-        .rounded(unit(12.0))
-        .px(unit(12.0))
-        .py(unit(10.0))
-        .flex()
-        .flex_col()
-        .gap(unit(8.0))
-        .child(
-            div()
-                .text_size(unit(12.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(colors::DANGER.to_hsla())
-                .child(format!("Update stopped · {file_count} {noun} conflict")),
-        )
-        .child(files);
-
-    if conflict.markers_written {
-        card_body = card_body.child(muted_label("Conflict markers written"));
-    }
-
-    card_body.child(actions)
 }
 
 pub(crate) fn render_add_dialog(

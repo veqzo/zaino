@@ -15,7 +15,6 @@ use crate::model::workspaces::Workspaces;
 use crate::model::{AgentConfigMode, SidebarItem};
 use crate::motion::Tween;
 use crate::theme::{ColorToken, colors, unit};
-use crate::ui::components::icon;
 use crate::ui::scrollbar;
 use crate::ui::text_input::{is_text_keystroke, text_field};
 
@@ -24,6 +23,7 @@ use entries::{PaletteAction, PaletteEntry, PaletteGroup, child_index};
 mod entries;
 
 const PALETTE_WIDTH: f32 = 540.0;
+const PALETTE_RADIUS: f32 = 14.0;
 const PALETTE_TOP: f32 = 110.0;
 const ROW_HEIGHT: f32 = 36.0;
 const GROUP_HEADER_HEIGHT: f32 = 28.0;
@@ -310,6 +310,7 @@ impl PaletteView {
                 .w_full()
                 .flex_shrink_0()
                 .h(unit(44.0))
+                .rounded_t(unit(PALETTE_RADIUS))
                 .px(unit(16.0))
                 .flex()
                 .items_center()
@@ -426,22 +427,6 @@ impl PaletteView {
                 }));
             });
         let title = Self::title_view(index, &entry.title, selected);
-        let title = if let Some(name) = entry.icon {
-            let selector = format!("palette-action-icon-{}", entry.title);
-            div()
-                .flex()
-                .items_center()
-                .gap(unit(8.0))
-                .min_w(px(0.0))
-                .child(
-                    icon(name, colors::TEXT_2)
-                        .debug_selector(move || selector.clone())
-                        .size(unit(14.0)),
-                )
-                .child(title)
-        } else {
-            title
-        };
         match entry.group {
             Some(PaletteGroup::Actions) => {
                 row = row.child(title);
@@ -573,10 +558,11 @@ impl PaletteView {
 
         let card = div()
             .id("palette-card")
+            .debug_selector(|| "palette-card".into())
             .w(unit(PALETTE_WIDTH))
             .mt(unit(top_offset))
             .opacity(rise_progress)
-            .rounded(unit(14.0))
+            .rounded(unit(PALETTE_RADIUS))
             .border_1()
             .border_color(colors::BORDER_POPOVER.to_hsla())
             .bg(colors::BG_RAISED.to_hsla())

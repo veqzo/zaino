@@ -1,6 +1,6 @@
-use super::super::diff::format_tokens;
 use super::*;
 use crate::model::effective::{bar_category, category_color, category_totals, token_label};
+use crate::model::format_tokens;
 use crate::motion::Tween;
 use crate::theme::{ColorToken, colors, tabular_figures};
 use crate::ui::segmented::{StackedBar, segment_fractions};

@@ -106,13 +106,10 @@ impl ZainoShell {
         let mut strip = div()
             .id("workspace-tabs")
             .debug_selector(|| "workspace-tabs".into())
-            .h(unit(46.0))
-            .flex_shrink_0()
+            .h_full()
             .flex()
             .overflow_x_scroll()
-            .track_scroll(&workspace.tab_scroll)
-            .border_b_1()
-            .border_color(colors::BORDER_FAINT.to_hsla());
+            .track_scroll(&workspace.tab_scroll);
         for (index, tab) in model.tabs().iter().enumerate() {
             let is_active = Some(tab) == active;
             let focus_tab = tab.clone();
@@ -220,6 +217,7 @@ impl ZainoShell {
                     .children((Some(tab) == remembered && opacity > 0.0).then(|| {
                         div()
                             .absolute()
+                            .debug_selector(|| "tab-underline".into())
                             .bottom(px(0.0))
                             .left(unit(underline_left))
                             .w(unit(128.0))
@@ -234,6 +232,8 @@ impl ZainoShell {
         div()
             .flex()
             .items_center()
+            .border_b_1()
+            .border_color(colors::BORDER_FAINT.to_hsla())
             .child(crate::ui::scrollbar::scrollbars_for(
                 "workspace-tabs",
                 crate::ui::scrollbar::ScrollSource::Handle(workspace.tab_scroll.clone()),

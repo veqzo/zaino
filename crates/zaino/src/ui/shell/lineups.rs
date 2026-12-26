@@ -23,7 +23,7 @@ use zaino_protocol::{
 
 use crate::assets::{FontFamilies, IconName};
 use crate::daemon_client::{DaemonClient, DaemonClientError};
-use crate::harness_look::harness_look;
+use crate::harness_look::{harness_icon, harness_look};
 use crate::motion::Tween;
 use crate::motion::orb::{BOX_HEIGHT, BOX_WIDTH};
 use crate::theme::{ColorToken, colors, unit};
@@ -599,7 +599,7 @@ impl LineupsPage {
         let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
         for &(role, assignment) in &roles {
             *counts.entry(assignment.harness.as_str()).or_insert(0_u32) += 1;
-            let (name, color, icon_name) = harness_details(&assignment.harness);
+            let (name, _, icon_name, icon_color) = harness_details(&assignment.harness);
             let selected = selected_role == Some(role);
             let label = role_label(role);
             let model = assignment
@@ -609,6 +609,7 @@ impl LineupsPage {
             let row_id = format!("lineup-role-{role}");
             let row_selector = row_id.clone();
             let tile_selector = format!("lineup-role-tile-{role}");
+            let icon_selector = format!("lineup-role-icon-{role}");
             let name_selector = format!("lineup-role-name-{role}");
             let harness_selector = format!("lineup-role-harness-{role}");
             let model_selector = format!("lineup-role-model-{role}");
@@ -623,11 +624,11 @@ impl LineupsPage {
                 .flex()
                 .items_center()
                 .justify_center();
-            let tile = if let Some(name) = icon_name {
-                tile.child(icon(name, color).size(unit(15.0)))
-            } else {
-                tile
-            };
+            let tile = tile.child(
+                icon(icon_name, icon_color)
+                    .debug_selector(move || icon_selector.clone())
+                    .size(unit(15.0)),
+            );
             left = left.child(
                 div()
                     .id(row_id)
@@ -763,7 +764,7 @@ fn orb_roles(lineup: &LineupDto) -> Vec<OrbRole> {
     sorted_roles(lineup)
         .into_iter()
         .map(|(role, assignment)| {
-            let (_, color, _) = harness_details(&assignment.harness);
+            let (_, color, _, _) = harness_details(&assignment.harness);
             OrbRole {
                 id: role.to_owned(),
                 color: color.to_hsla(),
@@ -772,18 +773,26 @@ fn orb_roles(lineup: &LineupDto) -> Vec<OrbRole> {
         .collect()
 }
 
-fn harness_details(id: &str) -> (String, ColorToken, Option<IconName>) {
+fn harness_details(id: &str) -> (String, ColorToken, IconName, ColorToken) {
     HarnessKind::ALL
         .into_iter()
         .find(|harness| harness.as_str() == id)
         .map_or_else(
-            || (id.to_owned(), colors::IDLE, None),
+            || {
+                (
+                    id.to_owned(),
+                    colors::IDLE,
+                    harness_icon(id),
+                    colors::TEXT_2,
+                )
+            },
             |harness| {
                 let look = harness_look(harness);
                 (
                     harness.display_name().to_owned(),
                     look.color,
-                    Some(look.icon),
+                    look.icon,
+                    look.icon_color,
                 )
             },
         )

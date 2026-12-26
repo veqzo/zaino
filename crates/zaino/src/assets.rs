@@ -24,6 +24,8 @@ pub enum IconName {
     Reviewer,
     /// Neutral Role pill icon for Roles without a design icon (`icons/role.svg`).
     Role,
+    /// Plain Harness fallback icon for unknown or future Harnesses (`icons/harness.svg`).
+    HarnessFallback,
     /// Git branch icon (`icons/branch.svg`).
     Branch,
     /// Send arrow icon (`icons/send.svg`).
@@ -34,6 +36,12 @@ pub enum IconName {
     NewSession,
     /// Search navigation icon (`icons/search.svg`).
     Search,
+    /// Agent config page icon (`icons/agent-config.svg`).
+    AgentConfig,
+    /// Skill packages page icon (`icons/skill-packages.svg`).
+    SkillPackages,
+    /// Lineups page icon (`icons/lineups.svg`).
+    Lineups,
     /// Workspace group chevron (`icons/chevron.svg`).
     Chevron,
     /// Plain file icon for binary diff previews (`icons/file.svg`).
@@ -58,11 +66,15 @@ impl IconName {
             Self::Explorer => "icons/explorer.svg",
             Self::Reviewer => "icons/reviewer.svg",
             Self::Role => "icons/role.svg",
+            Self::HarnessFallback => "icons/harness.svg",
             Self::Branch => "icons/branch.svg",
             Self::Send => "icons/send.svg",
             Self::Trash => "icons/trash.svg",
             Self::NewSession => "icons/new-session.svg",
             Self::Search => "icons/search.svg",
+            Self::AgentConfig => "icons/agent-config.svg",
+            Self::SkillPackages => "icons/skill-packages.svg",
+            Self::Lineups => "icons/lineups.svg",
             Self::Chevron => "icons/chevron.svg",
             Self::File => "icons/file.svg",
             Self::FileDiff => "icons/file-diff.svg",
@@ -80,11 +92,15 @@ impl IconName {
             Self::Explorer,
             Self::Reviewer,
             Self::Role,
+            Self::HarnessFallback,
             Self::Branch,
             Self::Send,
             Self::Trash,
             Self::NewSession,
             Self::Search,
+            Self::AgentConfig,
+            Self::SkillPackages,
+            Self::Lineups,
             Self::Chevron,
             Self::File,
             Self::FileDiff,
@@ -171,9 +187,36 @@ mod tests {
     }
 
     #[test]
+    fn asset_loading_serves_harness_logos_as_monochrome_16px_icons() {
+        let assets = ZainoAssets;
+        for kind in zaino_protocol::HarnessKind::ALL {
+            let icon = IconName::Harness(kind);
+            let path = icon.asset_path();
+            let loaded = assets
+                .load(path)
+                .expect("asset load")
+                .expect("icon bytes present");
+            let svg = std::str::from_utf8(&loaded).expect("utf8 svg");
+            assert!(svg.contains("width=\"16\" height=\"16\""), "{path}");
+            assert!(svg.contains("viewBox=\"0 0 24 24\""), "{path}");
+            assert!(svg.contains("fill=\"currentColor\""), "{path}");
+            assert!(!svg.contains("<title"), "{path} keeps a title");
+            assert!(!svg.contains("style="), "{path} keeps a style");
+        }
+    }
+
+    #[test]
     fn all_design_spec_svg_icons_are_embedded_and_valid() {
         let assets = ZainoAssets;
+        let mut bundled: Vec<&str> = super::BUNDLED_ICONS.iter().map(|(path, _)| *path).collect();
+        let mut named: Vec<&str> = IconName::all().map(IconName::asset_path).collect();
+        bundled.sort_unstable();
+        named.sort_unstable();
+        assert_eq!(bundled, named, "every bundled SVG belongs to IconName::all");
         for icon in IconName::all() {
+            if matches!(icon, IconName::Harness(_)) {
+                continue;
+            }
             let loaded = assets
                 .load(icon.asset_path())
                 .expect("asset load")
@@ -187,7 +230,7 @@ mod tests {
             };
             assert!(svg.contains(&format!("stroke-width=\"{stroke}\"")));
         }
-        assert_eq!(assets.list("icons").expect("list").len(), 21);
+        assert_eq!(assets.list("icons").expect("list").len(), 24);
     }
 
     #[test]

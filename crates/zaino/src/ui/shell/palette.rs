@@ -15,6 +15,7 @@ use crate::model::workspaces::Workspaces;
 use crate::model::{AgentConfigMode, SidebarItem};
 use crate::motion::Tween;
 use crate::theme::{ColorToken, colors, unit};
+use crate::ui::components::icon;
 use crate::ui::scrollbar;
 use crate::ui::text_input::{is_text_keystroke, text_field};
 
@@ -427,6 +428,22 @@ impl PaletteView {
                 }));
             });
         let title = Self::title_view(index, &entry.title, selected);
+        let title = if let Some(name) = entry.icon {
+            let selector = format!("palette-action-icon-{}", entry.title);
+            div()
+                .flex()
+                .items_center()
+                .gap(unit(8.0))
+                .min_w(px(0.0))
+                .child(
+                    icon(name, colors::TEXT_2)
+                        .debug_selector(move || selector.clone())
+                        .size(unit(14.0)),
+                )
+                .child(title)
+        } else {
+            title
+        };
         match entry.group {
             Some(PaletteGroup::Actions) => {
                 row = row.child(title);

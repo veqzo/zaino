@@ -3,6 +3,7 @@ use zaino_protocol::SessionStateKind;
 
 use super::super::workspaces::session_title;
 use super::PaletteView;
+use crate::assets::IconName;
 use crate::model::workspaces::Workspaces;
 use crate::ui::sidebar::shortcut_label;
 
@@ -60,6 +61,7 @@ pub(super) struct PaletteEntry {
     pub(super) group: Option<PaletteGroup>,
     pub(super) shortcut: Option<String>,
     pub(super) session: Option<SessionMeta>,
+    pub(super) icon: Option<IconName>,
 }
 
 #[derive(Clone, Debug)]
@@ -112,32 +114,58 @@ pub(super) fn child_index(entries: &[PaletteEntry], selected: usize) -> usize {
 impl PaletteView {
     fn action_entries() -> Vec<PaletteEntry> {
         let shortcut = |key: &str| shortcut_label(key, cfg!(target_os = "macos"));
-        let action =
-            |title: &str, action: PaletteAction, shortcut: Option<String>| -> PaletteEntry {
-                PaletteEntry {
-                    title: title.into(),
-                    category: "Action".into(),
-                    action,
-                    group: None,
-                    shortcut,
-                    session: None,
-                }
-            };
+        let action = |title: &str,
+                      action: PaletteAction,
+                      shortcut: Option<String>,
+                      icon: Option<IconName>|
+         -> PaletteEntry {
+            PaletteEntry {
+                title: title.into(),
+                category: "Action".into(),
+                action,
+                group: None,
+                shortcut,
+                session: None,
+                icon,
+            }
+        };
         vec![
             action(
                 "New session",
                 PaletteAction::NewSession,
                 Some(shortcut("N")),
+                None,
             ),
-            action("Agent config", PaletteAction::AgentConfig, None),
-            action("Effective config", PaletteAction::EffectiveConfig, None),
-            action("Skill packages", PaletteAction::SkillPackages, None),
-            action("Lineups", PaletteAction::Lineups, None),
-            action("Settings", PaletteAction::Settings, None),
+            action(
+                "Agent config",
+                PaletteAction::AgentConfig,
+                None,
+                Some(IconName::AgentConfig),
+            ),
+            action(
+                "Effective config",
+                PaletteAction::EffectiveConfig,
+                None,
+                None,
+            ),
+            action(
+                "Skill packages",
+                PaletteAction::SkillPackages,
+                None,
+                Some(IconName::SkillPackages),
+            ),
+            action(
+                "Lineups",
+                PaletteAction::Lineups,
+                None,
+                Some(IconName::Lineups),
+            ),
+            action("Settings", PaletteAction::Settings, None, None),
             action(
                 "Toggle panel",
                 PaletteAction::TogglePanel,
                 Some(shortcut("B")),
+                None,
             ),
         ]
     }
@@ -185,6 +213,7 @@ impl PaletteView {
                 state: session.state,
                 updated_at_ms: session.updated_at_ms,
             }),
+            icon: None,
         }
     }
 

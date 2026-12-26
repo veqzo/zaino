@@ -850,7 +850,7 @@ async fn session_state_change_renders_sidebar_once(app: &mut TestAppContext) {
     let mut fixture = Fixture::base(app).await.unwrap();
     fixture.open_session();
     fixture.wait("session-composer");
-    fixture.wait(format!("session-row-step-{}-Idle", fixture.session_id).leak());
+    fixture.wait(format!("session-row-title-{}", fixture.session_id).leak());
     fixture.activate();
     fixture.settle(Duration::from_secs(1));
 
@@ -866,7 +866,7 @@ async fn session_state_change_renders_sidebar_once(app: &mut TestAppContext) {
     frame_until(&mut fixture, |fixture| {
         fixture
             .view
-            .debug_bounds(format!("session-row-step-{}-Needs you", fixture.session_id).leak())
+            .debug_bounds(format!("session-row-tag-{}-Allow?", fixture.session_id).leak())
             .is_some()
     });
     let measured = redraw_budget::measurement(0);

@@ -171,7 +171,7 @@ impl EffectiveConfigView {
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.select_harness(harness, cx);
                 }))
-                .child(icon(look.icon, look.color).size(unit(14.0)))
+                .child(icon(look.icon, look.icon_color).size(unit(14.0)))
                 .child(
                     div()
                         .debug_selector(move || name_selector.clone())

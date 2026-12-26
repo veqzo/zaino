@@ -925,31 +925,24 @@ impl SettingsPage {
             } else {
                 page.read(cx).show_github_tickets()
             };
-            card = card.child(Self::progress_switch(
+            card = card.child(Self::github_tickets_switch(
                 window,
                 format!("settings-github-tickets-{index}"),
                 format!("Show GitHub Tickets · {name}"),
                 on,
-                Some(page),
+                page,
                 cx,
             ));
         }
-        card.child(Self::progress_switch(
-            window,
-            "settings-session-progress-sidebar".into(),
-            "Show Session Progress in the sidebar".into(),
-            self.model.show_session_progress_in_sidebar(),
-            None,
-            cx,
-        ))
+        card
     }
 
-    fn progress_switch(
+    fn github_tickets_switch(
         window: &mut Window,
         id: String,
         label: String,
         on: bool,
-        target: Option<gpui::Entity<Self>>,
+        target: gpui::Entity<Self>,
         cx: &mut Context<Self>,
     ) -> Div {
         div()
@@ -970,14 +963,10 @@ impl SettingsPage {
                 crate::ui::components::switch(id, on, window, cx)
                     .flex_none()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(page) = &target {
-                            if page == &cx.entity() {
-                                this.toggle_github_tickets(cx);
-                            } else {
-                                page.update(cx, Self::toggle_github_tickets);
-                            }
+                        if target == cx.entity() {
+                            this.toggle_github_tickets(cx);
                         } else {
-                            this.toggle_show_session_progress_in_sidebar(cx);
+                            target.update(cx, Self::toggle_github_tickets);
                         }
                     })),
             )

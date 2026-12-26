@@ -116,47 +116,6 @@ fn local_motion_change_preserves_remote_editor(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
-#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
-fn sidebar_progress_switch_persists_with_other_client_settings(app: &mut TestAppContext) {
-    let rt = Arc::new(
-        tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap(),
-    );
-    let tmp = TempDir::new().unwrap();
-    let path = tmp.path().join(CLIENT_SETTINGS_FILE);
-    let page = app.update(|cx| cx.new(|cx| SettingsPage::new(rt.clone(), Some(path.clone()), cx)));
-    let wait = |app: &mut TestAppContext, ready: &dyn Fn(&mut TestAppContext) -> bool| {
-        let deadline = test_support::deadline();
-        while !ready(app) {
-            assert!(Instant::now() < deadline);
-            rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
-            app.run_until_parked_with_frame();
-        }
-    };
-    wait(app, &|app| {
-        app.update(|cx| page.read(cx).client_settings_writable)
-    });
-    app.update(|cx| assert!(page.read(cx).show_session_progress_in_sidebar()));
-    app.update(|cx| {
-        page.update(cx, SettingsPage::toggle_show_session_progress_in_sidebar);
-    });
-    wait(app, &|_| {
-        ClientSettings::load_from_path(&path).is_ok_and(|settings| {
-            !settings.show_session_progress_in_sidebar && !settings.reduce_motion
-        })
-    });
-    app.update(|cx| {
-        page.update(cx, SettingsPage::toggle_show_session_progress_in_sidebar);
-    });
-    wait(app, &|_| {
-        ClientSettings::load_from_path(&path)
-            .is_ok_and(|settings| settings.show_session_progress_in_sidebar)
-    });
-}
-
-#[gpui::test]
 async fn remote_rtk_actions_use_the_remote_daemon(app: &mut TestAppContext) {
     use crate::daemon_client::MockDaemonClient;
 

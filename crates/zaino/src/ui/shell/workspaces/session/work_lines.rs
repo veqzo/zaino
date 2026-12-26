@@ -530,7 +530,7 @@ pub(super) enum DiffLineKind {
 }
 
 /// Builds a compact unified line list from `before` and `after` texts.
-/// Every line is escaped with `permission_text` to reveal hidden characters.
+/// Every line goes through [`diff_line_text`], which reveals hidden characters.
 pub(super) fn build_diff_preview(before: &str, after: &str) -> Vec<DiffPreviewLine> {
     let old_lines: Vec<&str> = before.lines().collect();
     let new_lines: Vec<&str> = after.lines().collect();
@@ -553,28 +553,42 @@ pub(super) fn build_diff_preview(before: &str, after: &str) -> Vec<DiffPreviewLi
     for line in &old_lines[..prefix] {
         out.push(DiffPreviewLine {
             kind: DiffLineKind::Context,
-            text: permission_text(line),
+            text: diff_line_text(line),
         });
     }
     for line in &old_lines[prefix..old_lines.len() - suffix] {
         out.push(DiffPreviewLine {
             kind: DiffLineKind::Removed,
-            text: permission_text(line),
+            text: diff_line_text(line),
         });
     }
     for line in &new_lines[prefix..new_lines.len() - suffix] {
         out.push(DiffPreviewLine {
             kind: DiffLineKind::Added,
-            text: permission_text(line),
+            text: diff_line_text(line),
         });
     }
     for line in &old_lines[old_lines.len() - suffix..] {
         out.push(DiffPreviewLine {
             kind: DiffLineKind::Context,
-            text: permission_text(line),
+            text: diff_line_text(line),
         });
     }
     out
+}
+
+/// Escapes a diff line, but keeps normal code indentation readable.
+///
+/// A wider indentation stays marked, because padding can hide text.
+fn diff_line_text(line: &str) -> String {
+    const TAB: &str = "    ";
+    const MAX_INDENT_COLUMNS: usize = 64;
+    let code = line.trim_start_matches([' ', '\t']);
+    let indent = line[..line.len() - code.len()].replace('\t', TAB);
+    if indent.len() > MAX_INDENT_COLUMNS {
+        return permission_text(line);
+    }
+    indent + &permission_text(code)
 }
 
 /// Wraps `text` into visual lines using `max_chars` as the soft wrap width.
@@ -616,6 +630,18 @@ pub(super) fn wrap_visual_lines(text: &str, max_chars: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_lines_keep_code_indentation_and_reveal_hidden_text() {
+        assert_eq!(diff_line_text("            call();"), "            call();");
+        assert_eq!(diff_line_text("\t\tcall();"), "        call();");
+        assert_eq!(
+            diff_line_text("    a\u{200b}b          c"),
+            r"    a\u{200b}b\x20{10}c"
+        );
+        let padded = format!("{}rm", " ".repeat(65));
+        assert_eq!(diff_line_text(&padded), r"\x20{65}rm");
+    }
 
     fn tool_event(seq: u64, id: &str, kind: WorkKind, title: &str) -> WorkEvent {
         WorkEvent::ToolCall {

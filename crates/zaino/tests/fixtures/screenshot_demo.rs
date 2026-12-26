@@ -27,22 +27,31 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
     use SessionStateKind::{Error, NeedsYou, Running, WaitingForReply};
     let mut active = None;
     let mut subagents = None;
+    let now = crate::model::progress::now_epoch_ms();
     for (path, sessions) in [
         (
             "zaino",
             vec![
-                ("Fix GPUI focus ring", Claude, NeedsYou),
-                ("Trace SSH reconnect loop", Agy, Running),
+                ("Fix GPUI focus ring", Claude, NeedsYou, 2 * 60 * 1000),
+                ("Trace SSH reconnect loop", Agy, Running, 4 * 60 * 1000),
             ],
         ),
         (
             "zaino-wt-login",
             vec![
-                ("PKCE token refresh flow", Claude, Running),
-                ("Audit session cookie flags", Agy, WaitingForReply),
+                ("PKCE token refresh flow", Claude, Running, 19 * 60 * 1000),
+                (
+                    "Audit session cookie flags",
+                    Agy,
+                    WaitingForReply,
+                    60 * 60 * 1000,
+                ),
             ],
         ),
-        ("dotfiles", vec![("Sync Neovim LSP keymaps", Agy, Error)]),
+        (
+            "dotfiles",
+            vec![("Sync Neovim LSP keymaps", Agy, Error, 3 * 60 * 60 * 1000)],
+        ),
     ] {
         let workspace = client
             .workspace_add(WorkspaceAddParams {
@@ -51,7 +60,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
             })
             .await?
             .workspace;
-        for (title, harness, state) in sessions {
+        for (title, harness, state, age_ms) in sessions {
             let session = client
                 .session_create(SessionCreateParams {
                     workspace_id: workspace.id.clone(),
@@ -63,6 +72,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
                 .await?
                 .session;
             client.set_session_state(&session.id, state);
+            client.set_session_updated_at_ms(&session.id, now.saturating_sub(age_ms));
             if path == "zaino-wt-login" && subagents.is_none() {
                 subagents = Some(session.id.clone());
             }

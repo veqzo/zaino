@@ -282,6 +282,18 @@ pub(crate) fn session_config(
             },
         });
     }
+    for part in &plan.unavailable_parts {
+        report.at_start_rows.push(EffectiveConfigRow {
+            name: format!("{} (not available for this Harness)", part.name),
+            path: display_path(&part.path),
+            category: ConfigCategory::Rules,
+            timing: LoadTiming::AtStart,
+            source: ItemSource::Unmanaged,
+            tokens: TokenEstimate::Unknown {
+                hint: "Cannot be isolated per Session".into(),
+            },
+        });
+    }
     Ok(zaino_protocol::SessionEffectiveConfig {
         rows: report
             .at_start_rows

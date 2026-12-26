@@ -15,8 +15,8 @@ mod session;
 mod toml_merge;
 mod usage;
 pub use session::{
-    ConfigRoot, JsonMcp, LoginBinding, LoginError, LoginInputs, LoginMode, McpArgs, McpInjection,
-    ResolvedLogin, SessionInputs, SessionPlan, SharedPart,
+    AcpMcp, AcpMcpServer, ConfigRoot, JsonMcp, LoginBinding, LoginError, LoginInputs, LoginMode,
+    McpInjection, ResolvedLogin, SessionInputs, SessionPlan, SharedPart,
 };
 
 pub use usage::{

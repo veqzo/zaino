@@ -49,6 +49,27 @@ fn record_launch() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn append_rpc_record(
+    path: &PathBuf,
+    method: &str,
+    params: &Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let line = json!({
+        "method": method,
+        "params": params,
+    });
+    writeln!(file, "{}", serde_json::to_string(&line)?)?;
+    Ok(())
+}
+
 /// Saves a synthetic refreshed login like the native CLI does: it writes a new
 /// file and renames it over the path, which replaces a symlink at that path.
 #[expect(
@@ -346,6 +367,10 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 .flatten()
         })
         .map(Duration::from_millis);
+    let record_rpc_path: Option<PathBuf> = args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--record-rpc").then(|| PathBuf::from(&pair[1])))
+        .or_else(|| std::env::var_os("ZAINO_FAKE_ACP_RECORD_RPC").map(PathBuf::from));
     let scenario = std::env::args()
         .skip_while(|arg| arg != "--scenario")
         .nth(1)
@@ -441,6 +466,25 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             }
             "session/new" => {
+                if let Some(path) = &record_rpc_path {
+                    append_rpc_record(path, method, params.unwrap_or(&Value::Null))?;
+                }
+                if scenario == "auth_required" {
+                    if let Some(req_id) = id {
+                        send_json(
+                            &mut stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": "Authentication required"
+                                }
+                            }),
+                        )?;
+                    }
+                    continue;
+                }
                 let hold = PathBuf::from(".fake-acp-hold-new-session");
                 if hold.exists() {
                     let waiting = PathBuf::from(".fake-acp-waiting-new-session");
@@ -590,6 +634,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             }
             "session/load" => {
+                if let Some(path) = &record_rpc_path {
+                    append_rpc_record(path, method, params.unwrap_or(&Value::Null))?;
+                }
                 if scenario == "refresh_then_fail" {
                     replace_login()?;
                     return Ok(ExitCode::from(18));

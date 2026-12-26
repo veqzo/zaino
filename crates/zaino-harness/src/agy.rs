@@ -624,6 +624,7 @@ pub(crate) fn acp_launch_spec() -> crate::AcpLaunchSpec {
         program: PathBuf::from("agy"),
         args: vec!["acp".to_owned()],
         env: BTreeMap::new(),
+        remove_env: Vec::new(),
     }
 }
 
@@ -674,7 +675,7 @@ fn normalize_step(step: &Value) -> Option<Value> {
 fn session_launch(
     input: &crate::SessionInputs<'_>,
     login: &crate::ResolvedLogin<'_>,
-) -> std::io::Result<crate::SessionPlan> {
+) -> Result<crate::SessionPlan, crate::SessionConfigError> {
     let dir = input.root;
     let path = dir.to_str().ok_or_else(|| {
         std::io::Error::new(
@@ -998,6 +999,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     secret_env_vars: &[],
     account_reader: None,
     limit_signal: failures::limit_signal,
+    auth_error_message: |_, _| None,
     turn_failure: failures::turn_failure,
     normalize_acp_update,
     cleanup_boundaries: |home, _| cleanup_boundaries(home),

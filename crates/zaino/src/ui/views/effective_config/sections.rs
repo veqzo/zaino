@@ -496,9 +496,10 @@ impl EffectiveConfigView {
         if drifted {
             row_element = row_element.child(
                 div()
+                    .debug_selector(move || format!("effective-drift-dot-{group}-{index}"))
                     .size(unit(6.0))
                     .rounded_full()
-                    .bg(colors::WARNING.to_hsla()),
+                    .bg(colors::ACCENT.to_hsla()),
             );
         }
 

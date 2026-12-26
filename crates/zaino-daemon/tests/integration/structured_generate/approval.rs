@@ -1264,6 +1264,41 @@ fn approval_list_follows_workspace_scripts() -> anyhow::Result<()> {
 }
 
 #[test]
+fn blank_native_files_and_null_servers_allow_generate() -> anyhow::Result<()> {
+    for harness in zaino_harness::Harness::ALL {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        let paths = zaino_harness::NativeOverridePaths::from_home(home);
+        let layout = harness.import_layout(home, &paths);
+        let guards = layout.hooks.unwrap_or(layout.settings.0);
+        write_file(home, ".zaino/rules/test.md", b"# test")?;
+        for file in [&layout.mcp_config, &guards] {
+            fs::create_dir_all(
+                file.parent()
+                    .ok_or_else(|| anyhow::anyhow!("missing native directory"))?,
+            )?;
+        }
+        for content in ["", " \t\r\n", r#"{"mcpServers":null}"#] {
+            fs::write(&layout.mcp_config, content)?;
+            let blank = if content.is_empty() { "" } else { " \t\r\n" };
+            fs::write(&guards, blank)?;
+            let output = daemon_cmd(&tmp)
+                .env(ENV_MACHINE, "office")
+                .arg("generate")
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{harness} {content:?}: {}",
+                stderr_text(&output)
+            );
+            assert_eq!(fs::read_to_string(&layout.mcp_config)?, content);
+            assert_eq!(fs::read_to_string(&guards)?, blank);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn unreadable_native_config_blocks_approval_bootstrap() -> anyhow::Result<()> {
     for harness in zaino_harness::Harness::ALL {
         let tmp = TempDir::new()?;
@@ -1275,20 +1310,28 @@ fn unreadable_native_config_blocks_approval_bootstrap() -> anyhow::Result<()> {
                 .parent()
                 .ok_or_else(|| anyhow::anyhow!("missing native directory"))?,
         )?;
-        fs::write(&native, b"{bad")?;
         write_file(home, ".zaino/rules/test.md", b"# test")?;
-        let output = daemon_cmd(&tmp)
-            .env(ENV_MACHINE, "office")
-            .arg("generate")
-            .output()?;
-        assert!(!output.status.success(), "{harness}");
-        assert!(
-            stderr_text(&output).contains(&native.display().to_string()),
-            "{}",
-            stderr_text(&output)
-        );
-        assert_eq!(fs::read(native)?, b"{bad");
-        assert!(!home.join("data/command-approvals.json").exists());
+        for invalid in [
+            "{bad",
+            r#"{"mcpServers":[]}"#,
+            r#"{"mcpServers":false}"#,
+            r#"{"mcpServers":1}"#,
+            r#"{"mcpServers":"none"}"#,
+        ] {
+            fs::write(&native, invalid)?;
+            let output = daemon_cmd(&tmp)
+                .env(ENV_MACHINE, "office")
+                .arg("generate")
+                .output()?;
+            assert!(!output.status.success(), "{harness}");
+            assert!(
+                stderr_text(&output).contains(&native.display().to_string()),
+                "{}",
+                stderr_text(&output)
+            );
+            assert_eq!(fs::read_to_string(&native)?, invalid);
+            assert!(!home.join("data/command-approvals.json").exists());
+        }
     }
     Ok(())
 }

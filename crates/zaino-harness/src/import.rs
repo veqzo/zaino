@@ -311,6 +311,9 @@ impl Harness {
         bytes: &[u8],
         visit: &mut dyn FnMut(crate::PlannedCommand<'_>),
     ) -> Result<(), serde_json::Error> {
+        if str::from_utf8(bytes).is_ok_and(|text| text.trim().is_empty()) {
+            return Ok(());
+        }
         if matches!(
             kind,
             NativeTargetKind::McpConfig | NativeTargetKind::SharedMcpConfig

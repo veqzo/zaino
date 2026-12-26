@@ -234,8 +234,8 @@ pub(crate) fn parse_json_servers(
 ) -> Result<serde_json::Map<String, Value>, serde_json::Error> {
     let mut document: serde_json::Map<String, Value> = serde_json::from_slice(bytes)?;
     match document.remove(section) {
+        None | Some(Value::Null) => Ok(serde_json::Map::new()),
         Some(value) => serde_json::from_value(value),
-        None => Ok(serde_json::Map::new()),
     }
 }
 

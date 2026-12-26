@@ -2,6 +2,7 @@
 
 mod config;
 mod rules;
+mod usage;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -220,9 +221,10 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     passthrough_targets: |_| Vec::new(),
     rule_frontmatter: native_rule_frontmatter,
     hook_matcher,
-    usage_source: |_| crate::UsageSource::Unsupported(crate::UnsupportedReason::NoSource),
-    usage_program: None,
-    secret_env_vars: &[],
+    usage_source: usage::source,
+    usage_program: Some(usage::READER.program),
+    default_login_mode: crate::LoginMode::Shared,
+    secret_env_vars: &["OPENAI_API_KEY", "CODEX_API_KEY"],
     account_reader: None,
     limit_signal: |_, _| None,
     turn_failure: |_| None,

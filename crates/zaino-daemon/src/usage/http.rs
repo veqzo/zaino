@@ -13,7 +13,104 @@ use zaino_harness::{AccountReader, Harness, HttpUsageReader, UsageWindow};
 use super::poll_state::{Fetch, PollAction, PollState, retry_after};
 use super::{MAX_REPLY_BYTES, UsageManager, demanded};
 
+fn drain_accounts(
+    account_rx: &mut mpsc::UnboundedReceiver<(u64, Fetch<()>)>,
+    state: &mut PollState,
+) {
+    while let Ok((pass, outcome)) = account_rx.try_recv() {
+        state.on_account_outcome(pass, &outcome, Instant::now());
+    }
+}
+async fn wait_for_poll(
+    shutdown: &CancellationToken,
+    demand: &mut tokio::sync::watch::Receiver<usize>,
+    wake: &mut tokio::sync::watch::Receiver<u64>,
+    account_rx: &mut mpsc::UnboundedReceiver<(u64, Fetch<()>)>,
+    state: &mut PollState,
+) -> Option<bool> {
+    tokio::select! {
+        () = shutdown.cancelled() => return None,
+        () = demanded(demand, true) => {}
+    }
+    drain_accounts(account_rx, state);
+    if wake.has_changed().unwrap_or(false) {
+        let _ = wake.borrow_and_update();
+        state.on_manual_refresh();
+    }
+    let Some(at) = state.next_read() else {
+        return Some(true);
+    };
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return None,
+        result = wake.changed() => {
+            if result.is_ok() {
+                state.on_manual_refresh();
+            }
+            return Some(false);
+        }
+        outcome = account_rx.recv() => {
+            if let Some((pass, outcome)) = outcome {
+                state.on_account_outcome(pass, &outcome, Instant::now());
+            }
+            return Some(false);
+        }
+        () = demanded(demand, false) => return Some(false),
+        () = tokio::time::sleep_until(at) => {}
+    }
+    drain_accounts(account_rx, state);
+    Some(state.next_read().is_none_or(|at| Instant::now() >= at))
+}
 impl UsageManager {
+    async fn start_http_pass(
+        &self,
+        harness: Harness,
+        state: &mut PollState,
+        token: Option<(HeaderValue, [u8; 32])>,
+        account_tasks: &mut JoinSet<()>,
+        revision: u64,
+    ) -> Option<(u64, HeaderValue, [u8; 32])> {
+        let now = Instant::now();
+        Some(
+            match state.on_token(token.as_ref().map(|(_, digest)| *digest), now) {
+                PollAction::StartPass(pass) => {
+                    let (auth, token_digest) = token?;
+                    (pass, auth, token_digest)
+                }
+                PollAction::ClearAndWait(_) => {
+                    account_tasks.abort_all();
+                    // With nothing to clear, a Client gets no change notification.
+                    if self.has_reading(harness).await {
+                        self.publish_windows(harness, Vec::new(), None, revision)
+                            .await;
+                    }
+                    return None;
+                }
+                PollAction::Wait(_) => {
+                    account_tasks.abort_all();
+                    return None;
+                }
+            },
+        )
+    }
+    async fn record_account(
+        &self,
+        harness: Harness,
+        token_digest: [u8; 32],
+        revision: u64,
+        outcome: Fetch<String>,
+    ) -> Fetch<()> {
+        match outcome {
+            Fetch::Read(account) => {
+                self.publish_account(harness, account, token_digest, revision)
+                    .await;
+                Fetch::Read(())
+            }
+            Fetch::RateLimited(wait) => Fetch::RateLimited(wait),
+            Fetch::Refused => Fetch::Refused,
+            Fetch::Failed => Fetch::Failed,
+        }
+    }
     pub(super) async fn run_http_poller(
         self: Arc<Self>,
         harness: Harness,
@@ -36,71 +133,30 @@ impl UsageManager {
         let mut state = PollState::new(interval, reader.refusal_limit);
         loop {
             // Without a Client or a running turn there is no timer and no read.
-            tokio::select! {
-                () = shutdown.cancelled() => break,
-                () = demanded(&mut demand, true) => {}
-            }
-            while let Ok((pass, outcome)) = account_rx.try_recv() {
-                state.on_account_outcome(pass, &outcome, Instant::now());
-            }
-            if wake.has_changed().unwrap_or(false) {
-                let _ = wake.borrow_and_update();
-                state.on_manual_refresh();
-            }
-            if let Some(at) = state.next_read() {
-                tokio::select! {
-                    biased;
-                    () = shutdown.cancelled() => break,
-                    result = wake.changed() => {
-                        if result.is_ok() {
-                            state.on_manual_refresh();
-                        }
-                        continue;
-                    }
-                    outcome = account_rx.recv() => {
-                        if let Some((pass, outcome)) = outcome {
-                            state.on_account_outcome(pass, &outcome, Instant::now());
-                        }
-                        continue;
-                    }
-                    () = demanded(&mut demand, false) => continue,
-                    () = tokio::time::sleep_until(at) => {}
-                }
-                while let Ok((pass, outcome)) = account_rx.try_recv() {
-                    state.on_account_outcome(pass, &outcome, Instant::now());
-                }
-                if state.next_read().is_some_and(|at| Instant::now() < at) {
-                    continue;
-                }
+            match wait_for_poll(
+                &shutdown,
+                &mut demand,
+                &mut wake,
+                &mut account_rx,
+                &mut state,
+            )
+            .await
+            {
+                None => break,
+                Some(false) => continue,
+                Some(true) => {}
             }
             let revision = self.revision(harness).await;
             let token = tokio::select! {
                 () = shutdown.cancelled() => break,
                 token = self.load_bearer_token(reader.token_var) => token,
             };
-            let now = Instant::now();
-            let (pass, auth, token_digest) =
-                match state.on_token(token.as_ref().map(|(_, digest)| *digest), now) {
-                    PollAction::StartPass(pass) => {
-                        let Some((auth, token_digest)) = token else {
-                            continue;
-                        };
-                        (pass, auth, token_digest)
-                    }
-                    PollAction::ClearAndWait(_) => {
-                        account_tasks.abort_all();
-                        // With nothing to clear, a Client gets no change notification.
-                        if self.has_reading(harness).await {
-                            self.publish_windows(harness, Vec::new(), None, revision)
-                                .await;
-                        }
-                        continue;
-                    }
-                    PollAction::Wait(_) => {
-                        account_tasks.abort_all();
-                        continue;
-                    }
-                };
+            let Some((pass, auth, token_digest)) = self
+                .start_http_pass(harness, &mut state, token, &mut account_tasks, revision)
+                .await
+            else {
+                continue;
+            };
 
             if let Some(account_reader) = harness.account_reader() {
                 account_tasks.abort_all();
@@ -121,17 +177,9 @@ impl UsageManager {
                             account_auth,
                         ) => outcome,
                     };
-                    let result = match outcome {
-                        Fetch::Read(account) => {
-                            account_usage
-                                .publish_account(harness, account, token_digest, revision)
-                                .await;
-                            Fetch::Read(())
-                        }
-                        Fetch::RateLimited(wait) => Fetch::RateLimited(wait),
-                        Fetch::Refused => Fetch::Refused,
-                        Fetch::Failed => Fetch::Failed,
-                    };
+                    let result = account_usage
+                        .record_account(harness, token_digest, revision, outcome)
+                        .await;
                     drop(account_outcome.send((pass, result)));
                 });
             }

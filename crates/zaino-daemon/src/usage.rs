@@ -184,37 +184,42 @@ impl UsageManager {
             if let Some(source) =
                 resolve_machine_usage_source(harness, self.paths.home_dir(), &secrets)
             {
-                let mut snapshots = self.snapshots.write().await;
-                if let Some(record) = snapshots.get_mut(&harness) {
-                    apply_source_metadata(&mut record.snapshot, source);
-                }
-                drop(snapshots);
-                match source {
-                    UsageSource::Http(reader) => {
-                        self.run_http_poller(harness, reader, shutdown).await;
-                        return;
-                    }
-                    UsageSource::AppServer(reader) => {
-                        self.run_app_server_poller(harness, reader, shutdown).await;
-                        return;
-                    }
-                    UsageSource::Command(_) => return,
-                    UsageSource::Unsupported(reason) => {
-                        tracing::debug!(
-                            harness = harness.as_str(),
-                            ?reason,
-                            "Usage reader unsupported for current login"
-                        );
-                        self.mark_unsupported(harness).await;
-                        return;
-                    }
-                }
+                return self.run_resolved_poller(harness, source, shutdown).await;
             }
             tokio::select! {
                 () = shutdown.cancelled() => break,
                 _ = wake.changed() => {}
                 () = demanded(&mut demand, false) => {}
                 () = tokio::time::sleep(interval) => {}
+            }
+        }
+    }
+    async fn run_resolved_poller(
+        self: Arc<Self>,
+        harness: Harness,
+        source: UsageSource,
+        shutdown: CancellationToken,
+    ) {
+        let mut snapshots = self.snapshots.write().await;
+        if let Some(record) = snapshots.get_mut(&harness) {
+            apply_source_metadata(&mut record.snapshot, source);
+        }
+        drop(snapshots);
+        match source {
+            UsageSource::Http(reader) => {
+                self.run_http_poller(harness, reader, shutdown).await;
+            }
+            UsageSource::AppServer(reader) => {
+                self.run_app_server_poller(harness, reader, shutdown).await;
+            }
+            UsageSource::Command(_) => (),
+            UsageSource::Unsupported(reason) => {
+                tracing::debug!(
+                    harness = harness.as_str(),
+                    ?reason,
+                    "Usage reader unsupported for current login"
+                );
+                self.mark_unsupported(harness).await;
             }
         }
     }

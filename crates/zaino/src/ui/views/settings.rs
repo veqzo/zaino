@@ -178,6 +178,7 @@ pub(crate) struct SettingsPage {
     add_daemon: Option<add_daemon::AddDaemonState>,
     remove_confirm: Option<add_daemon::RemoveDaemonConfirm>,
     ssh_probe: Option<add_daemon::SshProbeFn>,
+    shell_hosts_dialogs: bool,
 }
 
 impl Drop for SettingsPage {
@@ -291,6 +292,7 @@ impl SettingsPage {
             add_daemon: None,
             remove_confirm: None,
             ssh_probe: None,
+            shell_hosts_dialogs: false,
         }
     }
 

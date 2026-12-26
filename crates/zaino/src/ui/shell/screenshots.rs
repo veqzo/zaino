@@ -738,56 +738,10 @@ fn capture_client_views() -> anyhow::Result<()> {
             reason: "connection closed".into(),
         };
     })?;
-    shot("445-daemons-list", &|s, w, cx| {
-        if let Ok(init) = runtime.block_on(sync_client.initialize()) {
-            s.connection.mark_connected(init);
-        }
-        s.activate_sidebar(SidebarItem::Settings, w, cx);
-        s.settings_page.update(cx, |page, cx| {
-            page.section = Section::Daemons;
-            cx.notify();
-        });
-    })?;
-    shot("445-add-daemon-success", &|s, w, cx| {
-        s.settings_page.update(cx, |page, cx| {
-            page.set_add_daemon_screenshot_state(
-                "me@build-server",
-                "build-server",
-                Some("Daemon found · v0.1.0 · Linux"),
-                None,
-                w,
-                cx,
-            );
-        });
-    })?;
-    shot("445-add-daemon-error", &|s, w, cx| {
-        s.settings_page.update(cx, |page, cx| {
-            page.set_add_daemon_screenshot_state(
-                "me@missing-box",
-                "missing-box",
-                None,
-                Some("Zaino is not installed on this Machine. Install it there, then try again."),
-                w,
-                cx,
-            );
-        });
-    })?;
-    shot("445-daemon-page-remove", &|s, w, cx| {
-        s.settings_page.update(cx, |page, cx| {
-            page.close_add_daemon_dialog(w, cx);
-            page.section = Section::Daemon(1);
-            cx.notify();
-        });
-    })?;
-    shot("445-leave-prompt", &|s, _w, cx| {
-        s.settings_page.update(cx, |page, cx| {
-            page.section = Section::General;
-            page.toggle_reduce_motion(cx);
-        });
-        s.ask_leave(|_| {}, cx);
-    })?;
+    daemons::capture(&mut shot, &runtime, &sync_client)?;
     Ok(())
 }
 
 mod agent_markdown;
+mod daemons;
 mod work_lines;

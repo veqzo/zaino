@@ -1722,6 +1722,18 @@ impl Render for ZainoShell {
         }
         self.guard_route(cx);
         let overlays = self.render_overlays(cx);
+        let daemon_dialogs = {
+            let owner = self
+                .settings_page
+                .read(cx)
+                .dialog_owner()
+                .unwrap_or_else(|| self.settings_page.clone());
+            owner.update(cx, |page, cx| page.render_daemon_dialogs(window, cx))
+        };
+        if self.retry_focus_pending && daemon_dialogs.is_empty() && !self.connection.is_offline() {
+            self.retry_focus_pending = false;
+            window.focus(&self.root_focus, cx);
+        }
         // The overlays are siblings of the shell, so its keys and text style are set here.
         crate::theme::typography(crate::theme::TextRole::Body)
             .relative()
@@ -1752,7 +1764,15 @@ impl Render for ZainoShell {
             .child(self.shell_view.clone().cached(overlay_fill()))
             .child(self.wake.clone())
             .children(overlays)
-            .children(self.leave_dialog(window, cx))
+            .children(
+                self.leave_dialog(window, cx)
+                    .map(|dialog| Layer::Overlay.raise(dialog)),
+            )
+            .children(
+                daemon_dialogs
+                    .into_iter()
+                    .map(|dialog| Layer::Overlay.raise(dialog)),
+            )
             .child(crate::ui::text_input::caret_layer(window, cx))
             .into_any_element()
     }

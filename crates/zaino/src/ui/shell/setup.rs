@@ -47,6 +47,7 @@ impl ZainoShell {
             gpui::KeyBinding::new("tab", FocusNext, None),
             gpui::KeyBinding::new("shift-tab", FocusPrev, None),
         ]);
+        settings_page.update(cx, |page, _| page.set_shell_hosts_dialogs(true));
         let views = Self::create_views(&tokio_rt, &fonts, &settings_page, cx);
         let reduce_motion = views.reduce_motion;
         let mut shell = Self {
@@ -313,9 +314,26 @@ impl ZainoShell {
         })
         .detach();
         let settings_page = shell.settings_page.clone();
-        cx.observe(&settings_page, |shell, _, cx| {
+        let mut last_dialog = settings_page
+            .read(cx)
+            .dialog_owner()
+            .unwrap_or_else(|| settings_page.clone())
+            .read(cx)
+            .has_daemon_dialog();
+        cx.observe(&settings_page, move |shell, _, cx| {
             shell.finish_leave(cx);
             shell.publish_models(cx);
+            let now_dialog = shell
+                .settings_page
+                .read(cx)
+                .dialog_owner()
+                .unwrap_or_else(|| shell.settings_page.clone())
+                .read(cx)
+                .has_daemon_dialog();
+            if now_dialog || last_dialog {
+                last_dialog = now_dialog;
+                cx.notify();
+            }
         })
         .detach();
         let subscription = cx.subscribe(

@@ -1,7 +1,8 @@
+use super::super::diff::format_tokens;
 use super::*;
 use crate::model::effective::{bar_category, category_color, category_totals, token_label};
 use crate::motion::Tween;
-use crate::theme::tabular_figures;
+use crate::theme::{ColorToken, colors, tabular_figures};
 use crate::ui::segmented::{StackedBar, segment_fractions};
 use std::time::Duration;
 use zaino_protocol::{
@@ -12,6 +13,7 @@ const PACK_OPEN_DURATION: Duration = Duration::from_millis(220);
 const PACK_CARD_CHROME: f32 = 39.0;
 const PACK_TOP_GAP: f32 = 8.0;
 const PACK_ROW_HEIGHT: f32 = 28.0;
+const PACK_SUMMARY_TEXT: ColorToken = colors::TEXT_MUTED;
 
 pub(super) struct Preview {
     params: Option<EffectiveComputeParams>,
@@ -74,6 +76,39 @@ fn pack_kind(category: Category) -> &'static str {
         Category::Lineups => "lineup",
         Category::Settings => "setting",
     }
+}
+
+/// Summary line of the New session pack button (`DESIGN.md` §4.6).
+fn pack_summary(config: &EffectiveComputeResult) -> String {
+    let at_start = |category| {
+        config
+            .rows
+            .iter()
+            .filter(|row| row.timing == LoadTimingKind::AtStart && row.category == category)
+            .count()
+    };
+    let mut parts = Vec::new();
+    for (amount, singular, plural) in [
+        (at_start(Category::Skills), "skill", "skills"),
+        (at_start(Category::Rules), "rule", "rules"),
+        (at_start(Category::Mcp), "MCP server", "MCP servers"),
+    ] {
+        if let Some(part) = count_part(amount, singular, plural) {
+            parts.push(part);
+        }
+    }
+    if let Some(tokens) = count_part(config.total_at_start_tokens, "token", "tokens") {
+        parts.push(format!("≈{tokens}"));
+    }
+    parts.join(" · ")
+}
+
+fn count_part(count: usize, singular: &str, plural: &str) -> Option<String> {
+    if count == 0 {
+        return None;
+    }
+    let unit = if count == 1 { singular } else { plural };
+    Some(format!("{} {unit}", format_tokens(count)))
 }
 
 impl ZainoShell {
@@ -140,18 +175,9 @@ impl ZainoShell {
                 .iter()
                 .filter(|r| r.timing == LoadTimingKind::AtStart)
         };
-        let count = |kind| start().filter(|r| r.category == kind).count();
-        let total = config
-            .rows
-            .iter()
-            .filter(|r| r.category == Category::Skills)
-            .count();
-        let skills = count(Category::Skills);
-        let rules = count(Category::Rules);
-        let mcp = count(Category::Mcp);
-        let tokens = config.total_at_start_tokens;
-        let counts = format!("Loads {skills} of {total} skills, {rules} rules, {mcp} MCP");
-        let summary = format!("{counts} · ≈{tokens} tok");
+        let summary = pack_summary(config);
+        let summary_id = summary.clone();
+        let summary_selector = summary.clone();
         let expanded = pack.expanded;
         let target = if expanded {
             pack_content_height(config.rows.len())
@@ -168,8 +194,8 @@ impl ZainoShell {
 
         let panel = panel.child(
             div()
-                .id(summary.clone())
-                .debug_selector(move || summary.clone())
+                .id(summary_id)
+                .debug_selector(move || summary_selector.clone())
                 .keyboard_control()
                 .cursor_pointer()
                 .h(unit(34.))
@@ -185,21 +211,13 @@ impl ZainoShell {
                 .gap(unit(10.))
                 .self_start()
                 .text_size(unit(13.))
-                .text_color(colors::TEXT_2.to_hsla())
+                .text_color(PACK_SUMMARY_TEXT.to_hsla())
                 .on_click(cx.listener(|shell, _, _, cx| {
                     let pack = &mut shell.workspace_shell.new_session.pack;
                     pack.expanded = !pack.expanded;
                     cx.notify();
                 }))
-                .child(counts)
-                .child(
-                    div()
-                        .font_family(self.fonts.mono.clone())
-                        .text_size(unit(12.))
-                        .font_features(tabular_figures())
-                        .text_color(colors::ACCENT_TEXT.to_hsla())
-                        .child(format!("≈{tokens} tok")),
-                )
+                .child(summary)
                 .child(marker),
         );
 
@@ -308,8 +326,50 @@ fn pack_rows(config: &EffectiveComputeResult, fonts: &crate::assets::FontFamilie
 
 #[cfg(test)]
 mod tests {
-    use super::{pack_content_height, pack_kind};
-    use zaino_protocol::ConfigCategoryKind;
+    use super::{PACK_SUMMARY_TEXT, pack_content_height, pack_kind, pack_summary};
+    use crate::theme::colors;
+    use zaino_protocol::{
+        ConfigCategoryKind, EffectiveComputeResult, EffectiveConfigRowDto, HarnessKind,
+        ItemSourceDto, LoadTimingKind, TokenEstimateDto,
+    };
+
+    fn config(
+        rows: Vec<(ConfigCategoryKind, LoadTimingKind)>,
+        tokens: usize,
+    ) -> EffectiveComputeResult {
+        EffectiveComputeResult {
+            dir: "/work/project".into(),
+            harness: HarnessKind::DEFAULT,
+            machine: "test".into(),
+            role_id: None,
+            role_name: None,
+            policy_id: None,
+            harness_installed: true,
+            directory_issue: None,
+            rows: rows
+                .into_iter()
+                .enumerate()
+                .map(|(index, (category, timing))| EffectiveConfigRowDto {
+                    name: format!("item-{index}"),
+                    path: format!("items/item-{index}.md"),
+                    category,
+                    timing,
+                    source: ItemSourceDto::Project,
+                    tokens: TokenEstimateDto::Exact { tokens: 1 },
+                })
+                .collect(),
+            total_at_start_tokens: tokens,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn repeated(
+        count: usize,
+        category: ConfigCategoryKind,
+        timing: LoadTimingKind,
+    ) -> Vec<(ConfigCategoryKind, LoadTimingKind)> {
+        std::iter::repeat_n((category, timing), count).collect()
+    }
 
     #[test]
     fn pack_kind_labels_are_readable() {
@@ -329,5 +389,80 @@ mod tests {
         assert_eq!(pack_content_height(0), 47.0);
         assert_eq!(pack_content_height(1), 75.0);
         assert_eq!(pack_content_height(2), 103.0);
+    }
+
+    #[test]
+    fn pack_summary_uses_singular_and_plural_labels() {
+        let singular = config(
+            vec![
+                (ConfigCategoryKind::Skills, LoadTimingKind::AtStart),
+                (ConfigCategoryKind::Rules, LoadTimingKind::AtStart),
+                (ConfigCategoryKind::Mcp, LoadTimingKind::AtStart),
+            ],
+            1,
+        );
+        assert_eq!(
+            pack_summary(&singular),
+            "1 skill · 1 rule · 1 MCP server · ≈1 token"
+        );
+
+        let plural = config(
+            vec![
+                (ConfigCategoryKind::Skills, LoadTimingKind::AtStart),
+                (ConfigCategoryKind::Skills, LoadTimingKind::AtStart),
+                (ConfigCategoryKind::Rules, LoadTimingKind::AtStart),
+                (ConfigCategoryKind::Rules, LoadTimingKind::AtStart),
+                (ConfigCategoryKind::Rules, LoadTimingKind::AtStart),
+                (ConfigCategoryKind::Mcp, LoadTimingKind::AtStart),
+                (ConfigCategoryKind::Mcp, LoadTimingKind::AtStart),
+                (ConfigCategoryKind::Mcp, LoadTimingKind::AtStart),
+                (ConfigCategoryKind::Mcp, LoadTimingKind::AtStart),
+            ],
+            5,
+        );
+        assert_eq!(
+            pack_summary(&plural),
+            "2 skills · 3 rules · 4 MCP servers · ≈5 tokens"
+        );
+    }
+
+    #[test]
+    fn pack_summary_omits_zero_parts_and_groups_thousands() {
+        let omitted = config(
+            vec![
+                (ConfigCategoryKind::Skills, LoadTimingKind::AtStart),
+                (ConfigCategoryKind::Mcp, LoadTimingKind::AtStart),
+                (ConfigCategoryKind::Mcp, LoadTimingKind::AtStart),
+                (ConfigCategoryKind::Rules, LoadTimingKind::OnDemand),
+                (ConfigCategoryKind::Policy, LoadTimingKind::AtStart),
+            ],
+            3_500,
+        );
+        assert_eq!(
+            pack_summary(&omitted),
+            "1 skill · 2 MCP servers · ≈3,500 tokens"
+        );
+
+        let many = config(
+            repeated(1_000, ConfigCategoryKind::Skills, LoadTimingKind::AtStart),
+            12_345,
+        );
+        assert_eq!(pack_summary(&many), "1,000 skills · ≈12,345 tokens");
+    }
+
+    #[test]
+    fn pack_summary_is_empty_when_all_parts_are_zero() {
+        assert_eq!(pack_summary(&config(Vec::new(), 0)), "");
+        let on_demand = config(
+            vec![(ConfigCategoryKind::Skills, LoadTimingKind::OnDemand)],
+            0,
+        );
+        assert_eq!(pack_summary(&on_demand), "");
+    }
+
+    #[test]
+    fn pack_summary_text_is_muted_not_accent() {
+        assert_eq!(PACK_SUMMARY_TEXT, colors::TEXT_MUTED);
+        assert_ne!(PACK_SUMMARY_TEXT, colors::ACCENT_TEXT);
     }
 }

@@ -6,16 +6,17 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, Div, Entity, Hsla, InteractiveElement as _, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, rgb,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div,
 };
 use std::sync::Arc;
 use zaino_protocol::{
     HarnessKind, UsageGetResult, UsageRefreshParams, UsageSnapshot, UsageStatus, UsageWindowDto,
 };
 
-use crate::assets::{FontFamilies, IconName};
+use crate::assets::FontFamilies;
+use crate::harness_look::harness_look;
 use crate::motion::Tween;
-use crate::theme::{ColorToken, colors, tabular_figures, unit};
+use crate::theme::{colors, tabular_figures, unit};
 use crate::ui::KeyboardControl as _;
 use crate::ui::components::{
     Button, button as shared_button, icon, section_label as shared_section_label, surface,
@@ -1023,18 +1024,13 @@ pub(super) fn button(
 }
 
 fn harness_label(harness: HarnessKind) -> Div {
+    let look = harness_look(harness);
     div()
         .flex()
         .items_center()
         .gap(unit(5.0))
         .text_color(colors::TEXT.to_hsla())
-        .child(
-            icon(
-                IconName::Harness(harness),
-                ColorToken::opaque(harness.identity_rgb()),
-            )
-            .size(unit(11.0)),
-        )
+        .child(icon(look.icon, look.color).size(unit(11.0)))
         .child(harness.display_name())
 }
 
@@ -1049,7 +1045,7 @@ fn usage_text_color(value: Option<f64>) -> crate::theme::ColorToken {
 fn bar_color(harness: HarnessKind, value: Option<f64>) -> gpui::Hsla {
     match value {
         Some(pct) if pct >= WARNING_PERCENT => colors::WARNING.to_hsla(),
-        Some(_) => rgb(harness.identity_rgb()).into(),
+        Some(_) => harness_look(harness).color.to_hsla(),
         None => colors::TEXT_MUTED.to_hsla(),
     }
 }
@@ -1161,8 +1157,7 @@ fn tick_bar(
 fn table_tick_color(harness: HarnessKind, value: Option<f64>) -> gpui::Hsla {
     match value {
         Some(pct) if pct >= WARNING_PERCENT => colors::WARNING.to_hsla(),
-        Some(_) if harness == HarnessKind::DEFAULT => colors::USAGE_BAR_LIGHT.to_hsla(),
-        Some(_) => rgb(harness.identity_rgb()).into(),
+        Some(_) => harness_look(harness).usage_tint.to_hsla(),
         None => colors::TEXT_MUTED.to_hsla(),
     }
 }

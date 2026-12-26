@@ -4,6 +4,7 @@ pub mod assets;
 pub mod daemon_client;
 pub mod daemon_launcher;
 pub(crate) mod editor;
+mod harness_look;
 pub mod model;
 pub mod motion;
 pub(crate) mod stderr_tail;

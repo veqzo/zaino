@@ -1,6 +1,7 @@
 use super::*;
 mod pack;
 mod start;
+use crate::harness_look::harness_look;
 use crate::model::ConnectionState;
 use crate::theme::ColorToken;
 use crate::ui::components::icon;
@@ -813,6 +814,7 @@ impl ZainoShell {
             } else {
                 draft.model.trim()
             };
+            let look = harness_look(harness);
             let control = div()
                 .id(format!("new-model-{}-{model}", harness.as_str()))
                 .debug_selector({
@@ -835,13 +837,7 @@ impl ZainoShell {
                 .on_click(cx.listener(|shell, _, window, cx| {
                     shell.open_new_session_menu(Menu::Model, window, cx);
                 }))
-                .child(
-                    icon(
-                        IconName::Harness(harness),
-                        ColorToken::opaque(harness.identity_rgb()),
-                    )
-                    .size(unit(12.)),
-                )
+                .child(icon(look.icon, look.color).size(unit(12.)))
                 .child(format!("{} · {model} ▾", harness.display_name()));
             let model_popover = (active_menu == Some(Menu::Model)).then(|| {
                 let shell = cx.weak_entity();

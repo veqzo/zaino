@@ -23,7 +23,7 @@ const MESSAGE_TEXT_SITES: [(&str, &str); 2] = [
 const DEPENDENCY_DIRECTIONS: [(&str, &[&str]); 5] = [
     ("zaino-protocol", &[]),
     ("zaino-config", &[]),
-    ("zaino-harness", &["zaino-config"]),
+    ("zaino-harness", &["zaino-config", "zaino-protocol"]),
     ("zaino", &["zaino-protocol", "zaino-config"]),
     (
         "zaino-daemon",
@@ -895,6 +895,7 @@ fn shared_source_adds_no_harness_names() {
         if matches!(
             relative.as_str(),
             "zaino-protocol/src/harness_kind.rs"
+                | "zaino/src/harness_look.rs"
                 | "zaino-harness/src/agy.rs"
                 | "zaino-harness/src/claude.rs"
                 | "zaino-harness/src/harness.rs"
@@ -1053,4 +1054,224 @@ fn orchestration_caller_uses_constant_time_comparison() -> anyhow::Result<()> {
     let (caller, _) = body.split_once("\n    }").context("caller body")?;
     assert!(caller.contains(".ct_eq("));
     Ok(())
+}
+
+// Shared Daemon code must not spell native MCP config keys: each Harness adapter
+// owns its own config format (JSON `mcpServers` or TOML `mcp_servers`).
+const MCP_LITERAL_KEYS: [&str; 2] = [r#""mcpServers""#, r#""mcp_servers""#];
+// Permanent exception: the ACP protocol request field itself, matched by exact
+// occurrence count so moved lines stay allowed but new uses do not.
+const ACP_MCP_LITERAL_ALLOW: (&str, usize) = ("zaino-daemon/src/session/acp.rs", 2);
+// Shrinking allowlist: existing native config readers until #404 moves them into
+// the Harness adapters. Remove each entry when its file no longer has the key.
+const MCP_LITERAL_SHRINKING_ALLOW: &[&str] = &[
+    "zaino-daemon/src/drift.rs",
+    "zaino-daemon/src/generate/approval.rs",
+    "zaino-daemon/src/import/structured/mcp.rs",
+    "zaino-daemon/src/status/discovery.rs",
+    "zaino-daemon/src/session/config.rs",
+];
+
+fn mcp_literal_hits(src: &str) -> Vec<(usize, &'static str)> {
+    let mut hits = Vec::new();
+    for (idx, line) in src.lines().enumerate() {
+        for key in MCP_LITERAL_KEYS {
+            for _ in 0..line.matches(key).count() {
+                hits.push((idx + 1, key));
+            }
+        }
+    }
+    hits
+}
+
+fn mcp_literal_violations(
+    sources: &[(&str, &str)],
+    permanent_allow: (&str, usize),
+    shrinking_allow: &[&str],
+) -> Vec<String> {
+    let (permanent_path, expected_permanent) = permanent_allow;
+    let mut remaining = shrinking_allow.to_vec();
+    let mut permanent_hits = 0usize;
+    let mut violations = Vec::new();
+    for &(relative, src) in sources {
+        let hits = mcp_literal_hits(src);
+        if relative == permanent_path {
+            permanent_hits += hits.len();
+            continue;
+        }
+        if let Some(index) = remaining.iter().position(|&path| path == relative) {
+            remaining.swap_remove(index);
+            if hits.is_empty() {
+                violations.push(format!(
+                    "{relative}: remove stale shrinking allowlist entry (no MCP key literal remains)"
+                ));
+            }
+            continue;
+        }
+        for (line, key) in hits {
+            violations.push(format!(
+                "{relative}:{line}: raw native MCP key {key}; parse it in the Harness adapter"
+            ));
+        }
+    }
+    if permanent_hits != expected_permanent {
+        violations.push(format!(
+            "{permanent_path}: expected {expected_permanent} ACP protocol MCP key literal(s), found {permanent_hits}"
+        ));
+    }
+    for stale in remaining {
+        violations.push(format!(
+            "{stale}: remove stale shrinking allowlist entry (file not found)"
+        ));
+    }
+    violations
+}
+
+#[test]
+fn shared_daemon_source_adds_no_native_mcp_key_literals() {
+    let crates = workspace_root().join("crates");
+    let mut files = Vec::new();
+    collect_rs_files(&crates.join("zaino-daemon/src"), &mut files).expect("walk daemon source");
+    files.sort();
+    let mut sources = Vec::new();
+    for file in files {
+        let relative = file
+            .strip_prefix(&crates)
+            .expect("file under crates/")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let src = fs::read_to_string(&file).expect("read Rust source");
+        sources.push((relative, src));
+    }
+    let sources = sources
+        .iter()
+        .map(|(relative, src)| (relative.as_str(), src.as_str()))
+        .collect::<Vec<_>>();
+    let violations =
+        mcp_literal_violations(&sources, ACP_MCP_LITERAL_ALLOW, MCP_LITERAL_SHRINKING_ALLOW);
+    assert!(
+        violations.is_empty(),
+        "native MCP key literals in shared Daemon code:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn mcp_literal_guard_catches_macro_literals_and_stale_allowlists() {
+    let permanent = ("zaino-daemon/src/session/acp.rs", 2);
+    let shrinking = &["zaino-daemon/src/drift.rs"];
+    let synthetic = [
+        ("zaino-daemon/src/new.rs", "let key = \"mcpServers\";\n"),
+        (
+            "zaino-daemon/src/other.rs",
+            "let params = serde_json::json!({\"mcp_servers\": {}});\n",
+        ),
+        (
+            "zaino-daemon/src/session/acp.rs",
+            "json!({\"mcpServers\": []});\njson!({\"mcpServers\": []});\n",
+        ),
+        ("zaino-daemon/src/drift.rs", "let key = \"mcpServers\";\n"),
+    ];
+    let violations = mcp_literal_violations(&synthetic, permanent, shrinking);
+    assert_eq!(violations.len(), 2, "unexpected violations: {violations:?}");
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("zaino-daemon/src/new.rs:1") && v.contains("\"mcpServers\"")),
+        "missed plain literal: {violations:?}"
+    );
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("zaino-daemon/src/other.rs:1") && v.contains("\"mcp_servers\"")),
+        "missed json! macro literal: {violations:?}"
+    );
+
+    let cleaned = [
+        ("zaino-daemon/src/drift.rs", "let cleaned = 1;\n"),
+        (
+            "zaino-daemon/src/session/acp.rs",
+            "json!({\"mcpServers\": []});\njson!({\"mcpServers\": []});\n",
+        ),
+    ];
+    let stale = mcp_literal_violations(&cleaned, permanent, shrinking);
+    assert_eq!(stale.len(), 1, "unexpected violations: {stale:?}");
+    assert!(
+        stale[0].contains("zaino-daemon/src/drift.rs")
+            && stale[0].contains("stale shrinking allowlist"),
+        "stale shrinking entry was not reported: {stale:?}"
+    );
+
+    let extra_acp = [(
+        "zaino-daemon/src/session/acp.rs",
+        "json!({\"mcpServers\": []});\njson!({\"mcpServers\": []});\njson!({\"mcpServers\": []});\n",
+    )];
+    let shifted = mcp_literal_violations(&extra_acp, permanent, &[]);
+    assert_eq!(shifted.len(), 1, "unexpected violations: {shifted:?}");
+    assert!(
+        shifted[0].contains("expected 2"),
+        "permanent allowance must keep an exact count: {shifted:?}"
+    );
+}
+
+#[test]
+fn harness_protocol_guard_rejects_other_imports() -> syn::Result<()> {
+    for source in [
+        "use zaino_protocol::SessionDto;",
+        "use zaino_protocol::{HarnessKind, SessionDto as Dto};",
+        "use zaino_protocol::*;",
+        "use zaino_protocol as wire;",
+        "extern crate zaino_protocol as wire;",
+        "type Dto = zaino_protocol::SessionDto;",
+    ] {
+        assert!(!valid_harness_imports(source)?, "{source}");
+    }
+    assert!(valid_harness_imports("use zaino_protocol::HarnessKind;")?);
+    Ok(())
+}
+
+#[test]
+fn harness_only_imports_protocol_identity() -> anyhow::Result<()> {
+    let mut files = Vec::new();
+    collect_rs_files(
+        &workspace_root().join("crates/zaino-harness/src"),
+        &mut files,
+    )?;
+    for file in files {
+        assert!(
+            valid_harness_imports(&fs::read_to_string(&file)?)?,
+            "{}: only use zaino_protocol::HarnessKind is allowed",
+            file.display()
+        );
+    }
+    Ok(())
+}
+
+fn valid_harness_imports(source: &str) -> syn::Result<bool> {
+    struct Imports {
+        valid: bool,
+    }
+
+    impl<'ast> Visit<'ast> for Imports {
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            if let syn::UseTree::Path(path) = &item.tree
+                && path.ident == "zaino_protocol"
+                && let syn::UseTree::Name(name) = &*path.tree
+                && name.ident == "HarnessKind"
+            {
+                return;
+            }
+            visit::visit_item_use(self, item);
+        }
+
+        fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+            if ident == "zaino_protocol" || ident == "r#zaino_protocol" {
+                self.valid = false;
+            }
+        }
+    }
+
+    let mut imports = Imports { valid: true };
+    imports.visit_file(&syn::parse_file(source)?);
+    Ok(imports.valid)
 }

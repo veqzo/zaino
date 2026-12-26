@@ -9,7 +9,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use tokio::sync::MutexGuard;
-use zaino_harness::Harness;
 use zaino_protocol::{
     JsonRpcNotification, PromptId, SessionDto, SessionEventEnvelope, SessionEventKind,
     SessionStateKind,
@@ -275,7 +274,6 @@ impl SessionRecord {
     pub(super) fn apply_log(
         &mut self,
         read: std::io::Result<Vec<SessionEventEnvelope>>,
-        harness: Option<Harness>,
     ) -> Result<Vec<SessionEventEnvelope>, SessionError> {
         let mut events = match read {
             Ok(events) => events,
@@ -301,13 +299,13 @@ impl SessionRecord {
         events.dedup_by_key(|event| event.seq);
         if !self.history.applied {
             self.history.applied = true;
-            self.recover(&events, harness);
+            self.recover(&events);
         }
         Ok(events)
     }
 
     /// Old logs can contain only raw ACP updates. Replay them without emitting new events.
-    fn recover(&mut self, events: &[SessionEventEnvelope], harness: Option<Harness>) {
+    fn recover(&mut self, events: &[SessionEventEnvelope]) {
         for envelope in events {
             match &envelope.event {
                 SessionEventKind::PromptSubmitted { prompt_id, .. } => {
@@ -318,7 +316,7 @@ impl SessionRecord {
                 }
                 SessionEventKind::AgentUpdate { update } => {
                     let mut update = update.clone();
-                    if let Some(harness) = harness {
+                    if let Some(harness) = self.harness {
                         harness.normalize_acp_update(&mut update);
                     }
                     progress::reduce(
@@ -368,12 +366,6 @@ impl SessionRecord {
 }
 
 impl SessionManager {
-    pub(super) fn config_harness(&self, harness: &str) -> Option<Harness> {
-        self.harnesses
-            .resolve(harness)
-            .and_then(|adapter| adapter.config_harness())
-    }
-
     /// Reads the events of a locked Session. The lock keeps appends out.
     pub(super) async fn events(
         &self,
@@ -390,9 +382,8 @@ impl SessionManager {
         let read = tokio::task::spawn_blocking(move || store.read_events(&id))
             .await
             .unwrap_or_else(|error| Err(std::io::Error::other(error)));
-        let harness = self.config_harness(&record.dto.harness);
         let damaged = record.history.damage.is_some();
-        let events = record.apply_log(read, harness);
+        let events = record.apply_log(read);
         // Damage shows as an error state, and a repair takes it away.
         if damaged != record.history.damage.is_some() {
             record.announce(&self.notifications);
@@ -459,6 +450,7 @@ mod tests {
                 "latest_seq":0, "created_at_ms":1, "updated_at_ms":1},
         }))?;
         Ok(SessionRecord {
+            harness: None,
             authorization: None,
             orchestration: false,
             parent_id: None,
@@ -523,7 +515,7 @@ mod tests {
 
         let read = Err(std::io::Error::other("too many open files"));
         assert!(matches!(
-            record.apply_log(read, None),
+            record.apply_log(read),
             Err(SessionError::UnreadableHistory { .. })
         ));
         assert_eq!(record.history.damage(), None);
@@ -567,7 +559,7 @@ mod tests {
         fs::remove_dir(&log)?;
         fs::rename(&aside, &log)?;
         assert_eq!(fs::read(&log)?, first);
-        let replay = record.apply_log(record.store.read_events("sess-1"), None)?;
+        let replay = record.apply_log(record.store.read_events("sess-1"))?;
         assert_eq!(replay.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2]);
 
         chunk(&mut record, &notifications);

@@ -655,65 +655,38 @@ async fn workspace_group_collapses_in_220ms_with_an_svg_chevron(app: &mut TestAp
 }
 
 #[gpui::test]
-async fn usage_bar_moves_to_new_value_in_320ms_and_honors_reduce_motion(app: &mut TestAppContext) {
-    let clock = app.executor();
+async fn usage_line_shows_both_values_without_bars_and_stays_still(app: &mut TestAppContext) {
     let mut fixture = Fixture::with_usage(app, Some(usage_fixture(40.0, 90.0)))
         .await
         .unwrap();
     let harness = HarnessKind::DEFAULT.as_str();
-    let bar: &'static str = format!("usage-sidebar-bar-{harness}").leak();
-    let start_row: &'static str = format!("usage-sidebar-{harness}-40%").leak();
-    fixture.wait(start_row);
+    let five: &'static str = format!("usage-line-{harness}-5h-40%").leak();
+    let week: &'static str = format!("usage-line-{harness}-week-90%").leak();
+    fixture.wait(five);
+    fixture.wait(week);
+    for removed in ["week", "5h", format!("usage-sidebar-bar-{harness}").leak()] {
+        assert!(
+            fixture.view.drawn_bounds(removed).is_none(),
+            "{removed} must not show"
+        );
+    }
     fixture.advance(320);
-    let start = fixture.wait(bar).size.width;
-    assert!(start > gpui::px(0.0), "{start:?}");
-
-    fixture.click("week");
-    fixture.view.run_until_parked_with_frame();
-    clock.advance_clock(Duration::from_millis(40));
-    fixture
-        .view
-        .update(|window, _| crate::ui::full_redraw(window));
-    fixture.view.run_until_parked_with_frame();
-    let mid = fixture.wait(bar).size.width;
-    assert!(mid > start, "{start:?} -> {mid:?}");
-
-    fixture.click("5h");
-    fixture.view.run_until_parked_with_frame();
-    assert_eq!(
-        fixture.wait(bar).size.width,
-        mid,
-        "an interrupted usage bar continues from its current width"
-    );
-    fixture.advance(40);
-    let returning = fixture.wait(bar).size.width;
-    assert!(
-        returning < mid && returning > start,
-        "{mid:?} -> {returning:?}"
-    );
-    fixture.advance(320);
-    assert_eq!(fixture.wait(bar).size.width, start);
-
-    fixture.click("week");
-    fixture.advance(40);
-    let mid = fixture.wait(bar).size.width;
-    fixture.advance(320);
-    let end = fixture.wait(bar).size.width;
-    assert!(mid > start && mid < end, "{start:?} {mid:?} {end:?}");
     fixture.settle_frames();
-    assert_eq!(fixture.drain_frame(), 0, "a settled usage bar is still");
+    assert_eq!(fixture.drain_frame(), 0, "a settled usage line is still");
 
-    fixture.view.update(|_, cx| cx.set_reduce_motion(true));
-    fixture.shell.update(&mut fixture.view, |_, cx| cx.notify());
-    fixture.view.run_until_parked_with_frame();
-    fixture.click("5h");
-    fixture.view.run_until_parked_with_frame();
-    assert_eq!(fixture.wait(bar).size.width, start);
-    let _ = fixture.drain_frame();
+    fixture.client.set_usage(usage_fixture(86.0, 40.0));
+    fixture
+        .client
+        .emit_notification(DaemonNotification::UsageChanged);
+    let updated_five: &'static str = format!("usage-line-{harness}-5h-86%").leak();
+    let updated_week: &'static str = format!("usage-line-{harness}-week-40%").leak();
+    fixture.wait(updated_five);
+    fixture.wait(updated_week);
+    fixture.settle_frames();
     assert_eq!(
         fixture.drain_frame(),
         0,
-        "Reduce motion must not request frames"
+        "an updated usage line requests no frames"
     );
 }
 

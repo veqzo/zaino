@@ -474,6 +474,7 @@ fn sidebar_sections_fit_and_scroll_at_minimum_window_size(app: &mut TestAppConte
             );
         }
         let footer_top = fixture.wait("nav-sync-row").top();
+        let scroll_y = fixture.wait("workspaces-header").bottom() + px(20.0); // fixed-px: scroll point inside the tree
         let mut visible = false;
         for _ in 0..100 {
             if let Some(row) = fixture.view.debug_bounds(last)
@@ -484,8 +485,8 @@ fn sidebar_sections_fit_and_scroll_at_minimum_window_size(app: &mut TestAppConte
                 break;
             }
             fixture.scroll(
-                point(px(120.0), px(200.0)), // fixed-px: sidebar centre at minimum size
-                point(px(0.0), px(-80.0)),   // fixed-px: wheel step
+                point(px(120.0), scroll_y), // fixed-px: inside the Workspace tree
+                point(px(0.0), px(-80.0)),  // fixed-px: wheel step
             );
         }
         assert!(

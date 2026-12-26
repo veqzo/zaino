@@ -888,8 +888,10 @@ async fn demo_usage_in_sidebar_and_lineups(app: &mut gpui::TestAppContext) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         view.run_until_parked_with_frame();
-        if let Some(row) = view.drawn_bounds("usage-sidebar-claude-86%") {
-            let trigger = view.drawn_bounds("usage-pins").unwrap().center();
+        if let Some(line) = view.drawn_bounds("usage-line")
+            && view.drawn_bounds("usage-entry-claude").is_some()
+        {
+            let trigger = line.center();
             for escape in [true, false] {
                 view.simulate_click(trigger, gpui::Modifiers::default());
                 view.run_until_parked_with_frame();
@@ -905,12 +907,29 @@ async fn demo_usage_in_sidebar_and_lineups(app: &mut gpui::TestAppContext) {
                 view.run_until_parked_with_frame();
                 assert!(view.drawn_bounds("claude").is_none());
             }
-            view.simulate_click(row.center(), gpui::Modifiers::default());
+            view.simulate_keystrokes("escape");
+            view.run_until_parked_with_frame();
+            assert!(view.drawn_bounds("claude").is_none());
             break;
         }
-        assert!(Instant::now() < deadline, "missing 86% in the sidebar");
+        assert!(
+            Instant::now() < deadline,
+            "missing usage line in the sidebar"
+        );
         runtime.block_on(tokio::task::yield_now());
     }
+    for selector in [
+        "usage-line-claude-5h-86%",
+        "usage-line-claude-week-41%",
+        "usage-entry-claude",
+    ] {
+        assert!(view.drawn_bounds(selector).is_some(), "{selector}");
+    }
+    let lineups = view
+        .drawn_bounds("nav-lineups")
+        .expect("Lineups navigation");
+    view.simulate_click(lineups.center(), gpui::Modifiers::default());
+    view.run_until_parked_with_frame();
     for selector in [
         "usage-table-claude-account-personal-pro",
         "usage-table-claude-5h-86%",

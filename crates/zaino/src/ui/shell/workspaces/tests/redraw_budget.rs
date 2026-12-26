@@ -1004,7 +1004,6 @@ async fn usage_update_renders_only_usage_views(app: &mut TestAppContext) {
             (View::Lineups, 1, ""),
             (View::UsageSidebar, 1, ""),
             (View::UsageTable, 1, ""),
-            (View::Notice, 0, ""),
             (View::OfflineBar, 0, ""),
             (View::RightPanel, 0, ""),
             (View::Orb, 0, ""),
@@ -1018,7 +1017,7 @@ async fn usage_update_renders_only_usage_views(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn orb_does_not_render_usage_table_or_notice(app: &mut TestAppContext) {
+async fn orb_does_not_render_usage_table_or_usage_line(app: &mut TestAppContext) {
     let mut fixture = Fixture::with_notice(app).await.unwrap();
     fixture.activate();
     let nav = fixture.wait("nav-lineups");
@@ -1029,7 +1028,7 @@ async fn orb_does_not_render_usage_table_or_notice(app: &mut TestAppContext) {
     fixture.wait_lineups_loaded();
     fixture.wait("lineup-choice-one");
     fixture.wait("lineup-orb");
-    fixture.wait("usage-dismiss");
+    fixture.wait("usage-sidebar");
     fixture.settle(Duration::from_secs(1));
     let measured = fixture.measure(Duration::from_secs(1));
     assert_render_budgets(
@@ -1041,7 +1040,6 @@ async fn orb_does_not_render_usage_table_or_notice(app: &mut TestAppContext) {
             (View::Lineups, 63, "#303"),
             (View::UsageSidebar, 0, ""),
             (View::UsageTable, 0, ""),
-            (View::Notice, 0, ""),
             (View::OfflineBar, 0, ""),
             (View::RightPanel, 0, ""),
             (View::Orb, 63, ""),
@@ -1199,7 +1197,6 @@ async fn open_right_panel_skips_unrelated_stream_frames(app: &mut TestAppContext
             (View::RightPanel, 0, ""),
             (View::UsageSidebar, 0, ""),
             (View::UsageTable, 0, ""),
-            (View::Notice, 0, ""),
             (View::OfflineBar, 0, ""),
         ],
     );
@@ -1224,7 +1221,6 @@ async fn open_right_panel_skips_unrelated_stream_frames(app: &mut TestAppContext
             (View::RightPanel, 1, ""),
             (View::UsageSidebar, 0, ""),
             (View::UsageTable, 0, ""),
-            (View::Notice, 0, ""),
             (View::OfflineBar, 0, ""),
         ],
     );

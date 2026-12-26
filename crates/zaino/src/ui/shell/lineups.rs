@@ -45,6 +45,7 @@ pub(super) struct Lineups {
     clients: Vec<Arc<dyn DaemonClient>>,
     task: Option<gpui::Task<()>>,
     refresh_pending: bool,
+    pending_switch: Option<String>,
     choice: Option<String>,
     pub(super) role: Option<String>,
     pub(super) highlight: Rc<RefCell<Option<Tween>>>,
@@ -62,6 +63,7 @@ impl Lineups {
             clients: Vec::new(),
             task: None,
             refresh_pending: false,
+            pending_switch: None,
             choice: None,
             role: None,
             highlight: Rc::new(RefCell::new(None)),
@@ -136,6 +138,7 @@ impl Lineups {
         );
         self.task = None;
         self.refresh_pending = false;
+        self.pending_switch = None;
         self.choice = None;
         self.role = None;
         *self.highlight.borrow_mut() = None;
@@ -149,7 +152,11 @@ impl ZainoShell {
             return;
         }
         if lineups.task.is_some() {
-            lineups.refresh_pending |= target.is_none();
+            if let Some(target) = target {
+                lineups.pending_switch = Some(target);
+            } else {
+                lineups.refresh_pending = true;
+            }
             return;
         }
         let switching = target.is_some();
@@ -184,14 +191,21 @@ impl ZainoShell {
                 let lineups = &mut shell.lineups;
                 lineups.task = None;
                 lineups.apply_results(results, operation);
-                if let Some(status) = lineups.first_status() {
+                if matches!(operation, LineupOperation::Activate)
+                    && let Some(status) = lineups.first_status()
+                {
                     shell.usage.lineup_selected(status.active_id.as_deref());
                 }
-                let pending = std::mem::take(&mut lineups.refresh_pending);
+                let refresh_pending = std::mem::take(&mut lineups.refresh_pending);
+                let pending_switch = lineups.pending_switch.take();
                 shell.sync_new_session(cx);
-                shell.refresh_suggestion(cx);
-                if pending {
+                if refresh_pending {
+                    if pending_switch.is_some() {
+                        shell.lineups.pending_switch = pending_switch;
+                    }
                     shell.update_lineups(None, cx);
+                } else if let Some(target) = pending_switch {
+                    shell.update_lineups(Some(target), cx);
                 }
                 cx.notify();
             }));
@@ -208,6 +222,7 @@ pub(super) struct LineupsSnapshot {
     busy: bool,
     table_height: Option<f32>,
     reduce_motion: bool,
+    suggestion: Option<super::usage::QuietSuggestion>,
 }
 
 pub(super) struct LineupsPage {
@@ -229,6 +244,7 @@ pub(super) fn lineups_snapshot_from(shell: &ZainoShell, reduce_motion: bool) -> 
         busy: shell.lineups.busy(),
         table_height: super::usage::table_height_design(&shell.usage),
         reduce_motion,
+        suggestion: shell.usage.suggestion(&shell.lineups),
     }
 }
 
@@ -482,31 +498,46 @@ impl Render for LineupsPage {
             .mx_auto()
             .flex()
             .flex_col()
-            .gap(unit(12.0))
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .gap(unit(8.0))
-                    .child(
-                        div()
-                            .debug_selector(|| "lineup-title".into())
-                            .flex_none()
-                            .text_size(unit(22.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(colors::TEXT.to_hsla())
-                            .child("Lineups"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(unit(0.0))
-                            .flex()
-                            .justify_end()
-                            .child(crate::ui::scrollbar::scrolled("lineup-switch", switch)),
-                    ),
-            );
+            .gap(unit(12.0));
+        if let Some(suggestion) = &lineups.suggestion {
+            let key = suggestion.key().clone();
+            let target = suggestion.target();
+            let shell = self.shell.clone();
+            body = body.child(super::usage::render_quiet_suggestion(
+                suggestion,
+                cx.listener(move |_, _, _, cx| {
+                    if let Some(shell) = shell.upgrade() {
+                        shell.update(cx, |shell, cx| {
+                            shell.confirm_suggestion(&key, &target, cx);
+                        });
+                    }
+                }),
+            ));
+        }
+        body = body.child(
+            div()
+                .flex()
+                .justify_between()
+                .items_center()
+                .gap(unit(8.0))
+                .child(
+                    div()
+                        .debug_selector(|| "lineup-title".into())
+                        .flex_none()
+                        .text_size(unit(22.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(colors::TEXT.to_hsla())
+                        .child("Lineups"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(unit(0.0))
+                        .flex()
+                        .justify_end()
+                        .child(crate::ui::scrollbar::scrolled("lineup-switch", switch)),
+                ),
+        );
         if let Some(lineup) = preview {
             let selected_role = selected_role(lineups, lineup);
             body = body.child(self.render_lineup_card(lineup, selected_role, cx));

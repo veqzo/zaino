@@ -180,7 +180,7 @@ pub struct ZainoShell {
     usage: usage::UsageView,
     usage_sidebar: gpui::Entity<usage::UsageSidebar>,
     usage_pin_trigger: gpui::FocusHandle,
-    usage_notice: gpui::Entity<usage::UsageNotice>,
+    usage_popover_focus: gpui::FocusHandle,
     offline_bar_view: gpui::Entity<daemons::OfflineBar>,
     right_panel: gpui::Entity<workspaces::RightPanel>,
     view_models: ViewModels,
@@ -248,7 +248,6 @@ struct ViewModels {
     usage_table: crate::model::shared::Shared<Option<usage::UsageTableSnapshot>>,
     sync_popover: crate::model::shared::Shared<Option<sync_popover::SyncPopoverModel>>,
     ticket_details: crate::model::shared::Shared<Option<ticket_popover::TicketPopoverModel>>,
-    notice: crate::model::shared::Shared<Option<usage::UsageNoticeSnapshot>>,
     lineups: crate::model::shared::Shared<Option<lineups::LineupsSnapshot>>,
     right_panel: crate::model::shared::Shared<Option<workspaces::RightPanelModel>>,
 }
@@ -621,9 +620,11 @@ impl ZainoShell {
     /// Each view observes its model and never reads the shell.
     fn publish_view_models(&mut self, cx: &mut Context<Self>) {
         let reduce_motion = cx.reduce_motion();
-        let usage_sidebar = usage::sidebar_snapshot_from(self, reduce_motion);
+        let pins = self.settings_page.read(cx).usage_pins();
+        let now_epoch_seconds = self.clock.read(cx).millis(cx.background_executor().now()) / 1000;
+        let usage_sidebar =
+            usage::sidebar_snapshot_from(self, reduce_motion, pins, now_epoch_seconds);
         let usage_table = usage::table_snapshot_from(self, reduce_motion);
-        let notice = usage::notice_snapshot_from(self);
         let lineups = lineups::lineups_snapshot_from(self, reduce_motion);
         let panel_key = workspaces::right_panel_key(self);
         let panel = self.view_models.right_panel.as_ref();
@@ -639,11 +640,9 @@ impl ZainoShell {
         let models = &mut self.view_models;
         models.usage_sidebar.replace(Some(usage_sidebar));
         models.usage_table.replace(Some(usage_table));
-        models.notice.replace(Some(notice));
         models.lineups.replace(Some(lineups));
         models.usage_sidebar.publish(cx);
         models.usage_table.publish(cx);
-        models.notice.publish(cx);
         models.lineups.publish(cx);
         models.right_panel.publish(cx);
         self.publish_sync_popover(cx);
@@ -672,10 +671,6 @@ impl ZainoShell {
         if let Some(model) = &models.usage_table.entity {
             usage_table.update(cx, |view, cx| view.attach(model, cx));
         }
-        if let Some(model) = &models.notice.entity {
-            self.usage_notice
-                .update(cx, |view, cx| view.attach(model, cx));
-        }
         if let Some(model) = &models.lineups.entity {
             self.lineups_page
                 .update(cx, |view, cx| view.attach(model, cx));
@@ -690,6 +685,11 @@ impl ZainoShell {
         let show_github_tickets = self.settings_page.read(cx).show_github_tickets();
         let new_session_active = self.state.route == NavRoute::Workspace
             && self.workspace_shell.model.active() == Some(&Tab::NewSession);
+        let pins = self.settings_page.read(cx).usage_pins();
+        let usage_height = self.usage.observed.as_ref().map(|observed| {
+            let entries = usage::line::line_entries(Some(observed), pins.as_deref()).len();
+            usage::sidebar_height_design(entries)
+        });
         let model = SidebarModel {
             route: self.state.route,
             drift_hint: self.state.drift_hint(),
@@ -702,12 +702,7 @@ impl ZainoShell {
             show_github_tickets,
             sync: (*self.state.sync).clone(),
             context_menu_target: self.context_menu_view.read(cx).target().map(str::to_owned),
-            usage_controls: self.usage.sidebar_controls(),
-            usage_height: self
-                .usage
-                .observed
-                .is_some()
-                .then(|| usage::sidebar_height_design(&self.usage)),
+            usage_height,
         };
         self.sidebar_model.replace(model);
         self.sidebar_model.publish(cx);
@@ -862,7 +857,7 @@ impl ZainoShell {
     ) {
         let text = text.into();
         self.toast_view
-            .update(cx, |toast, cx| toast.show(&text, is_error, None, cx));
+            .update(cx, |toast, cx| toast.show(&text, is_error, cx));
     }
 
     fn schedule_toast_clear(&mut self, cx: &mut Context<Self>) {
@@ -1034,6 +1029,10 @@ impl ZainoShell {
             self.pin_key(&event.keystroke.key, cx);
             return;
         }
+        if self.usage.pins_open && self.handle_pins_key(&event.keystroke.key, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         // Focus can leave the hold button, so Escape also arrives here.
         if event.keystroke.key == "escape"
             && !self.palette_view.read(cx).is_open()
@@ -1137,8 +1136,6 @@ impl ZainoShell {
             "escape" => {
                 if self.dismiss_new_session_menu(window, cx) {
                     cx.notify();
-                } else if self.usage.pins_open {
-                    self.close_pins(window, cx);
                 } else if self.sync.is_popover_open() {
                     self.dismiss_conflict(window, cx);
                 } else if window.focused(cx).is_some() && !self.root_focus.is_focused(window) {
@@ -1185,7 +1182,6 @@ impl ZainoShell {
         cx: &mut Context<Self>,
         now: Instant,
     ) -> gpui::Div {
-        let usage_notice = self.render_usage_notice(window, cx);
         let content = match &*self.connection {
             ConnectionState::Connecting | ConnectionState::Retrying => div()
                 .size_full()
@@ -1275,7 +1271,6 @@ impl ZainoShell {
                     .when(!self.connection.is_connected(), |panel| {
                         panel.children(self.offline_bar(cx))
                     })
-                    .children(usage_notice)
                     // Scroll scaled pages independently of the drawer and tabs.
                     .child(if window.rem_size() > px(crate::theme::BASE_REM) {
                         // A Session reflows, so it needs less width than the other pages

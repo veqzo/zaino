@@ -469,6 +469,7 @@ mod tests {
             acp: None,
             relay: None,
             config_options: std::collections::HashMap::new(),
+            selection_reports: std::collections::HashMap::new(),
             observed: None,
             gh_writes: crate::session::gh_write::Tracker::default(),
             archiving: false,

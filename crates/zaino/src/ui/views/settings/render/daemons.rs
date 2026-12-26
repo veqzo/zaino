@@ -1,22 +1,75 @@
 use super::*;
+
+fn format_last_seen(last_seen: Option<std::time::Instant>, now: std::time::Instant) -> String {
+    let Some(time) = last_seen else {
+        return "last seen unknown".to_owned();
+    };
+    let elapsed_ms =
+        u64::try_from(now.saturating_duration_since(time).as_millis()).unwrap_or(u64::MAX);
+    let age = crate::model::progress::sidebar_activity_age(0, elapsed_ms);
+    if age == "now" {
+        "last seen just now".to_owned()
+    } else {
+        format!("last seen {age} ago")
+    }
+}
+
+fn format_workspace_count(count: usize) -> String {
+    if count == 1 {
+        "1 Workspace".to_owned()
+    } else {
+        format!("{count} Workspaces")
+    }
+}
+
 impl SettingsPage {
+    pub(super) fn render_daemons_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(unit(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(unit(12.))
+                    .child(
+                        div()
+                            .text_size(unit(16.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(colors::TEXT.to_hsla())
+                            .child("Daemons"),
+                    )
+                    .child(
+                        button("settings-add-daemon", Button::Primary, true, window, cx)
+                            .debug_selector(|| "settings-add-daemon".into())
+                            .on_click(cx.listener(|page, _, window, cx| {
+                                page.open_add_daemon_dialog(window, cx);
+                            }))
+                            .child("Add Daemon"),
+                    ),
+            )
+            .child(div().flex().flex_col().children(self.daemon_rows(cx)))
+    }
+
     pub(super) fn daemon_rows(&self, cx: &Context<Self>) -> Vec<gpui::Stateful<Div>> {
         let now = cx.background_executor().now();
+        let selected_index = self.connections.as_ref().map(|g| g.read(cx).selected());
         self.each_page(cx, |index, name, page| {
             let offline = self.offline(index, cx).is_some();
             let (color, subtitle, count) = if offline {
-                let seen = page.last_seen.map_or_else(
-                    || "last seen unknown".to_owned(),
-                    |time| {
-                        format!(
-                            "last seen {}m ago",
-                            now.saturating_duration_since(time).as_secs() / 60
-                        )
-                    },
-                );
-                (colors::IDLE, seen, "Offline".to_owned())
+                (
+                    colors::IDLE,
+                    format_last_seen(page.last_seen, now),
+                    "Offline".to_owned(),
+                )
             } else {
-                let transport = if index == 0 { "Local" } else { "SSH" };
+                let transport = if index == 0 { "This computer" } else { "SSH" };
                 let version = page.model.daemon_status().map_or_else(
                     || "Connecting…".into(),
                     |status| format!("{transport} · v{}", status.version),
@@ -24,9 +77,10 @@ impl SettingsPage {
                 (
                     colors::SUCCESS,
                     version,
-                    format!("{} Workspaces", page.model.workspaces().len()),
+                    format_workspace_count(page.model.workspaces().len()),
                 )
             };
+            let show_use = selected_index.is_some_and(|selected| selected != index);
             div()
                 .id(gpui::ElementId::named_usize("daemon-row", index))
                 .debug_selector(move || format!("settings-daemon-{index}"))
@@ -52,24 +106,31 @@ impl SettingsPage {
                                 .text_color(colors::TEXT.to_hsla())
                                 .child(name.to_owned()),
                         )
-                        .child(subtitle),
+                        .child(
+                            div()
+                                .text_size(unit(12.))
+                                .text_color(colors::TEXT_MUTED.to_hsla())
+                                .child(subtitle),
+                        ),
                 )
                 .child(count)
-                .when_some(self.connections.clone(), |row, group| {
-                    row.child(
-                        div()
-                            .id(gpui::ElementId::named_usize("daemon-select", index))
-                            .debug_selector(move || format!("daemon-select-{index}"))
-                            .px(unit(8.))
-                            .py(unit(6.))
-                            .rounded(unit(8.))
-                            .bg(colors::BG_SELECTED.to_hsla())
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                group.update(cx, |group, cx| group.select(index, cx));
-                            })
-                            .child("Use"),
-                    )
+                .when(show_use, |row| {
+                    row.when_some(self.connections.clone(), |row, group| {
+                        row.child(
+                            div()
+                                .id(gpui::ElementId::named_usize("daemon-select", index))
+                                .debug_selector(move || format!("daemon-select-{index}"))
+                                .px(unit(8.))
+                                .py(unit(6.))
+                                .rounded(unit(8.))
+                                .bg(colors::BG_SELECTED.to_hsla())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    group.update(cx, |group, cx| group.select(index, cx));
+                                })
+                                .child("Use"),
+                        )
+                    })
                 })
                 .child("›")
         })
@@ -80,28 +141,61 @@ impl SettingsPage {
             .flex_col()
             .gap(unit(12.))
             .on_key_down(cx.listener(Self::handle_key_down));
+        let remove = (index > 0).then(|| self.remove_button(index, window, cx));
         if let Some(reason) = self.offline(index, cx) {
             return body.child(
                 card("Offline").child(reason).child(
-                    button("settings-reconnect", Button::Bordered, true, window, cx)
-                        .debug_selector(|| "settings-reconnect".into())
-                        .on_click(cx.listener(move |page, _, _, cx| {
-                            if let Some(group) = &page.connections {
-                                group.update(cx, |group, cx| group.reconnect_at(index, cx));
-                            }
-                        }))
-                        .child("Reconnect"),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(unit(8.))
+                        .child(
+                            button("settings-reconnect", Button::Bordered, true, window, cx)
+                                .debug_selector(|| "settings-reconnect".into())
+                                .on_click(cx.listener(move |page, _, _, cx| {
+                                    if let Some(group) = &page.connections {
+                                        group.update(cx, |group, cx| group.reconnect_at(index, cx));
+                                    }
+                                }))
+                                .child("Reconnect"),
+                        )
+                        .children(remove),
                 ),
             );
         }
-        body.child(self.render_daemon_card(window, cx))
+        body.child(self.render_daemon_card(index, window, cx))
             .child(self.render_machine_card(window, cx))
             .child(self.render_sync_card(window, cx))
             .child(self.render_directories_card(window, cx))
             .child(self.render_rtk_card(window, cx))
     }
 
-    pub(super) fn render_daemon_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn remove_button(
+        &self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let destination = self.daemon.0.clone().unwrap_or_default();
+        let name = self.connections.as_ref().map_or_else(
+            || "Daemon".to_owned(),
+            |g| g.read(cx).name(index).to_owned(),
+        );
+        button("settings-remove-daemon", Button::Bordered, true, window, cx)
+            .debug_selector(|| "settings-remove-daemon".into())
+            .text_color(colors::DANGER.to_hsla())
+            .on_click(cx.listener(move |page, _, _, cx| {
+                page.request_remove_daemon(destination.clone(), name.clone(), cx);
+            }))
+            .child("Remove")
+    }
+
+    pub(super) fn render_daemon_card(
+        &self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let (dot, text) = match self.model.daemon_status() {
             Some(status) => (
                 colors::SUCCESS.to_hsla(),
@@ -116,6 +210,7 @@ impl SettingsPage {
                 "Daemon status unavailable".to_owned(),
             ),
         };
+        let remove = (index > 0).then(|| self.remove_button(index, window, cx));
         card("Daemon").child(
             div()
                 .flex()
@@ -140,10 +235,18 @@ impl SettingsPage {
                         ),
                 )
                 .child(
-                    button("settings-restart", Button::Bordered, true, window, cx)
-                        .debug_selector(|| "settings-restart".into())
-                        .on_click(cx.listener(|this, _, _, cx| this.restart_daemon(cx)))
-                        .child("Restart"),
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(unit(8.))
+                        .child(
+                            button("settings-restart", Button::Bordered, true, window, cx)
+                                .debug_selector(|| "settings-restart".into())
+                                .on_click(cx.listener(|this, _, _, cx| this.restart_daemon(cx)))
+                                .child("Restart"),
+                        )
+                        .children(remove),
                 ),
         )
     }
@@ -344,5 +447,41 @@ impl SettingsPage {
                         .child("Add root"),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn formats_workspace_count_singular_and_plural() {
+        assert_eq!(format_workspace_count(0), "0 Workspaces");
+        assert_eq!(format_workspace_count(1), "1 Workspace");
+        assert_eq!(format_workspace_count(12), "12 Workspaces");
+    }
+
+    #[test]
+    fn formats_last_seen_with_minutes_hours_and_days() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Pure unit test without GPUI executor"
+        )]
+        let base = std::time::Instant::now();
+        assert_eq!(format_last_seen(None, base), "last seen unknown");
+        assert_eq!(format_last_seen(Some(base), base), "last seen just now");
+        assert_eq!(
+            format_last_seen(Some(base), base + Duration::from_mins(5)),
+            "last seen 5m ago"
+        );
+        assert_eq!(
+            format_last_seen(Some(base), base + Duration::from_hours(2)),
+            "last seen 2h ago"
+        );
+        assert_eq!(
+            format_last_seen(Some(base), base + Duration::from_hours(72)),
+            "last seen 3d ago"
+        );
     }
 }

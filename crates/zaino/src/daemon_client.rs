@@ -2,6 +2,7 @@
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock;
+pub(crate) mod ssh;
 pub mod ws;
 
 use std::future::Future;

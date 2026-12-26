@@ -10,8 +10,8 @@ use super::{ZainoShell, ticket_pin};
 use crate::model::progress::TicketDetailsView;
 use crate::theme::{layout, unit};
 use crate::ui::views::ticket_details::{
-    TICKET_DETAILS_HEIGHT_ESTIMATE, TICKET_DETAILS_WIDTH, TicketDetailsAnchor,
-    render_ticket_details,
+    TICKET_DETAILS_CHROME_ESTIMATE, TICKET_DETAILS_MIN_LIST_HEIGHT, TICKET_DETAILS_WIDTH,
+    TicketDetailsAnchor, render_ticket_details,
 };
 
 /// What the open popover shows and where it opened.
@@ -61,8 +61,11 @@ impl TicketPopover {
         crate::ui::count_render!(crate::ui::redraw_budget::View::TicketDetails);
         let refresh_id = model.session_id.clone();
         let pin_id = model.session_id.clone();
+        let placement = placement(model, window);
         let card = render_ticket_details(
             &model.details,
+            px(placement.max_height),
+            px(placement.max_list_height),
             &model.first,
             cx,
             move |view: &mut Self, _, cx| {
@@ -84,8 +87,18 @@ impl TicketPopover {
                 }));
             },
         );
-        let (left, top) = position(model, window);
         let shell = self.shell.clone();
+        let mut column = div()
+            .absolute()
+            .left(px(placement.left))
+            .top(px(placement.top))
+            .w(px(placement.width))
+            .h(px(placement.max_height))
+            .flex()
+            .flex_col();
+        if placement.anchor_bottom {
+            column = column.justify_end();
+        }
         Some(
             div()
                 .id("ticket-details-scrim")
@@ -99,40 +112,54 @@ impl TicketPopover {
                         cx.notify();
                     }));
                 })
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(left))
-                        .top(px(top))
-                        .child(crate::ui::components::Popover("ticket-entry", card)),
-                ),
+                .child(column.child(crate::ui::components::Popover("ticket-entry", card))),
         )
     }
 }
 
-/// Left and top of the card, inside the window.
-fn position(model: &TicketPopoverModel, window: &Window) -> (f32, f32) {
+struct Placement {
+    left: f32,
+    top: f32,
+    width: f32,
+    max_height: f32,
+    max_list_height: f32,
+    anchor_bottom: bool,
+}
+
+/// Places the card inside the window and bounds its height.
+fn placement(model: &TicketPopoverModel, window: &Window) -> Placement {
     let viewport = window.viewport_size();
     let scaled = |v| f32::from(unit(v).to_pixels(window.rem_size()));
     let width = scaled(TICKET_DETAILS_WIDTH);
-    let height = scaled(TICKET_DETAILS_HEIGHT_ESTIMATE);
-    let max_left = (f32::from(viewport.width) - width - scaled(8.0)).max(scaled(8.0));
-    let max_top = (f32::from(viewport.height) - height - scaled(8.0)).max(scaled(8.0));
+    let margin = scaled(8.0);
+    let max_left = (f32::from(viewport.width) - width - margin).max(margin);
     let raw = model.position;
-    let (left, top) = match model.anchor {
-        TicketDetailsAnchor::Pill => (
-            f32::from(raw.x) - width / 2.0,
-            f32::from(raw.y) - height - scaled(8.0),
-        ),
-        TicketDetailsAnchor::Sidebar => (
-            f32::from(raw.x).max(scaled(layout::SIDEBAR_WIDTH) + scaled(8.0)),
-            f32::from(raw.y) - scaled(16.0),
-        ),
+    let (left, top, max_height, anchor_bottom) = match model.anchor {
+        TicketDetailsAnchor::Pill => {
+            let left = (f32::from(raw.x) - width / 2.0).clamp(margin, max_left);
+            let bottom = (f32::from(raw.y) - scaled(8.0)).max(margin);
+            (left, margin, (bottom - margin).max(0.0), true)
+        }
+        TicketDetailsAnchor::Sidebar => {
+            let left = f32::from(raw.x)
+                .max(scaled(layout::SIDEBAR_WIDTH) + scaled(8.0))
+                .clamp(margin, max_left);
+            let max_top = (f32::from(viewport.height) - margin - scaled(120.0)).max(margin);
+            let top = (f32::from(raw.y) - scaled(16.0)).clamp(margin, max_top);
+            let height = (f32::from(viewport.height) - top - margin).max(0.0);
+            (left, top, height, false)
+        }
     };
-    (
-        left.clamp(scaled(8.0), max_left),
-        top.clamp(scaled(8.0), max_top),
-    )
+    let max_list_height = (max_height - scaled(TICKET_DETAILS_CHROME_ESTIMATE))
+        .max(scaled(TICKET_DETAILS_MIN_LIST_HEIGHT));
+    Placement {
+        left,
+        top,
+        width,
+        max_height,
+        max_list_height,
+        anchor_bottom,
+    }
 }
 
 impl Render for TicketPopover {
@@ -143,7 +170,11 @@ impl Render for TicketPopover {
 }
 
 impl ZainoShell {
-    fn ticket_popover_model(&self, cx: &gpui::App) -> Option<TicketPopoverModel> {
+    fn ticket_popover_model(
+        &self,
+        show_github_tickets: bool,
+        cx: &gpui::App,
+    ) -> Option<TicketPopoverModel> {
         let now_ms = self.clock.read(cx).millis(cx.background_executor().now());
         let (first, session_id, anchor, position) = self.ticket_details.target()?;
         let session = self.workspace_shell.model.session(session_id)?;
@@ -153,16 +184,17 @@ impl ZainoShell {
             session_id: session_id.to_owned(),
             anchor,
             position,
-            details: TicketDetailsView::from_session(progress, session.state, now_ms)?,
+            details: TicketDetailsView::from_session(progress, now_ms, show_github_tickets)?,
             pinned: progress.is_some_and(|progress| progress.pinned),
         })
     }
 
     pub(super) fn publish_ticket_details(&mut self, cx: &mut Context<Self>) {
-        if !self.show_github_tickets(cx) {
+        let show_github_tickets = self.show_github_tickets(cx);
+        let model = self.ticket_popover_model(show_github_tickets, cx);
+        if model.is_none() {
             self.ticket_details.close();
         }
-        let model = self.ticket_popover_model(cx);
         self.view_models.ticket_details.replace(model);
         self.view_models.ticket_details.publish(cx);
     }

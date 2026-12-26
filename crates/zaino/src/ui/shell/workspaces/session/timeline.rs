@@ -89,7 +89,6 @@ pub(super) struct HarnessCommand {
 enum Update {
     Usage(ContextUsage),
     Thought,
-    Plan(Vec<Step>),
     Tool(ToolUpdate),
     Commands(Vec<HarnessCommand>),
     Ignored,
@@ -123,7 +122,6 @@ pub(in crate::ui::shell) struct Timeline {
     permissions: BTreeMap<String, usize>,
     permission_tools: HashMap<String, Vec<usize>>,
     tools: HashMap<String, usize>,
-    plan: Option<usize>,
     /// Stable IDs of opened work groups (`group:<id>`), tools (`tool:<id>`), and permissions (`perm:<id>`).
     pub(super) opened_work: HashSet<String>,
     /// Sequence IDs of long user messages currently expanded via "Show more".
@@ -158,7 +156,6 @@ impl Default for Timeline {
             permissions: BTreeMap::new(),
             permission_tools: HashMap::new(),
             tools: HashMap::new(),
-            plan: None,
             opened_work: HashSet::new(),
             expanded_user: HashSet::new(),
             thinking: false,
@@ -181,7 +178,6 @@ pub(super) enum Content {
     ChildResult(SharedString),
     Agent(String),
     Permission(Permission),
-    Plan(Plan),
     WorkGroup(WorkGroupRow),
 }
 
@@ -206,8 +202,6 @@ impl Content {
                     .collect()
             }
             Self::WorkGroup(group) => group.parts(opened_work),
-            // Status cards, not message or tool output text.
-            Self::Plan(_) => Vec::new(),
         }
     }
 }
@@ -236,11 +230,6 @@ pub(super) enum ResultKind {
     Success,
     Failed,
     Cancelled,
-}
-
-pub(super) struct Plan {
-    pub(super) steps: Vec<Step>,
-    pub(super) bar: RefCell<Vec<ColorTransition>>,
 }
 
 /// One or more consecutive tool calls of the same kind rendered as uniform work lines.
@@ -291,18 +280,6 @@ pub(super) enum PermissionStatus {
     Pending,
     Answered(PermissionDecision),
     Expired,
-}
-
-pub(super) struct Step {
-    pub(super) text: SharedString,
-    pub(super) status: StepStatus,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum StepStatus {
-    Done,
-    Current,
-    Pending,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -537,12 +514,10 @@ impl Timeline {
                 }
             }
             SessionEventKind::PromptSubmitted { text, .. } => {
-                self.plan = None;
                 self.push(Content::User(text.into()), live);
                 return self.note_start(live);
             }
             SessionEventKind::ChildResultSubmitted { text, .. } => {
-                self.plan = None;
                 self.push(Content::ChildResult(text.into()), live);
             }
             SessionEventKind::AgentMessageChunk { text } => {
@@ -773,22 +748,6 @@ impl Timeline {
             Update::Usage(usage) => self.usage = Some(usage),
             Update::Thought => self.thinking = true,
             Update::Commands(commands) => self.commands = commands,
-            Update::Plan(steps) => {
-                if let Some(index) = self.plan {
-                    if let Content::Plan(plan) = &mut self.rows[index].content {
-                        plan.steps = steps;
-                    }
-                    self.list.remeasure_items(index..index + 1);
-                } else {
-                    self.plan = Some(self.push(
-                        Content::Plan(Plan {
-                            steps,
-                            bar: RefCell::new(Vec::new()),
-                        }),
-                        false,
-                    ));
-                }
-            }
             Update::Tool(update) => {
                 self.thinking = false;
                 return self.apply_tool(update, timestamp, live);
@@ -1061,23 +1020,6 @@ impl Tool {
 
 impl Update {
     fn parse(update: &Value) -> Self {
-        if let Some(entries) = zaino_protocol::main_plan_entries(update) {
-            return Self::Plan(
-                entries
-                    .iter()
-                    .filter_map(|entry| {
-                        Some(Step {
-                            text: field(entry, "content")?.into(),
-                            status: match field(entry, "status") {
-                                Some("completed") => StepStatus::Done,
-                                Some("in_progress") => StepStatus::Current,
-                                _ => StepStatus::Pending,
-                            },
-                        })
-                    })
-                    .collect(),
-            );
-        }
         match field(update, "sessionUpdate") {
             Some("usage_update") => match (update["used"].as_u64(), update["size"].as_u64()) {
                 (Some(used), Some(size)) => Self::Usage(ContextUsage { used, size }),

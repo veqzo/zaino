@@ -1304,14 +1304,18 @@ impl ZainoShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let has_binding = self
-            .workspace_shell
-            .model
-            .session(session_id)
-            .and_then(|session| session.progress.as_ref())
-            .and_then(|progress| progress.binding.as_ref())
+        let Some(session) = self.workspace_shell.model.session(session_id) else {
+            return;
+        };
+        let progress = session.progress.as_ref();
+        let has_binding = self.show_github_tickets(cx)
+            && progress
+                .and_then(|progress| progress.binding.as_ref())
+                .is_some();
+        let has_plan = progress
+            .and_then(|progress| progress.step.as_ref())
             .is_some();
-        if !self.show_github_tickets(cx) || !has_binding {
+        if !has_binding && !has_plan {
             return;
         }
         self.clock

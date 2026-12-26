@@ -329,21 +329,29 @@ impl ZainoShell {
             now,
             window,
         );
-        let pill = if view.ticket.has_binding() {
+        let pill = if view.shows_pill() {
             let open_id = session.id.clone();
-            pill.cursor_pointer().on_click(cx.listener(
-                move |shell, event: &gpui::ClickEvent, window, cx| {
-                    shell.open_ticket_details(
-                        &open_id,
-                        crate::ui::views::ticket_details::TicketDetailsAnchor::Pill,
-                        event.position(),
-                        window,
-                        cx,
-                    );
-                },
-            ))
+            let clickable = view.ticket.has_binding() || view.step.has_step();
+            let pill = if clickable {
+                pill.cursor_pointer()
+                    .keyboard_control()
+                    .on_click(
+                        cx.listener(move |shell, event: &gpui::ClickEvent, window, cx| {
+                            shell.open_ticket_details(
+                                &open_id,
+                                crate::ui::views::ticket_details::TicketDetailsAnchor::Pill,
+                                event.position(),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+            } else {
+                pill
+            };
+            Some(pill)
         } else {
-            pill
+            None
         };
         div()
             .flex()
@@ -351,7 +359,7 @@ impl ZainoShell {
             .gap(unit(8.0))
             .mb(unit(8.0))
             .children(self.branch_chip(session))
-            .child(pill)
+            .children(pill)
             .children(self.diff_pill(cx))
     }
 

@@ -1,4 +1,3 @@
-"zaino-config/src/conditionals.rs" = 851
 "zaino-daemon/src/cli.rs" = 878
 "zaino-daemon/src/drift.rs" = 1131
 "zaino-daemon/src/git.rs" = 995
@@ -9,8 +8,7 @@
 "zaino-daemon/src/status/discovery.rs" = 865
 "zaino-daemon/src/workspace.rs" = 860
 "zaino-daemon/src/workspace/worktree.rs" = 1115
-"zaino-harness/src/agy.rs" = 1164
-"zaino-harness/src/plan.rs" = 815
+"zaino-harness/src/agy.rs" = 1125
 "zaino-protocol/src/methods.rs" = 1535
 "zaino/src/daemon_client/ws.rs" = 950
 "zaino/src/model/effective.rs" = 908

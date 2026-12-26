@@ -132,25 +132,15 @@ pub(super) fn plan_permissions(
                     "effect": effect,
                 })),
                 Err(reason) => {
-                    plan.warnings
-                        .push(GenerationWarning::UnsupportedPolicyRule {
-                            harness: Harness::OpenCode,
-                            store_path: store_path.clone(),
-                            rule: raw_rule.clone(),
-                            reason: reason.to_owned(),
-                        });
-                    if is_shell_rule(&expanded) {
-                        match first_literal_token(&expanded) {
-                            Some(token) => {
-                                blocked_first_tokens
-                                    .entry(token)
-                                    .or_insert_with(|| raw_rule.clone());
-                            }
-                            None => {
-                                drop_all_allows.get_or_insert_with(|| raw_rule.clone());
-                            }
-                        }
-                    }
+                    record_unsupported_rule(
+                        plan,
+                        &store_path,
+                        raw_rule,
+                        reason,
+                        &expanded,
+                        &mut blocked_first_tokens,
+                        &mut drop_all_allows,
+                    );
                 }
             }
         }
@@ -193,29 +183,17 @@ pub(super) fn plan_permissions(
 
     let mut ordered = Vec::new();
     for (raw_rule, resource) in allow_entries {
-        if let Some(refused_rule) = &drop_all_allows {
-            plan.warnings.push(GenerationWarning::DroppedAllowRule {
-                harness: Harness::OpenCode,
-                store_path: store_path.clone(),
-                rule: raw_rule,
-                refused_rule: refused_rule.clone(),
-            });
-            continue;
-        }
-        if resource == "*"
-            && let Some(refused_rule) = blocked_first_tokens.values().next()
-        {
-            plan.warnings.push(GenerationWarning::DroppedAllowRule {
-                harness: Harness::OpenCode,
-                store_path: store_path.clone(),
-                rule: raw_rule,
-                refused_rule: refused_rule.clone(),
-            });
-            continue;
-        }
-        if let Some(first) = resource.split_whitespace().next()
-            && let Some(refused_rule) = blocked_first_tokens.get(first)
-        {
+        let refusal = drop_all_allows.as_ref().or_else(|| {
+            if resource == "*" {
+                blocked_first_tokens.values().next()
+            } else {
+                resource
+                    .split_whitespace()
+                    .next()
+                    .and_then(|first| blocked_first_tokens.get(first))
+            }
+        });
+        if let Some(refused_rule) = refusal {
             plan.warnings.push(GenerationWarning::DroppedAllowRule {
                 harness: Harness::OpenCode,
                 store_path: store_path.clone(),
@@ -367,5 +345,35 @@ fn translate_shell_rule(rule: &str) -> Result<String, &'static str> {
         Ok(format!("{normalized} *"))
     } else {
         Ok(normalized)
+    }
+}
+
+fn record_unsupported_rule(
+    plan: &mut GenerationPlan,
+    store_path: &str,
+    raw_rule: &str,
+    reason: &str,
+    expanded: &str,
+    blocked_first_tokens: &mut BTreeMap<String, String>,
+    drop_all_allows: &mut Option<String>,
+) {
+    plan.warnings
+        .push(GenerationWarning::UnsupportedPolicyRule {
+            harness: Harness::OpenCode,
+            store_path: store_path.to_owned(),
+            rule: raw_rule.to_owned(),
+            reason: reason.to_owned(),
+        });
+    if is_shell_rule(expanded) {
+        match first_literal_token(expanded) {
+            Some(token) => {
+                blocked_first_tokens
+                    .entry(token)
+                    .or_insert_with(|| raw_rule.to_owned());
+            }
+            None => {
+                drop_all_allows.get_or_insert_with(|| raw_rule.to_owned());
+            }
+        }
     }
 }

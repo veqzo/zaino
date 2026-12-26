@@ -290,51 +290,7 @@ fn resolves_script_hook_interpreters_by_extension_and_rejects_unknown_without_ru
         })
         .expect("plan known extensions and explicit runtime");
 
-        let claude_settings = find_patch(&plan, &home.join(".claude").join("settings.json"))
-            .expect("claude settings");
-        let claude_handlers = claude_settings.sections["hooks"]["SessionStart"][0]["hooks"]
-            .as_array()
-            .expect("claude SessionStart handlers");
-        assert_eq!(claude_handlers[0]["command"], json!("bash"));
-        assert_eq!(
-            claude_handlers[0]["args"],
-            json!([scripts_dir.join("a.sh").to_string_lossy(), "claude"])
-        );
-        assert_eq!(claude_handlers[1]["command"], json!("node"));
-        assert_eq!(
-            claude_handlers[1]["args"],
-            json!([scripts_dir.join("b.js").to_string_lossy()])
-        );
-        assert_eq!(claude_handlers[2]["command"], json!("node"));
-        assert_eq!(
-            claude_handlers[2]["args"],
-            json!([scripts_dir.join("c.mjs").to_string_lossy()])
-        );
-        assert_eq!(claude_handlers[3]["command"], json!("node"));
-        assert_eq!(
-            claude_handlers[3]["args"],
-            json!([scripts_dir.join("d.cjs").to_string_lossy()])
-        );
-        assert_eq!(claude_handlers[4]["command"], json!("python"));
-        assert_eq!(
-            claude_handlers[4]["args"],
-            json!([scripts_dir.join("e.py").to_string_lossy()])
-        );
-        assert_eq!(claude_handlers[5]["command"], json!("powershell"));
-        assert_eq!(
-            claude_handlers[5]["args"],
-            json!([
-                "-NoProfile",
-                "-File",
-                scripts_dir.join("f.ps1").to_string_lossy(),
-                "claude"
-            ])
-        );
-        assert_eq!(claude_handlers[6]["command"], json!("ruby"));
-        assert_eq!(
-            claude_handlers[6]["args"],
-            json!([scripts_dir.join("g.rb").to_string_lossy()])
-        );
+        assert_claude_interpreters(&plan, home, &scripts_dir).expect("structured fixture");
 
         let agy_hooks: Value = serde_json::from_slice(
             &find_file(
@@ -399,4 +355,57 @@ fn resolves_script_hook_interpreters_by_extension_and_rejects_unknown_without_ru
         }
         fs::remove_file(hook_path).expect("cleanup bad hook");
     }
+}
+
+fn assert_claude_interpreters(
+    plan: &zaino_harness::GenerationPlan,
+    home: &std::path::Path,
+    scripts_dir: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let claude_settings =
+        find_patch(plan, &home.join(".claude").join("settings.json")).ok_or("claude settings")?;
+    let claude_handlers = claude_settings.sections["hooks"]["SessionStart"][0]["hooks"]
+        .as_array()
+        .ok_or("claude SessionStart handlers")?;
+    assert_eq!(claude_handlers[0]["command"], json!("bash"));
+    assert_eq!(
+        claude_handlers[0]["args"],
+        json!([scripts_dir.join("a.sh").to_string_lossy(), "claude"])
+    );
+    assert_eq!(claude_handlers[1]["command"], json!("node"));
+    assert_eq!(
+        claude_handlers[1]["args"],
+        json!([scripts_dir.join("b.js").to_string_lossy()])
+    );
+    assert_eq!(claude_handlers[2]["command"], json!("node"));
+    assert_eq!(
+        claude_handlers[2]["args"],
+        json!([scripts_dir.join("c.mjs").to_string_lossy()])
+    );
+    assert_eq!(claude_handlers[3]["command"], json!("node"));
+    assert_eq!(
+        claude_handlers[3]["args"],
+        json!([scripts_dir.join("d.cjs").to_string_lossy()])
+    );
+    assert_eq!(claude_handlers[4]["command"], json!("python"));
+    assert_eq!(
+        claude_handlers[4]["args"],
+        json!([scripts_dir.join("e.py").to_string_lossy()])
+    );
+    assert_eq!(claude_handlers[5]["command"], json!("powershell"));
+    assert_eq!(
+        claude_handlers[5]["args"],
+        json!([
+            "-NoProfile",
+            "-File",
+            scripts_dir.join("f.ps1").to_string_lossy(),
+            "claude"
+        ])
+    );
+    assert_eq!(claude_handlers[6]["command"], json!("ruby"));
+    assert_eq!(
+        claude_handlers[6]["args"],
+        json!([scripts_dir.join("g.rb").to_string_lossy()])
+    );
+    Ok(())
 }

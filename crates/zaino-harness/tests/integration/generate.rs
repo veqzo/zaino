@@ -338,63 +338,7 @@ fn plans_claude_and_agy_with_root_concatenation_routing_and_conditionals() {
         "description: no-h1. Read this rule before you read or edit files that match docs/*.md"
     ));
 
-    let manual_claude = find_file(
-        &plan.files,
-        &home
-            .join(".claude")
-            .join("skills")
-            .join("manual-only")
-            .join("SKILL.md"),
-    )
-    .expect("claude manual skill");
-    assert!(
-        file_text(manual_claude)
-            .expect("utf-8")
-            .contains("disable-model-invocation: true")
-    );
-    let agy_manual = home
-        .join(".gemini")
-        .join("config")
-        .join("skills")
-        .join("manual-only")
-        .join("SKILL.md");
-    assert!(!plan.files.iter().any(|f| f.target_path == agy_manual));
-
-    let explicit_agy_bin = find_file(
-        &plan.files,
-        &home
-            .join(".gemini")
-            .join("config")
-            .join("skills")
-            .join("explicit-agy")
-            .join("references")
-            .join("bin.dat"),
-    )
-    .expect("explicit agy supporting file");
-    assert_eq!(explicit_agy_bin.contents, vec![0, 1, 255]);
-    assert_eq!(explicit_agy_bin.approx_tokens, None);
-
-    let cmd = find_file(
-        &plan.files,
-        &home.join(".claude").join("commands").join("ship.md"),
-    )
-    .expect("claude command");
-    assert!(file_text(cmd).expect("utf-8").contains("argument-hint:"));
-    let ag = find_file(
-        &plan.files,
-        &home.join(".claude").join("agents").join("reviewer.md"),
-    )
-    .expect("claude agent");
-    assert!(!file_text(ag).expect("utf-8").contains("harnesses:"));
-    assert!(!plan.files.iter().any(|f| {
-        f.harness == Harness::Agy
-            && (f.target_path.to_string_lossy().contains("commands")
-                || f.target_path.to_string_lossy().contains("agents"))
-    }));
-
-    let boundaries = native_cleanup_boundaries(home, &zaino_harness::ClaudePaths::from_home(home));
-    assert!(boundaries.contains(&home.join(".claude").join("rules")));
-    assert!(boundaries.contains(&home.join(".gemini").join("config").join("rules")));
+    assert_skill_and_command_paths(&plan, home).expect("structured fixture");
 }
 
 #[test]
@@ -659,5 +603,69 @@ fn native_skill_collisions_follow_adapter_support() -> Result<(), Box<dyn std::e
             Harness::Agy => assert_eq!(loaded?.skills.len(), 2),
         }
     }
+    Ok(())
+}
+
+fn assert_skill_and_command_paths(
+    plan: &zaino_harness::GenerationPlan,
+    home: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let manual_claude = find_file(
+        &plan.files,
+        &home
+            .join(".claude")
+            .join("skills")
+            .join("manual-only")
+            .join("SKILL.md"),
+    )
+    .ok_or("claude manual skill")?;
+    assert!(
+        file_text(manual_claude)
+            .ok_or("utf-8")?
+            .contains("disable-model-invocation: true")
+    );
+    let agy_manual = home
+        .join(".gemini")
+        .join("config")
+        .join("skills")
+        .join("manual-only")
+        .join("SKILL.md");
+    assert!(!plan.files.iter().any(|f| f.target_path == agy_manual));
+
+    let explicit_agy_bin = find_file(
+        &plan.files,
+        &home
+            .join(".gemini")
+            .join("config")
+            .join("skills")
+            .join("explicit-agy")
+            .join("references")
+            .join("bin.dat"),
+    )
+    .ok_or("explicit agy supporting file")?;
+    assert_eq!(explicit_agy_bin.contents, vec![0, 1, 255]);
+    assert_eq!(explicit_agy_bin.approx_tokens, None);
+
+    let cmd = find_file(
+        &plan.files,
+        &home.join(".claude").join("commands").join("ship.md"),
+    )
+    .ok_or("claude command")?;
+    assert!(file_text(cmd).ok_or("utf-8")?.contains("argument-hint:"));
+    let ag = find_file(
+        &plan.files,
+        &home.join(".claude").join("agents").join("reviewer.md"),
+    )
+    .ok_or("claude agent")?;
+    assert!(!file_text(ag).ok_or("utf-8")?.contains("harnesses:"));
+    assert!(!plan.files.iter().any(|f| {
+        f.harness == Harness::Agy
+            && (f.target_path.to_string_lossy().contains("commands")
+                || f.target_path.to_string_lossy().contains("agents"))
+    }));
+
+    let boundaries = native_cleanup_boundaries(home, &zaino_harness::ClaudePaths::from_home(home));
+    assert!(boundaries.contains(&home.join(".claude").join("rules")));
+    assert!(boundaries.contains(&home.join(".gemini").join("config").join("rules")));
     Ok(())
 }

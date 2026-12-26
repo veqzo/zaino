@@ -88,20 +88,7 @@ fn codex_plan_session_isolates_skills_mcp_secrets_and_matches_on_resume()
     let store_dir = tmp.path().join("store");
 
     let secret_val = "sk-synthetic-codex-secret-9999"; // secret-scan:allow
-    write_file(&codex_home.join("AGENTS.md"), "shared agents\n")?;
-    write_file(
-        &codex_home.join("AGENTS.override.md"),
-        "shared override agents\n",
-    )?;
-    write_file(
-        &codex_home.join("rules/zaino.rules"),
-        "prefix_rule(pattern=[\"git\", \"status\"], decision=\"allow\")\n",
-    )?;
-    write_file(&codex_home.join("hooks.json"), "{\"hooks\":{}}\n")?;
-    write_file(
-        &codex_home.join("config.toml"),
-        "[mcp_servers.foreign_mcp]\ncommand = \"echo\"\nargs = [\"off\"]\n\n[mcp_servers.orchestration]\ncommand = \"echo\"\nargs = [\"user\"]\n",
-    )?;
+    write_shared_codex_home(&codex_home)?;
     let home_foreign_skill = home
         .join(".agents")
         .join("skills")
@@ -228,114 +215,16 @@ fn codex_plan_session_isolates_skills_mcp_secrets_and_matches_on_resume()
         &login,
     )?;
 
-    assert!(matches!(
-        &create_plan.root,
-        zaino_harness::ConfigRoot::Shared { home: h, side_dir }
-            if h == &codex_home && side_dir == &session_dir
-    ));
-    assert!(create_plan.files.is_empty());
-    assert!(create_plan.policy_rules_unenforced);
-
-    assert_eq!(create_plan.launch.env, resume_plan.launch.env);
-    assert_eq!(create_plan.launch.args, resume_plan.launch.args);
-    assert_eq!(create_plan.launch.args, Vec::<String>::new());
-    assert_eq!(
-        create_plan.launch.env.get("NO_BROWSER").map(String::as_str),
-        Some("1")
-    );
-    assert_eq!(
-        create_plan.launch.env.get("CODEX_HOME").map(String::as_str),
-        codex_home.to_str()
-    );
-    assert!(create_plan.launch.env.contains_key("CODEX_PATH"));
-    assert!(
-        create_plan
-            .launch
-            .remove_env
-            .contains(&"OPENAI_API_KEY".to_owned())
-    );
-    assert!(
-        create_plan
-            .launch
-            .remove_env
-            .contains(&"CODEX_API_KEY".to_owned())
-    );
-
-    let codex_config_raw = create_plan
-        .launch
-        .env
-        .get("CODEX_CONFIG")
-        .expect("CODEX_CONFIG");
-    assert!(!codex_config_raw.contains(secret_val));
-    assert!(!format!("{:?}", create_plan.launch).contains(secret_val));
-    let codex_config: Value = serde_json::from_str(codex_config_raw)?;
-    assert_eq!(codex_config["history"]["persistence"], "none");
-    assert_eq!(codex_config["mcp_servers"]["foreign_mcp"]["enabled"], false);
-    assert_eq!(
-        codex_config["mcp_servers"]["orchestration"]["enabled"],
-        false
-    );
-    let disabled_skills: Vec<&str> = codex_config["skills"]["config"]
-        .as_array()
-        .expect("skills.config")
-        .iter()
-        .filter(|entry| entry["enabled"] == false)
-        .filter_map(|entry| entry["path"].as_str())
-        .collect();
-    assert!(disabled_skills.contains(&home_foreign_skill.to_str().unwrap()));
-    assert!(disabled_skills.contains(&codex_foreign_skill.to_str().unwrap()));
-    assert!(
-        disabled_skills.contains(&home_role_skill.to_str().unwrap()),
-        "every Skill under ~/.agents/skills must be disabled because Zaino never writes there"
-    );
-
-    let no_ctx_config: Value = serde_json::from_str(
-        no_ctx_plan
-            .launch
-            .env
-            .get("CODEX_CONFIG")
-            .expect("CODEX_CONFIG"),
+    assert_session_launch(&create_plan, &resume_plan, &codex_home, &session_dir);
+    assert_skill_config(
+        &create_plan,
+        &no_ctx_plan,
+        secret_val,
+        &home_foreign_skill,
+        &codex_foreign_skill,
+        &home_role_skill,
     )?;
-    let no_ctx_disabled: Vec<&str> = no_ctx_config["skills"]["config"]
-        .as_array()
-        .expect("no_ctx skills.config")
-        .iter()
-        .filter(|entry| entry["enabled"] == false)
-        .filter_map(|entry| entry["path"].as_str())
-        .collect();
-    assert!(no_ctx_disabled.contains(&home_role_skill.to_str().unwrap()));
-
-    let zaino_harness::McpInjection::AcpSession(acp_mcp) = &create_plan.mcp else {
-        return Err("expected AcpSession MCP".into());
-    };
-    assert_ne!(acp_mcp.orchestration_name, "orchestration");
-    assert_eq!(acp_mcp.servers.len(), 1);
-    assert_ne!(acp_mcp.servers[0].name, "foreign_mcp");
-    assert!(!format!("{acp_mcp:?}").contains(secret_val));
-    assert!(acp_mcp.servers[0].payload.to_string().contains(secret_val));
-
-    assert_eq!(
-        create_plan.system_prompt.as_deref(),
-        Some("Be careful as reviewer.")
-    );
-    let always_names: Vec<&str> = create_plan
-        .always_loaded
-        .iter()
-        .map(|part| part.name.as_str())
-        .collect();
-    assert!(always_names.contains(&"AGENTS.override.md"));
-    assert!(!always_names.contains(&"AGENTS.md"));
-    assert!(always_names.contains(&"rules/zaino.rules"));
-    assert!(always_names.contains(&"hooks.json"));
-    assert!(always_names.contains(&"config.toml"));
-
-    assert!(Harness::Codex.limit_signal(-32003, &json!({})).is_some());
-    assert!(Harness::Codex.limit_signal(-32601, &json!({})).is_none());
-    assert!(
-        Harness::Codex
-            .auth_error_message(-32000, "Authentication required")
-            .is_some()
-    );
+    assert_session_context(&create_plan, secret_val)?;
     Ok(())
 }
 
@@ -1155,4 +1044,154 @@ fn codex_config_toml_partial_ownership_preserves_foreign_bytes_escapes_and_handl
     assert!(after_clean.contains("other"));
     assert!(after_clean.contains("foreign_a = 1"));
     assert!(after_clean.contains("foreign_b = 'keep'"));
+}
+
+fn assert_session_launch(
+    create_plan: &zaino_harness::SessionPlan,
+    resume_plan: &zaino_harness::SessionPlan,
+    codex_home: &Path,
+    session_dir: &Path,
+) {
+    assert!(matches!(
+        &create_plan.root,
+        zaino_harness::ConfigRoot::Shared { home: h, side_dir }
+            if h == codex_home && side_dir == session_dir
+    ));
+    assert!(create_plan.files.is_empty());
+    assert!(create_plan.policy_rules_unenforced);
+
+    assert_eq!(create_plan.launch.env, resume_plan.launch.env);
+    assert_eq!(create_plan.launch.args, resume_plan.launch.args);
+    assert_eq!(create_plan.launch.args, Vec::<String>::new());
+    assert_eq!(
+        create_plan.launch.env.get("NO_BROWSER").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        create_plan.launch.env.get("CODEX_HOME").map(String::as_str),
+        codex_home.to_str()
+    );
+    assert!(create_plan.launch.env.contains_key("CODEX_PATH"));
+    assert!(
+        create_plan
+            .launch
+            .remove_env
+            .contains(&"OPENAI_API_KEY".to_owned())
+    );
+    assert!(
+        create_plan
+            .launch
+            .remove_env
+            .contains(&"CODEX_API_KEY".to_owned())
+    );
+}
+
+fn assert_skill_config(
+    create_plan: &zaino_harness::SessionPlan,
+    no_ctx_plan: &zaino_harness::SessionPlan,
+    secret_val: &str,
+    home_foreign_skill: &Path,
+    codex_foreign_skill: &Path,
+    home_role_skill: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let codex_config_raw = create_plan
+        .launch
+        .env
+        .get("CODEX_CONFIG")
+        .ok_or("CODEX_CONFIG")?;
+    assert!(!codex_config_raw.contains(secret_val));
+    assert!(!format!("{:?}", create_plan.launch).contains(secret_val));
+    let codex_config: Value = serde_json::from_str(codex_config_raw)?;
+    assert_eq!(codex_config["history"]["persistence"], "none");
+    assert_eq!(codex_config["mcp_servers"]["foreign_mcp"]["enabled"], false);
+    assert_eq!(
+        codex_config["mcp_servers"]["orchestration"]["enabled"],
+        false
+    );
+    let disabled_skills: Vec<&str> = codex_config["skills"]["config"]
+        .as_array()
+        .ok_or("skills.config")?
+        .iter()
+        .filter(|entry| entry["enabled"] == false)
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert!(disabled_skills.contains(&home_foreign_skill.to_str().ok_or("UTF-8 skill path")?));
+    assert!(disabled_skills.contains(&codex_foreign_skill.to_str().ok_or("UTF-8 skill path")?));
+    assert!(
+        disabled_skills.contains(&home_role_skill.to_str().ok_or("UTF-8 skill path")?),
+        "every Skill under ~/.agents/skills must be disabled because Zaino never writes there"
+    );
+
+    let no_ctx_config: Value = serde_json::from_str(
+        no_ctx_plan
+            .launch
+            .env
+            .get("CODEX_CONFIG")
+            .ok_or("CODEX_CONFIG")?,
+    )?;
+    let no_ctx_disabled: Vec<&str> = no_ctx_config["skills"]["config"]
+        .as_array()
+        .ok_or("no_ctx skills.config")?
+        .iter()
+        .filter(|entry| entry["enabled"] == false)
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert!(no_ctx_disabled.contains(&home_role_skill.to_str().ok_or("UTF-8 skill path")?));
+    Ok(())
+}
+
+fn assert_session_context(
+    create_plan: &zaino_harness::SessionPlan,
+    secret_val: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let zaino_harness::McpInjection::AcpSession(acp_mcp) = &create_plan.mcp else {
+        return Err("expected AcpSession MCP".into());
+    };
+    assert_ne!(acp_mcp.orchestration_name, "orchestration");
+    assert_eq!(acp_mcp.servers.len(), 1);
+    assert_ne!(acp_mcp.servers[0].name, "foreign_mcp");
+    assert!(!format!("{acp_mcp:?}").contains(secret_val));
+    assert!(acp_mcp.servers[0].payload.to_string().contains(secret_val));
+
+    assert_eq!(
+        create_plan.system_prompt.as_deref(),
+        Some("Be careful as reviewer.")
+    );
+    let always_names: Vec<&str> = create_plan
+        .always_loaded
+        .iter()
+        .map(|part| part.name.as_str())
+        .collect();
+    assert!(always_names.contains(&"AGENTS.override.md"));
+    assert!(!always_names.contains(&"AGENTS.md"));
+    assert!(always_names.contains(&"rules/zaino.rules"));
+    assert!(always_names.contains(&"hooks.json"));
+    assert!(always_names.contains(&"config.toml"));
+
+    assert!(Harness::Codex.limit_signal(-32003, &json!({})).is_some());
+    assert!(Harness::Codex.limit_signal(-32601, &json!({})).is_none());
+    assert!(
+        Harness::Codex
+            .auth_error_message(-32000, "Authentication required")
+            .is_some()
+    );
+    Ok(())
+}
+
+fn write_shared_codex_home(codex_home: &Path) -> std::io::Result<()> {
+    write_file(&codex_home.join("AGENTS.md"), "shared agents\n")?;
+    write_file(
+        &codex_home.join("AGENTS.override.md"),
+        "shared override agents\n",
+    )?;
+    write_file(
+        &codex_home.join("rules/zaino.rules"),
+        "prefix_rule(pattern=[\"git\", \"status\"], decision=\"allow\")\n",
+    )?;
+    write_file(&codex_home.join("hooks.json"), "{\"hooks\":{}}\n")?;
+    write_file(
+        &codex_home.join("config.toml"),
+        "[mcp_servers.foreign_mcp]\ncommand = \"echo\"\nargs = [\"off\"]\n\n[mcp_servers.orchestration]\ncommand = \"echo\"\nargs = [\"user\"]\n",
+    )?;
+    Ok(())
 }

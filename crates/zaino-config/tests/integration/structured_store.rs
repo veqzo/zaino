@@ -38,165 +38,12 @@ fn settings_accept_only_registered_harnesses_at_both_levels() {
 fn loads_mcp_policies_hooks_scripts_and_settings_with_machine_overrides() {
     let tmp = TempDir::new().expect("temp dir");
     let root = StoreRoot::new(tmp.path().join(".zaino"));
-    init_store(&root).expect("init store");
-
-    fs::write(
-        root.as_path().join("mcp").join("01-stdio.toml"),
-        r#"
-harnesses = ["claude", "agy"]
-roles = ["implementer"]
-machines = ["workstation"]
-command = "npx"
-args = ["-y", "example-mcp"]
-
-[env]
-API_TOKEN = "${EXAMPLE_TOKEN}"
-"#,
-    )
-    .expect("write stdio mcp");
-
-    fs::write(
-        root.as_path().join("mcp").join("02-http.toml"),
-        r#"
-enabled = false
-url = "https://mcp.example.com/mcp"
-
-[headers]
-Authorization = "Bearer ${HTTP_TOKEN}"
-"#,
-    )
-    .expect("write http mcp");
-
-    fs::write(
-        root.as_path().join("mcp").join("03-sse.toml"),
-        r#"
-transport = "sse"
-url = "https://legacy.example.com/sse"
-"#,
-    )
-    .expect("write sse mcp");
-
-    fs::write(
-        root.as_path().join("policies").join("standard-dev.toml"),
-        r#"
-name = "Custom Standard Dev"
-description = "Overrides built-in standard-dev"
-mode = "accept_edits"
-allow = ["Bash(cargo test*)"]
-ask = ["Bash(git push *)"]
-deny = ["Read(~/.claude.json)"]
-"#,
-    )
-    .expect("write policy override");
-
-    fs::write(
-        root.as_path().join("hooks").join("01-guard.toml"),
-        r#"
-harnesses = ["claude", "agy"]
-event = "PreToolUse"
-tool = "shell"
-timeout = 60
-
-[command]
-runtime = "node"
-script = "lib/bash-guard.js"
-args = ["--agent={harness}"]
-"#,
-    )
-    .expect("write script hook");
-
-    fs::write(
-        root.as_path().join("hooks").join("02-inline.toml"),
-        r#"
-event = "SessionEnd"
-matcher = "custom-raw"
-command = "echo done"
-"#,
-    )
-    .expect("write inline hook");
-
-    fs::create_dir_all(root.as_path().join("hooks").join("scripts").join("lib"))
-        .expect("create scripts dir");
-    fs::write(
-        root.as_path()
-            .join("hooks")
-            .join("scripts")
-            .join("lib")
-            .join("bash-guard.js"),
-        "console.log('{}');\n",
-    )
-    .expect("write script");
-
-    fs::write(
-        root.as_path().join("settings.toml"),
-        r#"
-default_policy = "standard-dev"
-
-[claude]
-model = "sonnet"
-disableAllHooks = false
-
-[claude.env]
-BASE_ENV = "base"
-OVERRIDE_ENV = "from-base"
-
-[agy]
-theme = "dark"
-
-[agy.nested]
-keep = true
-flip = false
-
-[machines.vps]
-default_policy = "readonly-audit"
-
-[machines.vps.claude]
-model = "opus"
-
-[machines.vps.claude.env]
-OVERRIDE_ENV = "from-vps"
-VPS_ONLY = "${VPS_SECRET}"
-
-[machines.vps.agy.nested]
-flip = true
-"#,
-    )
-    .expect("write settings.toml");
-
+    write_machine_overrides(&root).expect("structured fixture");
     let snapshot = load_store(&root, &["claude", "agy"]).expect("load full store");
     let structured = snapshot.structured;
 
     assert_eq!(structured.mcp_servers.len(), 3);
-    assert_eq!(structured.mcp_servers[0].name, "01-stdio");
-    assert!(structured.mcp_servers[0].enabled);
-    assert_eq!(
-        structured.mcp_servers[0].config,
-        McpServerConfig::Stdio {
-            command: "npx".to_owned(),
-            args: vec!["-y".to_owned(), "example-mcp".to_owned()],
-            env: BTreeMap::from([("API_TOKEN".to_owned(), "${EXAMPLE_TOKEN}".to_owned())]),
-        }
-    );
-    assert!(!structured.mcp_servers[1].enabled);
-    assert_eq!(
-        structured.mcp_servers[1].config,
-        McpServerConfig::Http {
-            url: "https://mcp.example.com/mcp".to_owned(),
-            headers: BTreeMap::from([(
-                "Authorization".to_owned(),
-                "Bearer ${HTTP_TOKEN}".to_owned()
-            )]),
-        }
-    );
-    assert_eq!(
-        structured.mcp_servers[2].config,
-        McpServerConfig::Sse {
-            url: "https://legacy.example.com/sse".to_owned(),
-            headers: BTreeMap::new(),
-        }
-    );
-
-    assert_eq!(builtin_policies().len(), 2);
+    assert_mcp_servers(&structured);
     let custom_std = structured
         .resolve_policy("standard-dev")
         .expect("override resolves");
@@ -228,47 +75,7 @@ flip = true
     );
     assert!(structured.hook_scripts.contains("lib/bash-guard.js"));
 
-    let settings = structured.settings.as_ref().expect("settings.toml loaded");
-    let ws = MachineName::new("workstation").expect("valid machine");
-    let ws_resolved = settings.resolve_for_machine(&ws);
-    assert_eq!(ws_resolved.default_policy.as_deref(), Some("standard-dev"));
-    assert_eq!(
-        ws_resolved.harnesses["claude"].get("model"),
-        Some(&json!("sonnet"))
-    );
-    assert_eq!(
-        ws_resolved.harnesses["claude"].get("env"),
-        Some(&json!({
-            "BASE_ENV": "base",
-            "OVERRIDE_ENV": "from-base"
-        }))
-    );
-
-    let vps = MachineName::new("vps").expect("valid machine");
-    let vps_resolved = settings.resolve_for_machine(&vps);
-    assert_eq!(
-        vps_resolved.default_policy.as_deref(),
-        Some("readonly-audit")
-    );
-    assert_eq!(
-        vps_resolved.harnesses["claude"].get("model"),
-        Some(&json!("opus"))
-    );
-    assert_eq!(
-        vps_resolved.harnesses["claude"].get("env"),
-        Some(&json!({
-            "BASE_ENV": "base",
-            "OVERRIDE_ENV": "from-vps",
-            "VPS_ONLY": "${VPS_SECRET}"
-        }))
-    );
-    assert_eq!(
-        vps_resolved.harnesses["agy"].get("nested"),
-        Some(&json!({
-            "keep": true,
-            "flip": true
-        }))
-    );
+    assert_machine_settings(&structured).expect("structured fixture");
 }
 
 #[test]
@@ -443,4 +250,203 @@ fn rejects_symlinks_in_structured_store_and_hook_scripts() {
         err4,
         StoreLoadError::SymlinkNotAllowed { ref path } if path == &settings_link
     ));
+}
+
+fn write_machine_overrides(root: &StoreRoot) -> Result<(), Box<dyn std::error::Error>> {
+    init_store(root)?;
+
+    fs::write(
+        root.as_path().join("mcp").join("01-stdio.toml"),
+        r#"
+harnesses = ["claude", "agy"]
+roles = ["implementer"]
+machines = ["workstation"]
+command = "npx"
+args = ["-y", "example-mcp"]
+
+[env]
+API_TOKEN = "${EXAMPLE_TOKEN}"
+"#,
+    )?;
+
+    fs::write(
+        root.as_path().join("mcp").join("02-http.toml"),
+        r#"
+enabled = false
+url = "https://mcp.example.com/mcp"
+
+[headers]
+Authorization = "Bearer ${HTTP_TOKEN}"
+"#,
+    )?;
+
+    fs::write(
+        root.as_path().join("mcp").join("03-sse.toml"),
+        r#"
+transport = "sse"
+url = "https://legacy.example.com/sse"
+"#,
+    )?;
+
+    fs::write(
+        root.as_path().join("policies").join("standard-dev.toml"),
+        r#"
+name = "Custom Standard Dev"
+description = "Overrides built-in standard-dev"
+mode = "accept_edits"
+allow = ["Bash(cargo test*)"]
+ask = ["Bash(git push *)"]
+deny = ["Read(~/.claude.json)"]
+"#,
+    )?;
+
+    fs::write(
+        root.as_path().join("hooks").join("01-guard.toml"),
+        r#"
+harnesses = ["claude", "agy"]
+event = "PreToolUse"
+tool = "shell"
+timeout = 60
+
+[command]
+runtime = "node"
+script = "lib/bash-guard.js"
+args = ["--agent={harness}"]
+"#,
+    )?;
+
+    fs::write(
+        root.as_path().join("hooks").join("02-inline.toml"),
+        r#"
+event = "SessionEnd"
+matcher = "custom-raw"
+command = "echo done"
+"#,
+    )?;
+
+    fs::create_dir_all(root.as_path().join("hooks").join("scripts").join("lib"))?;
+    fs::write(
+        root.as_path()
+            .join("hooks")
+            .join("scripts")
+            .join("lib")
+            .join("bash-guard.js"),
+        "console.log('{}');\n",
+    )?;
+
+    fs::write(
+        root.as_path().join("settings.toml"),
+        r#"
+default_policy = "standard-dev"
+
+[claude]
+model = "sonnet"
+disableAllHooks = false
+
+[claude.env]
+BASE_ENV = "base"
+OVERRIDE_ENV = "from-base"
+
+[agy]
+theme = "dark"
+
+[agy.nested]
+keep = true
+flip = false
+
+[machines.vps]
+default_policy = "readonly-audit"
+
+[machines.vps.claude]
+model = "opus"
+
+[machines.vps.claude.env]
+OVERRIDE_ENV = "from-vps"
+VPS_ONLY = "${VPS_SECRET}"
+
+[machines.vps.agy.nested]
+flip = true
+"#,
+    )?;
+    Ok(())
+}
+
+fn assert_machine_settings(
+    structured: &zaino_config::StructuredStore,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let settings = structured.settings.as_ref().ok_or("settings.toml loaded")?;
+    let ws = MachineName::new("workstation")?;
+    let ws_resolved = settings.resolve_for_machine(&ws);
+    assert_eq!(ws_resolved.default_policy.as_deref(), Some("standard-dev"));
+    assert_eq!(
+        ws_resolved.harnesses["claude"].get("model"),
+        Some(&json!("sonnet"))
+    );
+    assert_eq!(
+        ws_resolved.harnesses["claude"].get("env"),
+        Some(&json!({
+            "BASE_ENV": "base",
+            "OVERRIDE_ENV": "from-base"
+        }))
+    );
+
+    let vps = MachineName::new("vps")?;
+    let vps_resolved = settings.resolve_for_machine(&vps);
+    assert_eq!(
+        vps_resolved.default_policy.as_deref(),
+        Some("readonly-audit")
+    );
+    assert_eq!(
+        vps_resolved.harnesses["claude"].get("model"),
+        Some(&json!("opus"))
+    );
+    assert_eq!(
+        vps_resolved.harnesses["claude"].get("env"),
+        Some(&json!({
+            "BASE_ENV": "base",
+            "OVERRIDE_ENV": "from-vps",
+            "VPS_ONLY": "${VPS_SECRET}"
+        }))
+    );
+    assert_eq!(
+        vps_resolved.harnesses["agy"].get("nested"),
+        Some(&json!({
+            "keep": true,
+            "flip": true
+        }))
+    );
+    Ok(())
+}
+
+fn assert_mcp_servers(structured: &zaino_config::StructuredStore) {
+    assert_eq!(structured.mcp_servers[0].name, "01-stdio");
+    assert!(structured.mcp_servers[0].enabled);
+    assert_eq!(
+        structured.mcp_servers[0].config,
+        McpServerConfig::Stdio {
+            command: "npx".to_owned(),
+            args: vec!["-y".to_owned(), "example-mcp".to_owned()],
+            env: BTreeMap::from([("API_TOKEN".to_owned(), "${EXAMPLE_TOKEN}".to_owned())]),
+        }
+    );
+    assert!(!structured.mcp_servers[1].enabled);
+    assert_eq!(
+        structured.mcp_servers[1].config,
+        McpServerConfig::Http {
+            url: "https://mcp.example.com/mcp".to_owned(),
+            headers: BTreeMap::from([(
+                "Authorization".to_owned(),
+                "Bearer ${HTTP_TOKEN}".to_owned()
+            )]),
+        }
+    );
+    assert_eq!(
+        structured.mcp_servers[2].config,
+        McpServerConfig::Sse {
+            url: "https://legacy.example.com/sse".to_owned(),
+            headers: BTreeMap::new(),
+        }
+    );
+
+    assert_eq!(builtin_policies().len(), 2);
 }

@@ -162,16 +162,7 @@ fn workspace_manifests_respect_architecture() -> anyhow::Result<()> {
                     continue;
                 };
                 for (key, declaration) in dependencies {
-                    let declaration = if declaration.get("workspace") == Some(&Value::Boolean(true))
-                    {
-                        &workspace["dependencies"][key.as_str()]
-                    } else {
-                        declaration
-                    };
-                    let package = declaration
-                        .get("package")
-                        .and_then(Value::as_str)
-                        .unwrap_or(key);
+                    let package = dependency_package(workspace, key, declaration);
                     // A crate may depend on itself only as a dev-dependency, to enable
                     // test-only features for its integration tests.
                     let is_self_dev_dependency = kind == "dev-dependencies" && package == name;
@@ -1536,7 +1527,7 @@ fn check_file_sizes(
 }
 
 #[test]
-fn production_files_respect_size_ceiling_and_shrinking_baseline() -> anyhow::Result<()> {
+fn workspace_respects_size_and_complexity_limits() -> anyhow::Result<()> {
     let crates_dir = workspace_root().join("crates");
     let mut paths = Vec::new();
     collect_rs_files(&crates_dir, &mut paths)?;
@@ -1561,6 +1552,8 @@ fn production_files_respect_size_ceiling_and_shrinking_baseline() -> anyhow::Res
         .with_context(|| format!("read {}", baseline_path.display()))?;
     let baseline: BTreeMap<String, usize> = toml::from_str(&baseline_contents)
         .with_context(|| format!("parse {}", baseline_path.display()))?;
+    let lint_errors = check_expectations(&borrowed, LINE_CAPS)?;
+    assert!(lint_errors.is_empty(), "{}", lint_errors.join("\n"));
     let violations = check_file_sizes(&borrowed, &baseline)?;
     assert!(
         violations.is_empty(),
@@ -1760,4 +1753,340 @@ fn usage_app_server_uses_windows_job() {
     assert!(spawn.contains("windows_job::create_kill_on_close("));
     assert!(spawn.contains("windows_job::spawn("));
     assert!(spawn.contains("assign_process("));
+}
+
+fn dependency_package<'a>(workspace: &'a Value, key: &'a str, declaration: &'a Value) -> &'a str {
+    let declaration = if declaration.get("workspace") == Some(&Value::Boolean(true)) {
+        &workspace["dependencies"][key]
+    } else {
+        declaration
+    };
+    declaration
+        .get("package")
+        .and_then(Value::as_str)
+        .unwrap_or(key)
+}
+
+#[test]
+fn expectations_are_local_and_do_not_stack() -> anyhow::Result<()> {
+    for wrapper in [
+        "@ fn f() {}",
+        "impl T { @ fn f() {} }",
+        "trait T { @ fn f() {} }",
+        "mod m { mod n { @ fn f() {} } }",
+    ] {
+        for attrs in [
+            "#[expect(clippy::too_many_lines, OTHER)]",
+            "#[expect(clippy::too_many_lines)] #[expect(OTHER)]",
+            "#[cfg_attr(test, expect(clippy::too_many_lines), cfg_attr(unix, expect(OTHER)))]",
+        ] {
+            for other in [
+                "clippy::cognitive_complexity",
+                "clippy::excessive_nesting",
+                "unused",
+            ] {
+                let src = wrapper.replace('@', attrs).replace("OTHER", other);
+                let errors = check_expectations(&[("a/src/lib.rs", &src)], &[("a", 1)])?;
+                assert_eq!(errors.is_empty(), other == "unused", "{src}: {errors:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn expectations_cannot_cover_whole_scopes() -> anyhow::Result<()> {
+    for wrapper in [
+        "#![expect(L)] fn f() {}",
+        "mod m { #![expect(L)] fn f() {} }",
+        "#[expect(L)] mod m {}",
+        "#[cfg_attr(test, expect(L))] impl T {}",
+        "#[expect(L)] trait T {}",
+    ] {
+        for lint in [
+            "clippy::too_many_lines",
+            "clippy::cognitive_complexity",
+            "clippy::excessive_nesting",
+            "unused",
+        ] {
+            let src = wrapper.replace('L', lint);
+            let errors = check_expectations(
+                &[("a/src/lib.rs", &src)],
+                &[("a", usize::from(lint == "clippy::too_many_lines"))],
+            )?;
+            assert_eq!(errors.is_empty(), lint == "unused", "{src}: {errors:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn expectation_caps_are_exact_and_include_tests() -> anyhow::Result<()> {
+    let files = [
+        (
+            "a/tests/example.rs",
+            "#[cfg_attr(test, expect(clippy::too_many_lines))] fn f() {}",
+        ),
+        (
+            "b/src/lib.rs",
+            "#[expect(clippy::excessive_nesting)] fn f() {}",
+        ),
+    ];
+    let accepted = check_expectations(&files, &[("a", 1), ("b", 0)])?;
+    assert!(accepted.is_empty(), "{accepted:?}");
+    let errors = check_expectations(&files, &[("a", 0), ("b", 1)])?;
+    assert_eq!(errors.len(), 2);
+    assert!(errors.iter().any(|e| e.contains("RenderOnce")));
+    assert!(errors.iter().any(|e| e.contains("stale")));
+    assert!(check_expectations(&files, &[("a", 1)]).is_err());
+    Ok(())
+}
+
+const LINE_CAPS: &[(&str, usize)] = &[
+    ("zaino", 5),
+    ("zaino-daemon", 11),
+    ("zaino-config", 0),
+    ("zaino-harness", 1),
+    ("zaino-protocol", 0),
+];
+const SPLIT_ADVICE: &str = "extract a focused function or a GPUI RenderOnce component";
+
+#[derive(Default)]
+struct Expectations {
+    lines: usize,
+    branch: bool,
+}
+
+impl Expectations {
+    fn record(&mut self, meta: &syn::Meta) -> syn::Result<()> {
+        let syn::Meta::List(attribute) = meta else {
+            return Ok(());
+        };
+        let conditional = attribute.path.is_ident("cfg_attr");
+        if !conditional && !attribute.path.is_ident("expect") {
+            return Ok(());
+        }
+        let args =
+            attribute.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)?;
+        for arg in args.iter().skip(usize::from(conditional)) {
+            if conditional {
+                self.record(arg)?;
+                continue;
+            }
+            match path_segments(arg.path()).as_slice() {
+                [tool, lint] if tool == "clippy" && lint == "too_many_lines" => self.lines += 1,
+                [tool, lint]
+                    if tool == "clippy"
+                        && matches!(
+                            lint.as_str(),
+                            "cognitive_complexity" | "excessive_nesting"
+                        ) =>
+                {
+                    self.branch = true;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ExpectationCheck<'a> {
+    path: &'a str,
+    violations: &'a mut Vec<String>,
+    total: Expectations,
+}
+
+impl ExpectationCheck<'_> {
+    fn check(&mut self, attrs: &[syn::Attribute], item: &str) {
+        let mut found = Expectations::default();
+        for attr in attrs {
+            if found.record(&attr.meta).is_err() {
+                return;
+            }
+        }
+        if found.lines == 0 && !found.branch {
+            return;
+        }
+        if matches!(item, "file" | "module" | "impl" | "trait") {
+            self.violations.push(format!(
+                "{}: {item} cannot suppress length, complexity or nesting for its functions",
+                self.path
+            ));
+        } else if found.lines > 0 && found.branch {
+            self.violations.push(format!(
+                "{}: {item} stacks too_many_lines with complexity or nesting. {SPLIT_ADVICE}",
+                self.path
+            ));
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for ExpectationCheck<'_> {
+    fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+        if let Err(error) = self.total.record(&attr.meta) {
+            self.violations
+                .push(format!("{}: invalid lint attribute: {error}", self.path));
+        }
+    }
+
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        self.check(&file.attrs, "file");
+        visit::visit_file(self, file);
+    }
+
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        use syn::Item;
+        match item {
+            Item::Mod(i) => self.check(&i.attrs, "module"),
+            Item::Impl(i) => self.check(&i.attrs, "impl"),
+            Item::Trait(i) => self.check(&i.attrs, "trait"),
+            Item::Fn(i) => self.check(&i.attrs, &format!("fn {}", i.sig.ident)),
+            Item::Const(i) => self.check(&i.attrs, "const"),
+            Item::Static(i) => self.check(&i.attrs, "static"),
+            Item::Enum(i) => self.check(&i.attrs, "enum"),
+            Item::Struct(i) => self.check(&i.attrs, "struct"),
+            Item::Union(i) => self.check(&i.attrs, "union"),
+            Item::Type(i) => self.check(&i.attrs, "type"),
+            Item::Macro(i) => self.check(&i.attrs, "macro"),
+            Item::Use(i) => self.check(&i.attrs, "use"),
+            Item::ExternCrate(i) => self.check(&i.attrs, "extern crate"),
+            Item::ForeignMod(i) => self.check(&i.attrs, "extern block"),
+            Item::TraitAlias(i) => self.check(&i.attrs, "trait alias"),
+            _ => {}
+        }
+        visit::visit_item(self, item);
+    }
+
+    fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
+        self.check(&f.attrs, &format!("fn {}", f.sig.ident));
+        visit::visit_impl_item_fn(self, f);
+    }
+
+    fn visit_trait_item_fn(&mut self, f: &'ast syn::TraitItemFn) {
+        self.check(&f.attrs, &format!("fn {}", f.sig.ident));
+        visit::visit_trait_item_fn(self, f);
+    }
+}
+
+fn check_expectations(
+    files: &[(&str, &str)],
+    caps: &[(&str, usize)],
+) -> anyhow::Result<Vec<String>> {
+    let mut counts: BTreeMap<_, _> = caps.iter().map(|&(name, _)| (name, 0usize)).collect();
+    let mut violations = Vec::new();
+    for &(path, source) in files {
+        let path = normalize_source_path(path);
+        let name = path.split('/').next().unwrap_or_default();
+        let count = counts
+            .get_mut(name)
+            .with_context(|| format!("{path}: unknown crate, define its too_many_lines cap"))?;
+        let file = syn::parse_file(source).with_context(|| format!("parse {path}"))?;
+        let mut check = ExpectationCheck {
+            path: &path,
+            violations: &mut violations,
+            total: Expectations::default(),
+        };
+        check.visit_file(&file);
+        *count += check.total.lines;
+    }
+    for &(name, cap) in caps {
+        let count = counts[name];
+        if count > cap {
+            violations.push(format!(
+                "{name}: {count} too_many_lines expectations exceed cap {cap}. {SPLIT_ADVICE}"
+            ));
+        } else if count < cap {
+            violations.push(format!(
+                "{name}: stale too_many_lines cap {cap}, lower it to {count}"
+            ));
+        }
+    }
+    Ok(violations)
+}
+
+fn check_complexity_settings(files: &[(&str, &str)]) -> anyhow::Result<()> {
+    let parse = |path: &str| -> anyhow::Result<Value> {
+        let (_, src) = files
+            .iter()
+            .find(|(name, _)| *name == path)
+            .with_context(|| format!("missing {path}"))?;
+        toml::from_str(src).with_context(|| format!("parse {path}"))
+    };
+    let mut root = parse("clippy.toml")?;
+    for (key, value) in [
+        ("too-many-lines-threshold", 150),
+        ("cognitive-complexity-threshold", 20),
+        ("excessive-nesting-threshold", 5),
+        ("too-many-arguments-threshold", 7),
+        ("max-struct-bools", 3),
+    ] {
+        anyhow::ensure!(
+            root.get(key).and_then(Value::as_integer) == Some(value),
+            "clippy.toml requires {key} = {value}"
+        );
+    }
+    root["excessive-nesting-threshold"] = Value::Integer(7);
+    anyhow::ensure!(
+        parse("crates/zaino/clippy.toml")? == root,
+        "Client clippy.toml must match root except for excessive-nesting-threshold = 7"
+    );
+    let cargo = parse("Cargo.toml")?;
+    let lints = cargo
+        .get("workspace")
+        .and_then(|w| w.get("lints"))
+        .and_then(|l| l.get("clippy"))
+        .context("missing workspace.lints.clippy")?;
+    for lint in [
+        "too_many_lines",
+        "cognitive_complexity",
+        "excessive_nesting",
+        "too_many_arguments",
+        "struct_excessive_bools",
+        "type_complexity",
+    ] {
+        anyhow::ensure!(
+            matches!(
+                lints.get(lint).and_then(Value::as_str),
+                Some("warn" | "deny" | "forbid")
+            ),
+            "enable {lint} in workspace.lints.clippy"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn settings_reject_drift_and_disabled_lints() -> anyhow::Result<()> {
+    let root = workspace_root();
+    let cargo = fs::read_to_string(root.join("Cargo.toml"))?;
+    let clippy = fs::read_to_string(root.join("clippy.toml"))?;
+    let client = fs::read_to_string(root.join("crates/zaino/clippy.toml"))?;
+    let check = |manifest: &str, backend: &str, desktop: &str| {
+        check_complexity_settings(&[
+            ("Cargo.toml", manifest),
+            ("clippy.toml", backend),
+            ("crates/zaino/clippy.toml", desktop),
+        ])
+    };
+    check(&cargo, &clippy, &client)?;
+    assert!(check(&cargo, &clippy, &clippy).is_err());
+    assert!(check(&cargo, &clippy, &format!("extra = true\n{client}")).is_err());
+    assert!(
+        check(
+            &cargo,
+            &clippy.replace("150", "151"),
+            &client.replace("150", "151")
+        )
+        .is_err()
+    );
+    assert!(
+        check(
+            &cargo.replace("type_complexity", "other_lint"),
+            &clippy,
+            &client
+        )
+        .is_err()
+    );
+    Ok(())
 }

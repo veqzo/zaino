@@ -31,30 +31,60 @@ pub fn apply_toml_updates(
     removed_keys: &[String],
     updates: &std::collections::BTreeMap<String, Value>,
 ) -> Result<String, String> {
-    let mut current = existing.to_owned();
-    let paths: Vec<[&str; 1]> = removed_keys.iter().map(|key| [key.as_str()]).collect();
-    let path_refs: Vec<&[&str]> = paths.iter().map(|p| &p[..]).collect();
-    if !path_refs.is_empty() {
-        current = remove_toml_keys(&current, &path_refs).map_err(|err| err.to_string())?;
+    if removed_keys.is_empty() && updates.is_empty() {
+        return Ok(existing.to_owned());
     }
-    if !updates.is_empty() {
-        let mut patch_doc = DocumentMut::new();
-        for (k, v) in updates {
-            patch_doc.insert(k, json_to_toml_item(v)?);
+    let mut doc = existing
+        .parse::<DocumentMut>()
+        .map_err(|err| err.to_string())?;
+    for key in removed_keys {
+        doc.remove(key);
+    }
+    for (key, value) in updates {
+        reconcile_key(doc.as_table_mut(), key, value, false)?;
+    }
+    render_document(existing, &doc).map_err(|err| err.to_string())
+}
+
+fn reconcile_key(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    value: &Value,
+    inline: bool,
+) -> Result<(), String> {
+    if let Some(item) = table.get_mut(key) {
+        if toml_item_to_json(item)? == *value {
+            return Ok(());
         }
-        let patch = patch_doc.to_string();
-        // For updated keys that already exist, remove dropped sub-keys while keeping foreign formatting.
-        let update_keys: Vec<[&str; 1]> = updates.keys().map(|key| [key.as_str()]).collect();
-        let update_refs: Vec<&[&str]> = update_keys.iter().map(|p| &p[..]).collect();
-        if !current.trim().is_empty() {
-            current = remove_toml_keys(&current, &update_refs).map_err(|err| err.to_string())?;
-        }
-        current = merge_toml(&current, &patch).map_err(|err| err.to_string())?;
-        if !current.is_empty() && !current.ends_with('\n') && existing.is_empty() {
-            current.push('\n');
+        let nested_inline = item.is_inline_table();
+        if let (Some(children), Value::Object(target)) = (item.as_table_like_mut(), value) {
+            let removed: Vec<_> = children
+                .iter()
+                .filter(|(name, _)| !target.contains_key(*name))
+                .map(|(name, _)| name.to_owned())
+                .collect();
+            for name in removed {
+                children.remove(&name);
+            }
+            for (name, child) in target {
+                reconcile_key(children, name, child, nested_inline)?;
+            }
+            return Ok(());
         }
     }
-    Ok(current)
+    let mut replacement = if inline {
+        toml_edit::Item::Value(json_to_toml_value(value)?)
+    } else {
+        json_to_toml_item(value)?
+    };
+    if let (Some(old), Some(new)) = (
+        table.get(key).and_then(toml_edit::Item::as_value),
+        replacement.as_value_mut(),
+    ) {
+        *new.decor_mut() = old.decor().clone();
+    }
+    table.insert(key, replacement);
+    Ok(())
 }
 
 fn toml_table_to_json(table: &dyn toml_edit::TableLike) -> Result<Map<String, Value>, String> {
@@ -159,6 +189,10 @@ pub fn merge_toml(existing: &str, patch: &str) -> Result<String, toml_edit::Toml
     let mut document = existing.parse::<DocumentMut>()?;
     let updates = patch.parse::<DocumentMut>()?;
     merge_table(document.as_table_mut(), updates.as_table());
+    render_document(existing, &document)
+}
+
+fn render_document(existing: &str, document: &DocumentMut) -> Result<String, toml_edit::TomlError> {
     let mut output = document.to_string();
     if !existing.is_empty() && !existing.ends_with('\n') && output.ends_with('\n') {
         output.pop();
@@ -176,13 +210,7 @@ pub fn remove_toml_keys(existing: &str, paths: &[&[&str]]) -> Result<String, tom
             remove_path(document.as_table_mut(), path);
         }
     }
-    let mut output = document.to_string();
-    if !existing.is_empty() && !existing.ends_with('\n') && output.ends_with('\n') {
-        output.pop();
-    }
-    output = restore_line_endings(existing, &output);
-    drop(output.parse::<DocumentMut>()?);
-    Ok(output)
+    render_document(existing, &document)
 }
 
 fn split_lines_with_eol(text: &str) -> Vec<(&str, &str)> {
@@ -326,6 +354,22 @@ fn merge_table(target: &mut dyn toml_edit::TableLike, updates: &dyn toml_edit::T
 mod tests {
     use super::merge_toml;
     use std::fs;
+
+    #[test]
+    fn toml_update_preserves_unchanged_server() -> Result<(), String> {
+        let kept =
+            "# carried over\n[mcp_servers.keep]\nwhen  = 2026-01-01 # date\nargs = [{ x=1 }]\n";
+        let input = format!("{kept}[mcp_servers.edit]\nx = 2\ny = 3\n[mcp_servers.drop]\nx = 4\n");
+        let mut target = super::parse_toml_as_json_object(input.as_bytes())?;
+        let servers = &mut target["mcp_servers"];
+        servers.as_object_mut().ok_or("servers")?.remove("drop");
+        servers["edit"] = serde_json::json!({"x":5});
+        servers["new"] = serde_json::json!({"x":6});
+        let output = super::apply_toml_updates(&input, &[], &target.clone().into_iter().collect())?;
+        assert!(output.contains(kept), "{output}");
+        assert_eq!(super::parse_toml_as_json_object(output.as_bytes())?, target);
+        Ok(())
+    }
 
     #[test]
     fn toml_merge_preserves_foreign_bytes() -> Result<(), toml_edit::TomlError> {

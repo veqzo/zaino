@@ -1431,3 +1431,18 @@ fn views_shell_guard_catches_paths_imports_reexports_and_stale_allowlist() -> an
     assert_eq!(stale, ["zaino/src/ui/views/settings.rs"]);
     Ok(())
 }
+
+#[test]
+fn usage_app_server_uses_windows_job() {
+    let source = include_str!("../src/usage.rs");
+    let spawn = source
+        .split("fn spawn_app_server(")
+        .nth(1)
+        .unwrap_or_default()
+        .split("async fn write_json_line")
+        .next()
+        .unwrap_or_default();
+    assert!(spawn.contains("windows_job::create_kill_on_close("));
+    assert!(spawn.contains("windows_job::spawn("));
+    assert!(spawn.contains("assign_process("));
+}

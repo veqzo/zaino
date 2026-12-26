@@ -147,7 +147,8 @@ pub(super) fn prepare(
         validate_location(paths, root)?;
         // A resumed Harness needs its native conversation data in the original directory.
         let mut enabled = previous.unwrap_or(false);
-        let plan = if config_exists && login_mode != zaino_harness::LoginMode::Shared {
+        let reuse_config = config_exists && login_mode != zaino_harness::LoginMode::Shared;
+        let plan = if reuse_config {
             harness.plan_session(
                 &zaino_harness::SessionInputs {
                     root,
@@ -242,9 +243,11 @@ pub(super) fn prepare(
             }
         }
         let refresh = !plan.fresh_dirs.is_empty();
-        if !config_exists || refresh {
+        if !reuse_config {
             launch.applied_policies = Some(plan.applied_policies);
             launch.policy_rules_unenforced = Some(plan.policy_rules_unenforced);
+        }
+        if !config_exists || refresh {
             if !config_exists {
                 let parent = root.parent().context("missing Session config parent")?;
                 create_config_with_parent(parent, root, create_config_dir)?;

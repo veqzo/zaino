@@ -1,7 +1,11 @@
 use super::*;
+use crate::daemon_client::DaemonNotification;
+use crate::model::progress::now_epoch_ms;
 use crate::ui::test_frames::DrawnBounds as _;
 use gpui::{Entity, Modifiers, MouseButton, VisualTestContext};
-use zaino_protocol::{HarnessKind, SessionCreateParams, WorkspaceAddParams};
+use zaino_protocol::{
+    HarnessKind, SessionArchiveParams, SessionCreateParams, SessionStateKind, WorkspaceAddParams,
+};
 
 fn primary_shortcut_modifiers() -> Modifiers {
     if cfg!(target_os = "macos") {
@@ -148,6 +152,29 @@ async fn palette_opens_filters_navigates_and_runs_or_closes(app: &mut TestAppCon
             Some(s2.as_str())
         );
     });
+}
+
+#[gpui::test]
+async fn palette_workspace_name_follows_short_session_title(app: &mut TestAppContext) {
+    let (runtime, _client, _shell, mut view, _s1, _s2) = two_workspace_fixture(app).await.unwrap();
+    let view = &mut view;
+    view.simulate_keystrokes(palette_shortcut());
+    wait_for(&runtime, view, "palette-input");
+    let row = wait_for(&runtime, view, "palette-item-0");
+    let title = wait_for(&runtime, view, "palette-title-0-Alpha session");
+    let workspace = wait_for(&runtime, view, "palette-workspace-0-project-one");
+
+    // The Workspace name stands directly after a short title, not at the row edge.
+    let title_span = workspace.left() - title.left();
+    assert!(
+        title_span < gpui::px(200.0),
+        "workspace {workspace:?} is far from short title {title:?} in row {row:?}"
+    );
+    let gap = workspace.left() - title.right();
+    assert!(
+        gap >= gpui::px(6.0) && gap <= gpui::px(10.0),
+        "workspace gap {gap:?} is not 8px: {workspace:?} {title:?}"
+    );
 }
 
 #[gpui::test]
@@ -624,4 +651,713 @@ async fn palette_orders_sessions_by_id_number(app: &mut TestAppContext) {
             Some("sess-2")
         );
     });
+}
+
+fn expected_shortcut(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+async fn add_workspace_sessions(
+    client: &MockDaemonClient,
+    path: &str,
+    sessions: &[(&str, SessionStateKind, u64)],
+) -> anyhow::Result<Vec<String>> {
+    let workspace = client
+        .workspace_add(WorkspaceAddParams {
+            path: path.into(),
+            confirmed_common_dir: None,
+        })
+        .await?
+        .workspace;
+    let mut ids = Vec::with_capacity(sessions.len());
+    for (title, state, updated_at_ms) in sessions {
+        let session = client
+            .session_create(SessionCreateParams {
+                workspace_id: workspace.id.clone(),
+                title: Some((*title).into()),
+                harness: HarnessKind::DEFAULT.as_str().to_owned(),
+                role: None,
+                model: None,
+            })
+            .await?
+            .session;
+        client.set_session_state(&session.id, *state);
+        client.set_session_updated_at_ms(&session.id, *updated_at_ms);
+        ids.push(session.id);
+    }
+    Ok(ids)
+}
+
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+async fn launch_two_daemons(
+    app: &mut TestAppContext,
+    runtime: Arc<tokio::runtime::Runtime>,
+    local: Arc<MockDaemonClient>,
+    remote: Arc<MockDaemonClient>,
+) -> anyhow::Result<(Entity<ZainoShell>, Entity<ZainoShell>, VisualTestContext)> {
+    let local_init = local.initialize().await?;
+    let remote_init = remote.initialize().await?;
+    let (shell, mut view) = app.add_window_view(|_, cx| {
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        let mut shell =
+            ZainoShell::new_with_client(runtime.clone(), fonts.clone(), local, local_init, cx);
+        let peer = cx.new(|cx| {
+            let page = cx.new(|cx| crate::ui::views::SettingsPage::new(runtime.clone(), None, cx));
+            let mut peer = ZainoShell::build(runtime.clone(), fonts, page, cx);
+            peer.daemon = crate::model::workspaces::DaemonId(Some("remote".into()));
+            peer.state.navigate(NavRoute::Workspace);
+            peer.attach_daemon(remote, remote_init, None, cx);
+            peer
+        });
+        shell.set_remotes(vec![("Remote".into(), peer.clone())], cx);
+        shell
+    });
+    view.update(|_, cx| cx.set_reduce_motion(true));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        view.run_until_parked_with_frame();
+        let ready = shell.read_with(&view, |shell, cx| {
+            let local_ready = shell
+                .workspace_shell
+                .model
+                .entity
+                .as_ref()
+                .is_some_and(|model| model.read(cx).lists_loaded());
+            let remote_ready = shell.remotes.first().is_some_and(|peer| {
+                let peer = peer.read(cx);
+                peer.workspace_shell
+                    .model
+                    .entity
+                    .as_ref()
+                    .is_some_and(|model| model.read(cx).lists_loaded())
+            });
+            local_ready && remote_ready
+        });
+        if ready {
+            break;
+        }
+        assert!(Instant::now() < deadline, "both Daemon lists did not load");
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+    }
+    view.run_until_parked_with_frame();
+    let remote_shell = shell.read_with(&view, |shell, _| shell.remotes[0].clone());
+    Ok((shell, remote_shell, view))
+}
+
+fn open_palette(runtime: &Arc<tokio::runtime::Runtime>, view: &mut VisualTestContext) {
+    view.simulate_keystrokes(palette_shortcut());
+    wait_for(runtime, view, "palette-input");
+}
+
+#[gpui::test]
+async fn palette_groups_show_needs_you_recent_and_actions_across_daemons(app: &mut TestAppContext) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let local = Arc::new(MockDaemonClient::new());
+    let remote = Arc::new(MockDaemonClient::new());
+    let now = now_epoch_ms();
+    add_workspace_sessions(
+        &local,
+        "/work/local-one",
+        &[
+            ("Local waiting", SessionStateKind::NeedsYou, now - 180_000),
+            ("Local error", SessionStateKind::Error, now - 120_000),
+            ("Local old", SessionStateKind::Idle, now - 600_000),
+        ],
+    )
+    .await
+    .unwrap();
+    let remote_ids = add_workspace_sessions(
+        &remote,
+        "/work/remote-one",
+        &[
+            ("Remote waiting", SessionStateKind::NeedsYou, now - 60_000),
+            ("Remote recent newest", SessionStateKind::Idle, now - 10_000),
+            ("Remote old two", SessionStateKind::Idle, now - 240_000),
+            ("Remote old three", SessionStateKind::Idle, now - 300_000),
+            ("Remote old four", SessionStateKind::Idle, now - 360_000),
+            ("Remote old five", SessionStateKind::Idle, now - 420_000),
+        ],
+    )
+    .await
+    .unwrap();
+    let remote_waiting = remote_ids[0].clone();
+    let (shell, remote_shell, mut view) = launch_two_daemons(app, runtime.clone(), local, remote)
+        .await
+        .unwrap();
+    open_palette(&runtime, &mut view);
+
+    for selector in [
+        "palette-group-needs-you",
+        "palette-group-recent",
+        "palette-group-actions",
+    ] {
+        wait_for(&runtime, &mut view, selector);
+    }
+    for (index, title) in [
+        (0, "Remote waiting"),
+        (1, "Local waiting"),
+        (2, "Remote recent newest"),
+        (3, "Local error"),
+        (4, "Remote old two"),
+        (5, "Remote old three"),
+        (6, "Remote old four"),
+        (7, "New session"),
+        (8, "Agent config"),
+        (9, "Effective config"),
+        (10, "Skill packages"),
+        (11, "Lineups"),
+        (12, "Settings"),
+        (13, "Toggle panel"),
+    ] {
+        let selector: &'static str = format!("palette-title-{index}-{title}").leak();
+        wait_for(&runtime, &mut view, selector);
+    }
+    for selector in [
+        "palette-workspace-0-remote-one",
+        "palette-workspace-1-local-one",
+        "palette-workspace-2-remote-one",
+        "palette-workspace-3-local-one",
+        "palette-meta-0-Allow?",
+        "palette-meta-1-Allow?",
+        "palette-meta-2-just now",
+        "palette-meta-3-2 min ago",
+        "palette-meta-4-4 min ago",
+        "palette-meta-5-5 min ago",
+        "palette-meta-6-6 min ago",
+        "palette-shortcut-7",
+        "palette-shortcut-13",
+    ] {
+        wait_for(&runtime, &mut view, selector);
+    }
+    let shortcut_n: &'static str =
+        format!("palette-shortcut-label-{}", expected_shortcut("N")).leak();
+    wait_for(&runtime, &mut view, shortcut_n);
+    let shortcut_b: &'static str =
+        format!("palette-shortcut-label-{}", expected_shortcut("B")).leak();
+    wait_for(&runtime, &mut view, shortcut_b);
+    assert!(view.drawn_bounds("palette-shortcut-8").is_none());
+    assert!(view.drawn_bounds("palette-shortcut-12").is_none());
+    assert!(view.drawn_bounds("palette-item-14").is_none());
+
+    // Enter on the first row opens a Session from the other Daemon.
+    view.simulate_keystrokes("enter");
+    view.run_until_parked_with_frame();
+    shell.read_with(&view, |shell, _| {
+        assert!(shell.selected_remote.is_some());
+    });
+    remote_shell.read_with(&view, |remote, _| {
+        assert_eq!(
+            remote.workspace_shell.model.active(),
+            Some(&Tab::Session(remote_waiting))
+        );
+    });
+}
+
+#[gpui::test]
+async fn palette_needs_you_has_no_limit_and_hides_empty_recent_group(app: &mut TestAppContext) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let local = Arc::new(MockDaemonClient::new());
+    let remote = Arc::new(MockDaemonClient::new());
+    let now = now_epoch_ms();
+    add_workspace_sessions(
+        &local,
+        "/work/local-wait",
+        &[
+            ("Local wait 1", SessionStateKind::NeedsYou, now - 60_000),
+            ("Local wait 2", SessionStateKind::NeedsYou, now - 120_000),
+            ("Local wait 3", SessionStateKind::NeedsYou, now - 180_000),
+        ],
+    )
+    .await
+    .unwrap();
+    add_workspace_sessions(
+        &remote,
+        "/work/remote-wait",
+        &[
+            ("Remote wait 1", SessionStateKind::NeedsYou, now - 30_000),
+            ("Remote wait 2", SessionStateKind::NeedsYou, now - 90_000),
+            ("Remote wait 3", SessionStateKind::NeedsYou, now - 150_000),
+        ],
+    )
+    .await
+    .unwrap();
+    let (_shell, _remote, mut view) = launch_two_daemons(app, runtime.clone(), local, remote)
+        .await
+        .unwrap();
+    open_palette(&runtime, &mut view);
+
+    for selector in ["palette-group-needs-you", "palette-group-actions"] {
+        wait_for(&runtime, &mut view, selector);
+    }
+    assert!(view.drawn_bounds("palette-group-recent").is_none());
+    for (index, title) in [
+        (0, "Remote wait 1"),
+        (1, "Local wait 1"),
+        (2, "Remote wait 2"),
+        (3, "Local wait 2"),
+        (4, "Remote wait 3"),
+        (5, "Local wait 3"),
+        (6, "New session"),
+        (7, "Agent config"),
+        (8, "Effective config"),
+        (9, "Skill packages"),
+        (10, "Lineups"),
+        (11, "Settings"),
+        (12, "Toggle panel"),
+    ] {
+        let selector: &'static str = format!("palette-title-{index}-{title}").leak();
+        wait_for(&runtime, &mut view, selector);
+    }
+    assert!(view.drawn_bounds("palette-item-13").is_none());
+}
+
+#[gpui::test]
+async fn palette_hides_needs_you_group_without_waiting_sessions(app: &mut TestAppContext) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let local = Arc::new(MockDaemonClient::new());
+    let remote = Arc::new(MockDaemonClient::new());
+    let now = now_epoch_ms();
+    add_workspace_sessions(
+        &local,
+        "/work/calm",
+        &[("Only recent", SessionStateKind::Idle, now)],
+    )
+    .await
+    .unwrap();
+    let (_shell, _remote, mut view) = launch_two_daemons(app, runtime.clone(), local, remote)
+        .await
+        .unwrap();
+    open_palette(&runtime, &mut view);
+
+    for selector in ["palette-group-recent", "palette-group-actions"] {
+        wait_for(&runtime, &mut view, selector);
+    }
+    assert!(view.drawn_bounds("palette-group-needs-you").is_none());
+    wait_for(&runtime, &mut view, "palette-title-0-Only recent");
+    wait_for(&runtime, &mut view, "palette-meta-0-just now");
+    wait_for(&runtime, &mut view, "palette-title-1-New session");
+    wait_for(&runtime, &mut view, "palette-title-7-Toggle panel");
+    assert!(view.drawn_bounds("palette-item-8").is_none());
+}
+
+#[gpui::test]
+async fn palette_arrows_and_enter_move_across_groups(app: &mut TestAppContext) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let local = Arc::new(MockDaemonClient::new());
+    let remote = Arc::new(MockDaemonClient::new());
+    let now = now_epoch_ms();
+    let ids = add_workspace_sessions(
+        &local,
+        "/work/across",
+        &[
+            ("Waiting first", SessionStateKind::NeedsYou, now),
+            ("Recent second", SessionStateKind::Idle, now - 10_000),
+        ],
+    )
+    .await
+    .unwrap();
+    let (waiting, recent) = (ids[0].clone(), ids[1].clone());
+    let (shell, _remote, mut view) = launch_two_daemons(app, runtime.clone(), local, remote)
+        .await
+        .unwrap();
+    open_palette(&runtime, &mut view);
+
+    // Needs you -> Recent.
+    view.simulate_keystrokes("down");
+    view.simulate_keystrokes("enter");
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds("palette-overlay").is_none());
+    shell.read_with(&view, |shell, _| {
+        assert_eq!(
+            shell.workspace_shell.model.active(),
+            Some(&Tab::Session(recent.clone()))
+        );
+    });
+
+    // Recent -> Actions: the first action is New session.
+    open_palette(&runtime, &mut view);
+    view.simulate_keystrokes("down");
+    view.simulate_keystrokes("down");
+    view.simulate_keystrokes("enter");
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds("palette-overlay").is_none());
+    shell.read_with(&view, |shell, _| {
+        assert_eq!(shell.workspace_shell.model.active(), Some(&Tab::NewSession));
+    });
+
+    // Enter on the first Needs you row opens that Session.
+    open_palette(&runtime, &mut view);
+    view.simulate_keystrokes("enter");
+    view.run_until_parked_with_frame();
+    shell.read_with(&view, |shell, _| {
+        assert_eq!(
+            shell.workspace_shell.model.active(),
+            Some(&Tab::Session(waiting.clone()))
+        );
+    });
+}
+
+#[gpui::test]
+async fn palette_toggle_panel_action_has_its_name_and_shortcut(app: &mut TestAppContext) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let local = Arc::new(MockDaemonClient::new());
+    let remote = Arc::new(MockDaemonClient::new());
+    let now = now_epoch_ms();
+    add_workspace_sessions(
+        &local,
+        "/work/panel",
+        &[("Panel session", SessionStateKind::Idle, now)],
+    )
+    .await
+    .unwrap();
+    let (_shell, _remote, mut view) = launch_two_daemons(app, runtime.clone(), local, remote)
+        .await
+        .unwrap();
+    open_palette(&runtime, &mut view);
+
+    wait_for(&runtime, &mut view, "palette-title-7-Toggle panel");
+    assert!(view.drawn_bounds("palette-title-7-Toggle drawer").is_none());
+    wait_for(&runtime, &mut view, "palette-shortcut-7");
+    let shortcut_b: &'static str =
+        format!("palette-shortcut-label-{}", expected_shortcut("B")).leak();
+    wait_for(&runtime, &mut view, shortcut_b);
+
+    // Up wraps from the first row to the last action.
+    view.simulate_keystrokes("up");
+    view.simulate_keystrokes("enter");
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds("palette-overlay").is_none());
+    wait_for(&runtime, &mut view, "right-panel");
+}
+
+#[gpui::test]
+async fn palette_selection_stays_valid_when_sessions_are_removed(app: &mut TestAppContext) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let local = Arc::new(MockDaemonClient::new());
+    let remote = Arc::new(MockDaemonClient::new());
+    local.announce_list_changes();
+    remote.announce_list_changes();
+    let now = now_epoch_ms();
+    let ids = add_workspace_sessions(
+        &local,
+        "/work/removed",
+        &[
+            ("Alpha recent", SessionStateKind::Idle, now - 1_000),
+            ("Beta recent", SessionStateKind::Idle, now - 2_000),
+            ("Gamma recent", SessionStateKind::Idle, now - 3_000),
+            ("Delta recent", SessionStateKind::Idle, now - 4_000),
+        ],
+    )
+    .await
+    .unwrap();
+    let (shell, _remote, mut view) =
+        launch_two_daemons(app, runtime.clone(), local.clone(), remote)
+            .await
+            .unwrap();
+    open_palette(&runtime, &mut view);
+    wait_for(&runtime, &mut view, "palette-title-10-Toggle panel");
+
+    // Select the last row, then remove two Sessions so the list is shorter than
+    // the remembered index.
+    view.simulate_keystrokes("up");
+    view.run_until_parked_with_frame();
+    for id in &ids[..2] {
+        local
+            .session_archive(SessionArchiveParams {
+                session_id: id.clone(),
+            })
+            .await
+            .unwrap();
+    }
+    local.emit_notification(DaemonNotification::ListsChanged);
+    wait_for(&runtime, &mut view, "palette-title-8-Toggle panel");
+    assert!(view.drawn_bounds("palette-title-9-Toggle panel").is_none());
+    view.simulate_keystrokes("enter");
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds("palette-overlay").is_none());
+    wait_for(&runtime, &mut view, "right-panel");
+
+    // Remove the selected Session: Enter runs the row highlighted in its place.
+    open_palette(&runtime, &mut view);
+    wait_for(&runtime, &mut view, "palette-title-1-Delta recent");
+    view.simulate_keystrokes("down");
+    view.run_until_parked_with_frame();
+    local
+        .session_archive(SessionArchiveParams {
+            session_id: ids[3].clone(),
+        })
+        .await
+        .unwrap();
+    local.emit_notification(DaemonNotification::ListsChanged);
+    wait_for(&runtime, &mut view, "palette-title-1-New session");
+    view.simulate_keystrokes("enter");
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds("palette-overlay").is_none());
+    shell.read_with(&view, |shell, _| {
+        assert_eq!(shell.workspace_shell.model.active(), Some(&Tab::NewSession));
+    });
+}
+
+#[gpui::test]
+async fn palette_selection_follows_row_when_a_session_needs_you(app: &mut TestAppContext) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let local = Arc::new(MockDaemonClient::new());
+    let remote = Arc::new(MockDaemonClient::new());
+    local.announce_list_changes();
+    remote.announce_list_changes();
+    let now = now_epoch_ms();
+    let ids = add_workspace_sessions(
+        &local,
+        "/work/reordered",
+        &[
+            ("Chosen recent", SessionStateKind::Idle, now - 1_000),
+            ("Moves to needs you", SessionStateKind::Idle, now - 2_000),
+        ],
+    )
+    .await
+    .unwrap();
+    let (shell, _remote, mut view) =
+        launch_two_daemons(app, runtime.clone(), local.clone(), remote)
+            .await
+            .unwrap();
+    open_palette(&runtime, &mut view);
+    wait_for(&runtime, &mut view, "palette-title-0-Chosen recent");
+    wait_for(&runtime, &mut view, "palette-title-1-Moves to needs you");
+
+    view.simulate_keystrokes("down");
+    view.simulate_keystrokes("up");
+    view.run_until_parked_with_frame();
+    local.set_session_state(&ids[1], SessionStateKind::NeedsYou);
+    local.emit_notification(DaemonNotification::ListsChanged);
+    wait_for(&runtime, &mut view, "palette-title-0-Moves to needs you");
+    wait_for(&runtime, &mut view, "palette-title-1-Chosen recent");
+    view.simulate_keystrokes("enter");
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds("palette-overlay").is_none());
+    shell.read_with(&view, |shell, _| {
+        assert_eq!(
+            shell.workspace_shell.model.active(),
+            Some(&Tab::Session(ids[0].clone()))
+        );
+    });
+}
+
+#[gpui::test]
+async fn palette_whitespace_shows_groups_and_first_letter_filters_as_before(
+    app: &mut TestAppContext,
+) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let local = Arc::new(MockDaemonClient::new());
+    let remote = Arc::new(MockDaemonClient::new());
+    let now = now_epoch_ms();
+    add_workspace_sessions(
+        &local,
+        "/work/alpha",
+        &[("Alpha session", SessionStateKind::Idle, now - 10_000)],
+    )
+    .await
+    .unwrap();
+    add_workspace_sessions(
+        &local,
+        "/work/beta",
+        &[("Beta session", SessionStateKind::Idle, now)],
+    )
+    .await
+    .unwrap();
+    let (_shell, _remote, mut view) = launch_two_daemons(app, runtime.clone(), local, remote)
+        .await
+        .unwrap();
+    open_palette(&runtime, &mut view);
+
+    view.simulate_input("   ");
+    view.run_until_parked_with_frame();
+    wait_for(&runtime, &mut view, "palette-group-recent");
+    wait_for(&runtime, &mut view, "palette-group-actions");
+    // Recent is newest first: Beta before Alpha.
+    wait_for(&runtime, &mut view, "palette-title-0-Beta session");
+    wait_for(&runtime, &mut view, "palette-title-1-Alpha session");
+    wait_for(&runtime, &mut view, "palette-title-2-New session");
+
+    for _ in 0..3 {
+        view.simulate_keystrokes("backspace");
+    }
+    view.simulate_input("session");
+    view.run_until_parked_with_frame();
+    wait_for(&runtime, &mut view, "palette-title-0-New session");
+    wait_for(&runtime, &mut view, "palette-meta-0-Action");
+    wait_for(&runtime, &mut view, "palette-title-1-Alpha session");
+    wait_for(&runtime, &mut view, "palette-meta-1-alpha");
+    wait_for(&runtime, &mut view, "palette-title-2-Beta session");
+    wait_for(&runtime, &mut view, "palette-meta-2-beta");
+    assert!(view.drawn_bounds("palette-item-3").is_none());
+    assert!(view.drawn_bounds("palette-group-needs-you").is_none());
+    assert!(view.drawn_bounds("palette-group-recent").is_none());
+    assert!(view.drawn_bounds("palette-group-actions").is_none());
+}
+
+#[gpui::test]
+async fn palette_arrow_keys_scroll_the_selected_row_into_view(app: &mut TestAppContext) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let local = Arc::new(MockDaemonClient::new());
+    let remote = Arc::new(MockDaemonClient::new());
+    let now = now_epoch_ms();
+    add_workspace_sessions(
+        &local,
+        "/work/tall",
+        &[
+            ("Tall 1", SessionStateKind::Idle, now),
+            ("Tall 2", SessionStateKind::Idle, now - 1_000),
+            ("Tall 3", SessionStateKind::Idle, now - 2_000),
+            ("Tall 4", SessionStateKind::Idle, now - 3_000),
+            ("Tall 5", SessionStateKind::Idle, now - 4_000),
+        ],
+    )
+    .await
+    .unwrap();
+    let (_shell, _remote, mut view) = launch_two_daemons(app, runtime.clone(), local, remote)
+        .await
+        .unwrap();
+    view.simulate_resize(gpui::size(gpui::px(800.0), gpui::px(360.0)));
+    view.run_until_parked_with_frame();
+    open_palette(&runtime, &mut view);
+
+    wait_for(&runtime, &mut view, "palette-title-11-Toggle panel");
+    for _ in 0..11 {
+        view.simulate_keystrokes("down");
+    }
+    view.run_until_parked_with_frame();
+    let row = wait_for(&runtime, &mut view, "palette-item-11");
+    let viewport = view.update(|window, _| window.viewport_size());
+    assert!(row.top() >= gpui::px(0.0), "{row:?}");
+    assert!(
+        row.bottom() <= viewport.height,
+        "{row:?} not in {viewport:?}"
+    );
+}
+
+#[gpui::test]
+async fn palette_switches_between_daemons_and_lists_both_models(app: &mut TestAppContext) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let local = Arc::new(MockDaemonClient::new());
+    let remote = Arc::new(MockDaemonClient::new());
+    let now = now_epoch_ms();
+    let local_ids = add_workspace_sessions(
+        &local,
+        "/work/local-switch",
+        &[("Local session", SessionStateKind::NeedsYou, now - 2_000)],
+    )
+    .await
+    .unwrap();
+    let remote_ids = add_workspace_sessions(
+        &remote,
+        "/work/remote-switch",
+        &[("Remote session", SessionStateKind::NeedsYou, now - 1_000)],
+    )
+    .await
+    .unwrap();
+    let (local_id, remote_id) = (local_ids[0].clone(), remote_ids[0].clone());
+    let (shell, remote_shell, mut view) = launch_two_daemons(app, runtime.clone(), local, remote)
+        .await
+        .unwrap();
+    let selected_row = |view: &mut VisualTestContext| {
+        shell.read_with(view, |shell, cx| {
+            crate::ui::shell::daemons::connections_of(shell, cx)
+                .unwrap()
+                .read(cx)
+                .selected()
+        })
+    };
+
+    open_palette(&runtime, &mut view);
+    wait_for(&runtime, &mut view, "palette-title-0-Remote session");
+    wait_for(&runtime, &mut view, "palette-title-1-Local session");
+    view.simulate_keystrokes("enter");
+    view.run_until_parked_with_frame();
+
+    shell.read_with(&view, |shell, _| {
+        assert!(shell.selected_remote.is_some());
+    });
+    remote_shell.read_with(&view, |remote, _| {
+        assert_eq!(remote.state.route, NavRoute::Workspace);
+        assert_eq!(
+            remote.workspace_shell.model.active(),
+            Some(&Tab::Session(remote_id.clone()))
+        );
+    });
+    assert_eq!(selected_row(&mut view), 1);
+
+    view.simulate_keystrokes(palette_shortcut());
+    wait_for(&runtime, &mut view, "palette-input");
+    wait_for(&runtime, &mut view, "palette-title-0-Remote session");
+    wait_for(&runtime, &mut view, "palette-title-1-Local session");
+
+    view.simulate_keystrokes("down");
+    view.simulate_keystrokes("enter");
+    view.run_until_parked_with_frame();
+    shell.read_with(&view, |shell, _| {
+        assert!(shell.selected_remote.is_none());
+        assert_eq!(shell.state.route, NavRoute::Workspace);
+        assert_eq!(
+            shell.workspace_shell.model.active(),
+            Some(&Tab::Session(local_id.clone()))
+        );
+    });
+    assert_eq!(selected_row(&mut view), 0);
 }

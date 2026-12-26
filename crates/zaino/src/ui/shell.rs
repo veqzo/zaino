@@ -655,10 +655,7 @@ impl ZainoShell {
         usage_table: &Entity<usage::UsageTable>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(model) = &self.workspace_shell.model.entity {
-            self.palette_view
-                .update(cx, |view, cx| view.attach(model, cx));
-        }
+        self.sync_palette_models(cx);
         let models = &self.view_models;
         if let Some(model) = &models.ticket_details.entity {
             self.ticket_details_view

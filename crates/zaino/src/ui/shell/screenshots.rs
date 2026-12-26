@@ -93,6 +93,10 @@ fn capture_client_views() -> anyhow::Result<()> {
         &remote_session.session.id,
         zaino_protocol::SessionStateKind::Running,
     );
+    remote_client.set_session_updated_at_ms(
+        &remote_session.session.id,
+        crate::model::progress::now_epoch_ms().saturating_sub(24 * 60 * 60 * 1000),
+    );
     let remote_session_id = remote_session.session.id.clone();
     let remote_init = runtime.block_on(remote_client.initialize())?;
     let remote_fonts = fonts.clone();

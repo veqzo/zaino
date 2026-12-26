@@ -682,6 +682,20 @@ impl MockDaemonClient {
         }
     }
 
+    /// Replaces a Session's last updated time.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_session_updated_at_ms(&self, id: &str, updated_at_ms: u64) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .expect("mock lock")
+            .iter_mut()
+            .find(|session| session.id == id)
+        {
+            session.updated_at_ms = updated_at_ms;
+        }
+    }
+
     /// Supplies persisted Session history without sending a live notification.
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn record_session_event(&self, event: zaino_protocol::SessionEventEnvelope) {

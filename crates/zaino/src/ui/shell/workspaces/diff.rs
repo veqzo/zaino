@@ -1210,12 +1210,8 @@ fn format_tokens(tokens: usize) -> String {
     formatted
 }
 
-fn panel_shortcut() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "⌘B"
-    } else {
-        "Ctrl+B"
-    }
+fn panel_shortcut() -> String {
+    crate::ui::sidebar::shortcut_label("B", cfg!(target_os = "macos"))
 }
 
 fn panel_message(message: String) -> Div {

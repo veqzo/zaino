@@ -104,6 +104,58 @@ fn default_ssh_probe(destination: String) -> SshProbeFuture {
 }
 
 impl SettingsPage {
+    /// Marks whether the enclosing `ZainoShell` renders daemon dialogs at the window layer.
+    pub(crate) fn set_shell_hosts_dialogs(&mut self, hosted: bool) {
+        self.shell_hosts_dialogs = hosted;
+    }
+
+    /// Returns the Local page that owns daemon dialog state, if this is a remote page.
+    pub(crate) fn dialog_owner(&self) -> Option<gpui::Entity<Self>> {
+        self.local.clone()
+    }
+
+    /// Returns whether an Add Daemon or Remove Daemon dialog is open on this page.
+    pub(crate) fn has_daemon_dialog(&self) -> bool {
+        self.add_daemon.is_some() || self.remove_confirm.is_some()
+    }
+
+    /// Closes any daemon dialog targeting `destination` so none stays open after removal.
+    pub(crate) fn clear_daemon_dialogs_for(&mut self, destination: &str, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if self
+            .remove_confirm
+            .as_ref()
+            .is_some_and(|confirm| confirm.destination == destination)
+        {
+            self.remove_confirm = None;
+            changed = true;
+        }
+        if let Some(state) = &mut self.add_daemon {
+            state.cancel_probe();
+            self.add_daemon = None;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Renders open Add Daemon / Remove Daemon dialogs owned by this page.
+    pub(crate) fn render_daemon_dialogs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Dialog> {
+        let mut dialogs = Vec::new();
+        if let Some(dialog) = self.render_add_daemon_dialog(window, cx) {
+            dialogs.push(dialog);
+        }
+        if let Some(dialog) = self.render_remove_daemon_dialog(window, cx) {
+            dialogs.push(dialog);
+        }
+        dialogs
+    }
+
     /// Replaces the SSH probe function (used by tests to avoid real SSH connections).
     #[cfg(test)]
     pub(crate) fn set_ssh_probe_for_test(&mut self, probe: SshProbeFn) {
@@ -133,6 +185,23 @@ impl SettingsPage {
         };
         self.remove_confirm = None;
         self.add_daemon = Some(state);
+        cx.notify();
+    }
+
+    /// Test helper to read current per-device Client settings.
+    #[cfg(test)]
+    pub(crate) fn model_client_settings_for_test(&self) -> crate::model::ClientSettings {
+        self.model.client_settings().clone()
+    }
+
+    /// Test helper to replace current per-device Client settings.
+    #[cfg(test)]
+    pub(crate) fn set_client_settings_for_test(
+        &mut self,
+        settings: crate::model::ClientSettings,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.set_client_settings(settings);
         cx.notify();
     }
 

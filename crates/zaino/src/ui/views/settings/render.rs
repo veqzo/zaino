@@ -133,8 +133,10 @@ impl Render for SettingsPage {
             .flex()
             .justify_center()
             .child(page)
-            .children(self.render_add_daemon_dialog(window, cx))
-            .children(self.render_remove_daemon_dialog(window, cx))
+            .when(!self.shell_hosts_dialogs, |div| {
+                div.children(self.render_add_daemon_dialog(window, cx))
+                    .children(self.render_remove_daemon_dialog(window, cx))
+            })
     }
 }
 

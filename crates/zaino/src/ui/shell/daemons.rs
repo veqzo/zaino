@@ -80,6 +80,26 @@ impl ZainoShell {
         )
     }
 
+    fn spawn_remote_shell(&self, entry: &RemoteDaemon, cx: &mut Context<Self>) -> Entity<Self> {
+        let daemon = DaemonId(Some(entry.destination.clone()));
+        let rt = self.tokio_rt.clone();
+        let fonts = self.fonts.clone();
+        let local_settings = self.settings_page.clone();
+        cx.new(|cx| {
+            let settings = crate::model::client_settings_path().ok();
+            let tabs = settings
+                .as_ref()
+                .map(|path| path.with_file_name(daemon.tabs_file()));
+            let page = cx.new(|cx| SettingsPage::for_remote(&local_settings, daemon.clone(), cx));
+            let mut peer = Self::build(rt, fonts, page, cx);
+            peer.daemon = daemon;
+            peer.workspace_shell.path = tabs;
+            peer.state.navigate(NavRoute::Workspace);
+            peer.start_daemon_connection(super::Launch::Fresh, cx);
+            peer
+        })
+    }
+
     pub(super) fn start_remotes(&mut self, entries: &[RemoteDaemon], cx: &mut Context<Self>) {
         let mut seen = std::collections::BTreeSet::new();
         let mut remotes = Vec::new();
@@ -87,26 +107,57 @@ impl ZainoShell {
             if !seen.insert(&entry.destination) {
                 continue;
             }
-            let daemon = DaemonId(Some(entry.destination.clone()));
-            let rt = self.tokio_rt.clone();
-            let fonts = self.fonts.clone();
-            let peer = cx.new(|cx| {
-                let settings = crate::model::client_settings_path().ok();
-                let tabs = settings
-                    .as_ref()
-                    .map(|path| path.with_file_name(daemon.tabs_file()));
-                let page =
-                    cx.new(|cx| SettingsPage::for_remote(&self.settings_page, daemon.clone(), cx));
-                let mut peer = Self::build(rt, fonts, page, cx);
-                peer.daemon = daemon;
-                peer.workspace_shell.path = tabs;
-                peer.state.navigate(NavRoute::Workspace);
-                peer.start_daemon_connection(super::Launch::Fresh, cx);
-                peer
-            });
+            let peer = self.spawn_remote_shell(entry, cx);
             remotes.push((entry.label.clone(), peer));
         }
         self.set_remotes(remotes, cx);
+    }
+
+    pub(super) fn add_remote(&mut self, entry: &RemoteDaemon, cx: &mut Context<Self>) {
+        if self.quitting || self.daemon.0.is_some() {
+            return;
+        }
+        let exists = self
+            .remotes
+            .iter()
+            .any(|peer| peer.read(cx).daemon.0.as_deref() == Some(entry.destination.as_str()));
+        if exists {
+            return;
+        }
+        let peer = self.spawn_remote_shell(entry, cx);
+        let label = entry.label.clone();
+        peer.update(cx, |peer, _| {
+            peer.daemon_label = Some(label);
+        });
+        self.remotes.push(peer);
+        self.rebuild_connections(cx);
+    }
+
+    pub(super) fn remove_remote(&mut self, destination: &str, cx: &mut Context<Self>) {
+        if self.daemon.0.is_some() {
+            return;
+        }
+        let Some(pos) = self
+            .remotes
+            .iter()
+            .position(|peer| peer.read(cx).daemon.0.as_deref() == Some(destination))
+        else {
+            return;
+        };
+        let removed = self.remotes.remove(pos);
+        removed.update(cx, |peer, cx| {
+            peer.quitting = true;
+            peer.connecting = None;
+            peer.workspace_shell.watch = None;
+            peer.reset_session_streams();
+            if let Some(ssh) = peer.ssh.take() {
+                peer.tokio_rt.spawn(async move {
+                    ssh.stop().await;
+                });
+            }
+            peer.set_client(None, cx);
+        });
+        self.rebuild_connections(cx);
     }
 
     pub(super) fn set_remotes(
@@ -114,22 +165,81 @@ impl ZainoShell {
         remotes: Vec<(String, Entity<Self>)>,
         cx: &mut Context<Self>,
     ) {
+        for (label, peer) in remotes {
+            peer.update(cx, |peer, _| {
+                peer.daemon_label = Some(label);
+            });
+            self.remotes.push(peer);
+        }
+        self.rebuild_connections(cx);
+    }
+
+    fn rebuild_connections(&mut self, cx: &mut Context<Self>) {
+        let old_connections = connections_of(self, cx);
+        let self_id = cx.entity_id();
+        let self_daemon = &self.daemon;
+        let read_daemon = |weak: &WeakEntity<Self>, cx: &gpui::App| {
+            if weak.entity_id() == self_id {
+                Some(self_daemon.clone())
+            } else {
+                weak.upgrade().map(|shell| shell.read(cx).daemon.clone())
+            }
+        };
+        let selected_daemon = old_connections.as_ref().and_then(|conn| {
+            let conn = conn.read(cx);
+            let old_idx = conn.selected();
+            conn.rows
+                .get(old_idx)
+                .and_then(|(_, weak)| read_daemon(weak, cx))
+        });
+        let old_daemon_by_index: Vec<DaemonId> =
+            old_connections.as_ref().map_or_else(Vec::new, |conn| {
+                conn.read(cx)
+                    .rows
+                    .iter()
+                    .filter_map(|(_, weak)| read_daemon(weak, cx))
+                    .collect()
+            });
+
         let mut rows = vec![("Local".into(), cx.weak_entity())];
         let mut pages = vec![self.settings_page.clone()];
         let mut sources = vec![self.connection.entity.clone()];
-        let daemon_count = remotes.len() + 1;
+        let mut new_daemons = vec![self.daemon.clone()];
+        let daemon_count = self.remotes.len() + 1;
         self.daemon_count = daemon_count;
-        for (label, peer) in remotes {
+        for peer in &self.remotes {
+            let (label, page, source, daemon) = {
+                let p = peer.read(cx);
+                let label = p
+                    .daemon_label
+                    .clone()
+                    .or_else(|| p.daemon.0.clone())
+                    .unwrap_or_else(|| "Remote".into());
+                (
+                    label,
+                    p.settings_page.clone(),
+                    p.connection.entity.clone(),
+                    p.daemon.clone(),
+                )
+            };
             peer.update(cx, |peer, cx| {
                 peer.daemon_count = daemon_count;
-                peer.daemon_label = Some(label.clone());
                 peer.publish_models(cx);
             });
             rows.push((label, peer.downgrade()));
-            pages.push(peer.read(cx).settings_page.clone());
-            sources.push(peer.read(cx).connection.entity.clone());
-            self.remotes.push(peer);
+            pages.push(page);
+            sources.push(source);
+            new_daemons.push(daemon);
         }
+
+        let selected = selected_daemon
+            .as_ref()
+            .and_then(|id| new_daemons.iter().position(|d| d == id))
+            .unwrap_or(0);
+        self.selected_remote = (selected > 0)
+            .then(|| self.remotes.get(selected - 1).cloned())
+            .flatten();
+
         let connections = cx.new(|cx| {
             for source in sources.iter().flatten() {
                 cx.observe(source, |_, _, cx| cx.notify()).detach();
@@ -137,11 +247,20 @@ impl ZainoShell {
             Connections {
                 rows,
                 sources,
-                selected: 0,
+                selected,
             }
         });
         for page in &pages {
             page.update(cx, |page, cx| {
+                if let crate::ui::views::settings::Section::Daemon(old_idx) = page.section {
+                    let mapped = old_daemon_by_index
+                        .get(old_idx)
+                        .and_then(|id| new_daemons.iter().position(|d| d == id));
+                    page.section = match mapped {
+                        Some(new_idx) => crate::ui::views::settings::Section::Daemon(new_idx),
+                        None => crate::ui::views::settings::Section::Daemons,
+                    };
+                }
                 page.set_connections(connections.clone(), &pages, cx);
             });
         }
@@ -228,8 +347,7 @@ impl Connections {
             })
             .collect()
     }
-    #[cfg(test)]
-    pub(super) fn selected(&self) -> usize {
+    pub(crate) fn selected(&self) -> usize {
         self.selected
     }
 
@@ -790,5 +908,139 @@ mod tests {
             }
             assert!(Instant::now() < deadline);
         }
+    }
+
+    #[gpui::test]
+    async fn remove_remote_daemon_keeps_remaining_indices_aligned(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        let local = Arc::new(MockDaemonClient::new());
+        let first_client = Arc::new(MockDaemonClient::new());
+        let second_client = Arc::new(MockDaemonClient::new());
+        let init = local.initialize().await.unwrap();
+        let init1 = first_client.initialize().await.unwrap();
+        let init2 = second_client.initialize().await.unwrap();
+        let (root, mut view) = app.add_window_view(|_, cx| {
+            let mut shell = ZainoShell::new_with_client(rt.clone(), fonts.clone(), local, init, cx);
+            let p1 = cx.new(|cx| {
+                let mut p =
+                    ZainoShell::new_with_client(rt.clone(), fonts.clone(), first_client, init1, cx);
+                p.daemon = DaemonId(Some("me@first".into()));
+                p
+            });
+            let p2 = cx.new(|cx| {
+                let mut p =
+                    ZainoShell::new_with_client(rt.clone(), fonts, second_client, init2, cx);
+                p.daemon = DaemonId(Some("me@second".into()));
+                p
+            });
+            shell.set_remotes(vec![("First".into(), p1), ("Second".into(), p2)], cx);
+            shell.state.navigate(NavRoute::Settings);
+            shell
+        });
+        let view = &mut view;
+        let click = |view: &mut gpui::VisualTestContext, id: &'static str| {
+            let bounds = view.drawn_bounds(id).unwrap();
+            view.simulate_click(bounds.center(), Modifiers::default());
+            view.run_until_parked_with_frame();
+        };
+        click(view, "Daemons");
+        // Local is selected (index 0): no Use button on 0, Use buttons on 1 and 2.
+        assert!(view.drawn_bounds("daemon-select-0").is_none());
+        assert!(view.drawn_bounds("daemon-select-1").is_some());
+        assert!(view.drawn_bounds("daemon-select-2").is_some());
+
+        // Select Second (index 2) and open its Daemon page.
+        let conn = root.read_with(view, |shell, cx| connections_of(shell, cx).unwrap());
+        conn.update(view, |conn, cx| conn.select(2, cx));
+        root.update(view, |shell, cx| {
+            shell.settings_page.update(cx, |page, cx| {
+                page.section = crate::ui::views::settings::Section::Daemon(2);
+                cx.notify();
+            });
+        });
+        view.run_until_parked_with_frame();
+
+        // Remove First (index 1). Second must shift from 2 to 1 and stay selected & open.
+        root.update(view, |shell, cx| shell.remove_remote("me@first", cx));
+        view.run_until_parked_with_frame();
+        root.read_with(view, |shell, cx| {
+            let conn = connections_of(shell, cx).unwrap();
+            assert_eq!(conn.read(cx).selected(), 1);
+            assert_eq!(conn.read(cx).name(1), "Second");
+            assert_eq!(
+                shell.settings_page.read(cx).section,
+                crate::ui::views::settings::Section::Daemon(1)
+            );
+            assert_eq!(
+                shell
+                    .selected_remote
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .daemon
+                    .0
+                    .as_deref(),
+                Some("me@second")
+            );
+        });
+
+        // Remove Second (now selected at index 1). Selection falls back to Local and section to Daemons.
+        root.update(view, |shell, cx| shell.remove_remote("me@second", cx));
+        view.run_until_parked_with_frame();
+        root.read_with(view, |shell, cx| {
+            let conn = connections_of(shell, cx).unwrap();
+            assert_eq!(conn.read(cx).selected(), 0);
+            assert!(shell.selected_remote.is_none());
+            assert_eq!(
+                shell.settings_page.read(cx).section,
+                crate::ui::views::settings::Section::Daemons
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn daemon_page_shows_remove_only_for_remote(app: &mut TestAppContext) {
+        let (_rt, _root, mut view) = settings_window(app).await;
+        let view = &mut view;
+        let click = |view: &mut gpui::VisualTestContext, id: &'static str| {
+            let bounds = view.drawn_bounds(id).unwrap();
+            view.simulate_click(bounds.center(), Modifiers::default());
+            view.run_until_parked_with_frame();
+        };
+        click(view, "Daemons");
+        click(view, "settings-daemon-0");
+        assert!(view.drawn_bounds("settings-remove-daemon").is_none());
+        click(view, "settings-back");
+        click(view, "settings-daemon-1");
+        assert!(view.drawn_bounds("settings-remove-daemon").is_some());
+    }
+
+    #[gpui::test]
+    async fn leave_dialog_uses_escape_to_stay(app: &mut TestAppContext) {
+        let (_rt, root, mut view) = settings_window(app).await;
+        let view = &mut view;
+        root.update(view, |shell, cx| {
+            shell.settings_page.update(cx, |page, cx| {
+                page.toggle_reduce_motion(cx);
+            });
+            shell.ask_leave(|_| {}, cx);
+        });
+        view.run_until_parked_with_frame();
+        assert!(view.drawn_bounds("settings-leave-dialog").is_some());
+        view.simulate_keystrokes("escape");
+        view.run_until_parked_with_frame();
+        assert!(view.drawn_bounds("settings-leave-dialog").is_none());
+        root.read_with(view, |shell, _| {
+            assert_eq!(shell.state.route, NavRoute::Settings);
+        });
     }
 }

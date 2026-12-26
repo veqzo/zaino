@@ -22,6 +22,7 @@ use crate::model::{
 use crate::theme::{colors, layout};
 use zaino_protocol::escape_terminal_text;
 
+mod add_daemon;
 mod approvals;
 mod client_settings;
 use client_settings::General;
@@ -32,6 +33,8 @@ mod rtk;
 mod scripts;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_add_daemon;
 mod workspaces;
 
 use approvals::ApprovalRefresh;
@@ -54,6 +57,10 @@ pub(crate) struct HoldDeleteRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SettingsEvent {
     Destinations(Vec<crate::model::settings::RemoteDaemon>),
+    /// A new remote Daemon was added by the user; spawn and connect it immediately.
+    DaemonAdded(crate::model::settings::RemoteDaemon),
+    /// A remote Daemon was removed by the user; disconnect and drop it without touching the remote Machine.
+    DaemonRemoved(String),
     /// The Daemon accepted `daemon.restart`; reconnect when the transport closes.
     RestartAccepted,
     /// A short result toast.
@@ -168,6 +175,9 @@ pub(crate) struct SettingsPage {
     rtk: RtkView,
     rtk_status: Option<tokio::task::AbortHandle>,
     save_queue: ClientSaveQueue,
+    add_daemon: Option<add_daemon::AddDaemonState>,
+    remove_confirm: Option<add_daemon::RemoveDaemonConfirm>,
+    ssh_probe: Option<add_daemon::SshProbeFn>,
 }
 
 impl Drop for SettingsPage {
@@ -278,6 +288,9 @@ impl SettingsPage {
             scripts: None,
             rtk_status: None,
             save_queue: ClientSaveQueue::default(),
+            add_daemon: None,
+            remove_confirm: None,
+            ssh_probe: None,
         }
     }
 
@@ -358,7 +371,7 @@ fn daemon_error_message(error: &DaemonClientError) -> String {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Section {
     General,
     Daemons,

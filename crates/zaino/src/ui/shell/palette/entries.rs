@@ -17,6 +17,7 @@ pub(super) enum PaletteAction {
     SkillPackages,
     Lineups,
     Settings,
+    AddDaemon,
     TogglePanel,
     OpenSession { id: String, daemon: Option<String> },
 }
@@ -139,6 +140,7 @@ impl PaletteView {
                 PaletteAction::TogglePanel,
                 Some(shortcut("B")),
             ),
+            action("Add Daemon", PaletteAction::AddDaemon, None),
         ]
     }
 

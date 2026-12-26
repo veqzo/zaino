@@ -267,6 +267,13 @@ impl ZainoShell {
             }
             PaletteAction::Lineups => self.activate_sidebar(SidebarItem::Lineups, window, cx),
             PaletteAction::Settings => self.activate_sidebar(SidebarItem::Settings, window, cx),
+            PaletteAction::AddDaemon => {
+                self.activate_sidebar(SidebarItem::Settings, window, cx);
+                self.settings_page.update(cx, |page, cx| {
+                    page.section = crate::ui::views::settings::Section::Daemons;
+                    page.open_add_daemon_dialog(window, cx);
+                });
+            }
             PaletteAction::TogglePanel => self.toggle_panel(cx),
             PaletteAction::OpenSession { id, daemon } => {
                 self.open_palette_session(&id, daemon.as_deref(), window, cx);

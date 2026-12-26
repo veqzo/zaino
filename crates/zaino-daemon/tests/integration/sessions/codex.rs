@@ -122,6 +122,78 @@ fn rerun_with_codex_api_keys(test: &str) -> anyhow::Result<bool> {
 }
 
 #[tokio::test]
+async fn codex_resume_reports_new_role_policy() -> anyhow::Result<()> {
+    let test = SessionTestHarness::start().await?;
+    let home = test.tmp.path().to_path_buf();
+    let store = home.join(".zaino");
+    let role = store.join("roles/reviewer.toml");
+    write_file(&role, "name = 'Reviewer'\n")?;
+    configure_fake_program(&home, "codex-acp", &[])?;
+    let test = test.restart().await?;
+    let repo = home.join("repo");
+    init_git_repo(&repo)?;
+    let mut ws = test.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo})),
+    )
+    .await?;
+
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({
+            "workspace_id": added["result"]["workspace"]["id"], "harness":"codex","role":"reviewer"
+        })),
+    )
+    .await?;
+    let session = &created["result"]["session"];
+    let session_id = session["id"].as_str().context("session id")?;
+    assert!(session.get("policy_rules_unenforced").is_none());
+    write_file(
+        &store.join("policies/review.toml"),
+        "mode = 'accept_edits'\ndeny = ['shell:rm -rf']\n",
+    )?;
+    write_file(&role, "name = 'Reviewer'\npolicy = 'review'\n")?;
+    drop(ws);
+
+    let test = test.restart().await?;
+    let mut ws = test.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let prompted = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({
+            "session_id": session_id,
+            "text": "after restart",
+        })),
+    )
+    .await?;
+    assert!(
+        prompted["error"].is_null(),
+        "resume prompt failed: {prompted}"
+    );
+
+    let got = send_rpc(
+        &mut ws,
+        3,
+        zaino_protocol::METHOD_SESSION_GET,
+        Some(json!({"session_id":session_id})),
+    )
+    .await?;
+    assert_eq!(
+        got["result"]["session"]["policy_rules_unenforced"], true,
+        "{got}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn codex_unapproved_role_mcp_refuses_start_records_pending_and_runs_after_approval()
 -> anyhow::Result<()> {
     let test = SessionTestHarness::start().await?;

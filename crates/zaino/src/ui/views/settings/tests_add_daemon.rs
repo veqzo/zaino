@@ -14,12 +14,21 @@ use crate::ui::test_frames::DrawnBounds as _;
 
 fn rt() -> Arc<tokio::runtime::Runtime> {
     Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap(),
     )
+}
+
+/// Runs the spawned probe tasks on this thread, as the GPUI test scheduler requires.
+fn run_probe(rt: &tokio::runtime::Runtime, view: &mut gpui::VisualTestContext) {
+    rt.block_on(async {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    });
+    view.run_until_parked_with_frame();
 }
 
 fn sample_init(version: &str, machine: Option<&str>) -> InitializeResult {
@@ -38,7 +47,7 @@ fn sample_init(version: &str, machine: Option<&str>) -> InitializeResult {
 fn add_daemon_fills_name_from_host_until_edited(app: &mut TestAppContext) {
     let rt = rt();
     let (page, mut view) = app.add_window_view(|_, cx| {
-        let mut page = SettingsPage::in_memory(rt, cx);
+        let mut page = SettingsPage::in_memory(rt.clone(), cx);
         page.section = Section::Daemons;
         page
     });
@@ -68,7 +77,7 @@ fn add_daemon_refuses_bad_destination_without_probing(app: &mut TestAppContext) 
         Box::pin(async { Ok(sample_init("0.1.0", Some("host"))) })
     });
     let (page, mut view) = app.add_window_view(|_, cx| {
-        let mut page = SettingsPage::in_memory(rt, cx);
+        let mut page = SettingsPage::in_memory(rt.clone(), cx);
         page.section = Section::Daemons;
         page.set_ssh_probe_for_test(probe);
         page
@@ -105,7 +114,7 @@ fn add_daemon_shows_already_added_error_without_probing(app: &mut TestAppContext
         Box::pin(async { Ok(sample_init("0.1.0", Some("vps"))) })
     });
     let (page, mut view) = app.add_window_view(|_, cx| {
-        let mut page = SettingsPage::in_memory(rt, cx);
+        let mut page = SettingsPage::in_memory(rt.clone(), cx);
         page.section = Section::Daemons;
         let mut settings = page.model.client_settings().clone();
         settings.daemons.push(RemoteDaemon {
@@ -154,7 +163,7 @@ fn add_daemon_probe_success_and_error_states(app: &mut TestAppContext) {
         })
     });
     let (page, mut view) = app.add_window_view(|_, cx| {
-        let mut page = SettingsPage::in_memory(rt, cx);
+        let mut page = SettingsPage::in_memory(rt.clone(), cx);
         page.section = Section::Daemons;
         page.set_ssh_probe_for_test(probe);
         page
@@ -170,6 +179,7 @@ fn add_daemon_probe_success_and_error_states(app: &mut TestAppContext) {
     view.background_executor()
         .advance_clock(Duration::from_millis(400));
     view.run_until_parked_with_frame();
+    run_probe(&rt, &mut view);
     page.read_with(&view, |page, _| {
         let state = page.add_daemon.as_ref().unwrap();
         assert!(matches!(&state.status, ProbeStatus::Error(msg) if msg.contains("Install")));
@@ -182,6 +192,7 @@ fn add_daemon_probe_success_and_error_states(app: &mut TestAppContext) {
     view.background_executor()
         .advance_clock(Duration::from_millis(400));
     view.run_until_parked_with_frame();
+    run_probe(&rt, &mut view);
     page.read_with(&view, |page, _| {
         let state = page.add_daemon.as_ref().unwrap();
         assert_eq!(
@@ -211,7 +222,7 @@ fn add_daemon_cancel_stops_running_probe(app: &mut TestAppContext) {
         })
     });
     let (page, mut view) = app.add_window_view(|_, cx| {
-        let mut page = SettingsPage::in_memory(rt, cx);
+        let mut page = SettingsPage::in_memory(rt.clone(), cx);
         page.section = Section::Daemons;
         page.set_ssh_probe_for_test(probe);
         page
@@ -227,10 +238,13 @@ fn add_daemon_cancel_stops_running_probe(app: &mut TestAppContext) {
     view.background_executor()
         .advance_clock(Duration::from_millis(400));
     view.run_until_parked_with_frame();
+    run_probe(&rt, &mut view);
 
+    assert!(!dropped.load(Ordering::SeqCst), "the probe must be running");
     let cancel = view.drawn_bounds("add-daemon-cancel").unwrap();
     view.simulate_click(cancel.center(), Modifiers::default());
     view.run_until_parked_with_frame();
+    run_probe(&rt, &mut view);
 
     page.read_with(&view, |page, _| assert!(!page.add_daemon_open()));
     assert!(

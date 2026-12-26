@@ -21,11 +21,22 @@ const ROOT_STORE_NAME: &str = "codex.md";
 const CONFIG_FILE_NAME: &str = "config.toml";
 const RULES_FILE_NAME: &str = "zaino.rules";
 
-/// Resolves the Codex native configuration root (`CODEX_HOME` when non-empty, else `~/.codex`).
+/// Resolves the Codex native configuration root.
+///
+/// Honors `CODEX_HOME` when non-empty and `home_dir` matches the process home
+/// directory; otherwise uses `<home_dir>/.codex` so isolated homes and tests
+/// never leak into a real `~/.codex`.
 pub(crate) fn root_dir(home_dir: &Path) -> PathBuf {
-    std::env::var_os("CODEX_HOME")
+    let process_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|value| !value.is_empty())
-        .map_or_else(|| home_dir.join(".codex"), PathBuf::from)
+        .map(PathBuf::from);
+    if process_home.as_deref() == Some(home_dir)
+        && let Some(override_dir) = std::env::var_os("CODEX_HOME").filter(|value| !value.is_empty())
+    {
+        return PathBuf::from(override_dir);
+    }
+    home_dir.join(".codex")
 }
 
 fn config_path(home_dir: &Path) -> PathBuf {

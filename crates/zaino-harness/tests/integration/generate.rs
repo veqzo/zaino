@@ -642,7 +642,7 @@ fn native_skill_collisions_follow_adapter_support() -> Result<(), Box<dyn std::e
         }
         let loaded = zaino_config::load_markdown_store(&root);
         match harness {
-            Harness::Claude => assert!(matches!(
+            Harness::Claude | Harness::Codex => assert!(matches!(
                 loaded,
                 Err(zaino_config::StoreLoadError::NativePathCollision { .. })
             )),

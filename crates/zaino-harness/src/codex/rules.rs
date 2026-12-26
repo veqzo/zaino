@@ -239,15 +239,32 @@ pub(super) fn translate_policy_rule(rule: &str) -> Result<Vec<String>, &'static 
     if cmd.is_empty() {
         return Err("empty command prefix");
     }
-    if cmd
-        .chars()
-        .any(|c| matches!(c, '*' | '?' | '[' | ']' | '|' | '&' | ';' | '>' | '<' | '$'))
-    {
-        return Err("wildcards, globs, and shell operators cannot be represented as a prefix rule");
+    if cmd.chars().any(|c| {
+        matches!(
+            c,
+            '*' | '?' | '[' | ']' | '|' | '&' | ';' | '>' | '<' | '$' | '\n' | '\r'
+        )
+    }) {
+        return Err(
+            "wildcards, globs, newlines, and shell operators cannot be represented as a prefix rule",
+        );
     }
     let tokens: Vec<String> = cmd.split_whitespace().map(str::to_owned).collect();
     if tokens.is_empty() {
         return Err("empty command prefix");
     }
     Ok(tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_starlark_string;
+
+    #[test]
+    fn starlark_escaping_handles_quotes_backslashes_newlines_and_triple_quotes() {
+        let escaped = escape_starlark_string("a\\b\"c\nd\r\te\"\"\"f");
+        assert_eq!(escaped, r#""a\\b\"c\nd\r\te\"\"\"f""#);
+        assert!(!escaped.contains("\"\"\""));
+        assert!(!escaped.contains('\n'));
+    }
 }

@@ -197,6 +197,9 @@ pub(crate) fn render_ticket_details<V: 'static>(
                 .id("ticket-details-refresh")
                 .track_focus(first)
                 .debug_selector(|| "ticket-details-refresh".into())
+                .flex()
+                .items_center()
+                .justify_center()
                 .h(crate::theme::unit(28.0))
                 .px(crate::theme::unit(10.0))
                 .rounded(crate::theme::unit(layout::BUTTON_RADIUS))
@@ -210,13 +213,20 @@ pub(crate) fn render_ticket_details<V: 'static>(
                 .on_click(cx.listener(move |this, _, window, cx| {
                     on_refresh(this, window, cx);
                 }))
-                .child("Refresh"),
+                .child(
+                    div()
+                        .debug_selector(|| "ticket-details-refresh-label".into())
+                        .child("Refresh"),
+                ),
         );
     if let Some(open_url) = view.ticket_url.clone() {
         actions = actions.child(
             div()
                 .id("ticket-details-open-github")
                 .debug_selector(|| "ticket-details-open-github".into())
+                .flex()
+                .items_center()
+                .justify_center()
                 .h(crate::theme::unit(28.0))
                 .px(crate::theme::unit(10.0))
                 .rounded(crate::theme::unit(layout::BUTTON_RADIUS))
@@ -230,7 +240,11 @@ pub(crate) fn render_ticket_details<V: 'static>(
                 .on_click(cx.listener(move |_this, _, _, cx| {
                     cx.open_url(&open_url);
                 }))
-                .child("Open on GitHub"),
+                .child(
+                    div()
+                        .debug_selector(|| "ticket-details-open-github-label".into())
+                        .child("Open on GitHub"),
+                ),
         );
     }
     let mut pins = div().flex().gap(crate::theme::unit(8.0));
@@ -247,6 +261,9 @@ pub(crate) fn render_ticket_details<V: 'static>(
             div()
                 .id(id)
                 .debug_selector(move || id.into())
+                .flex()
+                .items_center()
+                .justify_center()
                 .h(crate::theme::unit(28.0))
                 .px(crate::theme::unit(10.0))
                 .rounded(crate::theme::unit(layout::BUTTON_RADIUS))
@@ -260,7 +277,11 @@ pub(crate) fn render_ticket_details<V: 'static>(
                 .on_click(
                     cx.listener(move |this, _, window, cx| callback(this, remove, window, cx)),
                 )
-                .child(label),
+                .child(
+                    div()
+                        .debug_selector(move || format!("{id}-label"))
+                        .child(label),
+                ),
         );
     }
     card.child(actions).child(pins)

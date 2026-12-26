@@ -2,7 +2,7 @@ use super::*;
 use crate::daemon_client::DaemonNotification;
 use crate::model::progress::now_epoch_ms;
 use crate::ui::test_frames::DrawnBounds as _;
-use gpui::{Entity, Modifiers, MouseButton, VisualTestContext};
+use gpui::{Entity, Modifiers, MouseButton, TestBackgroundExecutorExt as _, VisualTestContext};
 use zaino_protocol::{
     HarnessKind, SessionArchiveParams, SessionCreateParams, SessionStateKind, WorkspaceAddParams,
 };
@@ -27,6 +27,72 @@ fn palette_shortcut() -> &'static str {
     } else {
         "ctrl-k"
     }
+}
+
+#[gpui::test]
+async fn palette_focus_ring_follows_the_card_corners(app: &mut TestAppContext) {
+    let (runtime, _client, _shell, mut view, _s1, _s2) = two_workspace_fixture(app).await.unwrap();
+    let view = &mut view;
+    open_palette(&runtime, view);
+    wait_for(&runtime, view, "palette-input");
+    view.background_executor()
+        .advance_clock(Duration::from_millis(220));
+    view.update(|window, _| crate::ui::full_redraw(window));
+    view.run_until_parked_with_frame();
+    let input = wait_for(&runtime, view, "palette-input");
+    let card = wait_for(&runtime, view, "palette-card");
+    let scale = view.update(|window, _| window.scale_factor());
+    let input_scaled = input.scale(scale);
+    let card_scaled = card.scale(scale);
+    let near = |left: f32, right: f32| (left - right).abs() <= 0.6;
+    let quads = view.update(|window, _| window.painted_quads());
+    let card_quad = quads
+        .iter()
+        .filter(|quad| {
+            quad.background == gpui::Background::from(crate::theme::colors::BG_RAISED.to_hsla())
+                && near(quad.bounds.left().as_f32(), card_scaled.left().as_f32())
+                && near(quad.bounds.right().as_f32(), card_scaled.right().as_f32())
+                && near(quad.bounds.top().as_f32(), card_scaled.top().as_f32())
+                && near(quad.bounds.bottom().as_f32(), card_scaled.bottom().as_f32())
+        })
+        .max_by(|left, right| {
+            left.corner_radii
+                .top_left
+                .as_f32()
+                .total_cmp(&right.corner_radii.top_left.as_f32())
+        })
+        .expect("palette card quad");
+    let ring = quads
+        .iter()
+        .find(|quad| {
+            quad.border_color == crate::theme::colors::ACCENT.to_hsla()
+                && near(quad.bounds.left().as_f32(), input_scaled.left().as_f32())
+                && near(quad.bounds.right().as_f32(), input_scaled.right().as_f32())
+                && near(quad.bounds.top().as_f32(), input_scaled.top().as_f32())
+                && near(
+                    quad.bounds.bottom().as_f32(),
+                    input_scaled.bottom().as_f32(),
+                )
+        })
+        .expect("palette input focus ring");
+    assert!(
+        near(
+            ring.corner_radii.top_left.as_f32(),
+            card_quad.corner_radii.top_left.as_f32()
+        ),
+        "focus ring top left corner is square: ring {:?}, card {:?}",
+        ring.corner_radii,
+        card_quad.corner_radii
+    );
+    assert!(
+        near(
+            ring.corner_radii.top_right.as_f32(),
+            card_quad.corner_radii.top_right.as_f32()
+        ),
+        "focus ring top right corner is square: ring {:?}, card {:?}",
+        ring.corner_radii,
+        card_quad.corner_radii
+    );
 }
 
 async fn two_workspace_fixture(

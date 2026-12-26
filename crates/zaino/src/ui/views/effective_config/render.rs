@@ -143,11 +143,14 @@ impl EffectiveConfigView {
         for harness in HarnessKind::ALL {
             let look = harness_look(harness);
             let active = selected == harness;
+            let cell_selector = format!("effective-harness-{}", harness.as_str());
+            let name_selector = format!("effective-harness-name-{}", harness.as_str());
             let mut cell = div()
                 .id(SharedString::from(format!(
                     "effective-harness-{}",
                     harness.as_str()
                 )))
+                .debug_selector(move || cell_selector.clone())
                 .w(unit(look.segment_width))
                 .h(unit(SEGMENT_HEIGHT))
                 .flex_shrink_0()
@@ -168,8 +171,12 @@ impl EffectiveConfigView {
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.select_harness(harness, cx);
                 }))
-                .child(icon(look.icon, look.color).size(unit(14.0)))
-                .child(harness.display_name());
+                .child(icon(look.icon, look.icon_color).size(unit(14.0)))
+                .child(
+                    div()
+                        .debug_selector(move || name_selector.clone())
+                        .child(harness.display_name()),
+                );
             if !active {
                 cell = cell.hover(|style| style.bg(colors::BG_HOVER.to_hsla()));
             }

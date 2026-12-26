@@ -38,6 +38,7 @@ async fn new_session_fixture(app: &mut TestAppContext) -> anyhow::Result<Fixture
     Ok(fixture)
 }
 
+mod audit;
 mod feedback;
 mod selection;
 mod window_keys;

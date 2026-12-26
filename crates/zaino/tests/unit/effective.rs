@@ -268,6 +268,17 @@ fn unknown_tokens_show_a_hint_and_count_as_zero() {
     assert_eq!(token_label(&row), "≈?");
     assert_eq!(token_hint(&row), Some("server did not respond"));
 
+    let large = zaino_row(
+        "style",
+        "rules/style.md",
+        ConfigCategoryKind::Rules,
+        LoadTimingKind::AtStart,
+        1234,
+        false,
+        false,
+    );
+    assert_eq!(token_label(&large), "≈1,234");
+
     let mut model = EffectiveModel::new();
     model.set_dir("/home/me/site");
     let mut computed = result("/home/me/site", vec![row]);

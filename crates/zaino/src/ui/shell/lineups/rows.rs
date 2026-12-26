@@ -132,7 +132,7 @@ impl LineupsPage {
             .text_size(unit(11.0))
             .text_color(colors::TEXT_2.to_hsla())
             .children(legend_items.into_iter().map(|(harness, count)| {
-                let (name, color, _) = harness_details(harness);
+                let (name, color, _, _) = harness_details(harness);
                 let pct = (100 * count + total / 2) / total;
                 div()
                     .flex()

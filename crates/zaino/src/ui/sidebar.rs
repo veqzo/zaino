@@ -526,7 +526,7 @@ impl Render for Sidebar {
             "nav-agent-config",
             "Agent config",
             state.drift_hint.clone(),
-            IconName::Implementer,
+            IconName::AgentConfig,
             matches!(state.route, NavRoute::AgentConfig(_)),
             self.focus.handle(SidebarItem::AgentConfig),
             self.activate_listener(SidebarItem::AgentConfig, cx),
@@ -536,7 +536,7 @@ impl Render for Sidebar {
             "nav-skill-packages",
             "Skill packages",
             state.update_hint.clone(),
-            IconName::Planner,
+            IconName::SkillPackages,
             active(NavRoute::SkillPackages),
             self.focus.handle(SidebarItem::SkillPackages),
             self.activate_listener(SidebarItem::SkillPackages, cx),
@@ -546,7 +546,7 @@ impl Render for Sidebar {
             "nav-lineups",
             "Lineups",
             None,
-            IconName::Reviewer,
+            IconName::Lineups,
             active(NavRoute::Lineups),
             self.focus.handle(SidebarItem::Lineups),
             self.activate_listener(SidebarItem::Lineups, cx),
@@ -631,7 +631,7 @@ fn render_nav_row(
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let fg = if active { colors::TEXT } else { colors::TEXT_2 };
-    let icon_selector = format!("nav-icon-{id}");
+    let icon_selector = format!("nav-icon-{id}-{}", name.asset_path());
     let label_selector = format!("nav-label-{id}-{active}");
     let mut row = div()
         .id(id)

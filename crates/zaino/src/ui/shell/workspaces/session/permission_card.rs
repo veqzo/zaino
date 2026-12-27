@@ -1,5 +1,8 @@
 //! Open permission card above the composer and timeline work lines for resolved permissions (`DESIGN.md` §4.4 no. 5).
 
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, Div, InteractiveElement as _, ParentElement as _, Role,
@@ -22,6 +25,96 @@ const COMMAND_MIN_HEIGHT: f32 = 64.0;
 const COMMAND_MAX_HEIGHT: f32 = 260.0;
 const SHORT_COMMAND_CHARS: usize = 52;
 const SHORT_RESULT_CHARS: usize = 48;
+
+/// Delay after a shown permission request changes before "Allow once" accepts input.
+pub(super) const ALLOW_GUARD: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+pub(super) struct AllowGuard {
+    state: RefCell<AllowGuardState>,
+}
+
+#[derive(Default)]
+struct AllowGuardState {
+    shown: Option<(String, String)>,
+    ready_at: Option<Instant>,
+    timer: Option<gpui::Task<()>>,
+}
+
+impl AllowGuard {
+    pub(super) fn observe(&self, request: Option<(&str, &str)>, now: Instant) -> Option<Duration> {
+        let mut state = self.state.borrow_mut();
+        let Some((session_id, request_id)) = request else {
+            state.shown = None;
+            state.ready_at = None;
+            state.timer = None;
+            return None;
+        };
+        if state
+            .shown
+            .as_ref()
+            .is_some_and(|(s, r)| s == session_id && r == request_id)
+        {
+            return None;
+        }
+        state.shown = Some((session_id.to_owned(), request_id.to_owned()));
+        state.ready_at = Some(now + ALLOW_GUARD);
+        state.timer = None;
+        Some(ALLOW_GUARD)
+    }
+
+    pub(super) fn set_timer(&self, timer: gpui::Task<()>) {
+        self.state.borrow_mut().timer = Some(timer);
+    }
+
+    pub(super) fn clear(&self) {
+        let mut state = self.state.borrow_mut();
+        state.shown = None;
+        state.ready_at = None;
+        state.timer = None;
+    }
+
+    pub(super) fn clear_if_other_session(&self, session_id: &str) {
+        let other = self
+            .state
+            .borrow()
+            .shown
+            .as_ref()
+            .is_some_and(|(s, _)| s != session_id);
+        if other {
+            self.clear();
+        }
+    }
+
+    pub(super) fn is_ready(&self, session_id: &str, request_id: &str, now: Instant) -> bool {
+        let state = self.state.borrow();
+        state
+            .shown
+            .as_ref()
+            .is_some_and(|(s, r)| s == session_id && r == request_id)
+            && state.ready_at.is_some_and(|ready| now >= ready)
+    }
+
+    pub(super) fn sync(
+        &self,
+        request: Option<(&str, &str)>,
+        now: Instant,
+        cx: &mut Context<ZainoShell>,
+        notify: fn(&ZainoShell, &mut Context<ZainoShell>),
+    ) {
+        let Some(delay) = self.observe(request, now) else {
+            return;
+        };
+        let executor = cx.background_executor().clone();
+        let task = cx.spawn(async move |this, cx| {
+            executor.timer(delay).await;
+            drop(this.update(cx, |shell, cx| {
+                notify(shell, cx);
+            }));
+        });
+        self.set_timer(task);
+    }
+}
 
 /// Computes the maximum height of the scrolling command box inside the open permission card.
 ///
@@ -267,6 +360,18 @@ impl ZainoShell {
             .is_some_and(|(_, _, perm)| perm.request_id == request_id && perm.command_read.get())
     }
 
+    fn is_permission_allow_ready(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        now: Instant,
+    ) -> bool {
+        self.workspace_shell
+            .sessions
+            .card_allow_guard
+            .is_ready(session_id, request_id, now)
+    }
+
     /// Renders the oldest open permission card docked above the composer context row.
     pub(in crate::ui::shell::workspaces) fn render_open_permission_card(
         &self,
@@ -275,14 +380,23 @@ impl ZainoShell {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         if !self.connection.is_connected() {
+            self.workspace_shell.sessions.card_allow_guard.clear();
             return None;
         }
-        let timeline = self.workspace_shell.sessions.timelines.get(&session.id)?;
+        let Some(timeline) = self.workspace_shell.sessions.timelines.get(&session.id) else {
+            self.workspace_shell.sessions.card_allow_guard.clear();
+            return None;
+        };
         let (count, Some((row_id, seq, row))) = timeline.pending_permission_queue() else {
+            self.workspace_shell.sessions.card_allow_guard.clear();
             return None;
         };
         let id = session.id.clone();
         let request_id = row.request_id.clone();
+        let now = cx.background_executor().now();
+        let guard = &self.workspace_shell.sessions.card_allow_guard;
+        guard.sync(Some((&id, &request_id)), now, cx, |_, cx| cx.notify());
+        let allow_guard_ready = guard.is_ready(&id, &request_id, now);
         let busy = self
             .workspace_shell
             .sessions
@@ -410,6 +524,7 @@ impl ZainoShell {
             row,
             busy,
             allow_enabled,
+            allow_guard_ready,
             &cx.weak_entity(),
         ));
 
@@ -498,7 +613,8 @@ impl ZainoShell {
         seq: u64,
         row: &Permission,
         busy: bool,
-        allow_enabled: bool,
+        allow_read: bool,
+        allow_guard_ready: bool,
         shell: &WeakEntity<Self>,
     ) -> Div {
         if busy {
@@ -519,7 +635,7 @@ impl ZainoShell {
                 let params = permission_params(id, &row.request_id, &row.options, button)?;
                 let key_params = params.clone();
                 let is_allow = button.decision == PermissionDecision::Allow;
-                let enabled = !is_allow || allow_enabled;
+                let enabled = !is_allow || (allow_read && allow_guard_ready);
                 let click_shell = shell.clone();
                 let key_shell = shell.clone();
                 Some(
@@ -535,13 +651,15 @@ impl ZainoShell {
                         .flex()
                         .items_center()
                         .rounded(unit(layout::BUTTON_RADIUS))
-                        .when(is_allow && enabled, |el| {
+                        .when(is_allow && allow_read, |el| {
                             el.bg(colors::PRIMARY_BG.to_hsla())
                                 .text_color(colors::PRIMARY_FG.to_hsla())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
+                                .when(enabled, |el| {
+                                    el.hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
+                                })
                         })
-                        .when(is_allow && !enabled, |el| {
+                        .when(is_allow && !allow_read, |el| {
                             el.bg(colors::BG_HOVER.to_hsla())
                                 .text_color(colors::TEXT_MUTED.to_hsla())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -557,10 +675,14 @@ impl ZainoShell {
                             }
                             drop(click_shell.update(cx, |shell, cx| {
                                 if is_allow
-                                    && !shell.is_permission_command_read(
+                                    && (!shell.is_permission_command_read(
                                         &params.session_id,
                                         &params.request_id,
-                                    )
+                                    ) || !shell.is_permission_allow_ready(
+                                        &params.session_id,
+                                        &params.request_id,
+                                        cx.background_executor().now(),
+                                    ))
                                 {
                                     return;
                                 }
@@ -577,10 +699,14 @@ impl ZainoShell {
                             }
                             drop(key_shell.update(cx, |shell, cx| {
                                 if is_allow
-                                    && !shell.is_permission_command_read(
+                                    && (!shell.is_permission_command_read(
                                         &key_params.session_id,
                                         &key_params.request_id,
-                                    )
+                                    ) || !shell.is_permission_allow_ready(
+                                        &key_params.session_id,
+                                        &key_params.request_id,
+                                        cx.background_executor().now(),
+                                    ))
                                 {
                                     return;
                                 }

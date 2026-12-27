@@ -438,6 +438,7 @@ async fn long_permission_command_blocks_allow_until_scrolled_to_end(app: &mut Te
     fixture.click("session-permission-command-1");
     fixture.view.simulate_keystrokes("end");
     fixture.view.run_until_parked_with_frame();
+    fixture.advance(500);
 
     // Now clicking Allow sends the decision.
     fixture.click("session-allow-1");
@@ -473,6 +474,7 @@ async fn short_permission_command_allows_immediately_and_next_long_locks_again(
             .drawn_bounds("session-permission-scroll-hint-1")
             .is_none()
     );
+    fixture.advance(500);
     fixture.click("session-allow-1");
     fixture.wait_until("short permission answered", |f| {
         f.client.session_permission_calls().len() == 1
@@ -606,5 +608,136 @@ async fn session_island_sits_above_settings_save_bar_and_resets_after_discard(
     assert!(
         (gap - initial_gap).abs() <= 1.0,
         "expected island to return to initial gap {initial_gap}px after Discard, got {gap}"
+    );
+}
+
+#[gpui::test]
+async fn permission_card_allow_waits_500ms_after_open_and_after_request_changes(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+
+    emit_permission(&fixture, 1, "req-a", "cargo test".into());
+    emit_permission(&fixture, 2, "req-b", "cargo check".into());
+    fixture.wait("session-permission-card-1");
+    fixture.view.run_until_parked_with_frame();
+
+    // Immediately after showing, Allow is ignored for mouse and keyboard.
+    fixture.click("session-allow-1");
+    fixture.view.simulate_keystrokes("enter");
+    fixture.view.run_until_parked_with_frame();
+    assert!(
+        fixture.client.session_permission_calls().is_empty(),
+        "Allow must stay inactive during the initial 500 ms guard"
+    );
+
+    // Still inactive just before 500 ms.
+    fixture.advance(499);
+    fixture.click("session-allow-1");
+    fixture.view.run_until_parked_with_frame();
+    assert!(
+        fixture.client.session_permission_calls().is_empty(),
+        "Allow must stay inactive at 499 ms"
+    );
+
+    // Active once 500 ms elapse; another client resolving req-a shows req-b locked again.
+    fixture.advance(1);
+    fixture.emit(
+        3,
+        SessionEventKind::PermissionResolved {
+            request_id: "req-a".into(),
+            decision: zaino_protocol::PermissionDecision::Allow,
+        },
+    );
+    fixture.wait("session-permission-card-2");
+    fixture.click("session-allow-2");
+    fixture.view.simulate_keystrokes("enter");
+    fixture.view.run_until_parked_with_frame();
+    assert!(
+        fixture.client.session_permission_calls().is_empty(),
+        "Next request after another client answered must start locked for 500 ms"
+    );
+
+    // Deny stays active immediately during the 500 ms guard.
+    fixture.click("session-deny-2");
+    fixture.wait_until("deny decision sent during guard", |f| {
+        f.client.session_permission_calls().len() == 1
+    });
+    assert_eq!(
+        fixture.client.session_permission_calls()[0].request_id,
+        "req-b"
+    );
+    assert_eq!(
+        fixture.client.session_permission_calls()[0].decision,
+        zaino_protocol::PermissionDecision::Deny
+    );
+}
+
+#[gpui::test]
+async fn island_allow_waits_500ms_after_expand_and_after_request_changes(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+
+    emit_permission(&fixture, 1, "req-i1", "cargo test".into());
+    emit_permission(&fixture, 2, "req-i2", "cargo check".into());
+    fixture.wait("session-permission-card-1");
+
+    fixture.click("nav-settings");
+    fixture.wait("session-island");
+    fixture.click("session-island");
+    fixture.wait("session-island-allow");
+
+    // Immediately after expanding, Allow is inactive; Deny stays active.
+    assert!(!fixture.requests_frames());
+    fixture.click("session-island-allow");
+    fixture.view.simulate_keystrokes("enter");
+    fixture.view.run_until_parked_with_frame();
+    assert!(
+        fixture.client.session_permission_calls().is_empty(),
+        "Island Allow must stay inactive during the 500 ms guard"
+    );
+
+    // Advance 500 ms and Allow sends req-i1.
+    fixture.advance(500);
+    fixture.click("session-island-allow");
+    fixture.wait_until("island allow sent", |f| {
+        f.client.session_permission_calls().len() == 1
+    });
+    assert_eq!(
+        fixture.client.session_permission_calls()[0].request_id,
+        "req-i1"
+    );
+
+    // Expand req-i2 in the island: it starts locked again.
+    fixture.wait("session-island");
+    fixture.click("session-island");
+    fixture.wait("session-island-allow");
+    fixture.click("session-island-allow");
+    fixture.view.run_until_parked_with_frame();
+    assert_eq!(
+        fixture.client.session_permission_calls().len(),
+        1,
+        "Next island request must start locked for 500 ms"
+    );
+
+    // Deny works immediately during the guard.
+    fixture.click("session-island-deny");
+    fixture.wait_until("island deny sent", |f| {
+        f.client.session_permission_calls().len() == 2
+    });
+    assert_eq!(
+        fixture.client.session_permission_calls()[1].request_id,
+        "req-i2"
+    );
+    assert_eq!(
+        fixture.client.session_permission_calls()[1].decision,
+        zaino_protocol::PermissionDecision::Deny
     );
 }

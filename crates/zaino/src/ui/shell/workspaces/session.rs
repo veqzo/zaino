@@ -114,6 +114,7 @@ pub(in crate::ui::shell) struct Sessions {
     pub(in crate::ui::shell) timelines: HashMap<String, Timeline>,
     answering: HashSet<(String, String)>,
     permission_errors: HashMap<(String, String), String>,
+    card_allow_guard: permission_card::AllowGuard,
     pub(super) composer_height: std::rc::Rc<std::cell::Cell<Option<gpui::Pixels>>>,
     drafts: HashMap<String, composer::Draft>,
     pub(super) progress_pill: crate::ui::progress_pill::ProgressPillState,
@@ -494,6 +495,14 @@ impl ZainoShell {
             _ => None,
         };
         self.workspace_shell.sessions.selecting.keep_only(shown);
+        if let Some(shown) = shown {
+            self.workspace_shell
+                .sessions
+                .card_allow_guard
+                .clear_if_other_session(shown);
+        } else {
+            self.workspace_shell.sessions.card_allow_guard.clear();
+        }
         let model = &self.workspace_shell.model;
         let active = match model.active() {
             Some(Tab::Session(id)) => model.session(id),

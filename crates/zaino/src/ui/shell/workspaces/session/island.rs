@@ -22,6 +22,7 @@ fn island_details(
     id: &str,
     permission: &super::timeline::Permission,
     content_phase: f32,
+    allow_guard_ready: bool,
     fonts: &crate::assets::FontFamilies,
     answering: &std::collections::HashSet<Request>,
     cx: &mut Context<ZainoShell>,
@@ -91,38 +92,68 @@ fn island_details(
                         "session-island-deny"
                     };
                     let allow = button.decision == PermissionDecision::Allow;
+                    let enabled = !allow || allow_guard_ready;
+                    let key_params = params.clone();
                     Some(
                         div()
                             .id(selector)
                             .debug_selector(move || selector.into())
                             .keyboard_control()
-                            .cursor_pointer()
+                            .role(gpui::Role::Button)
+                            .aria_disabled(!enabled)
+                            .when(enabled, gpui::Styled::cursor_pointer)
                             .h(unit(32.0))
                             .px(unit(12.0))
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded(unit(10.0))
-                            .when(allow, gpui::Styled::flex_1)
-                            .bg(if allow {
-                                colors::PRIMARY_BG
-                            } else {
-                                colors::BG_HOVER
-                            }
-                            .to_hsla())
-                            .text_color(
-                                if allow {
-                                    colors::PRIMARY_FG
-                                } else {
-                                    colors::TEXT
-                                }
-                                .to_hsla(),
-                            )
+                            .when(allow, |el| {
+                                el.flex_1()
+                                    .bg(colors::PRIMARY_BG.to_hsla())
+                                    .text_color(colors::PRIMARY_FG.to_hsla())
+                                    .when(enabled, |el| {
+                                        el.hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
+                                    })
+                            })
+                            .when(!allow, |el| {
+                                el.bg(colors::BG_HOVER.to_hsla())
+                                    .text_color(colors::TEXT.to_hsla())
+                            })
                             .child(button.label)
                             .on_click(cx.listener(move |shell, _, _, cx| {
-                                if !busy {
-                                    shell.answer_permission(params.clone(), cx);
+                                if busy || !enabled {
+                                    return;
                                 }
+                                if allow
+                                    && !shell.workspace_shell.sessions.island.allow_guard.is_ready(
+                                        &params.session_id,
+                                        &params.request_id,
+                                        cx.background_executor().now(),
+                                    )
+                                {
+                                    return;
+                                }
+                                shell.answer_permission(params.clone(), cx);
+                            }))
+                            .on_key_down(cx.listener(move |shell, event: &gpui::KeyDownEvent, _, cx| {
+                                if !matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                if busy || !enabled || event.is_held {
+                                    return;
+                                }
+                                if allow
+                                    && !shell.workspace_shell.sessions.island.allow_guard.is_ready(
+                                        &key_params.session_id,
+                                        &key_params.request_id,
+                                        cx.background_executor().now(),
+                                    )
+                                {
+                                    return;
+                                }
+                                shell.answer_permission(key_params.clone(), cx);
                             })),
                     )
                 })),
@@ -171,6 +202,7 @@ pub(super) struct Island {
     location: Option<(NavRoute, Option<String>, Option<Tab>)>,
     connected: Option<bool>,
     expanded: Option<Request>,
+    allow_guard: super::permission_card::AllowGuard,
     size: Option<Tween>,
     content: Option<Tween>,
 }
@@ -269,10 +301,11 @@ impl ZainoShell {
             workspace.model.current().map(str::to_owned),
             tab.cloned(),
         );
-        let viewed = match (self.state.route, tab) {
-            (NavRoute::Workspace, Some(Tab::Session(id))) => Some(id.as_str()),
+        let viewed_id = match (self.state.route, tab) {
+            (NavRoute::Workspace, Some(Tab::Session(id))) => Some(id.clone()),
             _ => None,
         };
+        let viewed = viewed_id.as_deref();
         let has_composer = self.connection.is_connected()
             && viewed.is_some_and(|id| workspace.model.session(id).is_some());
         let bottom = island_bottom_offset(
@@ -288,6 +321,7 @@ impl ZainoShell {
             island.location = Some(location);
             island.connected = Some(connected);
             island.expanded = None;
+            island.allow_guard.clear();
         }
         let viewed_has_open_permission = viewed.is_some_and(|id| {
             sessions
@@ -297,6 +331,7 @@ impl ZainoShell {
         });
         if viewed_has_open_permission {
             island.expanded = None;
+            island.allow_guard.clear();
             island.size = None;
             island.content = None;
             return None;
@@ -309,7 +344,7 @@ impl ZainoShell {
                     .timelines
                     .iter()
                     .filter_map(|(id, timeline)| {
-                        if viewed == Some(id.as_str()) {
+                        if viewed_id.as_deref() == Some(id.as_str()) {
                             return None;
                         }
                         let session = workspace.model.session(id)?;
@@ -324,6 +359,7 @@ impl ZainoShell {
             .flatten();
         let Some((id, session, permission)) = pending else {
             island.expanded = None;
+            island.allow_guard.clear();
             island.size = None;
             island.content = None;
             return None;
@@ -331,7 +367,6 @@ impl ZainoShell {
         crate::ui::count_render!(crate::ui::redraw_budget::View::Island);
         let request = (id.clone(), permission.request_id.clone());
         let expanded = island.expanded.as_ref() == Some(&request);
-        let answering = &sessions.answering;
         let (phase, size_active) = {
             let size = island
                 .size
@@ -347,6 +382,46 @@ impl ZainoShell {
         let title = one_line(session.title.as_deref().unwrap_or(id));
         let label = format!("{title} needs you");
         let selector_label = label.clone();
+        let expanded_request = expanded.then(|| (id.clone(), permission.request_id.clone()));
+        let allow_guard_ready = if let Some((ref req_session, ref req_id)) = expanded_request {
+            self.workspace_shell.sessions.island.allow_guard.sync(
+                Some((req_session, req_id)),
+                now,
+                cx,
+                |shell, cx| shell.notify_island(cx),
+            );
+            self.workspace_shell
+                .sessions
+                .island
+                .allow_guard
+                .is_ready(req_session, req_id, now)
+        } else {
+            self.workspace_shell.sessions.island.allow_guard.clear();
+            false
+        };
+        let (id, permission, answering) = {
+            let workspace = &self.workspace_shell;
+            let Some((id, _, permission)) = workspace
+                .sessions
+                .timelines
+                .iter()
+                .filter_map(|(id, timeline)| {
+                    if viewed_id.as_deref() == Some(id.as_str()) {
+                        return None;
+                    }
+                    let session = workspace.model.session(id)?;
+                    if session.read_only || session.archived {
+                        return None;
+                    }
+                    let permission = timeline.pending()?;
+                    Some((id, session, permission))
+                })
+                .min_by(|(left, _, _), (right, _, _)| left.cmp(right))
+            else {
+                return None;
+            };
+            (id, permission, &workspace.sessions.answering)
+        };
         let button = div()
             .id("session-island")
             .debug_selector(|| "session-island".into())
@@ -377,10 +452,22 @@ impl ZainoShell {
             .on_click(cx.listener(move |shell, _, _, cx| {
                 shell.workspace_shell.sessions.island.expanded =
                     (!expanded).then(|| request.clone());
+                if expanded {
+                    shell.workspace_shell.sessions.island.allow_guard.clear();
+                }
                 shell.notify_island(cx);
             }));
-        let details = (expanded || content_phase > 0.0)
-            .then(|| island_details(id, permission, content_phase, &self.fonts, answering, cx));
+        let details = (expanded || content_phase > 0.0).then(|| {
+            island_details(
+                id,
+                permission,
+                content_phase,
+                allow_guard_ready,
+                &self.fonts,
+                answering,
+                cx,
+            )
+        });
         Some(
             div()
                 .absolute()

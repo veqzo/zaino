@@ -180,7 +180,19 @@ impl ZainoShell {
                         .px(unit(12.))
                         .bg(colors::BG_CARD.to_hsla())
                         .rounded(unit(10.))
-                        .child(div().text_color(tone(*state)).child("ⓘ"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(unit(14.))
+                                .rounded(unit(7.))
+                                .border_1()
+                                .border_color(tone(*state))
+                                .text_color(tone(*state))
+                                .text_size(unit(11.))
+                                .child("i"),
+                        )
                         .child(div().truncate().child(text.clone())),
                     40,
                 ),

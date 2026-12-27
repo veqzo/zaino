@@ -135,7 +135,7 @@ mod tests {
         for (field, value) in [
             ("version", json!(2)),
             ("title", json!("a\u{202e}b")),
-            ("title", json!("a".repeat(262145))),
+            ("title", json!("a".repeat(262_145))),
             ("widgets", json!(vec![metric; 65])),
             ("widgets", json!([])),
             ("widgets", json!([{"type":"file_link","path":"a\u{200b}b"}])),

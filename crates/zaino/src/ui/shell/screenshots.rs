@@ -48,6 +48,7 @@ fn capture_client_views() -> anyhow::Result<()> {
     let (work_closed, work_folded) = runtime.block_on(work_lines::populate_work_lines(&client))?;
     let (md_full, md_streaming) =
         runtime.block_on(agent_markdown::populate_agent_markdown(&client))?;
+    let scaled = runtime.block_on(rich_view::populate(&client, "scaled"))?;
     let numbers = runtime.block_on(rich_view::populate(&client, "numbers"))?;
     let overflow = runtime.block_on(rich_view::populate(&client, "overflow"))?;
     let unknown = runtime.block_on(rich_view::populate(&client, "unknown"))?;
@@ -659,7 +660,7 @@ fn capture_client_views() -> anyhow::Result<()> {
     agent_image::capture_agent_image_shots(&agent_img_session, &mut shot)?;
     for (name, id, scale) in [
         ("449-numbers", &numbers, UiScale::Normal),
-        ("449-numbers-150", &numbers, UiScale::Largest),
+        ("449-numbers-150", &scaled, UiScale::Largest),
         ("449-overflow", &overflow, UiScale::Normal),
         ("449-unknown", &unknown, UiScale::Normal),
     ] {

@@ -26,7 +26,6 @@ pub(super) async fn populate(client: &MockDaemonClient, mode: &str) -> anyhow::R
         .id;
     client.set_session_updated_at_ms(&session_id, now.saturating_sub(60 * 1000));
 
-    let rows = if mode == "overflow" { 24 } else { 3 };
     let mut view = serde_json::json!({"version":1,"title":"Test run","widgets":[
 {"type":"metric","label":"tests passed","value":"1,284"},
 {"type":"metric","label":"failed","value":"0"},
@@ -36,7 +35,7 @@ pub(super) async fn populate(client: &MockDaemonClient, mode: &str) -> anyhow::R
 {"type":"file_link","path":"crates/zaino/src/main.rs"}]});
     if mode == "overflow" {
         view["widgets"][3]["rows"] = serde_json::json!(
-            (1..=rows)
+            (1..=24)
                 .map(|i| [format!("Suite {i}"), format!("{i}s")])
                 .collect::<Vec<_>>()
         );
@@ -44,7 +43,14 @@ pub(super) async fn populate(client: &MockDaemonClient, mode: &str) -> anyhow::R
     if mode == "unknown" {
         view["widgets"] = serde_json::json!([{"type":"future_widget"}]);
     }
-    client.record_session_event(SessionEventEnvelope {
+    if mode == "scaled"
+        && let Some(items) = view["widgets"].as_array_mut()
+    {
+        items.remove(3);
+        items.truncate(4);
+    }
+    if mode != "overflow" {
+        client.record_session_event(SessionEventEnvelope {
         session_id: session_id.clone(),
         seq: 1,
         timestamp_ms: now,
@@ -54,9 +60,10 @@ pub(super) async fn populate(client: &MockDaemonClient, mode: &str) -> anyhow::R
                     .into(),
         },
     });
+    }
     client.record_session_event(SessionEventEnvelope {
         session_id: session_id.clone(),
-        seq: 2,
+        seq: if mode == "overflow" { 1 } else { 2 },
         timestamp_ms: now,
         event: SessionEventKind::AgentView { view },
     });

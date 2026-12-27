@@ -505,9 +505,7 @@ impl ParserState {
             TagEnd::Table => {
                 if let Some(tbl) = self.table.take() {
                     if tbl.overflowed {
-                        let code = source[tbl.start..range.end]
-                            .trim_end_matches('\n')
-                            .to_owned();
+                        let code = table_overflow_code(source, tbl.start, Some(range.end));
                         self.push_block(MarkdownBlock::CodeBlock {
                             language: None,
                             code,
@@ -622,7 +620,7 @@ impl ParserState {
         if let Some(tbl) = self.table.take()
             && tbl.overflowed
         {
-            let code = source[tbl.start..].trim_end_matches('\n').to_owned();
+            let code = table_overflow_code(source, tbl.start, None);
             self.push_block(MarkdownBlock::CodeBlock {
                 language: None,
                 code,
@@ -720,6 +718,30 @@ pub(super) fn append_span_to(spans: &mut Vec<InlineSpan>, span: InlineSpan) {
         return;
     }
     spans.push(span);
+}
+
+fn table_overflow_code(source: &str, start: usize, end: Option<usize>) -> String {
+    let raw = match end {
+        Some(end) => &source[start..end],
+        None => &source[start..],
+    };
+    raw.trim_end_matches('\n')
+        .split('\n')
+        .map(strip_table_container_prefix)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn strip_table_container_prefix(line: &str) -> &str {
+    let mut rest = line;
+    loop {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        if let Some(after) = trimmed.strip_prefix('>') {
+            rest = after;
+        } else {
+            return trimmed;
+        }
+    }
 }
 
 fn push_finished_block(
@@ -1171,6 +1193,65 @@ mod tests {
             &doc.blocks[0],
             MarkdownBlock::CodeBlock { language: None, code } if code == source.trim_end_matches('\n')
         ));
+    }
+
+    fn overflow_table_source(cols: usize) -> String {
+        let header = format!(
+            "|{}|",
+            (0..cols)
+                .map(|i| format!("c{i}"))
+                .collect::<Vec<_>>()
+                .join("|")
+        );
+        let separator = format!("|{}|", vec!["---"; cols].join("|"));
+        let row = format!(
+            "|{}|",
+            (0..cols)
+                .map(|i| format!("v{i}"))
+                .collect::<Vec<_>>()
+                .join("|")
+        );
+        format!("{header}\n{separator}\n{row}")
+    }
+
+    fn first_code_block(blocks: &[MarkdownBlock]) -> Option<&str> {
+        for block in blocks {
+            match block {
+                MarkdownBlock::CodeBlock { code, .. } => return Some(code),
+                MarkdownBlock::BlockQuote(inner) => {
+                    if let Some(code) = first_code_block(inner) {
+                        return Some(code);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn overflow_table_inside_quote_and_list_drops_container_prefixes() {
+        let table = overflow_table_source(super::MAX_TABLE_COLUMNS + 1);
+
+        let mut quoted = String::new();
+        for line in table.lines() {
+            quoted.push_str("> ");
+            quoted.push_str(line);
+            quoted.push('\n');
+        }
+        let doc = parse_markdown(&quoted);
+        assert_eq!(first_code_block(&doc.blocks), Some(table.as_str()));
+
+        let mut lines = table.lines();
+        let first = lines.next().expect("table header");
+        let mut listed = format!("- {first}\n");
+        for line in lines {
+            listed.push_str("  ");
+            listed.push_str(line);
+            listed.push('\n');
+        }
+        let doc = parse_markdown(&listed);
+        assert_eq!(first_code_block(&doc.blocks), Some(table.as_str()));
     }
 
     #[test]

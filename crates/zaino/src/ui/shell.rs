@@ -1643,6 +1643,23 @@ impl ZainoShell {
         {
             overlays.push(overlay);
         }
+        if let Some(lightbox) = &self.workspace_shell.sessions.images.lightbox {
+            let cached = self
+                .workspace_shell
+                .sessions
+                .images
+                .get(&lightbox.session_id, &lightbox.image.image_id);
+            overlays.push(
+                Layer::Palette
+                    .raise(workspaces::session::agent_images::render_lightbox(
+                        lightbox,
+                        cached,
+                        cx.reduce_motion(),
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
+        }
         overlays
     }
 }

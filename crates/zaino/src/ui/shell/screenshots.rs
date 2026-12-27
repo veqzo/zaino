@@ -48,6 +48,7 @@ fn capture_client_views() -> anyhow::Result<()> {
     let (work_closed, work_folded) = runtime.block_on(work_lines::populate_work_lines(&client))?;
     let (md_full, md_streaming) =
         runtime.block_on(agent_markdown::populate_agent_markdown(&client))?;
+    let agent_img_session = runtime.block_on(agent_image::populate_agent_image(&client))?;
     let perm_demo = runtime.block_on(permission_card::populate(&client))?;
     client.set_suggestions(zaino_protocol::DirectoriesSuggestResult {
         directories: vec![zaino_protocol::SuggestedDirectory {
@@ -652,6 +653,7 @@ fn capture_client_views() -> anyhow::Result<()> {
             .update(cx, |page, cx| page.set_ui_scale(UiScale::Largest, cx));
     })?;
     agent_markdown::capture_agent_markdown_shots(&md_full, &md_streaming, &mut shot)?;
+    agent_image::capture_agent_image_shots(&agent_img_session, &mut shot)?;
     shot("05-island-collapsed", &|s, _, cx| {
         s.settings_page
             .update(cx, |page, cx| page.set_ui_scale(UiScale::Normal, cx));
@@ -728,6 +730,7 @@ fn capture_client_views() -> anyhow::Result<()> {
     Ok(())
 }
 
+mod agent_image;
 mod agent_markdown;
 mod daemons;
 mod design_pictures;

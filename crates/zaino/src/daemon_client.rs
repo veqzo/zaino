@@ -48,6 +48,30 @@ pub use mock::MockDaemonClient;
 pub use ws::{WsDaemonClient, read_auth_token};
 
 /// Boxed future alias for [`DaemonClient`] async trait methods.
+/// Persists verified image bytes to a user-selected path off the GPUI thread.
+pub(crate) fn save_image_bytes(
+    path: std::path::PathBuf,
+    bytes: &[u8],
+) -> std::io::Result<std::path::PathBuf> {
+    std::fs::write(&path, bytes)?;
+    Ok(path)
+}
+
+pub(crate) fn cancel_frame(id: i64) -> Result<zaino_protocol::Frame, DaemonClientError> {
+    let params = serde_json::to_value(zaino_protocol::CancelRequestParams {
+        id: zaino_protocol::RequestId::Number(id),
+    })?;
+    let notification =
+        zaino_protocol::JsonRpcNotification::new(zaino_protocol::METHOD_REQUEST_CANCEL, params);
+    zaino_protocol::Frame::encode(&notification, zaino_protocol::METHOD_REQUEST_CANCEL).map_err(
+        |err| DaemonClientError::RequestTooLarge {
+            method: err.method,
+            size: err.bytes,
+            limit: err.limit,
+        },
+    )
+}
+
 pub type ClientFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, DaemonClientError>> + Send + 'a>>;
 
@@ -380,6 +404,19 @@ pub trait DaemonClient: Send + Sync {
         &self,
         params: SessionSubscribeParams,
     ) -> ClientFuture<'_, SessionSubscribeResult>;
+
+    /// Reads one chunk of an agent-attached image via `session.image.read`.
+    fn session_image_read(
+        &self,
+        params: zaino_protocol::SessionImageReadParams,
+    ) -> ClientFuture<'_, zaino_protocol::SessionImageReadResult> {
+        let _ = params;
+        Box::pin(async move {
+            Err(DaemonClientError::Transport {
+                detail: "session.image.read is not supported by this client".to_owned(),
+            })
+        })
+    }
 
     /// Set the manual Ticket binding.
     fn session_progress_pin(

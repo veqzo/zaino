@@ -2,6 +2,7 @@
 
 mod auth;
 mod connection;
+mod display;
 mod handlers;
 mod handshake;
 mod head_watcher;

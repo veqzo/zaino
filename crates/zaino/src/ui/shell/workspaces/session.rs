@@ -12,6 +12,7 @@ use zaino_protocol::{
     SessionSubscribeParams, permission_text,
 };
 
+pub(in crate::ui::shell) mod agent_images;
 pub(super) mod agent_markdown;
 mod composer;
 pub(super) mod island;
@@ -112,6 +113,7 @@ pub(in crate::ui::shell) struct Sessions {
     /// Live events that arrived before both Daemon lists applied.
     deferred: Vec<PreparedEvent>,
     pub(in crate::ui::shell) timelines: HashMap<String, Timeline>,
+    pub(in crate::ui::shell) images: agent_images::AgentImageCache,
     answering: HashSet<(String, String)>,
     permission_errors: HashMap<(String, String), String>,
     card_allow_guard: island::AllowGuard,
@@ -357,6 +359,26 @@ impl ZainoShell {
 
     fn session_event(&mut self, envelope: PreparedEvent, cx: &mut Context<Self>) {
         let id = envelope.session_id.clone();
+        if let Some(SessionEventKind::AgentImageAttached {
+            image_id,
+            name,
+            caption,
+            media_type,
+            width,
+            height,
+            ..
+        }) = envelope.wire()
+        {
+            let row = agent_images::AgentImageRow {
+                image_id: image_id.clone(),
+                name: name.clone().into(),
+                caption: caption.clone().map(Into::into),
+                media_type: *media_type,
+                width: *width,
+                height: *height,
+            };
+            agent_images::request_image_load(self, id.clone(), &row, cx);
+        }
         if let Some(SessionEventKind::PromptSubmitted { text, prompt_id }) = envelope.wire()
             && let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(&id)
         {
@@ -681,19 +703,7 @@ impl ZainoShell {
                         })
                         .await;
                     let updated = this.update(cx, |shell, cx| {
-                        let Some(timeline) = shell.replay_timeline(&id, &source, &generation)
-                        else {
-                            return false;
-                        };
-                        for event in batch {
-                            let _moment = timeline.ingest(event);
-                        }
-                        let parse_jobs = timeline.take_agent_parse_jobs();
-                        Self::spawn_agent_parse_jobs(&id, parse_jobs, cx);
-                        shell.prune_permission_errors();
-                        shell.notify_island(cx);
-                        cx.notify();
-                        true
+                        shell.ingest_replay_batch(&id, &source, &generation, batch, cx)
                     });
                     if !matches!(updated, Ok(true)) {
                         return;
@@ -934,6 +944,35 @@ impl ZainoShell {
         column
     }
 
+    fn ingest_replay_batch(
+        &mut self,
+        id: &str,
+        source: &Arc<dyn crate::daemon_client::DaemonClient>,
+        generation: &Arc<()>,
+        batch: Vec<PreparedEvent>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(timeline) = self.replay_timeline(id, source, generation) else {
+            return false;
+        };
+        let images_to_load: Vec<_> = batch
+            .iter()
+            .filter_map(|event| event.wire().and_then(image_row_from_event))
+            .collect();
+        for event in batch {
+            let _moment = timeline.ingest(event);
+        }
+        let parse_jobs = timeline.take_agent_parse_jobs();
+        Self::spawn_agent_parse_jobs(id, parse_jobs, cx);
+        for row in &images_to_load {
+            agent_images::request_image_load(self, id.to_owned(), row, cx);
+        }
+        self.prune_permission_errors();
+        self.notify_island(cx);
+        cx.notify();
+        true
+    }
+
     fn replay_timeline(
         &mut self,
         id: &str,
@@ -1002,6 +1041,20 @@ impl ZainoShell {
                 }
                 self.render_agent_block(id, seq, block_row, shell, &render)
             }
+            Content::AgentImage(image_row) => {
+                let cached = self
+                    .workspace_shell
+                    .sessions
+                    .images
+                    .get(id, &image_row.image_id);
+                div().child(agent_images::render_inline_image(
+                    id,
+                    image_row,
+                    cached,
+                    render.reduce,
+                    shell,
+                ))
+            }
             Content::Permission(permission) => {
                 if matches!(permission.status, PermissionStatus::Pending) {
                     return div().into_any_element();
@@ -1051,6 +1104,121 @@ impl ZainoShell {
             .child(body)
             .into_any_element()
     }
+
+    pub(in crate::ui::shell) fn open_image_lightbox(
+        &mut self,
+        session_id: String,
+        image: agent_images::AgentImageRow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        self.workspace_shell.sessions.images.lightbox = Some(agent_images::ImageLightbox {
+            session_id,
+            image,
+            focus,
+        });
+        cx.notify();
+    }
+
+    pub(in crate::ui::shell) fn close_image_lightbox(&mut self, cx: &mut Context<Self>) {
+        if self
+            .workspace_shell
+            .sessions
+            .images
+            .lightbox
+            .take()
+            .is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::ui::shell) fn copy_lightbox_image(&mut self, cx: &mut Context<Self>) {
+        let Some(lightbox) = &self.workspace_shell.sessions.images.lightbox else {
+            return;
+        };
+        if let Some(agent_images::CachedImage::Loaded(loaded)) = self
+            .workspace_shell
+            .sessions
+            .images
+            .get(&lightbox.session_id, &lightbox.image.image_id)
+        {
+            agent_images::copy_image_to_clipboard(loaded, cx);
+            self.show_toast("Image copied to clipboard.", false, cx);
+        }
+    }
+
+    pub(in crate::ui::shell) fn save_lightbox_image(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lightbox) = &self.workspace_shell.sessions.images.lightbox else {
+            return;
+        };
+        let Some(agent_images::CachedImage::Loaded(loaded)) = self
+            .workspace_shell
+            .sessions
+            .images
+            .get(&lightbox.session_id, &lightbox.image.image_id)
+        else {
+            return;
+        };
+        let bytes = Arc::clone(&loaded.bytes);
+        let default_name = lightbox.image.name.to_string();
+        let dir = dirs_fallback();
+        let prompt = cx.prompt_for_new_path(&dir, Some(&default_name));
+        let _ = window;
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(dest))) = prompt.await else {
+                return;
+            };
+            let write = cx
+                .background_executor()
+                .spawn(async move { crate::daemon_client::save_image_bytes(dest, &bytes) })
+                .await;
+            drop(this.update(cx, |shell, cx| match write {
+                Ok(path) => {
+                    shell.show_toast(format!("Saved image to {}", path.display()), false, cx);
+                }
+                Err(err) => {
+                    shell.show_toast(format!("Failed to save image: {err}"), true, cx);
+                }
+            }));
+        })
+        .detach();
+    }
+}
+
+fn image_row_from_event(event: &SessionEventKind) -> Option<agent_images::AgentImageRow> {
+    let SessionEventKind::AgentImageAttached {
+        image_id,
+        name,
+        caption,
+        media_type,
+        width,
+        height,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    Some(agent_images::AgentImageRow {
+        image_id: image_id.clone(),
+        name: name.clone().into(),
+        caption: caption.clone().map(Into::into),
+        media_type: *media_type,
+        width: *width,
+        height: *height,
+    })
+}
+
+fn dirs_fallback() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from)
 }
 
 fn marked(label: &'static str, seq: u64) -> gpui::Stateful<Div> {

@@ -214,6 +214,11 @@ async fn finish_request<S: Sink<Message> + Unpin>(
         || send_notifications(socket, held, requests.client.as_ref()).await
 }
 
+fn adapt_both(envelope: &mut serde_json::Value) {
+    handlers::session::adapt_legacy_event(envelope);
+    handlers::session::adapt_legacy_image_event(envelope);
+}
+
 /// Returns `false` when the socket is gone.
 async fn send_notifications<S: Sink<Message> + Unpin>(
     socket: &mut S,
@@ -221,8 +226,16 @@ async fn send_notifications<S: Sink<Message> + Unpin>(
     client: Option<&zaino_protocol::ClientCapabilities>,
 ) -> bool {
     let adapt = client
-        .is_some_and(|c| !c.session_progress)
-        .then_some(handlers::session::adapt_legacy_event as fn(&mut serde_json::Value));
+        .is_some_and(|c| !c.session_progress || !c.agent_images)
+        .then_some(
+            if client.is_some_and(|c| !c.session_progress && !c.agent_images) {
+                adapt_both as fn(&mut serde_json::Value)
+            } else if client.is_some_and(|c| !c.session_progress) {
+                handlers::session::adapt_legacy_event as fn(&mut serde_json::Value)
+            } else {
+                handlers::session::adapt_legacy_image_event as fn(&mut serde_json::Value)
+            },
+        );
     let lists = client.is_some_and(|c| c.list_notifications);
     while let Some(notif) = held.pop_front() {
         if lists || notif.method != NOTIFY_LISTS_CHANGED {

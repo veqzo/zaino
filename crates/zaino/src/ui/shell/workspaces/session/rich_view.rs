@@ -280,10 +280,6 @@ impl ZainoShell {
         let copy_session = id.to_owned();
         let group = gpui::SharedString::from(format!("view-{seq}"));
         let copy = marked("copy-message", seq)
-            .absolute()
-            .bottom(unit(2.))
-            .right(unit(8.))
-            .bg(colors::BG_SURFACE.to_hsla())
             .opacity(0.)
             .group_hover(group.clone(), |style| style.opacity(1.))
             .focus(|style| style.opacity(1.))
@@ -379,7 +375,10 @@ impl ZainoShell {
         if total_height(view, ui) > metrics::MAX_FRAME_HEIGHT || index < view.widgets.len() {
             frame = frame.child(view_fade(seq));
         }
-        div().relative().group(group).child(frame).child(copy)
+        div()
+            .group(group)
+            .child(frame)
+            .child(div().flex().justify_end().pt(unit(2.)).child(copy))
     }
 
     pub(in crate::ui::shell::workspaces) fn render_view_full(

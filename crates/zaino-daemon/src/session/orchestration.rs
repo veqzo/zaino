@@ -266,6 +266,9 @@ impl SessionManager {
     pub(crate) async fn render_view(&self, session_id: &str, view: Value) -> Result<(), String> {
         let entry = self.lookup(session_id).await.map_err(|e| e.to_string())?;
         let mut guard = entry.record.lock().await;
+        if guard.dto.archived || guard.archiving {
+            return Err("Session is archived or archiving.".into());
+        }
         super::record_and_emit(
             &mut guard,
             &self.notifications,
@@ -291,11 +294,22 @@ impl SessionManager {
                 raw_name.as_deref(),
                 raw_caption.as_deref(),
             )?;
-            super::images::store_session_image(&session_dir, &inspected)?;
+
             Ok::<_, super::images::ImageError>(inspected)
         })
         .await
         .map_err(|_| "Image inspection task failed.".to_owned())?
+        .map_err(|err| err.to_string())?;
+        let mut guard = entry.record.lock().await;
+        if guard.dto.archived || guard.archiving {
+            return Err("Session is archived or archiving.".into());
+        }
+        let inspected = tokio::task::spawn_blocking(move || {
+            super::images::store_session_image(&session_dir, &inspected)?;
+            Ok::<_, super::images::ImageError>(inspected)
+        })
+        .await
+        .map_err(|_| "Image storage task failed.".to_owned())?
         .map_err(|err| err.to_string())?;
         let byte_len = inspected.bytes.len() as u64;
         let response = serde_json::json!({
@@ -316,7 +330,6 @@ impl SessionManager {
             height: inspected.height,
             byte_len,
         };
-        let mut guard = entry.record.lock().await;
         super::record_and_emit(&mut guard, &self.notifications, event);
         Ok(response)
     }

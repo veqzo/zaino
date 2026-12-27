@@ -355,6 +355,14 @@ exclude_mcp = ["blocked-mcp"]
         .iter()
         .map(|r| r.tokens.numeric_or_zero())
         .sum();
+    for report in [&default_report, &role_report] {
+        assert!(
+            report
+                .at_start_rows
+                .iter()
+                .any(|row| row.name == "display" && row.tokens.numeric_or_zero() > 0)
+        );
+    }
     assert_eq!(role_report.at_start_tokens, expected_role_sum);
 }
 

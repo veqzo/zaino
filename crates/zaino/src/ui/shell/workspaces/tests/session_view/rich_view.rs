@@ -32,6 +32,156 @@ fn view_event(widgets: serde_json::Value) -> SessionEventKind {
     .expect("valid AgentView event")
 }
 
+#[gpui::test]
+async fn rich_view_fades_eight_top_level_callouts(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.emit(
+        1,
+        view_event(serde_json::Value::Array(vec![
+            serde_json::json!({"type":"callout","text":"Note"});
+            8
+        ])),
+    );
+    fixture.wait("session-view-1");
+    assert!(fixture.view.drawn_bounds("session-view-fade-1").is_some());
+}
+
+#[gpui::test]
+async fn rich_view_preparing_in_mixed_group(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    for (seq, title) in [(1, "other"), (2, "render_view")] {
+        fixture.emit(seq,SessionEventKind::AgentUpdate{update:serde_json::json!({"sessionUpdate":"tool_call","kind":"execute","toolCallId":title,"title":title,"status":"in_progress"})});
+    }
+    fixture.wait("session-work-group-1");
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("session-preparing-view-1")
+            .is_some()
+    );
+}
+
+#[gpui::test]
+async fn rich_view_copy_preserves_message_order(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.emit(
+        1,
+        SessionEventKind::AgentMessageChunk {
+            text: "**Before**".into(),
+        },
+    );
+    fixture.emit(
+        2,
+        view_event(serde_json::json!([{"type":"callout","text":"Done"}])),
+    );
+    fixture.emit(
+        3,
+        SessionEventKind::AgentMessageChunk {
+            text: "After".into(),
+        },
+    );
+    fixture.wait("session-agent-3");
+    click_copy_message(&mut fixture, 1);
+    assert_eq!(
+        read_clipboard(&mut fixture),
+        "**Before**\nReport\nDone\nAfter"
+    );
+}
+
+#[gpui::test]
+async fn rich_view_keyboard_actions(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.emit(
+        1,
+        view_event(serde_json::json!([{"type":"tabs","tabs":[
+            {"label":"First","widgets":[{"type":"callout","text":"Start"}]},
+            {"label":"Second","widgets":[{"type":"table","columns":["Name"],"rows":[["b"],["a"]]}]}
+        ]}])),
+    );
+    fixture.click("session-view-tab-1-0-0");
+    fixture.view.simulate_keystrokes("tab enter");
+    fixture.wait("session-view-table-head-1-0-1-0-0");
+    fixture.view.simulate_keystrokes("tab enter");
+    fixture.view.run_until_parked_with_frame();
+    let a = fixture.wait("session-view-table-row-1-0-1-0-1");
+    let b = fixture.wait("session-view-table-row-1-0-1-0-0");
+    assert!(a.top() < b.top());
+    clear_clipboard(&mut fixture);
+    fixture.view.simulate_keystrokes("tab enter");
+    fixture.view.run_until_parked_with_frame();
+    assert!(read_clipboard(&mut fixture).starts_with("Report\n"));
+    fixture.click("session-view-tab-1-0-0");
+    fixture.view.simulate_keystrokes("shift-tab enter");
+    fixture.wait("view-tab-frame");
+}
+
+#[gpui::test]
+async fn rich_view_outside_link_warns_on_hover(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.emit(
+        1,
+        view_event(serde_json::json!([{"type":"file_link","path":"/work/other/tab_bar.rs"}])),
+    );
+    let link = fixture.wait("view-file-link");
+    fixture
+        .view
+        .simulate_mouse_move(link.center(), None, Modifiers::default());
+    fixture.advance(800);
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("tooltip-Outside the Workspace: /work/other/tab_bar.rs")
+            .is_some()
+    );
+}
+
+#[gpui::test]
+async fn rich_view_nested_graphs_keep_independent_details(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    let group = |title| {
+        serde_json::json!({"type":"tabs","tabs":[
+            {"label":"Files","widgets":[
+                {"type":"file_link","path":"src/lib.rs"},
+                {"type":"graph","nodes":[{"id":"a","title":title,"detail":"File","path":"src/main.rs"}],"edges":[]}
+            ]},
+            {"label":"Other","widgets":[{"type":"callout","text":"Note"}]}
+        ]})
+    };
+    fixture.emit(
+        1,
+        view_event(serde_json::json!([group("One"), group("Two")])),
+    );
+    fixture.wait("session-view-1");
+    for selector in ["view-widget-1-0-0-0", "view-widget-1-1-0-0"] {
+        assert!(fixture.view.drawn_bounds(selector).is_some());
+    }
+    for selector in ["view-widget-1-0-0-1", "view-widget-1-1-0-1"] {
+        let before = fixture.wait(selector);
+        fixture
+            .view
+            .simulate_click(before.center(), Modifiers::default());
+        fixture.view.run_until_parked_with_frame();
+        assert!(fixture.wait(selector).size.height > before.size.height);
+    }
+}
+
 fn click_copy_message(fixture: &mut Fixture, seq: u64) {
     let selector: &'static str = Box::leak(format!("session-copy-message-{seq}").into_boxed_str());
     let bounds = fixture.wait(selector);

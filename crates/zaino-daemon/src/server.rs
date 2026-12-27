@@ -3,6 +3,7 @@
 mod auth;
 mod connection;
 mod display;
+pub(crate) use display::tool_definitions as display_tools;
 mod handlers;
 mod handshake;
 mod head_watcher;

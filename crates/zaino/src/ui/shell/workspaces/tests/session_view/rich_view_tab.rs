@@ -108,6 +108,61 @@ async fn view_tab_shows_full_content_and_focuses_the_open_tab(app: &mut TestAppC
 }
 
 #[gpui::test]
+async fn restored_view_tab_reads_second_history_page(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait(format!("session-{}", fixture.session_id).leak());
+    let workspace = fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        shell.workspace_shell.model.current().unwrap().to_owned()
+    });
+    let session = fixture
+        .client
+        .session_get(SessionGetParams {
+            session_id: fixture.session_id.clone(),
+        })
+        .await
+        .unwrap()
+        .session;
+    fixture.client.set_session_subscribe_pages(vec![
+        subscribe_page(
+            &session,
+            vec![replay_event(&fixture.session_id, 1, "Before")],
+            true,
+            2,
+        ),
+        subscribe_page(
+            &session,
+            vec![SessionEventEnvelope {
+                session_id: fixture.session_id.clone(),
+                seq: 2,
+                timestamp_ms: 0,
+                event: view_event("Restored view", serde_json::json!([graph_widget(2)])),
+            }],
+            false,
+            2,
+        ),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace-tabs.json");
+    write_layout(&fixture.runtime, &path, &workspace, &fixture.session_id, 2);
+    fixture.view.background_executor().allow_parking();
+    let init = fixture.client.initialize().await.unwrap();
+    let client = fixture.client.clone();
+    fixture.root_shell.update(&mut fixture.view, |shell, cx| {
+        shell
+            .workspace_shell
+            .model
+            .replace(crate::model::workspaces::Workspaces::default());
+        shell.workspace_shell.path = Some(path.clone());
+        shell.workspace_shell.loaded = false;
+        shell.attach_daemon(client.clone(), init.clone(), None, cx);
+    });
+    fixture.wait("tab-label-1");
+    fixture.click("tab-label-1");
+    fixture.wait("view-tab-frame");
+    fixture.wait("session-graph-node-0");
+}
+
+#[gpui::test]
 async fn restored_view_tab_replays_the_view_and_handles_a_missing_view(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.wait(format!("session-{}", fixture.session_id).leak());

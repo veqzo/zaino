@@ -153,7 +153,14 @@ fn stack_height(widgets: &[Widget], prefix: &[usize], ui: &ViewState) -> f32 {
         sizes.push(size);
         index += consumed;
     }
-    metrics::stack_height(sizes, metrics::TABS_GAP)
+    metrics::stack_height(
+        sizes,
+        if prefix.is_empty() {
+            metrics::BLOCK_GAP
+        } else {
+            metrics::TABS_GAP
+        },
+    )
 }
 
 fn total_height(view: &View, ui: &ViewState) -> f32 {
@@ -257,18 +264,37 @@ impl ZainoShell {
                 return div().child(marked("view-error", seq).child(invalid_view(reason, code)));
             }
         };
-        let text = view.text();
+        let copy_shell = shell.clone();
+        let copy_session = id.to_owned();
+        let group = gpui::SharedString::from(format!("view-{seq}"));
         let copy = marked("copy-message", seq)
+            .absolute()
+            .bottom(unit(2.))
+            .right(unit(8.))
+            .bg(colors::BG_SURFACE.to_hsla())
+            .opacity(0.)
+            .group_hover(group.clone(), |style| style.opacity(1.))
+            .focus(|style| style.opacity(1.))
             .keyboard_control()
             .cursor_pointer()
             .text_color(colors::TEXT_MUTED.to_hsla())
             .text_size(unit(12.))
             .child("Copy message")
             .on_click(move |_, _, cx| {
-                cx.write_clipboard(
-                    ClipboardKind::Standard,
-                    ClipboardItem::new_string(text.clone()),
-                );
+                drop(copy_shell.update(cx, |shell, cx| {
+                    if let Some(text) = shell
+                        .workspace_shell
+                        .sessions
+                        .timelines
+                        .get(&copy_session)
+                        .and_then(|timeline| timeline.message_text(seq))
+                    {
+                        cx.write_clipboard(
+                            ClipboardKind::Standard,
+                            ClipboardItem::new_string(text),
+                        );
+                    }
+                }));
             });
         let open = marked("open-tab", seq)
             .keyboard_control()
@@ -304,7 +330,6 @@ impl ZainoShell {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(view.title.clone()),
             )
-            .child(copy)
             .child(open);
         let mut content = div().flex().flex_col().gap(unit(16.)).child(header);
         let mut height = 52_f32;
@@ -341,7 +366,7 @@ impl ZainoShell {
         if total_height(view, ui) > metrics::MAX_FRAME_HEIGHT || index < view.widgets.len() {
             frame = frame.child(view_fade(seq));
         }
-        div().child(frame)
+        div().relative().group(group).child(frame).child(copy)
     }
 
     pub(in crate::ui::shell::workspaces) fn render_view_full(
@@ -470,6 +495,20 @@ impl ZainoShell {
                 self.render_tabs_block(id, seq, &path, tabs, ui, shell, window, cx, full)
             }
         };
+        let block = if matches!(
+            widgets[index],
+            Widget::Graph { .. } | Widget::FileLink { .. }
+        ) {
+            let scope = format!("view-widget-{seq}-{}", state::path_key(&path));
+            div().child(
+                div()
+                    .id(gpui::SharedString::from(scope.clone()))
+                    .debug_selector(move || scope.clone())
+                    .child(block),
+            )
+        } else {
+            block
+        };
         (block, size, 1)
     }
 
@@ -559,21 +598,24 @@ impl ZainoShell {
         let Ok((full, _)) = resolve_file_link(&editor, root, &file) else {
             return div().child(path.to_owned());
         };
-        let label = if is_inside_workspace(&editor, root, &full) {
-            path.to_owned()
-        } else {
-            format!("Outside the Workspace: {full}")
-        };
+        let outside = !is_inside_workspace(&editor, root, &full);
+        let mut link = div()
+            .id(("view-file", index))
+            .debug_selector(|| "view-file-link".into());
+        if outside {
+            link = link.tooltip(crate::ui::sync_row::sync_tooltip(
+                format!("Outside the Workspace: {full}").into(),
+            ));
+        }
         let shell = shell.clone();
         let session = id.to_owned();
         div().h(unit(20.)).child(
-            div()
-                .id(("view-file", index))
-                .keyboard_control()
+            link.keyboard_control()
                 .cursor_pointer()
-                .underline()
+                .font_family(self.fonts.mono.clone())
+                .text_color(colors::ACCENT_TEXT.to_hsla())
                 .truncate()
-                .child(label)
+                .child(path.to_owned())
                 .on_click(move |_, _, cx| {
                     drop(shell.update(cx, |shell, cx| {
                         shell.open_agent_file_link(&session, &file, cx);

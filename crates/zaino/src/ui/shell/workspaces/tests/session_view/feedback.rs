@@ -493,3 +493,80 @@ async fn short_permission_command_allows_immediately_and_next_long_locks_again(
         "Second request in queue must start locked until read"
     );
 }
+
+#[gpui::test]
+async fn session_island_sits_above_settings_save_bar_and_resets_after_discard(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+
+    emit_permission(&fixture, 1, "req-island", "cargo test".into());
+    fixture.wait("session-permission-card-1");
+
+    // Navigate to Settings so the Session island shows for the background session.
+    fixture.click("nav-settings");
+    let initial_island = fixture.wait("session-island");
+    let initial_gap = f32::from(
+        fixture
+            .view
+            .update(|window, _| window.viewport_size().height)
+            - initial_island.bottom(),
+    );
+    fixture.root_shell.update(&mut fixture.view, |shell, cx| {
+        shell.settings_page.update(
+            cx,
+            crate::ui::views::settings::SettingsPage::toggle_reduce_motion,
+        );
+    });
+    for (w, h) in [(1280.0, 800.0), (1024.0, 700.0)] {
+        fixture.view.simulate_resize(gpui::size(px(w), px(h)));
+        fixture.view.run_until_parked_with_frame();
+        let save_bar = fixture.wait("settings-save-bar");
+        for _ in 0..8 {
+            fixture.view.run_until_parked_with_frame();
+            if fixture
+                .view
+                .drawn_bounds("session-island")
+                .is_some_and(|island| island.bottom() <= save_bar.top())
+            {
+                break;
+            }
+        }
+        let island = fixture.wait("session-island");
+        assert!(
+            island.bottom() <= save_bar.top(),
+            "collapsed island {island:?} must sit above save bar {save_bar:?} at {w}x{h}"
+        );
+        fixture.click("session-island");
+        fixture.wait("session-island-expanded");
+        let expanded = fixture.wait("session-island");
+        assert!(
+            expanded.bottom() <= save_bar.top(),
+            "expanded island {expanded:?} must sit above save bar {save_bar:?} at {w}x{h}"
+        );
+        // Collapse again before next resize.
+        fixture.click("session-island");
+        fixture.view.run_until_parked_with_frame();
+    }
+    fixture.click("settings-discard");
+    let mut gap = f32::MAX;
+    for _ in 0..8 {
+        fixture.view.run_until_parked_with_frame();
+        let viewport_h = fixture
+            .view
+            .update(|window, _| window.viewport_size().height);
+        if let Some(island) = fixture.view.drawn_bounds("session-island") {
+            gap = f32::from(viewport_h - island.bottom());
+            if (gap - initial_gap).abs() <= 1.0 {
+                break;
+            }
+        }
+    }
+    assert!(
+        (gap - initial_gap).abs() <= 1.0,
+        "expected island to return to initial gap {initial_gap}px after Discard, got {gap}"
+    );
+}

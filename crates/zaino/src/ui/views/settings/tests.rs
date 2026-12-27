@@ -399,6 +399,7 @@ async fn settings_save_completion_starts_the_queued_write(app: &mut TestAppConte
             scripts: None,
             rtk_status: None,
             save_queue: ClientSaveQueue::default(),
+            save_bar_height: std::rc::Rc::new(std::cell::Cell::new(None)),
         })
     });
 
@@ -487,6 +488,7 @@ fn focused_machine_field(
             scripts: None,
             rtk_status: None,
             save_queue: ClientSaveQueue::default(),
+            save_bar_height: std::rc::Rc::new(std::cell::Cell::new(None)),
         }
     })
 }

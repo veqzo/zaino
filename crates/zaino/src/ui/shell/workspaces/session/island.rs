@@ -139,11 +139,15 @@ const ISLAND_MAX_CHARS: usize = 400;
 fn island_bottom_offset(
     has_composer: bool,
     composer_height: Option<gpui::Pixels>,
+    save_bar_height: Option<gpui::Pixels>,
     rem_size: gpui::Pixels,
 ) -> gpui::Pixels {
+    let gap = unit(12.0).to_pixels(rem_size);
     if has_composer {
         let composer_h = composer_height.unwrap_or_else(|| unit(144.0).to_pixels(rem_size));
-        composer_h + unit(12.0).to_pixels(rem_size)
+        composer_h + gap
+    } else if let Some(bar_h) = save_bar_height {
+        bar_h + gap
     } else {
         unit(16.0).to_pixels(rem_size)
     }
@@ -260,9 +264,13 @@ impl ZainoShell {
         };
         let has_composer = self.connection.is_connected()
             && viewed.is_some_and(|id| workspace.model.session(id).is_some());
+        let save_bar_height = (self.state.route == NavRoute::Settings)
+            .then(|| self.settings_page.read(cx).save_bar_height())
+            .flatten();
         let bottom = island_bottom_offset(
             has_composer,
             workspace.sessions.composer_height.get(),
+            save_bar_height,
             window.rem_size(),
         );
         let connected = self.connection.is_connected();

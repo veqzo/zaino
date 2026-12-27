@@ -76,6 +76,8 @@ pub(crate) enum SettingsEvent {
     HoldDelete(HoldDeleteRequest),
     /// Dismiss the shell's hold-to-delete dialog.
     CloseHoldDelete,
+    /// The Settings save bar appeared, disappeared, or changed height.
+    SaveBarChanged,
     /// The Daemon archived a worktree Workspace; update the sidebar and tabs.
     WorkspaceArchived {
         /// Archived Workspace identifier.
@@ -168,6 +170,7 @@ pub(crate) struct SettingsPage {
     archive_busy: bool,
     archive_seq: u64,
     archive_feedback: Option<ArchiveFeedback>,
+    save_bar_height: std::rc::Rc<std::cell::Cell<Option<gpui::Pixels>>>,
     /// One entry per script operation, oldest first.
     script_runs: Vec<ScriptRunView>,
     approval_refresh: ApprovalRefresh,
@@ -188,6 +191,10 @@ impl Drop for SettingsPage {
 }
 
 impl SettingsPage {
+    pub(crate) fn save_bar_height(&self) -> Option<gpui::Pixels> {
+        self.save_bar_height.get()
+    }
+
     pub(crate) fn set_connections(
         &mut self,
         connections: gpui::Entity<crate::ui::shell::daemons::Connections>,
@@ -283,6 +290,7 @@ impl SettingsPage {
             archive_busy: false,
             archive_seq: 0,
             archive_feedback: None,
+            save_bar_height: std::rc::Rc::new(std::cell::Cell::new(None)),
             script_runs: Vec::new(),
             rtk: RtkView::Pending("Disconnected"),
             approval_refresh: ApprovalRefresh::default(),

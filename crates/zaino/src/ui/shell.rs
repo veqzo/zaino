@@ -1643,18 +1643,6 @@ impl ZainoShell {
         {
             overlays.push(overlay);
         }
-        if let Some(dialog) = &self.hold_delete_dialog {
-            overlays.push(
-                Layer::Overlay
-                    .raise(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .child(dialog.clone().cached(overlay_fill())),
-                    )
-                    .into_any_element(),
-            );
-        }
         overlays
     }
 }
@@ -1711,6 +1699,24 @@ impl Render for ZainoShell {
             self.retry_focus_pending = false;
             window.focus(&self.root_focus, cx);
         }
+        let mut dialogs: Vec<_> = self
+            .restart_dialog(window, cx)
+            .into_iter()
+            .chain(daemon_dialogs)
+            .chain(self.leave_dialog(window, cx))
+            .map(|dialog| (dialog.kind, dialog.into_any_element()))
+            .collect();
+        if let Some(dialog) = &self.hold_delete_dialog {
+            dialogs.push((
+                crate::ui::components::DialogKind::Hold,
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(dialog.clone().cached(overlay_fill()))
+                    .into_any_element(),
+            ));
+        }
+        dialogs.sort_by_key(|(kind, _)| *kind);
         // The overlays are siblings of the shell, so its keys and text style are set here.
         crate::theme::typography(crate::theme::TextRole::Body)
             .relative()
@@ -1740,19 +1746,11 @@ impl Render for ZainoShell {
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(self.shell_view.clone().cached(overlay_fill()))
             .child(self.wake.clone())
-            .children(
-                self.restart_dialog(window, cx)
-                    .map(|dialog| Layer::Overlay.raise(dialog)),
-            )
             .children(overlays)
             .children(
-                self.leave_dialog(window, cx)
-                    .map(|dialog| Layer::Overlay.raise(dialog)),
-            )
-            .children(
-                daemon_dialogs
+                dialogs
                     .into_iter()
-                    .map(|dialog| Layer::Overlay.raise(dialog)),
+                    .map(|(_, dialog)| Layer::Overlay.raise(dialog)),
             )
             .child(crate::ui::text_input::caret_layer(window, cx))
             .into_any_element()

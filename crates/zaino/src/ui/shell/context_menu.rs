@@ -159,6 +159,9 @@ impl ContextMenuView {
         let Some(menu) = &mut self.open else {
             return Key::NotOpen;
         };
+        if menu.actions.is_empty() && matches!(key, "up" | "down" | "enter") {
+            return Key::Handled;
+        }
         let count = menu.actions.len();
         let selected = menu.selection.resolve(&menu.actions, |action| action);
         let next = match key {

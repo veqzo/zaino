@@ -63,6 +63,8 @@ impl PaletteView {
         reduce_motion: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus = cx.focus_handle().tab_stop(true);
+        crate::ui::components::register_palette(&focus, cx);
         Self {
             shell,
             models: Vec::new(),
@@ -70,7 +72,7 @@ impl PaletteView {
             open: false,
             query: String::new(),
             selection: Selection::default(),
-            focus: cx.focus_handle().tab_stop(true),
+            focus,
             return_focus: None,
             focus_pending: false,
             rise: Tween::settled(1.0, RISE_DURATION, reduce_motion),

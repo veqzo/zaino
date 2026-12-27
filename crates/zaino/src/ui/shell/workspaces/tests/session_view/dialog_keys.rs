@@ -261,3 +261,139 @@ async fn dialog_recovers_after_blur(app: &mut TestAppContext) {
         );
     }
 }
+
+#[gpui::test]
+async fn search_above_dialog_gets_text_and_escape(app: &mut TestAppContext) {
+    for &kind in DialogKind::ALL {
+        let mut f = Fixture::new(app).await.unwrap();
+        f.activate();
+        let (selector, _) = open(&mut f, kind);
+        f.wait(selector);
+        f.advance(300);
+        f.view.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-k"
+        } else {
+            "ctrl-k"
+        });
+        // An input event can force a draw before the next display tick.
+        f.view.update(|window, cx| drop(window.draw(cx)));
+        if matches!(kind, DialogKind::Pin | DialogKind::Package) {
+            assert!(f.view.drawn_bounds("palette-input").is_none());
+        } else {
+            assert!(f.view.drawn_bounds("palette-input").is_some());
+            let search = f.root_shell.read_with(&f.view, |shell, cx| {
+                shell.palette_view.read(cx).focus.clone()
+            });
+            assert!(
+                f.view.update(|window, _| search.is_focused(window)),
+                "{kind:?} took focus from Search on its first frame"
+            );
+            assert!(f.view.drawn_bounds("palette-item-0").is_some());
+            f.view.simulate_input("zzzznomatchingcommand");
+            f.view.run_until_parked_with_frame();
+            assert!(
+                f.view.drawn_bounds("palette-item-0").is_none(),
+                "{kind:?} took text from Search"
+            );
+            press(&mut f, "escape");
+            assert!(
+                f.view.drawn_bounds("palette-input").is_none(),
+                "{kind:?} took Escape from Search"
+            );
+            assert!(f.view.drawn_bounds(selector).is_some());
+        }
+        press(&mut f, "escape");
+        assert!(
+            f.view.drawn_bounds(selector).is_none(),
+            "{kind:?} did not regain focus"
+        );
+    }
+}
+
+#[gpui::test]
+async fn quit_above_another_dialog_gets_escape_first(app: &mut TestAppContext) {
+    for &kind in DialogKind::ALL {
+        // Quit and Leave share one pending question.
+        if matches!(kind, DialogKind::Quit | DialogKind::Leave) {
+            continue;
+        }
+        let mut f = Fixture::new(app).await.unwrap();
+        f.activate();
+        if matches!(kind, DialogKind::AddDaemon) {
+            f.open_session();
+            f.click("session-composer");
+            f.view.simulate_input("draft");
+        }
+        let (selector, _) = open(&mut f, kind);
+        f.wait(selector);
+        if matches!(kind, DialogKind::AddDaemon) {
+            assert!(
+                f.view
+                    .update(|_, cx| ZainoShell::confirm_quit(&f.root_shell, cx))
+            );
+        } else {
+            assert!(
+                f.root_shell
+                    .update(&mut f.view, |shell, cx| shell.ask_quit(1, |_| {}, cx))
+            );
+        }
+        f.wait("draft-quit");
+        let before = f.view.update(|window, cx| window.focused(cx));
+        f.view.update(|window, cx| drop(window.draw(cx)));
+        assert_eq!(
+            before,
+            f.view.update(|window, cx| window.focused(cx)),
+            "Quit and {kind:?} traded focus between frames"
+        );
+        press(&mut f, "escape");
+        assert!(
+            f.view.drawn_bounds("draft-quit").is_none(),
+            "Quit lost Escape to {kind:?}"
+        );
+        assert!(
+            f.view.drawn_bounds(selector).is_some(),
+            "{kind:?} closed behind Quit"
+        );
+        press(&mut f, "escape");
+        assert!(
+            f.view.drawn_bounds(selector).is_none(),
+            "{kind:?} did not regain focus"
+        );
+    }
+}
+
+#[gpui::test]
+async fn quit_and_leave_buttons_are_above_add_daemon(app: &mut TestAppContext) {
+    for dirty in [false, true] {
+        let mut f = Fixture::new(app).await.unwrap();
+        f.activate();
+        let (selector, _) = open(&mut f, DialogKind::AddDaemon);
+        f.wait(selector);
+        f.root_shell.update(&mut f.view, |shell, cx| {
+            if dirty {
+                shell.settings_page.update(
+                    cx,
+                    crate::ui::views::settings::SettingsPage::toggle_reduce_motion,
+                );
+                assert!(shell.ask_leave(|_| {}, cx));
+            } else {
+                assert!(shell.ask_quit(1, |_| {}, cx));
+            }
+        });
+        let question = if dirty {
+            "settings-leave-save"
+        } else {
+            "draft-quit"
+        };
+        f.wait(question);
+        f.advance(300);
+        f.click("settings-stay");
+        assert!(
+            f.view.drawn_bounds(question).is_none(),
+            "{question} was behind Add Daemon"
+        );
+        assert!(f.view.drawn_bounds(selector).is_some());
+        press(&mut f, "escape");
+        assert!(f.view.drawn_bounds(selector).is_none());
+    }
+}

@@ -99,7 +99,7 @@ impl gpui::RenderOnce for Popover {
 }
 macro_rules! dialogs {
     ($($kind:ident => $id:literal),+ $(,)?) => {
-        #[derive(Clone, Copy, Debug)]
+        #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
         pub(crate) enum DialogKind { $($kind),+ }
         impl DialogKind {
             #[cfg(all(test, debug_assertions))]
@@ -111,15 +111,16 @@ macro_rules! dialogs {
     };
 }
 
+// Back to front. The shell orders its overlays by the same list.
 dialogs! {
-    Quit => "settings-leave-dialog",
-    Leave => "settings-leave-dialog",
-    Restart => "restart-dialog",
-    AddDaemon => "add-daemon-dialog",
-    RemoveDaemon => "remove-daemon-dialog",
     Package => "add-package",
     Pin => "ticket-pin",
+    Restart => "restart-dialog",
     Hold => "hold-delete",
+    AddDaemon => "add-daemon-dialog",
+    RemoveDaemon => "remove-daemon-dialog",
+    Leave => "settings-leave-dialog",
+    Quit => "settings-leave-dialog",
 }
 
 type DialogAction = Box<dyn Fn(&(), &mut Window, &mut App)>;
@@ -171,7 +172,7 @@ impl gpui::RenderOnce for Dialog {
             .bg(colors::BG_POPOVER.to_hsla())
             .border_1()
             .border_color(colors::BORDER_POPOVER.to_hsla());
-        let scope = dialog_scope(id, window, cx);
+        let scope = dialog_scope(self.kind, window, cx);
         let previous = scope.clone();
         let single = matches!(self.kind, DialogKind::Hold | DialogKind::Pin);
         let activation = std::rc::Rc::new(self.activation);
@@ -236,20 +237,35 @@ impl gpui::RenderOnce for Dialog {
     }
 }
 
-fn dialog_scope(id: &str, window: &mut Window, cx: &mut App) -> gpui::FocusHandle {
+#[derive(Default)]
+struct DialogScopes {
+    dialogs: Vec<(DialogKind, gpui::WeakFocusHandle)>,
+    palettes: Vec<gpui::WeakFocusHandle>,
+}
+impl gpui::Global for DialogScopes {}
+
+pub(crate) fn register_palette(focus: &gpui::FocusHandle, cx: &mut App) {
+    let palettes = &mut cx.default_global::<DialogScopes>().palettes;
+    palettes.retain(|handle| handle.upgrade().is_some());
+    palettes.push(focus.downgrade());
+}
+
+fn dialog_scope(kind: DialogKind, window: &mut Window, cx: &mut App) -> gpui::FocusHandle {
+    let id = kind.id();
     let state = window.use_keyed_state(
         gpui::ElementId::Name(format!("{id}-scope").into()),
         cx,
         |window, cx| {
             let scope = cx.focus_handle();
-            let restore = scope.clone();
+            let dialogs = &mut cx.default_global::<DialogScopes>().dialogs;
+            dialogs.retain(|(_, handle)| handle.upgrade().is_some());
+            dialogs.push((kind, scope.downgrade()));
             let subscription = window.on_focus_out(&scope, cx, move |_, window, cx| {
-                restore_dialog_focus(&restore, window, cx);
+                restore_dialog_focus(window, cx);
             });
             // A second blur can occur before GPUI records the restored focus path.
-            let fallback = scope.clone();
             let lost = cx.on_focus_lost(window, move |_, window, cx| {
-                restore_dialog_focus(&fallback, window, cx);
+                restore_dialog_focus(window, cx);
             });
             (scope, subscription, lost)
         },
@@ -257,15 +273,32 @@ fn dialog_scope(id: &str, window: &mut Window, cx: &mut App) -> gpui::FocusHandl
     state.read(cx).0.clone()
 }
 
-fn restore_dialog_focus(scope: &gpui::FocusHandle, window: &mut Window, cx: &mut App) {
-    // A closing dialog must not reclaim focus or interrupt a pending focus change.
-    if window.is_window_active()
-        && scope.is_rendered(window)
+fn restore_dialog_focus(window: &mut Window, cx: &mut App) {
+    if !window.is_window_active() {
+        return;
+    }
+    let scopes = cx.global::<DialogScopes>();
+    // Cached views can keep their handles alive after the overlay closes.
+    if scopes
+        .palettes
+        .iter()
+        .filter_map(gpui::WeakFocusHandle::upgrade)
+        .any(|focus| focus.is_rendered(window))
+    {
+        return;
+    }
+    let top = scopes
+        .dialogs
+        .iter()
+        .filter_map(|(kind, handle)| Some((*kind, handle.upgrade()?)))
+        .filter(|(_, scope)| scope.is_rendered(window))
+        .max_by_key(|(kind, _)| *kind);
+    if let Some((_, scope)) = top
         && window
             .focused(cx)
-            .is_none_or(|focus| focus.is_rendered(window))
+            .is_none_or(|focus| focus.is_rendered(window) && !scope.contains(&focus, window))
     {
-        window.focus(scope, cx);
+        window.focus(&scope, cx);
     }
 }
 

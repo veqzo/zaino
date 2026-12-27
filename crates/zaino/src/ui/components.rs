@@ -134,6 +134,12 @@ pub(crate) enum Activation {
     },
 }
 
+impl Activation {
+    fn field_focused(&self, window: &Window) -> bool {
+        matches!(self, Self::Fields(fields) if fields.iter().any(|(focus, _)| focus.is_focused(window)))
+    }
+}
+
 #[derive(gpui::IntoElement)]
 pub(crate) struct Dialog {
     pub(crate) kind: DialogKind,
@@ -194,6 +200,8 @@ impl gpui::RenderOnce for Dialog {
                 let key = event.keystroke.key.as_str();
                 match key {
                     "escape" => (self.cancel)(&(), window, cx),
+                    // Windows types into a field only if its key press stays unhandled.
+                    "space" if activation.field_focused(window) => return,
                     "enter" | "space" => match activation.as_ref() {
                         Activation::Hold { press, .. } => {
                             window.prevent_default();

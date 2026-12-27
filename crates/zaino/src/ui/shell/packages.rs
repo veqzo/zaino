@@ -4,8 +4,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use gpui::{
-    Context, Entity, EntityId, EventEmitter, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    Styled as _, WeakEntity, Window, div,
+    Context, Entity, EntityId, EventEmitter, IntoElement, ParentElement as _, Render, Styled as _,
+    WeakEntity, Window, div,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
@@ -201,7 +201,7 @@ impl SkillPackagesPage {
         self.notify_dialog(cx);
     }
 
-    pub(super) fn packages_dialog_enter(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn packages_dialog_enter(&mut self, cx: &mut Context<Self>) {
         let phase = self
             .model
             .add_dialog
@@ -215,23 +215,6 @@ impl SkillPackagesPage {
             _ => {}
         }
         self.notify_dialog(cx);
-    }
-
-    pub(crate) fn packages_dialog_key(
-        &mut self,
-        field: DialogField,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.model.add_dialog.is_some() && event.keystroke.key == "tab" {
-            let target = match field {
-                DialogField::Repo => &self.focus.dialog_ref,
-                DialogField::GitRef => &self.focus.dialog_repo,
-            };
-            window.focus(target, cx);
-            self.notify_dialog(cx);
-        }
     }
 
     pub(crate) fn packages_set_text(

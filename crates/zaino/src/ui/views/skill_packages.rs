@@ -2,7 +2,7 @@
 
 use gpui::EntityId;
 use gpui::{
-    Context, Div, FocusHandle, InteractiveElement as _, KeyDownEvent, ParentElement as _,
+    Context, Div, FocusHandle, InteractiveElement as _, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
@@ -13,7 +13,7 @@ use crate::model::packages::{
 };
 use crate::theme::{colors, layout, tabular_figures, unit};
 use crate::ui::KeyboardControl as _;
-use crate::ui::components::{Button, Dialog, button, surface};
+use crate::ui::components::{Activation, Button, Dialog, DialogKind, button, surface};
 use crate::ui::shell::SkillPackagesPage;
 use crate::ui::shell::packages::PackagesEvent;
 use crate::ui::text_input::text_field;
@@ -44,6 +44,19 @@ pub(crate) struct SkillPackagesFocus {
 }
 
 impl SkillPackagesFocus {
+    fn activation(&self, cx: &Context<SkillPackagesPage>) -> Activation {
+        Activation::Fields(vec![
+            (
+                self.dialog_repo.clone(),
+                Box::new(cx.listener(|page, (), _, cx| page.packages_dialog_enter(cx))),
+            ),
+            (
+                self.dialog_ref.clone(),
+                Box::new(cx.listener(|page, (), _, cx| page.packages_dialog_enter(cx))),
+            ),
+        ])
+    }
+
     /// Allocates focus handles for the Add package dialog.
     pub(crate) fn new(cx: &mut Context<SkillPackagesPage>) -> Self {
         Self {
@@ -51,11 +64,6 @@ impl SkillPackagesFocus {
             footer_last: cx.focus_handle().tab_stop(true),
             dialog_ref: cx.focus_handle().tab_stop(true),
         }
-    }
-
-    /// One of the text fields has the focus.
-    pub(crate) fn in_field(&self, window: &Window) -> bool {
-        self.dialog_repo.is_focused(window) || self.dialog_ref.is_focused(window)
     }
 }
 
@@ -581,7 +589,9 @@ pub(crate) fn render_add_dialog(
 
     let footer = add_footer(view_model, focus, window, cx);
     Some(Dialog {
-        id: "add-package",
+        kind: DialogKind::Package,
+        cancel: Box::new(cx.listener(|page, (), _, cx| page.packages_close_dialog(cx))),
+        activation: focus.activation(cx),
         width: DIALOG_WIDTH,
         body: body.child(footer),
         on_scrim: None,
@@ -687,10 +697,7 @@ fn render_text_field(
         .font_family(fonts.mono.clone())
         .font_features(crate::theme::mono_no_ligatures())
         .text_size(unit(12.0))
-        .cursor_text()
-        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-            this.packages_dialog_key(field, event, window, cx);
-        }));
+        .cursor_text();
     let shell_entity = cx.entity();
     let input = text_field(
         input,

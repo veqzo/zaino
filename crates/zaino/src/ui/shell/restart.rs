@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::components::{Button, Dialog, button};
+use crate::ui::components::{Activation, Button, Dialog, DialogKind, button};
 
 pub(super) struct Restart {
     target: gpui::WeakEntity<ZainoShell>,
@@ -58,12 +58,6 @@ impl ZainoShell {
             .flex_col()
             .gap(unit(16.))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_key_down(cx.listener(|shell, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    shell.cancel_restart(cx);
-                    cx.stop_propagation();
-                }
-            }))
             .child(
                 div()
                     .text_size(unit(18.))
@@ -110,7 +104,9 @@ impl ZainoShell {
                     ),
             );
         Some(Dialog {
-            id: "restart-dialog",
+            kind: DialogKind::Restart,
+            cancel: Box::new(cx.listener(|shell, (), _, cx| shell.cancel_restart(cx))),
+            activation: Activation::Buttons,
             width: 440.,
             body,
             on_scrim: Some(Box::new(move |_, _, cx| {

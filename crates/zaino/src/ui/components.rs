@@ -97,9 +97,47 @@ impl gpui::RenderOnce for Popover {
             .shadow(floating_shadow(18., 40., 0.55, window))
     }
 }
+macro_rules! dialogs {
+    ($($kind:ident => $id:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug)]
+        pub(crate) enum DialogKind { $($kind),+ }
+        impl DialogKind {
+            #[cfg(all(test, debug_assertions))]
+            pub(crate) const ALL: &[Self] = &[$(Self::$kind),+];
+            fn id(self) -> &'static str {
+                match self { $(Self::$kind => $id),+ }
+            }
+        }
+    };
+}
+
+dialogs! {
+    Quit => "settings-leave-dialog",
+    Leave => "settings-leave-dialog",
+    Restart => "restart-dialog",
+    AddDaemon => "add-daemon-dialog",
+    RemoveDaemon => "remove-daemon-dialog",
+    Package => "add-package",
+    Pin => "ticket-pin",
+    Hold => "hold-delete",
+}
+
+type DialogAction = Box<dyn Fn(&(), &mut Window, &mut App)>;
+
+pub(crate) enum Activation {
+    Buttons,
+    Fields(Vec<(gpui::FocusHandle, DialogAction)>),
+    Hold {
+        press: DialogAction,
+        release: DialogAction,
+    },
+}
+
 #[derive(gpui::IntoElement)]
 pub(crate) struct Dialog {
-    pub(crate) id: &'static str,
+    pub(crate) kind: DialogKind,
+    pub(crate) cancel: DialogAction,
+    pub(crate) activation: Activation,
     pub(crate) width: f32,
     pub(crate) body: Div,
     /// Runs on a press on the scrim. The body must stop its own presses.
@@ -112,13 +150,14 @@ pub(crate) type ScrimAction = Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mu
 impl gpui::RenderOnce for Dialog {
     fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
         use gpui::prelude::FluentBuilder as _;
-        let progress = entrance(self.id, 200, window, cx);
+        let id = self.kind.id();
+        let progress = entrance(id, 200, window, cx);
         let scrim = entrance("dialog-scrim", 140, window, cx);
         let rem = window.rem_size();
         let scale = f32::from(unit(1.0).to_pixels(rem));
         let max_height =
             (f32::from(window.viewport_size().height) / scale - DIALOG_MARGIN * 2.0).max(200.0);
-        let scroll_name = format!("{}-body", self.id);
+        let scroll_name = format!("{id}-body");
         let body = self
             .body
             .id(gpui::ElementId::Name(scroll_name.clone().into()))
@@ -132,8 +171,57 @@ impl gpui::RenderOnce for Dialog {
             .bg(colors::BG_POPOVER.to_hsla())
             .border_1()
             .border_color(colors::BORDER_POPOVER.to_hsla());
+        let scope = cx.focus_handle();
+        let previous = scope.clone();
+        let single = matches!(self.kind, DialogKind::Hold | DialogKind::Pin);
+        let activation = std::rc::Rc::new(self.activation);
+        let up = activation.clone();
         div()
-            .id(self.id)
+            .id(id)
+            .track_focus(&scope)
+            .on_action(move |_: &crate::ui::shell::FocusPrev, window, cx| {
+                if !single {
+                    cycle_focus(&previous, Window::focus_prev, window, cx);
+                }
+            })
+            .on_action(move |_: &crate::ui::shell::FocusNext, window, cx| {
+                if !single {
+                    cycle_focus(&scope, Window::focus_next, window, cx);
+                }
+            })
+            .on_key_down(move |event, window, cx| {
+                let key = event.keystroke.key.as_str();
+                match key {
+                    "escape" => (self.cancel)(&(), window, cx),
+                    "enter" | "space" => match activation.as_ref() {
+                        Activation::Hold { press, .. } => {
+                            window.prevent_default();
+                            if !event.is_held {
+                                press(&(), window, cx);
+                            }
+                        }
+                        Activation::Fields(fields) if key == "enter" => {
+                            if let Some((_, submit)) =
+                                fields.iter().find(|(focus, _)| focus.is_focused(window))
+                            {
+                                submit(&(), window, cx);
+                            }
+                        }
+                        // GPUI sends the focused button its click on key release.
+                        _ => {}
+                    },
+                    _ => return,
+                }
+                cx.stop_propagation();
+            })
+            .on_key_up(move |event, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                    && let Activation::Hold { release, .. } = up.as_ref()
+                {
+                    release(&(), window, cx);
+                    cx.stop_propagation();
+                }
+            })
             .absolute()
             .inset_0()
             .flex()
@@ -145,6 +233,24 @@ impl gpui::RenderOnce for Dialog {
             })
             .bg(gpui::black().opacity(0.74 * scrim))
             .child(crate::ui::scrollbar::scrolled(scroll_name, body))
+    }
+}
+
+fn cycle_focus(
+    scope: &gpui::FocusHandle,
+    step: fn(&mut Window, &mut App),
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let start = window.focused(cx);
+    for _ in 0..1000 {
+        step(window, cx);
+        if scope.contains_focused(window, cx) {
+            return;
+        }
+    }
+    if let Some(start) = start {
+        window.focus(&start, cx);
     }
 }
 

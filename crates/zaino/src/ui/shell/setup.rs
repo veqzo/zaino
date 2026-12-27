@@ -291,6 +291,17 @@ impl ZainoShell {
         shell.publish_models(cx);
         cx.observe_self(Self::publish_models).detach();
         shell.attach_view_models(usage_table, cx);
+        cx.subscribe(
+            &shell.pin_view,
+            |shell, _, request: &ticket_pin::PinRequest, cx| {
+                shell.change_pin(
+                    &request.id,
+                    ticket_pin::Change::Pin(Some(request.ticket.clone())),
+                    cx,
+                );
+            },
+        )
+        .detach();
         cx.subscribe(&shell.packages, |shell, page, event, cx| {
             shell.handle_packages_event(&page, event, cx);
         })

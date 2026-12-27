@@ -23,12 +23,11 @@ pub(super) enum Change {
     Unpin,
 }
 
-/// What a key did in the dialog.
-enum Key {
-    Ignored,
-    Handled,
-    Submit { id: String, ticket: String },
+pub(super) struct PinRequest {
+    pub(super) id: String,
+    pub(super) ticket: String,
 }
+impl gpui::EventEmitter<PinRequest> for PinView {}
 
 impl PinView {
     pub(super) fn is_open(&self) -> bool {
@@ -54,29 +53,21 @@ impl PinView {
         }
     }
 
-    fn key(&mut self, key: &str, cx: &mut Context<Self>) -> Key {
-        let Some(dialog) = self.dialog.as_mut() else {
-            return Key::Ignored;
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.dialog.as_mut().filter(|d| !d.pending) else {
+            return;
         };
-        let mut result = Key::Handled;
-        match key {
-            "escape" => self.dialog = None,
-            "enter" if !dialog.pending => {
-                let input = dialog.input.trim().to_owned();
-                if zaino_protocol::parse_ticket_reference(&input).is_none() {
-                    dialog.error = Some("Enter #42, owner/repo#42 or a GitHub issue URL");
-                } else {
-                    dialog.pending = true;
-                    result = Key::Submit {
-                        id: dialog.id.clone(),
-                        ticket: input,
-                    };
-                }
-            }
-            _ => return Key::Ignored,
+        let ticket = dialog.input.trim().to_owned();
+        if zaino_protocol::parse_ticket_reference(&ticket).is_none() {
+            dialog.error = Some("Enter #42, owner/repo#42 or a GitHub issue URL");
+        } else {
+            dialog.pending = true;
+            cx.emit(PinRequest {
+                id: dialog.id.clone(),
+                ticket,
+            });
         }
         cx.notify();
-        result
     }
 
     /// Ends the wait for a change of `id`. `Err` keeps the dialog open with the message.
@@ -106,15 +97,6 @@ impl ZainoShell {
     pub(super) fn open_pin(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.pin_view
             .update(cx, |view, cx| view.open(id, window, cx));
-    }
-
-    pub(super) fn pin_key(&mut self, key: &str, cx: &mut Context<Self>) {
-        match self.pin_view.update(cx, |view, cx| view.key(key, cx)) {
-            Key::Ignored => return,
-            Key::Handled => {}
-            Key::Submit { id, ticket } => self.change_pin(&id, Change::Pin(Some(ticket)), cx),
-        }
-        cx.stop_propagation();
     }
 
     pub(super) fn change_pin(&mut self, id: &str, change: Change, cx: &mut Context<Self>) {
@@ -216,7 +198,12 @@ impl PinView {
             },
         );
         Some(crate::ui::components::Dialog {
-            id: "ticket-pin",
+            kind: crate::ui::components::DialogKind::Pin,
+            cancel: Box::new(cx.listener(|view, (), _, cx| view.close(cx))),
+            activation: crate::ui::components::Activation::Fields(vec![(
+                d.focus.clone(),
+                Box::new(cx.listener(|view, (), _, cx| view.submit(cx))),
+            )]),
             width: 360.,
             on_scrim: None,
             body: div()

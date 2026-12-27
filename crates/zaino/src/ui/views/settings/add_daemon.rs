@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    Context, Div, FocusHandle, InteractiveElement as _, KeyDownEvent, ParentElement as _,
+    Context, Div, FocusHandle, InteractiveElement as _, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use tokio::sync::oneshot;
@@ -15,7 +15,7 @@ use crate::daemon_client::ssh::{
 };
 use crate::model::settings::RemoteDaemon;
 use crate::theme::{colors, unit};
-use crate::ui::components::{Button, Dialog, button};
+use crate::ui::components::{Activation, Button, Dialog, DialogKind, button};
 use crate::ui::text_input::text_field;
 
 const ALREADY_ADDED_MESSAGE: &str =
@@ -532,29 +532,6 @@ impl SettingsPage {
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .on_key_down(cx.listener(|page, event: &KeyDownEvent, window, cx| {
-                match event.keystroke.key.as_str() {
-                    "escape" => {
-                        page.close_add_daemon_dialog(window, cx);
-                        cx.stop_propagation();
-                    }
-                    "enter" => {
-                        let Some(state) = &page.add_daemon else {
-                            return;
-                        };
-                        if state.dest_focus.is_focused(window) {
-                            page.enter_add_daemon_destination(window, cx);
-                            cx.stop_propagation();
-                        } else if state.name_focus.is_focused(window) {
-                            if state.can_submit() {
-                                page.submit_add_daemon(window, cx);
-                            }
-                            cx.stop_propagation();
-                        }
-                    }
-                    _ => {}
-                }
-            }))
             .child(
                 div()
                     .text_size(unit(18.))
@@ -616,7 +593,30 @@ impl SettingsPage {
                     ),
             );
         Some(Dialog {
-            id: "add-daemon-dialog",
+            kind: DialogKind::AddDaemon,
+            cancel: Box::new(
+                cx.listener(|page, (), window, cx| page.close_add_daemon_dialog(window, cx)),
+            ),
+            activation: Activation::Fields(vec![
+                (
+                    dest_focus,
+                    Box::new(cx.listener(|page, (), window, cx| {
+                        page.enter_add_daemon_destination(window, cx);
+                    })),
+                ),
+                (
+                    name_focus,
+                    Box::new(cx.listener(|page, (), window, cx| {
+                        if page
+                            .add_daemon
+                            .as_ref()
+                            .is_some_and(AddDaemonState::can_submit)
+                        {
+                            page.submit_add_daemon(window, cx);
+                        }
+                    })),
+                ),
+            ]),
             width: ADD_DIALOG_WIDTH,
             body,
             on_scrim: Some(Box::new(move |_, window, cx| {
@@ -648,12 +648,6 @@ impl SettingsPage {
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .on_key_down(cx.listener(|page, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key.as_str() == "escape" {
-                    page.cancel_remove_daemon(cx);
-                    cx.stop_propagation();
-                }
-            }))
             .child(
                 div()
                     .flex()
@@ -697,7 +691,9 @@ impl SettingsPage {
                     ),
             );
         Some(Dialog {
-            id: "remove-daemon-dialog",
+            kind: DialogKind::RemoveDaemon,
+            cancel: Box::new(cx.listener(|page, (), _, cx| page.cancel_remove_daemon(cx))),
+            activation: Activation::Buttons,
             width: REMOVE_DIALOG_WIDTH,
             body,
             on_scrim: Some(Box::new(move |_, _, cx| {

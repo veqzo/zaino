@@ -135,6 +135,19 @@ pub(super) const ISLAND_CONTENT_FADE: Duration = Duration::from_millis(160);
 const ISLAND_MAX_LINES: usize = 8;
 const ISLAND_MAX_CHARS: usize = 400;
 
+fn island_bottom_offset(
+    has_composer: bool,
+    composer_height: Option<gpui::Pixels>,
+    rem_size: gpui::Pixels,
+) -> gpui::Pixels {
+    if has_composer {
+        let composer_h = composer_height.unwrap_or_else(|| unit(144.0).to_pixels(rem_size));
+        composer_h + unit(12.0).to_pixels(rem_size)
+    } else {
+        unit(16.0).to_pixels(rem_size)
+    }
+}
+
 /// The start of a command that is too long for the island, with a mark at the cut.
 fn cut_command(command: &str) -> Option<String> {
     if command.lines().count() <= ISLAND_MAX_LINES && command.chars().count() <= ISLAND_MAX_CHARS {
@@ -246,16 +259,11 @@ impl ZainoShell {
         };
         let has_composer = self.connection.is_connected()
             && viewed.is_some_and(|id| workspace.model.session(id).is_some());
-        let bottom = if has_composer {
-            let composer_h = workspace
-                .sessions
-                .composer_height
-                .get()
-                .unwrap_or_else(|| unit(144.0).to_pixels(window.rem_size()));
-            composer_h + unit(12.0).to_pixels(window.rem_size())
-        } else {
-            unit(16.0).to_pixels(window.rem_size())
-        };
+        let bottom = island_bottom_offset(
+            has_composer,
+            workspace.sessions.composer_height.get(),
+            window.rem_size(),
+        );
         let connected = self.connection.is_connected();
         let sessions = &mut workspace.sessions;
         let island = &mut sessions.island;

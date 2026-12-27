@@ -161,8 +161,8 @@ impl ZainoShell {
             .permission_errors
             .get(&(id.clone(), request_id.clone()));
         let rem = window.rem_size();
-        let viewport_height = f32::from(window.viewport_size().height) / f32::from(rem)
-            * crate::theme::BASE_REM;
+        let viewport_height =
+            f32::from(window.viewport_size().height) / f32::from(rem) * crate::theme::BASE_REM;
         let composer_height = self
             .workspace_shell
             .sessions
@@ -173,68 +173,16 @@ impl ZainoShell {
             });
         let max_cmd_h = command_max_height(viewport_height, composer_height);
 
-        let mut title_row = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(unit(8.0))
-            .child(
-                div()
-                    .debug_selector(move || format!("session-permission-title-line-{seq}"))
-                    .flex()
-                    .flex_1()
-                    .min_w(unit(0.0))
-                    .items_center()
-                    .gap(unit(8.0))
-                    .child(
-                        div()
-                            .debug_selector(move || {
-                                format!("session-permission-title-{seq}-Permission required")
-                            })
-                            .truncate()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child("Permission required"),
-                    )
-                    .when(count > 1, |el| {
-                        let counter = format!("1 of {count}");
-                        el.child(
-                            div()
-                                .debug_selector(|| "session-permission-counter".into())
-                                .flex_shrink_0()
-                                .font_family(self.fonts.mono.clone())
-                                .text_size(unit(11.0))
-                                .text_color(colors::TEXT_MUTED.to_hsla())
-                                .child(counter),
-                        )
-                    }),
-            );
-        if !row.policy_files.is_empty() {
-            let policy_label = row
-                .policy_files
-                .iter()
-                .map(AsRef::as_ref)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let policy_selector = format!("session-permission-policy-{seq}-{policy_label}");
-            title_row = title_row.child(
-                div()
-                    .debug_selector(move || format!("session-permission-policy-{seq}"))
-                    .flex_shrink_0()
-                    .text_size(unit(11.0))
-                    .text_color(colors::TEXT_MUTED.to_hsla())
-                    .font_family(self.fonts.mono.clone())
-                    .child(
-                        div()
-                            .debug_selector(move || policy_selector.clone())
-                            .child(policy_label),
-                    ),
-            );
-        }
-
+        let title_row = self.permission_card_title_row(seq, count, row);
         let selection = self.workspace_shell.sessions.selecting.selection(&id);
         let painted = self.workspace_shell.sessions.selecting.painted.clone();
-        let command_text =
-            crate::ui::selection::SelectableText::new(row_id, 0, Part::new(row.title.clone()), selection, painted);
+        let command_text = crate::ui::selection::SelectableText::new(
+            row_id,
+            0,
+            Part::new(row.title.clone()),
+            selection,
+            painted,
+        );
 
         let mut card = div()
             .debug_selector(move || format!("session-permission-card-{seq}"))
@@ -292,83 +240,13 @@ impl ZainoShell {
             );
         }
 
-        if busy {
-            card = card.child(
-                div()
-                    .debug_selector(move || format!("session-permission-sending-{seq}"))
-                    .pt(unit(12.0))
-                    .text_size(unit(12.0))
-                    .text_color(colors::TEXT_3.to_hsla())
-                    .child("Sending decision…"),
-            );
-        } else {
-            let shell = cx.weak_entity();
-            card = card.child(
-                div()
-                    .debug_selector(move || format!("session-permission-actions-{seq}"))
-                    .pt(unit(12.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .gap(unit(8.0))
-                    .children(PERMISSION_BUTTONS.into_iter().filter_map(|button| {
-                        let params = permission_params(&id, &request_id, &row.options, button)?;
-                        let key_params = params.clone();
-                        let click_shell = shell.clone();
-                        let key_shell = shell.clone();
-                        Some(
-                            div()
-                                .id((button.action, seq))
-                                .debug_selector(move || format!("session-{}-{seq}", button.action))
-                                .keyboard_control()
-                                .role(Role::Button)
-                                .cursor_pointer()
-                                .h(unit(30.0))
-                                .px(if button.decision == PermissionDecision::Allow {
-                                    unit(14.0)
-                                } else {
-                                    unit(12.0)
-                                })
-                                .flex()
-                                .items_center()
-                                .rounded(unit(layout::BUTTON_RADIUS))
-                                .when(button.decision == PermissionDecision::Allow, |el| {
-                                    el.bg(colors::PRIMARY_BG.to_hsla())
-                                        .text_color(colors::PRIMARY_FG.to_hsla())
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
-                                })
-                                .when(button.decision == PermissionDecision::Deny, |el| {
-                                    el.text_color(colors::TEXT_2.to_hsla())
-                                        .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                                })
-                                .child(button.label)
-                                .on_click(move |event, _, cx| {
-                                    if event.click_count() > 1 {
-                                        return;
-                                    }
-                                    drop(click_shell.update(cx, |shell, cx| {
-                                        shell.answer_permission(params.clone(), cx);
-                                    }));
-                                })
-                                .on_key_down(move |event, _, cx| {
-                                    if !matches!(
-                                        event.keystroke.key.as_str(),
-                                        "enter" | "space"
-                                    ) {
-                                        return;
-                                    }
-                                    cx.stop_propagation();
-                                    if event.is_held {
-                                        return;
-                                    }
-                                    drop(key_shell.update(cx, |shell, cx| {
-                                        shell.answer_permission(key_params.clone(), cx);
-                                    }));
-                                }),
-                        )
-                    })),
-            );
-        }
+        card = card.child(Self::permission_card_actions(
+            &id,
+            seq,
+            row,
+            busy,
+            &cx.weak_entity(),
+        ));
 
         Some(
             div()
@@ -387,6 +265,144 @@ impl ZainoShell {
         )
     }
 
+    fn permission_card_title_row(&self, seq: u64, count: usize, row: &Permission) -> Div {
+        let mut title_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(unit(8.0))
+            .child(
+                div()
+                    .debug_selector(move || format!("session-permission-title-line-{seq}"))
+                    .flex()
+                    .flex_1()
+                    .min_w(unit(0.0))
+                    .items_center()
+                    .gap(unit(8.0))
+                    .child(
+                        div()
+                            .debug_selector(move || {
+                                format!("session-permission-title-{seq}-Permission required")
+                            })
+                            .truncate()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child("Permission required"),
+                    )
+                    .when(count > 1, |el| {
+                        let counter = format!("1 of {count}");
+                        el.child(
+                            div()
+                                .debug_selector(|| "session-permission-counter".into())
+                                .flex_shrink_0()
+                                .font_family(self.fonts.mono.clone())
+                                .text_size(unit(11.0))
+                                .text_color(colors::TEXT_MUTED.to_hsla())
+                                .child(counter),
+                        )
+                    }),
+            );
+        if !row.policy_files.is_empty() {
+            let policy_label = row
+                .policy_files
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let policy_selector = format!("session-permission-policy-{seq}-{policy_label}");
+            title_row = title_row.child(
+                div()
+                    .debug_selector(move || format!("session-permission-policy-{seq}"))
+                    .flex_shrink_0()
+                    .text_size(unit(11.0))
+                    .text_color(colors::TEXT_MUTED.to_hsla())
+                    .font_family(self.fonts.mono.clone())
+                    .child(
+                        div()
+                            .debug_selector(move || policy_selector.clone())
+                            .child(policy_label),
+                    ),
+            );
+        }
+        title_row
+    }
+
+    fn permission_card_actions(
+        id: &str,
+        seq: u64,
+        row: &Permission,
+        busy: bool,
+        shell: &WeakEntity<Self>,
+    ) -> Div {
+        if busy {
+            return div()
+                .debug_selector(move || format!("session-permission-sending-{seq}"))
+                .pt(unit(12.0))
+                .text_size(unit(12.0))
+                .text_color(colors::TEXT_3.to_hsla())
+                .child("Sending decision…");
+        }
+        div()
+            .debug_selector(move || format!("session-permission-actions-{seq}"))
+            .pt(unit(12.0))
+            .flex_shrink_0()
+            .flex()
+            .gap(unit(8.0))
+            .children(PERMISSION_BUTTONS.into_iter().filter_map(|button| {
+                let params = permission_params(id, &row.request_id, &row.options, button)?;
+                let key_params = params.clone();
+                let click_shell = shell.clone();
+                let key_shell = shell.clone();
+                Some(
+                    div()
+                        .id((button.action, seq))
+                        .debug_selector(move || format!("session-{}-{seq}", button.action))
+                        .keyboard_control()
+                        .role(Role::Button)
+                        .cursor_pointer()
+                        .h(unit(30.0))
+                        .px(if button.decision == PermissionDecision::Allow {
+                            unit(14.0)
+                        } else {
+                            unit(12.0)
+                        })
+                        .flex()
+                        .items_center()
+                        .rounded(unit(layout::BUTTON_RADIUS))
+                        .when(button.decision == PermissionDecision::Allow, |el| {
+                            el.bg(colors::PRIMARY_BG.to_hsla())
+                                .text_color(colors::PRIMARY_FG.to_hsla())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
+                        })
+                        .when(button.decision == PermissionDecision::Deny, |el| {
+                            el.text_color(colors::TEXT_2.to_hsla())
+                                .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                        })
+                        .child(button.label)
+                        .on_click(move |event, _, cx| {
+                            if event.click_count() > 1 {
+                                return;
+                            }
+                            drop(click_shell.update(cx, |shell, cx| {
+                                shell.answer_permission(params.clone(), cx);
+                            }));
+                        })
+                        .on_key_down(move |event, _, cx| {
+                            if !matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            if event.is_held {
+                                return;
+                            }
+                            drop(key_shell.update(cx, |shell, cx| {
+                                shell.answer_permission(key_params.clone(), cx);
+                            }));
+                        }),
+                )
+            }))
+    }
+
     /// Renders a resolved or expired permission as a uniform timeline work line.
     pub(super) fn render_permission_work_line(
         &self,
@@ -398,8 +414,10 @@ impl ZainoShell {
         render: &RowRender<'_>,
     ) -> Div {
         let label = permission_work_line(row);
-        let expandable = matches!(row.status, PermissionStatus::Answered(PermissionDecision::Allow))
-            && row.result.is_some();
+        let expandable = matches!(
+            row.status,
+            PermissionStatus::Answered(PermissionDecision::Allow)
+        ) && row.result.is_some();
         let row_color = if label.danger {
             colors::DANGER
         } else {
@@ -432,7 +450,9 @@ impl ZainoShell {
             .keyboard_control()
             .role(Role::Button)
             .aria_label(accessible)
-            .when(expandable, |el| el.aria_expanded(row.result_expanded).cursor_pointer())
+            .when(expandable, |el| {
+                el.aria_expanded(row.result_expanded).cursor_pointer()
+            })
             .h(unit(26.0))
             .px(unit(4.0))
             .rounded(unit(7.0))

@@ -695,7 +695,11 @@ impl ZainoShell {
                 shell.workspace_shell.sessions.answering.remove(&key);
                 match result {
                     Ok(Ok(reply)) => {
-                        shell.workspace_shell.sessions.permission_errors.remove(&key);
+                        shell
+                            .workspace_shell
+                            .sessions
+                            .permission_errors
+                            .remove(&key);
                         if let Some(timeline) =
                             shell.workspace_shell.sessions.timelines.get_mut(&key.0)
                         {
@@ -1119,5 +1123,3 @@ fn thinking_frames_leave_parent_idle(app: &mut gpui::TestAppContext) {
     view.run_until_parked_with_frame();
     assert_eq!(view.update(gpui::Window::run_next_frame_callbacks), 0);
 }
-
-

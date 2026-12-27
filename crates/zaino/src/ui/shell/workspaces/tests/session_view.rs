@@ -7324,8 +7324,14 @@ async fn long_command_scrolls_inside_card_with_buttons_and_composer_visible(
     let composer = fixture.wait("session-composer-box");
     let timeline = fixture.wait("session-timeline");
     let main = fixture.wait("main-panel");
-    assert!(cmd.size.height <= px(220.0), "command box is bounded: {cmd:?}");
-    assert!(allow.top() >= cmd.bottom(), "buttons stay below command box");
+    assert!(
+        cmd.size.height <= px(220.0),
+        "command box is bounded: {cmd:?}"
+    );
+    assert!(
+        allow.top() >= cmd.bottom(),
+        "buttons stay below command box"
+    );
     assert!(allow.bottom() <= card.bottom());
     assert!(deny.bottom() <= card.bottom());
     assert!(card.bottom() <= composer.top());

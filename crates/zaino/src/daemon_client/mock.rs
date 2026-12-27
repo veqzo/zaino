@@ -480,8 +480,7 @@ impl MockDaemonClient {
     pub fn session_permission_calls(&self) -> Vec<SessionPermissionParams> {
         self.session_permission_calls
             .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .map_or_default(|guard| guard.clone())
     }
 
     /// Makes `sync.run` return a JSON-RPC error with `code` and `message`.

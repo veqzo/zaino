@@ -10,9 +10,9 @@ use super::{NavRoute, Setup, ZainoShell};
 use crate::daemon_client::{DaemonClient as _, MockDaemonClient};
 
 pub(super) struct PermissionDemoSessions {
-    pub(super) open_id: String,
-    pub(super) queue_id: String,
-    pub(super) work_id: String,
+    pub(super) open: String,
+    pub(super) queue: String,
+    pub(super) work: String,
 }
 
 fn allow_deny_options() -> Vec<PermissionOptionDto> {
@@ -69,10 +69,25 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<Permis
         }
     };
 
-    let open_id = create("Fix focus ring").await?;
+    let open = create("Fix focus ring").await?;
+    record_open_permission(client, &open);
+    client.set_session_state(&open, SessionStateKind::NeedsYou);
+
+    let queue = create("Refactor parser").await?;
+    record_queue_permissions(client, &queue);
+    client.set_session_state(&queue, SessionStateKind::NeedsYou);
+
+    let work = create("Permission outcomes").await?;
+    record_work_outcomes(client, &work);
+    client.set_session_state(&work, SessionStateKind::Idle);
+
+    Ok(PermissionDemoSessions { open, queue, work })
+}
+
+fn record_open_permission(client: &MockDaemonClient, session_id: &str) {
     record(
         client,
-        &open_id,
+        session_id,
         1,
         SessionEventKind::PromptSubmitted {
             text: "Closing the active tab drops focus. Fix it and run the test.".into(),
@@ -81,7 +96,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<Permis
     );
     record(
         client,
-        &open_id,
+        session_id,
         2,
         SessionEventKind::AgentMessageChunk {
             text: "Found it. `close_tab` updates `active_ix` without moving focus. I patched it and want to run the test now.".into(),
@@ -89,7 +104,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<Permis
     );
     record(
         client,
-        &open_id,
+        session_id,
         3,
         SessionEventKind::PermissionRequested {
             request_id: "perm-open-1".into(),
@@ -99,12 +114,12 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<Permis
             options: allow_deny_options(),
         },
     );
-    client.set_session_state(&open_id, SessionStateKind::NeedsYou);
+}
 
-    let queue_id = create("Refactor parser").await?;
+fn record_queue_permissions(client: &MockDaemonClient, session_id: &str) {
     record(
         client,
-        &queue_id,
+        session_id,
         1,
         SessionEventKind::PromptSubmitted {
             text: "Clean up the parser and verify all cases.".into(),
@@ -117,7 +132,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<Permis
         .join("\n");
     record(
         client,
-        &queue_id,
+        session_id,
         2,
         SessionEventKind::PermissionRequested {
             request_id: "perm-q-1".into(),
@@ -129,7 +144,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<Permis
     );
     record(
         client,
-        &queue_id,
+        session_id,
         3,
         SessionEventKind::PermissionRequested {
             request_id: "perm-q-2".into(),
@@ -139,12 +154,12 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<Permis
             options: allow_deny_options(),
         },
     );
-    client.set_session_state(&queue_id, SessionStateKind::NeedsYou);
+}
 
-    let work_id = create("Permission outcomes").await?;
+fn record_work_outcomes(client: &MockDaemonClient, session_id: &str) {
     record(
         client,
-        &work_id,
+        session_id,
         1,
         SessionEventKind::PromptSubmitted {
             text: "Verify permission work lines for all outcomes.".into(),
@@ -153,7 +168,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<Permis
     );
     record(
         client,
-        &work_id,
+        session_id,
         2,
         SessionEventKind::PermissionRequested {
             request_id: "perm-ok".into(),
@@ -165,7 +180,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<Permis
     );
     record(
         client,
-        &work_id,
+        session_id,
         3,
         SessionEventKind::PermissionResolved {
             request_id: "perm-ok".into(),
@@ -174,7 +189,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<Permis
     );
     record(
         client,
-        &work_id,
+        session_id,
         4,
         SessionEventKind::AgentUpdate {
             update: serde_json::json!({
@@ -186,7 +201,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<Permis
     );
     record(
         client,
-        &work_id,
+        session_id,
         5,
         SessionEventKind::PermissionRequested {
             request_id: "perm-deny".into(),
@@ -198,7 +213,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<Permis
     );
     record(
         client,
-        &work_id,
+        session_id,
         6,
         SessionEventKind::PermissionResolved {
             request_id: "perm-deny".into(),
@@ -207,7 +222,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<Permis
     );
     record(
         client,
-        &work_id,
+        session_id,
         7,
         SessionEventKind::PermissionRequested {
             request_id: "perm-fail".into(),
@@ -219,7 +234,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<Permis
     );
     record(
         client,
-        &work_id,
+        session_id,
         8,
         SessionEventKind::PermissionResolved {
             request_id: "perm-fail".into(),
@@ -228,7 +243,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<Permis
     );
     record(
         client,
-        &work_id,
+        session_id,
         9,
         SessionEventKind::AgentUpdate {
             update: serde_json::json!({
@@ -240,7 +255,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<Permis
     );
     record(
         client,
-        &work_id,
+        session_id,
         10,
         SessionEventKind::PermissionRequested {
             request_id: "perm-exp".into(),
@@ -252,19 +267,12 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<Permis
     );
     record(
         client,
-        &work_id,
+        session_id,
         11,
         SessionEventKind::TurnCompleted {
             stop_reason: "cancelled".into(),
         },
     );
-    client.set_session_state(&work_id, SessionStateKind::Idle);
-
-    Ok(PermissionDemoSessions {
-        open_id,
-        queue_id,
-        work_id,
-    })
 }
 
 pub(super) fn capture(
@@ -272,23 +280,28 @@ pub(super) fn capture(
     demo: &PermissionDemoSessions,
 ) -> anyhow::Result<()> {
     shot("439-permission-open", &|s: &mut ZainoShell, _, cx| {
-        s.toast_view.update(cx, super::super::toast::ToastView::clear);
-        s.change_workspace_tabs(cx, |m| m.open_session(&demo.open_id, false));
+        s.toast_view
+            .update(cx, super::super::toast::ToastView::clear);
+        s.change_workspace_tabs(cx, |m| m.open_session(&demo.open, false));
     })?;
     shot("439-permission-long-queue", &|s: &mut ZainoShell, _, cx| {
-        s.toast_view.update(cx, super::super::toast::ToastView::clear);
-        s.change_workspace_tabs(cx, |m| m.open_session(&demo.queue_id, false));
+        s.toast_view
+            .update(cx, super::super::toast::ToastView::clear);
+        s.change_workspace_tabs(cx, |m| m.open_session(&demo.queue, false));
     })?;
     shot("439-permission-work-lines", &|s: &mut ZainoShell, _, cx| {
-        s.toast_view.update(cx, super::super::toast::ToastView::clear);
-        s.change_workspace_tabs(cx, |m| m.open_session(&demo.work_id, false));
+        s.toast_view
+            .update(cx, super::super::toast::ToastView::clear);
+        s.change_workspace_tabs(cx, |m| m.open_session(&demo.work, false));
     })?;
     shot("439-island-above-composer", &|s: &mut ZainoShell, _, cx| {
-        s.toast_view.update(cx, super::super::toast::ToastView::clear);
-        s.change_workspace_tabs(cx, |m| m.open_session(&demo.work_id, false));
+        s.toast_view
+            .update(cx, super::super::toast::ToastView::clear);
+        s.change_workspace_tabs(cx, |m| m.open_session(&demo.work, false));
     })?;
     shot("439-island-no-composer", &|s: &mut ZainoShell, _, cx| {
-        s.toast_view.update(cx, super::super::toast::ToastView::clear);
+        s.toast_view
+            .update(cx, super::super::toast::ToastView::clear);
         s.state.navigate(NavRoute::Lineups);
     })?;
     Ok(())

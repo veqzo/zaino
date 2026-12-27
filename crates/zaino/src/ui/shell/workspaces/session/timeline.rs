@@ -484,22 +484,17 @@ impl Timeline {
 
     pub(super) fn pending_permission_queue(&self) -> (usize, Option<(u64, u64, &Permission)>) {
         let count = self.permissions.len();
-        let oldest = self
-            .permissions
-            .values()
-            .copied()
-            .min()
-            .and_then(|index| {
-                let row = self.rows.get(index)?;
-                match &row.content {
-                    Content::Permission(permission)
-                        if matches!(permission.status, PermissionStatus::Pending) =>
-                    {
-                        Some((row.id, row.seq, permission))
-                    }
-                    _ => None,
+        let oldest = self.permissions.values().copied().min().and_then(|index| {
+            let row = self.rows.get(index)?;
+            match &row.content {
+                Content::Permission(permission)
+                    if matches!(permission.status, PermissionStatus::Pending) =>
+                {
+                    Some((row.id, row.seq, permission))
                 }
-            });
+                _ => None,
+            }
+        });
         (count, oldest)
     }
 

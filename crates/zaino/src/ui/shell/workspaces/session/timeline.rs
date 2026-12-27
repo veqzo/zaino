@@ -965,18 +965,12 @@ impl Tool {
         !self.output.is_empty() || !self.diffs.is_empty()
     }
 
-    fn parts(&self, expanded: bool) -> Vec<Part> {
+    pub(super) fn parts(&self, expanded: bool) -> Vec<Part> {
         let mut parts = vec![self.title_part(expanded)];
         if expanded {
             parts.extend(self.output_lines().map(|line| Part::new(line.to_owned())));
             for diff in &self.diffs {
-                parts.push(Part::new(diff.path.clone()));
-                if diff.removed > 0 {
-                    parts.push(Part::new(diff.before.clone()));
-                }
-                if diff.added > 0 {
-                    parts.push(Part::new(diff.after.clone()));
-                }
+                parts.extend(diff.parts());
             }
         }
         parts
@@ -1157,6 +1151,16 @@ impl ToolUpdate {
 }
 
 impl Diff {
+    pub(super) fn parts(&self) -> Vec<Part> {
+        std::iter::once(Part::new(self.path.clone()))
+            .chain(
+                super::work_lines::build_diff_preview(&self.before, &self.after)
+                    .into_iter()
+                    .map(|line| Part::new(line.text)),
+            )
+            .collect()
+    }
+
     fn from_update(entry: &Value) -> Option<Self> {
         let before = field(entry, "oldText").unwrap_or_default();
         let after = field(entry, "newText").unwrap_or_default();

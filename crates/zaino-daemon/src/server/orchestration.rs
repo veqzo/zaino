@@ -115,8 +115,10 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
     if live.is_none() && startup.is_none() {
         return empty(StatusCode::UNAUTHORIZED);
     }
-    // A Session without the orchestration Role must never access `/mcp`.
-    if !is_display && live.is_some() && has_orchestration != Some(true) {
+    // A Session without the orchestration Role must never access `/mcp`, during startup or when live.
+    let allowed_mcp = has_orchestration
+        .unwrap_or_else(|| startup.as_ref().is_some_and(|entry| entry.orchestration));
+    if !is_display && !allowed_mcp {
         return empty(StatusCode::FORBIDDEN);
     }
     let Ok(Ok(body)) = tokio::time::timeout(
@@ -192,9 +194,9 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
     let reply = rpc(&json!({"jsonrpc":"2.0","id":id,"result":result}));
     if !is_display
         && input["method"] == "tools/list"
-        && let Some(ready) = startup
+        && let Some(entry) = startup
     {
-        ready.notify_one();
+        entry.ready.notify_one();
     }
     reply
 }

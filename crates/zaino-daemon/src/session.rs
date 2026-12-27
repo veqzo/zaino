@@ -617,12 +617,7 @@ impl StartedAgent {
         // A refresh can happen during the handshake.
         let relay =
             CredentialRelay::start(std::mem::take(&mut launch.credential_links), RELAY_RETRY);
-        let discovery = registry.register(
-            launch
-                .orchestration
-                .then_some(launch.authorization.as_deref())
-                .flatten(),
-        );
+        let discovery = registry.register(launch.authorization.as_deref(), launch.orchestration);
         match AcpClient::spawn(&launch.spec, cwd, launch.secrets.take(), harness) {
             Ok((acp, in_rx)) => Ok(Self {
                 acp: Arc::new(acp),

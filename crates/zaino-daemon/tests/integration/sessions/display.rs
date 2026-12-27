@@ -286,3 +286,100 @@ async fn attach_image_persists_reads_in_chunks_and_survives_source_delete_and_re
 
     Ok(())
 }
+
+#[tokio::test]
+async fn display_discovery_works_during_startup_and_mcp_stays_refused() -> anyhow::Result<()> {
+    let (daemon, mut ws, mut params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = daemon.tmp.path();
+    agy_test_login(home)?;
+    params["role"] = json!("Default");
+
+    let hold = home.join("repo/.fake-acp-hold-new-session");
+    let waiting = home.join("repo/.fake-acp-waiting-new-session");
+    std::fs::write(&hold, b"hold")?;
+
+    let mut create_ws = daemon.connect().await?;
+    initialize_v3(&mut create_ws, 1).await?;
+    let create_task = tokio::spawn(async move {
+        send_rpc(&mut create_ws, 2, METHOD_SESSION_CREATE, Some(params)).await
+    });
+
+    let deadline = tokio::time::Instant::now() + WATCHDOG;
+    while !waiting.exists() {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "fake_acp_agent never paused in session/new"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let servers = read_mcp_servers(home)?;
+    let display = &servers["display"];
+    let display_url = display["url"].as_str().context("display url")?;
+    let auth = display["headers"]["Authorization"]
+        .as_str()
+        .context("display auth")?;
+
+    let init_resp = post_url(
+        display_url,
+        auth,
+        "initialize",
+        json!({"protocolVersion":"2025-03-26"}),
+    )
+    .await?;
+    assert_eq!(init_resp.status(), 200, "display initialize during startup");
+    let init_body: Value = serde_json::from_slice(&init_resp.bytes().await?)?;
+    assert_eq!(init_body["result"]["serverInfo"]["name"], "zaino-display");
+
+    let list_resp = post_url(display_url, auth, "tools/list", json!({})).await?;
+    assert_eq!(list_resp.status(), 200, "display tools/list during startup");
+    let list_body: Value = serde_json::from_slice(&list_resp.bytes().await?)?;
+    let tool_names: Vec<&str> = list_body["result"]["tools"]
+        .as_array()
+        .context("tools")?
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert_eq!(tool_names, vec!["attach_image"]);
+
+    let orch_url = display_url.replace("/display", "/mcp");
+    let orch_init = post_url(
+        &orch_url,
+        auth,
+        "initialize",
+        json!({"protocolVersion":"2025-03-26"}),
+    )
+    .await?;
+    assert_eq!(orch_init.status(), 403, "/mcp initialize during startup");
+    let orch_list = post_url(&orch_url, auth, "tools/list", json!({})).await?;
+    assert_eq!(orch_list.status(), 403, "/mcp tools/list during startup");
+
+    std::fs::remove_file(&hold)?;
+    let created = create_task.await??;
+    assert!(created["error"].is_null(), "{created}");
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .context("session id")?;
+
+    let sub = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": session_id})),
+    )
+    .await?;
+    let has_warning = sub["result"]["events"]
+        .as_array()
+        .context("events")?
+        .iter()
+        .any(|ev| {
+            ev["event"]["kind"] == "agent_update"
+                && ev["event"]["update"]["sessionUpdate"] == "warning"
+        });
+    assert!(
+        !has_warning,
+        "unexpected discovery warning for Default Session: {sub}"
+    );
+
+    Ok(())
+}

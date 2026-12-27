@@ -129,6 +129,10 @@ pub(super) fn filter_rows(rows: &[Vec<String>], query: &str) -> Vec<usize> {
         .collect()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Table render shares the Session, path, state and window"
+)]
 pub(super) fn render_table(
     seq: u64,
     path: &[usize],

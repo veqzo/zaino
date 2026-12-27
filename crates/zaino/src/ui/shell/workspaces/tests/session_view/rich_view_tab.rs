@@ -13,14 +13,20 @@ fn graph_widget(nodes: usize) -> serde_json::Value {
     serde_json::json!({"type": "graph", "nodes": node_list, "edges": edges})
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "test helper takes ownership of the widgets JSON it wraps"
+)]
+#[expect(clippy::expect_used, reason = "the test fixture JSON must deserialize")]
 fn view_event(title: &str, widgets: serde_json::Value) -> SessionEventKind {
     serde_json::from_value(serde_json::json!({
         "kind": "agent_view",
         "view": {"version": 1, "title": title, "widgets": widgets},
     }))
-    .unwrap()
+    .expect("valid AgentView event")
 }
 
+#[expect(clippy::expect_used, reason = "the test writes its own tab layout")]
 fn write_layout(path: &std::path::Path, workspace: &str, session: &str, seq: u64) {
     let layout = serde_json::json!({
         "current": workspace,
@@ -32,7 +38,7 @@ fn write_layout(path: &std::path::Path, workspace: &str, session: &str, seq: u64
             "active": {"kind": "view", "value": {"session": session, "seq": seq, "title": "Restored view"}},
         }},
     });
-    std::fs::write(path, layout.to_string()).unwrap();
+    std::fs::write(path, layout.to_string()).expect("write tab layout");
 }
 
 #[gpui::test]

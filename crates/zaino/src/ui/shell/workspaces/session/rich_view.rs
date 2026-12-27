@@ -495,6 +495,20 @@ impl ZainoShell {
                 self.render_tabs_block(id, seq, &path, tabs, ui, shell, window, cx, full)
             }
         };
+        let block = if matches!(
+            widgets[index],
+            Widget::Graph { .. } | Widget::FileLink { .. }
+        ) {
+            let scope = format!("view-widget-{seq}-{}", state::path_key(&path));
+            div().child(
+                div()
+                    .id(gpui::SharedString::from(scope.clone()))
+                    .debug_selector(move || scope.clone())
+                    .child(block),
+            )
+        } else {
+            block
+        };
         (block, size, 1)
     }
 

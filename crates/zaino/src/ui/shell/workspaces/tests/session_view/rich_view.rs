@@ -149,6 +149,39 @@ async fn rich_view_outside_link_warns_on_hover(app: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+async fn rich_view_nested_graphs_keep_independent_details(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    let group = |title| {
+        serde_json::json!({"type":"tabs","tabs":[
+            {"label":"Files","widgets":[
+                {"type":"file_link","path":"src/lib.rs"},
+                {"type":"graph","nodes":[{"id":"a","title":title,"detail":"File","path":"src/main.rs"}],"edges":[]}
+            ]},
+            {"label":"Other","widgets":[{"type":"callout","text":"Note"}]}
+        ]})
+    };
+    fixture.emit(
+        1,
+        view_event(serde_json::json!([group("One"), group("Two")])),
+    );
+    fixture.wait("session-view-1");
+    for selector in ["view-widget-1-0-0-0", "view-widget-1-1-0-0"] {
+        assert!(fixture.view.drawn_bounds(selector).is_some());
+    }
+    for selector in ["view-widget-1-0-0-1", "view-widget-1-1-0-1"] {
+        let before = fixture.wait(selector);
+        fixture
+            .view
+            .simulate_click(before.center(), Modifiers::default());
+        fixture.view.run_until_parked_with_frame();
+        assert!(fixture.wait(selector).size.height > before.size.height);
+    }
+}
+
 fn click_copy_message(fixture: &mut Fixture, seq: u64) {
     let selector: &'static str = Box::leak(format!("session-copy-message-{seq}").into_boxed_str());
     let bounds = fixture.wait(selector);

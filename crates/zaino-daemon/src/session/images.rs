@@ -280,16 +280,7 @@ fn parse_jpeg_dimensions(bytes: &[u8]) -> Result<(u32, u32), ImageError> {
 
 fn strip_unsafe_chars(raw: &str) -> String {
     raw.chars()
-        .filter(|ch| {
-            !ch.is_control()
-                && !matches!(
-                    *ch,
-                    '\u{200B}'..='\u{200F}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2060}'..='\u{206F}'
-                        | '\u{FEFF}'
-                )
-        })
+        .filter(|&ch| !ch.is_control() && !zaino_protocol::is_bidi_or_zero_width_format(ch))
         .collect()
 }
 
@@ -557,6 +548,18 @@ mod tests {
                 inspect_image_file(&path.to_string_lossy(), name, None).expect("valid GIF fixture");
             assert_eq!(image.name, "report.gif");
         }
+    }
+
+    #[test]
+    fn image_labels_remove_hidden_format_characters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("shot.png");
+        fs::write(&path, tiny_png(16, 16)).expect("write");
+        let label = "hi\u{061c}\u{ad}\u{180e}\u{e0020}\u{e007f}\u{2067}there";
+        let image =
+            inspect_image_file(&path.to_string_lossy(), Some(label), Some(label)).expect("inspect");
+        assert_eq!(image.name, "hithere.png");
+        assert_eq!(image.caption.as_deref(), Some("hithere"));
     }
 
     #[test]

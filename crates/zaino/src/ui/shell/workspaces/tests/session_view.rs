@@ -7815,3 +7815,44 @@ async fn composer_quit_counts_remote_new_session_with_dirty_settings(app: &mut T
     f.click("settings-leave-discard");
     assert!(f.root_shell.read_with(&f.view, |shell, _| shell.quitting));
 }
+
+#[gpui::test]
+async fn composer_busy_enter_keeps_the_message(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("run");
+    f.view.simulate_keystrokes("enter");
+    f.wait("session-cancel");
+    f.click("session-composer");
+    f.view.simulate_input("later");
+    f.view.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        is_held: true,
+        prefer_character_input: false,
+    });
+    assert!(!toast_ends_with(&f, "or stop it."));
+    f.view.simulate_keystrokes("enter");
+    assert!(toast_ends_with(
+        &f,
+        "The agent is working. Send the message when it is done, or stop it."
+    ));
+    f.root_shell.read_with(&f.view, |shell, _| {
+        assert_eq!(
+            shell.workspace_shell.sessions.draft_text(&f.session_id),
+            Some("later")
+        );
+    });
+}
+
+#[gpui::test]
+async fn composer_busy_permission_enter(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    f.permission(1);
+    f.wait("session-allow-1");
+    f.click("session-composer");
+    f.view.simulate_input("later");
+    f.view.simulate_keystrokes("enter");
+    assert!(toast_ends_with(&f, "Answer the permission request first."));
+}

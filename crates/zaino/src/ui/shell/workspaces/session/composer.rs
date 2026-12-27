@@ -200,6 +200,14 @@ impl ZainoShell {
         let field = session_composer_field(
             div()
                 .id("session-composer")
+                .capture_key_down(|event, _, cx| {
+                    if event.is_held
+                        && event.keystroke.key == "enter"
+                        && !event.keystroke.modifiers.shift
+                    {
+                        cx.stop_propagation();
+                    }
+                })
                 .on_key_down(
                     cx.listener(move |shell, event: &gpui::KeyDownEvent, window, cx| {
                         if event.keystroke.key == "escape" {
@@ -653,12 +661,23 @@ impl ZainoShell {
         let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
             return;
         };
-        if session.archived
-            || session.read_only
-            || turn_active(session.state)
-            || draft.sending
-            || draft.text.trim().is_empty()
-        {
+        if session.archived || session.read_only || draft.sending || draft.text.trim().is_empty() {
+            return;
+        }
+        let permission = session.state == SessionStateKind::NeedsYou
+            || self
+                .workspace_shell
+                .sessions
+                .timelines
+                .get(id)
+                .is_some_and(|timeline| timeline.pending_permissions().next().is_some());
+        if permission || turn_active(session.state) {
+            let message = if permission {
+                "Answer the permission request first."
+            } else {
+                "The agent is working. Send the message when it is done, or stop it."
+            };
+            self.show_toast(message, false, cx);
             return;
         }
         draft.stop_completion();

@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, ClickEvent, Font, FontStyle, FontWeight, HighlightStyle,
+    AnyElement, App, AppContext as _, ClickEvent, Font, FontStyle, FontWeight, HighlightStyle,
     InteractiveElement as _, InteractiveText, IntoElement as _, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledText, TextLayout, TextRun, UnderlineStyle,
     Window, div, relative,
@@ -175,11 +175,12 @@ pub(super) fn render_inline(
             .line_height(relative(line_height))
             .text_color(piece_color);
         if let Some(url) = web_url {
-            let tip_url = url.clone();
+            let tip = InlineLink::Web(url.clone());
+            let tip_actions = actions.clone();
             token = token.cursor_pointer().child(
                 InteractiveText::new(SharedString::from(format!("{id}-t{index}")), styled)
                     .tooltip(move |_, _, cx| {
-                        let text = escape_terminal_text(&tip_url);
+                        let text = tip.label(&tip_actions, cx);
                         Some(cx.new(|_| LinkTooltip::Static(text)).into())
                     })
                     .on_click(std::iter::once(0..len).collect(), move |_, _, app| {
@@ -189,15 +190,13 @@ pub(super) fn render_inline(
                     }),
             );
         } else if let Some(file_ref) = file_link {
-            let label = match file_ref.line {
-                Some(line) => format!("{}:{line}", file_ref.path),
-                None => file_ref.path.clone(),
-            };
+            let tip = InlineLink::File(file_ref.clone());
+            let tip_actions = actions.clone();
             let on_file = actions.on_file_link.clone();
             token = token.cursor_pointer().child(
                 InteractiveText::new(SharedString::from(format!("{id}-t{index}")), styled)
                     .tooltip(move |_, _, cx| {
-                        let text = escape_terminal_text(&label);
+                        let text = tip.label(&tip_actions, cx);
                         Some(cx.new(|_| LinkTooltip::Static(text)).into())
                     })
                     .on_click(std::iter::once(0..len).collect(), move |_, window, app| {
@@ -220,13 +219,23 @@ enum InlineLink {
 }
 
 impl InlineLink {
-    fn label(&self) -> String {
+    fn label(&self, actions: &MarkdownActions, cx: &App) -> String {
         let text = match self {
             Self::Web(url) => url.clone(),
-            Self::File(file_ref) => match file_ref.line {
-                Some(line) => format!("{}:{line}", file_ref.path),
-                None => file_ref.path.clone(),
-            },
+            Self::File(file_ref) => {
+                let path = match actions
+                    .file_link_label
+                    .as_ref()
+                    .and_then(|label| label(file_ref, cx))
+                {
+                    Some(full) => format!("Outside the Workspace: {full}"),
+                    None => file_ref.path.clone(),
+                };
+                match file_ref.line {
+                    Some(line) => format!("{path}:{line}"),
+                    None => path,
+                }
+            }
         };
         escape_terminal_text(&text)
     }
@@ -381,6 +390,7 @@ fn render_selectable_inline(
         let click_id = SharedString::from(hover_id.clone());
         let links = Rc::new(links);
         let move_links = Rc::clone(&links);
+        let move_actions = actions.clone();
         let move_layout = Rc::clone(&state.layout);
         let move_painted = selection.painted.clone();
         let move_id = hover_id.clone();
@@ -419,7 +429,7 @@ fn render_selectable_inline(
                     .borrow()
                     .as_ref()
                     .and_then(|layout| link_at(layout, &move_links, event.position))
-                    .map(InlineLink::label);
+                    .map(|target| target.label(&move_actions, cx));
                 if move_painted.set_hovered_link(&move_id, next)
                     && let Some(view) = move_painted.view_id()
                 {
@@ -537,14 +547,38 @@ mod tests {
         assert!(!pieces[0].code);
     }
 
-    #[test]
-    fn link_labels_escape_hidden_characters() {
-        let web = InlineLink::Web("https://example.com/\u{202e}evil\u{200b}x".into());
-        assert_eq!(web.label(), "https://example.com/\\u{202e}evil\\u{200b}x");
-        let file = InlineLink::File(crate::model::agent_config::markdown::FileRef {
-            path: "src/\u{202e}file.rs".into(),
-            line: Some(7),
+    #[gpui::test]
+    fn link_labels_escape_hidden_characters(app: &mut gpui::TestAppContext) {
+        let actions = super::MarkdownActions::default();
+        app.read(|cx| {
+            let web = InlineLink::Web("https://example.com/\u{202e}evil\u{200b}x".into());
+            assert_eq!(
+                web.label(&actions, cx),
+                "https://example.com/\\u{202e}evil\\u{200b}x"
+            );
+            let file = InlineLink::File(crate::model::agent_config::markdown::FileRef {
+                path: "src/\u{202e}file.rs".into(),
+                line: Some(7),
+            });
+            assert_eq!(file.label(&actions, cx), "src/\\u{202e}file.rs:7");
         });
-        assert_eq!(file.label(), "src/\\u{202e}file.rs:7");
+    }
+
+    #[gpui::test]
+    fn outside_workspace_file_link_label_shows_resolved_path(app: &mut gpui::TestAppContext) {
+        let actions = super::MarkdownActions {
+            file_link_label: Some(std::rc::Rc::new(|_, _| Some("/tmp/other/file.rs".into()))),
+            ..Default::default()
+        };
+        app.read(|cx| {
+            let link = InlineLink::File(crate::model::agent_config::markdown::FileRef {
+                path: "file.rs".into(),
+                line: Some(9),
+            });
+            assert_eq!(
+                link.label(&actions, cx),
+                "Outside the Workspace: /tmp/other/file.rs:9"
+            );
+        });
     }
 }

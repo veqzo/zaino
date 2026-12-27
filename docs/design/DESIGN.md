@@ -809,12 +809,12 @@ Agent messages use the block styles of §12.3 with these differences and additio
 | Code block | `bg_window`, 1px `border_card`, radius 10; language (mono 10.5, muted) left and "Copy" right; mono 12 / 1.7; one code colour; scrolls horizontally, no wrap |
 | Table | no outer frame; header 12px muted; 1px `border_faint` under each row; a wide table scrolls horizontally in its own box |
 | Quote | 2px left rule `border_card`, `text_3` |
-| File link | mono, `accent_text`; opens the editor at the line (§10.6) |
-| Web link | `accent_text`; opens the system browser; the full address shows on hover |
+| File link | mono, `accent_text`; opens the editor at the line (§10.6). Outside the Workspace, hover shows "Outside the Workspace: " and the full resolved path, and the click toast names the full path |
+| Web link | `accent_text`; opens the system browser; the full address shows on hover, with hidden characters as escapes |
 
 - **Streaming:** a finished block shows its style at once. An unfinished code block already has its box. An unfinished table stays plain text until its first body row is complete. A finished block is not parsed or laid out again.
 - **Copy:** selected text copies as shown. "Copy message" on hover copies the original Markdown.
-- **Safety:** HTML shows as text. An image address from the internet never loads; it shows as a web link. Only `http`, `https` and `mailto` links open.
+- **Safety:** HTML shows as text. An image address from the internet never loads; it shows as a web link. Only `http`, `https` and `mailto` links open. Targets with control, bidi or zero-width format characters, and web links with user information, stay plain text. File links may open outside the Workspace only with the visible warning above.
 
 ### 17.2 Images from the agent (`32`)
 The agent attaches an image file from the Machine of its Daemon to its message.

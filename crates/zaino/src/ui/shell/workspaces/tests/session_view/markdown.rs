@@ -4,7 +4,9 @@ use super::*;
 use gpui::{ClipboardItem, ClipboardKind, MouseButton, point};
 
 use crate::model::agent_config::markdown::FileRef;
-use crate::ui::shell::workspaces::session::agent_markdown::resolve_file_link;
+use crate::ui::shell::workspaces::session::agent_markdown::{
+    is_inside_workspace, resolve_file_link,
+};
 
 const COPY: &str = if cfg!(target_os = "macos") {
     "cmd-c"
@@ -261,6 +263,128 @@ async fn link_tooltip_shows_only_when_hovering_link_range(app: &mut TestAppConte
         fixture.view.drawn_bounds("markdown-link-tooltip").is_none(),
         "tooltip must not show while hovering non-link text"
     );
+}
+
+#[gpui::test]
+async fn click_on_outside_workspace_file_link_toasts_resolved_path(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    let template = if cfg!(windows) {
+        "cmd.exe /C exit"
+    } else {
+        "/bin/true"
+    };
+    fixture.root_shell.update(&mut fixture.view, |shell, cx| {
+        shell.settings_page.update(cx, |page, cx| {
+            let mut settings = page.model_client_settings_for_test();
+            settings.editor_preset = crate::model::EditorPreset::Custom;
+            settings.custom_local_template = template.to_owned();
+            page.set_client_settings_for_test(settings, cx);
+        });
+    });
+    fixture.emit(
+        1,
+        SessionEventKind::AgentMessageChunk {
+            text: "[open](/work/other/tab_bar.rs)\n".into(),
+        },
+    );
+    let block = fixture.wait("md-block-agent-1-0-0");
+    fixture.view.background_executor().allow_parking();
+    fixture.view.simulate_mouse_down(
+        point(block.left() + px(10.), block.center().y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    fixture.view.simulate_mouse_up(
+        point(block.left() + px(10.), block.center().y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    fixture.wait_until("outside toast", |f| {
+        f.root_shell.read_with(&f.view, |shell, cx| {
+            shell
+                .toast_view
+                .read(cx)
+                .text()
+                .is_some_and(|text| text.contains("outside the Workspace"))
+        })
+    });
+    assert_eq!(
+        fixture.root_shell.read_with(&fixture.view, |shell, cx| {
+            shell.toast_view.read(cx).text().map(str::to_owned)
+        }),
+        Some("Opened /work/other/tab_bar.rs (outside the Workspace)".into())
+    );
+}
+
+#[test]
+fn workspace_boundary_compares_whole_path_parts() {
+    use crate::editor::Editor;
+    use crate::model::ClientSettings;
+
+    let local = Editor::new(&ClientSettings::default(), None, None);
+    assert!(is_inside_workspace(
+        &local,
+        Some("/work/zaino"),
+        "/work/zaino/src/main.rs"
+    ));
+    assert!(is_inside_workspace(
+        &local,
+        Some("/work/zaino"),
+        "/work/zaino"
+    ));
+    assert!(!is_inside_workspace(
+        &local,
+        Some("/work/zaino"),
+        "/work/zaino-other/src/main.rs"
+    ));
+    assert!(!is_inside_workspace(&local, Some("/work/zaino"), "/work"));
+    assert!(is_inside_workspace(&local, Some("/"), "/etc/hosts"));
+    assert!(is_inside_workspace(
+        &local,
+        Some(r"/work\zaino"),
+        r"\work\zaino\src\main.rs"
+    ));
+    assert!(is_inside_workspace(
+        &local,
+        Some(r"C:\work\zaino"),
+        r"C:/work/zaino/src/main.rs"
+    ));
+    assert!(!is_inside_workspace(
+        &local,
+        Some(r"C:\work\zaino"),
+        r"C:\work\zaino-other\src\main.rs"
+    ));
+    assert!(!is_inside_workspace(
+        &local,
+        None,
+        "/work/zaino/src/main.rs"
+    ));
+    assert!(!is_inside_workspace(
+        &local,
+        Some("relative"),
+        "/work/zaino/src/main.rs"
+    ));
+
+    let paths = std::collections::BTreeMap::from([("/work".into(), "/srv/host".into())]);
+    let docker = Editor::new(
+        &ClientSettings::default(),
+        Some("dev".into()),
+        Some(std::sync::Arc::new(paths)),
+    );
+    assert!(is_inside_workspace(
+        &docker,
+        Some("/work"),
+        "/srv/host/src/main.rs"
+    ));
+    assert!(!is_inside_workspace(
+        &docker,
+        Some("/work"),
+        "/srv/host-other/src/main.rs"
+    ));
+    assert!(!is_inside_workspace(&docker, Some("/work"), "/etc/hosts"));
 }
 
 #[test]

@@ -74,6 +74,7 @@ pub(crate) struct MarkdownSelection {
 }
 
 type FileLinkCallback = Rc<dyn Fn(FileRef, &mut Window, &mut App)>;
+pub(crate) type FileLinkLabelCallback = Rc<dyn Fn(&FileRef, &App) -> Option<String>>;
 type CopyCodeCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type CanOpenLinkCallback = Rc<dyn Fn(&ClickEvent, &App) -> bool>;
 
@@ -83,6 +84,7 @@ pub(crate) struct MarkdownActions {
     pub(crate) on_file_link: Option<FileLinkCallback>,
     pub(crate) on_copy_code: Option<CopyCodeCallback>,
     pub(crate) can_open_link: Option<CanOpenLinkCallback>,
+    pub(crate) file_link_label: Option<FileLinkLabelCallback>,
 }
 
 /// Returns the selectable plain-text [`Part`]s for a [`MarkdownBlock`], in visual order.

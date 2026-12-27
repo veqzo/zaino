@@ -148,22 +148,24 @@ impl Timeline {
     }
 
     fn message_row_range(&self, msg_id: u64) -> Option<std::ops::Range<usize>> {
-        let start = self.rows.iter().position(
-            |row| matches!(&row.content, Content::AgentBlock(block) if block.msg_id == msg_id),
-        )?;
+        let msg_seq = self.agent_messages.get(&msg_id)?.msg_seq;
+        // Rows are ordered by non-decreasing `seq`, so binary search finds the message start.
+        let start = self.rows.partition_point(|row| {
+            #[cfg(test)]
+            self.row_visits.set(self.row_visits.get() + 1);
+            row.seq < msg_seq
+        });
         let len = self.rows[start..]
             .iter()
-            .take_while(
-                |row| matches!(&row.content, Content::AgentBlock(block) if block.msg_id == msg_id),
-            )
+            .take_while(|row| {
+                #[cfg(test)]
+                self.row_visits.set(self.row_visits.get() + 1);
+                matches!(&row.content, Content::AgentBlock(block) if block.msg_id == msg_id)
+            })
             .count();
-        Some(start..start + len)
+        (len > 0).then_some(start..start + len)
     }
 
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "row deltas within a timeline fit comfortably in isize"
-    )]
     fn sync_agent_message_rows(&mut self, msg_id: u64, prev_finished: usize) {
         let Some(range) = self.message_row_range(msg_id) else {
             return;
@@ -238,14 +240,11 @@ impl Timeline {
             let extra_len = extra_rows.len();
             self.rows.splice(insert_at..insert_at, extra_rows);
             self.list.splice(insert_at..insert_at, extra_len);
-            self.shift_row_indices_from(insert_at, extra_len as isize);
         } else if total_blocks < total_existing {
             let remove_start = start + total_blocks;
             let remove_end = start + total_existing;
-            let removed = remove_end - remove_start;
             self.rows.drain(remove_start..remove_end);
             self.list.splice(remove_start..remove_end, 0);
-            self.shift_row_indices_from(remove_end, -(removed as isize));
         }
 
         let remeasure_start = start + prev_finished.min(total_blocks);

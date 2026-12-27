@@ -125,15 +125,17 @@ pub(in crate::ui::shell) struct Timeline {
     pub(super) active_agent_msg: Option<u64>,
     pub(super) dirty_agent_msgs: Vec<u64>,
     pub(super) agent_messages: HashMap<u64, AgentMessageState>,
-    permissions: BTreeMap<String, usize>,
-    permission_tools: HashMap<String, Vec<usize>>,
-    tools: HashMap<String, usize>,
+    permissions: BTreeMap<String, u64>,
+    permission_tools: HashMap<String, Vec<u64>>,
+    tools: HashMap<String, u64>,
     /// Stable IDs of opened work groups (`group:<id>`), tools (`tool:<id>`), and permissions (`perm:<id>`).
     pub(super) opened_work: HashSet<String>,
     /// Sequence IDs of long user messages currently expanded via "Show more".
     pub(super) expanded_user: HashSet<u64>,
     pub(super) thinking: bool,
     session_start: SessionStart,
+    #[cfg(test)]
+    pub(super) row_visits: Cell<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -171,6 +173,8 @@ impl Default for Timeline {
             expanded_user: HashSet::new(),
             thinking: false,
             session_start: SessionStart::Pending,
+            #[cfg(test)]
+            row_visits: Cell::new(0),
         }
     }
 }
@@ -457,7 +461,7 @@ impl Timeline {
                 && matches!(permission.status, PermissionStatus::Pending)
             {
                 self.permissions
-                    .insert(permission.request_id.clone(), self.rows.len());
+                    .insert(permission.request_id.clone(), row.seq);
                 self.rows.push(row);
             }
         }
@@ -502,25 +506,45 @@ impl Timeline {
         });
     }
 
+    pub(super) fn row_index_by_seq(&self, seq: u64) -> Option<usize> {
+        let index = self.rows.partition_point(|row| {
+            #[cfg(test)]
+            self.row_visits.set(self.row_visits.get() + 1);
+            row.seq < seq
+        });
+        self.rows
+            .get(index)
+            .filter(|row| row.seq == seq)
+            .map(|_| index)
+    }
+
     pub(super) fn pending_permissions(&self) -> impl Iterator<Item = &Row> {
-        let mut indices: Vec<usize> = self.permissions.values().copied().collect();
-        indices.sort_unstable();
-        indices.into_iter().map(|index| &self.rows[index])
+        let mut seqs: Vec<u64> = self.permissions.values().copied().collect();
+        seqs.sort_unstable();
+        seqs.into_iter()
+            .filter_map(|seq| self.row_index_by_seq(seq))
+            .map(|index| &self.rows[index])
     }
 
     pub(super) fn pending_permission_queue(&self) -> (usize, Option<(u64, u64, &Permission)>) {
         let count = self.permissions.len();
-        let oldest = self.permissions.values().copied().min().and_then(|index| {
-            let row = self.rows.get(index)?;
-            match &row.content {
-                Content::Permission(permission)
-                    if matches!(permission.status, PermissionStatus::Pending) =>
-                {
-                    Some((row.id, row.seq, permission))
+        let oldest = self
+            .permissions
+            .values()
+            .copied()
+            .min()
+            .and_then(|seq| self.row_index_by_seq(seq))
+            .and_then(|index| {
+                let row = self.rows.get(index)?;
+                match &row.content {
+                    Content::Permission(permission)
+                        if matches!(permission.status, PermissionStatus::Pending) =>
+                    {
+                        Some((row.id, row.seq, permission))
+                    }
+                    _ => None,
                 }
-                _ => None,
-            }
-        });
+            });
         (count, oldest)
     }
 
@@ -632,13 +656,13 @@ impl Timeline {
                 options,
             } => {
                 self.thinking = false;
-                let index = self.rows.len();
-                self.permissions.insert(request_id.clone(), index);
+                let row_seq = self.seq;
+                self.permissions.insert(request_id.clone(), row_seq);
                 if let Some(tool_call_id) = &tool_call_id {
                     self.permission_tools
                         .entry(tool_call_id.clone())
                         .or_default()
-                        .push(index);
+                        .push(row_seq);
                 }
                 self.push(
                     Content::Permission(Permission {
@@ -703,20 +727,17 @@ impl Timeline {
 
     pub(super) fn resolve(&mut self, request_id: &str, decision: PermissionDecision) {
         if self.background {
-            if let Some(index) = self.permissions.remove(request_id) {
-                self.rows.swap_remove(index);
-                if let Some(Row {
-                    content: Content::Permission(moved),
-                    ..
-                }) = self.rows.get(index)
-                {
-                    self.permissions.insert(moved.request_id.clone(), index);
-                }
+            if let Some(seq) = self.permissions.remove(request_id)
+                && let Some(index) = self.row_index_by_seq(seq)
+            {
+                // Preserve `row.seq` ordering for binary search in `row_index_by_seq`.
+                self.rows.remove(index);
                 self.list.reset(self.rows.len());
             }
             return;
         }
-        if let Some(index) = self.permissions.remove(request_id)
+        if let Some(seq) = self.permissions.remove(request_id)
+            && let Some(index) = self.row_index_by_seq(seq)
             && let Content::Permission(permission) = &mut self.rows[index].content
         {
             permission.status = PermissionStatus::Answered(decision);
@@ -749,9 +770,8 @@ impl Timeline {
                     continue;
                 };
                 if matches!(permission.status, PermissionStatus::Pending) {
-                    let index = self.rows.len();
                     self.permissions
-                        .insert(permission.request_id.clone(), index);
+                        .insert(permission.request_id.clone(), row.seq);
                     self.rows.push(row);
                 }
             }
@@ -763,12 +783,12 @@ impl Timeline {
         let permissions = std::mem::take(&mut self.permissions);
         let mut remaining = BTreeMap::new();
         let mut expired = Vec::new();
-        for (request_id, index) in permissions {
-            let Some(row) = self.rows.get(index) else {
+        for (request_id, seq) in permissions {
+            let Some(index) = self.row_index_by_seq(seq) else {
                 continue;
             };
-            if row.seq > state_seq {
-                remaining.insert(request_id, index);
+            if seq > state_seq {
+                remaining.insert(request_id, seq);
                 continue;
             }
             if let Content::Permission(permission) = &mut self.rows[index].content
@@ -788,25 +808,6 @@ impl Timeline {
     #[cfg(test)]
     pub(in crate::ui::shell) fn agent_parse_jobs(&self) -> usize {
         self.agent_messages.values().map(|msg| msg.parse_jobs).sum()
-    }
-
-    pub(super) fn shift_row_indices_from(&mut self, start: usize, delta: isize) {
-        let shift = |index: &mut usize| {
-            if *index >= start {
-                *index = index.saturating_add_signed(delta);
-            }
-        };
-        for index in self.permissions.values_mut() {
-            shift(index);
-        }
-        for indices in self.permission_tools.values_mut() {
-            for index in indices {
-                shift(index);
-            }
-        }
-        for index in self.tools.values_mut() {
-            shift(index);
-        }
     }
 
     pub(super) fn toggle(&mut self, index: usize) {
@@ -863,7 +864,9 @@ impl Timeline {
 
     fn apply_tool(&mut self, update: ToolUpdate, timestamp: u64, live: bool) -> Option<WaveMoment> {
         let id = update.id.clone();
-        if let Some(&index) = self.tools.get(&id) {
+        if let Some(&row_seq) = self.tools.get(&id)
+            && let Some(index) = self.row_index_by_seq(row_seq)
+        {
             let was_completed = match &self.rows[index].content {
                 Content::WorkGroup(group) => group
                     .tools
@@ -902,7 +905,8 @@ impl Timeline {
             tool.apply(update, timestamp);
             let passed = live && tool.status == ToolStatus::Completed && tool.is_test_command();
             let index = self.add_work_tool(tool);
-            self.tools.insert(id.clone(), index);
+            let row_seq = self.rows[index].seq;
+            self.tools.insert(id.clone(), row_seq);
             self.sync_permission_from_tool(&id);
             if passed {
                 return Some(WaveMoment::TestPassed);
@@ -914,12 +918,16 @@ impl Timeline {
     }
 
     fn sync_permission_from_tool(&mut self, tool_id: &str) {
-        let Some(permission_indices) = self.permission_tools.get(tool_id) else {
+        let Some(permission_seqs) = self.permission_tools.get(tool_id) else {
             return;
         };
-        let Some(&tool_index) = self.tools.get(tool_id) else {
+        let Some(&tool_seq) = self.tools.get(tool_id) else {
             return;
         };
+        let Some(tool_index) = self.row_index_by_seq(tool_seq) else {
+            return;
+        };
+        let permission_seqs: Vec<u64> = permission_seqs.clone();
         let (progress, result) = match &self.rows[tool_index].content {
             Content::WorkGroup(group) => group
                 .tools
@@ -929,7 +937,10 @@ impl Timeline {
             _ => return,
         };
         let mut changed = Vec::new();
-        for &permission_index in permission_indices {
+        for permission_seq in permission_seqs {
+            let Some(permission_index) = self.row_index_by_seq(permission_seq) else {
+                continue;
+            };
             let Some(Content::Permission(permission)) = self
                 .rows
                 .get_mut(permission_index)
@@ -1385,7 +1396,13 @@ mod tests {
             labels,
             vec!["agent:First", "agent:Second", "tool:t-mid", "agent:Third"]
         );
-        assert_eq!(timeline.tools.get("t-mid"), Some(&2));
+        assert_eq!(
+            timeline
+                .tools
+                .get("t-mid")
+                .and_then(|&seq| timeline.row_index_by_seq(seq)),
+            Some(2)
+        );
     }
 
     #[test]
@@ -1512,6 +1529,65 @@ mod tests {
         assert_eq!(
             timeline.agent_messages[&first_job.msg_id].parse_jobs, 2,
             "chunks joined into one follow-up parse"
+        );
+    }
+
+    #[test]
+    fn agent_markdown_replay_scales_linearly() {
+        use crate::model::agent_config::markdown_streaming::parse_tail_incremental;
+
+        fn replay_cost(message_count: usize) -> usize {
+            let mut timeline = super::Timeline::default();
+            let mut seq = 0u64;
+            for i in 0..message_count {
+                seq += 1;
+                timeline.ingest(super::PreparedEvent::replayed(
+                    super::SessionEventEnvelope {
+                        session_id: "s".into(),
+                        seq,
+                        timestamp_ms: i as u64,
+                        event: super::SessionEventKind::AgentMessageChunk {
+                            text: format!("Para {i}a\n\nPara {i}b\n\n"),
+                        },
+                    },
+                ));
+                seq += 1;
+                timeline.ingest(super::PreparedEvent::replayed(
+                    super::SessionEventEnvelope {
+                        session_id: "s".into(),
+                        seq,
+                        timestamp_ms: i as u64,
+                        event: super::SessionEventKind::AgentUpdate {
+                            update: serde_json::json!({
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": format!("t-{i}"),
+                                "title": format!("Read {i}"),
+                                "status": "completed",
+                            }),
+                        },
+                    },
+                ));
+            }
+            let jobs = timeline.take_agent_parse_jobs();
+            assert_eq!(jobs.len(), message_count);
+            for job in jobs {
+                let (changed, next_job) = timeline.apply_agent_parse_result(
+                    &job.generation,
+                    job.msg_id,
+                    parse_tail_incremental(job.request),
+                );
+                assert!(changed);
+                assert!(next_job.is_none());
+            }
+            assert_eq!(timeline.rows.len(), message_count * 3);
+            timeline.row_visits.get()
+        }
+
+        let visits_n = replay_cost(64);
+        let visits_4n = replay_cost(256);
+        assert!(
+            visits_4n <= visits_n * 8,
+            "expected near-linear replay work: N=64 -> {visits_n} visits, 4N=256 -> {visits_4n} visits"
         );
     }
 

@@ -24,7 +24,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
           "name": "render_view",
-          "description": "When asked, show a Rich View. Widgets use type metric(label,value), callout(text), file_link(path), table(columns,rows). Strings only. Optional metric/callout state success, warning or danger.",
+          "description": "When asked, show a Rich View. Widgets use type metric(label,value), callout(text), file_link(path), table(columns,rows), graph(nodes,edges). Optional metric/callout state success, warning or danger.",
           "inputSchema": {
             "type": "object",
             "properties": {
@@ -49,7 +49,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
                   "properties": {
                     "type": {
                       "enum": [
-                        "metric",
+                        "graph", "metric",
                         "callout",
                         "file_link",
                         "table"
@@ -74,6 +74,8 @@ pub(super) fn tool_definitions() -> Vec<Value> {
                     "path": {
                       "type": "string"
                     },
+                    "nodes":{"type":"array","minItems":1,"maxItems":100,"items":{"type":"object","required":["id","title"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"path":{"type":"string"}}}},
+                    "edges":{"type":"array","maxItems":400,"items":{"type":"object","required":["from","to"],"properties":{"from":{"type":"string"},"to":{"type":"string"}}}},
                     "columns": {
                       "type": "array",
                       "items": {

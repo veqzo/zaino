@@ -15,10 +15,36 @@ pub enum State {
     Danger,
 }
 
+/// A named graph vertex.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Node {
+    /// Unique within the graph.
+    pub id: String,
+    /// Primary label.
+    pub title: String,
+    /// Secondary label.
+    pub detail: Option<String>,
+    /// Optional Markdown file target.
+    pub path: Option<String>,
+}
+
+/// Directed connection between node identifiers.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Edge {
+    /// Source identifier.
+    pub from: String,
+    /// Destination identifier.
+    pub to: String,
+}
+
 /// One native widget.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Widget {
+    /// Directed diagram.
+    Graph { nodes: Vec<Node>, edges: Vec<Edge> },
     /// A labelled value.
     Metric {
         label: String,
@@ -52,6 +78,27 @@ impl View {
         let mut lines = vec![self.title.clone()];
         for widget in &self.widgets {
             match widget {
+                Widget::Graph { nodes, edges } => {
+                    for node in nodes {
+                        lines.push(
+                            [
+                                Some(node.id.as_str()),
+                                Some(&node.title),
+                                node.detail.as_deref(),
+                                node.path.as_deref(),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        );
+                    }
+                    lines.extend(
+                        edges
+                            .iter()
+                            .map(|edge| format!("{} -> {}", edge.from, edge.to)),
+                    );
+                }
                 Widget::Metric { label, value, .. } => lines.push(format!("{label}: {value}")),
                 Widget::Callout { text, .. } => lines.push(text.clone()),
                 Widget::FileLink { path } => lines.push(path.clone()),
@@ -95,6 +142,34 @@ pub fn parse_view(data: &Value) -> Result<View, String> {
     for (index, item) in items.iter().enumerate() {
         let widget = Widget::deserialize(item).map_err(|e| format!("widgets[{index}]: {e}"))?;
         match &widget {
+            Widget::Graph { nodes, edges } => {
+                if !(1..=100).contains(&nodes.len()) {
+                    return Err("nodes must contain 1–100 entries".into());
+                }
+                if edges.len() > 400 {
+                    return Err("edges must contain at most 400 entries".into());
+                }
+                let mut ids = std::collections::HashSet::new();
+                for node in nodes {
+                    check("id", &node.id)?;
+                    if !ids.insert(&node.id) {
+                        return Err("duplicate node id".into());
+                    }
+                    check("title", &node.title)?;
+                    if let Some(detail) = &node.detail {
+                        check("detail", detail)?;
+                    }
+                    if let Some(path) = &node.path {
+                        check("path", path)?;
+                        crate::parse_file_target(path).ok_or("invalid node path")?;
+                    }
+                }
+                for edge in edges {
+                    if !ids.contains(&edge.from) || !ids.contains(&edge.to) {
+                        return Err("edge from/to must reference node ids".into());
+                    }
+                }
+            }
             Widget::Metric { label, value, .. } => {
                 check("label", label)?;
                 check("value", value)?;
@@ -127,6 +202,25 @@ pub fn parse_view(data: &Value) -> Result<View, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn graph_contract() {
+        let node = json!({"id":"a","title":"A","detail":"Entry","path":"src/main.rs"});
+        let edge = json!({"from":"a","to":"a"});
+        let mut data = json!({"version":1,"title":"Diagram","widgets":[{"type":"graph","nodes":[node],"edges":[edge]}]});
+        assert!(parse_view(&data).is_ok_and(|v| v.text().contains("Entry")));
+        for (field, bad) in [
+            ("nodes", json!([])),
+            ("nodes", json!([node, node])),
+            ("nodes", json!([{"id":"a","title":"x".repeat(257)}])),
+            ("edges", json!([{"from":"a","to":"b"}])),
+            ("edges", json!(vec![edge; 401])),
+        ] {
+            let old = data["widgets"][0][field].take();
+            data["widgets"][0][field] = bad;
+            assert!(parse_view(&data).is_err(), "{field}");
+            data["widgets"][0][field] = old;
+        }
+    }
     #[test]
     fn rich_view_bounds_and_fields() {
         let metric = json!({"type":"metric","label":"Build","value":"3s","state":"success"});

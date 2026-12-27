@@ -153,7 +153,14 @@ fn stack_height(widgets: &[Widget], prefix: &[usize], ui: &ViewState) -> f32 {
         sizes.push(size);
         index += consumed;
     }
-    metrics::stack_height(sizes, metrics::TABS_GAP)
+    metrics::stack_height(
+        sizes,
+        if prefix.is_empty() {
+            metrics::BLOCK_GAP
+        } else {
+            metrics::TABS_GAP
+        },
+    )
 }
 
 fn total_height(view: &View, ui: &ViewState) -> f32 {

@@ -32,6 +32,23 @@ fn view_event(widgets: serde_json::Value) -> SessionEventKind {
     .expect("valid AgentView event")
 }
 
+#[gpui::test]
+async fn rich_view_fades_eight_top_level_callouts(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.emit(
+        1,
+        view_event(serde_json::Value::Array(vec![
+            serde_json::json!({"type":"callout","text":"Note"});
+            8
+        ])),
+    );
+    fixture.wait("session-view-1");
+    assert!(fixture.view.drawn_bounds("session-view-fade-1").is_some());
+}
+
 fn click_copy_message(fixture: &mut Fixture, seq: u64) {
     let selector: &'static str = Box::leak(format!("session-copy-message-{seq}").into_boxed_str());
     let bounds = fixture.wait(selector);

@@ -657,3 +657,36 @@ fn add_and_remove_daemon_persist_without_writing_general_draft_or_losing_usage_p
         "unsaved General draft must not be written"
     );
 }
+
+#[gpui::test]
+fn add_daemon_enter_acts_on_the_focused_control(app: &mut TestAppContext) {
+    let rt = rt();
+    let probe: SshProbeFn =
+        Arc::new(|_| Box::pin(async { Ok(sample_init("0.1.0", Some("build"))) }));
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::in_memory(rt.clone(), cx);
+        page.section = Section::Daemons;
+        page.set_ssh_probe_for_test(probe);
+        page
+    });
+    view.run_until_parked_with_frame();
+    let mut enter_after = |destination: &str, steps: usize| {
+        click_settings_add_daemon(&mut view);
+        page.update(&mut view, |page, cx| {
+            page.set_add_daemon_destination(destination.into(), cx);
+        });
+        view.run_until_parked_with_frame();
+        for _ in 0..steps {
+            view.update(Window::focus_next);
+            settle(&rt, &mut view);
+        }
+        view.simulate_keystrokes("enter");
+        wait_until(&rt, &mut view, "dialog closed", |view| {
+            page.read_with(view, |page, _| !page.add_daemon_open())
+        });
+        page.read_with(&view, |page, _| page.model.client_settings().daemons.len())
+    };
+    assert_eq!(enter_after("", 2), 0, "Cancel with an empty form");
+    assert_eq!(enter_after("me@build-server", 2), 0, "Cancel");
+    assert_eq!(enter_after("me@build-server", 1), 1, "name field");
+}

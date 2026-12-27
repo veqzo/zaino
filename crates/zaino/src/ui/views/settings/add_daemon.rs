@@ -539,20 +539,18 @@ impl SettingsPage {
                         cx.stop_propagation();
                     }
                     "enter" => {
-                        let dest_focused = page
-                            .add_daemon
-                            .as_ref()
-                            .is_some_and(|state| state.dest_focus.is_focused(window));
-                        if dest_focused {
+                        let Some(state) = &page.add_daemon else {
+                            return;
+                        };
+                        if state.dest_focus.is_focused(window) {
                             page.enter_add_daemon_destination(window, cx);
-                        } else if page
-                            .add_daemon
-                            .as_ref()
-                            .is_some_and(AddDaemonState::can_submit)
-                        {
-                            page.submit_add_daemon(window, cx);
+                            cx.stop_propagation();
+                        } else if state.name_focus.is_focused(window) {
+                            if state.can_submit() {
+                                page.submit_add_daemon(window, cx);
+                            }
+                            cx.stop_propagation();
                         }
-                        cx.stop_propagation();
                     }
                     _ => {}
                 }

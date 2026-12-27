@@ -100,11 +100,19 @@ pub(crate) fn inspect_image_file(
     })
 }
 
+fn refuses_image_path(path: &Path, windows: bool) -> bool {
+    if !windows {
+        return false;
+    }
+    match path.as_os_str().as_encoded_bytes() {
+        [b'\\', b'\\', b'?', b'\\', drive, b':', b'\\', ..] if drive.is_ascii_alphabetic() => false,
+        [b'/' | b'\\', b'/' | b'\\', ..] => true,
+        _ => false,
+    }
+}
+
 fn read_bounded_regular_file(path: &Path) -> Result<Vec<u8>, ImageError> {
-    if matches!(
-        path.as_os_str().as_encoded_bytes(),
-        [b'/' | b'\\', b'/' | b'\\', ..]
-    ) {
+    if refuses_image_path(path, cfg!(windows)) {
         return Err(ImageError::InvalidPath);
     }
     let meta = fs::metadata(path).map_err(|err| match err.kind() {
@@ -418,11 +426,19 @@ mod tests {
             r"\\wsl$\linux\x",
             r"/\host\share",
         ] {
-            assert!(matches!(
-                inspect_image_file(path, None, None),
-                Err(ImageError::InvalidPath)
-            ));
+            assert!(refuses_image_path(Path::new(path), true));
         }
+        assert!(!refuses_image_path(Path::new(r"\\?\C:\tmp\x"), true));
+        assert!(!refuses_image_path(Path::new("//tmp/x"), false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_double_slash_local_image() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("x.png");
+        std::fs::write(&path, tiny_png(1, 1)).expect("write");
+        assert!(inspect_image_file(&format!("/{}", path.display()), None, None).is_ok());
     }
 
     fn tiny_png(width: u32, height: u32) -> Vec<u8> {

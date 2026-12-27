@@ -6,7 +6,7 @@ use super::handlers::ServerState;
 /// Tool definitions returned by `tools/list` on the `display` MCP server.
 ///
 /// Descriptions are kept short because they count toward Effective config tokens.
-pub(super) fn tool_definitions() -> Vec<Value> {
+pub(crate) fn tool_definitions() -> Vec<Value> {
     let bars = json!({
         "type": "array",
         "minItems": 1,

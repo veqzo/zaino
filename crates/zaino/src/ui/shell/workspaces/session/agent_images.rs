@@ -1,7 +1,9 @@
 //! Client-side loading, caching, inline rendering, and lightbox for agent-attached images.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use std::time::Duration;
@@ -70,6 +72,8 @@ pub(in crate::ui::shell) struct ImageLightbox {
 
 #[derive(Default)]
 pub(in crate::ui::shell) struct AgentImageCache {
+    pub(in crate::ui::shell) visible: Rc<RefCell<HashSet<ImageCacheKey>>>,
+    over_budget: bool,
     order: std::collections::VecDeque<ImageCacheKey>,
     pub(super) entries: HashMap<ImageCacheKey, CachedImage>,
     pub(in crate::ui::shell) lightbox: Option<ImageLightbox>,
@@ -79,6 +83,7 @@ impl AgentImageCache {
     pub(super) fn retain_sessions(&mut self, keep: impl Fn(&str) -> bool) {
         self.entries.retain(|(id, _), _| keep(id));
         self.order.retain(|(id, _)| keep(id));
+        self.visible.borrow_mut().retain(|(id, _)| keep(id));
         if self
             .lightbox
             .as_ref()
@@ -103,26 +108,49 @@ impl AgentImageCache {
         image_id: String,
         loaded: LoadedImage,
     ) {
-        let mut total = loaded.decoded_bytes
-            + self
-                .entries
-                .values()
-                .filter_map(|entry| match entry {
-                    CachedImage::Loaded(image) => Some(image.decoded_bytes),
-                    _ => None,
-                })
-                .sum::<u64>();
-        while total > 256 * 1024 * 1024 {
-            let Some(key) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(CachedImage::Loaded(old)) = self.entries.remove(&key) {
-                total -= old.decoded_bytes;
-            }
-        }
         let key = (session_id, image_id);
         self.order.push_back(key.clone());
         self.entries.insert(key, CachedImage::Loaded(loaded));
+        self.trim();
+    }
+
+    pub(in crate::ui::shell) fn begin_frame(&mut self, cx: &mut Context<ZainoShell>) {
+        self.visible.borrow_mut().clear();
+        if self.over_budget {
+            let shell = cx.weak_entity();
+            cx.defer(move |cx| {
+                drop(shell.update(cx, |shell, _| shell.workspace_shell.sessions.images.trim()));
+            });
+        }
+    }
+
+    fn trim(&mut self) {
+        const BUDGET: u64 = 256 * 1024 * 1024;
+        let mut total = self
+            .entries
+            .values()
+            .filter_map(|entry| match entry {
+                CachedImage::Loaded(image) => Some(image.decoded_bytes),
+                _ => None,
+            })
+            .sum::<u64>();
+        let visible = self.visible.borrow();
+        self.order.retain(|key| {
+            if total <= BUDGET
+                || visible.contains(key)
+                || self
+                    .lightbox
+                    .as_ref()
+                    .is_some_and(|open| open.session_id == key.0 && open.image.image_id == key.1)
+            {
+                return true;
+            }
+            if let Some(CachedImage::Loaded(old)) = self.entries.remove(key) {
+                total -= old.decoded_bytes;
+            }
+            false
+        });
+        self.over_budget = total > BUDGET;
     }
 
     pub(super) fn insert_failed(&mut self, session_id: String, image_id: String, reason: String) {
@@ -613,6 +641,47 @@ mod tests {
                 .as_deref(),
             Some("Image exceeds 40 megapixels.")
         );
+    }
+
+    #[test]
+    fn visible_images_survive_pressure_until_scrolled_away() {
+        let mut cache = AgentImageCache::default();
+        for id in ["a", "b"] {
+            cache.visible.borrow_mut().insert(("s".into(), id.into()));
+            cache.insert_loaded("s".into(), id.into(), large_image());
+        }
+        for id in ["a", "b"] {
+            assert!(!cache.mark_loading("s", id));
+        }
+        cache.visible.borrow_mut().clear();
+        cache.trim();
+        assert!(cache.mark_loading("s", "a"));
+    }
+
+    #[gpui::test]
+    fn lightbox_image_survives_pressure(app: &mut gpui::TestAppContext) {
+        let mut cache = AgentImageCache::default();
+        cache.insert_loaded("s".into(), "a".into(), large_image());
+        cache.lightbox = Some(ImageLightbox {
+            session_id: "s".into(),
+            image: AgentImageRow {
+                image_id: "a".into(),
+                name: "a.png".into(),
+                caption: None,
+                media_type: ImageMediaType::Png,
+                width: 4,
+                height: 4,
+            },
+            focus: app.update(|cx| cx.focus_handle()),
+        });
+        cache.insert_loaded("s".into(), "b".into(), large_image());
+        assert!(matches!(cache.get("s", "a"), Some(CachedImage::Loaded(_))));
+    }
+
+    fn large_image() -> LoadedImage {
+        let mut image = decode_image_bytes(tiny_png(), ImageMediaType::Png).expect("decode");
+        image.decoded_bytes = 140 * 1024 * 1024;
+        image
     }
 
     #[test]

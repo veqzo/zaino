@@ -1699,6 +1699,7 @@ impl Render for OverlayWake {
 
 impl Render for ZainoShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.workspace_shell.sessions.images.begin_frame(cx);
         if let Some(remote) = &self.selected_remote {
             self.clock.update(cx, |clock, _| clock.hide());
             return div().size_full().child(remote.clone()).into_any_element();

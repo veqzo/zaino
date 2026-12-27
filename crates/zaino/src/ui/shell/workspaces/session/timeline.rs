@@ -451,8 +451,7 @@ impl Default for Tool {
 
 pub(super) struct Diff {
     pub(super) path: SharedString,
-    pub(super) before: SharedString,
-    pub(super) after: SharedString,
+    pub(super) preview: Vec<super::work_lines::DiffPreviewLine>,
     pub(super) removed: usize,
     pub(super) added: usize,
 }
@@ -1021,50 +1020,6 @@ impl Timeline {
 }
 
 impl Tool {
-    pub(super) fn summary(&self) -> WorkToolSummary {
-        WorkToolSummary {
-            id: self.id.clone(),
-            kind: self.kind,
-            title: self.title.to_string(),
-            status: self.status.clone(),
-            output: self.output.iter().map(ToString::to_string).collect(),
-            added: self.diffs.iter().map(|d| d.added).sum(),
-            removed: self.diffs.iter().map(|d| d.removed).sum(),
-            duration_ms: self.duration,
-            diff_path: self.diffs.first().map(|d| d.path.to_string()),
-        }
-    }
-
-    /// The clickable title line. Its arrow is a marker.
-    pub(super) fn title_part(&self, expanded: bool) -> Part {
-        let marker = if expanded { "▾ " } else { "▸ " };
-        let label = summarize_work_group(&[self.summary()]);
-        Part {
-            text: format!("{marker}{}", label.text).into(),
-            skip: marker.len(),
-        }
-    }
-
-    /// The output lines that an open row shows.
-    pub(super) fn output_lines(&self) -> impl Iterator<Item = &str> {
-        self.output.iter().flat_map(|text| text.lines())
-    }
-
-    pub(super) fn has_expandable_body(&self) -> bool {
-        !self.output.is_empty() || !self.diffs.is_empty()
-    }
-
-    pub(super) fn parts(&self, expanded: bool) -> Vec<Part> {
-        let mut parts = vec![self.title_part(expanded)];
-        if expanded {
-            parts.extend(self.output_lines().map(|line| Part::new(line.to_owned())));
-            for diff in &self.diffs {
-                parts.extend(diff.parts());
-            }
-        }
-        parts
-    }
-
     /// Secondary line shown for a tool call in tests.
     #[cfg(test)]
     pub(super) fn subtitle(&self) -> Option<SharedString> {
@@ -1242,23 +1197,27 @@ impl ToolUpdate {
 impl Diff {
     pub(super) fn parts(&self) -> Vec<Part> {
         std::iter::once(Part::new(self.path.clone()))
-            .chain(
-                super::work_lines::build_diff_preview(&self.before, &self.after)
-                    .into_iter()
-                    .map(|line| Part::new(line.text)),
-            )
+            .chain(self.preview.iter().map(|line| Part::new(line.text.clone())))
             .collect()
     }
 
     fn from_update(entry: &Value) -> Option<Self> {
+        use super::work_lines::{DiffLineKind, build_diff_preview};
+
         let before = field(entry, "oldText").unwrap_or_default();
         let after = field(entry, "newText").unwrap_or_default();
+        let preview = build_diff_preview(before, after);
         Some(Self {
             path: permission_text(field(entry, "path")?).into(),
-            before: before.into(),
-            after: after.into(),
-            removed: before.lines().count(),
-            added: after.lines().count(),
+            removed: preview
+                .iter()
+                .filter(|row| row.kind == DiffLineKind::Removed)
+                .count(),
+            added: preview
+                .iter()
+                .filter(|row| row.kind == DiffLineKind::Added)
+                .count(),
+            preview,
         })
     }
 }
@@ -1860,6 +1819,60 @@ mod tests {
     }
 
     #[test]
+    fn work_audit_command() {
+        let mut tool = Tool {
+            kind: super::WorkKind::Command,
+            title: "Run cargo".into(),
+            command: Some("cargo test\necho \u{202e}".into()),
+            ..Tool::default()
+        };
+        assert!(tool.has_expandable_body());
+        tool.output.push("ok".into());
+        let parts = tool.parts(true);
+        assert_eq!(parts[1].text.as_ref(), "cargo test");
+        assert_eq!(parts[2].text.as_ref(), "echo \\u{202e}");
+        assert_eq!(parts[3].text.as_ref(), "ok");
+    }
+
+    #[test]
+    fn work_audit_subagent() {
+        let tool = Tool {
+            kind: super::WorkKind::Subagent,
+            title: "Check tests".into(),
+            ..Tool::default()
+        };
+        assert!(tool.title_part(false).text.ends_with("Check tests"));
+    }
+
+    #[test]
+    fn work_audit_edits() {
+        let edit = || Tool {
+            status: ToolStatus::Completed,
+            kind: super::WorkKind::Edit,
+            diffs: vec![
+                super::Diff::from_update(
+                    &serde_json::json!({"path":"a","oldText":"same\nx","newText":"same\ny"}),
+                )
+                .unwrap(),
+            ],
+            ..Tool::default()
+        };
+        let summary = edit().summary();
+        let label = super::summarize_work_group(&[summary, edit().summary()]);
+        assert_eq!(
+            (label.text, label.right),
+            ("Edited 1 file".into(), "+2 −2".into())
+        );
+    }
+
+    #[test]
+    fn work_audit_static() {
+        let part = Tool::default().title_part(false);
+        assert_eq!(part.skip, 0);
+        assert_eq!(part.text.as_ref(), "Tool call");
+    }
+
+    #[test]
     fn diff_path_and_tool_subtitle_escape_hidden_characters() {
         let raw = "file \u{202e}fdp.exe";
         let shown = "file \\u{202e}fdp.exe";
@@ -1875,8 +1888,7 @@ mod tests {
         let tool = Tool {
             diffs: vec![super::Diff {
                 path: raw.into(),
-                before: "".into(),
-                after: "".into(),
+                preview: Vec::new(),
                 removed: 0,
                 added: 0,
             }],

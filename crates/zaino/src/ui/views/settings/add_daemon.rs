@@ -168,7 +168,7 @@ impl SettingsPage {
     }
 
     /// Opens the Add Daemon dialog in a fixed state for screenshot capture.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn set_add_daemon_screenshot_state(
         &mut self,
         destination: &str,

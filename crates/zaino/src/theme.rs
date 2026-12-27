@@ -400,6 +400,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn mono_no_ligatures_shapes_each_dash_and_space_separately() {
         use gpui::PlatformTextSystem as _;

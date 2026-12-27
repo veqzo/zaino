@@ -551,9 +551,10 @@ fn file_link_resolution_respects_editor_rules_and_rejects_option_injection() {
             line: Some(142),
         },
     );
+    let native = std::path::Path::new("/repo").join("src/tab_bar.rs");
     assert_eq!(
         resolved,
-        Ok(("/repo/src/tab_bar.rs".into(), "tab_bar.rs".into()))
+        Ok((native.to_string_lossy().into_owned(), "tab_bar.rs".into()))
     );
 
     // Paths starting with '-' must never become editor options.

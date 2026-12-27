@@ -26,7 +26,7 @@ const DIFF_LINE_HEIGHT: f32 = 21.6;
 #[derive(Clone, Copy)]
 pub(super) struct WorkRowContext<'a> {
     pub(super) id: &'a str,
-    pub(super) index: usize,
+    pub(super) row_id: u64,
     pub(super) list: &'a ListState,
     pub(super) shell: &'a WeakEntity<ZainoShell>,
 }
@@ -35,7 +35,7 @@ impl ZainoShell {
     /// Renders a user message bubble, folding messages taller than 20 visual lines.
     pub(super) fn render_user_message(
         id: &str,
-        index: usize,
+        row_id: u64,
         seq: u64,
         text: &gpui::SharedString,
         expanded: bool,
@@ -85,7 +85,7 @@ impl ZainoShell {
                             if let Some(timeline) =
                                 shell.workspace_shell.sessions.timelines.get_mut(&id)
                             {
-                                timeline.toggle_user_expanded(index, seq);
+                                timeline.toggle_user_expanded(row_id, seq);
                                 shell.notify_messages(cx);
                             }
                         }));
@@ -175,7 +175,7 @@ impl ZainoShell {
                         .timelines
                         .get_mut(&session_id)
                     {
-                        timeline.toggle_work_key(ctx.index, key.clone());
+                        timeline.toggle_work_key(ctx.row_id, key.clone());
                         shell.notify_messages(cx);
                     }
                 }));
@@ -287,7 +287,7 @@ impl ZainoShell {
                             .timelines
                             .get_mut(&session_id)
                         {
-                            timeline.toggle_work_key(ctx.index, key_owned.clone());
+                            timeline.toggle_work_key(ctx.row_id, key_owned.clone());
                             shell.notify_messages(cx);
                         }
                     }));

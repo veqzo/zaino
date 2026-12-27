@@ -66,7 +66,7 @@ impl Render for SettingsPage {
         .in_right_gutter();
 
         let dirty = self.dirty(cx);
-        if !dirty && self.save_bar_height.replace(None).is_some() {
+        if !dirty && self.save_bar_top.replace(None).is_some() {
             let page = cx.entity().downgrade();
             cx.defer(move |cx| {
                 drop(page.update(cx, |_, cx| cx.emit(super::SettingsEvent::SaveBarChanged)));
@@ -193,15 +193,14 @@ impl SettingsPage {
 
     fn render_save_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let enabled = !self.saving(cx);
-        let bar_height = self.save_bar_height.clone();
+        let bar_top = self.save_bar_top.clone();
         let bar_page = cx.entity().downgrade();
         let measure = gpui::canvas(
             |_, _, _| {},
-            move |bounds, (), window, cx| {
-                let occupied =
-                    (window.viewport_size().height - bounds.top()).max(gpui::Pixels::ZERO);
-                if bar_height.get() != Some(occupied) {
-                    bar_height.set(Some(occupied));
+            move |bounds, (), _window, cx| {
+                let top = bounds.top();
+                if bar_top.get() != Some(top) {
+                    bar_top.set(Some(top));
                     let page = bar_page.clone();
                     cx.defer(move |cx| {
                         drop(page.update(cx, |_, cx| {

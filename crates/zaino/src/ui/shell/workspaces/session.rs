@@ -940,7 +940,7 @@ impl ZainoShell {
                     .timelines
                     .get(id)
                     .is_some_and(|timeline| timeline.expanded_user.contains(&seq));
-                Self::render_user_message(id, index, seq, text, expanded, shell, &render)
+                Self::render_user_message(id, row.id, seq, text, expanded, shell, &render)
             }
             Content::ChildResult(text) => div().child(
                 marked("child-result", seq)
@@ -949,19 +949,26 @@ impl ZainoShell {
                     .child(render.text(0, Part::new(text.clone()))),
             ),
             Content::AgentBlock(block_row) => {
+                if matches!(
+                    block_row.block.as_ref(),
+                    crate::model::agent_config::markdown::MarkdownBlock::Paragraph(inlines)
+                        if inlines.is_empty()
+                ) {
+                    return div().into_any_element();
+                }
                 self.render_agent_block(id, seq, block_row, shell, &render)
             }
             Content::Permission(permission) => {
                 if matches!(permission.status, PermissionStatus::Pending) {
                     return div().into_any_element();
                 }
-                self.render_permission_work_line(id, index, seq, permission, shell, &render)
+                self.render_permission_work_line(id, row.id, seq, permission, shell, &render)
             }
             Content::WorkGroup(group) => {
                 let timeline = &self.workspace_shell.sessions.timelines[id];
                 let ctx = work_rows::WorkRowContext {
                     id,
-                    index,
+                    row_id: row.id,
                     list: &timeline.list,
                     shell,
                 };

@@ -521,36 +521,74 @@ async fn session_island_sits_above_settings_save_bar_and_resets_after_discard(
             crate::ui::views::settings::SettingsPage::toggle_reduce_motion,
         );
     });
-    for (w, h) in [(1280.0, 800.0), (1024.0, 700.0)] {
+    for (w, h, scale) in [
+        (1280.0, 800.0, UiScale::Normal),
+        (1024.0, 700.0, UiScale::Normal),
+        (1280.0, 800.0, UiScale::Large),
+    ] {
+        fixture.root_shell.update(&mut fixture.view, |shell, cx| {
+            shell
+                .settings_page
+                .update(cx, |page, cx| page.set_ui_scale(scale, cx));
+        });
         fixture.view.simulate_resize(gpui::size(px(w), px(h)));
-        fixture.view.run_until_parked_with_frame();
-        let save_bar = fixture.wait("settings-save-bar");
-        for _ in 0..8 {
+        let expected_gap = 12.0 * f32::from(scale as u8) / 100.0;
+        let mut save_bar = fixture.wait("settings-save-bar");
+        let mut island = fixture.wait("session-island-pill");
+        for _ in 0..12 {
             fixture.view.run_until_parked_with_frame();
-            if fixture
-                .view
-                .drawn_bounds("session-island")
-                .is_some_and(|island| island.bottom() <= save_bar.top())
-            {
-                break;
+            if let (Some(bar), Some(isl)) = (
+                fixture.view.drawn_bounds("settings-save-bar"),
+                fixture.view.drawn_bounds("session-island-pill"),
+            ) {
+                save_bar = bar;
+                island = isl;
+                let gap = f32::from(save_bar.top() - island.bottom());
+                if (gap - expected_gap).abs() <= 1.0 {
+                    break;
+                }
             }
         }
-        let island = fixture.wait("session-island");
+        let gap = f32::from(save_bar.top() - island.bottom());
         assert!(
-            island.bottom() <= save_bar.top(),
-            "collapsed island {island:?} must sit above save bar {save_bar:?} at {w}x{h}"
+            (gap - expected_gap).abs() <= 1.0,
+            "collapsed island gap must be {expected_gap}px (±1px) at {w}x{h} {scale:?}, got {gap}px (island {island:?}, save_bar {save_bar:?})"
         );
         fixture.click("session-island");
         fixture.wait("session-island-expanded");
-        let expanded = fixture.wait("session-island");
+        let mut expanded = fixture.wait("session-island-pill");
+        for _ in 0..12 {
+            fixture.view.run_until_parked_with_frame();
+            if let (Some(bar), Some(isl)) = (
+                fixture.view.drawn_bounds("settings-save-bar"),
+                fixture.view.drawn_bounds("session-island-pill"),
+            ) {
+                save_bar = bar;
+                expanded = isl;
+                let expanded_gap = f32::from(save_bar.top() - expanded.bottom());
+                if (expanded_gap - expected_gap).abs() <= 1.0 {
+                    break;
+                }
+            }
+        }
+        let expanded_gap = f32::from(save_bar.top() - expanded.bottom());
         assert!(
-            expanded.bottom() <= save_bar.top(),
-            "expanded island {expanded:?} must sit above save bar {save_bar:?} at {w}x{h}"
+            (expanded_gap - expected_gap).abs() <= 1.0,
+            "expanded island gap must be {expected_gap}px (±1px) at {w}x{h} {scale:?}, got {expanded_gap}px (expanded {expanded:?}, save_bar {save_bar:?})"
         );
         // Collapse again before next resize.
         fixture.click("session-island");
         fixture.view.run_until_parked_with_frame();
     }
+    fixture.root_shell.update(&mut fixture.view, |shell, cx| {
+        shell
+            .settings_page
+            .update(cx, |page, cx| page.set_ui_scale(UiScale::Normal, cx));
+    });
+    fixture
+        .view
+        .simulate_resize(gpui::size(px(1280.0), px(800.0)));
+    fixture.view.run_until_parked_with_frame();
     fixture.click("settings-discard");
     let mut gap = f32::MAX;
     for _ in 0..8 {

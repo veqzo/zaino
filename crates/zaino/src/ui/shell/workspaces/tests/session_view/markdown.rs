@@ -265,6 +265,152 @@ async fn link_tooltip_shows_only_when_hovering_link_range(app: &mut TestAppConte
     );
 }
 
+fn editor_record_template(destination: &str) -> String {
+    if cfg!(windows) {
+        format!(
+            "powershell.exe -NoProfile -NonInteractive -Command Copy-Item -LiteralPath '{{path}}' -Destination '{destination}'"
+        )
+    } else {
+        format!("/bin/cp {{path}} {destination}")
+    }
+}
+
+#[gpui::test]
+async fn remote_daemon_file_link_with_line_opens_resolved_path_at_line(app: &mut TestAppContext) {
+    let workspace = tempfile::TempDir::new().unwrap();
+    let workspace_dir = workspace.path().join("repo");
+    let source = "fn close_tab() {}\n";
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.freeze_motion();
+    let dir = workspace_dir.clone();
+    fixture
+        .runtime
+        .block_on(async {
+            tokio::task::spawn_blocking(move || std::fs::create_dir_all(&dir))
+                .await
+                .unwrap()
+        })
+        .unwrap();
+    let target = workspace_dir.join("tab_bar.rs");
+    fixture
+        .runtime
+        .block_on(async {
+            tokio::task::spawn_blocking(move || std::fs::write(target, source))
+                .await
+                .unwrap()
+        })
+        .unwrap();
+    let workspace_path = workspace_dir.to_string_lossy().into_owned();
+
+    let remote = std::sync::Arc::new(crate::daemon_client::MockDaemonClient::new());
+    let remote_ws = remote
+        .workspace_add(zaino_protocol::WorkspaceAddParams {
+            path: workspace_path.clone(),
+            confirmed_common_dir: None,
+        })
+        .await
+        .unwrap()
+        .workspace;
+    let remote_session = remote
+        .session_create(zaino_protocol::SessionCreateParams {
+            workspace_id: remote_ws.id,
+            title: Some("Remote session".into()),
+            harness: zaino_protocol::HarnessKind::DEFAULT.as_str().into(),
+            role: None,
+            model: None,
+        })
+        .await
+        .unwrap()
+        .session;
+    let remote_init = remote.initialize().await.unwrap();
+
+    let template = editor_record_template("{path}.{line}.record");
+    let local_template = template.clone();
+    fixture
+        .root_shell
+        .update(&mut fixture.view, move |root, cx| {
+            root.settings_page.update(cx, move |page, cx| {
+                let mut settings = page.model_client_settings_for_test();
+                settings.editor_preset = crate::model::EditorPreset::Custom;
+                settings.custom_remote_template = local_template;
+                page.set_client_settings_for_test(settings, cx);
+            });
+        });
+    let peer_client = remote.clone();
+    fixture
+        .root_shell
+        .update(&mut fixture.view, move |root, cx| {
+            let rt = root.tokio_rt.clone();
+            let fonts = root.fonts.clone();
+            let local_page = root.settings_page.clone();
+            let peer = cx.new(|cx| {
+                let page = cx.new(|cx| {
+                    crate::ui::views::SettingsPage::for_remote(
+                        &local_page,
+                        crate::model::workspaces::DaemonId(Some("remote".into())),
+                        cx,
+                    )
+                });
+                let mut peer = ZainoShell::build(rt, fonts, page, cx);
+                peer.daemon = crate::model::workspaces::DaemonId(Some("remote".into()));
+                peer.state.navigate(NavRoute::Workspace);
+                peer
+            });
+            peer.update(cx, move |peer, cx| {
+                peer.attach_daemon(peer_client, remote_init, None, cx);
+            });
+            root.set_remotes(vec![("Remote".into(), peer.clone())], cx);
+            root.selected_remote = Some(peer);
+        });
+
+    let session_row: &'static str = format!("session-{}", remote_session.id).leak();
+    fixture.wait(session_row);
+    fixture.click(session_row);
+    fixture.wait("session-composer");
+
+    let envelope = zaino_protocol::SessionEventEnvelope {
+        session_id: remote_session.id,
+        seq: 1,
+        timestamp_ms: 0,
+        event: SessionEventKind::AgentMessageChunk {
+            text: "tab_bar.rs:142\n".into(),
+        },
+    };
+    remote.record_session_event(envelope.clone());
+    remote.emit_notification(crate::daemon_client::DaemonNotification::SessionEvent(
+        envelope,
+    ));
+    let block = fixture.wait("md-block-agent-1-0-0");
+
+    fixture.view.background_executor().allow_parking();
+    let at = point(block.left() + px(10.), block.center().y);
+    fixture
+        .view
+        .simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    fixture
+        .view
+        .simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+    let expected = format!("{}/tab_bar.rs", workspace_path.trim_end_matches('/'));
+    let record = format!("{expected}.142.record");
+    fixture.wait_until("remote editor launch", |f| {
+        let path = record.clone();
+        f.runtime.block_on(async move {
+            tokio::task::spawn_blocking(move || std::path::Path::new(&path).is_file())
+                .await
+                .unwrap_or(false)
+        })
+    });
+    let contents = fixture
+        .runtime
+        .block_on(async {
+            tokio::task::spawn_blocking(move || std::fs::read_to_string(record))
+                .await
+                .unwrap()
+        })
+        .unwrap();
+    assert_eq!(contents, source);
+}
+
 #[gpui::test]
 async fn click_on_outside_workspace_file_link_toasts_resolved_path(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();

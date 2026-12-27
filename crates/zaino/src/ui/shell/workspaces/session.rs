@@ -940,7 +940,7 @@ impl ZainoShell {
                     .timelines
                     .get(id)
                     .is_some_and(|timeline| timeline.expanded_user.contains(&seq));
-                Self::render_user_message(id, index, seq, text, expanded, shell, &render)
+                Self::render_user_message(id, row.id, seq, text, expanded, shell, &render)
             }
             Content::ChildResult(text) => div().child(
                 marked("child-result", seq)
@@ -962,13 +962,13 @@ impl ZainoShell {
                 if matches!(permission.status, PermissionStatus::Pending) {
                     return div().into_any_element();
                 }
-                self.render_permission_work_line(id, index, seq, permission, shell, &render)
+                self.render_permission_work_line(id, row.id, seq, permission, shell, &render)
             }
             Content::WorkGroup(group) => {
                 let timeline = &self.workspace_shell.sessions.timelines[id];
                 let ctx = work_rows::WorkRowContext {
                     id,
-                    index,
+                    row_id: row.id,
                     list: &timeline.list,
                     shell,
                 };

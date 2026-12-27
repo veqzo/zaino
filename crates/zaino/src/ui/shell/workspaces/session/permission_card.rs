@@ -595,7 +595,7 @@ impl ZainoShell {
     pub(super) fn render_permission_work_line(
         &self,
         id: &str,
-        index: usize,
+        row_id: u64,
         seq: u64,
         row: &Permission,
         shell: &WeakEntity<Self>,
@@ -660,7 +660,7 @@ impl ZainoShell {
                         if let Some(timeline) =
                             shell.workspace_shell.sessions.timelines.get_mut(&click_id)
                         {
-                            timeline.toggle(index);
+                            timeline.toggle(row_id);
                             shell.notify_messages(cx);
                         }
                     }));

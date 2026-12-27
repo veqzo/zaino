@@ -810,11 +810,15 @@ impl Timeline {
         self.agent_messages.values().map(|msg| msg.parse_jobs).sum()
     }
 
-    pub(super) fn toggle(&mut self, index: usize) {
-        let Some(row) = self.rows.get_mut(index) else {
+    fn row_index_by_id(&self, row_id: u64) -> Option<usize> {
+        self.rows.iter().position(|row| row.id == row_id)
+    }
+
+    pub(super) fn toggle(&mut self, row_id: u64) {
+        let Some(index) = self.row_index_by_id(row_id) else {
             return;
         };
-        match &mut row.content {
+        match &mut self.rows[index].content {
             Content::WorkGroup(group) => {
                 if !self.opened_work.remove(&group.key) {
                     self.opened_work.insert(group.key.clone());
@@ -830,22 +834,24 @@ impl Timeline {
         self.list.remeasure_items(index..index + 1);
     }
 
-    pub(super) fn toggle_work_key(&mut self, index: usize, key: String) {
+    pub(super) fn toggle_work_key(&mut self, row_id: u64, key: String) {
+        let Some(index) = self.row_index_by_id(row_id) else {
+            return;
+        };
         if !self.opened_work.remove(&key) {
             self.opened_work.insert(key);
         }
-        if index < self.rows.len() {
-            self.list.remeasure_items(index..index + 1);
-        }
+        self.list.remeasure_items(index..index + 1);
     }
 
-    pub(super) fn toggle_user_expanded(&mut self, index: usize, seq: u64) {
+    pub(super) fn toggle_user_expanded(&mut self, row_id: u64, seq: u64) {
+        let Some(index) = self.row_index_by_id(row_id) else {
+            return;
+        };
         if !self.expanded_user.remove(&seq) {
             self.expanded_user.insert(seq);
         }
-        if index < self.rows.len() {
-            self.list.remeasure_items(index..index + 1);
-        }
+        self.list.remeasure_items(index..index + 1);
     }
 
     fn apply_update(&mut self, update: Update, timestamp: u64, live: bool) -> Option<WaveMoment> {
@@ -1667,6 +1673,101 @@ mod tests {
                 "source {source:?} must keep following tool index accurate"
             );
         }
+    }
+
+    #[test]
+    fn toggle_uses_stable_row_id_after_rows_inserted_above() {
+        use crate::model::agent_config::markdown_streaming::parse_tail_incremental;
+
+        let mut timeline = super::Timeline::default();
+        let mut ingest = |seq, event| {
+            timeline.ingest(super::PreparedEvent::from_wire(
+                super::SessionEventEnvelope {
+                    session_id: "s".into(),
+                    seq,
+                    timestamp_ms: seq,
+                    event,
+                },
+            ));
+        };
+        ingest(
+            1,
+            super::SessionEventKind::AgentMessageChunk {
+                text: "First\n\nSecond\n\nThird\n\n".into(),
+            },
+        );
+        ingest(
+            2,
+            super::SessionEventKind::PermissionRequested {
+                request_id: "req-1".into(),
+                tool_call_id: Some("t-1".into()),
+                title: "cargo test".into(),
+                policy_files: Vec::new(),
+                options: Vec::new(),
+            },
+        );
+        ingest(
+            3,
+            super::SessionEventKind::AgentUpdate {
+                update: serde_json::json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "t-1",
+                    "title": "Run tests",
+                    "status": "completed",
+                    "content": [{ "type": "content", "content": { "type": "text", "text": "ok" } }],
+                }),
+            },
+        );
+        ingest(
+            4,
+            super::SessionEventKind::PermissionResolved {
+                request_id: "req-1".into(),
+                decision: super::PermissionDecision::Allow,
+            },
+        );
+        ingest(
+            5,
+            super::SessionEventKind::PromptSubmitted {
+                prompt_id: None,
+                text: "line\n".repeat(25),
+            },
+        );
+
+        let perm_row_id = timeline.rows[timeline.row_index_by_seq(2).unwrap()].id;
+        let tool_row_id = timeline.rows[timeline.row_index_by_seq(3).unwrap()].id;
+        let user_row_id = timeline.rows[timeline.row_index_by_seq(5).unwrap()].id;
+
+        // Parse inserts two blocks above the permission, tool, and user rows.
+        let job = timeline.take_agent_parse_jobs().pop().unwrap();
+        let (changed, _) = timeline.apply_agent_parse_result(
+            &job.generation,
+            job.msg_id,
+            parse_tail_incremental(job.request),
+        );
+        assert!(changed);
+
+        timeline.toggle(perm_row_id);
+        let perm_index_after = timeline.row_index_by_seq(2).unwrap();
+        let expanded = match &timeline.rows[perm_index_after].content {
+            super::Content::Permission(p) => p.result_expanded,
+            _ => panic!("expected permission row"),
+        };
+        assert!(
+            expanded,
+            "permission row must toggle even after rows insert above"
+        );
+
+        timeline.toggle_work_key(tool_row_id, "tool:t-1".into());
+        assert!(timeline.opened_work.contains("tool:t-1"));
+
+        timeline.toggle_user_expanded(user_row_id, 5);
+        assert!(timeline.expanded_user.contains(&5));
+
+        timeline.toggle(u64::MAX);
+        timeline.toggle_work_key(u64::MAX, "tool:missing".into());
+        timeline.toggle_user_expanded(u64::MAX, 999);
+        assert!(!timeline.opened_work.contains("tool:missing"));
+        assert!(!timeline.expanded_user.contains(&999));
     }
 
     #[test]

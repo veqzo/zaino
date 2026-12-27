@@ -33,6 +33,43 @@ pub(super) async fn populate(client: &MockDaemonClient, mode: &str) -> anyhow::R
 {"type":"table","columns":["Crate","Time"],"rows":[["zaino","94s"],["zaino-daemon","46s"],["zaino-harness","18s"]]},
 {"type":"callout","text":"All tests passed.","state":"success"},
 {"type":"file_link","path":"crates/zaino/src/main.rs"}]});
+    if mode == "widgets" {
+        view = serde_json::json!({"version":1,"title":"Test run","widgets":[
+        {"type":"metric","label":"tests passed","value":"1,284"},
+        {"type":"metric","label":"failed","value":"0"},
+        {"type":"metric","label":"total time","value":"2m 49s"},
+        {"type":"tabs","tabs":[
+            {"label":"Time","widgets":[{"type":"chart","unit":"s","bars":[
+                {"label":"zaino","value":94},
+                {"label":"zaino-daemon","value":46},
+                {"label":"zaino-harness","value":19},
+                {"label":"zaino-config","value":10}
+            ]}]},
+            {"label":"Slowest tests","widgets":[{"type":"chart","unit":"s","bars":[
+                {"label":"frame_budget","value":18},
+                {"label":"rich_view","value":9},
+                {"label":"table_sort","value":2}
+            ]}]}
+        ]}]});
+    }
+    if mode == "table" {
+        view = serde_json::json!({"version":1,"title":"Slowest suites","widgets":[
+        {"type":"table","columns":["Crate","Tests","Time"],"rows":[
+            ["zaino","1284","94"],
+            ["zaino-daemon","642","46"],
+            ["zaino-harness","210","19"],
+            ["zaino-config","88","10"],
+            ["zaino-protocol","310","8"],
+            ["zaino-cli","54","5"],
+            ["zaino-store","142","4"],
+            ["zaino-git","76","3"],
+            ["zaino-markdown","65","2"],
+            ["zaino-images","48","2"],
+            ["zaino-display","36","1"],
+            ["zaino-skill","24","1"],
+            ["zaino-docs","12","0"]
+        ]}]});
+    }
     if mode == "graph" {
         view = serde_json::json!({"version":1,"title":"Path of a prompt","widgets":[{"type":"graph","nodes":[
  {"id":"client","title":"Client","detail":"zaino"},

@@ -1044,7 +1044,7 @@ impl ZainoShell {
                 }
                 self.render_agent_block(id, seq, block_row, shell, &render)
             }
-            Content::View(view) => self.render_view(id, seq, view, shell, render.cx),
+            Content::View(view) => self.render_view(id, seq, view, shell, render.window, render.cx),
             Content::AgentImage(image_row) => {
                 let cached = self
                     .workspace_shell

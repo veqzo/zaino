@@ -542,7 +542,11 @@ fn check_claude_targets(tmp: &TempDir) -> anyhow::Result<std::path::PathBuf> {
 
 fn check_agy_targets(
     tmp: &TempDir,
-    _expected_claude_script: &std::path::Path,
+    #[cfg_attr(
+        not(windows),
+        expect(unused_variables, reason = "only the Windows hook command embeds it")
+    )]
+    expected_claude_script: &std::path::Path,
 ) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let agy_mcp: Value = serde_json::from_str(
@@ -592,19 +596,22 @@ fn check_agy_targets(
             .as_str()
             .context("shell command string")?;
         let decoded_shell = decode_ps_encoded_command(wrapped_shell)
+            .map_err(anyhow::Error::msg)
             .context("decode PowerShell -EncodedCommand")?;
         assert_eq!(
             decoded_shell,
             format!(
                 "& 'node' '{}' '--agent=agy'; if (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}; exit $LASTEXITCODE",
-                _expected_claude_script.to_string_lossy()
+                expected_claude_script.to_string_lossy()
             )
         );
         let wrapped_start = agy_hooks["04-start"]["SessionStart"][0]["command"]
             .as_str()
             .context("start command string")?;
         assert_eq!(
-            decode_ps_encoded_command(wrapped_start).context("decode inline command")?,
+            decode_ps_encoded_command(wrapped_start)
+                .map_err(anyhow::Error::msg)
+                .context("decode inline command")?,
             "echo hello-agy"
         );
     }

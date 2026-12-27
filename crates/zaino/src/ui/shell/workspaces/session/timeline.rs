@@ -1589,11 +1589,11 @@ mod tests {
             timeline.row_visits.get()
         }
 
-        let visits_n = replay_cost(64);
-        let visits_4n = replay_cost(256);
+        let small_visits = replay_cost(64);
+        let large_visits = replay_cost(256);
         assert!(
-            visits_4n <= visits_n * 8,
-            "expected near-linear replay work: N=64 -> {visits_n} visits, 4N=256 -> {visits_4n} visits"
+            large_visits <= small_visits * 8,
+            "expected near-linear replay work: N=64 -> {small_visits} visits, 4N=256 -> {large_visits} visits"
         );
     }
 
@@ -1748,10 +1748,10 @@ mod tests {
 
         timeline.toggle(perm_row_id);
         let perm_index_after = timeline.row_index_by_seq(2).unwrap();
-        let expanded = match &timeline.rows[perm_index_after].content {
-            super::Content::Permission(p) => p.result_expanded,
-            _ => panic!("expected permission row"),
-        };
+        let expanded = matches!(
+            &timeline.rows[perm_index_after].content,
+            super::Content::Permission(p) if p.result_expanded
+        );
         assert!(
             expanded,
             "permission row must toggle even after rows insert above"

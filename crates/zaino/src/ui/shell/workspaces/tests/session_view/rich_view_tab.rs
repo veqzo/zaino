@@ -27,7 +27,13 @@ fn view_event(title: &str, widgets: serde_json::Value) -> SessionEventKind {
 }
 
 #[expect(clippy::expect_used, reason = "the test writes its own tab layout")]
-fn write_layout(path: &std::path::Path, workspace: &str, session: &str, seq: u64) {
+fn write_layout(
+    runtime: &tokio::runtime::Runtime,
+    path: &std::path::Path,
+    workspace: &str,
+    session: &str,
+    seq: u64,
+) {
     let layout = serde_json::json!({
         "current": workspace,
         "sets": { workspace: {
@@ -38,7 +44,13 @@ fn write_layout(path: &std::path::Path, workspace: &str, session: &str, seq: u64
             "active": {"kind": "view", "value": {"session": session, "seq": seq, "title": "Restored view"}},
         }},
     });
-    std::fs::write(path, layout.to_string()).expect("write tab layout");
+    let saved = path.to_owned();
+    runtime
+        .block_on(async move {
+            tokio::task::spawn_blocking(move || std::fs::write(saved, layout.to_string())).await
+        })
+        .expect("tab layout writer")
+        .expect("write tab layout");
 }
 
 #[gpui::test]
@@ -110,7 +122,7 @@ async fn restored_view_tab_replays_the_view_and_handles_a_missing_view(app: &mut
     });
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workspace-tabs.json");
-    write_layout(&path, &workspace, &fixture.session_id, 1);
+    write_layout(&fixture.runtime, &path, &workspace, &fixture.session_id, 1);
     fixture.view.background_executor().allow_parking();
     let init = fixture.client.initialize().await.unwrap();
     let client = fixture.client.clone();
@@ -131,7 +143,13 @@ async fn restored_view_tab_replays_the_view_and_handles_a_missing_view(app: &mut
     // A restored tab whose view event is not in the Session history shows a notice.
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("workspace-tabs.json");
-    write_layout(&missing, &workspace, &fixture.session_id, 99);
+    write_layout(
+        &fixture.runtime,
+        &missing,
+        &workspace,
+        &fixture.session_id,
+        99,
+    );
     fixture.root_shell.update(&mut fixture.view, |shell, cx| {
         shell
             .workspace_shell

@@ -272,7 +272,7 @@ impl Graph {
                 let delta = event
                     .delta
                     .pixel_delta(window.line_height(), viewport_bounds.size);
-                if delta.y == gpui::px(0.) {
+                if delta.y == Pixels::ZERO {
                     return;
                 }
                 let scale = rem_scale(window);

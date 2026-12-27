@@ -508,11 +508,9 @@ impl Timeline {
             _ => None,
         })
     }
-
     pub(in crate::ui::shell::workspaces) fn is_replaying(&self) -> bool {
         self.replay.is_some()
     }
-
     /// The last applied sequence number and the counts of unanswered requests and rows.
     #[cfg(test)]
     pub(in crate::ui::shell) fn replay_state(&self) -> (u64, usize, usize) {

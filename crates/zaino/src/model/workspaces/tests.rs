@@ -182,6 +182,116 @@ async fn workspace_tabs_remember_selection_and_archive_removes_foreign_tabs() {
 }
 
 #[test]
+fn view_tabs_focus_existing_tab_close_to_session_and_survive_save() {
+    let daemon = DaemonId::default();
+    let mut model = Workspaces::default();
+    model.apply(test_snapshot(
+        &daemon,
+        vec![test_session("sess-1", 1, SessionStateKind::Idle)],
+    ));
+    assert!(model.open_session("sess-1", false));
+    let view = Tab::View {
+        session: "sess-1".into(),
+        seq: 7,
+        title: "Path of a prompt".into(),
+    };
+    assert!(model.open(view.clone()));
+    assert!(model.open(view.clone()));
+    assert_eq!(model.tabs(), &[Tab::Session("sess-1".into()), view.clone()]);
+    assert_eq!(model.active(), Some(&view));
+    assert_eq!(view.session_id(), Some("sess-1"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace-tabs.json");
+    model.layout.save(&path).unwrap();
+    let mut restored = Workspaces::with_layout(TabLayout::load(&path).unwrap());
+    restored.apply(test_snapshot(
+        &daemon,
+        vec![test_session("sess-1", 1, SessionStateKind::Idle)],
+    ));
+    assert_eq!(restored.active(), Some(&view));
+
+    assert!(restored.close(&view));
+    assert_eq!(restored.active(), Some(&Tab::Session("sess-1".into())));
+}
+
+#[test]
+fn saved_tab_files_of_older_client_versions_load() {
+    let layout: TabLayout = serde_json::from_str(
+        r#"{
+            "current": "a",
+            "sets": {
+                "a": {
+                    "tabs": [
+                        {"kind": "session", "value": "sess-1"},
+                        {"kind": "diff", "value": {"session": "sess-1", "path": "src/lib.rs"}},
+                        {"kind": "new_session"}
+                    ],
+                    "active": {"kind": "diff", "value": {"session": "sess-1", "path": "src/lib.rs"}}
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let daemon = DaemonId::default();
+    let mut model = Workspaces::with_layout(layout);
+    model.apply(test_snapshot(
+        &daemon,
+        vec![test_session("sess-1", 1, SessionStateKind::Idle)],
+    ));
+    assert_eq!(model.tabs().len(), 3);
+    assert!(matches!(model.active(), Some(Tab::Diff { .. })));
+}
+
+#[tokio::test]
+async fn archiving_a_session_removes_its_view_tabs() {
+    let daemon = MockDaemonClient::new();
+    let workspace = daemon
+        .workspace_add(WorkspaceAddParams {
+            path: "/work/views".into(),
+            confirmed_common_dir: None,
+        })
+        .await
+        .unwrap()
+        .workspace;
+    let session = daemon
+        .session_create(SessionCreateParams {
+            workspace_id: workspace.id.clone(),
+            harness: zaino_protocol::HarnessKind::DEFAULT.as_str().into(),
+            role: None,
+            model: None,
+            title: Some("Views".into()),
+        })
+        .await
+        .unwrap()
+        .session;
+    let mut model = Workspaces::default();
+    model.apply(
+        WorkspaceSnapshot::fetch(&daemon, &DaemonId::default())
+            .await
+            .unwrap(),
+    );
+    assert!(model.open_session(&session.id, false));
+    assert!(model.open(Tab::View {
+        session: session.id.clone(),
+        seq: 2,
+        title: "Report".into(),
+    }));
+    daemon
+        .session_archive(SessionArchiveParams {
+            session_id: session.id.clone(),
+        })
+        .await
+        .unwrap();
+    model.apply(
+        WorkspaceSnapshot::fetch(&daemon, &DaemonId::default())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(model.tabs(), []);
+}
+
+#[test]
 fn session_ids_compare_by_number_with_stable_non_numeric_order() {
     let mut ids = ["sess-10", "zeta", "sess-2", "alpha", "sess-1"];
     ids.sort_by(|a, b| compare_session_ids(a, b));

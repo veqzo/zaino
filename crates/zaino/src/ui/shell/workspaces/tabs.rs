@@ -127,6 +127,7 @@ impl ZainoShell {
                 Tab::Diff { path, .. } => {
                     path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned()
                 }
+                Tab::View { title, .. } => title.clone(),
                 Tab::NewSession => "New session".into(),
             };
             let mut label = div()

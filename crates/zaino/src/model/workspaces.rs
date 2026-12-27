@@ -86,13 +86,21 @@ mod tests;
 pub(crate) enum Tab {
     Session(String),
     Diff { session: String, path: String },
+    View {
+        session: String,
+        seq: u64,
+        #[serde(default)]
+        title: String,
+    },
     NewSession,
 }
 
 impl Tab {
     pub(crate) fn session_id(&self) -> Option<&str> {
         match self {
-            Self::Session(id) | Self::Diff { session: id, .. } => Some(id),
+            Self::Session(id) | Self::Diff { session: id, .. } | Self::View { session: id, .. } => {
+                Some(id)
+            }
             Self::NewSession => None,
         }
     }
@@ -133,7 +141,7 @@ impl TabSet {
         self.tabs.remove(index);
         if self.active.as_ref() == Some(tab) {
             let session = match tab {
-                Tab::Diff { session, .. } => self
+                Tab::Diff { session, .. } | Tab::View { session, .. } => self
                     .tabs
                     .iter()
                     .find(|item| matches!(item, Tab::Session(id) if id == session)),

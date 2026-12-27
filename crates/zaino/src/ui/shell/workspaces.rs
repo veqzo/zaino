@@ -590,6 +590,7 @@ impl ZainoShell {
                 .session(&id)
                 .map_or_else(|| "Session".into(), |session| session_title(session)),
             Some(Tab::Diff { path, .. }) => path,
+            Some(Tab::View { title, .. }) => title,
             Some(Tab::NewSession) => return self.render_new_session(window, cx),
             None => "No open tabs. Pick a session on the left.".into(),
         };

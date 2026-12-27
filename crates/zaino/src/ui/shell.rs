@@ -1155,6 +1155,7 @@ impl ZainoShell {
                 Some(Tab::Session(session)) => format!("session-{session}"),
                 Some(Tab::NewSession) => "new-session".to_owned(),
                 Some(Tab::Diff { session, path }) => format!("diff-{session}-{path}"),
+                Some(Tab::View { session, seq, .. }) => format!("view-{session}-{seq}"),
                 None => "workspace".to_owned(),
             },
         }

@@ -70,11 +70,20 @@ pub(super) fn render_chart(
 ) -> Div {
     let key = path_key(path);
     let max = max_magnitude(bars);
+    let values: Vec<_> = bars
+        .iter()
+        .map(|bar| bar.display_value(unit_name))
+        .collect();
+    // Keep a common track width so bar lengths remain comparable.
+    let value_width = values
+        .iter()
+        .map(|value| value.chars().fold(0.0, |width, _| width + 7.0))
+        .fold(56.0, f32::max)
+        .min(180.0);
     let mut chart = div().flex().flex_col().gap(unit(0.0));
-    for (index, bar) in bars.iter().enumerate() {
+    for (index, (bar, exact)) in bars.iter().zip(values).enumerate() {
         let focus = state.focus(format!("bar-{key}-{index}"), cx);
         let fraction = bar_fraction(bar.value, max);
-        let exact = bar.display_value(unit_name);
         let row_selector = format!("session-view-bar-{seq}-{key}-{index}");
         let fill_selector = format!("session-view-bar-fill-{seq}-{key}-{index}");
         let value_selector = format!("session-view-bar-value-{seq}-{key}-{index}");
@@ -137,7 +146,7 @@ pub(super) fn render_chart(
             )
             .child(
                 div()
-                    .w(unit(56.0))
+                    .w(unit(value_width))
                     .flex_shrink_0()
                     .text_right()
                     .font_family(layout::FONT_MONO)
@@ -147,6 +156,7 @@ pub(super) fn render_chart(
                     .child(
                         div()
                             .debug_selector(move || value_selector.clone())
+                            .truncate()
                             .child(exact.clone()),
                     ),
             );

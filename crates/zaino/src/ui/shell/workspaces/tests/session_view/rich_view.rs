@@ -378,6 +378,34 @@ async fn rich_view_table_filter_appears_over_ten_rows_and_updates_the_fade(
 }
 
 #[gpui::test]
+async fn chart_value_with_unit_fits_one_line_at_both_scales(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.emit(
+        1,
+        view_event(serde_json::json!([{
+            "type": "chart",
+            "unit": "lines",
+            "bars": [{"label": "Source", "value": 9806}]
+        }])),
+    );
+    for rem in [16., 24.] {
+        fixture.view.update(|window, _| {
+            window.set_rem_size(px(rem));
+            crate::ui::full_redraw(window);
+        });
+        fixture.view.run_until_parked_with_frame();
+        let row = fixture.wait("session-view-bar-1-0-0");
+        let value = fixture.wait("session-view-bar-value-1-0-0");
+        assert!(value.size.height <= row.size.height, "{value:?} in {row:?}");
+        assert!(value.size.width >= px(60. * rem / 16.));
+        assert!(value.right() <= row.right());
+    }
+}
+
+#[gpui::test]
 async fn rich_view_chart_lengths_hover_and_focus_show_exact_values(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();

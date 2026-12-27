@@ -1,12 +1,10 @@
-use gpui::prelude::FluentBuilder as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, Context, Div, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _, WeakEntity,
-    Window, div, list,
+    IntoElement as _, ParentElement as _, Styled as _, WeakEntity, Window, div, list,
 };
 use zaino_protocol::{
     PermissionDecision, PermissionOptionDto, SessionArchiveParams, SessionDto,
@@ -18,7 +16,7 @@ pub(super) mod agent_markdown;
 mod composer;
 pub(super) mod island;
 mod motion;
-mod rows;
+mod permission_card;
 mod selecting;
 mod timeline;
 mod tool_parsing;
@@ -26,11 +24,9 @@ mod views;
 mod work_lines;
 mod work_rows;
 
-use self::motion::{ColorTransition, PERMISSION_BORDER_DURATION, PERMISSION_BUTTONS_DURATION};
-use self::timeline::{Content, Permission, PermissionStatus, PreparedEvent, ResultKind, Timeline};
+use self::timeline::{Content, PermissionStatus, PreparedEvent, Timeline};
 use super::{Tab, ZainoShell};
-use crate::theme::{ColorToken, colors, layout, unit};
-use crate::ui::KeyboardControl as _;
+use crate::theme::{colors, unit};
 use crate::ui::pixel_wave::PixelWave;
 use crate::ui::selection::{Part, SelectableText, Selection};
 
@@ -117,6 +113,8 @@ pub(in crate::ui::shell) struct Sessions {
     deferred: Vec<PreparedEvent>,
     pub(in crate::ui::shell) timelines: HashMap<String, Timeline>,
     answering: HashSet<(String, String)>,
+    permission_errors: HashMap<(String, String), String>,
+    pub(super) composer_height: std::rc::Rc<std::cell::Cell<Option<gpui::Pixels>>>,
     drafts: HashMap<String, composer::Draft>,
     pub(super) progress_pill: crate::ui::progress_pill::ProgressPillState,
     completion_workspace: Option<String>,
@@ -685,6 +683,7 @@ impl ZainoShell {
         if !self.workspace_shell.sessions.answering.insert(key.clone()) {
             return;
         }
+        self.workspace_shell.sessions.permission_errors.remove(&key);
         let decision = params.decision;
         let request = self
             .tokio_rt
@@ -696,6 +695,7 @@ impl ZainoShell {
                 shell.workspace_shell.sessions.answering.remove(&key);
                 match result {
                     Ok(Ok(reply)) => {
+                        shell.workspace_shell.sessions.permission_errors.remove(&key);
                         if let Some(timeline) =
                             shell.workspace_shell.sessions.timelines.get_mut(&key.0)
                         {
@@ -703,8 +703,24 @@ impl ZainoShell {
                         }
                         shell.workspace_shell.model.refresh_session(reply.session);
                     }
-                    Ok(Err(err)) => shell.show_toast(err.to_string(), true, cx),
-                    Err(err) => shell.show_toast(err.to_string(), true, cx),
+                    Ok(Err(err)) => {
+                        let message = err.to_string();
+                        shell
+                            .workspace_shell
+                            .sessions
+                            .permission_errors
+                            .insert(key.clone(), message.clone());
+                        shell.show_toast(message, true, cx);
+                    }
+                    Err(err) => {
+                        let message = err.to_string();
+                        shell
+                            .workspace_shell
+                            .sessions
+                            .permission_errors
+                            .insert(key.clone(), message.clone());
+                        shell.show_toast(message, true, cx);
+                    }
                 }
                 shell.notify_island(cx);
                 shell.publish_ticket_details(cx);
@@ -876,7 +892,10 @@ impl ZainoShell {
                 self.render_agent_block(id, seq, block_row, shell, &render)
             }
             Content::Permission(permission) => {
-                self.render_permission(id, index, seq, permission, shell, &mut render)
+                if matches!(permission.status, PermissionStatus::Pending) {
+                    return div().into_any_element();
+                }
+                self.render_permission_work_line(id, index, seq, permission, shell, &render)
             }
             Content::WorkGroup(group) => {
                 let timeline = &self.workspace_shell.sessions.timelines[id];
@@ -890,7 +909,7 @@ impl ZainoShell {
             }
         };
         let gap = match &row.content {
-            Content::WorkGroup(_) => 4.0,
+            Content::WorkGroup(_) | Content::Permission(_) => 4.0,
             Content::AgentBlock(_) => 8.0,
             _ => 14.0,
         };
@@ -907,260 +926,6 @@ impl ZainoShell {
             .child(body)
             .into_any_element()
     }
-
-    fn permission_border_color(row: &Permission, render: &mut RowRender<'_>) -> gpui::Rgba {
-        let now = render.now;
-        let reduce = render.reduce;
-        let border_token = permission_border(row.status, row.result.is_some());
-        let mut border_anim = row.border_anim.borrow_mut();
-        let anim = border_anim.get_or_insert_with(|| {
-            ColorTransition::settled(border_token, PERMISSION_BORDER_DURATION)
-        });
-        let active = anim.retarget_at(border_token, now, reduce, PERMISSION_BORDER_DURATION);
-        let color = anim.color_at(now);
-        drop(border_anim);
-        if active {
-            crate::ui::next_motion_frame(render.window);
-        }
-        color
-    }
-    fn render_permission(
-        &self,
-        id: &str,
-        index: usize,
-        seq: u64,
-        row: &Permission,
-        shell: &WeakEntity<Self>,
-        render: &mut RowRender<'_>,
-    ) -> Div {
-        let now = render.now;
-        let reduce = render.reduce;
-        let pending = self
-            .workspace_shell
-            .sessions
-            .answering
-            .contains(&(id.to_owned(), row.request_id.clone()));
-        let border_color = Self::permission_border_color(row, render);
-        let actions_open = matches!(row.status, PermissionStatus::Pending) && !pending;
-        let (actions, actions_active) = row.buttons_anim.borrow_mut().value(
-            actions_open,
-            now,
-            reduce,
-            PERMISSION_BUTTONS_DURATION,
-        );
-        if actions_active {
-            crate::ui::next_motion_frame(render.window);
-        }
-        let mut card = div()
-            .debug_selector(move || format!("session-permission-card-{seq}"))
-            .flex()
-            .flex_col()
-            .px(unit(16.0))
-            .py(unit(14.0))
-            .rounded(unit(16.0))
-            .border_1()
-            .border_color(border_color)
-            .bg(colors::PERMISSION_BG.to_hsla());
-        let title_row = self.permission_title(id, index, seq, row, shell);
-        card = card.child(title_row).child(
-            div()
-                .debug_selector(move || format!("session-permission-command-{seq}"))
-                .mt(unit(8.0))
-                .px(unit(12.0))
-                .py(unit(9.0))
-                .rounded(unit(9.0))
-                .bg(colors::BG_WINDOW.to_hsla())
-                .font_family(self.fonts.mono.clone())
-                .text_size(unit(12.0))
-                .text_color(colors::TEXT.to_hsla())
-                .child(render.text(0, Part::new(row.title.clone()))),
-        );
-        if self
-            .workspace_shell
-            .model
-            .session(id)
-            .is_some_and(|session| session.policy_rules_unenforced)
-        {
-            card = card.child(
-                div()
-                    .debug_selector(move || format!("session-permission-policy-notice-{seq}"))
-                    .mt(unit(8.0))
-                    .text_size(unit(12.0))
-                    .text_color(colors::WARNING.to_hsla())
-                    .child("This Harness may skip some policy rules."),
-            );
-        }
-        if row.result_expanded
-            && let Some(result) = &row.result
-        {
-            card = card.child(
-                div()
-                    .debug_selector(move || format!("session-permission-result-{seq}"))
-                    .mt(unit(6.0))
-                    .border_l(unit(2.0))
-                    .border_color(colors::TREE_LINE.to_hsla())
-                    .pl(unit(12.0))
-                    .py(unit(4.0))
-                    .font_family(self.fonts.mono.clone())
-                    .text_size(unit(11.5))
-                    .line_height(unit(17.0))
-                    .text_color(colors::TEXT_2.to_hsla())
-                    .children((1..).zip(result.lines()).map(|(part, line)| {
-                        div().child(render.text(part, Part::new(line.to_owned())))
-                    })),
-            );
-        }
-        if pending && matches!(row.status, PermissionStatus::Pending) {
-            card = card.child(
-                div()
-                    .pt(unit(12.0))
-                    .text_size(unit(12.0))
-                    .text_color(colors::TEXT_3.to_hsla())
-                    .child("Sending decision…"),
-            );
-        }
-        if matches!(row.status, PermissionStatus::Pending) && actions > 0.0 {
-            card = card.child(
-                div()
-                    .debug_selector(move || format!("session-permission-actions-{seq}"))
-                    .h(unit(42.0 * actions))
-                    .overflow_hidden()
-                    .child(div().pt(unit(12.0)).flex().gap(unit(8.0)).children(
-                        PERMISSION_BUTTONS.into_iter().filter_map(|button| {
-                            let params =
-                                permission_params(id, &row.request_id, &row.options, button)?;
-                            let shell = shell.clone();
-                            Some(
-                                div()
-                                    .id((button.action, seq))
-                                    .debug_selector(move || {
-                                        format!("session-{}-{seq}", button.action)
-                                    })
-                                    .keyboard_control()
-                                    .cursor_pointer()
-                                    .h(unit(30.0))
-                                    .px(if button.decision == PermissionDecision::Allow {
-                                        unit(14.0)
-                                    } else {
-                                        unit(12.0)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .rounded(unit(layout::BUTTON_RADIUS))
-                                    .when(button.decision == PermissionDecision::Allow, |el| {
-                                        el.bg(colors::PRIMARY_BG.to_hsla())
-                                            .text_color(colors::PRIMARY_FG.to_hsla())
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .hover(|style| {
-                                                style.bg(colors::PRIMARY_HOVER.to_hsla())
-                                            })
-                                    })
-                                    .when(button.decision == PermissionDecision::Deny, |el| {
-                                        el.text_color(colors::TEXT_2.to_hsla())
-                                            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                                    })
-                                    .child(button.label)
-                                    .on_click(move |_, _, cx| {
-                                        drop(shell.update(cx, |shell, cx| {
-                                            shell.answer_permission(params.clone(), cx);
-                                        }));
-                                    }),
-                            )
-                        }),
-                    )),
-            );
-        }
-        card
-    }
-}
-
-const SHORT_RESULT_CHARS: usize = 48;
-
-fn permission_border(status: PermissionStatus, has_result: bool) -> ColorToken {
-    match status {
-        PermissionStatus::Pending => colors::PERMISSION_BORDER_PENDING,
-        PermissionStatus::Answered(PermissionDecision::Allow) if has_result => {
-            colors::PERMISSION_BORDER_DONE
-        }
-        PermissionStatus::Answered(_) | PermissionStatus::Expired => colors::TREE_LINE,
-    }
-}
-
-#[cfg(test)]
-fn answered_permission_title(
-    decision: PermissionDecision,
-    progress: Option<&str>,
-    result: Option<&str>,
-) -> (String, bool) {
-    answered_permission_title_for(decision, progress, result, ResultKind::Success)
-}
-
-fn answered_permission_title_for(
-    decision: PermissionDecision,
-    progress: Option<&str>,
-    result: Option<&str>,
-    kind: ResultKind,
-) -> (String, bool) {
-    match decision {
-        PermissionDecision::Deny => ("Denied · skipped".to_owned(), false),
-        PermissionDecision::Allow => {
-            if let Some(result) = result {
-                let title = permission_result_title(short_result(result), kind);
-                return (title, true);
-            }
-            match progress
-                .map(str::trim)
-                .filter(|progress| !progress.is_empty())
-            {
-                Some(progress) => (progress.to_owned(), false),
-                None => ("Allowed".to_owned(), false),
-            }
-        }
-    }
-}
-
-fn permission_result_title(short: Option<String>, kind: ResultKind) -> String {
-    match kind {
-        ResultKind::Success => short.map_or_else(
-            || "Allowed".to_owned(),
-            |short| format!("Allowed · {short}"),
-        ),
-        ResultKind::Failed => match short {
-            Some(short)
-                if short == "failed" || short.to_ascii_lowercase().starts_with("failed:") =>
-            {
-                format!("Allowed · {short}")
-            }
-            Some(short) => format!("Allowed · failed: {short}"),
-            None => "Allowed · failed".to_owned(),
-        },
-        ResultKind::Cancelled => "Allowed · cancelled".to_owned(),
-    }
-}
-
-fn short_result(result: &str) -> Option<String> {
-    let trimmed = result.trim();
-    if is_raw_json(trimmed) {
-        return None;
-    }
-    let line = trimmed
-        .lines()
-        .map(str::trim)
-        .rfind(|line| !line.is_empty())?;
-    if line.starts_with('{') || line.starts_with('[') || matches!(line, "}" | "]" | "{" | "[") {
-        return None;
-    }
-    let count = line.chars().count();
-    if count <= SHORT_RESULT_CHARS {
-        return Some(line.to_owned());
-    }
-    let mut short: String = line.chars().take(SHORT_RESULT_CHARS - 1).collect();
-    short.push('…');
-    Some(short)
-}
-
-fn is_raw_json(text: &str) -> bool {
-    (text.starts_with('{') && text.ends_with('}')) || (text.starts_with('[') && text.ends_with(']'))
 }
 
 fn marked(label: &'static str, seq: u64) -> gpui::Stateful<Div> {
@@ -1213,7 +978,7 @@ impl ZainoShell {
                     permission.status = PermissionStatus::Answered(PermissionDecision::Allow);
                     permission.progress = None;
                     permission.result = Some("1 passed".into());
-                    permission.result_kind = ResultKind::Success;
+                    permission.result_kind = timeline::ResultKind::Success;
                     permission.result_expanded = true;
                     timeline.list.remeasure_items(index..index + 1);
                 }
@@ -1341,106 +1106,4 @@ fn thinking_frames_leave_parent_idle(app: &mut gpui::TestAppContext) {
     assert_eq!(view.update(gpui::Window::run_next_frame_callbacks), 0);
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{
-        PermissionStatus, ResultKind, answered_permission_title, answered_permission_title_for,
-        colors, permission_border, short_result,
-    };
-    use zaino_protocol::PermissionDecision;
 
-    #[test]
-    fn permission_card_uses_its_surface_and_status_border_colours() {
-        assert_eq!(colors::PERMISSION_BG.hex, 0x15_15_19);
-        assert_eq!(
-            permission_border(PermissionStatus::Pending, false),
-            colors::PERMISSION_BORDER_PENDING
-        );
-        assert_eq!(
-            permission_border(PermissionStatus::Answered(PermissionDecision::Allow), false),
-            colors::TREE_LINE
-        );
-        assert_eq!(
-            permission_border(PermissionStatus::Answered(PermissionDecision::Allow), true),
-            colors::PERMISSION_BORDER_DONE
-        );
-        assert_eq!(
-            permission_border(PermissionStatus::Answered(PermissionDecision::Deny), false),
-            colors::TREE_LINE
-        );
-        assert_eq!(
-            permission_border(PermissionStatus::Expired, false),
-            colors::TREE_LINE
-        );
-    }
-
-    #[test]
-    fn permission_titles_stay_short_and_hide_raw_json() {
-        assert_eq!(
-            answered_permission_title(PermissionDecision::Deny, None, None),
-            ("Denied · skipped".to_owned(), false)
-        );
-        assert_eq!(
-            answered_permission_title(PermissionDecision::Allow, Some("Running tests…"), None),
-            ("Running tests…".to_owned(), false)
-        );
-        assert_eq!(
-            answered_permission_title(PermissionDecision::Allow, None, Some("1 passed")),
-            ("Allowed · 1 passed".to_owned(), true)
-        );
-        assert_eq!(
-            answered_permission_title(PermissionDecision::Allow, None, Some("{\"ok\":true}")),
-            ("Allowed".to_owned(), true)
-        );
-        let long = "x".repeat(200);
-        let (title, expandable) =
-            answered_permission_title(PermissionDecision::Allow, None, Some(&long));
-        assert!(expandable);
-        assert!(title.chars().count() <= 64);
-        assert_eq!(short_result("[1,2,3]"), None);
-    }
-
-    #[test]
-    fn permission_result_titles_show_outcome_and_real_last_line() {
-        assert_eq!(
-            answered_permission_title_for(
-                PermissionDecision::Allow,
-                None,
-                Some("{\n  \"session\": \"sess-1\"\n}"),
-                ResultKind::Success,
-            ),
-            ("Allowed".to_owned(), true)
-        );
-        assert_eq!(
-            short_result("compiling\n1 passed"),
-            Some("1 passed".to_owned())
-        );
-        assert_eq!(
-            answered_permission_title_for(
-                PermissionDecision::Allow,
-                None,
-                Some("1 passed"),
-                ResultKind::Failed,
-            ),
-            ("Allowed · failed: 1 passed".to_owned(), true)
-        );
-        assert_eq!(
-            answered_permission_title_for(
-                PermissionDecision::Allow,
-                None,
-                Some("failed: exit 1"),
-                ResultKind::Failed,
-            ),
-            ("Allowed · failed: exit 1".to_owned(), true)
-        );
-        assert_eq!(
-            answered_permission_title_for(
-                PermissionDecision::Allow,
-                None,
-                Some("1 passed"),
-                ResultKind::Cancelled,
-            ),
-            ("Allowed · cancelled".to_owned(), true)
-        );
-    }
-}

@@ -571,6 +571,7 @@ impl ZainoShell {
                         )
                 }))
                 .child(self.message_view(cx))
+                .children(self.render_open_permission_card(&session, window, cx))
                 .children(session.error.as_ref().map(|error| {
                     div()
                         .w_full()

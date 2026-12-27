@@ -160,13 +160,17 @@ impl ZainoShell {
         // GPUI needs a definite height for a cached view. Measure again after
         // edits, including completion menu changes, before reusing the dock.
         let height = view.read(cx).height.clone();
+        let composer_height = self.workspace_shell.sessions.composer_height.clone();
         let dock = div().w_full().max_w(unit(660.));
         if let Some(h) = height.get() {
+            composer_height.set(Some(h));
             dock.child(view.cached(StyleRefinement::default().w_full().h(h)))
         } else {
             dock.child(view)
                 .on_children_prepainted(move |children, _, _| {
-                    height.set(children.first().map(|bounds| bounds.size.height));
+                    let measured = children.first().map(|bounds| bounds.size.height);
+                    height.set(measured);
+                    composer_height.set(measured);
                 })
         }
     }

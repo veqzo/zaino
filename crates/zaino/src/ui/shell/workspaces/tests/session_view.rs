@@ -2627,7 +2627,7 @@ async fn allowed_permission_title_shows_tool_progress_and_result(app: &mut TestA
     fixture.permission_for_tool(1, Some("tool-1"));
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
-    fixture.wait("session-permission-title-1-Allowed");
+    fixture.wait("session-permission-title-1-Allowed cargo test");
     fixture.emit(
         2,
         SessionEventKind::AgentUpdate {
@@ -2639,7 +2639,8 @@ async fn allowed_permission_title_shows_tool_progress_and_result(app: &mut TestA
             }),
         },
     );
-    fixture.wait("session-permission-title-1-Running tests…");
+    fixture.wait("session-permission-title-1-Allowed cargo test");
+    fixture.wait("session-permission-right-1-Running tests…");
     fixture.emit(
         3,
         SessionEventKind::AgentUpdate {
@@ -2653,7 +2654,8 @@ async fn allowed_permission_title_shows_tool_progress_and_result(app: &mut TestA
             }),
         },
     );
-    fixture.wait("session-permission-title-1-Allowed · 1 passed");
+    fixture.wait("session-permission-title-1-Allowed cargo test");
+    fixture.wait("session-permission-right-1-1 passed");
 }
 
 #[gpui::test]
@@ -2663,11 +2665,11 @@ async fn every_permission_for_one_tool_call_receives_tool_updates(app: &mut Test
     fixture.permission_for_tool(1, Some("tool-1"));
     fixture.permission_for_tool(2, Some("tool-1"));
     fixture.click("session-allow-1");
-    fixture.click("session-allow-2");
     fixture.wait("session-permission-answered-1");
+    fixture.click("session-allow-2");
     fixture.wait("session-permission-answered-2");
-    fixture.wait("session-permission-title-1-Allowed");
-    fixture.wait("session-permission-title-2-Allowed");
+    fixture.wait("session-permission-title-1-Allowed cargo test");
+    fixture.wait("session-permission-title-2-Allowed cargo test");
     fixture.emit(
         3,
         SessionEventKind::AgentUpdate {
@@ -2679,8 +2681,8 @@ async fn every_permission_for_one_tool_call_receives_tool_updates(app: &mut Test
             }),
         },
     );
-    fixture.wait("session-permission-title-1-Running tests…");
-    fixture.wait("session-permission-title-2-Running tests…");
+    fixture.wait("session-permission-right-1-Running tests…");
+    fixture.wait("session-permission-right-2-Running tests…");
     fixture.emit(
         4,
         SessionEventKind::AgentUpdate {
@@ -2694,8 +2696,8 @@ async fn every_permission_for_one_tool_call_receives_tool_updates(app: &mut Test
             }),
         },
     );
-    fixture.wait("session-permission-title-1-Allowed · 1 passed");
-    fixture.wait("session-permission-title-2-Allowed · 1 passed");
+    fixture.wait("session-permission-right-1-1 passed");
+    fixture.wait("session-permission-right-2-1 passed");
 }
 
 #[gpui::test]
@@ -2705,7 +2707,7 @@ async fn failed_allowed_permission_title_says_it_failed(app: &mut TestAppContext
     fixture.permission_for_tool(1, Some("tool-1"));
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
-    fixture.wait("session-permission-title-1-Allowed");
+    fixture.wait("session-permission-title-1-Allowed cargo test");
     fixture.emit(
         2,
         SessionEventKind::AgentUpdate {
@@ -2719,7 +2721,20 @@ async fn failed_allowed_permission_title_says_it_failed(app: &mut TestAppContext
             }),
         },
     );
-    fixture.wait("session-permission-title-1-Allowed · failed: test failed: exit 1");
+    fixture.wait("session-permission-right-1-test failed: exit 1");
+    fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        let line = shell.workspace_shell.sessions.timelines[&fixture.session_id]
+            .permission_line(1)
+            .unwrap();
+        assert_eq!(
+            line,
+            (
+                "Allowed cargo test".to_owned(),
+                "test failed: exit 1".to_owned(),
+                true
+            )
+        );
+    });
 }
 
 #[gpui::test]
@@ -2743,13 +2758,13 @@ async fn allowed_permission_result_ignores_a_trailing_code_fence(app: &mut TestA
             }),
         },
     );
-    fixture.wait("session-permission-title-1-Allowed · 1 passed");
+    fixture.wait("session-permission-right-1-1 passed");
     assert!(
         fixture
             .view
-            .drawn_bounds("session-permission-title-1-Allowed · ```")
+            .drawn_bounds("session-permission-right-1-```")
             .is_none(),
-        "the closing code fence never shows in the permission title"
+        "the closing code fence never shows in the permission work line"
     );
     fixture.click("session-permission-answered-1");
     fixture.wait("session-permission-result-1");
@@ -2782,14 +2797,13 @@ async fn failed_permission_result_never_reads_like_a_success(app: &mut TestAppCo
             }),
         },
     );
-    fixture.wait("session-permission-title-1-Allowed · failed: 1 passed");
-    assert!(
-        fixture
-            .view
-            .drawn_bounds("session-permission-title-1-Allowed · 1 passed")
-            .is_none(),
-        "a failed command never has a success title"
-    );
+    fixture.wait("session-permission-right-1-1 passed");
+    fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        let (_, _, danger) = shell.workspace_shell.sessions.timelines[&fixture.session_id]
+            .permission_line(1)
+            .unwrap();
+        assert!(danger, "a failed command uses danger styling");
+    });
 }
 
 #[gpui::test]
@@ -2799,7 +2813,7 @@ async fn denied_permission_result_ignores_tool_output(app: &mut TestAppContext) 
     fixture.permission_for_tool(1, Some("tool-1"));
     fixture.click("session-deny-1");
     fixture.wait("session-permission-answered-1");
-    fixture.wait("session-permission-title-1-Denied · skipped");
+    fixture.wait("session-permission-title-1-Denied cargo test");
     fixture.emit(
         2,
         SessionEventKind::AgentUpdate {
@@ -2813,11 +2827,11 @@ async fn denied_permission_result_ignores_tool_output(app: &mut TestAppContext) 
             }),
         },
     );
-    fixture.wait("session-permission-title-1-Denied · skipped");
+    fixture.wait("session-permission-title-1-Denied cargo test");
     assert!(
         fixture
             .view
-            .drawn_bounds("session-permission-title-1-Allowed · 1 passed")
+            .drawn_bounds("session-permission-title-1-Allowed cargo test")
             .is_none()
     );
 }
@@ -2842,13 +2856,7 @@ async fn cancelled_permission_result_never_reads_like_a_success(app: &mut TestAp
             }),
         },
     );
-    fixture.wait("session-permission-title-1-Allowed · cancelled");
-    assert!(
-        fixture
-            .view
-            .drawn_bounds("session-permission-title-1-Allowed · 1 passed")
-            .is_none()
-    );
+    fixture.wait("session-permission-right-1-cancelled");
 }
 
 #[gpui::test]
@@ -2877,11 +2885,17 @@ async fn cancelled_turn_expires_pending_permission_without_tool_output(app: &mut
         },
     );
     fixture.wait("session-permission-expired-1");
-    fixture.wait("session-permission-title-1-Permission expired");
+    fixture.wait("session-permission-title-1-Expired cargo test");
     assert!(
         fixture
             .view
-            .drawn_bounds("session-permission-title-1-Allowed · 1 passed")
+            .drawn_bounds("session-permission-card-1")
+            .is_none()
+    );
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("session-permission-title-1-Allowed cargo test")
             .is_none()
     );
 }
@@ -4398,13 +4412,13 @@ async fn permission_title_hides_raw_json_and_result_opens_on_click(app: &mut Tes
             }),
         },
     );
-    fixture.wait("session-permission-title-1-Allowed");
+    fixture.wait("session-permission-title-1-Allowed cargo test");
     assert!(
         fixture
             .view
-            .drawn_bounds("session-permission-title-1-Allowed · {\"ok\":true,\"items\":[1,2]}")
+            .drawn_bounds("session-permission-right-1-{\"ok\":true,\"items\":[1,2]}")
             .is_none(),
-        "raw JSON never shows in the permission title"
+        "raw JSON never shows in the permission work line"
     );
     let line = fixture.wait("session-permission-title-line-1");
     assert!(line.size.height <= px(24.0), "title is one line");
@@ -4440,9 +4454,9 @@ async fn long_permission_result_truncates_title_and_opens_full_result(app: &mut 
         },
     );
     let line = fixture.wait("session-permission-title-line-1");
-    let card = fixture.wait("session-permission-card-1");
+    let row = fixture.wait("session-permission-answered-1");
     assert!(line.size.height <= px(24.0), "title is one short line");
-    assert!(line.size.width <= card.size.width);
+    assert!(line.size.width <= row.size.width);
     assert!(
         fixture
             .view
@@ -4451,7 +4465,7 @@ async fn long_permission_result_truncates_title_and_opens_full_result(app: &mut 
     );
     fixture.click("session-permission-answered-1");
     let result = fixture.wait("session-permission-result-1");
-    assert!(result.size.width <= card.size.width);
+    assert!(result.size.width <= row.size.width);
     assert!(result.size.height > px(12.0));
 }
 
@@ -4866,23 +4880,23 @@ async fn tool_output_and_permission_buttons_animate_height(app: &mut TestAppCont
     assert!(!fixture.requests_frames());
 
     fixture.permission(2);
-    let actions = fixture.wait("session-permission-actions-2");
-    assert_eq!(actions.size.height, px(42.0));
+    let actions = fixture.wait("session-permission-card-2");
+    assert!(actions.size.height > px(42.0));
     fixture.click("session-allow-2");
-    fixture.advance(30);
-    let closing = fixture.wait("session-permission-actions-2");
-    assert!(
-        closing.size.height > px(0.0) && closing.size.height < actions.size.height,
-        "permission buttons collapse smoothly: {closing:?} -> {actions:?}"
-    );
-    fixture.advance(260);
+    fixture.wait("session-permission-answered-2");
     assert!(
         fixture
             .view
-            .drawn_bounds("session-permission-actions-2")
+            .drawn_bounds("session-permission-card-2")
             .is_none()
     );
     assert!(fixture.view.drawn_bounds("session-allow-2").is_none());
+    // Stop the Running pulse ring so we can assert no stray permission animation frames remain.
+    fixture.view.update(|window, cx| {
+        cx.set_reduce_motion(true);
+        crate::ui::full_redraw(window);
+    });
+    fixture.view.run_until_parked_with_frame();
     assert!(!fixture.requests_frames());
 }
 
@@ -7179,20 +7193,277 @@ async fn composer_context_chips_share_the_composer_chip_style(app: &mut TestAppC
 }
 
 #[gpui::test]
-async fn island_sits_8px_below_diff_header_on_diff_tab(app: &mut TestAppContext) {
+async fn island_sits_at_bottom_centre_on_diff_tab_and_pages_without_composer(
+    app: &mut TestAppContext,
+) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.client.set_diff(small_diff());
     fixture.open_session();
     fixture.wait("session-composer");
     fixture.permission(1);
     fixture.freeze_motion();
+    // Hidden while the open Session has its own open permission.
+    assert!(fixture.view.drawn_bounds("session-island-pill").is_none());
+
     fixture.wait("diff-pill");
     fixture.click("diff-pill");
     fixture.click("diff-file-0");
     fixture.wait("diff-line-0");
-    let header = fixture.wait("diff-header");
+    let main = fixture.wait("main-panel");
     let island = fixture.wait("session-island-pill");
-    assert_eq!(island.top() - header.bottom(), px(8.0));
+    assert!(
+        (main.bottom() - island.bottom() - px(16.0)).abs() <= px(2.0),
+        "island sits 16px above main bottom on diff tab: main={main:?} island={island:?}"
+    );
+    let center_diff = (island.center().x - main.center().x).abs();
+    assert!(center_diff <= px(2.0), "island is centred horizontally");
+
+    // Expanded island grows upward and stays 16px above main bottom.
+    fixture.click("session-island");
+    let expanded = fixture.wait("session-island-pill");
+    assert!(
+        (main.bottom() - expanded.bottom() - px(16.0)).abs() <= px(2.0),
+        "expanded island keeps 16px bottom offset on diff tab"
+    );
+
+    // Also sits 16px above main bottom on pages without a composer (Lineups).
+    fixture.click("nav-lineups");
+    let lineups_island = fixture.wait("session-island-pill");
+    let main = fixture.wait("main-panel");
+    assert!(
+        (main.bottom() - lineups_island.bottom() - px(16.0)).abs() <= px(2.0),
+        "island sits 16px above main bottom on Lineups"
+    );
+}
+
+#[gpui::test]
+async fn open_permission_card_stays_above_composer_at_1024x700_and_scroll_positions(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    for seq in 1..=20 {
+        fixture.emit(
+            seq,
+            SessionEventKind::PromptSubmitted {
+                text: format!("Message {seq} to make the timeline scrollable"),
+                prompt_id: None,
+            },
+        );
+    }
+    fixture.permission_with_policies(21, None, vec!["standard-dev.toml".into()]);
+    fixture
+        .view
+        .simulate_resize(gpui::size(px(1024.0), px(700.0)));
+    fixture.view.run_until_parked_with_frame();
+    let card = fixture.wait("session-permission-card-21");
+    let composer = fixture.wait("session-composer-box");
+    let timeline = fixture.wait("session-timeline");
+    let main = fixture.wait("main-panel");
+    assert!(
+        card.bottom() <= composer.top(),
+        "permission card sits above composer: card={card:?} composer={composer:?}"
+    );
+    assert!(
+        (card.left() - composer.left()).abs() <= px(1.0)
+            && (card.right() - composer.right()).abs() <= px(1.0),
+        "permission card matches composer width: card={card:?} composer={composer:?}"
+    );
+    assert!(
+        timeline.size.height >= px(120.0),
+        "timeline keeps a usable height: {timeline:?}"
+    );
+    assert!(composer.bottom() <= main.bottom());
+    // Scroll timeline to top — card must stay visible and unmoved.
+    let card_before = card;
+    fixture.root_shell.update(&mut fixture.view, |shell, _| {
+        if let Some(tl) = shell
+            .workspace_shell
+            .sessions
+            .timelines
+            .get(&fixture.session_id)
+        {
+            tl.scroll_to_top();
+        }
+    });
+    fixture.view.run_until_parked_with_frame();
+    let card_after = fixture.wait("session-permission-card-21");
+    assert_eq!(card_after.origin, card_before.origin);
+}
+
+#[gpui::test]
+async fn long_command_scrolls_inside_card_with_buttons_and_composer_visible(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    let long_cmd = (1..=40)
+        .map(|i| format!("echo line {i} of a very long permission command"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fixture.emit(1, permission_titled(&long_cmd));
+    fixture.click("session-composer");
+    fixture.view.simulate_input("Draft line 1");
+    fixture
+        .view
+        .simulate_resize(gpui::size(px(1024.0), px(700.0)));
+    fixture.view.run_until_parked_with_frame();
+    let card = fixture.wait("session-permission-card-1");
+    let cmd = fixture.wait("session-permission-command-1");
+    let allow = fixture.wait("session-allow-1");
+    let deny = fixture.wait("session-deny-1");
+    let composer = fixture.wait("session-composer-box");
+    let timeline = fixture.wait("session-timeline");
+    let main = fixture.wait("main-panel");
+    assert!(cmd.size.height <= px(220.0), "command box is bounded: {cmd:?}");
+    assert!(allow.top() >= cmd.bottom(), "buttons stay below command box");
+    assert!(allow.bottom() <= card.bottom());
+    assert!(deny.bottom() <= card.bottom());
+    assert!(card.bottom() <= composer.top());
+    assert!(composer.bottom() <= main.bottom());
+    assert!(timeline.size.height >= px(120.0));
+}
+
+#[gpui::test]
+async fn multiple_open_permissions_show_oldest_first_with_counter(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    // Use reverse alphabetical request_ids so alphabetical sorting would pick the newer one.
+    fixture.emit(
+        1,
+        SessionEventKind::PermissionRequested {
+            request_id: "z-oldest".into(),
+            tool_call_id: None,
+            title: "cargo check".into(),
+            policy_files: Vec::new(),
+            options: vec![
+                PermissionOptionDto {
+                    option_id: "once-1".into(),
+                    name: "Allow once".into(),
+                    kind: "allow_once".into(),
+                },
+                PermissionOptionDto {
+                    option_id: "deny-1".into(),
+                    name: "Deny".into(),
+                    kind: "reject_once".into(),
+                },
+            ],
+        },
+    );
+    fixture.emit(
+        2,
+        SessionEventKind::PermissionRequested {
+            request_id: "a-newest".into(),
+            tool_call_id: None,
+            title: "cargo test".into(),
+            policy_files: Vec::new(),
+            options: vec![
+                PermissionOptionDto {
+                    option_id: "once-2".into(),
+                    name: "Allow once".into(),
+                    kind: "allow_once".into(),
+                },
+                PermissionOptionDto {
+                    option_id: "deny-2".into(),
+                    name: "Deny".into(),
+                    kind: "reject_once".into(),
+                },
+            ],
+        },
+    );
+    fixture.wait("session-permission-card-1");
+    fixture.wait("session-permission-counter");
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("session-permission-card-2")
+            .is_none(),
+        "only one permission card shows at a time"
+    );
+    fixture.click("session-allow-1");
+    fixture.wait("session-permission-answered-1");
+    fixture.wait("session-permission-card-2");
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("session-permission-counter")
+            .is_none(),
+        "counter hides when only one permission remains"
+    );
+}
+
+#[gpui::test]
+async fn failed_permission_answer_keeps_card_open_and_shows_error(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission(1);
+    fixture.wait("session-allow-1");
+    fixture
+        .client
+        .fail_next_permission("Daemon refused decision");
+    fixture.click("session-allow-1");
+    fixture.wait("session-permission-error-1");
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("session-permission-card-1")
+            .is_some(),
+        "card stays open after failed answer"
+    );
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("session-permission-answered-1")
+            .is_none(),
+        "never show Allowed before Daemon accepts"
+    );
+}
+
+#[gpui::test]
+async fn double_click_and_held_key_do_not_answer_next_permission(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission(1);
+    fixture.permission(2);
+    let allow_1 = fixture.wait("session-allow-1");
+    fixture
+        .view
+        .simulate_click(allow_1.center(), Modifiers::default());
+    fixture.wait("session-permission-answered-1");
+    fixture.wait("session-permission-card-2");
+    // A second click of a double-click (click_count == 2) on the newly shown card must not answer it.
+    let allow_2 = fixture.wait("session-allow-2");
+    fixture.view.simulate_event(gpui::MouseDownEvent {
+        button: gpui::MouseButton::Left,
+        position: allow_2.center(),
+        modifiers: Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    fixture.view.simulate_event(gpui::MouseUpEvent {
+        button: gpui::MouseButton::Left,
+        position: allow_2.center(),
+        modifiers: Modifiers::default(),
+        click_count: 2,
+    });
+    // A held Enter key on the focused button must not answer the second permission.
+    fixture.view.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        is_held: true,
+        prefer_character_input: false,
+    });
+    fixture.view.run_until_parked_with_frame();
+    let calls = fixture.client.session_permission_calls();
+    assert_eq!(calls.len(), 1, "only the first permission was answered");
+    assert_eq!(calls[0].request_id, "request-1");
+    assert_eq!(calls[0].option_id.as_deref(), Some("once"));
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("session-permission-card-2")
+            .is_some(),
+        "second permission card stays open"
+    );
 }
 
 #[gpui::test]
@@ -7222,23 +7493,6 @@ async fn composer_fits_the_supported_window_sizes(app: &mut TestAppContext) {
         assert!(send.right() <= main.right());
         assert!(role.left() >= main.left());
     }
-}
-
-#[gpui::test]
-async fn island_sits_8px_below_diff_header(app: &mut TestAppContext) {
-    let mut fixture = Fixture::new(app).await.unwrap();
-    fixture.client.set_diff(small_diff());
-    fixture.open_session();
-    fixture.wait("session-composer");
-    fixture.permission(1);
-    fixture.freeze_motion();
-    fixture.wait("diff-pill");
-    fixture.click("diff-pill");
-    fixture.click("diff-file-0");
-    fixture.wait("diff-line-0");
-    let header = fixture.wait("diff-header");
-    let island = fixture.wait("session-island-pill");
-    assert_eq!(island.top() - header.bottom(), px(8.0));
 }
 
 #[gpui::test]

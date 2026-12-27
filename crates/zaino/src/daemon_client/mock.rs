@@ -140,6 +140,8 @@ pub struct MockDaemonClient {
     session_create_error: Mutex<Option<MockRpcError>>,
     session_configs: Mutex<HashMap<String, zaino_protocol::SessionEffectiveConfig>>,
     session_events: Mutex<Vec<zaino_protocol::SessionEventEnvelope>>,
+    session_permission_error: Mutex<Option<String>>,
+    session_permission_calls: Mutex<Vec<SessionPermissionParams>>,
     session_subscribe_pages: Mutex<VecDeque<SessionSubscribeResult>>,
     session_subscribe_calls: Mutex<Vec<SessionSubscribeParams>>,
     progress_refresh_calls: Mutex<Vec<SessionGetParams>>,
@@ -308,6 +310,8 @@ impl MockDaemonClient {
             session_create_error: Mutex::new(None),
             session_configs: Mutex::default(),
             session_events: Mutex::new(Vec::new()),
+            session_permission_error: Mutex::new(None),
+            session_permission_calls: Mutex::new(Vec::new()),
             session_subscribe_pages: Mutex::default(),
             session_subscribe_calls: Mutex::new(Vec::new()),
             progress_refresh_calls: Mutex::new(Vec::new()),
@@ -463,6 +467,21 @@ impl MockDaemonClient {
         if let Ok(mut guard) = self.sync_run.lock() {
             *guard = MockSyncRun::Ok(result);
         }
+    }
+
+    /// Makes the next `session.permission` call fail with `message`.
+    pub fn fail_next_permission(&self, message: impl Into<String>) {
+        if let Ok(mut guard) = self.session_permission_error.lock() {
+            *guard = Some(message.into());
+        }
+    }
+
+    /// Returns all `session.permission` calls recorded by this mock.
+    pub fn session_permission_calls(&self) -> Vec<SessionPermissionParams> {
+        self.session_permission_calls
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     /// Makes `sync.run` return a JSON-RPC error with `code` and `message`.
@@ -1990,6 +2009,18 @@ impl DaemonClient for MockDaemonClient {
         params: SessionPermissionParams,
     ) -> ClientFuture<'_, SessionPermissionResult> {
         Box::pin(async move {
+            if let Ok(mut calls) = self.session_permission_calls.lock() {
+                calls.push(params.clone());
+            }
+            if let Ok(mut error) = self.session_permission_error.lock()
+                && let Some(message) = error.take()
+            {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message,
+                    data: None,
+                });
+            }
             let mut guard = self
                 .sessions
                 .lock()

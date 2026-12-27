@@ -48,6 +48,7 @@ fn capture_client_views() -> anyhow::Result<()> {
     let (work_closed, work_folded) = runtime.block_on(work_lines::populate_work_lines(&client))?;
     let (md_full, md_streaming) =
         runtime.block_on(agent_markdown::populate_agent_markdown(&client))?;
+    let perm_demo = runtime.block_on(permission_card::populate(&client))?;
     client.set_suggestions(zaino_protocol::DirectoriesSuggestResult {
         directories: vec![zaino_protocol::SuggestedDirectory {
             path: "/work/zaino".into(),
@@ -718,6 +719,7 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
         s.edit_prompt(&session, &"A long prompt line.\n".repeat(12), 0, cx);
     })?;
+    permission_card::capture(&mut shot, &perm_demo)?;
     shot("252-offline-notice", &|s, _, cx| {
         s.edit_prompt(&session, "", 0, cx);
         s.toast_view.update(cx, super::toast::ToastView::clear);
@@ -731,5 +733,6 @@ fn capture_client_views() -> anyhow::Result<()> {
 
 mod agent_markdown;
 mod daemons;
+mod permission_card;
 mod plan_pill;
 mod work_lines;

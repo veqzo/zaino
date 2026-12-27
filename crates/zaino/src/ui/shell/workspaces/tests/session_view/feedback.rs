@@ -120,9 +120,38 @@ async fn settings_restart_confirmation(app: &mut TestAppContext) {
     f.view.run_until_parked_with_frame();
     assert!(f.view.drawn_bounds("restart-confirm").is_none());
     f.click("settings-restart");
-    f.click("restart-confirm");
+    f.wait("restart-confirm");
+    f.view.simulate_keystrokes("tab");
+    f.view.run_until_parked_with_frame();
+    f.view.simulate_keystrokes("enter");
+    f.view.run_until_parked_with_frame();
     f.runtime.block_on(tokio::task::yield_now());
     assert_eq!(f.client.restart_count(), 1);
+}
+
+#[gpui::test]
+async fn settings_dialog_keeps_the_tab_key_inside(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.click("nav-settings");
+    f.click("Daemons");
+    f.click("settings-add-daemon");
+    f.wait("add-daemon-cancel");
+    let mut stops = Vec::new();
+    for key in ["tab"; 6].into_iter().chain(["shift-tab"; 6]) {
+        f.view.simulate_keystrokes(key);
+        f.view.run_until_parked_with_frame();
+        let page = f
+            .root_shell
+            .read_with(&f.view, |shell, _| shell.root_focus.clone());
+        let focused = f.view.update(|window, cx| {
+            assert!(!page.contains_focused(window, cx), "{key} left the dialog");
+            window.focused(cx).unwrap()
+        });
+        if !stops.contains(&focused) {
+            stops.push(focused);
+        }
+    }
+    assert_eq!(stops.len(), 3, "destination, name and Cancel");
 }
 
 #[gpui::test]

@@ -51,7 +51,7 @@ impl ZainoShell {
             .sum();
         let owner = owner.clone();
         active.update(cx, |shell, cx| {
-            shell.ask_leave_with_drafts(drafts, move |cx| Self::quit(&owner, cx), cx)
+            shell.ask_quit(drafts, move |cx| Self::quit(&owner, cx), cx)
         })
     }
     fn request_quit(owner: &Entity<Self>, cx: &mut App) {

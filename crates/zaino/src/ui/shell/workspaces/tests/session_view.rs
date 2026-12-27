@@ -7864,6 +7864,47 @@ async fn composer_quit_preserves_a_cancelled_draft(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn composer_quit_dialog_works_with_the_keyboard(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("draft");
+    let quit = |f: &mut Fixture| {
+        assert!(
+            f.view
+                .update(|_, cx| ZainoShell::confirm_quit(&f.root_shell, cx))
+        );
+        f.wait("draft-quit");
+    };
+    quit(&mut f);
+    f.view.simulate_keystrokes("enter");
+    f.view.run_until_parked_with_frame();
+    assert!(f.view.drawn_bounds("draft-quit").is_none());
+    assert!(!f.root_shell.read_with(&f.view, |shell, _| shell.quitting));
+    quit(&mut f);
+    f.view.simulate_keystrokes("tab");
+    f.view.run_until_parked_with_frame();
+    f.view.simulate_keystrokes("enter");
+    f.view.run_until_parked_with_frame();
+    assert!(f.root_shell.read_with(&f.view, |shell, _| shell.quitting));
+}
+
+#[gpui::test]
+async fn composer_quit_replaces_an_open_question_about_leaving_settings(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.click("nav-settings");
+    f.click("ui-scale-125");
+    f.click("nav-lineups");
+    f.wait("settings-leave-discard");
+    assert!(
+        f.view
+            .update(|_, cx| ZainoShell::confirm_quit(&f.root_shell, cx))
+    );
+    f.click("settings-leave-discard");
+    assert!(f.root_shell.read_with(&f.view, |shell, _| shell.quitting));
+}
+
+#[gpui::test]
 async fn composer_quit_counts_remote_new_session_with_dirty_settings(app: &mut TestAppContext) {
     let mut peer = new_session_fixture(app).await.unwrap();
     peer.click("new-prompt");

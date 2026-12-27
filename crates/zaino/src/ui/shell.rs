@@ -1771,6 +1771,12 @@ impl Render for ZainoShell {
                     .update(cx, |page, cx| page.set_ui_scale(scale, cx));
             }))
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_action(cx.listener(|shell, _: &FocusNext, window, cx| {
+                shell.focus_in_dialog(Window::focus_next, window, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &FocusPrev, window, cx| {
+                shell.focus_in_dialog(Window::focus_prev, window, cx);
+            }))
             .child(self.shell_view.clone().cached(overlay_fill()))
             .child(self.wake.clone())
             .children(

@@ -3,6 +3,10 @@ use crate::{
     theme::unit,
     ui::components::{Button, Dialog, button},
 };
+const UNSAVED_SETTINGS: &str =
+    "You have unsaved changes. Save them before you leave Settings, or discard them.";
+/// Stops the search when no control outside the page takes the focus.
+const MAX_TAB_STOPS: usize = 1000;
 type Continue = Box<dyn FnOnce(&mut gpui::App)>;
 #[derive(Default, PartialEq, Eq)]
 enum LeaveReason {
@@ -37,16 +41,17 @@ impl ZainoShell {
         action: impl FnOnce(&mut gpui::App) + 'static,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.ask_leave_with_drafts(0, action, cx)
+        self.leave.pending.is_some() || self.ask_quit(0, action, cx)
     }
 
-    pub(super) fn ask_leave_with_drafts(
+    /// Asks before the app closes. Replaces an open question about leaving Settings.
+    pub(super) fn ask_quit(
         &mut self,
         drafts: usize,
         action: impl FnOnce(&mut gpui::App) + 'static,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.leave.pending.is_some() {
+        if self.leave.saving {
             return true;
         }
         self.leave.reason = if self.settings_page.update(cx, |page, cx| page.dirty(cx)) {
@@ -71,6 +76,28 @@ impl ZainoShell {
         self.leave.focus_pending = false;
         cx.notify();
     }
+    /// Moves the focus between the controls of a dialog above the shell, and skips the page behind it.
+    pub(super) fn focus_in_dialog(
+        &self,
+        step: fn(&mut Window, &mut gpui::App),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        if self.hold_delete_dialog.is_some() {
+            return;
+        }
+        let start = window.focused(cx);
+        for _ in 0..MAX_TAB_STOPS {
+            step(window, cx);
+            if !self.root_focus.contains_focused(window, cx) {
+                return;
+            }
+        }
+        if let Some(start) = start {
+            window.focus(&start, cx);
+        }
+    }
+
     pub(super) fn guard_route(&mut self, cx: &mut Context<Self>) {
         let route = self.state.route;
         if self.leave.visible && route != NavRoute::Settings {
@@ -146,8 +173,7 @@ impl ZainoShell {
                 cx.stop_propagation();
             })
             .on_key_down(cx.listener(|shell, event: &gpui::KeyDownEvent, _, cx| {
-                let key = event.keystroke.key.as_str();
-                if key == "escape" || (shell.leave.reason == LeaveReason::DraftsOnly && matches!(key, "enter" | "space")) {
+                if event.keystroke.key == "escape" {
                     shell.cancel_leave(cx);
                     cx.stop_propagation();
                 }
@@ -162,11 +188,15 @@ impl ZainoShell {
                             .text_size(unit(18.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(colors::TEXT.to_hsla())
-                            .child(if settings { "Save settings before leaving?" } else { "Quit Zaino?" }),
+                            .child(if settings {
+                                "Save settings before leaving?"
+                            } else {
+                                "Quit Zaino?"
+                            }),
                     )
-                    .when(settings, |body| body.child(message(
-                        "You have unsaved changes. Save them before you leave Settings, or discard them.".into(),
-                    )))
+                    .when(settings, |body| {
+                        body.child(message(UNSAVED_SETTINGS.into()))
+                    })
                     .children(warning.map(message)),
             )
             .child(
@@ -184,48 +214,46 @@ impl ZainoShell {
                             .when(!settings, |button| button.track_focus(&focus))
                             .child(if settings { "Stay" } else { "Cancel" }),
                     )
-                    .when(!settings, |row| row.child(
-                        button("draft-quit", Button::Primary, true, window, cx)
-                        .debug_selector(|| "draft-quit".into())
-                        .on_click(cx.listener(|shell, _, _, cx| {
-                            if let Some(action) = shell.leave.pending.take() {
-                                cx.defer(action);
-                            }
-                        }))
-                        .child("Quit")
-                    ))
-                    .when(settings, |row| row.child(
-                        button(
-                            "settings-leave-discard",
-                            Button::Bordered,
-                            enabled,
-                            window,
-                            cx,
+                    .when(!settings, |row| {
+                        row.child(
+                            button("draft-quit", Button::Primary, true, window, cx)
+                                .debug_selector(|| "draft-quit".into())
+                                .on_click(cx.listener(|shell, _, _, cx| {
+                                    if let Some(action) = shell.leave.pending.take() {
+                                        cx.defer(action);
+                                    }
+                                }))
+                                .child("Quit"),
                         )
-                        .debug_selector(|| "settings-leave-discard".into())
-                        .on_click(cx.listener(|shell, _, _, cx| {
-                            shell.settings_page.update(cx, SettingsPage::discard_all);
-                            shell.leave.saving = true;
-                            shell.finish_leave(cx);
-                        }))
-                        .child("Discard"),
-                    )
-                    .child(
-                        button(
-                            "settings-leave-save",
-                            Button::Primary,
-                            enabled,
-                            window,
-                            cx,
+                    })
+                    .when(settings, |row| {
+                        row.child(
+                            button(
+                                "settings-leave-discard",
+                                Button::Bordered,
+                                enabled,
+                                window,
+                                cx,
+                            )
+                            .debug_selector(|| "settings-leave-discard".into())
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                shell.settings_page.update(cx, SettingsPage::discard_all);
+                                shell.leave.saving = true;
+                                shell.finish_leave(cx);
+                            }))
+                            .child("Discard"),
                         )
-                        .debug_selector(|| "settings-leave-save".into())
-                        .on_click(cx.listener(|shell, _, _, cx| {
-                            shell.settings_page.update(cx, SettingsPage::save_all);
-                            shell.leave.saving = true;
-                            shell.finish_leave(cx);
-                        }))
-                        .child("Save settings"),
-                    )),
+                        .child(
+                            button("settings-leave-save", Button::Primary, enabled, window, cx)
+                                .debug_selector(|| "settings-leave-save".into())
+                                .on_click(cx.listener(|shell, _, _, cx| {
+                                    shell.settings_page.update(cx, SettingsPage::save_all);
+                                    shell.leave.saving = true;
+                                    shell.finish_leave(cx);
+                                }))
+                                .child("Save settings"),
+                        )
+                    }),
             );
         Some(Dialog {
             id: "settings-leave-dialog",

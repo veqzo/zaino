@@ -222,7 +222,7 @@ async fn send_notifications<S: Sink<Message> + Unpin>(
 ) -> bool {
     let adapt = (!client.is_some_and(|c| c.session_progress && c.agent_images && c.rich_views))
         .then_some(|event: &mut serde_json::Value| {
-            handlers::session::adapt_session_event(client, event)
+            handlers::session::adapt_session_event(client, event);
         });
     let lists = client.is_some_and(|c| c.list_notifications);
     while let Some(notif) = held.pop_front() {

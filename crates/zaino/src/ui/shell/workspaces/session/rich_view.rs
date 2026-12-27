@@ -251,7 +251,7 @@ impl ZainoShell {
                 .child(label)
                 .on_click(move |_, _, cx| {
                     drop(shell.update(cx, |shell, cx| {
-                        shell.open_agent_file_link(&session, &file, cx)
+                        shell.open_agent_file_link(&session, &file, cx);
                     }));
                 }),
         )

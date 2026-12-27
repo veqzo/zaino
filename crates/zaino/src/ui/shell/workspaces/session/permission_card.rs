@@ -133,7 +133,51 @@ fn truncate_chars(text: &str, max: usize) -> String {
     out
 }
 
+/// Computes whether the command box layout is known, overflows, and is currently scrolled to its end.
+fn command_scroll_state(handle: &gpui::ScrollHandle) -> (bool, bool, bool) {
+    if handle.bounds().size.height <= gpui::Pixels::ZERO {
+        return (false, false, false);
+    }
+    let max_y = handle.max_offset().y;
+    let overflows = max_y > gpui::px(0.5); // fixed-px: scroll boundary epsilon
+    let at_end = !overflows || handle.offset().y <= -max_y + gpui::px(0.5); // fixed-px: scroll boundary epsilon
+    (true, overflows, at_end)
+}
+
+fn scroll_command_by_key(handle: &gpui::ScrollHandle, key: &str, rem: gpui::Pixels) -> bool {
+    let max_y = handle.max_offset().y;
+    if max_y <= gpui::px(0.5) {
+        return false;
+    }
+    let line = unit(18.0).to_pixels(rem);
+    let page = (handle.bounds().size.height - line).max(line);
+    let cur_y = handle.offset().y;
+    let next_y = match key {
+        "down" | "j" => cur_y - line,
+        "up" | "k" => cur_y + line,
+        "pagedown" | "page_down" => cur_y - page,
+        "pageup" | "page_up" => cur_y + page,
+        "end" => -max_y,
+        "home" => gpui::Pixels::ZERO,
+        _ => return false,
+    };
+    handle.set_offset(gpui::point(
+        gpui::Pixels::ZERO,
+        next_y.clamp(-max_y, gpui::Pixels::ZERO),
+    ));
+    true
+}
+
 impl ZainoShell {
+    fn is_permission_command_read(&self, session_id: &str, request_id: &str) -> bool {
+        self.workspace_shell
+            .sessions
+            .timelines
+            .get(session_id)
+            .and_then(|timeline| timeline.pending_permission_queue().1)
+            .is_some_and(|(_, _, perm)| perm.request_id == request_id && perm.command_read.get())
+    }
+
     /// Renders the oldest open permission card docked above the composer context row.
     pub(in crate::ui::shell::workspaces) fn render_open_permission_card(
         &self,
@@ -184,6 +228,94 @@ impl ZainoShell {
             painted,
         );
 
+        let (layout_known, overflows_now, at_end_now) = command_scroll_state(&row.command_scroll);
+        if layout_known {
+            if at_end_now {
+                row.command_read.set(true);
+            }
+            row.command_overflows.set(overflows_now);
+        }
+        let allow_enabled = row.command_read.get();
+        let show_scroll_hint = !allow_enabled && row.command_overflows.get();
+
+        let key_scroll = row.command_scroll.clone();
+        let key_shell = cx.weak_entity();
+        let command_box = div()
+            .id(("session-permission-command-scroll", seq))
+            .debug_selector(move || format!("session-permission-command-{seq}"))
+            .keyboard_control()
+            .max_h(unit(max_cmd_h))
+            .overflow_y_scroll()
+            .rounded(unit(9.0))
+            .bg(colors::BG_WINDOW.to_hsla())
+            .font_family(self.fonts.mono.clone())
+            .font_features(crate::theme::mono_no_ligatures())
+            .text_size(unit(12.0))
+            .text_color(colors::TEXT.to_hsla())
+            .on_key_down(move |event, window, cx| {
+                if scroll_command_by_key(
+                    &key_scroll,
+                    event.keystroke.key.as_str(),
+                    window.rem_size(),
+                ) {
+                    cx.stop_propagation();
+                    if let Some(shell) = key_shell.upgrade() {
+                        cx.notify(shell.entity_id());
+                    }
+                }
+            })
+            .child(div().px(unit(12.0)).py(unit(9.0)).child(command_text));
+
+        let watch_scroll = row.command_scroll.clone();
+        let watch_shell = cx.weak_entity();
+        let watch_session = id.clone();
+        let watch_request = request_id.clone();
+        let read_watcher = gpui::canvas(
+            |_, _, _| {},
+            move |_, (), _, cx| {
+                let (known, overflows, at_end) = command_scroll_state(&watch_scroll);
+                if !known {
+                    return;
+                }
+                let shell = watch_shell.clone();
+                let session_id = watch_session.clone();
+                let request_id = watch_request.clone();
+                cx.defer(move |cx| {
+                    let Some(shell) = shell.upgrade() else {
+                        return;
+                    };
+                    let changed = shell
+                        .read(cx)
+                        .workspace_shell
+                        .sessions
+                        .timelines
+                        .get(&session_id)
+                        .and_then(|timeline| timeline.pending_permission_queue().1)
+                        .is_some_and(|(_, _, perm)| {
+                            if perm.request_id != request_id {
+                                return false;
+                            }
+                            let prev_read = perm.command_read.get();
+                            let prev_overflow = perm.command_overflows.get();
+                            let next_read = prev_read || at_end;
+                            if next_read != prev_read || overflows != prev_overflow {
+                                perm.command_read.set(next_read);
+                                perm.command_overflows.set(overflows);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    if changed {
+                        cx.notify(shell.entity_id());
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+
         let mut card = div()
             .debug_selector(move || format!("session-permission-card-{seq}"))
             .flex()
@@ -201,22 +333,26 @@ impl ZainoShell {
             .child(title_row)
             .child(
                 div()
-                    .id(("session-permission-command-scroll", seq))
-                    .debug_selector(move || format!("session-permission-command-{seq}"))
                     .mt(unit(8.0))
-                    .max_h(unit(max_cmd_h))
-                    .overflow_y_scroll()
-                    .track_scroll(&row.command_scroll)
-                    .px(unit(12.0))
-                    .py(unit(9.0))
-                    .rounded(unit(9.0))
-                    .bg(colors::BG_WINDOW.to_hsla())
-                    .font_family(self.fonts.mono.clone())
-                    .font_features(crate::theme::mono_no_ligatures())
-                    .text_size(unit(12.0))
-                    .text_color(colors::TEXT.to_hsla())
-                    .child(command_text),
+                    .relative()
+                    .child(crate::ui::scrollbar::scrolled_with(
+                        format!("session-permission-command-{seq}"),
+                        row.command_scroll.clone(),
+                        command_box,
+                    )),
+            )
+            .child(read_watcher);
+
+        if show_scroll_hint {
+            card = card.child(
+                div()
+                    .debug_selector(move || format!("session-permission-scroll-hint-{seq}"))
+                    .mt(unit(6.0))
+                    .text_size(unit(11.5))
+                    .text_color(colors::TEXT_MUTED.to_hsla())
+                    .child("Scroll down to read the full command."),
             );
+        }
 
         if session.policy_rules_unenforced {
             card = card.child(
@@ -246,6 +382,7 @@ impl ZainoShell {
             seq,
             row,
             busy,
+            allow_enabled,
             &cx.weak_entity(),
         ));
 
@@ -334,6 +471,7 @@ impl ZainoShell {
         seq: u64,
         row: &Permission,
         busy: bool,
+        allow_enabled: bool,
         shell: &WeakEntity<Self>,
     ) -> Div {
         if busy {
@@ -353,6 +491,8 @@ impl ZainoShell {
             .children(PERMISSION_BUTTONS.into_iter().filter_map(|button| {
                 let params = permission_params(id, &row.request_id, &row.options, button)?;
                 let key_params = params.clone();
+                let is_allow = button.decision == PermissionDecision::Allow;
+                let enabled = !is_allow || allow_enabled;
                 let click_shell = shell.clone();
                 let key_shell = shell.clone();
                 Some(
@@ -361,32 +501,42 @@ impl ZainoShell {
                         .debug_selector(move || format!("session-{}-{seq}", button.action))
                         .keyboard_control()
                         .role(Role::Button)
-                        .cursor_pointer()
+                        .aria_disabled(!enabled)
+                        .when(enabled, gpui::Styled::cursor_pointer)
                         .h(unit(30.0))
-                        .px(if button.decision == PermissionDecision::Allow {
-                            unit(14.0)
-                        } else {
-                            unit(12.0)
-                        })
+                        .px(if is_allow { unit(14.0) } else { unit(12.0) })
                         .flex()
                         .items_center()
                         .rounded(unit(layout::BUTTON_RADIUS))
-                        .when(button.decision == PermissionDecision::Allow, |el| {
+                        .when(is_allow && enabled, |el| {
                             el.bg(colors::PRIMARY_BG.to_hsla())
                                 .text_color(colors::PRIMARY_FG.to_hsla())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
                         })
-                        .when(button.decision == PermissionDecision::Deny, |el| {
+                        .when(is_allow && !enabled, |el| {
+                            el.bg(colors::BG_HOVER.to_hsla())
+                                .text_color(colors::TEXT_MUTED.to_hsla())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                        })
+                        .when(!is_allow, |el| {
                             el.text_color(colors::TEXT_2.to_hsla())
                                 .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                         })
                         .child(button.label)
                         .on_click(move |event, _, cx| {
-                            if event.click_count() > 1 {
+                            if !enabled || event.click_count() > 1 {
                                 return;
                             }
                             drop(click_shell.update(cx, |shell, cx| {
+                                if is_allow
+                                    && !shell.is_permission_command_read(
+                                        &params.session_id,
+                                        &params.request_id,
+                                    )
+                                {
+                                    return;
+                                }
                                 shell.answer_permission(params.clone(), cx);
                             }));
                         })
@@ -395,10 +545,18 @@ impl ZainoShell {
                                 return;
                             }
                             cx.stop_propagation();
-                            if event.is_held {
+                            if !enabled || event.is_held {
                                 return;
                             }
                             drop(key_shell.update(cx, |shell, cx| {
+                                if is_allow
+                                    && !shell.is_permission_command_read(
+                                        &key_params.session_id,
+                                        &key_params.request_id,
+                                    )
+                                {
+                                    return;
+                                }
                                 shell.answer_permission(key_params.clone(), cx);
                             }));
                         }),
@@ -574,6 +732,8 @@ mod tests {
             result_kind: ResultKind::Success,
             result_expanded: false,
             command_scroll: ScrollHandle::new(),
+            command_read: std::cell::Cell::new(false),
+            command_overflows: std::cell::Cell::new(false),
         }
     }
 

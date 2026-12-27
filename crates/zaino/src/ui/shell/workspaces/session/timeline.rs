@@ -284,6 +284,8 @@ pub(super) struct Permission {
     pub(super) result_kind: ResultKind,
     pub(super) result_expanded: bool,
     pub(super) command_scroll: ScrollHandle,
+    pub(super) command_read: Cell<bool>,
+    pub(super) command_overflows: Cell<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -660,6 +662,8 @@ impl Timeline {
                         result_kind: ResultKind::Success,
                         result_expanded: false,
                         command_scroll: ScrollHandle::new(),
+                        command_read: Cell::new(false),
+                        command_overflows: Cell::new(false),
                     }),
                     false,
                 );

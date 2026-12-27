@@ -3,6 +3,25 @@ use serde_json::Value;
 
 use serde::Deserialize;
 
+mod chart;
+mod tabs;
+#[cfg(test)]
+mod widget_tests;
+
+pub use chart::ChartBar;
+pub use tabs::Tab;
+
+/// Maximum widgets in a view, including widgets nested in tabs.
+pub const MAX_WIDGETS: usize = 64;
+/// Maximum number of tabs in one tabs widget.
+pub const MAX_TABS: usize = 8;
+/// Maximum number of bars in one chart widget.
+pub const MAX_BARS: usize = 32;
+/// Maximum nesting of tabs widgets on one path.
+const MAX_TABS_DEPTH: usize = 3;
+/// Maximum JSON container nesting accepted before deserializing widgets.
+const MAX_JSON_DEPTH: usize = 32;
+
 /// Semantic emphasis, mapped to theme colors by the Client.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,6 +53,14 @@ pub enum Widget {
         columns: Vec<String>,
         rows: Vec<Vec<String>>,
     },
+    /// A bar chart.
+    Chart {
+        bars: Vec<ChartBar>,
+        #[serde(default)]
+        unit: Option<String>,
+    },
+    /// A segmented switch with a widget list in each tab.
+    Tabs { tabs: Vec<Tab> },
 }
 
 /// A validated version-one view.
@@ -51,17 +78,38 @@ impl View {
     pub fn text(&self) -> String {
         let mut lines = vec![self.title.clone()];
         for widget in &self.widgets {
-            match widget {
-                Widget::Metric { label, value, .. } => lines.push(format!("{label}: {value}")),
-                Widget::Callout { text, .. } => lines.push(text.clone()),
-                Widget::FileLink { path } => lines.push(path.clone()),
-                Widget::Table { columns, rows } => {
-                    lines.push(columns.join("\t"));
-                    lines.extend(rows.iter().map(|row| row.join("\t")));
+            push_text(widget, &mut lines);
+        }
+        lines.join("\n")
+    }
+}
+
+fn push_text(widget: &Widget, lines: &mut Vec<String>) {
+    match widget {
+        Widget::Metric { label, value, .. } => lines.push(format!("{label}: {value}")),
+        Widget::Callout { text, .. } => lines.push(text.clone()),
+        Widget::FileLink { path } => lines.push(path.clone()),
+        Widget::Table { columns, rows } => {
+            lines.push(columns.join("\t"));
+            lines.extend(rows.iter().map(|row| row.join("\t")));
+        }
+        Widget::Chart { bars, unit } => {
+            for bar in bars {
+                lines.push(format!(
+                    "{}: {}",
+                    bar.label,
+                    bar.display_value(unit.as_deref())
+                ));
+            }
+        }
+        Widget::Tabs { tabs } => {
+            for tab in tabs {
+                lines.push(tab.label.clone());
+                for child in &tab.widgets {
+                    push_text(child, lines);
                 }
             }
         }
-        lines.join("\n")
     }
 }
 
@@ -72,11 +120,122 @@ fn check(field: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn check_json_depth(value: &Value, depth: usize) -> Result<(), String> {
+    if depth > MAX_JSON_DEPTH {
+        return Err("view is nested too deeply".into());
+    }
+    match value {
+        Value::Object(map) => {
+            for child in map.values() {
+                check_json_depth(child, depth + 1)?;
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                check_json_depth(child, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn precheck_widgets(value: &Value, tabs_depth: usize, total: &mut usize) -> Result<(), String> {
+    let Some(items) = value.as_array() else {
+        return Ok(());
+    };
+    for item in items {
+        *total += 1;
+        if *total > MAX_WIDGETS {
+            return Err(format!(
+                "view contains at most {MAX_WIDGETS} widgets in total"
+            ));
+        }
+        if item.get("type").and_then(Value::as_str) == Some("tabs") {
+            if tabs_depth >= MAX_TABS_DEPTH {
+                return Err(format!("tabs nest at most {MAX_TABS_DEPTH} levels deep"));
+            }
+            if let Some(tabs) = item.get("tabs").and_then(Value::as_array) {
+                for tab in tabs {
+                    if let Some(children) = tab.get("widgets") {
+                        precheck_widgets(children, tabs_depth + 1, total)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_widget(widget: &Widget, tabs_depth: usize, total: &mut usize) -> Result<(), String> {
+    *total += 1;
+    if *total > MAX_WIDGETS {
+        return Err(format!(
+            "view contains at most {MAX_WIDGETS} widgets in total"
+        ));
+    }
+    match widget {
+        Widget::Metric { label, value, .. } => {
+            check("label", label)?;
+            check("value", value)?;
+        }
+        Widget::Callout { text, .. } => check("text", text)?,
+        Widget::FileLink { path } => {
+            check("path", path)?;
+            crate::parse_file_target(path).ok_or("invalid file_link path")?;
+        }
+        Widget::Table { columns, rows } => {
+            if !(1..=16).contains(&columns.len()) {
+                return Err("columns must contain 1–16 headings".into());
+            }
+            if rows.len() > 256 || rows.iter().any(|row| row.len() != columns.len()) {
+                return Err("rows must match columns and have at most 256 entries".into());
+            }
+            for cell in columns.iter().chain(rows.iter().flatten()) {
+                check("columns/rows", cell)?;
+            }
+        }
+        Widget::Chart { bars, unit } => {
+            if !(1..=MAX_BARS).contains(&bars.len()) {
+                return Err(format!("bars must contain 1–{MAX_BARS} values"));
+            }
+            for bar in bars {
+                check("bar label", &bar.label)?;
+                if !bar.value.is_finite() {
+                    return Err("bar values must be finite numbers".into());
+                }
+            }
+            if let Some(unit) = unit {
+                check("chart unit", unit)?;
+            }
+        }
+        Widget::Tabs { tabs } => {
+            if tabs_depth >= MAX_TABS_DEPTH {
+                return Err(format!("tabs nest at most {MAX_TABS_DEPTH} levels deep"));
+            }
+            if !(1..=MAX_TABS).contains(&tabs.len()) {
+                return Err(format!("tabs must contain 1–{MAX_TABS} entries"));
+            }
+            for tab in tabs {
+                check("tab label", &tab.label)?;
+                if !(1..=MAX_WIDGETS).contains(&tab.widgets.len()) {
+                    return Err(format!("tab widgets must contain 1–{MAX_WIDGETS} entries"));
+                }
+                for child in &tab.widgets {
+                    validate_widget(child, tabs_depth + 1, total)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validate a fixed-depth view before recording or rendering it.
 pub fn parse_view(data: &Value) -> Result<View, String> {
     if serde_json::to_vec(data).map_err(|e| e.to_string())?.len() > 256 * 1024 {
         return Err("view exceeds 256 KiB".into());
     }
+    check_json_depth(data, 0)?;
     if data["version"] != 1 {
         return Err("version must be 1".into());
     }
@@ -84,8 +243,10 @@ pub fn parse_view(data: &Value) -> Result<View, String> {
     check("title", title)?;
     let items = data["widgets"]
         .as_array()
-        .filter(|v| (1..=64).contains(&v.len()))
-        .ok_or("widgets must contain 1–64 items")?;
+        .filter(|v| (1..=MAX_WIDGETS).contains(&v.len()))
+        .ok_or(format!("widgets must contain 1–{MAX_WIDGETS} items"))?;
+    let mut total = 0;
+    precheck_widgets(&data["widgets"], 0, &mut total)?;
     for key in data.as_object().into_iter().flatten().map(|(key, _)| key) {
         if !matches!(key.as_str(), "version" | "title" | "widgets") {
             return Err(format!("unknown field {key}"));
@@ -94,29 +255,11 @@ pub fn parse_view(data: &Value) -> Result<View, String> {
     let mut widgets = Vec::new();
     for (index, item) in items.iter().enumerate() {
         let widget = Widget::deserialize(item).map_err(|e| format!("widgets[{index}]: {e}"))?;
-        match &widget {
-            Widget::Metric { label, value, .. } => {
-                check("label", label)?;
-                check("value", value)?;
-            }
-            Widget::Callout { text, .. } => check("text", text)?,
-            Widget::FileLink { path } => {
-                check("path", path)?;
-                crate::parse_file_target(path).ok_or("invalid file_link path")?;
-            }
-            Widget::Table { columns, rows } => {
-                if !(1..=16).contains(&columns.len()) {
-                    return Err("columns must contain 1–16 headings".into());
-                }
-                if rows.len() > 256 || rows.iter().any(|row| row.len() != columns.len()) {
-                    return Err("rows must match columns and have at most 256 entries".into());
-                }
-                for cell in columns.iter().chain(rows.iter().flatten()) {
-                    check("columns/rows", cell)?;
-                }
-            }
-        }
         widgets.push(widget);
+    }
+    let mut total = 0;
+    for widget in &widgets {
+        validate_widget(widget, 0, &mut total)?;
     }
     Ok(View {
         title: title.to_owned(),

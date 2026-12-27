@@ -778,6 +778,40 @@ async fn burst_at_end_of_long_answer_has_bounded_layout(app: &mut TestAppContext
     );
 }
 
+#[gpui::test]
+async fn burst_in_long_open_paragraph_joins_chunks_into_bounded_parses(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.record(
+        1,
+        SessionEventKind::AgentMessageChunk {
+            text: "line text\n".repeat(128),
+        },
+    );
+    fixture.open_session();
+    fixture.wait("session-agent-1");
+    fixture.settle(Duration::from_secs(1));
+    let before = fixture.shell.read_with(&fixture.view, |shell, _| {
+        shell.workspace_shell.sessions.timelines[&fixture.session_id].agent_parse_jobs()
+    });
+    for seq in 2..=33 {
+        fixture.emit(
+            seq,
+            SessionEventKind::AgentMessageChunk {
+                text: "word\n".into(),
+            },
+        );
+    }
+    fixture.view.run_until_parked_with_frame();
+    let after = fixture.shell.read_with(&fixture.view, |shell, _| {
+        shell.workspace_shell.sessions.timelines[&fixture.session_id].agent_parse_jobs()
+    });
+    let burst_parses = after.saturating_sub(before);
+    assert!(
+        (1..=4).contains(&burst_parses),
+        "expected burst of 32 single-newline chunks to join into 1..=4 parses, got {burst_parses}"
+    );
+}
+
 fn frame_until(fixture: &mut Fixture, mut done: impl FnMut(&mut Fixture) -> bool) {
     let mut satisfied = false;
     for _ in 0..64 {

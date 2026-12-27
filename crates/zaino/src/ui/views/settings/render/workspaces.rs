@@ -251,7 +251,7 @@ impl SettingsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut view = card("Workspaces").child(
+        let mut view = card(self.target_title("Workspaces", cx)).child(
             div()
                 .flex()
                 .w_full()
@@ -421,10 +421,13 @@ impl SettingsPage {
                     .truncate()
                     .text_size(unit(13.0))
                     .text_color(colors::TEXT_2.to_hsla())
-                    .child(label),
+                    .child(label.clone()),
             )
             .child(
                 crate::ui::components::switch(id, on, window, cx)
+                    .role(gpui::Role::Switch)
+                    .aria_label(label)
+                    .aria_toggled(on.into())
                     .flex_none()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if target == cx.entity() {

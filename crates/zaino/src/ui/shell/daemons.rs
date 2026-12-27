@@ -357,6 +357,9 @@ impl Connections {
             })
             .collect()
     }
+    pub(super) fn selected_shell(&self) -> WeakEntity<ZainoShell> {
+        self.rows[self.selected].1.clone()
+    }
     pub(crate) fn selected(&self) -> usize {
         self.selected
     }
@@ -1014,6 +1017,67 @@ mod tests {
                 shell.settings_page.read(cx).section,
                 crate::ui::views::settings::Section::Daemons
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn settings_target_titles(app: &mut TestAppContext) {
+        let (_rt, root, mut view) = settings_window(app).await;
+        for (workspaces, approvals) in [
+            (
+                "card-title-Workspaces · Local",
+                "card-title-Machine approvals · Local",
+            ),
+            ("card-title-Workspaces", "card-title-Machine approvals"),
+        ] {
+            for (section, title) in [("Workspaces", workspaces), ("Approvals", approvals)] {
+                view.run_until_parked_with_frame();
+                let bounds = view.drawn_bounds(section).unwrap();
+                view.simulate_click(bounds.center(), Modifiers::default());
+                view.run_until_parked_with_frame();
+                assert!(view.drawn_bounds(title).is_some());
+            }
+            if workspaces != "card-title-Workspaces" {
+                root.update(&mut view, |shell, cx| {
+                    shell.remotes.clear();
+                    shell.rebuild_connections(cx);
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn settings_keyboard_navigation(app: &mut TestAppContext) {
+        let (_rt, root, mut view) = settings_window(app).await;
+        view.update(|window, cx| window.focus(&root.read(cx).root_focus.clone(), cx));
+        view.run_until_parked_with_frame();
+        for (id, result) in [
+            ("General", "ui-scale-100"),
+            ("Daemons", "settings-daemon-1"),
+            ("Workspaces", "settings-add-workspace"),
+            ("Approvals", "settings-approvals"),
+            ("Daemons", "settings-daemon-1"),
+            ("daemon-select-1", "daemon-select-0"),
+            ("settings-daemon-1", "settings-back"),
+        ] {
+            for step in 0..=80 {
+                assert!(step < 80, "Tab missed {id}");
+                view.simulate_keystrokes("tab");
+                view.run_until_parked_with_frame();
+                if let Some(bounds) = crate::ui::focus_scroll::any_bounds()
+                    && view
+                        .drawn_bounds(id)
+                        .is_some_and(|target| target.center() == bounds.center())
+                {
+                    break;
+                }
+            }
+            view.simulate_keystrokes("enter");
+            view.run_until_parked_with_frame();
+            assert!(view.drawn_bounds(result).is_some(), "{result}");
+        }
+        root.read_with(&view, |shell, cx| {
+            assert_eq!(connections_of(shell, cx).unwrap().read(cx).selected(), 1);
         });
     }
 

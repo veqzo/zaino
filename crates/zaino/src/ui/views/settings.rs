@@ -61,6 +61,7 @@ pub(crate) enum SettingsEvent {
     DaemonAdded(crate::model::settings::RemoteDaemon),
     /// A remote Daemon was removed by the user; disconnect and drop it without touching the remote Machine.
     DaemonRemoved(String),
+    RestartRequested,
     /// The Daemon accepted `daemon.restart`; reconnect when the transport closes.
     RestartAccepted,
     /// A short result toast.
@@ -89,8 +90,9 @@ pub(crate) enum SettingsEvent {
 
 impl EventEmitter<SettingsEvent> for SettingsPage {}
 
-/// Focus handles for the editable Settings text fields.
+/// Focus handles for Settings navigation and text fields.
 pub(crate) struct SettingsFocus {
+    daemons: FocusHandle,
     approvals: FocusHandle,
     machine: FocusHandle,
     remote: FocusHandle,
@@ -103,6 +105,7 @@ pub(crate) struct SettingsFocus {
 impl SettingsFocus {
     fn new(cx: &mut Context<SettingsPage>) -> Self {
         Self {
+            daemons: cx.focus_handle().tab_stop(true),
             approvals: cx.focus_handle(),
             machine: cx.focus_handle().tab_stop(true),
             remote: cx.focus_handle().tab_stop(true),

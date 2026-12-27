@@ -1,6 +1,7 @@
 use super::*;
 impl SettingsPage {
     pub(super) fn render_scripts(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let title = self.target_title("Machine approvals", cx);
         let mut button = |label: &'static str, id: Option<String>| {
             // A replacement in the same row must not inherit a press in progress.
             let key =
@@ -9,7 +10,7 @@ impl SettingsPage {
                 .on_click(cx.listener(move |page, _, _, cx| page.review_scripts(id.clone(), cx)))
                 .child(label)
         };
-        let mut view = card("Machine approvals")
+        let mut view = card(title)
             .track_focus(&self.focus.approvals)
             .debug_selector(|| "settings-approvals".into())
             .text_size(unit(13.))

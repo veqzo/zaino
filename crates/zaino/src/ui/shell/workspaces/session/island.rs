@@ -136,6 +136,9 @@ pub(super) const ISLAND_CONTENT_FADE: Duration = Duration::from_millis(160);
 const ISLAND_MAX_LINES: usize = 8;
 const ISLAND_MAX_CHARS: usize = 400;
 
+const PILL_HEIGHT: f32 = 40.;
+const PILL_GAP: f32 = 16.;
+
 fn island_bottom_offset(
     has_composer: bool,
     composer_height: Option<gpui::Pixels>,
@@ -149,7 +152,7 @@ fn island_bottom_offset(
     } else if let Some(bar_h) = save_bar_height {
         bar_h + gap
     } else {
-        unit(16.0).to_pixels(rem_size)
+        unit(PILL_GAP).to_pixels(rem_size)
     }
 }
 
@@ -176,12 +179,23 @@ pub(super) struct Island {
 }
 
 pub(in crate::ui::shell) struct IslandView {
+    visible: bool,
     owner: WeakEntity<ZainoShell>,
 }
 
 impl IslandView {
+    pub(in crate::ui::shell) fn clearance(&self) -> f32 {
+        if self.visible {
+            PILL_HEIGHT + PILL_GAP
+        } else {
+            0.
+        }
+    }
     pub(in crate::ui::shell) fn new(owner: WeakEntity<ZainoShell>) -> Self {
-        Self { owner }
+        Self {
+            owner,
+            visible: false,
+        }
     }
 }
 
@@ -193,6 +207,13 @@ impl Render for IslandView {
             .update(cx, |shell, cx| shell.render_session_island(window, cx, now))
             .ok()
             .flatten();
+        if self.visible != island.is_some() {
+            self.visible = island.is_some();
+            if let Some(owner) = self.owner.upgrade() {
+                let view = owner.read(cx).shell_view.entity_id();
+                cx.defer(move |cx| cx.notify(view));
+            }
+        }
         div().relative().size_full().children(island)
     }
 }
@@ -396,7 +417,7 @@ impl ZainoShell {
                         .max_w_full()
                         // The open island takes the height of its command, so nothing is cut.
                         .when(!expanded || size_active, |el| {
-                            el.h(unit(40.0 + phase * 96.0))
+                            el.h(unit(PILL_HEIGHT + phase * 96.0))
                         })
                         .overflow_hidden()
                         .rounded(unit(21.0))

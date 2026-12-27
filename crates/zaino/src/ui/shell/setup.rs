@@ -110,6 +110,7 @@ impl ZainoShell {
             settings_subscription: None,
             effective_subscription: None,
             restart_pending: false,
+            restart: None,
             palette_view: views.palette_view,
             context_menu_view: views.context_menu_view,
             toast_view: views.toast_view,
@@ -350,6 +351,7 @@ impl ZainoShell {
                 SettingsEvent::DaemonRemoved(destination) => {
                     shell.remove_remote(destination, cx);
                 }
+                SettingsEvent::RestartRequested => shell.request_restart(cx),
                 SettingsEvent::RestartAccepted => {
                     if shell.connection.is_offline() {
                         shell.reconnect_after_restart(cx);

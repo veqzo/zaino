@@ -245,7 +245,7 @@ impl ZainoShell {
                 let _moment = timeline.ingest(event);
                 timeline.take_agent_parse_jobs()
             };
-            self.spawn_agent_parse_jobs(&session_id, parse_jobs, cx);
+            Self::spawn_agent_parse_jobs(&session_id, parse_jobs, cx);
         } else {
             self.flush_session_events(cx);
             self.session_event(event, cx);
@@ -256,7 +256,6 @@ impl ZainoShell {
     }
 
     fn spawn_agent_parse_jobs(
-        &mut self,
         session_id: &str,
         jobs: Vec<timeline::AgentParseJob>,
         cx: &mut Context<Self>,
@@ -287,7 +286,7 @@ impl ZainoShell {
                     let (changed, next_job) =
                         timeline.apply_agent_parse_result(&generation, msg_id, result);
                     if let Some(next_job) = next_job {
-                        shell.spawn_agent_parse_jobs(&session_id, vec![next_job], cx);
+                        Self::spawn_agent_parse_jobs(&session_id, vec![next_job], cx);
                     }
                     if changed {
                         shell.notify_messages(cx);
@@ -310,7 +309,7 @@ impl ZainoShell {
         {
             let session_id = first.session_id.clone();
             let jobs = timeline.take_agent_parse_jobs();
-            self.spawn_agent_parse_jobs(&session_id, jobs, cx);
+            Self::spawn_agent_parse_jobs(&session_id, jobs, cx);
             return;
         }
         for event in pending {
@@ -434,7 +433,7 @@ impl ZainoShell {
             (moment, !timeline.waiting.is_empty(), parse_jobs)
         };
         if !parse_jobs.is_empty() {
-            self.spawn_agent_parse_jobs(&id, parse_jobs, cx);
+            Self::spawn_agent_parse_jobs(&id, parse_jobs, cx);
         }
         if needs_replay {
             self.replay_session(&id, cx);
@@ -648,7 +647,7 @@ impl ZainoShell {
                             let _moment = timeline.ingest(event);
                         }
                         let parse_jobs = timeline.take_agent_parse_jobs();
-                        shell.spawn_agent_parse_jobs(&id, parse_jobs, cx);
+                        Self::spawn_agent_parse_jobs(&id, parse_jobs, cx);
                         shell.notify_island(cx);
                         cx.notify();
                         true

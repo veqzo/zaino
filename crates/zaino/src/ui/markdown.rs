@@ -337,44 +337,18 @@ fn render_block_inner(
             part_offset,
             actions,
         ),
-        MarkdownBlock::BlockQuote(inner) => {
-            let mut quote = div()
-                .debug_selector(move || selector)
-                .when_top(top)
-                .border_l(unit(2.0))
-                .border_color(colors::BORDER_CARD.to_hsla())
-                .pl(unit(12.0))
-                .flex()
-                .flex_col()
-                .text_color(colors::TEXT_3.to_hsla());
-            let quote_style = MarkdownStyle {
-                text_color: colors::TEXT_3,
-                ..style
-            };
-            let mut next_part = part_offset;
-            let mut previous_is_list = false;
-            for (inner_idx, inner_block) in inner.iter().enumerate() {
-                let inner_prefix = format!("{id_prefix}-q{index}");
-                let inner_selector = format!("md-block-{inner_prefix}-{inner_idx}");
-                let inner_top = markdown_block_top(inner_block, previous_is_list);
-                let (el, updated_part) = render_block_inner(
-                    inner_block,
-                    &inner_prefix,
-                    inner_idx,
-                    inner_top,
-                    inner_selector,
-                    fonts,
-                    quote_style,
-                    selection,
-                    next_part,
-                    actions,
-                );
-                quote = quote.child(el);
-                next_part = updated_part;
-                previous_is_list = matches!(inner_block, MarkdownBlock::ListItem { .. });
-            }
-            (quote.into_any_element(), next_part)
-        }
+        MarkdownBlock::BlockQuote(inner) => render_blockquote(
+            inner,
+            id_prefix,
+            index,
+            top,
+            selector,
+            fonts,
+            style,
+            selection,
+            part_offset,
+            actions,
+        ),
         MarkdownBlock::Rule => (
             div()
                 .debug_selector(move || selector)
@@ -385,6 +359,60 @@ fn render_block_inner(
             part_offset,
         ),
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "blockquote renderer forwards block identity, style, selection offset, and callbacks"
+)]
+fn render_blockquote(
+    inner: &[MarkdownBlock],
+    id_prefix: &str,
+    index: usize,
+    top: f32,
+    selector: String,
+    fonts: &FontFamilies,
+    style: MarkdownStyle,
+    selection: Option<&MarkdownSelection>,
+    part_offset: usize,
+    actions: &MarkdownActions,
+) -> (AnyElement, usize) {
+    let mut quote = div()
+        .debug_selector(move || selector)
+        .when_top(top)
+        .border_l(unit(2.0))
+        .border_color(colors::BORDER_CARD.to_hsla())
+        .pl(unit(12.0))
+        .flex()
+        .flex_col()
+        .text_color(colors::TEXT_3.to_hsla());
+    let quote_style = MarkdownStyle {
+        text_color: colors::TEXT_3,
+        ..style
+    };
+    let mut next_part = part_offset;
+    let mut previous_is_list = false;
+    for (inner_idx, inner_block) in inner.iter().enumerate() {
+        let inner_prefix = format!("{id_prefix}-q{index}");
+        let inner_selector = format!("md-block-{inner_prefix}-{inner_idx}");
+        let inner_top = markdown_block_top(inner_block, previous_is_list);
+        let (el, updated_part) = render_block_inner(
+            inner_block,
+            &inner_prefix,
+            inner_idx,
+            inner_top,
+            inner_selector,
+            fonts,
+            quote_style,
+            selection,
+            next_part,
+            actions,
+        );
+        quote = quote.child(el);
+        next_part = updated_part;
+        previous_is_list = matches!(inner_block, MarkdownBlock::ListItem { .. });
+    }
+    (quote.into_any_element(), next_part)
 }
 
 #[expect(

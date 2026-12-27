@@ -31,6 +31,7 @@ mod diff;
 mod new_session;
 pub(super) mod session;
 mod tabs;
+mod view_tab;
 pub(super) use diff::{RightPanel, RightPanelModel, right_panel_key, right_panel_snapshot};
 pub(in crate::ui::shell) use session::island::IslandView;
 
@@ -549,6 +550,9 @@ impl ZainoShell {
         if matches!(active, Some(Tab::Diff { .. })) {
             return self.render_diff(window, cx);
         }
+        if matches!(active, Some(Tab::View { .. })) {
+            return self.render_view_tab(window, cx);
+        }
         if let Some(Tab::Session(id)) = active.as_ref()
             && let Some(session) = self.workspace_shell.model.session(id).cloned()
         {
@@ -590,6 +594,7 @@ impl ZainoShell {
                 .session(&id)
                 .map_or_else(|| "Session".into(), |session| session_title(session)),
             Some(Tab::Diff { path, .. }) => path,
+            Some(Tab::View { title, .. }) => title,
             Some(Tab::NewSession) => return self.render_new_session(window, cx),
             None => "No open tabs. Pick a session on the left.".into(),
         };

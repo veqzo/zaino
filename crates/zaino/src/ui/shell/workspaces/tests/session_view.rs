@@ -43,6 +43,7 @@ mod dialog_keys;
 mod feedback;
 mod markdown;
 mod rich_view;
+mod rich_view_tab;
 mod selection;
 mod window_keys;
 

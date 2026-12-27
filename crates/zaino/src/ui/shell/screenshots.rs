@@ -685,6 +685,20 @@ fn capture_client_views() -> anyhow::Result<()> {
             s.change_workspace_tabs(cx, |m| m.open_session(id, false));
         })?;
     }
+    shot("452-view-tab", &|s, _, cx| {
+        s.close_image_lightbox(cx);
+        s.toast_view.update(cx, super::toast::ToastView::clear);
+        s.settings_page
+            .update(cx, |page, cx| page.set_ui_scale(UiScale::Normal, cx));
+        s.change_workspace_tabs(cx, |m| {
+            m.open_session(&graph, false);
+            m.open(Tab::View {
+                session: graph.clone(),
+                seq: 2,
+                title: "Path of a prompt".into(),
+            })
+        });
+    })?;
     shot("450-table-sorted", &|s, _, cx| {
         s.toast_view.update(cx, super::toast::ToastView::clear);
         s.settings_page

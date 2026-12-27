@@ -129,6 +129,10 @@ pub(super) fn filter_rows(rows: &[Vec<String>], query: &str) -> Vec<usize> {
         .collect()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Table render shares the Session, path, state and window"
+)]
 pub(super) fn render_table(
     seq: u64,
     path: &[usize],
@@ -137,6 +141,7 @@ pub(super) fn render_table(
     state: &Rc<ViewState>,
     shell: &WeakEntity<ZainoShell>,
     cx: &App,
+    full: bool,
 ) -> Div {
     let key = path_key(path);
     let table = state.table(path);
@@ -226,7 +231,12 @@ pub(super) fn render_table(
     }
     block = block.child(header);
 
-    for &original in visible.iter().take(metrics::TABLE_ROW_LIMIT) {
+    let limit = if full {
+        usize::MAX
+    } else {
+        metrics::TABLE_ROW_LIMIT
+    };
+    for &original in visible.iter().take(limit) {
         let selector = format!("session-view-table-row-{seq}-{key}-{original}");
         let mut row = div()
             .debug_selector(move || selector.clone())

@@ -9,7 +9,7 @@ use super::table::TableState;
 use crate::ui::shell::ZainoShell;
 
 #[derive(Default)]
-pub(in crate::ui::shell::workspaces::session) struct ViewState {
+pub(in crate::ui::shell::workspaces) struct ViewState {
     selected_tabs: RefCell<HashMap<Vec<usize>, usize>>,
     tables: RefCell<HashMap<Vec<usize>, TableState>>,
     focuses: RefCell<HashMap<String, FocusHandle>>,

@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     model::agent_config::markdown::parse_file_ref,
+    model::workspaces::Tab,
     theme::{colors, layout, unit},
     ui::KeyboardControl as _,
 };
@@ -25,10 +26,11 @@ mod metrics;
 mod state;
 mod table;
 mod tabs;
+mod zoom;
 
 use self::state::ViewState;
 
-pub(super) enum ViewRow {
+pub(in crate::ui::shell::workspaces) enum ViewRow {
     Ready(View, Rc<ViewState>),
     Invalid { reason: String, code: String },
 }
@@ -186,6 +188,21 @@ fn view_fade(seq: u64) -> gpui::Stateful<Div> {
         ))
 }
 
+fn invalid_view(reason: &str, code: &str) -> Div {
+    div().child(
+        div()
+            .text_color(colors::TEXT_MUTED.to_hsla())
+            .child(reason.to_owned())
+            .child(
+                div()
+                    .bg(colors::BG_CARD.to_hsla())
+                    .p(unit(12.))
+                    .font_family(layout::FONT_MONO)
+                    .child(code.to_owned()),
+            ),
+    )
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 impl ZainoShell {
     pub(crate) fn screenshot_rich_view_table(
@@ -237,18 +254,7 @@ impl ZainoShell {
         let (view, ui) = match row {
             ViewRow::Ready(view, ui) => (view, ui),
             ViewRow::Invalid { reason, code } => {
-                return div().child(
-                    marked("view-error", seq)
-                        .text_color(colors::TEXT_MUTED.to_hsla())
-                        .child(reason.clone())
-                        .child(
-                            div()
-                                .bg(colors::BG_CARD.to_hsla())
-                                .p(unit(12.))
-                                .font_family(layout::FONT_MONO)
-                                .child(code.clone()),
-                        ),
-                );
+                return div().child(marked("view-error", seq).child(invalid_view(reason, code)));
             }
         };
         let text = view.text();
@@ -264,10 +270,33 @@ impl ZainoShell {
                     ClipboardItem::new_string(text.clone()),
                 );
             });
+        let open = marked("open-tab", seq)
+            .keyboard_control()
+            .cursor_pointer()
+            .text_color(colors::TEXT_MUTED.to_hsla())
+            .text_size(unit(12.))
+            .child("Open in tab")
+            .on_click({
+                let shell = shell.clone();
+                let id = id.to_owned();
+                let title = view.title.clone();
+                move |_, _, cx| {
+                    drop(shell.update(cx, |shell, cx| {
+                        shell.change_workspace_tabs(cx, |model| {
+                            model.open(Tab::View {
+                                session: id.clone(),
+                                seq,
+                                title: title.clone(),
+                            })
+                        });
+                    }));
+                }
+            });
         let header = div()
             .flex()
             .h(unit(18.))
             .items_center()
+            .gap(unit(10.))
             .child(
                 div()
                     .flex_1()
@@ -275,13 +304,24 @@ impl ZainoShell {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(view.title.clone()),
             )
-            .child(copy);
+            .child(copy)
+            .child(open);
         let mut content = div().flex().flex_col().gap(unit(16.)).child(header);
         let mut height = 52_f32;
         let mut index = 0;
         while index < view.widgets.len() && height < metrics::MAX_FRAME_HEIGHT {
-            let (block, size, consumed) =
-                self.render_block_group(id, seq, &view.widgets, index, &[], ui, shell, window, cx);
+            let (block, size, consumed) = self.render_block_group(
+                id,
+                seq,
+                &view.widgets,
+                index,
+                &[],
+                ui,
+                shell,
+                window,
+                cx,
+                false,
+            );
             height += metrics::BLOCK_GAP + size;
             content = content.child(block.flex_shrink_0());
             index += consumed;
@@ -304,6 +344,61 @@ impl ZainoShell {
         div().child(frame)
     }
 
+    pub(in crate::ui::shell::workspaces) fn render_view_full(
+        &self,
+        id: &str,
+        seq: u64,
+        row: &ViewRow,
+        shell: &WeakEntity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> Div {
+        let (view, ui) = match row {
+            ViewRow::Ready(view, ui) => (view, ui),
+            ViewRow::Invalid { reason, code } => return invalid_view(reason, code),
+        };
+        let header = div().child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(view.title.clone()),
+        );
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap(unit(metrics::BLOCK_GAP))
+            .child(header);
+        let mut index = 0;
+        while index < view.widgets.len() {
+            let (block, _, consumed) = self.render_block_group(
+                id,
+                seq,
+                &view.widgets,
+                index,
+                &[],
+                ui,
+                shell,
+                window,
+                cx,
+                true,
+            );
+            content = content.child(block.flex_shrink_0());
+            index += consumed;
+        }
+        div().child(
+            div()
+                .id(("view-tab-frame", seq))
+                .debug_selector(|| "view-tab-frame".into())
+                .w_full()
+                .bg(colors::BG_SURFACE.to_hsla())
+                .border_1()
+                .border_color(colors::BORDER_CARD.to_hsla())
+                .rounded(unit(14.))
+                .p(unit(16.))
+                .text_size(unit(13.))
+                .child(content),
+        )
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "A block needs the Session, widget slice, path, shared state and views"
@@ -319,6 +414,7 @@ impl ZainoShell {
         shell: &WeakEntity<Self>,
         window: &Window,
         cx: &App,
+        full: bool,
     ) -> (Div, f32, usize) {
         if matches!(widgets[index], Widget::Metric { .. }) {
             let (block, count) = metric_row(&widgets[index..]);
@@ -331,9 +427,13 @@ impl ZainoShell {
             Widget::Graph { nodes, .. } => {
                 let graph = &ui.graphs[&path];
                 graph
-                    .render(nodes, index, shell, |path| {
-                        self.view_link(id, path, index, shell, cx)
-                    })
+                    .render(
+                        nodes,
+                        index,
+                        shell,
+                        |path| self.view_link(id, path, index, shell, cx),
+                        full,
+                    )
                     .0
             }
             Widget::Callout { text, state } => div()
@@ -360,14 +460,14 @@ impl ZainoShell {
                 .child(div().truncate().child(text.clone())),
             Widget::FileLink { path } => self.view_link(id, path, index, shell, cx),
             Widget::Table { columns, rows } => {
-                table::render_table(seq, &path, columns, rows, ui, shell, cx)
+                table::render_table(seq, &path, columns, rows, ui, shell, cx, full)
             }
             Widget::Chart {
                 bars,
                 unit: unit_name,
             } => chart::render_chart(seq, &path, bars, unit_name.as_deref(), ui, window, cx),
             Widget::Tabs { tabs } => {
-                self.render_tabs_block(id, seq, &path, tabs, ui, shell, window, cx)
+                self.render_tabs_block(id, seq, &path, tabs, ui, shell, window, cx, full)
             }
         };
         (block, size, 1)
@@ -387,12 +487,13 @@ impl ZainoShell {
         shell: &WeakEntity<Self>,
         window: &Window,
         cx: &App,
+        full: bool,
     ) -> Div {
         let mut list = div().flex().flex_col().gap(unit(metrics::TABS_GAP));
         let mut index = 0;
         while index < widgets.len() {
-            let (block, _, consumed) =
-                self.render_block_group(id, seq, widgets, index, prefix, ui, shell, window, cx);
+            let (block, _, consumed) = self
+                .render_block_group(id, seq, widgets, index, prefix, ui, shell, window, cx, full);
             list = list.child(block.flex_shrink_0());
             index += consumed;
         }
@@ -413,6 +514,7 @@ impl ZainoShell {
         shell: &WeakEntity<Self>,
         window: &Window,
         cx: &App,
+        full: bool,
     ) -> Div {
         let selected = ui.selected_tab(path, tabs.len());
         let labels: Vec<String> = tabs.iter().map(|tab| tab.label.clone()).collect();
@@ -427,6 +529,7 @@ impl ZainoShell {
             shell,
             window,
             cx,
+            full,
         );
         div()
             .flex()

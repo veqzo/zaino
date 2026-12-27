@@ -20,7 +20,7 @@ use crate::ui::components::floating_shadow;
 type Request = (String, String);
 fn island_details(
     id: &str,
-    permission: &super::Permission,
+    permission: &super::timeline::Permission,
     content_phase: f32,
     fonts: &crate::assets::FontFamilies,
     answering: &std::collections::HashSet<Request>,
@@ -135,6 +135,19 @@ pub(super) const ISLAND_CONTENT_FADE: Duration = Duration::from_millis(160);
 const ISLAND_MAX_LINES: usize = 8;
 const ISLAND_MAX_CHARS: usize = 400;
 
+fn island_bottom_offset(
+    has_composer: bool,
+    composer_height: Option<gpui::Pixels>,
+    rem_size: gpui::Pixels,
+) -> gpui::Pixels {
+    if has_composer {
+        let composer_h = composer_height.unwrap_or_else(|| unit(144.0).to_pixels(rem_size));
+        composer_h + unit(12.0).to_pixels(rem_size)
+    } else {
+        unit(16.0).to_pixels(rem_size)
+    }
+}
+
 /// The start of a command that is too long for the island, with a mark at the cut.
 fn cut_command(command: &str) -> Option<String> {
     if command.lines().count() <= ISLAND_MAX_LINES && command.chars().count() <= ISLAND_MAX_CHARS {
@@ -232,8 +245,6 @@ impl ZainoShell {
         cx: &mut Context<Self>,
         now: Instant,
     ) -> Option<Div> {
-        let diff_tab = matches!(self.workspace_shell.model.active(), Some(Tab::Diff { .. }));
-        let top = if diff_tab { unit(98.0) } else { unit(56.0) };
         let animate = motion_enabled(window, cx);
         let workspace = &mut self.workspace_shell;
         let tab = workspace.model.active();
@@ -246,6 +257,13 @@ impl ZainoShell {
             (NavRoute::Workspace, Some(Tab::Session(id))) => Some(id.as_str()),
             _ => None,
         };
+        let has_composer = self.connection.is_connected()
+            && viewed.is_some_and(|id| workspace.model.session(id).is_some());
+        let bottom = island_bottom_offset(
+            has_composer,
+            workspace.sessions.composer_height.get(),
+            window.rem_size(),
+        );
         let connected = self.connection.is_connected();
         let sessions = &mut workspace.sessions;
         let island = &mut sessions.island;
@@ -253,6 +271,18 @@ impl ZainoShell {
             island.location = Some(location);
             island.connected = Some(connected);
             island.expanded = None;
+        }
+        let viewed_has_open_permission = viewed.is_some_and(|id| {
+            sessions
+                .timelines
+                .get(id)
+                .is_some_and(|timeline| timeline.pending().is_some())
+        });
+        if viewed_has_open_permission {
+            island.expanded = None;
+            island.size = None;
+            island.content = None;
+            return None;
         }
         let pending = self
             .connection
@@ -339,7 +369,7 @@ impl ZainoShell {
                 .absolute()
                 .left_0()
                 .right_0()
-                .top(top)
+                .bottom(bottom)
                 .flex()
                 .justify_center()
                 .child(

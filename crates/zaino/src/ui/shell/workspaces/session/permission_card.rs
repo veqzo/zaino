@@ -1,0 +1,634 @@
+//! Open permission card above the composer and timeline work lines for resolved permissions (`DESIGN.md` §4.4 no. 5).
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    Context, Div, InteractiveElement as _, ParentElement as _, Role,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div,
+};
+use zaino_protocol::{PermissionDecision, SessionDto, permission_text};
+
+use super::timeline::{Permission, PermissionStatus, ResultKind};
+use super::work_lines::{WORK_BOX_MAX_HEIGHT, WorkLineLabel, is_raw_json};
+use super::{PERMISSION_BUTTONS, RowRender, ZainoShell, marked, permission_params};
+use crate::theme::{colors, layout, unit};
+use crate::ui::KeyboardControl as _;
+use crate::ui::selection::Part;
+
+const DEFAULT_COMPOSER_HEIGHT: f32 = 144.0;
+const MAIN_PANEL_CHROME: f32 = 62.0;
+const MIN_TIMELINE_HEIGHT: f32 = 160.0;
+const CARD_CHROME_HEIGHT: f32 = 124.0;
+const COMMAND_MIN_HEIGHT: f32 = 64.0;
+const COMMAND_MAX_HEIGHT: f32 = 260.0;
+const SHORT_COMMAND_CHARS: usize = 52;
+const SHORT_RESULT_CHARS: usize = 48;
+
+/// Computes the maximum height of the scrolling command box inside the open permission card.
+///
+/// Leaves room for the tab bar, the composer dock, the card chrome (title, buttons, padding),
+/// and a usable scrolling timeline even at 1024×700 or with a long draft.
+pub(super) fn command_max_height(viewport_height: f32, composer_height: f32) -> f32 {
+    let body_height = viewport_height - MAIN_PANEL_CHROME;
+    let available = body_height - composer_height - MIN_TIMELINE_HEIGHT - CARD_CHROME_HEIGHT;
+    available.clamp(COMMAND_MIN_HEIGHT, COMMAND_MAX_HEIGHT)
+}
+
+/// Formats a resolved or expired permission as a uniform work line (`DESIGN.md` §4.4 no. 3 & 5).
+pub(super) fn permission_work_line(row: &Permission) -> WorkLineLabel {
+    let command = permission_command_summary(&row.title);
+    let label_with = |prefix: &str| {
+        if command.is_empty() {
+            prefix.to_owned()
+        } else {
+            format!("{prefix} {command}")
+        }
+    };
+    match row.status {
+        PermissionStatus::Answered(PermissionDecision::Allow) => {
+            let text = label_with("Allowed");
+            if let Some(result) = row.result.as_deref() {
+                let (right, danger) = permission_result_right(result, row.result_kind);
+                return WorkLineLabel {
+                    text,
+                    right,
+                    danger,
+                };
+            }
+            let right = row
+                .progress
+                .as_deref()
+                .map(str::trim)
+                .filter(|progress| !progress.is_empty())
+                .map_or_else(String::new, |progress| {
+                    truncate_chars(&permission_text(progress), SHORT_RESULT_CHARS)
+                });
+            WorkLineLabel {
+                text,
+                right,
+                danger: false,
+            }
+        }
+        PermissionStatus::Answered(PermissionDecision::Deny) => WorkLineLabel {
+            text: label_with("Denied"),
+            right: "skipped".to_owned(),
+            danger: false,
+        },
+        PermissionStatus::Expired => WorkLineLabel {
+            text: label_with("Expired"),
+            right: "expired".to_owned(),
+            danger: false,
+        },
+        PermissionStatus::Pending => WorkLineLabel {
+            text: "Permission required".to_owned(),
+            right: String::new(),
+            danger: false,
+        },
+    }
+}
+
+fn permission_command_summary(raw: &str) -> String {
+    let escaped = permission_text(raw);
+    let first = escaped
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let first = first.strip_prefix("Run ").unwrap_or(first);
+    if first.is_empty() || is_raw_json(first) {
+        return String::new();
+    }
+    truncate_chars(first, SHORT_COMMAND_CHARS)
+}
+
+fn permission_result_right(result: &str, kind: ResultKind) -> (String, bool) {
+    let short = short_result(result);
+    match kind {
+        ResultKind::Success => (short.unwrap_or_default(), false),
+        ResultKind::Failed => (short.unwrap_or_else(|| "failed".to_owned()), true),
+        ResultKind::Cancelled => ("cancelled".to_owned(), false),
+    }
+}
+
+fn short_result(result: &str) -> Option<String> {
+    let trimmed = result.trim();
+    if is_raw_json(trimmed) {
+        return None;
+    }
+    let line = trimmed
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())?;
+    if line.starts_with('{') || line.starts_with('[') || matches!(line, "}" | "]" | "{" | "[") {
+        return None;
+    }
+    Some(truncate_chars(&permission_text(line), SHORT_RESULT_CHARS))
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+impl ZainoShell {
+    /// Renders the oldest open permission card docked above the composer context row.
+    pub(in crate::ui::shell::workspaces) fn render_open_permission_card(
+        &self,
+        session: &SessionDto,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if !self.connection.is_connected() {
+            return None;
+        }
+        let timeline = self.workspace_shell.sessions.timelines.get(&session.id)?;
+        let (count, Some((row_id, seq, row))) = timeline.pending_permission_queue() else {
+            return None;
+        };
+        let id = session.id.clone();
+        let request_id = row.request_id.clone();
+        let busy = self
+            .workspace_shell
+            .sessions
+            .answering
+            .contains(&(id.clone(), request_id.clone()));
+        let error = self
+            .workspace_shell
+            .sessions
+            .permission_errors
+            .get(&(id.clone(), request_id.clone()));
+        let rem = window.rem_size();
+        let viewport_height =
+            f32::from(window.viewport_size().height) / f32::from(rem) * crate::theme::BASE_REM;
+        let composer_height = self
+            .workspace_shell
+            .sessions
+            .composer_height
+            .get()
+            .map_or(DEFAULT_COMPOSER_HEIGHT, |height| {
+                f32::from(height) / f32::from(rem) * crate::theme::BASE_REM
+            });
+        let max_cmd_h = command_max_height(viewport_height, composer_height);
+
+        let title_row = self.permission_card_title_row(seq, count, row);
+        let selection = self.workspace_shell.sessions.selecting.selection(&id);
+        let painted = self.workspace_shell.sessions.selecting.painted.clone();
+        let command_text = crate::ui::selection::SelectableText::new(
+            row_id,
+            0,
+            Part::new(row.title.clone()),
+            selection,
+            painted,
+        );
+
+        let mut card = div()
+            .debug_selector(move || format!("session-permission-card-{seq}"))
+            .flex()
+            .flex_col()
+            .w_full()
+            .px(unit(16.0))
+            .py(unit(14.0))
+            .rounded(unit(16.0))
+            .border_1()
+            .border_color(colors::PERMISSION_BORDER_PENDING.to_hsla())
+            .bg(colors::PERMISSION_BG.to_hsla())
+            .text_size(unit(13.0))
+            .line_height(gpui::relative(1.5))
+            .text_color(colors::TEXT_BODY.to_hsla())
+            .child(title_row)
+            .child(
+                div()
+                    .id(("session-permission-command-scroll", seq))
+                    .debug_selector(move || format!("session-permission-command-{seq}"))
+                    .mt(unit(8.0))
+                    .max_h(unit(max_cmd_h))
+                    .overflow_y_scroll()
+                    .track_scroll(&row.command_scroll)
+                    .px(unit(12.0))
+                    .py(unit(9.0))
+                    .rounded(unit(9.0))
+                    .bg(colors::BG_WINDOW.to_hsla())
+                    .font_family(self.fonts.mono.clone())
+                    .text_size(unit(12.0))
+                    .text_color(colors::TEXT.to_hsla())
+                    .child(command_text),
+            );
+
+        if session.policy_rules_unenforced {
+            card = card.child(
+                div()
+                    .debug_selector(move || format!("session-permission-policy-notice-{seq}"))
+                    .mt(unit(8.0))
+                    .text_size(unit(12.0))
+                    .text_color(colors::WARNING.to_hsla())
+                    .child("This Harness may skip some policy rules."),
+            );
+        }
+
+        if let Some(error) = error {
+            let error_text = error.clone();
+            card = card.child(
+                div()
+                    .debug_selector(move || format!("session-permission-error-{seq}"))
+                    .mt(unit(8.0))
+                    .text_size(unit(12.0))
+                    .text_color(colors::DANGER.to_hsla())
+                    .child(error_text),
+            );
+        }
+
+        card = card.child(Self::permission_card_actions(
+            &id,
+            seq,
+            row,
+            busy,
+            &cx.weak_entity(),
+        ));
+
+        Some(
+            div()
+                .debug_selector(|| "session-permission-dock".into())
+                .w_full()
+                .max_w(unit(660.0))
+                .px(unit(20.0))
+                .pb(unit(8.0))
+                .flex_shrink_0()
+                .relative()
+                .child(card)
+                .child(super::selecting::card_listener(
+                    session.id.clone(),
+                    cx.weak_entity(),
+                )),
+        )
+    }
+
+    fn permission_card_title_row(&self, seq: u64, count: usize, row: &Permission) -> Div {
+        let mut title_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(unit(8.0))
+            .child(
+                div()
+                    .debug_selector(move || format!("session-permission-title-line-{seq}"))
+                    .flex()
+                    .flex_1()
+                    .min_w(unit(0.0))
+                    .items_center()
+                    .gap(unit(8.0))
+                    .child(
+                        div()
+                            .debug_selector(move || {
+                                format!("session-permission-title-{seq}-Permission required")
+                            })
+                            .truncate()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child("Permission required"),
+                    )
+                    .when(count > 1, |el| {
+                        let counter = format!("1 of {count}");
+                        el.child(
+                            div()
+                                .debug_selector(|| "session-permission-counter".into())
+                                .flex_shrink_0()
+                                .font_family(self.fonts.mono.clone())
+                                .text_size(unit(11.0))
+                                .text_color(colors::TEXT_MUTED.to_hsla())
+                                .child(counter),
+                        )
+                    }),
+            );
+        if !row.policy_files.is_empty() {
+            let policy_label = row
+                .policy_files
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let policy_selector = format!("session-permission-policy-{seq}-{policy_label}");
+            title_row = title_row.child(
+                div()
+                    .debug_selector(move || format!("session-permission-policy-{seq}"))
+                    .flex_shrink_0()
+                    .text_size(unit(11.0))
+                    .text_color(colors::TEXT_MUTED.to_hsla())
+                    .font_family(self.fonts.mono.clone())
+                    .child(
+                        div()
+                            .debug_selector(move || policy_selector.clone())
+                            .child(policy_label),
+                    ),
+            );
+        }
+        title_row
+    }
+
+    fn permission_card_actions(
+        id: &str,
+        seq: u64,
+        row: &Permission,
+        busy: bool,
+        shell: &WeakEntity<Self>,
+    ) -> Div {
+        if busy {
+            return div()
+                .debug_selector(move || format!("session-permission-sending-{seq}"))
+                .pt(unit(12.0))
+                .text_size(unit(12.0))
+                .text_color(colors::TEXT_3.to_hsla())
+                .child("Sending decision…");
+        }
+        div()
+            .debug_selector(move || format!("session-permission-actions-{seq}"))
+            .pt(unit(12.0))
+            .flex_shrink_0()
+            .flex()
+            .gap(unit(8.0))
+            .children(PERMISSION_BUTTONS.into_iter().filter_map(|button| {
+                let params = permission_params(id, &row.request_id, &row.options, button)?;
+                let key_params = params.clone();
+                let click_shell = shell.clone();
+                let key_shell = shell.clone();
+                Some(
+                    div()
+                        .id((button.action, seq))
+                        .debug_selector(move || format!("session-{}-{seq}", button.action))
+                        .keyboard_control()
+                        .role(Role::Button)
+                        .cursor_pointer()
+                        .h(unit(30.0))
+                        .px(if button.decision == PermissionDecision::Allow {
+                            unit(14.0)
+                        } else {
+                            unit(12.0)
+                        })
+                        .flex()
+                        .items_center()
+                        .rounded(unit(layout::BUTTON_RADIUS))
+                        .when(button.decision == PermissionDecision::Allow, |el| {
+                            el.bg(colors::PRIMARY_BG.to_hsla())
+                                .text_color(colors::PRIMARY_FG.to_hsla())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
+                        })
+                        .when(button.decision == PermissionDecision::Deny, |el| {
+                            el.text_color(colors::TEXT_2.to_hsla())
+                                .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                        })
+                        .child(button.label)
+                        .on_click(move |event, _, cx| {
+                            if event.click_count() > 1 {
+                                return;
+                            }
+                            drop(click_shell.update(cx, |shell, cx| {
+                                shell.answer_permission(params.clone(), cx);
+                            }));
+                        })
+                        .on_key_down(move |event, _, cx| {
+                            if !matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            if event.is_held {
+                                return;
+                            }
+                            drop(key_shell.update(cx, |shell, cx| {
+                                shell.answer_permission(key_params.clone(), cx);
+                            }));
+                        }),
+                )
+            }))
+    }
+
+    /// Renders a resolved or expired permission as a uniform timeline work line.
+    pub(super) fn render_permission_work_line(
+        &self,
+        id: &str,
+        index: usize,
+        seq: u64,
+        row: &Permission,
+        shell: &WeakEntity<Self>,
+        render: &RowRender<'_>,
+    ) -> Div {
+        let label = permission_work_line(row);
+        let expandable = matches!(
+            row.status,
+            PermissionStatus::Answered(PermissionDecision::Allow)
+        ) && row.result.is_some();
+        let row_color = if label.danger {
+            colors::DANGER
+        } else {
+            colors::TEXT_3
+        };
+        let right_color = if label.danger {
+            colors::DANGER
+        } else {
+            colors::TEXT_MUTED
+        };
+        let marker = if expandable {
+            if row.result_expanded { "▾ " } else { "▸ " }
+        } else {
+            ""
+        };
+        let status_label = match row.status {
+            PermissionStatus::Answered(_) => "permission-answered",
+            PermissionStatus::Expired => "permission-expired",
+            PermissionStatus::Pending => "permission-pending",
+        };
+        let title_selector = label.text.clone();
+        let accessible = if label.right.is_empty() {
+            label.text.clone()
+        } else {
+            format!("{} · {}", label.text, label.right)
+        };
+        let click_id = id.to_owned();
+        let click_shell = shell.clone();
+        let line = marked(status_label, seq)
+            .keyboard_control()
+            .role(Role::Button)
+            .aria_label(accessible)
+            .when(expandable, |el| {
+                el.aria_expanded(row.result_expanded).cursor_pointer()
+            })
+            .h(unit(26.0))
+            .px(unit(4.0))
+            .rounded(unit(7.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(unit(10.0))
+            .text_size(unit(12.5))
+            .text_color(row_color.to_hsla())
+            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+            .when(expandable, |el| {
+                el.on_click(move |event, _, cx| {
+                    drop(click_shell.update(cx, |shell, cx| {
+                        if shell.click_selected_text(event) {
+                            return;
+                        }
+                        if let Some(timeline) =
+                            shell.workspace_shell.sessions.timelines.get_mut(&click_id)
+                        {
+                            timeline.toggle(index);
+                            shell.notify_messages(cx);
+                        }
+                    }));
+                })
+            })
+            .child(
+                div()
+                    .debug_selector(move || format!("session-permission-title-line-{seq}"))
+                    .flex_1()
+                    .min_w(unit(0.0))
+                    .truncate()
+                    .child(
+                        div()
+                            .debug_selector(move || {
+                                format!("session-permission-title-{seq}-{title_selector}")
+                            })
+                            .truncate()
+                            .child(render.text(
+                                0,
+                                Part {
+                                    text: format!("{marker}{}", label.text).into(),
+                                    skip: marker.len(),
+                                },
+                            )),
+                    ),
+            )
+            .when(!label.right.is_empty(), |el| {
+                let right_selector = label.right.clone();
+                el.child(
+                    div()
+                        .debug_selector(move || {
+                            format!("session-permission-right-{seq}-{right_selector}")
+                        })
+                        .flex_shrink_0()
+                        .font_family(self.fonts.mono.clone())
+                        .text_size(unit(11.5))
+                        .text_color(right_color.to_hsla())
+                        .child(label.right),
+                )
+            });
+
+        let mut container = div().flex().flex_col().gap(unit(4.0)).child(line);
+        if row.result_expanded
+            && let Some(result) = &row.result
+        {
+            container = container.child(
+                div()
+                    .id(("permission-result-scroll", seq))
+                    .debug_selector(move || format!("session-permission-result-{seq}"))
+                    .max_h(unit(WORK_BOX_MAX_HEIGHT))
+                    .overflow_y_scroll()
+                    .rounded(unit(10.0))
+                    .bg(colors::BG_WINDOW.to_hsla())
+                    .border_1()
+                    .border_color(colors::BORDER_CARD.to_hsla())
+                    .px(unit(14.0))
+                    .py(unit(9.0))
+                    .font_family(self.fonts.mono.clone())
+                    .text_size(unit(12.0))
+                    .line_height(unit(17.0))
+                    .text_color(if label.danger {
+                        colors::DANGER.to_hsla()
+                    } else {
+                        colors::TEXT_2.to_hsla()
+                    })
+                    .children((1..).zip(result.lines()).map(|(part, line)| {
+                        div().child(render.text(part, Part::new(line.to_owned())))
+                    })),
+            );
+        }
+        container
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::ScrollHandle;
+    use zaino_protocol::PermissionDecision;
+
+    use super::{command_max_height, permission_work_line};
+    use crate::ui::shell::workspaces::session::timeline::{
+        Permission, PermissionStatus, ResultKind,
+    };
+
+    fn permission(title: &str, status: PermissionStatus) -> Permission {
+        Permission {
+            request_id: "req-1".into(),
+            title: title.into(),
+            policy_files: Vec::new(),
+            options: Vec::new(),
+            status,
+            progress: None,
+            result: None,
+            result_kind: ResultKind::Success,
+            result_expanded: false,
+            command_scroll: ScrollHandle::new(),
+        }
+    }
+
+    #[test]
+    fn command_max_height_keeps_timeline_and_composer_usable() {
+        assert_eq!(command_max_height(800.0, 144.0), 260.0);
+        assert_eq!(command_max_height(700.0, 144.0), 210.0);
+        assert_eq!(command_max_height(700.0, 260.0), 94.0);
+        assert_eq!(command_max_height(700.0, 400.0), 64.0);
+    }
+
+    #[test]
+    fn work_lines_format_allowed_denied_expired_and_failed_permissions() {
+        let mut allowed = permission(
+            "cargo test",
+            PermissionStatus::Answered(PermissionDecision::Allow),
+        );
+        assert_eq!(permission_work_line(&allowed).text, "Allowed cargo test");
+        assert_eq!(permission_work_line(&allowed).right, "");
+        assert!(!permission_work_line(&allowed).danger);
+
+        allowed.result = Some("compiling\n1 passed".into());
+        let label = permission_work_line(&allowed);
+        assert_eq!(label.text, "Allowed cargo test");
+        assert_eq!(label.right, "1 passed");
+        assert!(!label.danger);
+
+        allowed.result = Some("{\"ok\":true}".into());
+        assert_eq!(permission_work_line(&allowed).right, "");
+
+        allowed.result = Some("exit 1".into());
+        allowed.result_kind = ResultKind::Failed;
+        let failed = permission_work_line(&allowed);
+        assert_eq!(failed.text, "Allowed cargo test");
+        assert_eq!(failed.right, "exit 1");
+        assert!(failed.danger);
+
+        let denied = permission(
+            "rm -rf /tmp/x",
+            PermissionStatus::Answered(PermissionDecision::Deny),
+        );
+        let label = permission_work_line(&denied);
+        assert_eq!(label.text, "Denied rm -rf /tmp/x");
+        assert_eq!(label.right, "skipped");
+        assert!(!label.danger);
+
+        let expired = permission("cargo check", PermissionStatus::Expired);
+        let label = permission_work_line(&expired);
+        assert_eq!(label.text, "Expired cargo check");
+        assert_eq!(label.right, "expired");
+        assert!(!label.danger);
+    }
+
+    #[test]
+    fn work_lines_escape_hidden_and_control_characters() {
+        let hostile = permission(
+            "echo \u{202e}hi\u{200b}",
+            PermissionStatus::Answered(PermissionDecision::Allow),
+        );
+        let label = permission_work_line(&hostile);
+        assert_eq!(label.text, "Allowed echo \\u{202e}hi\\u{200b}");
+    }
+}

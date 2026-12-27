@@ -9,7 +9,7 @@ use zaino_protocol::{
     SessionStateKind, permission_text,
 };
 
-use super::motion::{CollapseState, ColorTransition, RiseState};
+use super::motion::{CollapseState, RiseState};
 use super::tool_parsing::{clean_tool_output, is_test_command};
 use super::work_lines::{
     GroupBucket, WorkKind, WorkToolSummary, classify_tool, should_merge_buckets,
@@ -211,18 +211,38 @@ impl Content {
             Self::User(text) | Self::ChildResult(text) => vec![Part::new(text.clone())],
             Self::AgentBlock(block_row) => super::agent_markdown::block_parts(&block_row.block),
             Self::Permission(permission) => {
+                if matches!(permission.status, PermissionStatus::Pending) {
+                    return vec![Part::new(permission.title.clone())];
+                }
+                let label = super::permission_card::permission_work_line(permission);
+                let expandable = matches!(
+                    permission.status,
+                    PermissionStatus::Answered(PermissionDecision::Allow)
+                ) && permission.result.is_some();
+                let marker = if expandable {
+                    if permission.result_expanded {
+                        "▾ "
+                    } else {
+                        "▸ "
+                    }
+                } else {
+                    ""
+                };
                 let result = permission
                     .result
                     .as_ref()
                     .filter(|_| permission.result_expanded);
-                std::iter::once(Part::new(permission.title.clone()))
-                    .chain(
-                        result
-                            .into_iter()
-                            .flat_map(|text| text.lines())
-                            .map(|line| Part::new(line.to_owned())),
-                    )
-                    .collect()
+                std::iter::once(Part {
+                    text: format!("{marker}{}", label.text).into(),
+                    skip: marker.len(),
+                })
+                .chain(
+                    result
+                        .into_iter()
+                        .flat_map(|text| text.lines())
+                        .map(|line| Part::new(line.to_owned())),
+                )
+                .collect()
             }
             Self::WorkGroup(group) => group.parts(opened_work),
         }
@@ -239,8 +259,7 @@ pub(super) struct Permission {
     pub(super) result: Option<SharedString>,
     pub(super) result_kind: ResultKind,
     pub(super) result_expanded: bool,
-    pub(super) buttons_anim: RefCell<CollapseState>,
-    pub(super) border_anim: RefCell<Option<ColorTransition>>,
+    pub(super) command_scroll: ScrollHandle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -438,8 +457,45 @@ impl Timeline {
         (self.seq, pending, self.rows.len())
     }
 
+    #[cfg(test)]
+    pub(in crate::ui::shell) fn permission_line(&self, seq: u64) -> Option<(String, String, bool)> {
+        self.rows.iter().find(|row| row.seq == seq).and_then(|row| {
+            let Content::Permission(permission) = &row.content else {
+                return None;
+            };
+            let label = super::permission_card::permission_work_line(permission);
+            Some((label.text, label.right, label.danger))
+        })
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui::shell) fn scroll_to_top(&self) {
+        self.list.scroll_to(gpui::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        });
+    }
+
     pub(super) fn pending_permissions(&self) -> impl Iterator<Item = &Row> {
-        self.permissions.values().map(|&index| &self.rows[index])
+        let mut indices: Vec<usize> = self.permissions.values().copied().collect();
+        indices.sort_unstable();
+        indices.into_iter().map(|index| &self.rows[index])
+    }
+
+    pub(super) fn pending_permission_queue(&self) -> (usize, Option<(u64, u64, &Permission)>) {
+        let count = self.permissions.len();
+        let oldest = self.permissions.values().copied().min().and_then(|index| {
+            let row = self.rows.get(index)?;
+            match &row.content {
+                Content::Permission(permission)
+                    if matches!(permission.status, PermissionStatus::Pending) =>
+                {
+                    Some((row.id, row.seq, permission))
+                }
+                _ => None,
+            }
+        });
+        (count, oldest)
     }
 
     pub(super) fn ingest(&mut self, envelope: PreparedEvent) -> Option<WaveMoment> {
@@ -579,8 +635,7 @@ impl Timeline {
                         result: None,
                         result_kind: ResultKind::Success,
                         result_expanded: false,
-                        buttons_anim: RefCell::new(CollapseState::default()),
-                        border_anim: RefCell::new(None),
+                        command_scroll: ScrollHandle::new(),
                     }),
                     false,
                 );

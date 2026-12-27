@@ -2,9 +2,11 @@
 
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use gpui::Rgba;
 
 use crate::motion::Tween;
+#[cfg(test)]
 use crate::theme::ColorToken;
 
 /// New message rise (`DESIGN.md` §5.2).
@@ -12,8 +14,10 @@ pub(super) const MESSAGE_RISE_DURATION: Duration = Duration::from_millis(180);
 /// Tool output open and close (`DESIGN.md` §5.2).
 pub(super) const TOOL_OUTPUT_DURATION: Duration = Duration::from_millis(180);
 /// Permission button row collapse (`DESIGN.md` §5.2).
+#[cfg(test)]
 pub(super) const PERMISSION_BUTTONS_DURATION: Duration = Duration::from_millis(200);
 /// Permission card border colour change (`DESIGN.md` §5.2).
+#[cfg(test)]
 pub(super) const PERMISSION_BORDER_DURATION: Duration = Duration::from_millis(200);
 
 fn advance(
@@ -76,6 +80,7 @@ impl CollapseState {
 }
 
 /// Interruptible colour transition between two theme tokens.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct ColorTransition {
     from: Rgba,
@@ -83,6 +88,7 @@ pub(super) struct ColorTransition {
     tween: Tween,
 }
 
+#[cfg(test)]
 impl ColorTransition {
     /// A transition settled on `token`.
     pub(super) fn settled(token: ColorToken, duration: Duration) -> Self {

@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::time::Instant;
 
 use gpui::{
@@ -19,11 +18,6 @@ use crate::ui::components::{Button, button as shared_button, context_chip, icon}
 use crate::ui::{KeyboardControl as _, progress_pill, text_input::session_composer_field};
 
 mod dock;
-
-const ZAINO_COMMANDS: &[(&str, &str)] = &[
-    ("clear", "Clear the composer draft"),
-    ("help", "Show available commands"),
-];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CommandCompletion {
@@ -444,7 +438,7 @@ impl ZainoShell {
                 &[]
             };
             let harness_label = harness_display_name(&session.harness);
-            let suggestions = merge_commands(query, harness_commands, harness_label)
+            let suggestions = matching_commands(query, harness_commands, harness_label)
                 .into_iter()
                 .map(CompletionItem::Command)
                 .collect();
@@ -801,38 +795,19 @@ fn turn_active(state: SessionStateKind) -> bool {
     )
 }
 
-fn merge_commands(
+fn matching_commands(
     query: &str,
     harness_commands: &[HarnessCommand],
     harness_label: &str,
 ) -> Vec<CommandCompletion> {
     let filter = query.to_lowercase();
-    let harness_names: HashSet<&str> = harness_commands
+    harness_commands
         .iter()
-        .map(|cmd| cmd.name.as_str())
-        .collect();
-    let mut merged: Vec<CommandCompletion> = harness_commands
-        .iter()
+        .filter(|cmd| cmd.name.to_lowercase().contains(&filter))
         .map(|cmd| CommandCompletion {
             name: cmd.name.clone(),
             source: harness_label.to_owned(),
             description: cmd.description.clone(),
         })
-        .collect();
-    for &(name, description) in ZAINO_COMMANDS {
-        let resolved = if harness_names.contains(name) {
-            format!("zaino:{name}")
-        } else {
-            name.to_owned()
-        };
-        merged.push(CommandCompletion {
-            name: resolved,
-            source: "Zaino".to_owned(),
-            description: Some(description.to_owned()),
-        });
-    }
-    if !filter.is_empty() {
-        merged.retain(|cmd| cmd.name.to_lowercase().contains(&filter));
-    }
-    merged
+        .collect()
 }

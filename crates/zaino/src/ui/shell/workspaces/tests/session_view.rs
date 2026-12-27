@@ -5178,7 +5178,8 @@ async fn composer_replaces_harness_commands_on_update_and_clears_on_session_chan
     fixture.click(format!("session-{}", second.id).leak());
     fixture.click("session-composer");
     fixture.view.simulate_input("/");
-    fixture.wait("completion-/clear");
+    fixture.view.run_until_parked_with_frame();
+    assert!(fixture.view.drawn_bounds("completion-/clear").is_none());
     assert!(fixture.view.drawn_bounds("completion-/plan").is_none());
 }
 
@@ -5186,6 +5187,15 @@ async fn composer_replaces_harness_commands_on_update_and_clears_on_session_chan
 async fn composer_dismisses_completions_without_losing_input(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
+    fixture.emit(
+        1,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{"name": "clear", "description": "Harness clear"}]
+            }),
+        },
+    );
     fixture.click("session-composer");
     fixture.view.simulate_input("/");
     fixture.wait("completion-/clear");
@@ -5204,9 +5214,7 @@ async fn composer_dismisses_completions_without_losing_input(app: &mut TestAppCo
 
 #[gpui::test]
 #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
-async fn composer_prefixes_zaino_commands_on_collision_and_shows_source_labels(
-    app: &mut TestAppContext,
-) {
+async fn composer_lists_only_harness_commands_and_shows_source_labels(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
     fixture.emit(
@@ -5225,19 +5233,18 @@ async fn composer_prefixes_zaino_commands_on_collision_and_shows_source_labels(
     fixture.view.simulate_input("/cl");
     fixture.wait("completion-/clear");
     fixture.wait(format!("completion-source-/clear-{}", PRIMARY.display_name()).leak());
-    fixture.wait("completion-/zaino:clear");
-    fixture.wait("completion-source-/zaino:clear-Zaino");
-    assert!(fixture.view.drawn_bounds("completion-/compact").is_none());
-    assert!(fixture.view.drawn_bounds("completion-/help").is_none());
-
-    fixture.click("completion-/zaino:clear");
-    fixture.view.run_until_parked_with_frame();
     assert!(
         fixture
             .view
             .drawn_bounds("completion-/zaino:clear")
             .is_none()
     );
+    assert!(fixture.view.drawn_bounds("completion-/compact").is_none());
+    assert!(fixture.view.drawn_bounds("completion-/help").is_none());
+
+    fixture.click("completion-/clear");
+    fixture.view.run_until_parked_with_frame();
+    assert!(fixture.view.drawn_bounds("completion-/clear").is_none());
     fixture.click("session-send");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -5254,7 +5261,7 @@ async fn composer_prefixes_zaino_commands_on_collision_and_shows_source_labels(
             assert!(matches!(
                 &first.event,
                 SessionEventKind::PromptSubmitted { text, prompt_id }
-                    if text == "/zaino:clear" && prompt_id.is_some()
+                    if text == "/clear" && prompt_id.is_some()
             ));
             break;
         }
@@ -5285,7 +5292,8 @@ async fn composer_closes_the_completion_menu_when_disconnected(app: &mut TestApp
     fixture.click("session-composer");
     fixture.view.simulate_input("/");
     fixture.wait("completion-/compact");
-    fixture.wait("completion-/zaino:clear");
+    fixture.wait("completion-/clear");
+    assert!(fixture.view.drawn_bounds("completion-/help").is_none());
 
     fixture
         .client
@@ -5317,12 +5325,7 @@ async fn composer_closes_the_completion_menu_when_disconnected(app: &mut TestApp
     fixture.view.simulate_keystrokes("backspace");
     fixture.view.simulate_input("/");
     fixture.view.run_until_parked_with_frame();
-    for selector in [
-        "completion-/clear",
-        "completion-source-/clear-Zaino",
-        "completion-/compact",
-        "completion-/zaino:clear",
-    ] {
+    for selector in ["completion-/clear", "completion-/compact"] {
         assert!(
             fixture.view.drawn_bounds(selector).is_none(),
             "{selector} is visible offline"
@@ -6915,6 +6918,16 @@ async fn pixel_wave_does_not_take_clicks_keys_or_focus(app: &mut TestAppContext)
     );
     let composer = fixture.wait("session-composer");
     assert!(wave.contains(&composer.center()));
+    fixture.emit(
+        3,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{"name": "clear", "description": "Harness clear"}]
+            }),
+        },
+    );
+    fixture.view.run_until_parked_with_frame();
 
     fixture.view.simulate_input("/");
     fixture.wait("completion-/clear");

@@ -17,6 +17,7 @@ use crate::assets::FontFamilies;
 use crate::model::agent_config::markdown::{FileRef, InlineSpan, is_allowed_web_url};
 use crate::theme::{colors, unit};
 use crate::ui::selection::{Part, SelectableText};
+use zaino_protocol::escape_terminal_text;
 
 const INLINE_CODE_SCALE: f32 = 0.92;
 
@@ -178,7 +179,7 @@ pub(super) fn render_inline(
             token = token.cursor_pointer().child(
                 InteractiveText::new(SharedString::from(format!("{id}-t{index}")), styled)
                     .tooltip(move |_, _, cx| {
-                        let text = tip_url.clone();
+                        let text = escape_terminal_text(&tip_url);
                         Some(cx.new(|_| LinkTooltip::Static(text)).into())
                     })
                     .on_click(std::iter::once(0..len).collect(), move |_, _, app| {
@@ -196,7 +197,7 @@ pub(super) fn render_inline(
             token = token.cursor_pointer().child(
                 InteractiveText::new(SharedString::from(format!("{id}-t{index}")), styled)
                     .tooltip(move |_, _, cx| {
-                        let text = label.clone();
+                        let text = escape_terminal_text(&label);
                         Some(cx.new(|_| LinkTooltip::Static(text)).into())
                     })
                     .on_click(std::iter::once(0..len).collect(), move |_, window, app| {
@@ -220,13 +221,14 @@ enum InlineLink {
 
 impl InlineLink {
     fn label(&self) -> String {
-        match self {
+        let text = match self {
             Self::Web(url) => url.clone(),
             Self::File(file_ref) => match file_ref.line {
                 Some(line) => format!("{}:{line}", file_ref.path),
                 None => file_ref.path.clone(),
             },
-        }
+        };
+        escape_terminal_text(&text)
     }
 }
 
@@ -503,7 +505,7 @@ impl gpui::Render for LinkTooltip {
 
 #[cfg(test)]
 mod tests {
-    use super::{InlineSpan, inline_piece_size, inline_pieces};
+    use super::{InlineLink, InlineSpan, inline_piece_size, inline_pieces};
 
     fn span(text: &str, code: bool) -> InlineSpan {
         InlineSpan {
@@ -533,5 +535,16 @@ mod tests {
         assert_eq!(texts, ["Use ", "cargo test", " ", "now"]);
         assert!(pieces[1].code);
         assert!(!pieces[0].code);
+    }
+
+    #[test]
+    fn link_labels_escape_hidden_characters() {
+        let web = InlineLink::Web("https://example.com/\u{202e}evil\u{200b}x".into());
+        assert_eq!(web.label(), "https://example.com/\\u{202e}evil\\u{200b}x");
+        let file = InlineLink::File(crate::model::agent_config::markdown::FileRef {
+            path: "src/\u{202e}file.rs".into(),
+            line: Some(7),
+        });
+        assert_eq!(file.label(), "src/\\u{202e}file.rs:7");
     }
 }

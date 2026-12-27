@@ -85,6 +85,40 @@ pub(crate) struct MarkdownActions {
     pub(crate) can_open_link: Option<CanOpenLinkCallback>,
 }
 
+/// Returns the selectable plain-text [`Part`]s for a [`MarkdownBlock`], in visual order.
+pub(crate) fn block_parts(block: &MarkdownBlock) -> Vec<Part> {
+    match block {
+        MarkdownBlock::Heading { spans, .. }
+        | MarkdownBlock::Paragraph(spans)
+        | MarkdownBlock::ListItem { spans, .. } => {
+            let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![Part::new(text)]
+            }
+        }
+        MarkdownBlock::CodeBlock { code, .. } => vec![Part::new(code.clone())],
+        MarkdownBlock::Table { headers, rows } => {
+            let mut parts =
+                Vec::with_capacity(headers.len() + rows.iter().map(Vec::len).sum::<usize>());
+            for cell in headers {
+                let text: String = cell.iter().map(|s| s.text.as_str()).collect();
+                parts.push(Part::new(text));
+            }
+            for row in rows {
+                for cell in row {
+                    let text: String = cell.iter().map(|s| s.text.as_str()).collect();
+                    parts.push(Part::new(text));
+                }
+            }
+            parts
+        }
+        MarkdownBlock::BlockQuote(blocks) => blocks.iter().flat_map(block_parts).collect(),
+        MarkdownBlock::Rule => Vec::new(),
+    }
+}
+
 /// Top spacing before a Markdown block in logical pixels.
 pub(crate) fn markdown_block_top(block: &MarkdownBlock, previous_is_list: bool) -> f32 {
     match block {
@@ -142,8 +176,9 @@ pub(crate) fn render_markdown_block(
     let selector = format!("md-block-{id_prefix}-{index}");
     let top = markdown_block_top(block, previous_is_list);
     render_block_inner(
-        block, id_prefix, index, top, selector, fonts, style, selection, actions,
+        block, id_prefix, index, top, selector, fonts, style, selection, 0, actions,
     )
+    .0
 }
 
 /// Renders one [`MarkdownBlock`] with caller-provided leading top spacing (standalone timeline rows).
@@ -163,8 +198,9 @@ pub(crate) fn render_standalone_block(
 ) -> AnyElement {
     let selector = format!("md-block-{id_prefix}-{index}");
     render_block_inner(
-        block, id_prefix, index, top, selector, fonts, style, selection, actions,
+        block, id_prefix, index, top, selector, fonts, style, selection, 0, actions,
     )
+    .0
 }
 
 #[expect(
@@ -180,8 +216,9 @@ fn render_block_inner(
     fonts: &FontFamilies,
     style: MarkdownStyle,
     selection: Option<&MarkdownSelection>,
+    part_offset: usize,
     actions: &MarkdownActions,
-) -> AnyElement {
+) -> (AnyElement, usize) {
     match block {
         MarkdownBlock::Heading { level, spans } => {
             let size = match level {
@@ -189,121 +226,193 @@ fn render_block_inner(
                 2 => style.h2_size,
                 _ => style.h3_size,
             };
+            let has_text = spans.iter().any(|s| !s.text.is_empty());
+            let next_part = part_offset + usize::from(has_text);
             let el = div().debug_selector(move || selector).when_top(top);
-            el.child(render_inline(
-                &format!("md-{id_prefix}-h{index}"),
-                spans,
-                fonts,
-                size,
-                FontWeight::SEMIBOLD,
-                colors::TEXT.to_hsla(),
-                style.line_height,
-                selection,
-                0,
-                actions,
-            ))
-            .into_any_element()
+            (
+                el.child(render_inline(
+                    &format!("md-{id_prefix}-h{index}"),
+                    spans,
+                    fonts,
+                    size,
+                    FontWeight::SEMIBOLD,
+                    colors::TEXT.to_hsla(),
+                    style.line_height,
+                    selection,
+                    part_offset,
+                    actions,
+                ))
+                .into_any_element(),
+                next_part,
+            )
         }
-        MarkdownBlock::Paragraph(spans) => div()
-            .debug_selector(move || selector)
-            .when_top(top)
-            .child(render_inline(
-                &format!("md-{id_prefix}-p{index}"),
-                spans,
-                fonts,
-                13.0,
-                FontWeight::NORMAL,
-                style.text_color.to_hsla(),
-                style.line_height,
-                selection,
-                0,
-                actions,
-            ))
-            .into_any_element(),
+        MarkdownBlock::Paragraph(spans) => {
+            let has_text = spans.iter().any(|s| !s.text.is_empty());
+            let next_part = part_offset + usize::from(has_text);
+            (
+                div()
+                    .debug_selector(move || selector)
+                    .when_top(top)
+                    .child(render_inline(
+                        &format!("md-{id_prefix}-p{index}"),
+                        spans,
+                        fonts,
+                        13.0,
+                        FontWeight::NORMAL,
+                        style.text_color.to_hsla(),
+                        style.line_height,
+                        selection,
+                        part_offset,
+                        actions,
+                    ))
+                    .into_any_element(),
+                next_part,
+            )
+        }
         MarkdownBlock::ListItem { marker, spans } => {
             let marker_text = match marker {
                 ListMarker::Bullet => "•".to_owned(),
                 ListMarker::Ordered(number) => format!("{number}."),
             };
-            div()
-                .debug_selector(move || selector)
-                .relative()
-                .when_top(top)
-                .pl(unit(20.0))
-                .child(
-                    div()
-                        .absolute()
-                        .left(unit(3.0))
-                        .top(unit(0.0))
-                        .text_size(unit(13.0))
-                        .line_height(relative(style.line_height))
-                        .text_color(colors::TEXT_MUTED.to_hsla())
-                        .child(marker_text),
-                )
-                .child(render_inline(
-                    &format!("md-{id_prefix}-li{index}"),
-                    spans,
-                    fonts,
-                    13.0,
-                    FontWeight::NORMAL,
-                    style.text_color.to_hsla(),
-                    style.line_height,
-                    selection,
-                    0,
-                    actions,
-                ))
-                .into_any_element()
+            let has_text = spans.iter().any(|s| !s.text.is_empty());
+            let next_part = part_offset + usize::from(has_text);
+            (
+                div()
+                    .debug_selector(move || selector)
+                    .relative()
+                    .when_top(top)
+                    .pl(unit(20.0))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(unit(3.0))
+                            .top(unit(0.0))
+                            .text_size(unit(13.0))
+                            .line_height(relative(style.line_height))
+                            .text_color(colors::TEXT_MUTED.to_hsla())
+                            .child(marker_text),
+                    )
+                    .child(render_inline(
+                        &format!("md-{id_prefix}-li{index}"),
+                        spans,
+                        fonts,
+                        13.0,
+                        FontWeight::NORMAL,
+                        style.text_color.to_hsla(),
+                        style.line_height,
+                        selection,
+                        part_offset,
+                        actions,
+                    ))
+                    .into_any_element(),
+                next_part,
+            )
         }
-        MarkdownBlock::CodeBlock { language, code } => render_code_block(
+        MarkdownBlock::CodeBlock { language, code } => (
+            render_code_block(
+                id_prefix,
+                index,
+                top,
+                selector,
+                language.as_deref(),
+                code,
+                fonts,
+                style,
+                selection,
+                part_offset,
+                actions,
+            ),
+            part_offset + 1,
+        ),
+        MarkdownBlock::Table { headers, rows } => render_table(
             id_prefix,
             index,
             top,
             selector,
-            language.as_deref(),
-            code,
+            headers,
+            rows,
             fonts,
             style,
             selection,
+            part_offset,
             actions,
         ),
-        MarkdownBlock::Table { headers, rows } => render_table(
-            id_prefix, index, top, selector, headers, rows, fonts, style, selection, actions,
+        MarkdownBlock::BlockQuote(inner) => render_blockquote(
+            inner,
+            id_prefix,
+            index,
+            top,
+            selector,
+            fonts,
+            style,
+            selection,
+            part_offset,
+            actions,
         ),
-        MarkdownBlock::BlockQuote(inner) => {
-            let mut quote = div()
+        MarkdownBlock::Rule => (
+            div()
                 .debug_selector(move || selector)
                 .when_top(top)
-                .border_l(unit(2.0))
-                .border_color(colors::BORDER_CARD.to_hsla())
-                .pl(unit(12.0))
-                .flex()
-                .flex_col()
-                .text_color(colors::TEXT_3.to_hsla());
-            let quote_style = MarkdownStyle {
-                text_color: colors::TEXT_3,
-                ..style
-            };
-            for (inner_idx, inner_block) in inner.iter().enumerate() {
-                quote = quote.child(render_markdown_block(
-                    inner_block,
-                    &format!("{id_prefix}-q{index}"),
-                    inner_idx,
-                    false,
-                    fonts,
-                    quote_style,
-                    selection,
-                    actions,
-                ));
-            }
-            quote.into_any_element()
-        }
-        MarkdownBlock::Rule => div()
-            .debug_selector(move || selector)
-            .when_top(top)
-            .h(gpui::px(1.0))
-            .bg(colors::BORDER_FAINT.to_hsla())
-            .into_any_element(),
+                .h(gpui::px(1.0))
+                .bg(colors::BORDER_FAINT.to_hsla())
+                .into_any_element(),
+            part_offset,
+        ),
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "blockquote renderer forwards block identity, style, selection offset, and callbacks"
+)]
+fn render_blockquote(
+    inner: &[MarkdownBlock],
+    id_prefix: &str,
+    index: usize,
+    top: f32,
+    selector: String,
+    fonts: &FontFamilies,
+    style: MarkdownStyle,
+    selection: Option<&MarkdownSelection>,
+    part_offset: usize,
+    actions: &MarkdownActions,
+) -> (AnyElement, usize) {
+    let mut quote = div()
+        .debug_selector(move || selector)
+        .when_top(top)
+        .border_l(unit(2.0))
+        .border_color(colors::BORDER_CARD.to_hsla())
+        .pl(unit(12.0))
+        .flex()
+        .flex_col()
+        .text_color(colors::TEXT_3.to_hsla());
+    let quote_style = MarkdownStyle {
+        text_color: colors::TEXT_3,
+        ..style
+    };
+    let mut next_part = part_offset;
+    let mut previous_is_list = false;
+    for (inner_idx, inner_block) in inner.iter().enumerate() {
+        let inner_prefix = format!("{id_prefix}-q{index}");
+        let inner_selector = format!("md-block-{inner_prefix}-{inner_idx}");
+        let inner_top = markdown_block_top(inner_block, previous_is_list);
+        let (el, updated_part) = render_block_inner(
+            inner_block,
+            &inner_prefix,
+            inner_idx,
+            inner_top,
+            inner_selector,
+            fonts,
+            quote_style,
+            selection,
+            next_part,
+            actions,
+        );
+        quote = quote.child(el);
+        next_part = updated_part;
+        previous_is_list = matches!(inner_block, MarkdownBlock::ListItem { .. });
+    }
+    (quote.into_any_element(), next_part)
 }
 
 #[expect(
@@ -320,6 +429,7 @@ fn render_code_block(
     fonts: &FontFamilies,
     style: MarkdownStyle,
     selection: Option<&MarkdownSelection>,
+    part_offset: usize,
     actions: &MarkdownActions,
 ) -> AnyElement {
     let mut card = div()
@@ -379,7 +489,7 @@ fn render_code_block(
     let body: AnyElement = if let Some(sel) = selection {
         SelectableText::new(
             sel.row,
-            0,
+            part_offset,
             Part::new(code.to_owned()),
             sel.selection,
             sel.painted.clone(),
@@ -425,10 +535,10 @@ fn render_table(
     fonts: &FontFamilies,
     style: MarkdownStyle,
     selection: Option<&MarkdownSelection>,
+    mut part_idx: usize,
     actions: &MarkdownActions,
-) -> AnyElement {
+) -> (AnyElement, usize) {
     let mut table = div().flex().flex_col().flex_shrink_0().min_w_full();
-    let mut part_idx = 0_usize;
 
     if !headers.is_empty() {
         let mut header_row = div()
@@ -495,22 +605,25 @@ fn render_table(
         table = table.child(body_row);
     }
 
-    div()
-        .debug_selector(move || selector)
-        .when_top(top)
-        .w_full()
-        .min_w(unit(0.0))
-        .child(crate::ui::scrollbar::scrolled(
-            format!("md-table-{id_prefix}-{index}"),
-            div()
-                .id(SharedString::from(format!("md-table-{id_prefix}-{index}")))
-                .w_full()
-                .min_w(unit(0.0))
-                .flex()
-                .overflow_x_scroll()
-                .child(table),
-        ))
-        .into_any_element()
+    (
+        div()
+            .debug_selector(move || selector)
+            .when_top(top)
+            .w_full()
+            .min_w(unit(0.0))
+            .child(crate::ui::scrollbar::scrolled(
+                format!("md-table-{id_prefix}-{index}"),
+                div()
+                    .id(SharedString::from(format!("md-table-{id_prefix}-{index}")))
+                    .w_full()
+                    .min_w(unit(0.0))
+                    .flex()
+                    .overflow_x_scroll()
+                    .child(table),
+            ))
+            .into_any_element(),
+        part_idx,
+    )
 }
 
 trait MarginTopExt: Sized {

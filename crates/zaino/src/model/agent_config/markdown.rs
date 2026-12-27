@@ -9,6 +9,11 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 use super::markdown_links::linkify_block_file_refs;
 pub use super::markdown_links::{is_allowed_web_url, parse_file_ref};
 
+/// Maximum number of columns accepted in a rendered Markdown table.
+pub const MAX_TABLE_COLUMNS: usize = 64;
+/// Maximum total cells (header + body) accepted in a rendered Markdown table.
+pub const MAX_TABLE_CELLS: usize = 2_000;
+
 /// Inline style run inside a block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineSpan {
@@ -184,11 +189,24 @@ pub fn parse_plain_text(text: &str) -> MarkdownDoc {
 
 #[derive(Debug)]
 struct OpenTable {
+    start: usize,
+    cell_count: usize,
+    overflowed: bool,
     headers: Vec<Vec<InlineSpan>>,
     rows: Vec<Vec<Vec<InlineSpan>>>,
     current_row: Vec<Vec<InlineSpan>>,
     current_cell: Option<Vec<InlineSpan>>,
     in_head: bool,
+}
+
+impl OpenTable {
+    fn overflow(&mut self) {
+        self.overflowed = true;
+        self.headers.clear();
+        self.rows.clear();
+        self.current_row.clear();
+        self.current_cell = None;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,10 +234,10 @@ pub fn parse_message_markdown(markdown: &str) -> MarkdownDoc {
 #[must_use]
 pub fn parse_markdown_with_options(markdown: &str, message_mode: bool) -> MarkdownDoc {
     let mut state = ParserState::new(message_mode);
-    for event in Parser::new_ext(markdown, Options::ENABLE_TABLES) {
-        state.handle_event(event);
+    for (event, range) in Parser::new_ext(markdown, Options::ENABLE_TABLES).into_offset_iter() {
+        state.handle_event(event, range, markdown);
     }
-    state.finish()
+    state.finish(markdown)
 }
 
 struct ParserState {
@@ -273,44 +291,64 @@ impl ParserState {
         );
     }
 
-    fn handle_event(&mut self, event: Event<'_>) {
+    fn table_overflowed(&self) -> bool {
+        self.table.as_ref().is_some_and(|tbl| tbl.overflowed)
+    }
+
+    fn handle_event(&mut self, event: Event<'_>, range: std::ops::Range<usize>, source: &str) {
         match event {
-            Event::Start(tag) => self.handle_start(tag),
-            Event::End(tag) => self.handle_end(tag),
+            Event::Start(tag) => self.handle_start(tag, &range),
+            Event::End(tag) => self.handle_end(tag, &range, source),
             Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
-                self.handle_text(text.into_string());
+                if !self.table_overflowed() {
+                    self.handle_text(text.into_string());
+                }
             }
-            Event::Code(text) => self.handle_code(text.into_string()),
-            Event::SoftBreak => self.handle_soft_break(),
-            Event::HardBreak => append_text(
-                &mut self.open,
-                &mut self.code,
-                "\n".to_owned(),
-                self.strong > 0,
-                self.emphasis > 0,
-                self.link.clone(),
-            ),
+            Event::Code(text) => {
+                if !self.table_overflowed() {
+                    self.handle_code(text.into_string());
+                }
+            }
+            Event::SoftBreak => {
+                if !self.table_overflowed() {
+                    self.handle_soft_break();
+                }
+            }
+            Event::HardBreak => {
+                if !self.table_overflowed() {
+                    append_text(
+                        &mut self.open,
+                        &mut self.code,
+                        "\n".to_owned(),
+                        self.strong > 0,
+                        self.emphasis > 0,
+                        self.link.clone(),
+                    );
+                }
+            }
             Event::Rule => {
                 self.flush();
                 self.push_block(MarkdownBlock::Rule);
             }
-            Event::TaskListMarker(checked) => append_text(
-                &mut self.open,
-                &mut self.code,
-                if checked {
-                    "[x] ".to_owned()
-                } else {
-                    "[ ] ".to_owned()
-                },
-                self.strong > 0,
-                self.emphasis > 0,
-                self.link.clone(),
-            ),
+            Event::TaskListMarker(checked) if !self.table_overflowed() => {
+                append_text(
+                    &mut self.open,
+                    &mut self.code,
+                    if checked {
+                        "[x] ".to_owned()
+                    } else {
+                        "[ ] ".to_owned()
+                    },
+                    self.strong > 0,
+                    self.emphasis > 0,
+                    self.link.clone(),
+                );
+            }
             _ => {}
         }
     }
 
-    fn handle_start(&mut self, tag: Tag<'_>) {
+    fn handle_start(&mut self, tag: Tag<'_>, range: &std::ops::Range<usize>) {
         match tag {
             Tag::Heading { level, .. } => {
                 self.flush();
@@ -329,30 +367,48 @@ impl ParserState {
                 self.flush();
                 self.quote_depth = self.quote_depth.saturating_add(1);
             }
-            Tag::Table(_) => {
+            Tag::Table(alignments) => {
                 self.flush();
-                self.table = Some(OpenTable {
+                let mut table = OpenTable {
+                    start: range.start,
+                    cell_count: 0,
+                    overflowed: false,
                     headers: Vec::new(),
                     rows: Vec::new(),
                     current_row: Vec::new(),
                     current_cell: None,
                     in_head: false,
-                });
+                };
+                if alignments.len() > MAX_TABLE_COLUMNS {
+                    table.overflow();
+                }
+                self.table = Some(table);
             }
             Tag::TableHead => {
-                if let Some(tbl) = self.table.as_mut() {
+                if let Some(tbl) = self.table.as_mut()
+                    && !tbl.overflowed
+                {
                     tbl.in_head = true;
                     tbl.current_row.clear();
                 }
             }
             Tag::TableRow => {
-                if let Some(tbl) = self.table.as_mut() {
+                if let Some(tbl) = self.table.as_mut()
+                    && !tbl.overflowed
+                {
                     tbl.current_row.clear();
                 }
             }
             Tag::TableCell => {
-                if let Some(tbl) = self.table.as_mut() {
-                    tbl.current_cell = Some(Vec::new());
+                if let Some(tbl) = self.table.as_mut()
+                    && !tbl.overflowed
+                {
+                    tbl.cell_count = tbl.cell_count.saturating_add(1);
+                    if tbl.cell_count > MAX_TABLE_CELLS {
+                        tbl.overflow();
+                    } else {
+                        tbl.current_cell = Some(Vec::new());
+                    }
                 }
             }
             Tag::List(start) => self.lists.push(ListState { next: start }),
@@ -402,7 +458,7 @@ impl ParserState {
         }
     }
 
-    fn handle_end(&mut self, tag: TagEnd) {
+    fn handle_end(&mut self, tag: TagEnd, range: &std::ops::Range<usize>, source: &str) {
         match tag {
             TagEnd::Heading(_)
             | TagEnd::Paragraph
@@ -422,19 +478,24 @@ impl ParserState {
             }
             TagEnd::TableCell => {
                 if let Some(tbl) = self.table.as_mut()
+                    && !tbl.overflowed
                     && let Some(cell) = tbl.current_cell.take()
                 {
                     tbl.current_row.push(cell);
                 }
             }
             TagEnd::TableHead => {
-                if let Some(tbl) = self.table.as_mut() {
+                if let Some(tbl) = self.table.as_mut()
+                    && !tbl.overflowed
+                {
                     tbl.headers = std::mem::take(&mut tbl.current_row);
                     tbl.in_head = false;
                 }
             }
             TagEnd::TableRow => {
-                if let Some(tbl) = self.table.as_mut() {
+                if let Some(tbl) = self.table.as_mut()
+                    && !tbl.overflowed
+                {
                     let row = std::mem::take(&mut tbl.current_row);
                     if !tbl.in_head {
                         tbl.rows.push(row);
@@ -443,10 +504,20 @@ impl ParserState {
             }
             TagEnd::Table => {
                 if let Some(tbl) = self.table.take() {
-                    self.push_block(MarkdownBlock::Table {
-                        headers: tbl.headers,
-                        rows: tbl.rows,
-                    });
+                    if tbl.overflowed {
+                        let code = source[tbl.start..range.end]
+                            .trim_end_matches('\n')
+                            .to_owned();
+                        self.push_block(MarkdownBlock::CodeBlock {
+                            language: None,
+                            code,
+                        });
+                    } else {
+                        self.push_block(MarkdownBlock::Table {
+                            headers: tbl.headers,
+                            rows: tbl.rows,
+                        });
+                    }
                 }
             }
             TagEnd::List(_) => self.lists.truncate(self.lists.len().saturating_sub(1)),
@@ -546,8 +617,17 @@ impl ParserState {
         }
     }
 
-    fn finish(mut self) -> MarkdownDoc {
+    fn finish(mut self, source: &str) -> MarkdownDoc {
         self.flush();
+        if let Some(tbl) = self.table.take()
+            && tbl.overflowed
+        {
+            let code = source[tbl.start..].trim_end_matches('\n').to_owned();
+            self.push_block(MarkdownBlock::CodeBlock {
+                language: None,
+                code,
+            });
+        }
         if !self.quote_blocks.is_empty() {
             self.doc
                 .blocks
@@ -1071,5 +1151,52 @@ mod tests {
         let doc = parse_markdown("> <img src=x onerror=1>\n\n| A |\n| - |\n| <b>x</b> |\n");
         assert!(doc.blocks[0].plain_text().contains("<img src=x onerror=1>"));
         assert!(doc.blocks[1].plain_text().contains("<b>x</b>"));
+    }
+
+    #[test]
+    fn hostile_table_above_limit_falls_back_to_raw_code_block() {
+        let header = format!(
+            "|{}|",
+            (0..512)
+                .map(|i| format!("c{i}"))
+                .collect::<Vec<_>>()
+                .join("|")
+        );
+        let sep = format!("|{}|", vec!["-"; 512].join("|"));
+        let row = "|x|";
+        let source = format!("{header}\n{sep}\n{}", vec![row; 512].join("\n"));
+        let doc = parse_markdown(&source);
+        assert_eq!(doc.blocks.len(), 1);
+        assert!(matches!(
+            &doc.blocks[0],
+            MarkdownBlock::CodeBlock { language: None, code } if code == source.trim_end_matches('\n')
+        ));
+    }
+
+    #[test]
+    fn table_at_exact_cell_limit_stays_a_table() {
+        // 50 columns * (1 header row + 39 body rows) = 2000 cells total.
+        let cols = 50;
+        let body_rows = 39;
+        let header = format!(
+            "|{}|",
+            (0..cols)
+                .map(|i| format!("h{i}"))
+                .collect::<Vec<_>>()
+                .join("|")
+        );
+        let sep = format!("|{}|", vec!["-"; cols].join("|"));
+        let row = format!("|{}|", vec!["v"; cols].join("|"));
+        let source = format!(
+            "{header}\n{sep}\n{}",
+            vec![row.as_str(); body_rows].join("\n")
+        );
+        let doc = parse_markdown(&source);
+        assert_eq!(doc.blocks.len(), 1);
+        assert!(matches!(
+            &doc.blocks[0],
+            MarkdownBlock::Table { headers, rows }
+                if headers.len() == cols && rows.len() == body_rows
+        ));
     }
 }

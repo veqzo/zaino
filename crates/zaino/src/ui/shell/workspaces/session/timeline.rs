@@ -109,6 +109,8 @@ pub(in crate::ui::shell) struct Timeline {
     pub(super) seq: u64,
     pub(super) waiting: BTreeMap<u64, PreparedEvent>,
     pub(super) background: bool,
+    // Identifies the current timeline instance so late parse results drop after reload or archive.
+    pub(super) generation: std::sync::Arc<()>,
     // Identifies the current replay even if a tab closes and reopens between batches.
     pub(super) replay: Option<std::sync::Arc<()>>,
     pub(in crate::ui::shell::workspaces) subscribed: bool,
@@ -120,8 +122,9 @@ pub(in crate::ui::shell) struct Timeline {
     pub(super) rows: Vec<Row>,
     pub(super) next_row: u64,
     pub(super) next_agent_msg: u64,
-    pub(super) agent_stream: Option<AgentStreamState>,
-    pub(super) agent_messages: HashMap<u64, String>,
+    pub(super) active_agent_msg: Option<u64>,
+    pub(super) dirty_agent_msgs: Vec<u64>,
+    pub(super) agent_messages: HashMap<u64, AgentMessageState>,
     permissions: BTreeMap<String, usize>,
     permission_tools: HashMap<String, Vec<usize>>,
     tools: HashMap<String, usize>,
@@ -147,6 +150,7 @@ impl Default for Timeline {
             seq: 0,
             waiting: BTreeMap::new(),
             background: false,
+            generation: std::sync::Arc::new(()),
             replay: None,
             subscribed: false,
             usage: None,
@@ -157,7 +161,8 @@ impl Default for Timeline {
             rows: Vec::new(),
             next_row: 0,
             next_agent_msg: 0,
-            agent_stream: None,
+            active_agent_msg: None,
+            dirty_agent_msgs: Vec::new(),
             agent_messages: HashMap::new(),
             permissions: BTreeMap::new(),
             permission_tools: HashMap::new(),
@@ -195,13 +200,32 @@ pub(super) struct AgentBlockRow {
     pub(super) prev_is_list: bool,
 }
 
-pub(super) struct AgentStreamState {
-    pub(super) msg_id: u64,
+pub(super) struct AgentMessageState {
     pub(super) msg_seq: u64,
-    pub(super) stream: crate::model::agent_config::markdown_streaming::StreamingMarkdown,
-    pub(super) finished_rows: usize,
-    pub(super) open_start: usize,
-    pub(super) open_count: usize,
+    /// Full raw Markdown accumulated so far ("Copy message").
+    pub(super) raw: String,
+    pub(super) finished: bool,
+    /// Byte offset inside `raw` already committed into `finished_blocks`.
+    pub(super) committed_bytes: usize,
+    pub(super) finished_blocks:
+        Vec<std::sync::Arc<crate::model::agent_config::markdown::MarkdownBlock>>,
+    pub(super) open_blocks:
+        Vec<std::sync::Arc<crate::model::agent_config::markdown::MarkdownBlock>>,
+    /// Whether the first row of this message animates in when created.
+    pub(super) fresh: bool,
+    pub(super) revision: u64,
+    pub(super) parsed_revision: u64,
+    pub(super) in_flight_revision: Option<u64>,
+    #[cfg(test)]
+    pub(super) parse_jobs: usize,
+    #[cfg(test)]
+    pub(super) parsed_bytes: usize,
+}
+
+pub(super) struct AgentParseJob {
+    pub(super) generation: std::sync::Arc<()>,
+    pub(super) msg_id: u64,
+    pub(super) request: crate::model::agent_config::markdown_streaming::MarkdownParseRequest,
 }
 
 impl Content {
@@ -260,6 +284,8 @@ pub(super) struct Permission {
     pub(super) result_kind: ResultKind,
     pub(super) result_expanded: bool,
     pub(super) command_scroll: ScrollHandle,
+    pub(super) command_read: Cell<bool>,
+    pub(super) command_overflows: Cell<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -636,6 +662,8 @@ impl Timeline {
                         result_kind: ResultKind::Success,
                         result_expanded: false,
                         command_scroll: ScrollHandle::new(),
+                        command_read: Cell::new(false),
+                        command_overflows: Cell::new(false),
                     }),
                     false,
                 );
@@ -755,6 +783,30 @@ impl Timeline {
             self.list.remeasure_items(*index..*index + 1);
         }
         !expired.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui::shell) fn agent_parse_jobs(&self) -> usize {
+        self.agent_messages.values().map(|msg| msg.parse_jobs).sum()
+    }
+
+    pub(super) fn shift_row_indices_from(&mut self, start: usize, delta: isize) {
+        let shift = |index: &mut usize| {
+            if *index >= start {
+                *index = index.saturating_add_signed(delta);
+            }
+        };
+        for index in self.permissions.values_mut() {
+            shift(index);
+        }
+        for indices in self.permission_tools.values_mut() {
+            for index in indices {
+                shift(index);
+            }
+        }
+        for index in self.tools.values_mut() {
+            shift(index);
+        }
     }
 
     pub(super) fn toggle(&mut self, index: usize) {
@@ -965,18 +1017,12 @@ impl Tool {
         !self.output.is_empty() || !self.diffs.is_empty()
     }
 
-    fn parts(&self, expanded: bool) -> Vec<Part> {
+    pub(super) fn parts(&self, expanded: bool) -> Vec<Part> {
         let mut parts = vec![self.title_part(expanded)];
         if expanded {
             parts.extend(self.output_lines().map(|line| Part::new(line.to_owned())));
             for diff in &self.diffs {
-                parts.push(Part::new(diff.path.clone()));
-                if diff.removed > 0 {
-                    parts.push(Part::new(diff.before.clone()));
-                }
-                if diff.added > 0 {
-                    parts.push(Part::new(diff.after.clone()));
-                }
+                parts.extend(diff.parts());
             }
         }
         parts
@@ -1157,6 +1203,16 @@ impl ToolUpdate {
 }
 
 impl Diff {
+    pub(super) fn parts(&self) -> Vec<Part> {
+        std::iter::once(Part::new(self.path.clone()))
+            .chain(
+                super::work_lines::build_diff_preview(&self.before, &self.after)
+                    .into_iter()
+                    .map(|line| Part::new(line.text)),
+            )
+            .collect()
+    }
+
     fn from_update(entry: &Value) -> Option<Self> {
         let before = field(entry, "oldText").unwrap_or_default();
         let after = field(entry, "newText").unwrap_or_default();
@@ -1216,6 +1272,246 @@ mod tests {
         assert_eq!(
             timeline.agent_message_raw(msg_id),
             Some(parts.concat().as_str())
+        );
+    }
+
+    #[test]
+    fn agent_markdown_does_not_parse_synchronously_during_ingest_chunks() {
+        let mut timeline = super::Timeline::default();
+        let event = super::PreparedEvent::from_wire(super::SessionEventEnvelope {
+            session_id: "s".into(),
+            seq: 1,
+            timestamp_ms: 0,
+            event: super::SessionEventKind::AgentMessageChunk {
+                text: "# Heading\n\nBody\n\n".into(),
+            },
+        });
+        assert!(timeline.ingest_chunks(&[event]));
+        let parsed_now = timeline
+            .rows
+            .iter()
+            .filter_map(|row| match &row.content {
+                super::Content::AgentBlock(block) => Some(block.block.plain_text()),
+                _ => None,
+            })
+            .filter(|text| !text.is_empty())
+            .count();
+        assert_eq!(
+            parsed_now, 0,
+            "Markdown must not be parsed synchronously on the UI thread during ingest_chunks"
+        );
+    }
+
+    #[test]
+    fn agent_markdown_keeps_row_order_with_tool_row_between_two_messages() {
+        use crate::model::agent_config::markdown_streaming::parse_tail_incremental;
+
+        let mut timeline = super::Timeline::default();
+        let ingest = |timeline: &mut super::Timeline, seq, event| {
+            timeline.ingest(super::PreparedEvent::from_wire(
+                super::SessionEventEnvelope {
+                    session_id: "s".into(),
+                    seq,
+                    timestamp_ms: 0,
+                    event,
+                },
+            ));
+        };
+        ingest(
+            &mut timeline,
+            1,
+            super::SessionEventKind::AgentMessageChunk {
+                text: "First\n\nSecond\n\n".into(),
+            },
+        );
+        let jobs_before_tool = timeline.take_agent_parse_jobs();
+        assert_eq!(jobs_before_tool.len(), 1);
+
+        // Tool row arrives while message 1's parse is still in flight.
+        ingest(
+            &mut timeline,
+            2,
+            super::SessionEventKind::AgentUpdate {
+                update: serde_json::json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "t-mid",
+                    "title": "Read file",
+                    "status": "completed",
+                }),
+            },
+        );
+        ingest(
+            &mut timeline,
+            3,
+            super::SessionEventKind::AgentMessageChunk {
+                text: "Third\n\n".into(),
+            },
+        );
+        let jobs_after_tool = timeline.take_agent_parse_jobs();
+        assert_eq!(jobs_after_tool.len(), 1);
+
+        // Complete both parses (message 1 grows from 1 placeholder row to 2 blocks).
+        let job1 = &jobs_before_tool[0];
+        let (changed, next_job) = timeline.apply_agent_parse_result(
+            &job1.generation,
+            job1.msg_id,
+            parse_tail_incremental(job1.request.clone()),
+        );
+        assert!(changed);
+        if let Some(finish_job) = next_job {
+            timeline.apply_agent_parse_result(
+                &finish_job.generation,
+                finish_job.msg_id,
+                parse_tail_incremental(finish_job.request),
+            );
+        }
+        let job2 = &jobs_after_tool[0];
+        timeline.apply_agent_parse_result(
+            &job2.generation,
+            job2.msg_id,
+            parse_tail_incremental(job2.request.clone()),
+        );
+
+        let labels: Vec<String> = timeline
+            .rows
+            .iter()
+            .map(|row| match &row.content {
+                super::Content::AgentBlock(b) => format!("agent:{}", b.block.plain_text()),
+                super::Content::WorkGroup(g) => format!("tool:{}", g.tools[0].id),
+                _ => "other".into(),
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["agent:First", "agent:Second", "tool:t-mid", "agent:Third"]
+        );
+        assert_eq!(timeline.tools.get("t-mid"), Some(&2));
+    }
+
+    #[test]
+    fn agent_markdown_drops_stale_parse_result_and_keeps_latest_text() {
+        use crate::model::agent_config::markdown_streaming::parse_tail_incremental;
+
+        let mut timeline = super::Timeline::default();
+        timeline.ingest(super::PreparedEvent::from_wire(
+            super::SessionEventEnvelope {
+                session_id: "s".into(),
+                seq: 1,
+                timestamp_ms: 0,
+                event: super::SessionEventKind::AgentMessageChunk {
+                    text: "Current".into(),
+                },
+            },
+        ));
+        let job = timeline.take_agent_parse_jobs().pop().unwrap();
+        let mut stale_result = parse_tail_incremental(job.request.clone());
+        stale_result.revision = 999;
+        let wrong_gen = std::sync::Arc::new(());
+        let (applied, next) =
+            timeline.apply_agent_parse_result(&wrong_gen, job.msg_id, stale_result.clone());
+        assert!(!applied && next.is_none());
+        let (applied, next) =
+            timeline.apply_agent_parse_result(&job.generation, job.msg_id, stale_result);
+        assert!(!applied && next.is_none());
+        let (applied, next) = timeline.apply_agent_parse_result(
+            &job.generation,
+            999,
+            parse_tail_incremental(job.request.clone()),
+        );
+        assert!(!applied && next.is_none());
+        let (applied, next) = timeline.apply_agent_parse_result(
+            &job.generation,
+            job.msg_id,
+            parse_tail_incremental(job.request),
+        );
+        assert!(applied);
+        assert!(next.is_none());
+    }
+
+    #[test]
+    fn agent_markdown_shows_last_chunk_when_message_finishes_while_parse_in_flight() {
+        use crate::model::agent_config::markdown_streaming::parse_tail_incremental;
+
+        let mut timeline = super::Timeline::default();
+        timeline.ingest(super::PreparedEvent::from_wire(
+            super::SessionEventEnvelope {
+                session_id: "s".into(),
+                seq: 1,
+                timestamp_ms: 0,
+                event: super::SessionEventKind::AgentMessageChunk {
+                    text: "First ".into(),
+                },
+            },
+        ));
+        let first_job = timeline.take_agent_parse_jobs().pop().unwrap();
+        // More chunks arrive AND a tool call finishes the message while first_job is in flight.
+        timeline.ingest(super::PreparedEvent::from_wire(
+            super::SessionEventEnvelope {
+                session_id: "s".into(),
+                seq: 2,
+                timestamp_ms: 0,
+                event: super::SessionEventKind::AgentMessageChunk {
+                    text: "middle ".into(),
+                },
+            },
+        ));
+        timeline.ingest(super::PreparedEvent::from_wire(
+            super::SessionEventEnvelope {
+                session_id: "s".into(),
+                seq: 3,
+                timestamp_ms: 0,
+                event: super::SessionEventKind::AgentMessageChunk {
+                    text: "last".into(),
+                },
+            },
+        ));
+        timeline.ingest(super::PreparedEvent::from_wire(
+            super::SessionEventEnvelope {
+                session_id: "s".into(),
+                seq: 4,
+                timestamp_ms: 0,
+                event: super::SessionEventKind::AgentUpdate {
+                    update: serde_json::json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "t-end",
+                        "title": "Done",
+                        "status": "completed",
+                    }),
+                },
+            },
+        ));
+        // At most one parse in flight per message.
+        assert!(timeline.take_agent_parse_jobs().is_empty());
+        assert_eq!(
+            timeline.agent_message_raw(first_job.msg_id),
+            Some("First middle last")
+        );
+
+        let (changed, next_job) = timeline.apply_agent_parse_result(
+            &first_job.generation,
+            first_job.msg_id,
+            parse_tail_incremental(first_job.request),
+        );
+        assert!(changed);
+        let finish_job = next_job.expect("follow-up job must parse joined tail and finish");
+        assert!(finish_job.request.finish);
+        assert_eq!(finish_job.request.raw_tail, "First middle last");
+
+        let (changed2, next2) = timeline.apply_agent_parse_result(
+            &finish_job.generation,
+            finish_job.msg_id,
+            parse_tail_incremental(finish_job.request),
+        );
+        assert!(changed2);
+        assert!(next2.is_none());
+        let first_text = match &timeline.rows[0].content {
+            super::Content::AgentBlock(b) => b.block.plain_text(),
+            _ => String::new(),
+        };
+        assert_eq!(first_text, "First middle last");
+        assert_eq!(
+            timeline.agent_messages[&first_job.msg_id].parse_jobs, 2,
+            "chunks joined into one follow-up parse"
         );
     }
 

@@ -385,3 +385,188 @@ async fn offline_reconnect_label_is_centered_at_each_scale(app: &mut TestAppCont
         );
     }
 }
+
+fn emit_permission(fixture: &Fixture, seq: u64, request_id: &str, command: String) {
+    fixture.emit(
+        seq,
+        SessionEventKind::PermissionRequested {
+            request_id: request_id.into(),
+            tool_call_id: None,
+            title: command,
+            policy_files: Vec::new(),
+            options: vec![
+                zaino_protocol::PermissionOptionDto {
+                    option_id: "allow-opt".into(),
+                    name: "Allow once".into(),
+                    kind: "allow_once".into(),
+                },
+                zaino_protocol::PermissionOptionDto {
+                    option_id: "deny-opt".into(),
+                    name: "Deny".into(),
+                    kind: "reject_once".into(),
+                },
+            ],
+        },
+    );
+}
+
+#[gpui::test]
+async fn long_permission_command_blocks_allow_until_scrolled_to_end(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+
+    let long_cmd = (1..=40)
+        .map(|i| format!("echo line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    emit_permission(&fixture, 1, "req-long", long_cmd);
+    fixture.wait("session-permission-card-1");
+    fixture.wait("session-permission-scroll-hint-1");
+
+    // Clicking Allow or pressing Enter on Allow before scrolling to the end sends nothing.
+    fixture.click("session-allow-1");
+    fixture.view.simulate_keystrokes("enter");
+    fixture.view.run_until_parked_with_frame();
+    assert!(
+        fixture.client.session_permission_calls().is_empty(),
+        "Allow must not send before the end of a long command was read"
+    );
+
+    // Focus the command box and press End to scroll to the bottom.
+    fixture.click("session-permission-command-1");
+    fixture.view.simulate_keystrokes("end");
+    fixture.view.run_until_parked_with_frame();
+
+    // Now clicking Allow sends the decision.
+    fixture.click("session-allow-1");
+    fixture.wait_until("permission decision sent", |f| {
+        !f.client.session_permission_calls().is_empty()
+    });
+    assert_eq!(
+        fixture.client.session_permission_calls()[0].request_id,
+        "req-long"
+    );
+}
+
+#[gpui::test]
+async fn short_permission_command_allows_immediately_and_next_long_locks_again(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+
+    emit_permission(&fixture, 1, "req-short", "cargo test".into());
+    let long_cmd = (1..=40)
+        .map(|i| format!("echo line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    emit_permission(&fixture, 2, "req-next-long", long_cmd);
+
+    fixture.wait("session-permission-card-1");
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("session-permission-scroll-hint-1")
+            .is_none()
+    );
+    fixture.click("session-allow-1");
+    fixture.wait_until("short permission answered", |f| {
+        f.client.session_permission_calls().len() == 1
+    });
+    assert_eq!(
+        fixture.client.session_permission_calls()[0].request_id,
+        "req-short"
+    );
+
+    // Second request in the queue starts locked again.
+    fixture.wait("session-permission-card-2");
+    fixture.wait("session-permission-scroll-hint-2");
+    fixture.click("session-allow-2");
+    fixture.view.run_until_parked_with_frame();
+    assert_eq!(
+        fixture.client.session_permission_calls().len(),
+        1,
+        "Second request in queue must start locked until read"
+    );
+}
+
+#[gpui::test]
+async fn session_island_sits_above_settings_save_bar_and_resets_after_discard(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+
+    emit_permission(&fixture, 1, "req-island", "cargo test".into());
+    fixture.wait("session-permission-card-1");
+
+    // Navigate to Settings so the Session island shows for the background session.
+    fixture.click("nav-settings");
+    let initial_island = fixture.wait("session-island");
+    let initial_gap = f32::from(
+        fixture
+            .view
+            .update(|window, _| window.viewport_size().height)
+            - initial_island.bottom(),
+    );
+    fixture.root_shell.update(&mut fixture.view, |shell, cx| {
+        shell.settings_page.update(
+            cx,
+            crate::ui::views::settings::SettingsPage::toggle_reduce_motion,
+        );
+    });
+    for (w, h) in [(1280.0, 800.0), (1024.0, 700.0)] {
+        fixture.view.simulate_resize(gpui::size(px(w), px(h)));
+        fixture.view.run_until_parked_with_frame();
+        let save_bar = fixture.wait("settings-save-bar");
+        for _ in 0..8 {
+            fixture.view.run_until_parked_with_frame();
+            if fixture
+                .view
+                .drawn_bounds("session-island")
+                .is_some_and(|island| island.bottom() <= save_bar.top())
+            {
+                break;
+            }
+        }
+        let island = fixture.wait("session-island");
+        assert!(
+            island.bottom() <= save_bar.top(),
+            "collapsed island {island:?} must sit above save bar {save_bar:?} at {w}x{h}"
+        );
+        fixture.click("session-island");
+        fixture.wait("session-island-expanded");
+        let expanded = fixture.wait("session-island");
+        assert!(
+            expanded.bottom() <= save_bar.top(),
+            "expanded island {expanded:?} must sit above save bar {save_bar:?} at {w}x{h}"
+        );
+        // Collapse again before next resize.
+        fixture.click("session-island");
+        fixture.view.run_until_parked_with_frame();
+    }
+    fixture.click("settings-discard");
+    let mut gap = f32::MAX;
+    for _ in 0..8 {
+        fixture.view.run_until_parked_with_frame();
+        let viewport_h = fixture
+            .view
+            .update(|window, _| window.viewport_size().height);
+        if let Some(island) = fixture.view.drawn_bounds("session-island") {
+            gap = f32::from(viewport_h - island.bottom());
+            if (gap - initial_gap).abs() <= 1.0 {
+                break;
+            }
+        }
+    }
+    assert!(
+        (gap - initial_gap).abs() <= 1.0,
+        "expected island to return to initial gap {initial_gap}px after Discard, got {gap}"
+    );
+}

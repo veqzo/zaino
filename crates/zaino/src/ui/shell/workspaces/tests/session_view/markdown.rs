@@ -338,3 +338,85 @@ fn file_link_resolution_respects_editor_rules_and_rejects_option_injection() {
         .is_err()
     );
 }
+
+#[gpui::test]
+async fn selection_in_second_paragraph_of_blockquote_copies_second_paragraph(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+
+    fixture.emit(
+        1,
+        SessionEventKind::AgentMessageChunk {
+            text: "> First\n>\n> Second\n\n".into(),
+        },
+    );
+    let second = fixture.wait("md-block-agent-1-0-q0-1");
+    clear_clipboard(&mut fixture);
+    fixture.view.simulate_mouse_down(
+        point(second.left() + px(1.), second.center().y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    fixture.view.simulate_mouse_move(
+        point(second.right() - px(1.), second.center().y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    fixture.view.run_until_parked_with_frame();
+    fixture.view.simulate_mouse_up(
+        point(second.right() - px(1.), second.center().y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    fixture.view.run_until_parked_with_frame();
+    fixture.view.simulate_keystrokes(COPY);
+    assert_eq!(read_clipboard(&mut fixture), "Second");
+}
+
+#[gpui::test]
+async fn selection_in_blockquote_after_table_and_nested_quote_copies_target_text(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+
+    fixture.emit(
+        1,
+        SessionEventKind::AgentMessageChunk {
+            text: concat!(
+                "> ---\n>\n",
+                "> | H1 | H2 |\n> | --- | --- |\n> | C1 | C2 |\n>\n",
+                "> > Nested\n>\n",
+                "> After\n\n",
+            )
+            .into(),
+        },
+    );
+    let after = fixture.wait("md-block-agent-1-0-q0-3");
+    clear_clipboard(&mut fixture);
+    fixture.view.simulate_mouse_down(
+        point(after.left() + px(1.), after.center().y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    fixture.view.simulate_mouse_move(
+        point(after.right() - px(1.), after.center().y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    fixture.view.run_until_parked_with_frame();
+    fixture.view.simulate_mouse_up(
+        point(after.right() - px(1.), after.center().y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    fixture.view.run_until_parked_with_frame();
+    fixture.view.simulate_keystrokes(COPY);
+    assert_eq!(read_clipboard(&mut fixture), "After");
+}

@@ -379,6 +379,9 @@ impl ZainoShell {
                     shell.hold_delete_dialog = None;
                     cx.notify();
                 }
+                SettingsEvent::SaveBarChanged => {
+                    shell.notify_island(cx);
+                }
                 SettingsEvent::WorkspaceArchived { workspace_id, name } => {
                     shell.workspace_archived(workspace_id, name, cx);
                 }

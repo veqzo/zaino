@@ -9,7 +9,92 @@ use std::sync::Arc;
 
 use super::markdown::{InlineSpan, MarkdownBlock, parse_message_markdown};
 
+/// Request to parse the un-committed tail of a streaming Markdown message off the UI thread.
+#[derive(Debug, Clone)]
+pub struct MarkdownParseRequest {
+    pub raw_tail: String,
+    pub finish: bool,
+    pub revision: u64,
+}
+
+/// Output of a single incremental tail parse, applied back on the UI thread.
+#[derive(Debug, Clone)]
+pub struct MarkdownParseResult {
+    pub revision: u64,
+    pub committed_bytes: usize,
+    pub new_finished: Vec<Arc<MarkdownBlock>>,
+    pub open_blocks: Vec<Arc<MarkdownBlock>>,
+}
+
+/// Parses `request.raw_tail` into newly finished blocks plus the current open tail blocks.
+///
+/// Safe to run on any background thread; never touches GPUI state.
+#[must_use]
+pub fn parse_tail_incremental(request: MarkdownParseRequest) -> MarkdownParseResult {
+    let mut open_tail = request.raw_tail;
+    let mut committed_bytes = 0;
+    let mut new_finished = Vec::new();
+
+    while let Some(cut) = find_finished_prefix_end(&open_tail) {
+        let prefix = open_tail[..cut].to_owned();
+        open_tail.drain(..cut);
+        committed_bytes += cut;
+        new_finished.extend(
+            parse_message_markdown(&prefix)
+                .blocks
+                .into_iter()
+                .map(Arc::new),
+        );
+    }
+
+    if request.finish {
+        if !open_tail.is_empty() {
+            committed_bytes += open_tail.len();
+            new_finished.extend(
+                parse_message_markdown(&open_tail)
+                    .blocks
+                    .into_iter()
+                    .map(Arc::new),
+            );
+            open_tail.clear();
+        }
+        return MarkdownParseResult {
+            revision: request.revision,
+            committed_bytes,
+            new_finished,
+            open_blocks: Vec::new(),
+        };
+    }
+
+    let open_blocks = if open_tail.is_empty() {
+        Vec::new()
+    } else if is_incomplete_table(&open_tail) {
+        vec![Arc::new(MarkdownBlock::Paragraph(vec![InlineSpan {
+            text: open_tail.trim_end_matches('\n').to_owned(),
+            bold: false,
+            italic: false,
+            code: false,
+            link: None,
+            file_link: None,
+        }]))]
+    } else {
+        parse_message_markdown(&open_tail)
+            .blocks
+            .into_iter()
+            .map(Arc::new)
+            .collect()
+    };
+
+    MarkdownParseResult {
+        revision: request.revision,
+        committed_bytes,
+        new_finished,
+        open_blocks,
+    }
+}
+
 /// Incremental parser for a single streaming agent message.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct StreamingMarkdown {
     raw: String,
@@ -23,17 +108,12 @@ pub struct StreamingMarkdown {
     parsed_bytes: usize,
 }
 
+#[cfg(test)]
 impl StreamingMarkdown {
     /// Creates an empty streaming parser.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Returns the raw Markdown source accumulated so far ("Copy message").
-    #[must_use]
-    pub fn raw(&self) -> &str {
-        &self.raw
     }
 
     /// Returns the immutable finished blocks.

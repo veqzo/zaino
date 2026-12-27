@@ -235,18 +235,65 @@ impl ZainoShell {
                 event.wire(),
                 Some(SessionEventKind::AgentMessageChunk { .. })
             )
-            && let Some(view) = &sessions.views.messages
+            && sessions.timelines.contains_key(&event.session_id)
         {
-            if sessions.pending.is_empty() {
-                gpui::App::notify(cx, view.entity_id());
-            }
-            sessions.pending.push(event);
+            let session_id = event.session_id.clone();
+            let parse_jobs = {
+                let Some(timeline) = sessions.timelines.get_mut(&session_id) else {
+                    return;
+                };
+                let _moment = timeline.ingest(event);
+                timeline.take_agent_parse_jobs()
+            };
+            Self::spawn_agent_parse_jobs(&session_id, parse_jobs, cx);
         } else {
             self.flush_session_events(cx);
             self.session_event(event, cx);
             self.notify_island(cx);
             self.publish_ticket_details(cx);
             cx.notify();
+        }
+    }
+
+    fn spawn_agent_parse_jobs(
+        session_id: &str,
+        jobs: Vec<timeline::AgentParseJob>,
+        cx: &mut Context<Self>,
+    ) {
+        for job in jobs {
+            let session_id = session_id.to_owned();
+            let executor = cx.background_executor().clone();
+            let generation = job.generation;
+            let msg_id = job.msg_id;
+            let request = job.request;
+            cx.spawn(async move |this, cx| {
+                let result = executor
+                    .spawn(async move {
+                        crate::model::agent_config::markdown_streaming::parse_tail_incremental(
+                            request,
+                        )
+                    })
+                    .await;
+                drop(this.update(cx, |shell, cx| {
+                    let Some(timeline) = shell
+                        .workspace_shell
+                        .sessions
+                        .timelines
+                        .get_mut(&session_id)
+                    else {
+                        return;
+                    };
+                    let (changed, next_job) =
+                        timeline.apply_agent_parse_result(&generation, msg_id, result);
+                    if let Some(next_job) = next_job {
+                        Self::spawn_agent_parse_jobs(&session_id, vec![next_job], cx);
+                    }
+                    if changed {
+                        shell.notify_messages(cx);
+                    }
+                }));
+            })
+            .detach();
         }
     }
 
@@ -260,6 +307,9 @@ impl ZainoShell {
             && let Some(timeline) = sessions.timelines.get_mut(&first.session_id)
             && timeline.ingest_chunks(&pending)
         {
+            let session_id = first.session_id.clone();
+            let jobs = timeline.take_agent_parse_jobs();
+            Self::spawn_agent_parse_jobs(&session_id, jobs, cx);
             return;
         }
         for event in pending {
@@ -371,7 +421,7 @@ impl ZainoShell {
                     timeline
                 });
         }
-        let (moment, needs_replay) = {
+        let (moment, needs_replay, parse_jobs) = {
             let Some(timeline) = self.workspace_shell.sessions.timelines.get_mut(&id) else {
                 return;
             };
@@ -379,8 +429,12 @@ impl ZainoShell {
             if let Some(state_seq) = state_seq.filter(|_| !waits) {
                 timeline.expire_permissions_through(state_seq);
             }
-            (moment, !timeline.waiting.is_empty())
+            let parse_jobs = timeline.take_agent_parse_jobs();
+            (moment, !timeline.waiting.is_empty(), parse_jobs)
         };
+        if !parse_jobs.is_empty() {
+            Self::spawn_agent_parse_jobs(&id, parse_jobs, cx);
+        }
         if needs_replay {
             self.replay_session(&id, cx);
         }
@@ -592,6 +646,8 @@ impl ZainoShell {
                         for event in batch {
                             let _moment = timeline.ingest(event);
                         }
+                        let parse_jobs = timeline.take_agent_parse_jobs();
+                        Self::spawn_agent_parse_jobs(&id, parse_jobs, cx);
                         shell.notify_island(cx);
                         cx.notify();
                         true

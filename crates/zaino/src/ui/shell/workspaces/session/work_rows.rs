@@ -215,19 +215,7 @@ impl ZainoShell {
                     (item_open, part_offset),
                     render,
                 ));
-                part_offset += 1;
-                if item_open {
-                    part_offset += tool.output_lines().count();
-                    for diff in &tool.diffs {
-                        part_offset += 1;
-                        if diff.removed > 0 {
-                            part_offset += 1;
-                        }
-                        if diff.added > 0 {
-                            part_offset += 1;
-                        }
-                    }
-                }
+                part_offset += tool.parts(item_open).len();
             }
             container = container.child(div().overflow_hidden().opacity(progress).child(items_col));
         }

@@ -7,48 +7,15 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, div,
 };
 
-use super::timeline::{AgentBlockRow, AgentStreamState, Content, Row, Timeline};
+use super::timeline::{AgentBlockRow, AgentMessageState, AgentParseJob, Content, Row, Timeline};
 use super::{RowRender, ZainoShell, marked};
 use crate::model::agent_config::markdown::{FileRef, MarkdownBlock, parse_file_ref};
+use crate::model::agent_config::markdown_streaming::{MarkdownParseRequest, MarkdownParseResult};
 use crate::theme::{colors, unit};
+pub(super) use crate::ui::markdown::block_parts;
 use crate::ui::markdown::{
     MarkdownActions, MarkdownSelection, MarkdownStyle, markdown_block_top, render_standalone_block,
 };
-use crate::ui::selection::Part;
-
-/// Returns the selectable plain-text [`Part`]s for an agent Markdown block, in visual order.
-pub(super) fn block_parts(block: &MarkdownBlock) -> Vec<Part> {
-    match block {
-        MarkdownBlock::Heading { spans, .. }
-        | MarkdownBlock::Paragraph(spans)
-        | MarkdownBlock::ListItem { spans, .. } => {
-            let text: String = spans.iter().map(|s| s.text.as_str()).collect();
-            if text.is_empty() {
-                Vec::new()
-            } else {
-                vec![Part::new(text)]
-            }
-        }
-        MarkdownBlock::CodeBlock { code, .. } => vec![Part::new(code.clone())],
-        MarkdownBlock::Table { headers, rows } => {
-            let mut parts =
-                Vec::with_capacity(headers.len() + rows.iter().map(Vec::len).sum::<usize>());
-            for cell in headers {
-                let text: String = cell.iter().map(|s| s.text.as_str()).collect();
-                parts.push(Part::new(text));
-            }
-            for row in rows {
-                for cell in row {
-                    let text: String = cell.iter().map(|s| s.text.as_str()).collect();
-                    parts.push(Part::new(text));
-                }
-            }
-            parts
-        }
-        MarkdownBlock::BlockQuote(blocks) => blocks.iter().flat_map(block_parts).collect(),
-        MarkdownBlock::Rule => Vec::new(),
-    }
-}
 
 /// Resolves a file link target through the shared [`crate::editor::Editor`] rules.
 ///
@@ -85,136 +52,269 @@ pub(in crate::ui::shell::workspaces) fn resolve_file_link(
 
 impl Timeline {
     pub(super) fn agent_message_raw(&self, msg_id: u64) -> Option<&str> {
-        self.agent_stream
-            .as_ref()
-            .filter(|state| state.msg_id == msg_id)
-            .map(|state| state.stream.raw())
-            .or_else(|| self.agent_messages.get(&msg_id).map(String::as_str))
+        self.agent_messages
+            .get(&msg_id)
+            .map(|state| state.raw.as_str())
+    }
+
+    fn mark_agent_msg_dirty(&mut self, msg_id: u64) {
+        if !self.dirty_agent_msgs.contains(&msg_id) {
+            self.dirty_agent_msgs.push(msg_id);
+        }
     }
 
     pub(super) fn finish_agent_stream(&mut self) {
-        let Some(mut state) = self.agent_stream.take() else {
+        let Some(msg_id) = self.active_agent_msg.take() else {
             return;
         };
-        state.stream.finish();
-        self.sync_agent_stream_rows(&mut state, false);
-        self.agent_messages
-            .insert(state.msg_id, state.stream.raw().to_owned());
+        let Some(state) = self.agent_messages.get_mut(&msg_id) else {
+            return;
+        };
+        if state.finished {
+            return;
+        }
+        state.finished = true;
+        state.revision += 1;
+        self.mark_agent_msg_dirty(msg_id);
     }
 
-    pub(super) fn sync_agent_stream_rows(&mut self, state: &mut AgentStreamState, fresh: bool) {
-        let finished = state.stream.finished();
-        let new_finished = finished.len().saturating_sub(state.finished_rows);
-        let open = state.stream.open_blocks();
-        let total_needed = new_finished + open.len();
-        let total_existing = state.open_count;
-        let common = total_existing.min(total_needed);
+    /// Starts at most one background parse job per dirty message.
+    pub(super) fn take_agent_parse_jobs(&mut self) -> Vec<AgentParseJob> {
+        let dirty = std::mem::take(&mut self.dirty_agent_msgs);
+        let mut jobs = Vec::new();
+        for msg_id in dirty {
+            if let Some(job) = self.build_parse_job(msg_id) {
+                jobs.push(job);
+            }
+        }
+        jobs
+    }
 
-        // Reuse existing open-tail row slots (and their Row IDs) in order so a
-        // selection anchored on a streaming block stays on that block when it commits.
-        let prev_is_list_at = |finished_idx: usize, open_idx: Option<usize>| -> bool {
-            let absolute = open_idx.map_or(finished_idx, |oi| finished.len() + oi);
-            if absolute == 0 {
+    fn build_parse_job(&mut self, msg_id: u64) -> Option<AgentParseJob> {
+        let state = self.agent_messages.get_mut(&msg_id)?;
+        if state.in_flight_revision.is_some() || state.revision == state.parsed_revision {
+            return None;
+        }
+        let raw_tail = state.raw[state.committed_bytes..].to_owned();
+        let revision = state.revision;
+        let finish = state.finished;
+        state.in_flight_revision = Some(revision);
+        #[cfg(test)]
+        {
+            state.parse_jobs += 1;
+            state.parsed_bytes += raw_tail.len();
+        }
+        Some(AgentParseJob {
+            generation: std::sync::Arc::clone(&self.generation),
+            msg_id,
+            request: MarkdownParseRequest {
+                raw_tail,
+                finish,
+                revision,
+            },
+        })
+    }
+
+    /// Applies a completed background parse result to its message by `msg_id`.
+    ///
+    /// Drops stale results (wrong generation, archived message, or outdated revision)
+    /// and chains one follow-up job if newer text or `finish` arrived while in flight.
+    pub(super) fn apply_agent_parse_result(
+        &mut self,
+        generation: &std::sync::Arc<()>,
+        msg_id: u64,
+        result: MarkdownParseResult,
+    ) -> (bool, Option<AgentParseJob>) {
+        if !std::sync::Arc::ptr_eq(&self.generation, generation) {
+            return (false, None);
+        }
+        let Some(state) = self.agent_messages.get_mut(&msg_id) else {
+            return (false, None);
+        };
+        if result.revision <= state.parsed_revision
+            || state.in_flight_revision != Some(result.revision)
+        {
+            return (false, None);
+        }
+        state.in_flight_revision = None;
+        state.parsed_revision = result.revision;
+        state.committed_bytes += result.committed_bytes;
+        let prev_finished = state.finished_blocks.len();
+        state.finished_blocks.extend(result.new_finished);
+        state.open_blocks = result.open_blocks;
+        self.sync_agent_message_rows(msg_id, prev_finished);
+        let next_job = self.build_parse_job(msg_id);
+        (true, next_job)
+    }
+
+    fn message_row_range(&self, msg_id: u64) -> Option<std::ops::Range<usize>> {
+        let start = self.rows.iter().position(
+            |row| matches!(&row.content, Content::AgentBlock(block) if block.msg_id == msg_id),
+        )?;
+        let len = self.rows[start..]
+            .iter()
+            .take_while(
+                |row| matches!(&row.content, Content::AgentBlock(block) if block.msg_id == msg_id),
+            )
+            .count();
+        Some(start..start + len)
+    }
+
+    #[expect(
+        clippy::cast_possible_wrap,
+        reason = "row deltas within a timeline fit comfortably in isize"
+    )]
+    fn sync_agent_message_rows(&mut self, msg_id: u64, prev_finished: usize) {
+        let Some(range) = self.message_row_range(msg_id) else {
+            return;
+        };
+        let Some(state) = self.agent_messages.get(&msg_id) else {
+            return;
+        };
+        let finished = &state.finished_blocks;
+        let open = &state.open_blocks;
+        let total_blocks = finished.len() + open.len();
+        let msg_seq = state.msg_seq;
+        let fresh = state.fresh;
+
+        if total_blocks == 0 {
+            return;
+        }
+
+        let start = range.start;
+        let total_existing = range.len();
+        let common = total_existing.min(total_blocks);
+        let prev_is_list_at = |block_index: usize| -> bool {
+            if block_index == 0 {
                 return false;
             }
-            let prev_idx = absolute - 1;
-            let prev_block = if prev_idx < finished.len() {
-                &finished[prev_idx]
+            let prev = block_index - 1;
+            let prev_block = if prev < finished.len() {
+                &finished[prev]
             } else {
-                &open[prev_idx - finished.len()]
+                &open[prev - finished.len()]
             };
             matches!(prev_block.as_ref(), MarkdownBlock::ListItem { .. })
         };
-        for i in 0..common {
-            let row_index = state.open_start + i;
-            let block_index = state.finished_rows + i;
-            let (block, prev_is_list) = if i < new_finished {
-                (&finished[block_index], prev_is_list_at(block_index, None))
+        let block_at = |block_index: usize| -> std::sync::Arc<MarkdownBlock> {
+            if block_index < finished.len() {
+                std::sync::Arc::clone(&finished[block_index])
             } else {
-                let oi = i - new_finished;
-                (&open[oi], prev_is_list_at(block_index, Some(oi)))
-            };
+                std::sync::Arc::clone(&open[block_index - finished.len()])
+            }
+        };
+
+        // Keep already-committed row slots and their Arc untouched so selection and layout stay stable.
+        let update_from = prev_finished.min(common);
+        for i in update_from..common {
+            let row_index = start + i;
             self.rows[row_index].content = Content::AgentBlock(AgentBlockRow {
-                msg_id: state.msg_id,
-                block: std::sync::Arc::clone(block),
-                block_index,
-                is_first: block_index == 0,
-                prev_is_list,
+                msg_id,
+                block: block_at(i),
+                block_index: i,
+                is_first: i == 0,
+                prev_is_list: prev_is_list_at(i),
             });
         }
-        if total_needed > total_existing {
-            let insert_at = state.open_start + total_existing;
-            let mut extra_rows = Vec::with_capacity(total_needed - total_existing);
-            for i in total_existing..total_needed {
-                let block_index = state.finished_rows + i;
-                let (block, prev_is_list) = if i < new_finished {
-                    (&finished[block_index], prev_is_list_at(block_index, None))
-                } else {
-                    let oi = i - new_finished;
-                    (&open[oi], prev_is_list_at(block_index, Some(oi)))
-                };
+        if total_blocks > total_existing {
+            let insert_at = start + total_existing;
+            let mut extra_rows = Vec::with_capacity(total_blocks - total_existing);
+            for i in total_existing..total_blocks {
                 self.next_row += 1;
                 extra_rows.push(Row {
                     id: self.next_row,
-                    seq: state.msg_seq,
+                    seq: msg_seq,
                     content: Content::AgentBlock(AgentBlockRow {
-                        msg_id: state.msg_id,
-                        block: std::sync::Arc::clone(block),
-                        block_index,
-                        is_first: block_index == 0,
-                        prev_is_list,
+                        msg_id,
+                        block: block_at(i),
+                        block_index: i,
+                        is_first: i == 0,
+                        prev_is_list: prev_is_list_at(i),
                     }),
-                    fresh: std::cell::Cell::new(fresh && block_index == 0),
+                    fresh: std::cell::Cell::new(fresh && i == 0),
                     rise: std::cell::RefCell::new(super::motion::RiseState::default()),
                 });
             }
             let extra_len = extra_rows.len();
             self.rows.splice(insert_at..insert_at, extra_rows);
             self.list.splice(insert_at..insert_at, extra_len);
-        } else if total_needed < total_existing {
-            let remove_start = state.open_start + total_needed;
-            let remove_end = state.open_start + total_existing;
+            self.shift_row_indices_from(insert_at, extra_len as isize);
+        } else if total_blocks < total_existing {
+            let remove_start = start + total_blocks;
+            let remove_end = start + total_existing;
+            let removed = remove_end - remove_start;
             self.rows.drain(remove_start..remove_end);
             self.list.splice(remove_start..remove_end, 0);
+            self.shift_row_indices_from(remove_end, -(removed as isize));
         }
 
-        let remeasure_start = state.open_start;
-        state.open_start += new_finished;
-        state.finished_rows = finished.len();
-        state.open_count = open.len();
-        if total_needed > 0 {
-            self.list
-                .remeasure_items(remeasure_start..remeasure_start + total_needed);
+        let remeasure_start = start + prev_finished.min(total_blocks);
+        let remeasure_end = start + total_blocks;
+        if remeasure_start < remeasure_end {
+            self.list.remeasure_items(remeasure_start..remeasure_end);
         }
     }
 
-    // Stream chunks into an incremental Markdown message so finished blocks keep their
-    // parsed Arc and row slot while only the open tail is re-parsed and remeasured.
+    // Reserve the message's row position and accumulate raw text immediately;
+    // Markdown parsing runs off the UI thread via `take_agent_parse_jobs`.
     pub(super) fn append_message(&mut self, text: &str, live: bool) {
-        let continuing = self
-            .agent_stream
-            .as_ref()
-            .is_some_and(|state| state.open_start + state.open_count == self.rows.len());
-        let mut state = if continuing {
-            match self.agent_stream.take() {
-                Some(state) => state,
+        let continuing = self.active_agent_msg.is_some_and(|msg_id| {
+            self.rows.last().is_some_and(
+                |row| matches!(&row.content, Content::AgentBlock(block) if block.msg_id == msg_id),
+            )
+        });
+        let msg_id = if continuing {
+            match self.active_agent_msg {
+                Some(msg_id) => msg_id,
                 None => return,
             }
         } else {
             self.finish_agent_stream();
             self.next_agent_msg += 1;
-            AgentStreamState {
-                msg_id: self.next_agent_msg,
-                msg_seq: self.seq,
-                stream: crate::model::agent_config::markdown_streaming::StreamingMarkdown::new(),
-                finished_rows: 0,
-                open_start: self.rows.len(),
-                open_count: 0,
-            }
+            let msg_id = self.next_agent_msg;
+            let index = self.rows.len();
+            self.next_row += 1;
+            self.rows.push(Row {
+                id: self.next_row,
+                seq: self.seq,
+                content: Content::AgentBlock(AgentBlockRow {
+                    msg_id,
+                    block: std::sync::Arc::new(MarkdownBlock::Paragraph(Vec::new())),
+                    block_index: 0,
+                    is_first: true,
+                    prev_is_list: false,
+                }),
+                fresh: std::cell::Cell::new(live),
+                rise: std::cell::RefCell::new(super::motion::RiseState::default()),
+            });
+            self.list.splice(index..index, 1);
+            self.agent_messages.insert(
+                msg_id,
+                AgentMessageState {
+                    msg_seq: self.seq,
+                    raw: String::new(),
+                    finished: false,
+                    committed_bytes: 0,
+                    finished_blocks: Vec::new(),
+                    open_blocks: Vec::new(),
+                    fresh: live,
+                    revision: 0,
+                    parsed_revision: 0,
+                    in_flight_revision: None,
+                    #[cfg(test)]
+                    parse_jobs: 0,
+                    #[cfg(test)]
+                    parsed_bytes: 0,
+                },
+            );
+            self.active_agent_msg = Some(msg_id);
+            msg_id
         };
-        state.stream.push(text);
-        self.sync_agent_stream_rows(&mut state, live);
-        self.agent_stream = Some(state);
+        if let Some(state) = self.agent_messages.get_mut(&msg_id) {
+            state.raw.push_str(text);
+            state.revision += 1;
+            self.mark_agent_msg_dirty(msg_id);
+        }
     }
 }
 

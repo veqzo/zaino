@@ -66,6 +66,12 @@ impl Render for SettingsPage {
         .in_right_gutter();
 
         let dirty = self.dirty(cx);
+        if !dirty && self.save_bar_height.replace(None).is_some() {
+            let page = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                drop(page.update(cx, |_, cx| cx.emit(super::SettingsEvent::SaveBarChanged)));
+            });
+        }
         let save_bar_shows_local_error =
             dirty && self.model.daemon_fields_dirty() && self.model.error().is_some();
         let mut page = div()
@@ -187,7 +193,30 @@ impl SettingsPage {
 
     fn render_save_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let enabled = !self.saving(cx);
+        let bar_height = self.save_bar_height.clone();
+        let bar_page = cx.entity().downgrade();
+        let measure = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, (), window, cx| {
+                let occupied =
+                    (window.viewport_size().height - bounds.top()).max(gpui::Pixels::ZERO);
+                if bar_height.get() != Some(occupied) {
+                    bar_height.set(Some(occupied));
+                    let page = bar_page.clone();
+                    cx.defer(move |cx| {
+                        drop(page.update(cx, |_, cx| {
+                            cx.emit(super::SettingsEvent::SaveBarChanged);
+                        }));
+                    });
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
         div()
+            .debug_selector(|| "settings-save-bar".into())
+            .relative()
             .flex()
             .items_center()
             .gap(unit(10.))
@@ -196,6 +225,7 @@ impl SettingsPage {
             .bg(colors::BG_SELECTED.to_hsla())
             .text_size(unit(13.))
             .text_color(colors::TEXT.to_hsla())
+            .child(measure)
             .child(
                 div().flex_1().child("Unsaved changes").children(
                     self.each_page(cx, |_, name, page| {

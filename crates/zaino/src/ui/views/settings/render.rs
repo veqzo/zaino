@@ -155,6 +155,15 @@ impl Render for SettingsPage {
 }
 
 impl SettingsPage {
+    fn target_title(&self, title: &str, cx: &Context<Self>) -> String {
+        if self.peers.len() > 1
+            && let Some(group) = &self.connections
+        {
+            let group = group.read(cx);
+            return format!("{title} · {}", group.name(group.selected()));
+        }
+        title.to_owned()
+    }
     fn section_cards(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let cards = div()
             .debug_selector(|| "settings-content".into())

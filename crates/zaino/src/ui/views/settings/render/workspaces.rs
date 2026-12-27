@@ -251,7 +251,7 @@ impl SettingsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut view = card("Workspaces").child(
+        let mut view = card(self.target_title("Workspaces", cx)).child(
             div()
                 .flex()
                 .w_full()

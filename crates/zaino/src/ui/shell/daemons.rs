@@ -1021,6 +1021,32 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn settings_target_titles(app: &mut TestAppContext) {
+        let (_rt, root, mut view) = settings_window(app).await;
+        for (workspaces, approvals) in [
+            (
+                "card-title-Workspaces · Local",
+                "card-title-Machine approvals · Local",
+            ),
+            ("card-title-Workspaces", "card-title-Machine approvals"),
+        ] {
+            for (section, title) in [("Workspaces", workspaces), ("Approvals", approvals)] {
+                view.run_until_parked_with_frame();
+                let bounds = view.drawn_bounds(section).unwrap();
+                view.simulate_click(bounds.center(), Modifiers::default());
+                view.run_until_parked_with_frame();
+                assert!(view.drawn_bounds(title).is_some());
+            }
+            if workspaces != "card-title-Workspaces" {
+                root.update(&mut view, |shell, cx| {
+                    shell.remotes.clear();
+                    shell.rebuild_connections(cx);
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
     async fn settings_keyboard_navigation(app: &mut TestAppContext) {
         let (_rt, root, mut view) = settings_window(app).await;
         view.update(|window, cx| window.focus(&root.read(cx).root_focus.clone(), cx));

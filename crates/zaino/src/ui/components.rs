@@ -193,15 +193,18 @@ pub(crate) fn surface() -> Div {
         .bg(colors::BG_CARD.to_hsla())
 }
 
-pub(crate) fn card(title: &'static str) -> Div {
+pub(crate) fn card(title: impl Into<String>) -> Div {
+    let title = title.into();
+    let label = section_label(&title);
+    let selector = title.clone();
     surface()
-        .debug_selector(move || title.into())
+        .debug_selector(move || title.clone())
         .px(unit(16.))
         .py(unit(14.))
         .flex()
         .flex_col()
         .gap(unit(8.))
-        .child(section_label(title))
+        .child(label.debug_selector(move || format!("card-title-{selector}")))
 }
 
 pub(crate) fn switch(id: String, on: bool, window: &mut Window, cx: &mut App) -> Stateful<Div> {

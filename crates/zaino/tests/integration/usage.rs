@@ -7,8 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::TestBackgroundExecutorExt as _;
-use gpui::{Modifiers, TestAppContext, VisualTestContext};
+use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use tokio::runtime::{Builder, Runtime};
 use zaino_protocol::{
     HarnessKind, LineupAssignmentDto, LineupDto, LineupListResult, UsageGetResult, UsageSnapshot,
@@ -18,6 +17,8 @@ use zaino_protocol::{
 use zaino::assets::FontFamilies;
 use zaino::daemon_client::{DaemonClient as _, MockDaemonClient};
 use zaino::ui::ZainoShell;
+
+const RESET: u64 = 1_893_553_445;
 
 fn runtime() -> Arc<Runtime> {
     Arc::new(
@@ -47,17 +48,24 @@ fn fonts() -> FontFamilies {
     }
 }
 
-async fn start(
+async fn start_shell(
     app: &mut TestAppContext,
     rt: &Arc<Runtime>,
     client: &Arc<MockDaemonClient>,
-) -> VisualTestContext {
+) -> (Entity<ZainoShell>, VisualTestContext) {
     let mut init = client.initialize().await.expect("mock initialize");
     init.capabilities.usage = true;
     app.add_window_view(|_, cx| {
         ZainoShell::new_with_client(rt.clone(), fonts(), client.clone(), init, cx)
     })
-    .1
+}
+
+async fn start(
+    app: &mut TestAppContext,
+    rt: &Arc<Runtime>,
+    client: &Arc<MockDaemonClient>,
+) -> VisualTestContext {
+    start_shell(app, rt, client).await.1
 }
 
 #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
@@ -83,8 +91,6 @@ fn click(view: &mut VisualTestContext, selector: &'static str) {
     view.simulate_click(bounds.center(), Modifiers::default());
     view.run_until_parked_with_frame();
 }
-
-const RESET: u64 = 1_893_553_445;
 
 fn fixture(harness: HarnessKind, five_hour: f64, week: f64, observed: u64) -> UsageGetResult {
     let windows = [
@@ -115,42 +121,279 @@ fn fixture(harness: HarnessKind, five_hour: f64, week: f64, observed: u64) -> Us
     }
 }
 
-fn with_reset(mut usage: UsageGetResult, reset: u64) -> UsageGetResult {
-    for snapshot in usage.harnesses.values_mut() {
-        snapshot.resets_at_epoch_seconds = Some(reset);
-        for window in &mut snapshot.windows {
-            window.resets_at_epoch_seconds = Some(reset);
-        }
+fn multi_usage(entries: Vec<(HarnessKind, UsageSnapshot)>) -> UsageGetResult {
+    UsageGetResult {
+        harnesses: entries
+            .into_iter()
+            .map(|(harness, snapshot)| (harness.as_str().to_owned(), snapshot))
+            .collect(),
     }
-    usage
 }
 
-#[gpui::test]
-async fn unknown_usage_appears_in_sidebar_and_opens_lineups(app: &mut TestAppContext) {
-    let rt = runtime();
-    let client = Arc::new(MockDaemonClient::new());
-    let mut view = start(app, &rt, &client).await;
-    let view = &mut view;
-    click(view, "usage-sidebar-claude-unknown");
-    assert!(view.drawn_bounds("usage-table-claude-5h-unknown").is_some());
+fn snapshot(status: UsageStatus, used: f64) -> UsageSnapshot {
+    let mut usage = fixture(HarnessKind::Claude, used, 1.0, RESET - 100);
+    let mut snapshot = usage.harnesses.remove("claude").expect("fake usage");
+    snapshot.status = status;
+    snapshot
 }
 
-#[gpui::test]
-async fn usage_sidebar_can_select_week_and_unpin_a_harness(app: &mut TestAppContext) {
-    let rt = runtime();
+fn lineup(id: &str, harness: HarnessKind) -> LineupDto {
+    lineup_with_roles(id, &[("Default", harness)], None)
+}
+
+fn lineup_with_roles(id: &str, roles: &[(&str, HarnessKind)], fallback: Option<&str>) -> LineupDto {
+    LineupDto {
+        id: id.into(),
+        name: id.into(),
+        description: String::new(),
+        fallback: fallback.map(str::to_owned),
+        thresholds: BTreeMap::new(),
+        roles: roles
+            .iter()
+            .map(|(role, harness)| {
+                (
+                    (*role).into(),
+                    LineupAssignmentDto {
+                        harness: (*harness).as_str().into(),
+                        model: None,
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+fn switching_client() -> Arc<MockDaemonClient> {
     let client = Arc::new(MockDaemonClient::new());
-    client.set_usage(fixture(HarnessKind::Claude, 90.0, 40.0, RESET - 100));
-    let mut view = start(app, &rt, &client).await;
-    let view = &mut view;
-    wait_for(view, &rt, "the 5-hour Usage did not render", |view| {
-        view.drawn_bounds("usage-sidebar-claude-90%").is_some()
+    let mut day = lineup("day", HarnessKind::Claude);
+    day.fallback = Some("alternate".into());
+    day.thresholds = BTreeMap::from([(
+        "claude".into(),
+        BTreeMap::from([("five_hour".into(), 70), ("seven_day".into(), 90)]),
+    )]);
+    client.set_lineups(
+        LineupListResult {
+            active_id: Some(day.id.clone()),
+            machine: None,
+            lineups: vec![day, lineup("alternate", HarnessKind::Agy)],
+        },
+        None,
+    );
+
+    client
+}
+
+fn open_lineups(view: &mut VisualTestContext, rt: &Runtime) {
+    click(view, "nav-lineups");
+    wait_for(view, rt, "Lineups page did not open", |view| {
+        view.drawn_bounds("lineup-page").is_some()
     });
-    click(view, "week");
-    assert!(view.drawn_bounds("usage-sidebar-claude-40%").is_some());
-    click(view, "usage-pins");
+}
+
+fn assert_no_legacy_usage_chrome(view: &mut VisualTestContext) {
+    for selector in [
+        "usage-notice",
+        "usage-badge",
+        "usage-dismiss",
+        "suggestion-switch",
+        "suggestion-dismiss",
+    ] {
+        assert!(
+            view.drawn_bounds(selector).is_none(),
+            "{selector} must not show"
+        );
+    }
+}
+
+fn active_lineup(client: &MockDaemonClient, rt: &Runtime) -> Option<String> {
+    rt.block_on(client.lineup_list())
+        .expect("Lineups")
+        .active_id
+}
+
+#[gpui::test]
+async fn unknown_usage_appears_in_lineups_table_and_not_on_the_line(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = Arc::new(MockDaemonClient::new());
+    let mut view = start(app, &rt, &client).await;
+    let view = &mut view;
+    wait_for(view, &rt, "usage line did not render", |view| {
+        view.drawn_bounds("usage-line").is_some()
+    });
+    assert!(view.drawn_bounds("usage-entry-claude").is_none());
+    open_lineups(view, &rt);
+    wait_for(view, &rt, "unknown usage did not render", |view| {
+        view.drawn_bounds("usage-table-claude-5h-unknown").is_some()
+    });
+    assert!(view.drawn_bounds("usage-entry-claude").is_none());
+}
+
+#[gpui::test]
+async fn usage_line_shows_both_values_and_only_harnesses_with_data(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = Arc::new(MockDaemonClient::new());
+    client.set_usage(multi_usage(vec![
+        (
+            HarnessKind::Claude,
+            fixture(HarnessKind::Claude, 90.0, 40.0, RESET - 100)
+                .harnesses
+                .remove("claude")
+                .expect("claude"),
+        ),
+        (HarnessKind::Agy, UsageSnapshot::default()),
+    ]));
+    let mut view = start(app, &rt, &client).await;
+    let view = &mut view;
+    wait_for(view, &rt, "usage line did not render", |view| {
+        view.drawn_bounds("usage-entry-claude").is_some()
+    });
+    assert!(view.drawn_bounds("usage-line-claude-5h-90%").is_some());
+    assert!(view.drawn_bounds("usage-line-claude-week-40%").is_some());
+    let icon = view.drawn_bounds("usage-icon-claude").expect("grey icon");
+    assert_eq!(icon.size.width, gpui::px(11.0));
+    assert_eq!(icon.size.height, gpui::px(11.0));
+    assert!(view.drawn_bounds("usage-entry-agy").is_none());
+}
+
+#[gpui::test]
+async fn usage_popover_pins_harnesses_and_keeps_saved_empty_apart_from_no_choice(
+    app: &mut TestAppContext,
+) {
+    let rt = runtime();
+    let client = Arc::new(MockDaemonClient::new());
+    client.set_usage(fixture(HarnessKind::Claude, 86.0, 41.0, RESET - 100));
+    let mut view = start(app, &rt, &client).await;
+    let view = &mut view;
+    wait_for(view, &rt, "usage line did not render", |view| {
+        view.drawn_bounds("usage-line-claude-5h-86%").is_some()
+    });
+    click(view, "usage-line");
+    wait_for(view, &rt, "usage popover did not open", |view| {
+        view.drawn_bounds("usage-popover").is_some()
+    });
+    for selector in [
+        "claude",
+        "agy",
+        "codex",
+        "opencode",
+        "usage-pin-claude-checked",
+        "usage-pin-agy-unchecked",
+        "usage-popover-claude-5h-86%",
+        "usage-popover-claude-week-41%",
+        "usage-reset-claude-5h",
+        "usage-reset-claude-week",
+    ] {
+        assert!(view.drawn_bounds(selector).is_some(), "{selector}");
+    }
+    assert!(
+        view.drawn_bounds("usage-reset-agy-5h").is_none(),
+        "a Harness without reset times must not show a line of dashes"
+    );
+
+    click(view, "agy");
+    wait_for(view, &rt, "agy pin did not show", |view| {
+        view.drawn_bounds("usage-line-agy-5h-–").is_some()
+            && view.drawn_bounds("usage-line-agy-week-–").is_some()
+    });
+    assert!(view.drawn_bounds("usage-line-claude-5h-86%").is_some());
+    assert!(view.drawn_bounds("usage-pin-agy-checked").is_some());
+
     click(view, "claude");
-    assert!(view.drawn_bounds("usage-sidebar-claude-40%").is_none());
-    assert!(view.drawn_bounds("usage-sidebar-agy-unknown").is_some());
+    wait_for(view, &rt, "claude pin did not clear", |view| {
+        view.drawn_bounds("usage-entry-claude").is_none()
+    });
+    assert!(view.drawn_bounds("usage-entry-agy").is_some());
+
+    click(view, "agy");
+    wait_for(
+        view,
+        &rt,
+        "empty pin choice did not clear the line",
+        |view| view.drawn_bounds("usage-entry-agy").is_none(),
+    );
+    assert!(view.drawn_bounds("usage-pin-agy-unchecked").is_some());
+    assert!(view.drawn_bounds("usage-pin-claude-unchecked").is_some());
+    assert!(view.drawn_bounds("usage-line").is_some());
+
+    click(view, "agy");
+    wait_for(
+        view,
+        &rt,
+        "pinned harness without data did not return",
+        |view| view.drawn_bounds("usage-line-agy-5h-–").is_some(),
+    );
+}
+
+#[gpui::test]
+async fn usage_popover_works_with_keyboard_and_closes_with_escape(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = Arc::new(MockDaemonClient::new());
+    client.set_usage(fixture(HarnessKind::Claude, 86.0, 41.0, RESET - 100));
+    let mut view = start(app, &rt, &client).await;
+    let view = &mut view;
+    wait_for(view, &rt, "usage line did not render", |view| {
+        view.drawn_bounds("usage-line").is_some()
+    });
+    click(view, "usage-line");
+    wait_for(view, &rt, "usage popover did not open", |view| {
+        view.drawn_bounds("usage-popover").is_some()
+    });
+    view.simulate_keystrokes("down");
+    view.simulate_keystrokes("enter");
+    wait_for(view, &rt, "keyboard did not pin agy", |view| {
+        view.drawn_bounds("usage-pin-agy-checked").is_some()
+    });
+    view.simulate_keystrokes("escape");
+    wait_for(view, &rt, "escape did not close the popover", |view| {
+        view.drawn_bounds("usage-popover").is_none()
+    });
+    assert!(view.drawn_bounds("usage-line-agy-5h-–").is_some());
+    view.simulate_keystrokes("enter");
+    wait_for(view, &rt, "enter did not reopen the focused line", |view| {
+        view.drawn_bounds("usage-popover").is_some()
+    });
+    view.simulate_keystrokes("escape");
+    view.run_until_parked_with_frame();
+}
+
+#[gpui::test]
+async fn usage_line_wraps_more_than_two_harnesses_at_100_and_150_percent(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = Arc::new(MockDaemonClient::new());
+    let all = HarnessKind::ALL.map(|harness| {
+        (
+            harness,
+            fixture(harness, 20.0, 30.0, RESET - 100)
+                .harnesses
+                .remove(harness.as_str())
+                .expect("fake usage"),
+        )
+    });
+    client.set_usage(multi_usage(all.into()));
+    let (shell, mut view) = start_shell(app, &rt, &client).await;
+    let view = &mut view;
+    wait_for(view, &rt, "usage line did not render", |view| {
+        view.drawn_bounds("usage-entry-opencode").is_some()
+    });
+    for rem in [16.0, 24.0] {
+        view.update(|window, _| window.set_rem_size(gpui::px(rem)));
+        shell.update(view, |_, cx| cx.notify());
+        view.run_until_parked_with_frame();
+        let claude = view.drawn_bounds("usage-entry-claude").expect("claude");
+        let agy = view.drawn_bounds("usage-entry-agy").expect("agy");
+        let codex = view.drawn_bounds("usage-entry-codex").expect("codex");
+        let opencode = view.drawn_bounds("usage-entry-opencode").expect("opencode");
+        assert_eq!(claude.top(), agy.top(), "two Harnesses on the first line");
+        assert_eq!(
+            codex.top(),
+            opencode.top(),
+            "two Harnesses on the second line"
+        );
+        assert!(
+            codex.top() >= claude.bottom(),
+            "more than two Harnesses wrap: {claude:?} {codex:?}"
+        );
+    }
 }
 
 #[gpui::test]
@@ -189,8 +432,7 @@ async fn lineups_manual_refresh_displays_agy_windows(app: &mut TestAppContext) {
     client.set_usage_after_refresh(refreshed);
     let mut view = start(app, &rt, &client).await;
     let view = &mut view;
-    click(view, "nav-lineups");
-    assert!(view.drawn_bounds("usage-sidebar-agy-unknown").is_some());
+    open_lineups(view, &rt);
     assert!(view.drawn_bounds("usage-table-agy-5h-unknown").is_some());
     assert!(view.drawn_bounds("usage-table-agy-week-unknown").is_some());
     wait_for(
@@ -218,337 +460,31 @@ async fn lineups_manual_refresh_displays_agy_windows(app: &mut TestAppContext) {
     ] {
         assert!(view.drawn_bounds(selector).is_some(), "{selector}");
     }
-    assert!(view.drawn_bounds("usage-sidebar-agy-18%").is_some());
-    click(view, "week");
-    assert!(view.drawn_bounds("usage-sidebar-agy-5%").is_some());
-}
-
-fn lineup(id: &str, harness: HarnessKind) -> LineupDto {
-    lineup_with_roles(id, &[("Default", harness)], None)
-}
-
-fn lineup_with_roles(id: &str, roles: &[(&str, HarnessKind)], fallback: Option<&str>) -> LineupDto {
-    LineupDto {
-        id: id.into(),
-        name: id.into(),
-        description: String::new(),
-        fallback: fallback.map(str::to_owned),
-        thresholds: BTreeMap::new(),
-        roles: roles
-            .iter()
-            .map(|(role, harness)| {
-                (
-                    (*role).into(),
-                    LineupAssignmentDto {
-                        harness: (*harness).as_str().into(),
-                        model: None,
-                    },
-                )
-            })
-            .collect(),
-    }
-}
-
-fn multi_usage(entries: Vec<(HarnessKind, UsageSnapshot)>) -> UsageGetResult {
-    UsageGetResult {
-        harnesses: entries
-            .into_iter()
-            .map(|(harness, snapshot)| (harness.as_str().to_owned(), snapshot))
-            .collect(),
-    }
-}
-
-fn snapshot(status: UsageStatus, used: f64) -> UsageSnapshot {
-    let mut usage = fixture(HarnessKind::Claude, used, 1.0, RESET - 100);
-    let mut snapshot = usage.harnesses.remove("claude").expect("fake usage");
-    snapshot.status = status;
-    snapshot
-}
-
-fn switching_client() -> Arc<MockDaemonClient> {
-    let client = Arc::new(MockDaemonClient::new());
-    let mut day = lineup("day", HarnessKind::Claude);
-    day.fallback = Some("alternate".into());
-    day.thresholds = BTreeMap::from([(
-        "claude".into(),
-        BTreeMap::from([("five_hour".into(), 70), ("seven_day".into(), 90)]),
-    )]);
-    client.set_lineups(
-        LineupListResult {
-            active_id: Some(day.id.clone()),
-            machine: None,
-            lineups: vec![day, lineup("alternate", HarnessKind::Agy)],
-        },
-        None,
-    );
-
-    client
+    assert!(view.drawn_bounds("usage-line-agy-5h-18%").is_some());
+    assert!(view.drawn_bounds("usage-line-agy-week-5%").is_some());
 }
 
 #[gpui::test]
-async fn threshold_toast_waits_for_confirmation(app: &mut TestAppContext) {
+async fn threshold_suggestion_appears_at_the_configured_threshold(app: &mut TestAppContext) {
     let rt = runtime();
     let client = switching_client();
     client.set_usage(fixture(HarnessKind::Claude, 69.0, 1.0, RESET - 100));
     let mut view = start(app, &rt, &client).await;
     let view = &mut view;
+    open_lineups(view, &rt);
     wait_for(view, &rt, "usage did not load", |view| {
-        view.drawn_bounds("usage-sidebar-claude-69%").is_some()
+        view.drawn_bounds("usage-line-claude-5h-69%").is_some()
     });
-    assert!(view.drawn_bounds("suggestion-switch").is_none());
+    assert!(view.drawn_bounds("usage-suggestion").is_none());
     client.set_usage(fixture(HarnessKind::Claude, 70.0, 1.0, RESET - 99));
-    wait_for(view, &rt, "missing threshold toast", |view| {
-        view.drawn_bounds("suggestion-switch").is_some()
+    wait_for(view, &rt, "threshold suggestion did not appear", |view| {
+        view.drawn_bounds("usage-switch").is_some()
     });
-    click(view, "suggestion-dismiss");
-    view.run_until_parked_with_frame();
-    assert!(view.drawn_bounds("suggestion-switch").is_none());
-    client.set_usage(fixture(HarnessKind::Claude, 71.0, 90.0, RESET - 98));
-    wait_for(view, &rt, "missing weekly toast", |view| {
-        view.drawn_bounds("suggestion-switch").is_some()
-    });
-    assert_eq!(
-        client
-            .lineup_list()
-            .await
-            .expect("Lineups")
-            .active_id
-            .as_deref(),
-        Some("day")
-    );
+    assert_no_legacy_usage_chrome(view);
+    assert_eq!(active_lineup(&client, &rt).as_deref(), Some("day"));
 }
 
-#[gpui::test]
-async fn dismissed_notice_ignores_small_reset_changes(app: &mut TestAppContext) {
-    let rt = runtime();
-    let client = switching_client();
-    client.set_usage(fixture(HarnessKind::Claude, 75.0, 1.0, RESET - 100));
-    let mut view = start(app, &rt, &client).await;
-    let view = &mut view;
-    wait_for(view, &rt, "missing threshold toast", |view| {
-        view.drawn_bounds("suggestion-dismiss").is_some()
-    });
-    click(view, "suggestion-dismiss");
-    view.run_until_parked_with_frame();
-    assert!(view.drawn_bounds("suggestion-switch").is_none());
-
-    client.set_usage(with_reset(
-        fixture(HarnessKind::Claude, 76.0, 1.0, RESET - 100),
-        RESET + 5,
-    ));
-    wait_for(view, &rt, "shifted reset reading did not load", |view| {
-        view.drawn_bounds("usage-sidebar-claude-76%").is_some()
-    });
-    assert!(view.drawn_bounds("suggestion-switch").is_none());
-
-    client.set_usage(with_reset(
-        fixture(HarnessKind::Claude, 77.0, 1.0, RESET - 100),
-        RESET + 3600,
-    ));
-    wait_for(view, &rt, "missing later-window toast", |view| {
-        view.drawn_bounds("suggestion-switch").is_some()
-    });
-}
-
-#[gpui::test]
-async fn dismissed_notice_tolerance_does_not_accumulate(app: &mut TestAppContext) {
-    let rt = runtime();
-    let client = switching_client();
-    client.set_usage(fixture(HarnessKind::Claude, 75.0, 1.0, RESET - 100));
-    let mut view = start(app, &rt, &client).await;
-    let view = &mut view;
-    wait_for(view, &rt, "missing threshold toast", |view| {
-        view.drawn_bounds("suggestion-dismiss").is_some()
-    });
-    click(view, "suggestion-dismiss");
-    view.run_until_parked_with_frame();
-    for (used, reset) in [(76.0, RESET + 5), (77.0, RESET + 50)] {
-        client.set_usage(with_reset(
-            fixture(HarnessKind::Claude, used, 1.0, RESET - 100),
-            reset,
-        ));
-        let selector: &'static str = format!("usage-sidebar-claude-{used:.0}%").leak();
-        wait_for(view, &rt, "shifted reset reading did not load", |view| {
-            view.drawn_bounds(selector).is_some()
-        });
-        assert!(view.drawn_bounds("suggestion-switch").is_none());
-    }
-    client.set_usage(with_reset(
-        fixture(HarnessKind::Claude, 78.0, 1.0, RESET - 100),
-        RESET + 61,
-    ));
-    wait_for(view, &rt, "missing later-window toast", |view| {
-        view.drawn_bounds("suggestion-switch").is_some()
-    });
-}
-
-#[gpui::test]
-async fn limit_hit_after_dismissal_offers_a_new_switch(app: &mut TestAppContext) {
-    let rt = runtime();
-    let client = switching_client();
-    let mut usage = fixture(HarnessKind::Claude, 75.0, 1.0, RESET - 100);
-    client.set_usage(usage.clone());
-    let mut view = start(app, &rt, &client).await;
-    let view = &mut view;
-    wait_for(view, &rt, "missing threshold toast", |view| {
-        view.drawn_bounds("suggestion-dismiss").is_some()
-    });
-    click(view, "suggestion-dismiss");
-    view.run_until_parked_with_frame();
-    assert!(view.drawn_bounds("suggestion-switch").is_none());
-    let snapshot = usage.harnesses.get_mut("claude").expect("fake usage");
-    snapshot.status = UsageStatus::Limited;
-    snapshot.resets_at_epoch_seconds = Some(RESET);
-    client.set_usage(usage);
-    wait_for(view, &rt, "missing limit toast", |view| {
-        view.drawn_bounds("suggestion-switch").is_some()
-    });
-    assert_eq!(
-        client
-            .lineup_list()
-            .await
-            .expect("Lineups")
-            .active_id
-            .as_deref(),
-        Some("day")
-    );
-}
-
-#[gpui::test]
-async fn agy_limit_suggests_once_per_reset_and_waits_for_confirmation(app: &mut TestAppContext) {
-    let rt = runtime();
-    let client = Arc::new(MockDaemonClient::new());
-    let mut day = lineup("day", HarnessKind::Agy);
-    day.fallback = Some("alternate".into());
-    client.set_lineups(
-        LineupListResult {
-            active_id: Some(day.id.clone()),
-            machine: None,
-            lineups: vec![day, lineup("alternate", HarnessKind::Claude)],
-        },
-        None,
-    );
-    let limited = |reset| {
-        let mut usage = fixture(HarnessKind::Agy, 1.0, 1.0, reset - 100);
-        let snapshot = usage.harnesses.get_mut("agy").expect("fake usage");
-        snapshot.status = UsageStatus::Limited;
-        snapshot.windows.clear();
-        snapshot.resets_at_epoch_seconds = Some(reset);
-        usage
-    };
-    client.set_usage(limited(RESET));
-    let mut view = start(app, &rt, &client).await;
-    let view = &mut view;
-    wait_for(view, &rt, "missing limit suggestion", |view| {
-        view.drawn_bounds("suggestion-dismiss").is_some()
-    });
-    click(view, "suggestion-dismiss");
-    client.set_usage(limited(RESET));
-    view.run_until_parked_with_frame();
-    assert!(view.drawn_bounds("suggestion-switch").is_none());
-    client.set_usage(limited(RESET + 3600));
-    wait_for(view, &rt, "missing new limit suggestion", |view| {
-        view.drawn_bounds("suggestion-switch").is_some()
-    });
-    assert_eq!(
-        client
-            .lineup_list()
-            .await
-            .expect("Lineups")
-            .active_id
-            .as_deref(),
-        Some("day")
-    );
-    click(view, "suggestion-switch");
-    wait_for(view, &rt, "limit notice stayed open", |view| {
-        view.drawn_bounds("usage-notice").is_none()
-    });
-    assert_eq!(
-        client
-            .lineup_list()
-            .await
-            .expect("Lineups")
-            .active_id
-            .as_deref(),
-        Some("alternate")
-    );
-}
-
-#[gpui::test]
-async fn limit_toast_offers_return_only_after_reset(app: &mut TestAppContext) {
-    let rt = runtime();
-    let client = switching_client();
-    let mut usage = fixture(HarnessKind::Claude, 1.0, 1.0, RESET - 100);
-    let snapshot = usage.harnesses.get_mut("claude").expect("fake usage");
-    snapshot.status = UsageStatus::Limited;
-    snapshot.windows.clear();
-    snapshot.resets_at_epoch_seconds = Some(RESET);
-    client.set_usage(usage);
-    let mut view = start(app, &rt, &client).await;
-    let view = &mut view;
-    wait_for(view, &rt, "missing limit toast", |view| {
-        view.drawn_bounds("suggestion-switch").is_some()
-    });
-    click(view, "suggestion-switch");
-    wait_for(view, &rt, "limit notice stayed open", |view| {
-        view.drawn_bounds("usage-notice").is_none()
-    });
-    client.set_usage(fixture(HarnessKind::Claude, 2.0, 1.0, RESET - 1));
-    wait_for(view, &rt, "missing pre-reset reading", |view| {
-        view.drawn_bounds("usage-sidebar-claude-2%").is_some()
-    });
-    assert!(view.drawn_bounds("suggestion-switch").is_none());
-    client.set_usage(fixture(HarnessKind::Claude, 0.0, 1.0, RESET));
-    wait_for(view, &rt, "missing return toast", |view| {
-        view.drawn_bounds("suggestion-switch").is_some()
-    });
-    assert_eq!(
-        client
-            .lineup_list()
-            .await
-            .expect("Lineups")
-            .active_id
-            .as_deref(),
-        Some("alternate")
-    );
-    click(view, "suggestion-switch");
-    wait_for(view, &rt, "return notice stayed open", |view| {
-        view.drawn_bounds("usage-notice").is_none()
-    });
-    assert_eq!(
-        client
-            .lineup_list()
-            .await
-            .expect("Lineups")
-            .active_id
-            .as_deref(),
-        Some("day")
-    );
-}
-
-/// The notice opens and collapses on GPUI's clock, so a wait has to advance it.
-fn settle_notice(view: &mut VisualTestContext) {
-    view.background_executor()
-        .advance_clock(Duration::from_millis(250));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a test compares with a full redraw"
-    )]
-    view.update(|window, _| window.refresh());
-    view.run_until_parked_with_frame();
-}
-
-fn notice_open(view: &mut VisualTestContext) -> bool {
-    settle_notice(view);
-    view.drawn_bounds("usage-switch").is_some()
-}
-
-fn notice_closed(view: &mut VisualTestContext) -> bool {
-    settle_notice(view);
-    view.drawn_bounds("usage-notice").is_none()
-}
-
-async fn assert_notice_without_switch(
+async fn assert_no_suggestion_without_confirmed_alternative(
     app: &mut TestAppContext,
     lineups: LineupListResult,
     usage: UsageGetResult,
@@ -560,26 +496,19 @@ async fn assert_notice_without_switch(
     client.set_usage(usage);
     let mut view = start(app, &rt, &client).await;
     let view = &mut view;
-    wait_for(view, &rt, "usage notice did not appear", |view| {
-        settle_notice(view);
-        view.drawn_bounds("usage-dismiss").is_some()
+    open_lineups(view, &rt);
+    wait_for(view, &rt, "usage line did not load", |view| {
+        view.drawn_bounds("usage-line-claude-5h-75%").is_some()
+            || view.drawn_bounds("usage-line-claude-5h-85%").is_some()
     });
-    assert!(view.drawn_bounds("usage-notice").is_some());
+    assert!(view.drawn_bounds("usage-suggestion").is_none());
     assert!(view.drawn_bounds("usage-switch").is_none());
-    assert!(view.drawn_bounds("suggestion-switch").is_none());
-    assert_eq!(
-        client
-            .lineup_list()
-            .await
-            .expect("Lineups")
-            .active_id
-            .as_deref(),
-        Some(active)
-    );
+    assert_no_legacy_usage_chrome(view);
+    assert_eq!(active_lineup(&client, &rt).as_deref(), Some(active));
 }
 
 #[gpui::test]
-async fn fallback_with_same_limited_harness_keeps_notice_without_switch(app: &mut TestAppContext) {
+async fn fallback_with_same_limited_harness_keeps_no_suggestion(app: &mut TestAppContext) {
     let mut day = lineup("day", HarnessKind::Claude);
     day.fallback = Some("alternate".into());
     day.thresholds =
@@ -587,7 +516,7 @@ async fn fallback_with_same_limited_harness_keeps_notice_without_switch(app: &mu
     let mut alternate = lineup("alternate", HarnessKind::Claude);
     alternate.thresholds =
         BTreeMap::from([("claude".into(), BTreeMap::from([("five_hour".into(), 95)]))]);
-    assert_notice_without_switch(
+    assert_no_suggestion_without_confirmed_alternative(
         app,
         LineupListResult {
             active_id: Some("day".into()),
@@ -604,11 +533,11 @@ async fn fallback_with_same_limited_harness_keeps_notice_without_switch(app: &mu
 }
 
 #[gpui::test]
-async fn fallback_on_a_limited_harness_keeps_notice_without_switch(app: &mut TestAppContext) {
+async fn fallback_on_a_limited_harness_keeps_no_suggestion(app: &mut TestAppContext) {
     let mut day = lineup("day", HarnessKind::Claude);
     day.fallback = Some("alternate".into());
     let alternate = lineup("alternate", HarnessKind::Agy);
-    assert_notice_without_switch(
+    assert_no_suggestion_without_confirmed_alternative(
         app,
         LineupListResult {
             active_id: Some("day".into()),
@@ -625,13 +554,13 @@ async fn fallback_on_a_limited_harness_keeps_notice_without_switch(app: &mut Tes
 }
 
 #[gpui::test]
-async fn fallback_above_its_threshold_keeps_notice_without_switch(app: &mut TestAppContext) {
+async fn fallback_above_its_threshold_keeps_no_suggestion(app: &mut TestAppContext) {
     let mut day = lineup("day", HarnessKind::Claude);
     day.fallback = Some("alternate".into());
     let mut alternate = lineup("alternate", HarnessKind::Agy);
     alternate.thresholds =
         BTreeMap::from([("agy".into(), BTreeMap::from([("five_hour".into(), 80)]))]);
-    assert_notice_without_switch(
+    assert_no_suggestion_without_confirmed_alternative(
         app,
         LineupListResult {
             active_id: Some("day".into()),
@@ -648,7 +577,7 @@ async fn fallback_above_its_threshold_keeps_notice_without_switch(app: &mut Test
 }
 
 #[gpui::test]
-async fn fallback_without_each_active_role_keeps_notice_without_switch(app: &mut TestAppContext) {
+async fn fallback_without_each_active_role_keeps_no_suggestion(app: &mut TestAppContext) {
     let day = lineup_with_roles(
         "day",
         &[
@@ -658,7 +587,7 @@ async fn fallback_without_each_active_role_keeps_notice_without_switch(app: &mut
         Some("alternate"),
     );
     let alternate = lineup("alternate", HarnessKind::Agy);
-    assert_notice_without_switch(
+    assert_no_suggestion_without_confirmed_alternative(
         app,
         LineupListResult {
             active_id: Some("day".into()),
@@ -700,23 +629,15 @@ async fn fallback_with_unknown_status_still_offers_switch(app: &mut TestAppConte
     ]));
     let mut view = start(app, &rt, &client).await;
     let view = &mut view;
-    wait_for(view, &rt, "notice did not offer the switch", notice_open);
+    open_lineups(view, &rt);
+    wait_for(view, &rt, "suggestion did not offer the switch", |view| {
+        view.drawn_bounds("usage-switch").is_some()
+    });
     click(view, "usage-switch");
-    wait_for(
-        view,
-        &rt,
-        "notice did not close after switch",
-        notice_closed,
-    );
-    assert_eq!(
-        client
-            .lineup_list()
-            .await
-            .expect("Lineups")
-            .active_id
-            .as_deref(),
-        Some("alternate")
-    );
+    wait_for(view, &rt, "suggestion did not close after switch", |view| {
+        view.drawn_bounds("usage-suggestion").is_none()
+    });
+    assert_eq!(active_lineup(&client, &rt).as_deref(), Some("alternate"));
 }
 
 #[gpui::test]
@@ -752,42 +673,28 @@ async fn return_offer_follows_the_same_takeover_rule(app: &mut TestAppContext) {
     client.set_usage(usage);
     let mut view = start(app, &rt, &client).await;
     let view = &mut view;
-    wait_for(view, &rt, "notice did not offer the switch", notice_open);
-    click(view, "usage-switch");
-    wait_for(
-        view,
-        &rt,
-        "notice did not close after switch",
-        notice_closed,
-    );
-    assert_eq!(
-        client
-            .lineup_list()
-            .await
-            .expect("Lineups")
-            .active_id
-            .as_deref(),
-        Some("alternate")
-    );
-    client.set_usage(fixture(HarnessKind::Claude, 0.0, 1.0, RESET));
-    wait_for(view, &rt, "return notice did not appear", |view| {
-        settle_notice(view);
-        view.drawn_bounds("usage-dismiss").is_some()
+    open_lineups(view, &rt);
+    wait_for(view, &rt, "suggestion did not offer the switch", |view| {
+        view.drawn_bounds("usage-switch").is_some()
     });
-    assert!(view.drawn_bounds("usage-switch").is_none());
-    assert_eq!(
-        client
-            .lineup_list()
-            .await
-            .expect("Lineups")
-            .active_id
-            .as_deref(),
-        Some("alternate")
-    );
+    click(view, "usage-switch");
+    wait_for(view, &rt, "suggestion did not close after switch", |view| {
+        view.drawn_bounds("usage-suggestion").is_none()
+    });
+    assert_eq!(active_lineup(&client, &rt).as_deref(), Some("alternate"));
+    let mut reset = fixture(HarnessKind::Claude, 0.0, 1.0, RESET);
+    if let Some(claude) = reset.harnesses.get_mut("claude") {
+        claude.resets_at_epoch_seconds = Some(RESET);
+    }
+    client.set_usage(reset);
+    wait_for(view, &rt, "reset usage did not render", |view| {
+        view.drawn_bounds("usage-line-claude-5h-0%").is_some()
+    });
+    assert!(view.drawn_bounds("usage-suggestion").is_none());
 }
 
 #[gpui::test]
-async fn usage_notice_switches_only_on_confirmation_and_offers_switch_back(
+async fn usage_suggestion_switches_only_on_confirmation_and_offers_switch_back(
     app: &mut TestAppContext,
 ) {
     let rt = runtime();
@@ -795,45 +702,101 @@ async fn usage_notice_switches_only_on_confirmation_and_offers_switch_back(
     client.set_usage(fixture(HarnessKind::Claude, 75.0, 1.0, RESET - 100));
     let mut view = start(app, &rt, &client).await;
     let view = &mut view;
-    wait_for(view, &rt, "threshold notice did not appear", notice_open);
-    assert_eq!(
-        client
-            .lineup_list()
-            .await
-            .expect("Lineups")
-            .active_id
-            .as_deref(),
-        Some("day")
-    );
+    open_lineups(view, &rt);
+    wait_for(view, &rt, "threshold suggestion did not appear", |view| {
+        view.drawn_bounds("usage-switch").is_some()
+    });
+    assert_eq!(active_lineup(&client, &rt).as_deref(), Some("day"));
     click(view, "usage-switch");
-    wait_for(
-        view,
-        &rt,
-        "notice did not close after switch",
-        notice_closed,
-    );
-    assert_eq!(
-        client
-            .lineup_list()
-            .await
-            .expect("Lineups")
-            .active_id
-            .as_deref(),
-        Some("alternate")
-    );
+    wait_for(view, &rt, "suggestion did not close after switch", |view| {
+        view.drawn_bounds("usage-suggestion").is_none()
+    });
+    assert_eq!(active_lineup(&client, &rt).as_deref(), Some("alternate"));
     client.set_usage(fixture(HarnessKind::Claude, 0.0, 1.0, RESET + 100));
-    wait_for(view, &rt, "switch-back offer did not appear", notice_open);
+    wait_for(view, &rt, "switch-back offer did not appear", |view| {
+        view.drawn_bounds("usage-suggestion-Claude Code Usage has reset.")
+            .is_some()
+    });
     click(view, "usage-switch");
-    wait_for(view, &rt, "switch-back offer did not close", notice_closed);
-    assert_eq!(
-        client
-            .lineup_list()
-            .await
-            .expect("Lineups")
-            .active_id
-            .as_deref(),
-        Some("day")
+    wait_for(view, &rt, "switch-back offer did not close", |view| {
+        view.drawn_bounds("usage-suggestion").is_none()
+    });
+    assert_eq!(active_lineup(&client, &rt).as_deref(), Some("day"));
+}
+
+#[gpui::test]
+async fn agy_limit_suggests_and_waits_for_confirmation(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = Arc::new(MockDaemonClient::new());
+    let mut day = lineup("day", HarnessKind::Agy);
+    day.fallback = Some("alternate".into());
+    client.set_lineups(
+        LineupListResult {
+            active_id: Some(day.id.clone()),
+            machine: None,
+            lineups: vec![day, lineup("alternate", HarnessKind::Claude)],
+        },
+        None,
     );
+    let limited = |reset| {
+        let mut usage = fixture(HarnessKind::Agy, 1.0, 1.0, reset - 100);
+        let snapshot = usage.harnesses.get_mut("agy").expect("fake usage");
+        snapshot.status = UsageStatus::Limited;
+        snapshot.windows.clear();
+        snapshot.resets_at_epoch_seconds = Some(reset);
+        usage
+    };
+    client.set_usage(limited(RESET));
+    let mut view = start(app, &rt, &client).await;
+    let view = &mut view;
+    open_lineups(view, &rt);
+    wait_for(view, &rt, "missing limit suggestion", |view| {
+        view.drawn_bounds("usage-switch").is_some()
+    });
+    assert_no_legacy_usage_chrome(view);
+    assert_eq!(active_lineup(&client, &rt).as_deref(), Some("day"));
+    click(view, "usage-switch");
+    wait_for(view, &rt, "suggestion did not close after switch", |view| {
+        view.drawn_bounds("usage-suggestion").is_none()
+    });
+    assert_eq!(active_lineup(&client, &rt).as_deref(), Some("alternate"));
+}
+
+#[gpui::test]
+async fn limit_suggestion_offers_return_only_after_reset(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = switching_client();
+    let mut usage = fixture(HarnessKind::Claude, 1.0, 1.0, RESET - 100);
+    let snapshot = usage.harnesses.get_mut("claude").expect("fake usage");
+    snapshot.status = UsageStatus::Limited;
+    snapshot.windows.clear();
+    snapshot.resets_at_epoch_seconds = Some(RESET);
+    client.set_usage(usage);
+    let mut view = start(app, &rt, &client).await;
+    let view = &mut view;
+    open_lineups(view, &rt);
+    wait_for(view, &rt, "missing limit suggestion", |view| {
+        view.drawn_bounds("usage-switch").is_some()
+    });
+    click(view, "usage-switch");
+    wait_for(view, &rt, "suggestion did not close after switch", |view| {
+        view.drawn_bounds("usage-suggestion").is_none()
+    });
+    client.set_usage(fixture(HarnessKind::Claude, 2.0, 1.0, RESET - 1));
+    wait_for(view, &rt, "missing pre-reset reading", |view| {
+        view.drawn_bounds("usage-line-claude-5h-2%").is_some()
+    });
+    assert!(view.drawn_bounds("usage-suggestion").is_none());
+    client.set_usage(fixture(HarnessKind::Claude, 0.0, 1.0, RESET));
+    wait_for(view, &rt, "missing return suggestion", |view| {
+        view.drawn_bounds("usage-switch").is_some()
+    });
+    assert_eq!(active_lineup(&client, &rt).as_deref(), Some("alternate"));
+    click(view, "usage-switch");
+    wait_for(view, &rt, "return suggestion did not close", |view| {
+        view.drawn_bounds("usage-suggestion").is_none()
+    });
+    assert_eq!(active_lineup(&client, &rt).as_deref(), Some("day"));
 }
 
 #[gpui::test]
@@ -857,9 +820,9 @@ async fn lineups_usage_table_shows_account_under_harness_name(app: &mut TestAppC
     let mut view = start(app, &rt, &client).await;
     let view = &mut view;
     wait_for(view, &rt, "the 5-hour Usage did not render", |view| {
-        view.drawn_bounds("usage-sidebar-claude-90%").is_some()
+        view.drawn_bounds("usage-line-claude-5h-90%").is_some()
     });
-    click(view, "usage-sidebar-claude-90%");
+    open_lineups(view, &rt);
     wait_for(
         view,
         &rt,
@@ -883,30 +846,7 @@ async fn lineups_usage_table_shows_account_under_harness_name(app: &mut TestAppC
     );
 }
 
-#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
-fn click_notice_button(
-    view: &mut VisualTestContext,
-    rt: &Runtime,
-    page: &str,
-    selector: &'static str,
-) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        click(view, selector);
-        settle_notice(view);
-        if view.drawn_bounds("usage-notice").is_none() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{page}: {selector} did not close the notice"
-        );
-        rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
-        view.run_until_parked_with_frame();
-    }
-}
-
-async fn check_notice_buttons_on_page(app: &mut TestAppContext, page: &str) {
+async fn check_suggestion_on_page(app: &mut TestAppContext, page: &str) {
     let rt = runtime();
     let client = Arc::new(MockDaemonClient::new());
     let mut day = lineup("day", HarnessKind::Claude);
@@ -999,53 +939,36 @@ async fn check_notice_buttons_on_page(app: &mut TestAppContext, page: &str) {
         }
         _ => unreachable!("unknown page"),
     }
-    wait_for(
-        view,
-        &rt,
-        &format!("{page}: notice did not appear"),
-        notice_open,
-    );
-    click_notice_button(view, &rt, page, "usage-switch");
+    wait_for(view, &rt, "usage line did not render", |view| {
+        view.drawn_bounds("usage-line-claude-5h-75%").is_some()
+    });
+    assert_no_legacy_usage_chrome(view);
+    let shows_suggestion = matches!(page, "New session" | "Lineups");
     assert_eq!(
-        client
-            .lineup_list()
-            .await
-            .expect("Lineups")
-            .active_id
-            .as_deref(),
-        Some("alternate"),
-        "{page}: Switch did not change the lineup"
+        view.drawn_bounds("usage-suggestion").is_some(),
+        shows_suggestion,
+        "{page}: suggestion visibility"
     );
-    client.set_usage(fixture(HarnessKind::Claude, 0.0, 1.0, RESET));
-    wait_for(
-        view,
-        &rt,
-        &format!("{page}: return offer did not appear"),
-        notice_open,
-    );
-    click_notice_button(view, &rt, page, "usage-switch");
     assert_eq!(
-        client
-            .lineup_list()
-            .await
-            .expect("Lineups")
-            .active_id
-            .as_deref(),
-        Some("day"),
-        "{page}: Switch back did not change the lineup"
+        view.drawn_bounds("usage-switch").is_some(),
+        shows_suggestion,
+        "{page}: Switch visibility"
     );
-    client.set_usage(fixture(HarnessKind::Claude, 75.0, 1.0, RESET - 100));
-    wait_for(
-        view,
-        &rt,
-        &format!("{page}: notice did not reappear for dismissal"),
-        notice_open,
-    );
-    click_notice_button(view, &rt, page, "usage-dismiss");
+    if shows_suggestion {
+        click(view, "usage-switch");
+        wait_for(view, &rt, &format!("{page}: switch did not run"), |view| {
+            view.drawn_bounds("usage-suggestion").is_none()
+        });
+        assert_eq!(
+            active_lineup(&client, &rt).as_deref(),
+            Some("alternate"),
+            "{page}: Switch did not change the lineup"
+        );
+    }
 }
 
 #[gpui::test]
-async fn notice_switch_and_dismiss_work_on_each_page(app: &mut TestAppContext) {
+async fn suggestion_shows_once_only_on_new_session_and_lineups(app: &mut TestAppContext) {
     for page in [
         "Session",
         "New session",
@@ -1055,6 +978,6 @@ async fn notice_switch_and_dismiss_work_on_each_page(app: &mut TestAppContext) {
         "Skill packages",
         "Settings",
     ] {
-        check_notice_buttons_on_page(app, page).await;
+        check_suggestion_on_page(app, page).await;
     }
 }

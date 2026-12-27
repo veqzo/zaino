@@ -105,12 +105,6 @@ pub mod colors {
     pub const PERMISSION_BORDER_DONE: ColorToken = ColorToken::opaque(0x23_5c_43);
     /// Pending plan step dot (`#3a3a40`).
     pub const PLAN_DOT_PENDING: ColorToken = ColorToken::opaque(0x3a_3a_40);
-    /// Stacked Sub-agent card surfaces, top card first.
-    pub const SUBAGENT_BG: [ColorToken; 3] = [
-        ColorToken::opaque(0x1f_1f_23),
-        ColorToken::opaque(0x1a_1a_1e),
-        ColorToken::opaque(0x16_16_19),
-    ];
     /// Selected session row background (`#222226`).
     pub const BG_SELECTED: ColorToken = ColorToken::opaque(0x22_22_26);
     /// Sliding segment highlight (`#2a2a2f`).
@@ -180,10 +174,6 @@ pub mod colors {
     pub const DANGER_HOLD: ColorToken = ColorToken::opaque(0xd9_43_4b);
     /// Hold-to-delete pixel bar unlit track (`#34343a`).
     pub const HOLD_BAR_TRACK: ColorToken = ColorToken::opaque(0x34_34_3a);
-    /// Session diff addition background.
-    pub const DIFF_ADDED: ColorToken = ColorToken::alpha(0x5f_e0_a8_14);
-    /// Session diff removal background.
-    pub const DIFF_REMOVED: ColorToken = ColorToken::alpha(0xff_8a_8f_14);
     /// Unified diff context code text (`#c9c9d0`).
     pub const DIFF_CONTEXT_TEXT: ColorToken = ColorToken::opaque(0xc9_c9_d0);
     /// Unified diff added row background (`#16211d`).
@@ -344,6 +334,24 @@ pub(crate) fn tabular_figures() -> gpui::FontFeatures {
     gpui::FontFeatures::new([(TNUM, 1)])
 }
 
+/// Turns off contextual alternates and standard ligatures so commands, code,
+/// paths and diffs show every character and space literally.
+pub(crate) fn mono_no_ligatures() -> gpui::FontFeatures {
+    const CALT: gpui::FontFeatureTag = gpui::FontFeatureTag::expect_valid(*b"calt");
+    const LIGA: gpui::FontFeatureTag = gpui::FontFeatureTag::expect_valid(*b"liga");
+    const CLIG: gpui::FontFeatureTag = gpui::FontFeatureTag::expect_valid(*b"clig");
+    gpui::FontFeatures::new([(CALT, 0), (LIGA, 0), (CLIG, 0)])
+}
+
+/// Combines tabular figures with disabled ligatures for monospace counters and token totals.
+pub(crate) fn mono_tabular_features() -> gpui::FontFeatures {
+    const TNUM: gpui::FontFeatureTag = gpui::FontFeatureTag::expect_valid(*b"tnum");
+    const CALT: gpui::FontFeatureTag = gpui::FontFeatureTag::expect_valid(*b"calt");
+    const LIGA: gpui::FontFeatureTag = gpui::FontFeatureTag::expect_valid(*b"liga");
+    const CLIG: gpui::FontFeatureTag = gpui::FontFeatureTag::expect_valid(*b"clig");
+    gpui::FontFeatures::new([(TNUM, 1), (CALT, 0), (LIGA, 0), (CLIG, 0)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ColorToken, colors, layout, unit};
@@ -373,6 +381,63 @@ mod tests {
                 .expect("digit features")
                 .tag_value_list(),
             &[(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)]
+        );
+    }
+
+    #[test]
+    fn mono_features_turn_off_ligatures_and_keep_tabular_figures() {
+        let calt = gpui::FontFeatureTag::expect_valid(*b"calt");
+        let liga = gpui::FontFeatureTag::expect_valid(*b"liga");
+        let clig = gpui::FontFeatureTag::expect_valid(*b"clig");
+        let tnum = gpui::FontFeatureTag::expect_valid(*b"tnum");
+        assert_eq!(
+            super::mono_no_ligatures().tag_value_list(),
+            &[(calt, 0), (liga, 0), (clig, 0)]
+        );
+        assert_eq!(
+            super::mono_tabular_features().tag_value_list(),
+            &[(tnum, 1), (calt, 0), (liga, 0), (clig, 0)]
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn mono_no_ligatures_shapes_each_dash_and_space_separately() {
+        use gpui::PlatformTextSystem as _;
+        let wrapped = std::sync::Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Figtree"));
+        let text_system = gpui::TextSystem::new(wrapped.clone());
+        let fonts = crate::assets::register_bundled_fonts(
+            &text_system,
+            crate::assets::BundledFonts::embedded(),
+        )
+        .expect("bundled fonts register");
+        let sample = " -- --";
+        let font = gpui::Font {
+            family: fonts.mono,
+            features: super::mono_no_ligatures(),
+            ..gpui::Font::default()
+        };
+        let font_id = text_system.resolve_font(&font);
+        let run = gpui::FontRun {
+            len: sample.len(),
+            font_id,
+        };
+        let line = wrapped.layout_line(sample, gpui::px(12.0), &[run]);
+        assert_eq!(line.runs.len(), 1);
+        let glyphs = &line.runs[0].glyphs;
+        assert_eq!(
+            glyphs.len(),
+            sample.chars().count(),
+            "every character in '{sample}' must shape to its own glyph, got {} glyphs",
+            glyphs.len()
+        );
+        let widths: Vec<f32> = glyphs
+            .windows(2)
+            .map(|pair| f32::from(pair[1].position.x - pair[0].position.x))
+            .collect();
+        assert!(
+            widths.iter().all(|&w| w > 0.0),
+            "every glyph in '{sample}' must have a positive advance, got {widths:?}"
         );
     }
 
@@ -414,9 +479,6 @@ mod tests {
         assert_eq!(colors::PERMISSION_BORDER_PENDING.hex, 0x4b_44_80);
         assert_eq!(colors::PERMISSION_BORDER_DONE.hex, 0x23_5c_43);
         assert_eq!(colors::PLAN_DOT_PENDING.hex, 0x3a_3a_40);
-        assert_eq!(colors::SUBAGENT_BG[0].hex, 0x1f_1f_23);
-        assert_eq!(colors::SUBAGENT_BG[1].hex, 0x1a_1a_1e);
-        assert_eq!(colors::SUBAGENT_BG[2].hex, 0x16_16_19);
         assert_eq!(colors::BORDER_FAINT.hex, 0x22_22_24);
         assert_eq!(colors::TEXT.hex, 0xf3_f3_f4);
         assert_eq!(colors::TEXT_MUTED.hex, 0x8b_8b_92);

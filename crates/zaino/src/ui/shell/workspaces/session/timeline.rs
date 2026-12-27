@@ -1,15 +1,20 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
-use gpui::{FollowMode, ListAlignment, ListState, SharedString, px};
+use gpui::{FollowMode, ListAlignment, ListState, ScrollHandle, SharedString, px};
 use serde_json::Value;
 use zaino_protocol::{
     PermissionDecision, PermissionOptionDto, SessionEventEnvelope, SessionEventKind,
     SessionStateKind, permission_text,
 };
 
-use super::motion::{CollapseState, ColorTransition, RiseState};
+use super::motion::{CollapseState, RiseState};
+use super::tool_parsing::{clean_tool_output, is_test_command};
+use super::work_lines::{
+    GroupBucket, WorkKind, WorkToolSummary, classify_tool, should_merge_buckets,
+    summarize_work_group,
+};
 use crate::ui::selection::Part;
 
 pub(in crate::ui::shell) struct PreparedEvent {
@@ -84,7 +89,6 @@ pub(super) struct HarnessCommand {
 enum Update {
     Usage(ContextUsage),
     Thought,
-    Plan(Vec<Step>),
     Tool(ToolUpdate),
     Commands(Vec<HarnessCommand>),
     Ignored,
@@ -94,6 +98,7 @@ struct ToolUpdate {
     id: String,
     title: Option<SharedString>,
     status: Option<ToolStatus>,
+    kind: Option<WorkKind>,
     sub_agent: bool,
     command: Option<String>,
     output: Option<Vec<SharedString>>,
@@ -104,6 +109,8 @@ pub(in crate::ui::shell) struct Timeline {
     pub(super) seq: u64,
     pub(super) waiting: BTreeMap<u64, PreparedEvent>,
     pub(super) background: bool,
+    // Identifies the current timeline instance so late parse results drop after reload or archive.
+    pub(super) generation: std::sync::Arc<()>,
     // Identifies the current replay even if a tab closes and reopens between batches.
     pub(super) replay: Option<std::sync::Arc<()>>,
     pub(in crate::ui::shell::workspaces) subscribed: bool,
@@ -113,14 +120,22 @@ pub(in crate::ui::shell) struct Timeline {
     pub(super) commands: Vec<HarnessCommand>,
     pub(super) list: ListState,
     pub(super) rows: Vec<Row>,
-    next_row: u64,
-    permissions: BTreeMap<String, usize>,
-    permission_tools: HashMap<String, Vec<usize>>,
-    tools: HashMap<String, usize>,
-    plan: Option<usize>,
-    deck: Option<usize>,
+    pub(super) next_row: u64,
+    pub(super) next_agent_msg: u64,
+    pub(super) active_agent_msg: Option<u64>,
+    pub(super) dirty_agent_msgs: Vec<u64>,
+    pub(super) agent_messages: HashMap<u64, AgentMessageState>,
+    permissions: BTreeMap<String, u64>,
+    permission_tools: HashMap<String, Vec<u64>>,
+    tools: HashMap<String, u64>,
+    /// Stable IDs of opened work groups (`group:<id>`), tools (`tool:<id>`), and permissions (`perm:<id>`).
+    pub(super) opened_work: HashSet<String>,
+    /// Sequence IDs of long user messages currently expanded via "Show more".
+    pub(super) expanded_user: HashSet<u64>,
     pub(super) thinking: bool,
     session_start: SessionStart,
+    #[cfg(test)]
+    pub(super) row_visits: Cell<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,6 +152,7 @@ impl Default for Timeline {
             seq: 0,
             waiting: BTreeMap::new(),
             background: false,
+            generation: std::sync::Arc::new(()),
             replay: None,
             subscribed: false,
             usage: None,
@@ -146,13 +162,19 @@ impl Default for Timeline {
             list,
             rows: Vec::new(),
             next_row: 0,
+            next_agent_msg: 0,
+            active_agent_msg: None,
+            dirty_agent_msgs: Vec::new(),
+            agent_messages: HashMap::new(),
             permissions: BTreeMap::new(),
             permission_tools: HashMap::new(),
             tools: HashMap::new(),
-            plan: None,
-            deck: None,
+            opened_work: HashSet::new(),
+            expanded_user: HashSet::new(),
             thinking: false,
             session_start: SessionStart::Pending,
+            #[cfg(test)]
+            row_visits: Cell::new(0),
         }
     }
 }
@@ -169,43 +191,57 @@ pub(super) struct Row {
 pub(super) enum Content {
     User(SharedString),
     ChildResult(SharedString),
-    Agent(String),
+    AgentBlock(AgentBlockRow),
     Permission(Permission),
-    Plan(Plan),
-    Tool(Tool),
-    Deck(Deck),
+    WorkGroup(WorkGroupRow),
+}
+
+pub(super) struct AgentBlockRow {
+    pub(super) msg_id: u64,
+    pub(super) block: std::sync::Arc<crate::model::agent_config::markdown::MarkdownBlock>,
+    pub(super) block_index: usize,
+    pub(super) is_first: bool,
+    pub(super) prev_is_list: bool,
+}
+
+pub(super) struct AgentMessageState {
+    pub(super) msg_seq: u64,
+    /// Full raw Markdown accumulated so far ("Copy message").
+    pub(super) raw: String,
+    pub(super) finished: bool,
+    /// Byte offset inside `raw` already committed into `finished_blocks`.
+    pub(super) committed_bytes: usize,
+    pub(super) finished_blocks:
+        Vec<std::sync::Arc<crate::model::agent_config::markdown::MarkdownBlock>>,
+    pub(super) open_blocks:
+        Vec<std::sync::Arc<crate::model::agent_config::markdown::MarkdownBlock>>,
+    /// Whether the first row of this message animates in when created.
+    pub(super) fresh: bool,
+    pub(super) revision: u64,
+    pub(super) parsed_revision: u64,
+    pub(super) in_flight_revision: Option<u64>,
+    #[cfg(test)]
+    pub(super) parse_jobs: usize,
+    #[cfg(test)]
+    pub(super) parsed_bytes: usize,
+}
+
+pub(super) struct AgentParseJob {
+    pub(super) generation: std::sync::Arc<()>,
+    pub(super) msg_id: u64,
+    pub(super) request: crate::model::agent_config::markdown_streaming::MarkdownParseRequest,
 }
 
 impl Content {
     /// The selectable texts, in the order and form that the row shows.
-    pub(super) fn parts(&self) -> Vec<Part> {
+    pub(super) fn parts(&self, opened_work: &HashSet<String>) -> Vec<Part> {
         match self {
             Self::User(text) | Self::ChildResult(text) => vec![Part::new(text.clone())],
-            Self::Agent(text) => vec![Part::new(agent_line(text).to_owned())],
-            Self::Permission(permission) => {
-                let result = permission
-                    .result
-                    .as_ref()
-                    .filter(|_| permission.result_expanded);
-                std::iter::once(Part::new(permission.title.clone()))
-                    .chain(
-                        result
-                            .into_iter()
-                            .flat_map(|text| text.lines())
-                            .map(|line| Part::new(line.to_owned())),
-                    )
-                    .collect()
-            }
-            Self::Tool(tool) => tool.parts(),
-            // Status cards, not message or tool output text.
-            Self::Plan(_) | Self::Deck(_) => Vec::new(),
+            Self::AgentBlock(block_row) => super::agent_markdown::block_parts(&block_row.block),
+            Self::Permission(permission) => permission.parts(),
+            Self::WorkGroup(group) => group.parts(opened_work),
         }
     }
-}
-
-/// A hard line without the break that ends it.
-pub(super) fn agent_line(text: &str) -> &str {
-    text.strip_suffix('\n').unwrap_or(text)
 }
 
 pub(super) struct Permission {
@@ -218,8 +254,58 @@ pub(super) struct Permission {
     pub(super) result: Option<SharedString>,
     pub(super) result_kind: ResultKind,
     pub(super) result_expanded: bool,
-    pub(super) buttons_anim: RefCell<CollapseState>,
-    pub(super) border_anim: RefCell<Option<ColorTransition>>,
+    pub(super) command_scroll: ScrollHandle,
+    pub(super) command_read: Cell<bool>,
+    pub(super) command_overflows: Cell<bool>,
+}
+
+impl Permission {
+    pub(super) fn has_expandable_body(&self) -> bool {
+        (matches!(
+            self.status,
+            PermissionStatus::Answered(PermissionDecision::Allow)
+        ) && self.result.is_some())
+            || super::permission_card::permission_command_is_cut(&self.title)
+    }
+
+    pub(super) fn expanded_command_lines(&self) -> Vec<String> {
+        super::permission_card::permission_command_is_cut(&self.title)
+            .then(|| permission_text(&self.title))
+            .map_or_default(|s| s.lines().map(str::to_owned).collect())
+    }
+
+    /// The selectable texts, in the order and form that the row shows.
+    pub(super) fn parts(&self) -> Vec<Part> {
+        if matches!(self.status, PermissionStatus::Pending) {
+            return vec![Part::new(self.title.clone())];
+        }
+        let label = super::permission_card::permission_work_line(self);
+        let marker = match (self.has_expandable_body(), self.result_expanded) {
+            (false, _) => "",
+            (true, false) => "▸ ",
+            (true, true) => "▾ ",
+        };
+        let mut parts = vec![Part {
+            text: format!("{marker}{}", label.text).into(),
+            skip: marker.len(),
+        }];
+        if self.result_expanded {
+            parts.extend(self.expanded_command_lines().into_iter().map(Part::new));
+            let allowed = matches!(
+                self.status,
+                PermissionStatus::Answered(PermissionDecision::Allow)
+            );
+            parts.extend(
+                self.result
+                    .as_deref()
+                    .filter(|_| allowed)
+                    .into_iter()
+                    .flat_map(str::lines)
+                    .map(|l| Part::new(l.to_owned())),
+            );
+        }
+        parts
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,15 +315,47 @@ pub(super) enum ResultKind {
     Cancelled,
 }
 
-pub(super) struct Plan {
-    pub(super) steps: Vec<Step>,
-    pub(super) bar: RefCell<Vec<ColorTransition>>,
+/// One or more consecutive tool calls of the same kind rendered as uniform work lines.
+pub(super) struct WorkGroupRow {
+    /// Stable ID derived from the first tool call ID (`group:<id>`).
+    pub(super) key: String,
+    pub(super) bucket: Option<GroupBucket>,
+    pub(super) tools: Vec<Tool>,
+    pub(super) expand_anim: RefCell<CollapseState>,
 }
 
-pub(super) struct Deck {
-    pub(super) tools: Vec<Tool>,
-    pub(super) expanded: bool,
-    pub(super) fan: RefCell<CollapseState>,
+impl WorkGroupRow {
+    pub(super) fn is_open(&self, opened_work: &HashSet<String>) -> bool {
+        opened_work.contains(&self.key)
+    }
+
+    pub(super) fn summaries(&self) -> Vec<WorkToolSummary> {
+        self.tools.iter().map(Tool::summary).collect()
+    }
+
+    pub(super) fn title_part(&self, opened: bool) -> Part {
+        let marker = if opened { "▾ " } else { "▸ " };
+        let label = summarize_work_group(&self.summaries());
+        Part {
+            text: format!("{marker}{}", label.text).into(),
+            skip: marker.len(),
+        }
+    }
+
+    fn parts(&self, opened_work: &HashSet<String>) -> Vec<Part> {
+        let group_open = self.is_open(opened_work);
+        if self.tools.len() == 1 {
+            return self.tools[0].parts(group_open);
+        }
+        let mut parts = vec![self.title_part(group_open)];
+        if group_open {
+            for tool in &self.tools {
+                let item_open = opened_work.contains(&format!("tool:{}", tool.id));
+                parts.extend(tool.parts(item_open));
+            }
+        }
+        parts
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -245,18 +363,6 @@ pub(super) enum PermissionStatus {
     Pending,
     Answered(PermissionDecision),
     Expired,
-}
-
-pub(super) struct Step {
-    pub(super) text: SharedString,
-    pub(super) status: StepStatus,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum StepStatus {
-    Done,
-    Current,
-    Pending,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -293,7 +399,7 @@ impl ToolStatus {
         matches!(self, Self::Failed)
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(super) fn is_cancelled(&self) -> bool {
         matches!(self, Self::Other(label)
             if label.eq_ignore_ascii_case("cancelled") || label.eq_ignore_ascii_case("canceled"))
     }
@@ -311,24 +417,41 @@ impl fmt::Display for ToolStatus {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Tool {
     pub(super) id: String,
+    pub(super) kind: WorkKind,
     pub(super) title: SharedString,
     pub(super) status: ToolStatus,
-    command: Option<String>,
+    pub(super) command: Option<String>,
     pub(super) output: Vec<SharedString>,
     pub(super) diffs: Vec<Diff>,
-    pub(super) expanded: bool,
     pub(super) started: u64,
     pub(super) duration: Option<u64>,
     pub(super) output_anim: RefCell<CollapseState>,
+    pub(super) scroll: ScrollHandle,
+}
+
+impl Default for Tool {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: WorkKind::Other,
+            title: SharedString::default(),
+            status: ToolStatus::default(),
+            command: None,
+            output: Vec::new(),
+            diffs: Vec::new(),
+            started: 0,
+            duration: None,
+            output_anim: RefCell::new(CollapseState::default()),
+            scroll: ScrollHandle::new(),
+        }
+    }
 }
 
 pub(super) struct Diff {
     pub(super) path: SharedString,
-    pub(super) before: SharedString,
-    pub(super) after: SharedString,
+    pub(super) preview: Vec<super::work_lines::DiffPreviewLine>,
     pub(super) removed: usize,
     pub(super) added: usize,
 }
@@ -353,7 +476,7 @@ impl Timeline {
                 && matches!(permission.status, PermissionStatus::Pending)
             {
                 self.permissions
-                    .insert(permission.request_id.clone(), self.rows.len());
+                    .insert(permission.request_id.clone(), row.seq);
                 self.rows.push(row);
             }
         }
@@ -379,8 +502,69 @@ impl Timeline {
         (self.seq, pending, self.rows.len())
     }
 
+    #[cfg(test)]
+    pub(in crate::ui::shell) fn permission_line(&self, seq: u64) -> Option<(String, String, bool)> {
+        self.rows.iter().find(|row| row.seq == seq).and_then(|row| {
+            let Content::Permission(permission) = &row.content else {
+                return None;
+            };
+            let label = super::permission_card::permission_work_line(permission);
+            Some((label.text, label.right, label.danger))
+        })
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui::shell) fn scroll_to_top(&self) {
+        self.list.scroll_to(gpui::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        });
+    }
+
+    pub(super) fn row_index_by_seq(&self, seq: u64) -> Option<usize> {
+        let index = self.rows.partition_point(|row| {
+            #[cfg(test)]
+            self.row_visits.set(self.row_visits.get() + 1);
+            row.seq < seq
+        });
+        self.rows
+            .get(index)
+            .filter(|row| row.seq == seq)
+            .map(|_| index)
+    }
+
+    pub(super) fn is_permission_pending(&self, request_id: &str) -> bool {
+        self.permissions.contains_key(request_id)
+    }
+
     pub(super) fn pending_permissions(&self) -> impl Iterator<Item = &Row> {
-        self.permissions.values().map(|&index| &self.rows[index])
+        let mut seqs: Vec<u64> = self.permissions.values().copied().collect();
+        seqs.sort_unstable();
+        seqs.into_iter()
+            .filter_map(|seq| self.row_index_by_seq(seq))
+            .map(|index| &self.rows[index])
+    }
+
+    pub(super) fn pending_permission_queue(&self) -> (usize, Option<(u64, u64, &Permission)>) {
+        let count = self.permissions.len();
+        let oldest = self
+            .permissions
+            .values()
+            .copied()
+            .min()
+            .and_then(|seq| self.row_index_by_seq(seq))
+            .and_then(|index| {
+                let row = self.rows.get(index)?;
+                match &row.content {
+                    Content::Permission(permission)
+                        if matches!(permission.status, PermissionStatus::Pending) =>
+                    {
+                        Some((row.id, row.seq, permission))
+                    }
+                    _ => None,
+                }
+            });
+        (count, oldest)
     }
 
     pub(super) fn ingest(&mut self, envelope: PreparedEvent) -> Option<WaveMoment> {
@@ -473,14 +657,10 @@ impl Timeline {
                 }
             }
             SessionEventKind::PromptSubmitted { text, .. } => {
-                self.plan = None;
-                self.deck = None;
                 self.push(Content::User(text.into()), live);
                 return self.note_start(live);
             }
             SessionEventKind::ChildResultSubmitted { text, .. } => {
-                self.plan = None;
-                self.deck = None;
                 self.push(Content::ChildResult(text.into()), live);
             }
             SessionEventKind::AgentMessageChunk { text } => {
@@ -495,13 +675,13 @@ impl Timeline {
                 options,
             } => {
                 self.thinking = false;
-                let index = self.rows.len();
-                self.permissions.insert(request_id.clone(), index);
+                let row_seq = self.seq;
+                self.permissions.insert(request_id.clone(), row_seq);
                 if let Some(tool_call_id) = &tool_call_id {
                     self.permission_tools
                         .entry(tool_call_id.clone())
                         .or_default()
-                        .push(index);
+                        .push(row_seq);
                 }
                 self.push(
                     Content::Permission(Permission {
@@ -524,8 +704,9 @@ impl Timeline {
                         result: None,
                         result_kind: ResultKind::Success,
                         result_expanded: false,
-                        buttons_anim: RefCell::new(CollapseState::default()),
-                        border_anim: RefCell::new(None),
+                        command_scroll: ScrollHandle::new(),
+                        command_read: Cell::new(false),
+                        command_overflows: Cell::new(false),
                     }),
                     false,
                 );
@@ -548,29 +729,8 @@ impl Timeline {
         None
     }
 
-    // A hard line break is a shaping boundary. Retain the delimiter in the
-    // preceding row so concatenating the rows always returns the wire text.
-    fn append_message(&mut self, text: &str, live: bool) {
-        let mut index = if matches!(
-            self.rows.last().map(|row| &row.content),
-            Some(Content::Agent(_))
-        ) {
-            self.rows.len() - 1
-        } else {
-            self.push(Content::Agent(String::new()), live)
-        };
-        self.list.remeasure_items(index..index + 1);
-        for part in text.split_inclusive('\n') {
-            if let Content::Agent(line) = &mut self.rows[index].content {
-                line.push_str(part);
-            }
-            if part.ends_with('\n') {
-                index = self.push(Content::Agent(String::new()), false);
-            }
-        }
-    }
-
     fn push(&mut self, content: Content, fresh: bool) -> usize {
+        self.finish_agent_stream();
         let index = self.rows.len();
         self.next_row += 1;
         self.rows.push(Row {
@@ -586,20 +746,17 @@ impl Timeline {
 
     pub(super) fn resolve(&mut self, request_id: &str, decision: PermissionDecision) {
         if self.background {
-            if let Some(index) = self.permissions.remove(request_id) {
-                self.rows.swap_remove(index);
-                if let Some(Row {
-                    content: Content::Permission(moved),
-                    ..
-                }) = self.rows.get(index)
-                {
-                    self.permissions.insert(moved.request_id.clone(), index);
-                }
+            if let Some(seq) = self.permissions.remove(request_id)
+                && let Some(index) = self.row_index_by_seq(seq)
+            {
+                // Preserve `row.seq` ordering for binary search in `row_index_by_seq`.
+                self.rows.remove(index);
                 self.list.reset(self.rows.len());
             }
             return;
         }
-        if let Some(index) = self.permissions.remove(request_id)
+        if let Some(seq) = self.permissions.remove(request_id)
+            && let Some(index) = self.row_index_by_seq(seq)
             && let Content::Permission(permission) = &mut self.rows[index].content
         {
             permission.status = PermissionStatus::Answered(decision);
@@ -632,9 +789,8 @@ impl Timeline {
                     continue;
                 };
                 if matches!(permission.status, PermissionStatus::Pending) {
-                    let index = self.rows.len();
                     self.permissions
-                        .insert(permission.request_id.clone(), index);
+                        .insert(permission.request_id.clone(), row.seq);
                     self.rows.push(row);
                 }
             }
@@ -646,12 +802,12 @@ impl Timeline {
         let permissions = std::mem::take(&mut self.permissions);
         let mut remaining = BTreeMap::new();
         let mut expired = Vec::new();
-        for (request_id, index) in permissions {
-            let Some(row) = self.rows.get(index) else {
+        for (request_id, seq) in permissions {
+            let Some(index) = self.row_index_by_seq(seq) else {
                 continue;
             };
-            if row.seq > state_seq {
-                remaining.insert(request_id, index);
+            if seq > state_seq {
+                remaining.insert(request_id, seq);
                 continue;
             }
             if let Content::Permission(permission) = &mut self.rows[index].content
@@ -668,19 +824,51 @@ impl Timeline {
         !expired.is_empty()
     }
 
-    pub(super) fn toggle(&mut self, index: usize) {
-        let Some(row) = self.rows.get_mut(index) else {
+    #[cfg(test)]
+    pub(in crate::ui::shell) fn agent_parse_jobs(&self) -> usize {
+        self.agent_messages.values().map(|msg| msg.parse_jobs).sum()
+    }
+
+    fn row_index_by_id(&self, row_id: u64) -> Option<usize> {
+        self.rows.iter().position(|row| row.id == row_id)
+    }
+
+    pub(super) fn toggle(&mut self, row_id: u64) {
+        let Some(index) = self.row_index_by_id(row_id) else {
             return;
         };
-        match &mut row.content {
-            Content::Tool(tool) => tool.expanded = !tool.expanded,
-            Content::Deck(deck) => deck.expanded = !deck.expanded,
+        match &mut self.rows[index].content {
+            Content::WorkGroup(group) => {
+                if !self.opened_work.remove(&group.key) {
+                    self.opened_work.insert(group.key.clone());
+                }
+            }
             Content::Permission(permission) => {
-                if permission.result.is_some() {
+                if permission.has_expandable_body() {
                     permission.result_expanded = !permission.result_expanded;
                 }
             }
             _ => return,
+        }
+        self.list.remeasure_items(index..index + 1);
+    }
+
+    pub(super) fn toggle_work_key(&mut self, row_id: u64, key: String) {
+        let Some(index) = self.row_index_by_id(row_id) else {
+            return;
+        };
+        if !self.opened_work.remove(&key) {
+            self.opened_work.insert(key);
+        }
+        self.list.remeasure_items(index..index + 1);
+    }
+
+    pub(super) fn toggle_user_expanded(&mut self, row_id: u64, seq: u64) {
+        let Some(index) = self.row_index_by_id(row_id) else {
+            return;
+        };
+        if !self.expanded_user.remove(&seq) {
+            self.expanded_user.insert(seq);
         }
         self.list.remeasure_items(index..index + 1);
     }
@@ -690,22 +878,6 @@ impl Timeline {
             Update::Usage(usage) => self.usage = Some(usage),
             Update::Thought => self.thinking = true,
             Update::Commands(commands) => self.commands = commands,
-            Update::Plan(steps) => {
-                if let Some(index) = self.plan {
-                    if let Content::Plan(plan) = &mut self.rows[index].content {
-                        plan.steps = steps;
-                    }
-                    self.list.remeasure_items(index..index + 1);
-                } else {
-                    self.plan = Some(self.push(
-                        Content::Plan(Plan {
-                            steps,
-                            bar: RefCell::new(Vec::new()),
-                        }),
-                        false,
-                    ));
-                }
-            }
             Update::Tool(update) => {
                 self.thinking = false;
                 return self.apply_tool(update, timestamp, live);
@@ -717,10 +889,11 @@ impl Timeline {
 
     fn apply_tool(&mut self, update: ToolUpdate, timestamp: u64, live: bool) -> Option<WaveMoment> {
         let id = update.id.clone();
-        if let Some(&index) = self.tools.get(&id) {
+        if let Some(&row_seq) = self.tools.get(&id)
+            && let Some(index) = self.row_index_by_seq(row_seq)
+        {
             let was_completed = match &self.rows[index].content {
-                Content::Tool(tool) => tool.status == ToolStatus::Completed,
-                Content::Deck(deck) => deck
+                Content::WorkGroup(group) => group
                     .tools
                     .iter()
                     .find(|tool| tool.id == id)
@@ -728,8 +901,9 @@ impl Timeline {
                 _ => false,
             };
             let tool = match &mut self.rows[index].content {
-                Content::Tool(tool) => Some(tool),
-                Content::Deck(deck) => deck.tools.iter_mut().find(|tool| tool.id == update.id),
+                Content::WorkGroup(group) => {
+                    group.tools.iter_mut().find(|tool| tool.id == update.id)
+                }
                 _ => None,
             };
             if let Some(tool) = tool {
@@ -746,21 +920,18 @@ impl Timeline {
                 return None;
             }
         } else {
-            let sub_agent = update.sub_agent;
             let mut tool = Tool {
                 id: id.clone(),
+                kind: update.kind.unwrap_or(WorkKind::Other),
                 title: "Tool call".into(),
                 started: timestamp,
                 ..Tool::default()
             };
             tool.apply(update, timestamp);
             let passed = live && tool.status == ToolStatus::Completed && tool.is_test_command();
-            let index = if sub_agent {
-                self.add_sub_agent(tool)
-            } else {
-                self.push(Content::Tool(tool), false)
-            };
-            self.tools.insert(id.clone(), index);
+            let index = self.add_work_tool(tool);
+            let row_seq = self.rows[index].seq;
+            self.tools.insert(id.clone(), row_seq);
             self.sync_permission_from_tool(&id);
             if passed {
                 return Some(WaveMoment::TestPassed);
@@ -772,15 +943,18 @@ impl Timeline {
     }
 
     fn sync_permission_from_tool(&mut self, tool_id: &str) {
-        let Some(permission_indices) = self.permission_tools.get(tool_id) else {
+        let Some(permission_seqs) = self.permission_tools.get(tool_id) else {
             return;
         };
-        let Some(&tool_index) = self.tools.get(tool_id) else {
+        let Some(&tool_seq) = self.tools.get(tool_id) else {
             return;
         };
+        let Some(tool_index) = self.row_index_by_seq(tool_seq) else {
+            return;
+        };
+        let permission_seqs: Vec<u64> = permission_seqs.clone();
         let (progress, result) = match &self.rows[tool_index].content {
-            Content::Tool(tool) => (tool.progress(), tool.result()),
-            Content::Deck(deck) => deck
+            Content::WorkGroup(group) => group
                 .tools
                 .iter()
                 .find(|tool| tool.id == tool_id)
@@ -788,7 +962,10 @@ impl Timeline {
             _ => return,
         };
         let mut changed = Vec::new();
-        for &permission_index in permission_indices {
+        for permission_seq in permission_seqs {
+            let Some(permission_index) = self.row_index_by_seq(permission_seq) else {
+                continue;
+            };
             let Some(Content::Permission(permission)) = self
                 .rows
                 .get_mut(permission_index)
@@ -819,63 +996,32 @@ impl Timeline {
         }
     }
 
-    fn add_sub_agent(&mut self, tool: Tool) -> usize {
-        if let Some(index) = self.deck
-            && let Content::Deck(deck) = &mut self.rows[index].content
+    fn add_work_tool(&mut self, tool: Tool) -> usize {
+        let bucket = tool.kind.group_bucket();
+        if let Some((index, last)) = self.rows.iter_mut().enumerate().next_back()
+            && let Content::WorkGroup(group) = &mut last.content
+            && should_merge_buckets(group.bucket, bucket)
         {
-            deck.tools.push(tool);
+            group.tools.push(tool);
             self.list.remeasure_items(index..index + 1);
             return index;
         }
-        let index = self.push(
-            Content::Deck(Deck {
+        let key = format!("group:{}", tool.id);
+        self.push(
+            Content::WorkGroup(WorkGroupRow {
+                key,
+                bucket,
                 tools: vec![tool],
-                expanded: false,
-                fan: RefCell::new(CollapseState::default()),
+                expand_anim: RefCell::new(CollapseState::default()),
             }),
             false,
-        );
-        self.deck = Some(index);
-        index
+        )
     }
 }
 
 impl Tool {
-    /// The clickable title line. Its arrow is a marker.
-    pub(super) fn title_part(&self) -> Part {
-        let marker = if self.expanded { "▾ " } else { "▸ " };
-        let duration = self
-            .duration
-            .map_or_else(String::new, |ms| format!(" · {ms}ms"));
-        Part {
-            text: format!("{marker}{}{duration}", self.title).into(),
-            skip: marker.len(),
-        }
-    }
-
-    /// The output lines that an open row shows.
-    pub(super) fn output_lines(&self) -> impl Iterator<Item = &str> {
-        self.output.iter().flat_map(|text| text.lines())
-    }
-
-    fn parts(&self) -> Vec<Part> {
-        let mut parts = vec![self.title_part()];
-        if self.expanded {
-            parts.extend(self.output_lines().map(|line| Part::new(line.to_owned())));
-        }
-        for diff in &self.diffs {
-            parts.push(Part::new(diff.path.clone()));
-            if diff.removed > 0 {
-                parts.push(Part::new(diff.before.clone()));
-            }
-            if diff.added > 0 {
-                parts.push(Part::new(diff.after.clone()));
-            }
-        }
-        parts
-    }
-
-    /// Secondary line shown on a Sub-agent card.
+    /// Secondary line shown for a tool call in tests.
+    #[cfg(test)]
     pub(super) fn subtitle(&self) -> Option<SharedString> {
         if let Some(command) = self
             .command
@@ -932,6 +1078,11 @@ impl Tool {
         if let Some(command) = update.command {
             self.command = Some(command);
         }
+        if let Some(kind) = update.kind
+            && (self.kind == WorkKind::Other || update.sub_agent || kind != WorkKind::Other)
+        {
+            self.kind = kind;
+        }
         if let Some(status) = update.status {
             if status.is_terminal() {
                 self.duration
@@ -959,23 +1110,6 @@ impl Tool {
 
 impl Update {
     fn parse(update: &Value) -> Self {
-        if let Some(entries) = zaino_protocol::main_plan_entries(update) {
-            return Self::Plan(
-                entries
-                    .iter()
-                    .filter_map(|entry| {
-                        Some(Step {
-                            text: field(entry, "content")?.into(),
-                            status: match field(entry, "status") {
-                                Some("completed") => StepStatus::Done,
-                                Some("in_progress") => StepStatus::Current,
-                                _ => StepStatus::Pending,
-                            },
-                        })
-                    })
-                    .collect(),
-            );
-        }
         match field(update, "sessionUpdate") {
             Some("usage_update") => match (update["used"].as_u64(), update["size"].as_u64()) {
                 (Some(used), Some(size)) => Self::Usage(ContextUsage { used, size }),
@@ -1034,20 +1168,26 @@ impl ToolUpdate {
         } else if let Some(raw) = field(update, "rawOutput") {
             output = Some(vec![clean_tool_output(raw).into()]);
         }
+        let raw_kind = field(update, "kind");
+        let sub_agent = raw_kind == Some("subagent") || update["_meta"]["subagent"] == true;
+        let command = update
+            .get("rawInput")
+            .and_then(|raw| {
+                raw.get("command")
+                    .and_then(Value::as_str)
+                    .or_else(|| raw.as_str())
+            })
+            .map(str::to_owned);
+        let has_diffs = diffs.as_ref().is_some_and(|list| !list.is_empty());
+        let kind = (raw_kind.is_some() || sub_agent || has_diffs || command.is_some())
+            .then(|| classify_tool(raw_kind, sub_agent, has_diffs, command.is_some()));
         Some(Self {
             id,
             title: field(update, "title").map(|title| permission_text(title).into()),
             status: field(update, "status").map(ToolStatus::parse),
-            sub_agent: field(update, "kind") == Some("subagent")
-                || update["_meta"]["subagent"] == true,
-            command: update
-                .get("rawInput")
-                .and_then(|raw| {
-                    raw.get("command")
-                        .and_then(Value::as_str)
-                        .or_else(|| raw.as_str())
-                })
-                .map(str::to_owned),
+            kind,
+            sub_agent,
+            command,
             output,
             diffs,
         })
@@ -1055,214 +1195,31 @@ impl ToolUpdate {
 }
 
 impl Diff {
+    pub(super) fn parts(&self) -> Vec<Part> {
+        std::iter::once(Part::new(self.path.clone()))
+            .chain(self.preview.iter().map(|line| Part::new(line.text.clone())))
+            .collect()
+    }
+
     fn from_update(entry: &Value) -> Option<Self> {
+        use super::work_lines::{DiffLineKind, build_diff_preview};
+
         let before = field(entry, "oldText").unwrap_or_default();
         let after = field(entry, "newText").unwrap_or_default();
+        let preview = build_diff_preview(before, after);
         Some(Self {
             path: permission_text(field(entry, "path")?).into(),
-            before: before.into(),
-            after: after.into(),
-            removed: before.lines().count(),
-            added: after.lines().count(),
+            removed: preview
+                .iter()
+                .filter(|row| row.kind == DiffLineKind::Removed)
+                .count(),
+            added: preview
+                .iter()
+                .filter(|row| row.kind == DiffLineKind::Added)
+                .count(),
+            preview,
         })
     }
-}
-
-/// Returns whether `text` runs a test command in any shell segment.
-///
-/// The caller provides the shell command from `rawInput.command`, or the tool title.
-/// Program and subcommand tokens must match exactly, so `cargo test -p app` matches
-/// while `cargo test-assets` and `echo cargo test` do not.
-fn is_test_command(text: &str) -> bool {
-    shell_segments(text)
-        .iter()
-        .any(|segment| segment_is_test_command(segment))
-}
-
-fn shell_segments(command: &str) -> Vec<Vec<String>> {
-    let mut segments = Vec::new();
-    let mut tokens = Vec::new();
-    let mut token = String::new();
-    let mut has_token = false;
-    let mut quote = None;
-    let mut chars = command.chars().peekable();
-
-    let flush_token = |tokens: &mut Vec<String>, token: &mut String, has_token: &mut bool| {
-        if *has_token {
-            tokens.push(std::mem::take(token));
-            *has_token = false;
-        }
-    };
-    let flush_segment = |segments: &mut Vec<Vec<String>>, tokens: &mut Vec<String>| {
-        if !tokens.is_empty() {
-            segments.push(std::mem::take(tokens));
-        }
-    };
-
-    while let Some(ch) = chars.next() {
-        if let Some(active) = quote {
-            if ch == active {
-                quote = None;
-            } else {
-                token.push(ch);
-            }
-            continue;
-        }
-        match ch {
-            '\'' | '"' => {
-                quote = Some(ch);
-                has_token = true;
-            }
-            ' ' | '\t' | '\r' => flush_token(&mut tokens, &mut token, &mut has_token),
-            ';' | '\n' => {
-                flush_token(&mut tokens, &mut token, &mut has_token);
-                flush_segment(&mut segments, &mut tokens);
-            }
-            '|' => {
-                if chars.peek() == Some(&'|') {
-                    let _second = chars.next();
-                }
-                flush_token(&mut tokens, &mut token, &mut has_token);
-                flush_segment(&mut segments, &mut tokens);
-            }
-            '&' if chars.peek() == Some(&'&') => {
-                let _second = chars.next();
-                flush_token(&mut tokens, &mut token, &mut has_token);
-                flush_segment(&mut segments, &mut tokens);
-            }
-            _ => {
-                token.push(ch);
-                has_token = true;
-            }
-        }
-    }
-    flush_token(&mut tokens, &mut token, &mut has_token);
-    flush_segment(&mut segments, &mut tokens);
-    segments
-}
-
-fn segment_is_test_command(tokens: &[String]) -> bool {
-    let mut index = 0;
-    while index < tokens.len() {
-        let token = &tokens[index];
-        if token.eq_ignore_ascii_case("env") || is_env_assignment(token) {
-            index += 1;
-        } else {
-            break;
-        }
-    }
-    let tokens = &tokens[index..];
-    let tokens = if tokens
-        .first()
-        .is_some_and(|token| token.eq_ignore_ascii_case("run"))
-        && tokens.len() > 1
-    {
-        &tokens[1..]
-    } else {
-        tokens
-    };
-    let Some(program) = tokens.first() else {
-        return false;
-    };
-    let mut program = program
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(program)
-        .to_ascii_lowercase();
-    if let Some(stripped) = program.strip_suffix(".exe") {
-        program = stripped.to_owned();
-    }
-    let rest = &tokens[1..];
-
-    match program.as_str() {
-        "cargo" => subcommand(rest).is_some_and(|(name, trailing)| match name {
-            "test" => true,
-            "nextest" => subcommand(trailing).is_some_and(|(next, _)| next == "run"),
-            _ => false,
-        }),
-        "npm" | "pnpm" | "yarn" | "bun" => subcommand(rest).is_some_and(|(name, trailing)| {
-            name == "test"
-                || (name == "run" && subcommand(trailing).is_some_and(|(next, _)| next == "test"))
-        }),
-        "go" | "dotnet" | "deno" | "mix" | "mvn" | "mvnw" | "gradle" | "gradlew" => {
-            subcommand(rest).is_some_and(|(name, _)| name == "test")
-        }
-        "python" | "python3" | "py" => rest
-            .windows(2)
-            .any(|pair| pair[0] == "-m" && pair[1].eq_ignore_ascii_case("pytest")),
-        "pytest" | "vitest" | "jest" | "rspec" | "phpunit" | "ctest" => true,
-        _ => false,
-    }
-}
-
-fn subcommand(tokens: &[String]) -> Option<(&str, &[String])> {
-    let index = tokens
-        .iter()
-        .position(|token| !token.starts_with('-') && !token.starts_with('+'))?;
-    Some((&tokens[index], &tokens[index + 1..]))
-}
-
-fn is_env_assignment(token: &str) -> bool {
-    let Some((name, _)) = token.split_once('=') else {
-        return false;
-    };
-    !name.is_empty()
-        && name.chars().enumerate().all(|(index, ch)| {
-            (ch == '_' || ch.is_ascii_alphanumeric()) && !(index == 0 && ch.is_ascii_digit())
-        })
-}
-
-/// Some ACP adapters wrap tool output in one Markdown code fence.
-/// Remove that wrapper so the tool row and result show the command output.
-fn clean_tool_output(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut start = 0;
-    while start < lines.len() && lines[start].trim().is_empty() {
-        start += 1;
-    }
-    let mut end = lines.len();
-    while end > start && lines[end - 1].trim().is_empty() {
-        end -= 1;
-    }
-    if end.saturating_sub(start) < 2 {
-        return text.to_owned();
-    }
-    let Some((marker, opener_len)) = fence_open(lines[start]) else {
-        return text.to_owned();
-    };
-    let Some(closer_len) = fence_close(lines[end - 1], marker) else {
-        return text.to_owned();
-    };
-    if closer_len < opener_len {
-        return text.to_owned();
-    }
-    lines[start + 1..end - 1].join("\n")
-}
-
-fn fence_open(line: &str) -> Option<(char, usize)> {
-    let line = line.trim();
-    let marker = line.chars().next()?;
-    if marker != '`' && marker != '~' {
-        return None;
-    }
-    let len = line.chars().take_while(|&ch| ch == marker).count();
-    if len < 3 {
-        return None;
-    }
-    let info = &line[len..];
-    if info.contains(marker) {
-        return None;
-    }
-    Some((marker, len))
-}
-
-fn fence_close(line: &str, marker: char) -> Option<usize> {
-    let line = line.trim();
-    if line.is_empty() || !line.chars().all(|ch| ch == marker) {
-        return None;
-    }
-    let count = line.chars().count();
-    (count >= 3).then_some(count)
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -1302,17 +1259,494 @@ mod tests {
             timeline
                 .rows
                 .iter()
-                .all(|row| matches!(row.content, super::Content::Agent(_)))
+                .all(|row| matches!(row.content, super::Content::AgentBlock(_)))
         );
-        let text: String = timeline
+        let msg_id = match &timeline.rows[0].content {
+            super::Content::AgentBlock(block) => block.msg_id,
+            _ => 0,
+        };
+        assert_eq!(
+            timeline.agent_message_raw(msg_id),
+            Some(parts.concat().as_str())
+        );
+    }
+
+    #[test]
+    fn agent_markdown_does_not_parse_synchronously_during_ingest_chunks() {
+        let mut timeline = super::Timeline::default();
+        let event = super::PreparedEvent::from_wire(super::SessionEventEnvelope {
+            session_id: "s".into(),
+            seq: 1,
+            timestamp_ms: 0,
+            event: super::SessionEventKind::AgentMessageChunk {
+                text: "# Heading\n\nBody\n\n".into(),
+            },
+        });
+        assert!(timeline.ingest_chunks(&[event]));
+        let parsed_now = timeline
+            .rows
+            .iter()
+            .filter_map(|row| match &row.content {
+                super::Content::AgentBlock(block) => Some(block.block.plain_text()),
+                _ => None,
+            })
+            .filter(|text| !text.is_empty())
+            .count();
+        assert_eq!(
+            parsed_now, 0,
+            "Markdown must not be parsed synchronously on the UI thread during ingest_chunks"
+        );
+    }
+
+    #[test]
+    fn agent_markdown_keeps_row_order_with_tool_row_between_two_messages() {
+        use crate::model::agent_config::markdown_streaming::parse_tail_incremental;
+
+        let mut timeline = super::Timeline::default();
+        let ingest = |timeline: &mut super::Timeline, seq, event| {
+            timeline.ingest(super::PreparedEvent::from_wire(
+                super::SessionEventEnvelope {
+                    session_id: "s".into(),
+                    seq,
+                    timestamp_ms: 0,
+                    event,
+                },
+            ));
+        };
+        ingest(
+            &mut timeline,
+            1,
+            super::SessionEventKind::AgentMessageChunk {
+                text: "First\n\nSecond\n\n".into(),
+            },
+        );
+        let jobs_before_tool = timeline.take_agent_parse_jobs();
+        assert_eq!(jobs_before_tool.len(), 1);
+
+        // Tool row arrives while message 1's parse is still in flight.
+        ingest(
+            &mut timeline,
+            2,
+            super::SessionEventKind::AgentUpdate {
+                update: serde_json::json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "t-mid",
+                    "title": "Read file",
+                    "status": "completed",
+                }),
+            },
+        );
+        ingest(
+            &mut timeline,
+            3,
+            super::SessionEventKind::AgentMessageChunk {
+                text: "Third\n\n".into(),
+            },
+        );
+        let jobs_after_tool = timeline.take_agent_parse_jobs();
+        assert_eq!(jobs_after_tool.len(), 1);
+
+        // Complete both parses (message 1 grows from 1 placeholder row to 2 blocks).
+        let job1 = &jobs_before_tool[0];
+        let (changed, next_job) = timeline.apply_agent_parse_result(
+            &job1.generation,
+            job1.msg_id,
+            parse_tail_incremental(job1.request.clone()),
+        );
+        assert!(changed);
+        if let Some(finish_job) = next_job {
+            timeline.apply_agent_parse_result(
+                &finish_job.generation,
+                finish_job.msg_id,
+                parse_tail_incremental(finish_job.request),
+            );
+        }
+        let job2 = &jobs_after_tool[0];
+        timeline.apply_agent_parse_result(
+            &job2.generation,
+            job2.msg_id,
+            parse_tail_incremental(job2.request.clone()),
+        );
+
+        let labels: Vec<String> = timeline
             .rows
             .iter()
             .map(|row| match &row.content {
-                super::Content::Agent(text) => text.as_str(),
-                _ => "",
+                super::Content::AgentBlock(b) => format!("agent:{}", b.block.plain_text()),
+                super::Content::WorkGroup(g) => format!("tool:{}", g.tools[0].id),
+                _ => "other".into(),
             })
             .collect();
-        assert_eq!(text, parts.concat());
+        assert_eq!(
+            labels,
+            vec!["agent:First", "agent:Second", "tool:t-mid", "agent:Third"]
+        );
+        assert_eq!(
+            timeline
+                .tools
+                .get("t-mid")
+                .and_then(|&seq| timeline.row_index_by_seq(seq)),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn agent_markdown_drops_stale_parse_result_and_keeps_latest_text() {
+        use crate::model::agent_config::markdown_streaming::parse_tail_incremental;
+
+        let mut timeline = super::Timeline::default();
+        timeline.ingest(super::PreparedEvent::from_wire(
+            super::SessionEventEnvelope {
+                session_id: "s".into(),
+                seq: 1,
+                timestamp_ms: 0,
+                event: super::SessionEventKind::AgentMessageChunk {
+                    text: "Current".into(),
+                },
+            },
+        ));
+        let job = timeline.take_agent_parse_jobs().pop().unwrap();
+        let mut stale_result = parse_tail_incremental(job.request.clone());
+        stale_result.revision = 999;
+        let wrong_gen = std::sync::Arc::new(());
+        let (applied, next) =
+            timeline.apply_agent_parse_result(&wrong_gen, job.msg_id, stale_result.clone());
+        assert!(!applied && next.is_none());
+        let (applied, next) =
+            timeline.apply_agent_parse_result(&job.generation, job.msg_id, stale_result);
+        assert!(!applied && next.is_none());
+        let (applied, next) = timeline.apply_agent_parse_result(
+            &job.generation,
+            999,
+            parse_tail_incremental(job.request.clone()),
+        );
+        assert!(!applied && next.is_none());
+        let (applied, next) = timeline.apply_agent_parse_result(
+            &job.generation,
+            job.msg_id,
+            parse_tail_incremental(job.request),
+        );
+        assert!(applied);
+        assert!(next.is_none());
+    }
+
+    #[test]
+    fn agent_markdown_shows_last_chunk_when_message_finishes_while_parse_in_flight() {
+        use crate::model::agent_config::markdown_streaming::parse_tail_incremental;
+
+        let mut timeline = super::Timeline::default();
+        timeline.ingest(super::PreparedEvent::from_wire(
+            super::SessionEventEnvelope {
+                session_id: "s".into(),
+                seq: 1,
+                timestamp_ms: 0,
+                event: super::SessionEventKind::AgentMessageChunk {
+                    text: "First ".into(),
+                },
+            },
+        ));
+        let first_job = timeline.take_agent_parse_jobs().pop().unwrap();
+        // More chunks arrive AND a tool call finishes the message while first_job is in flight.
+        timeline.ingest(super::PreparedEvent::from_wire(
+            super::SessionEventEnvelope {
+                session_id: "s".into(),
+                seq: 2,
+                timestamp_ms: 0,
+                event: super::SessionEventKind::AgentMessageChunk {
+                    text: "middle ".into(),
+                },
+            },
+        ));
+        timeline.ingest(super::PreparedEvent::from_wire(
+            super::SessionEventEnvelope {
+                session_id: "s".into(),
+                seq: 3,
+                timestamp_ms: 0,
+                event: super::SessionEventKind::AgentMessageChunk {
+                    text: "last".into(),
+                },
+            },
+        ));
+        timeline.ingest(super::PreparedEvent::from_wire(
+            super::SessionEventEnvelope {
+                session_id: "s".into(),
+                seq: 4,
+                timestamp_ms: 0,
+                event: super::SessionEventKind::AgentUpdate {
+                    update: serde_json::json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "t-end",
+                        "title": "Done",
+                        "status": "completed",
+                    }),
+                },
+            },
+        ));
+        // At most one parse in flight per message.
+        assert!(timeline.take_agent_parse_jobs().is_empty());
+        assert_eq!(
+            timeline.agent_message_raw(first_job.msg_id),
+            Some("First middle last")
+        );
+
+        let (changed, next_job) = timeline.apply_agent_parse_result(
+            &first_job.generation,
+            first_job.msg_id,
+            parse_tail_incremental(first_job.request),
+        );
+        assert!(changed);
+        let finish_job = next_job.expect("follow-up job must parse joined tail and finish");
+        assert!(finish_job.request.finish);
+        assert_eq!(finish_job.request.raw_tail, "First middle last");
+
+        let (changed2, next2) = timeline.apply_agent_parse_result(
+            &finish_job.generation,
+            finish_job.msg_id,
+            parse_tail_incremental(finish_job.request),
+        );
+        assert!(changed2);
+        assert!(next2.is_none());
+        let first_text = match &timeline.rows[0].content {
+            super::Content::AgentBlock(b) => b.block.plain_text(),
+            _ => String::new(),
+        };
+        assert_eq!(first_text, "First middle last");
+        assert_eq!(
+            timeline.agent_messages[&first_job.msg_id].parse_jobs, 2,
+            "chunks joined into one follow-up parse"
+        );
+    }
+
+    #[test]
+    fn agent_markdown_replay_scales_linearly() {
+        use crate::model::agent_config::markdown_streaming::parse_tail_incremental;
+
+        fn replay_cost(message_count: usize) -> usize {
+            let mut timeline = super::Timeline::default();
+            let mut seq = 0u64;
+            for i in 0..message_count {
+                seq += 1;
+                timeline.ingest(super::PreparedEvent::replayed(
+                    super::SessionEventEnvelope {
+                        session_id: "s".into(),
+                        seq,
+                        timestamp_ms: i as u64,
+                        event: super::SessionEventKind::AgentMessageChunk {
+                            text: format!("Para {i}a\n\nPara {i}b\n\n"),
+                        },
+                    },
+                ));
+                seq += 1;
+                timeline.ingest(super::PreparedEvent::replayed(
+                    super::SessionEventEnvelope {
+                        session_id: "s".into(),
+                        seq,
+                        timestamp_ms: i as u64,
+                        event: super::SessionEventKind::AgentUpdate {
+                            update: serde_json::json!({
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": format!("t-{i}"),
+                                "title": format!("Read {i}"),
+                                "status": "completed",
+                            }),
+                        },
+                    },
+                ));
+            }
+            let jobs = timeline.take_agent_parse_jobs();
+            assert_eq!(jobs.len(), message_count);
+            for job in jobs {
+                let (changed, next_job) = timeline.apply_agent_parse_result(
+                    &job.generation,
+                    job.msg_id,
+                    parse_tail_incremental(job.request),
+                );
+                assert!(changed);
+                assert!(next_job.is_none());
+            }
+            assert_eq!(timeline.rows.len(), message_count * 3);
+            timeline.row_visits.get()
+        }
+
+        let small_visits = replay_cost(64);
+        let large_visits = replay_cost(256);
+        assert!(
+            large_visits <= small_visits * 8,
+            "expected near-linear replay work: N=64 -> {small_visits} visits, 4N=256 -> {large_visits} visits"
+        );
+    }
+
+    #[test]
+    fn empty_finished_agent_message_removes_placeholder_row() {
+        use crate::model::agent_config::markdown_streaming::parse_tail_incremental;
+
+        for source in ["   \n\n  ", "[x]: https://example.com"] {
+            let mut timeline = super::Timeline::default();
+            let mut ingest = |seq, event| {
+                timeline.ingest(super::PreparedEvent::from_wire(
+                    super::SessionEventEnvelope {
+                        session_id: "s".into(),
+                        seq,
+                        timestamp_ms: seq,
+                        event,
+                    },
+                ));
+            };
+            ingest(
+                1,
+                super::SessionEventKind::AgentUpdate {
+                    update: serde_json::json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "t-before",
+                        "title": "Before",
+                        "status": "completed",
+                    }),
+                },
+            );
+            ingest(
+                2,
+                super::SessionEventKind::AgentMessageChunk {
+                    text: source.into(),
+                },
+            );
+            ingest(
+                3,
+                super::SessionEventKind::AgentUpdate {
+                    update: serde_json::json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "t-after",
+                        "title": "After",
+                        "status": "completed",
+                    }),
+                },
+            );
+            let job = timeline.take_agent_parse_jobs().pop().unwrap();
+            let (changed, next_job) = timeline.apply_agent_parse_result(
+                &job.generation,
+                job.msg_id,
+                parse_tail_incremental(job.request),
+            );
+            assert!(changed);
+            assert!(next_job.is_none());
+
+            let labels: Vec<String> = timeline
+                .rows
+                .iter()
+                .map(|row| match &row.content {
+                    super::Content::AgentBlock(b) => format!("agent:{}", b.block.plain_text()),
+                    super::Content::WorkGroup(g) => format!("tool:{}", g.tools[0].id),
+                    _ => "other".into(),
+                })
+                .collect();
+            assert_eq!(
+                labels,
+                vec!["tool:t-before", "tool:t-after"],
+                "source {source:?} must leave no placeholder row"
+            );
+            assert_eq!(
+                timeline
+                    .tools
+                    .get("t-after")
+                    .and_then(|&seq| timeline.row_index_by_seq(seq)),
+                Some(1),
+                "source {source:?} must keep following tool index accurate"
+            );
+        }
+    }
+
+    #[test]
+    fn toggle_uses_stable_row_id_after_rows_inserted_above() {
+        use crate::model::agent_config::markdown_streaming::parse_tail_incremental;
+
+        let mut timeline = super::Timeline::default();
+        let mut ingest = |seq, event| {
+            timeline.ingest(super::PreparedEvent::from_wire(
+                super::SessionEventEnvelope {
+                    session_id: "s".into(),
+                    seq,
+                    timestamp_ms: seq,
+                    event,
+                },
+            ));
+        };
+        ingest(
+            1,
+            super::SessionEventKind::AgentMessageChunk {
+                text: "First\n\nSecond\n\nThird\n\n".into(),
+            },
+        );
+        ingest(
+            2,
+            super::SessionEventKind::PermissionRequested {
+                request_id: "req-1".into(),
+                tool_call_id: Some("t-1".into()),
+                title: "cargo test".into(),
+                policy_files: Vec::new(),
+                options: Vec::new(),
+            },
+        );
+        ingest(
+            3,
+            super::SessionEventKind::AgentUpdate {
+                update: serde_json::json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "t-1",
+                    "title": "Run tests",
+                    "status": "completed",
+                    "content": [{ "type": "content", "content": { "type": "text", "text": "ok" } }],
+                }),
+            },
+        );
+        ingest(
+            4,
+            super::SessionEventKind::PermissionResolved {
+                request_id: "req-1".into(),
+                decision: super::PermissionDecision::Allow,
+            },
+        );
+        ingest(
+            5,
+            super::SessionEventKind::PromptSubmitted {
+                prompt_id: None,
+                text: "line\n".repeat(25),
+            },
+        );
+
+        let perm_row_id = timeline.rows[timeline.row_index_by_seq(2).unwrap()].id;
+        let tool_row_id = timeline.rows[timeline.row_index_by_seq(3).unwrap()].id;
+        let user_row_id = timeline.rows[timeline.row_index_by_seq(5).unwrap()].id;
+
+        // Parse inserts two blocks above the permission, tool, and user rows.
+        let job = timeline.take_agent_parse_jobs().pop().unwrap();
+        let (changed, _) = timeline.apply_agent_parse_result(
+            &job.generation,
+            job.msg_id,
+            parse_tail_incremental(job.request),
+        );
+        assert!(changed);
+
+        timeline.toggle(perm_row_id);
+        let perm_index_after = timeline.row_index_by_seq(2).unwrap();
+        let expanded = matches!(
+            &timeline.rows[perm_index_after].content,
+            super::Content::Permission(p) if p.result_expanded
+        );
+        assert!(
+            expanded,
+            "permission row must toggle even after rows insert above"
+        );
+
+        timeline.toggle_work_key(tool_row_id, "tool:t-1".into());
+        assert!(timeline.opened_work.contains("tool:t-1"));
+
+        timeline.toggle_user_expanded(user_row_id, 5);
+        assert!(timeline.expanded_user.contains(&5));
+
+        timeline.toggle(u64::MAX);
+        timeline.toggle_work_key(u64::MAX, "tool:missing".into());
+        timeline.toggle_user_expanded(u64::MAX, 999);
+        assert!(!timeline.opened_work.contains("tool:missing"));
+        assert!(!timeline.expanded_user.contains(&999));
     }
 
     #[test]
@@ -1361,11 +1795,12 @@ mod tests {
             _ => None,
         }
         .unwrap();
-        let tool = match &timeline.rows[1].content {
-            super::Content::Tool(tool) => Some(tool),
+        let group = match &timeline.rows[1].content {
+            super::Content::WorkGroup(group) => Some(group),
             _ => None,
         }
         .unwrap();
+        let tool = &group.tools[0];
         assert_eq!(card.title.as_ref(), shown);
         assert_eq!(card.policy_files[0].as_ref(), shown);
         assert_eq!(card.options[0].name, shown);
@@ -1384,6 +1819,60 @@ mod tests {
     }
 
     #[test]
+    fn work_audit_command() {
+        let mut tool = Tool {
+            kind: super::WorkKind::Command,
+            title: "Run cargo".into(),
+            command: Some("cargo test\necho \u{202e}".into()),
+            ..Tool::default()
+        };
+        assert!(tool.has_expandable_body());
+        tool.output.push("ok".into());
+        let parts = tool.parts(true);
+        assert_eq!(parts[1].text.as_ref(), "cargo test");
+        assert_eq!(parts[2].text.as_ref(), "echo \\u{202e}");
+        assert_eq!(parts[3].text.as_ref(), "ok");
+    }
+
+    #[test]
+    fn work_audit_subagent() {
+        let tool = Tool {
+            kind: super::WorkKind::Subagent,
+            title: "Check tests".into(),
+            ..Tool::default()
+        };
+        assert!(tool.title_part(false).text.ends_with("Check tests"));
+    }
+
+    #[test]
+    fn work_audit_edits() {
+        let edit = || Tool {
+            status: ToolStatus::Completed,
+            kind: super::WorkKind::Edit,
+            diffs: vec![
+                super::Diff::from_update(
+                    &serde_json::json!({"path":"a","oldText":"same\nx","newText":"same\ny"}),
+                )
+                .unwrap(),
+            ],
+            ..Tool::default()
+        };
+        let summary = edit().summary();
+        let label = super::summarize_work_group(&[summary, edit().summary()]);
+        assert_eq!(
+            (label.text, label.right),
+            ("Edited 1 file".into(), "+2 −2".into())
+        );
+    }
+
+    #[test]
+    fn work_audit_static() {
+        let part = Tool::default().title_part(false);
+        assert_eq!(part.skip, 0);
+        assert_eq!(part.text.as_ref(), "Tool call");
+    }
+
+    #[test]
     fn diff_path_and_tool_subtitle_escape_hidden_characters() {
         let raw = "file \u{202e}fdp.exe";
         let shown = "file \\u{202e}fdp.exe";
@@ -1399,8 +1888,7 @@ mod tests {
         let tool = Tool {
             diffs: vec![super::Diff {
                 path: raw.into(),
-                before: "".into(),
-                after: "".into(),
+                preview: Vec::new(),
                 removed: 0,
                 added: 0,
             }],

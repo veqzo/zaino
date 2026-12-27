@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::time::Instant;
 
 use gpui::{
@@ -15,13 +14,10 @@ use super::{ZainoShell, harness_display_name};
 use crate::assets::IconName;
 use crate::model::progress::SessionProgressView;
 use crate::theme::{colors, unit};
-use crate::ui::components::{Button, button as shared_button, context_chip, floating_shadow, icon};
+use crate::ui::components::{Button, button as shared_button, context_chip, icon};
 use crate::ui::{KeyboardControl as _, progress_pill, text_input::session_composer_field};
 
-const ZAINO_COMMANDS: &[(&str, &str)] = &[
-    ("clear", "Clear the composer draft"),
-    ("help", "Show available commands"),
-];
+mod dock;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CommandCompletion {
@@ -128,6 +124,15 @@ impl Drop for Draft {
 }
 
 impl ZainoShell {
+    pub(in crate::ui::shell) fn unsent_session_count(&self) -> usize {
+        self.workspace_shell
+            .sessions
+            .drafts
+            .values()
+            .filter(|draft| !draft.sending && !draft.text.trim().is_empty())
+            .count()
+    }
+
     pub(in crate::ui::shell) fn offline_draft(
         &mut self,
         window: &mut Window,
@@ -157,7 +162,7 @@ impl ZainoShell {
         crate::ui::count_render!(crate::ui::redraw_budget::View::Composer);
         let dock = div()
             .w_full()
-            .max_w(unit(620.0))
+            .max_w(unit(660.0))
             .px(unit(20.0))
             .pb(unit(14.0));
         if session.read_only || session.archived {
@@ -168,6 +173,15 @@ impl ZainoShell {
                     .unwrap_or("This Session is read-only.")
                     .to_owned(),
             );
+        }
+        if !self.connection.is_connected() {
+            let Some(draft) = self.workspace_shell.sessions.drafts.get(&session.id) else {
+                return dock;
+            };
+            let Some(focus) = &draft.focus else {
+                return dock;
+            };
+            return dock::disabled_composer(dock, &draft.text, focus, window);
         }
         let context_row = self.composer_context_row(session, window, cx, now);
         let Some(draft) = self.workspace_shell.sessions.drafts.get(&session.id) else {
@@ -186,6 +200,14 @@ impl ZainoShell {
         let field = session_composer_field(
             div()
                 .id("session-composer")
+                .capture_key_down(|event, _, cx| {
+                    if event.is_held
+                        && event.keystroke.key == "enter"
+                        && !event.keystroke.modifiers.shift
+                    {
+                        cx.stop_propagation();
+                    }
+                })
                 .on_key_down(
                     cx.listener(move |shell, event: &gpui::KeyDownEvent, window, cx| {
                         if event.keystroke.key == "escape" {
@@ -210,12 +232,6 @@ impl ZainoShell {
                 drop(submit_shell.update(cx, |shell, cx| shell.send_prompt(&submit_id, cx)));
             },
         );
-        if self.client.is_none() {
-            return dock
-                .child(context_row)
-                .children(self.completion_menu(session, draft, window, cx))
-                .child(composer_surface(window).child(field));
-        }
         let cancelling = draft.cancelling;
         let enabled = !draft.sending && !draft.text.trim().is_empty();
         let action = if active {
@@ -278,7 +294,7 @@ impl ZainoShell {
         dock.child(context_row)
             .children(self.completion_menu(session, draft, window, cx))
             .child(
-                composer_surface(window).child(field).child(
+                dock::composer_surface(window).child(field).child(
                     div()
                         .flex()
                         .items_center()
@@ -324,21 +340,29 @@ impl ZainoShell {
             now,
             window,
         );
-        let pill = if view.ticket.has_binding() {
+        let pill = if view.shows_pill() {
             let open_id = session.id.clone();
-            pill.cursor_pointer().on_click(cx.listener(
-                move |shell, event: &gpui::ClickEvent, window, cx| {
-                    shell.open_ticket_details(
-                        &open_id,
-                        crate::ui::views::ticket_details::TicketDetailsAnchor::Pill,
-                        event.position(),
-                        window,
-                        cx,
-                    );
-                },
-            ))
+            let clickable = view.ticket.has_binding() || view.step.has_step();
+            let pill = if clickable {
+                pill.cursor_pointer()
+                    .keyboard_control()
+                    .on_click(
+                        cx.listener(move |shell, event: &gpui::ClickEvent, window, cx| {
+                            shell.open_ticket_details(
+                                &open_id,
+                                crate::ui::views::ticket_details::TicketDetailsAnchor::Pill,
+                                event.position(),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+            } else {
+                pill
+            };
+            Some(pill)
         } else {
-            pill
+            None
         };
         div()
             .flex()
@@ -346,7 +370,7 @@ impl ZainoShell {
             .gap(unit(8.0))
             .mb(unit(8.0))
             .children(self.branch_chip(session))
-            .child(pill)
+            .children(pill)
             .children(self.diff_pill(cx))
     }
 
@@ -383,6 +407,7 @@ impl ZainoShell {
                 .child(
                     div()
                         .font_family(self.fonts.mono.clone())
+                        .font_features(crate::theme::mono_no_ligatures())
                         .text_size(unit(11.5))
                         .text_color(colors::TEXT_2.to_hsla())
                         .child(branch.clone()),
@@ -411,7 +436,7 @@ impl ZainoShell {
             let Some(session) = self.workspace_shell.model.session(id) else {
                 return;
             };
-            let harness_commands = if self.client.is_some() {
+            let harness_commands = if self.connection.is_connected() {
                 self.workspace_shell
                     .sessions
                     .timelines
@@ -421,7 +446,7 @@ impl ZainoShell {
                 &[]
             };
             let harness_label = harness_display_name(&session.harness);
-            let suggestions = merge_commands(query, harness_commands, harness_label)
+            let suggestions = matching_commands(query, harness_commands, harness_label)
                 .into_iter()
                 .map(CompletionItem::Command)
                 .collect();
@@ -496,7 +521,7 @@ impl ZainoShell {
             return None;
         }
         let is_path_menu = matches!(draft.suggestions.first(), Some(CompletionItem::Path(_)));
-        if is_path_menu && self.client.is_none() {
+        if is_path_menu && !self.connection.is_connected() {
             return None;
         }
         let dismiss_id = session.id.clone();
@@ -636,12 +661,23 @@ impl ZainoShell {
         let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
             return;
         };
-        if session.archived
-            || session.read_only
-            || turn_active(session.state)
-            || draft.sending
-            || draft.text.trim().is_empty()
-        {
+        if session.archived || session.read_only || draft.sending || draft.text.trim().is_empty() {
+            return;
+        }
+        let permission = session.state == SessionStateKind::NeedsYou
+            || self
+                .workspace_shell
+                .sessions
+                .timelines
+                .get(id)
+                .is_some_and(|timeline| timeline.pending_permissions().next().is_some());
+        if permission || turn_active(session.state) {
+            let message = if permission {
+                "Answer the permission request first."
+            } else {
+                "The agent is working. Send the message when it is done, or stop it."
+            };
+            self.show_toast(message, false, cx);
             return;
         }
         draft.stop_completion();
@@ -778,55 +814,19 @@ fn turn_active(state: SessionStateKind) -> bool {
     )
 }
 
-fn composer_surface(window: &Window) -> Div {
-    div()
-        .debug_selector(|| "session-composer-box".into())
-        .flex()
-        .flex_col()
-        .gap(unit(6.0))
-        .pt(unit(12.0))
-        .pr(unit(12.0))
-        .pb(unit(10.0))
-        .pl(unit(15.0))
-        .rounded(unit(16.0))
-        .border_1()
-        .border_color(colors::BORDER_STRONG.to_hsla())
-        .bg(colors::BG_INPUT.to_hsla())
-        .shadow(floating_shadow(14.0, 34.0, 0.4, window))
-}
-
-fn merge_commands(
+fn matching_commands(
     query: &str,
     harness_commands: &[HarnessCommand],
     harness_label: &str,
 ) -> Vec<CommandCompletion> {
     let filter = query.to_lowercase();
-    let harness_names: HashSet<&str> = harness_commands
+    harness_commands
         .iter()
-        .map(|cmd| cmd.name.as_str())
-        .collect();
-    let mut merged: Vec<CommandCompletion> = harness_commands
-        .iter()
+        .filter(|cmd| cmd.name.to_lowercase().contains(&filter))
         .map(|cmd| CommandCompletion {
             name: cmd.name.clone(),
             source: harness_label.to_owned(),
             description: cmd.description.clone(),
         })
-        .collect();
-    for &(name, description) in ZAINO_COMMANDS {
-        let resolved = if harness_names.contains(name) {
-            format!("zaino:{name}")
-        } else {
-            name.to_owned()
-        };
-        merged.push(CommandCompletion {
-            name: resolved,
-            source: "Zaino".to_owned(),
-            description: Some(description.to_owned()),
-        });
-    }
-    if !filter.is_empty() {
-        merged.retain(|cmd| cmd.name.to_lowercase().contains(&filter));
-    }
-    merged
+        .collect()
 }

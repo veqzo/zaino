@@ -613,6 +613,7 @@ impl ZainoShell {
             .debug_selector(|| "diff-pill".into())
             .flex_shrink_0()
             .font_family(self.fonts.mono.clone())
+            .font_features(crate::theme::mono_no_ligatures())
             .cursor_pointer()
             .keyboard_control()
             .on_click(cx.listener(|shell, _, _, cx| {
@@ -642,6 +643,10 @@ impl ZainoShell {
         } else {
             pill
         })
+    }
+
+    pub(in crate::ui::shell) fn drawer_open(&self) -> bool {
+        self.workspace_shell.drawer.open
     }
 
     pub(in crate::ui::shell) fn render_right_panel(
@@ -921,6 +926,7 @@ impl RightPanel {
                     .debug_selector(|| format!("session-context-{used}-{size}"))
                     .mb(unit(6.0))
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_color(colors::TEXT_2.to_hsla())
                     .child(format!("Context {used} / {size} tok")),
             );
@@ -976,7 +982,7 @@ impl RightPanel {
                     .mt(unit(8.0))
                     .text_size(unit(34.0))
                     .text_color(colors::TEXT.to_hsla())
-                    .child(format!("≈{}", format_tokens(estimate))),
+                    .child(format!("≈{}", crate::model::format_tokens(estimate))),
             )
             .child(
                 div()
@@ -1013,6 +1019,7 @@ impl RightPanel {
                     .flex_1()
                     .min_w(unit(0.0))
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(11.5))
                     .truncate()
                     .text_color(colors::TEXT_BODY.to_hsla())
@@ -1024,6 +1031,7 @@ impl RightPanel {
                     .debug_selector(|| format!("session-config-token-{}", row.name))
                     .flex_shrink_0()
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(11.0))
                     .text_color(colors::TEXT_3.to_hsla())
                     .child(token_label(row)),
@@ -1121,6 +1129,7 @@ impl RightPanel {
                     .rounded(unit(9.0))
                     .cursor_pointer()
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(11.0))
                     .bg(if selected {
                         colors::BG_SELECTED
@@ -1196,18 +1205,6 @@ impl RightPanel {
                 }
             }))
     }
-}
-
-fn format_tokens(tokens: usize) -> String {
-    let digits = tokens.to_string();
-    let mut formatted = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, character) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            formatted.push(',');
-        }
-        formatted.push(character);
-    }
-    formatted
 }
 
 fn panel_shortcut() -> String {
@@ -1450,6 +1447,7 @@ impl ZainoShell {
             .size_full()
             .overflow_hidden()
             .font_family(self.fonts.mono.clone())
+            .font_features(crate::theme::mono_no_ligatures())
             .text_size(unit(12.0));
         let rem = window.rem_size();
         let (file, patch) = match &drawer.patch {
@@ -1550,6 +1548,7 @@ impl ZainoShell {
                                 div()
                                     .debug_selector(|| "diff-binary-size".into())
                                     .font_family(self.fonts.mono.clone())
+                                    .font_features(crate::theme::mono_no_ligatures())
                                     .text_size(unit(12.0))
                                     .text_color(colors::TEXT_2.to_hsla())
                                     .child(size),

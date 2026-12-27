@@ -1,5 +1,6 @@
 //! Command palette overlay (`DESIGN.md` §4.11, §5.2).
 
+use crate::ui::row_selection::Selection;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,6 +24,7 @@ use entries::{PaletteAction, PaletteEntry, PaletteGroup, child_index};
 mod entries;
 
 const PALETTE_WIDTH: f32 = 540.0;
+const PALETTE_RADIUS: f32 = 14.0;
 const PALETTE_TOP: f32 = 110.0;
 const ROW_HEIGHT: f32 = 36.0;
 const GROUP_HEADER_HEIGHT: f32 = 28.0;
@@ -36,8 +38,7 @@ pub(super) struct PaletteView {
     observations: Vec<Subscription>,
     open: bool,
     query: String,
-    selected: usize,
-    selected_action: Option<PaletteAction>,
+    selection: Selection<PaletteAction>,
     pub(super) focus: FocusHandle,
     return_focus: Option<FocusHandle>,
     focus_pending: bool,
@@ -62,15 +63,16 @@ impl PaletteView {
         reduce_motion: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus = cx.focus_handle().tab_stop(true);
+        crate::ui::components::register_palette(&focus, cx);
         Self {
             shell,
             models: Vec::new(),
             observations: Vec::new(),
             open: false,
             query: String::new(),
-            selected: 0,
-            selected_action: None,
-            focus: cx.focus_handle().tab_stop(true),
+            selection: Selection::default(),
+            focus,
             return_focus: None,
             focus_pending: false,
             rise: Tween::settled(1.0, RISE_DURATION, reduce_motion),
@@ -107,8 +109,7 @@ impl PaletteView {
         let reduce_motion = cx.reduce_motion();
         self.open = true;
         self.query.clear();
-        self.selected = 0;
-        self.selected_action = None;
+        self.selection = Selection::default();
         self.scroll = ScrollHandle::new();
         self.return_focus = window.focused(cx);
         self.focus_pending = true;
@@ -127,8 +128,7 @@ impl PaletteView {
         self.open = false;
         self.focus_pending = false;
         self.query.clear();
-        self.selected = 0;
-        self.selected_action = None;
+        self.selection = Selection::default();
         self.scroll = ScrollHandle::new();
         if let Some(prev) = self.return_focus.take() {
             window.focus(&prev, cx);
@@ -142,18 +142,12 @@ impl PaletteView {
     }
 
     fn resolve_selected(&mut self, entries: &[PaletteEntry]) -> usize {
-        let index = self
-            .selected_action
-            .as_ref()
-            .and_then(|action| entries.iter().position(|entry| &entry.action == action))
-            .unwrap_or_else(|| self.selected.min(entries.len().saturating_sub(1)));
-        self.select(entries, index);
-        index
+        self.selection.resolve(entries, |entry| &entry.action)
     }
 
     fn select(&mut self, entries: &[PaletteEntry], index: usize) {
-        self.selected = index;
-        self.selected_action = entries.get(index).map(|entry| entry.action.clone());
+        self.selection
+            .select(index, entries.get(index).map(|entry| &entry.action));
     }
 
     fn key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> Key {
@@ -266,6 +260,13 @@ impl ZainoShell {
             }
             PaletteAction::Lineups => self.activate_sidebar(SidebarItem::Lineups, window, cx),
             PaletteAction::Settings => self.activate_sidebar(SidebarItem::Settings, window, cx),
+            PaletteAction::AddDaemon => {
+                self.activate_sidebar(SidebarItem::Settings, window, cx);
+                self.settings_page.update(cx, |page, cx| {
+                    page.section = crate::ui::views::settings::Section::Daemons;
+                    page.open_add_daemon_dialog(window, cx);
+                });
+            }
             PaletteAction::TogglePanel => self.toggle_panel(cx),
             PaletteAction::OpenSession { id, daemon } => {
                 self.open_palette_session(&id, daemon.as_deref(), window, cx);
@@ -309,6 +310,7 @@ impl PaletteView {
                 .w_full()
                 .flex_shrink_0()
                 .h(unit(44.0))
+                .rounded_t(unit(PALETTE_RADIUS))
                 .px(unit(16.0))
                 .flex()
                 .items_center()
@@ -323,8 +325,7 @@ impl PaletteView {
                 let text = text.to_owned();
                 view.update(cx, |view, cx| {
                     text.clone_into(&mut view.query);
-                    view.selected = 0;
-                    view.selected_action = None;
+                    view.selection = Selection::default();
                     view.scroll = ScrollHandle::new();
                     cx.notify();
                 });
@@ -556,10 +557,11 @@ impl PaletteView {
 
         let card = div()
             .id("palette-card")
+            .debug_selector(|| "palette-card".into())
             .w(unit(PALETTE_WIDTH))
             .mt(unit(top_offset))
             .opacity(rise_progress)
-            .rounded(unit(14.0))
+            .rounded(unit(PALETTE_RADIUS))
             .border_1()
             .border_color(colors::BORDER_POPOVER.to_hsla())
             .bg(colors::BG_RAISED.to_hsla())

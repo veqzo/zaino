@@ -4,10 +4,10 @@ use crate::ui::KeyboardControl as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FontStyle, FontWeight, HighlightStyle,
-    InteractiveElement as _, InteractiveText, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, UnderlineStyle, Window,
+    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
     div, relative,
 };
 use tokio::runtime::Runtime;
@@ -18,15 +18,14 @@ use crate::daemon_client::{DaemonClient, DaemonNotification};
 use crate::editor;
 use crate::model::agent_config::cache::{parse_file_for_path, preview_hash};
 use crate::model::agent_config::frontmatter::FrontmatterView;
-use crate::model::agent_config::markdown::{InlineSpan, ListMarker, MarkdownBlock, MarkdownDoc};
+use crate::model::agent_config::markdown::MarkdownDoc;
 use crate::model::agent_config::{FileRow, FilesAction, FilesModel, LoadStatus};
 use crate::theme::{colors, unit};
 use crate::ui::components::{Button, button as shared_button, section_label, surface};
+use crate::ui::markdown::{MarkdownStyle, render_markdown_doc};
 use crate::ui::pixel_bar::PixelBar;
 
-const INLINE_CODE_SCALE: f32 = 0.92;
 const MARKDOWN_LINE_HEIGHT: f32 = 1.65;
-const CODE_LINE_HEIGHT: f32 = 1.7;
 
 /// GPUI view owning the Files mode file list, detail pane, and drift actions.
 pub struct AgentConfigFiles {
@@ -804,6 +803,7 @@ fn render_file_row(
                 .min_w(unit(0.0))
                 .overflow_hidden()
                 .font_family(fonts.mono.clone())
+                .font_features(crate::theme::mono_no_ligatures())
                 .text_size(unit(12.0))
                 .text_color(colors::TEXT.to_hsla())
                 .child(row.name.clone()),
@@ -829,6 +829,7 @@ fn render_file_row(
                     div()
                         .debug_selector(move || token_selector)
                         .font_family(fonts.mono.clone())
+                        .font_features(crate::theme::mono_no_ligatures())
                         .text_size(unit(12.0))
                         .text_color(colors::TEXT_MUTED.to_hsla())
                         .child(token_label),
@@ -898,6 +899,7 @@ fn render_frontmatter_card(frontmatter: &FrontmatterView, fonts: &FontFamilies) 
                     .bg(colors::BG_WINDOW.to_hsla())
                     .p(unit(10.0))
                     .font_family(fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(12.0))
                     .text_color(colors::TEXT_2.to_hsla())
                     .child(error.raw.clone()),
@@ -934,6 +936,7 @@ fn render_frontmatter_card(frontmatter: &FrontmatterView, fonts: &FontFamilies) 
                         .w(unit(130.0))
                         .flex_shrink_0()
                         .font_family(fonts.mono.clone())
+                        .font_features(crate::theme::mono_no_ligatures())
                         .text_size(unit(11.5))
                         .text_color(colors::TEXT_MUTED.to_hsla())
                         .child(row.key.clone()),
@@ -947,6 +950,9 @@ fn render_frontmatter_card(frontmatter: &FrontmatterView, fonts: &FontFamilies) 
                         } else {
                             fonts.mono.clone()
                         })
+                        .when(!row.is_description, |el| {
+                            el.font_features(crate::theme::mono_no_ligatures())
+                        })
                         .text_size(unit(if row.is_description { 13.0 } else { 12.0 }))
                         .text_color(colors::TEXT_BODY.to_hsla())
                         .child(row.value.clone()),
@@ -954,83 +960,12 @@ fn render_frontmatter_card(frontmatter: &FrontmatterView, fonts: &FontFamilies) 
         }))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct InlinePiece {
-    text: String,
-    bold: bool,
-    italic: bool,
-    code: bool,
-    link: Option<String>,
-}
-
-fn inline_pieces(spans: &[InlineSpan]) -> Vec<InlinePiece> {
-    let mut pieces = Vec::new();
-    for span in spans {
-        if span.text.is_empty() {
-            continue;
-        }
-        if span.code {
-            pieces.push(InlinePiece {
-                text: span.text.clone(),
-                bold: span.bold,
-                italic: span.italic,
-                code: true,
-                link: span.link.clone(),
-            });
-            continue;
-        }
-        let mut start = 0;
-        for (index, ch) in span.text.char_indices() {
-            if ch.is_whitespace() {
-                let end = index + ch.len_utf8();
-                push_inline_piece(&mut pieces, &span.text[start..end], span);
-                start = end;
-            }
-        }
-        if start < span.text.len() {
-            push_inline_piece(&mut pieces, &span.text[start..], span);
-        }
-    }
-    pieces
-}
-
-fn push_inline_piece(pieces: &mut Vec<InlinePiece>, text: &str, span: &InlineSpan) {
-    if text.is_empty() {
-        return;
-    }
-    pieces.push(InlinePiece {
-        text: text.to_owned(),
-        bold: span.bold,
-        italic: span.italic,
-        code: false,
-        link: span.link.clone(),
-    });
-}
-
-fn inline_piece_size(base_size: f32, code: bool) -> f32 {
-    if code {
-        base_size * INLINE_CODE_SCALE
-    } else {
-        base_size
-    }
-}
-
-fn markdown_block_top(block: &MarkdownBlock, previous_is_list: bool) -> f32 {
-    match block {
-        MarkdownBlock::Heading { level: 2, .. } => 16.0,
-        MarkdownBlock::Heading { .. } => 12.0,
-        MarkdownBlock::ListItem { .. } if previous_is_list => 3.0,
-        MarkdownBlock::Paragraph(_) | MarkdownBlock::ListItem { .. } => 8.0,
-        MarkdownBlock::CodeBlock { .. } | MarkdownBlock::Rule => 10.0,
-    }
-}
-
 fn render_markdown_card(
     markdown: &MarkdownDoc,
     file_path: &str,
     fonts: &FontFamilies,
 ) -> gpui::Div {
-    let mut card = surface()
+    surface()
         .debug_selector(|| "markdown-card".into())
         .px(unit(22.0))
         .pt(unit(6.0))
@@ -1038,297 +973,11 @@ fn render_markdown_card(
         .flex()
         .flex_col()
         .line_height(relative(MARKDOWN_LINE_HEIGHT))
-        .text_color(colors::MARKDOWN_TEXT.to_hsla());
-    let mut previous_is_list = false;
-    for (index, block) in markdown.blocks.iter().enumerate() {
-        card = card.child(render_block(
-            block,
+        .text_color(colors::MARKDOWN_TEXT.to_hsla())
+        .children(render_markdown_doc(
+            markdown,
             file_path,
-            index,
-            previous_is_list,
             fonts,
-        ));
-        previous_is_list = matches!(block, MarkdownBlock::ListItem { .. });
-    }
-    card
-}
-
-fn render_block(
-    block: &MarkdownBlock,
-    file_path: &str,
-    index: usize,
-    previous_is_list: bool,
-    fonts: &FontFamilies,
-) -> AnyElement {
-    let selector = format!("md-block-{file_path}-{index}");
-    let top = markdown_block_top(block, previous_is_list);
-    match block {
-        MarkdownBlock::Heading { level, spans } => {
-            let size = match level {
-                1 => 18.0,
-                2 => 15.0,
-                _ => 13.0,
-            };
-            div()
-                .debug_selector(move || selector)
-                .mt(unit(top))
-                .child(render_inline(
-                    &format!("md-{file_path}-h{index}"),
-                    spans,
-                    fonts,
-                    size,
-                    FontWeight::SEMIBOLD,
-                    colors::TEXT.to_hsla(),
-                    colors::ACCENT_TEXT.to_hsla(),
-                ))
-                .into_any_element()
-        }
-        MarkdownBlock::Paragraph(spans) => div()
-            .debug_selector(move || selector)
-            .mt(unit(top))
-            .child(render_inline(
-                &format!("md-{file_path}-p{index}"),
-                spans,
-                fonts,
-                13.0,
-                FontWeight::NORMAL,
-                colors::MARKDOWN_TEXT.to_hsla(),
-                colors::ACCENT_TEXT.to_hsla(),
-            ))
-            .into_any_element(),
-        MarkdownBlock::ListItem { marker, spans } => {
-            let marker = match marker {
-                ListMarker::Bullet => "•".to_owned(),
-                ListMarker::Ordered(number) => format!("{number}."),
-            };
-            div()
-                .debug_selector(move || selector)
-                .relative()
-                .mt(unit(top))
-                .pl(unit(20.0))
-                .child(
-                    div()
-                        .absolute()
-                        .left(unit(3.0))
-                        .top(unit(0.0))
-                        .text_size(unit(13.0))
-                        .line_height(relative(MARKDOWN_LINE_HEIGHT))
-                        .text_color(colors::TEXT_MUTED.to_hsla())
-                        .child(marker),
-                )
-                .child(render_inline(
-                    &format!("md-{file_path}-li{index}"),
-                    spans,
-                    fonts,
-                    13.0,
-                    FontWeight::NORMAL,
-                    colors::MARKDOWN_TEXT.to_hsla(),
-                    colors::ACCENT_TEXT.to_hsla(),
-                ))
-                .into_any_element()
-        }
-        MarkdownBlock::CodeBlock { language, code } => {
-            let mut card = div()
-                .debug_selector(move || selector)
-                .mt(unit(top))
-                .rounded(unit(10.0))
-                .bg(colors::BG_WINDOW.to_hsla())
-                .px(unit(14.0))
-                .pt(unit(8.0))
-                .pb(unit(10.0))
-                .flex()
-                .flex_col()
-                .gap(unit(4.0));
-            if let Some(language) = language {
-                card = card.child(
-                    div()
-                        .font_family(fonts.mono.clone())
-                        .text_size(unit(10.5))
-                        .text_color(colors::TEXT_MUTED.to_hsla())
-                        .child(language.clone()),
-                );
-            }
-            card.child(crate::ui::scrollbar::scrolled(
-                format!("md-code-{file_path}-{index}"),
-                div()
-                    .id(SharedString::from(format!("md-code-{file_path}-{index}")))
-                    .overflow_x_scroll()
-                    .child(
-                        div()
-                            .font_family(fonts.mono.clone())
-                            .text_size(unit(12.0))
-                            .line_height(relative(CODE_LINE_HEIGHT))
-                            .whitespace_nowrap()
-                            .text_color(colors::TEXT_BODY.to_hsla())
-                            .child(code.clone()),
-                    ),
-            ))
-            .into_any_element()
-        }
-        MarkdownBlock::Rule => div()
-            .debug_selector(move || selector)
-            .mt(unit(top))
-            .h(gpui::px(1.0))
-            .bg(colors::BORDER_FAINT.to_hsla())
-            .into_any_element(),
-    }
-}
-
-fn render_inline(
-    id: &str,
-    spans: &[InlineSpan],
-    fonts: &FontFamilies,
-    base_size: f32,
-    weight: FontWeight,
-    color: gpui::Hsla,
-    link_color: gpui::Hsla,
-) -> AnyElement {
-    let mut container = div().flex().flex_wrap().items_baseline();
-    for (index, piece) in inline_pieces(spans).into_iter().enumerate() {
-        let size = inline_piece_size(base_size, piece.code);
-        let family = if piece.code {
-            fonts.mono.clone()
-        } else {
-            fonts.ui.clone()
-        };
-        let link_url = piece.link.filter(|url| is_allowed_url(url));
-        let piece_color = if piece.code {
-            colors::TEXT.to_hsla()
-        } else if link_url.is_some() {
-            link_color
-        } else {
-            color
-        };
-        let mut highlights = Vec::new();
-        let mut text_style = HighlightStyle::default();
-        if piece.italic {
-            text_style.font_style = Some(FontStyle::Italic);
-        }
-        if piece.code {
-            text_style.background_color = Some(colors::INLINE_CODE_BG.to_hsla());
-            text_style.color = Some(colors::TEXT.to_hsla());
-        }
-        if link_url.is_some() {
-            text_style.color = Some(link_color);
-            text_style.underline = Some(UnderlineStyle {
-                thickness: gpui::px(1.0),
-                color: Some(link_color),
-                wavy: false,
-            });
-        }
-        if text_style != HighlightStyle::default() {
-            highlights.push((0..piece.text.len(), text_style));
-        }
-        let len = piece.text.len();
-        let styled = StyledText::new(SharedString::from(piece.text)).with_highlights(highlights);
-        let mut token = div()
-            .flex_none()
-            .whitespace_nowrap()
-            .font_family(family)
-            .text_size(unit(size))
-            .font_weight(if piece.bold {
-                FontWeight::SEMIBOLD
-            } else {
-                weight
-            })
-            .line_height(relative(MARKDOWN_LINE_HEIGHT))
-            .text_color(piece_color);
-        if let Some(url) = link_url {
-            token = token.child(
-                InteractiveText::new(SharedString::from(format!("{id}-t{index}")), styled)
-                    .on_click(std::iter::once(0..len).collect(), move |_, _, app| {
-                        app.open_url(&url);
-                    }),
-            );
-        } else {
-            token = token.child(styled);
-        }
-        container = container.child(token);
-    }
-    container.into_any_element()
-}
-
-fn is_allowed_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        InlineSpan, ListMarker, MarkdownBlock, inline_piece_size, inline_pieces, markdown_block_top,
-    };
-
-    fn span(text: &str, code: bool) -> InlineSpan {
-        InlineSpan {
-            text: text.to_owned(),
-            bold: false,
-            italic: false,
-            code,
-            link: None,
-        }
-    }
-
-    #[test]
-    fn inline_code_uses_ninety_two_percent_size() {
-        assert!((inline_piece_size(13.0, true) - 11.96).abs() < 1e-4);
-        assert!((inline_piece_size(13.0, false) - 13.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn inline_pieces_split_plain_words_and_keep_code_spans_whole() {
-        let pieces = inline_pieces(&[
-            span("Use ", false),
-            span("cargo test", true),
-            span(" now", false),
-        ]);
-        let texts: Vec<_> = pieces.iter().map(|piece| piece.text.as_str()).collect();
-        assert_eq!(texts, ["Use ", "cargo test", " ", "now"]);
-        assert!(pieces[1].code);
-        assert!(!pieces[0].code);
-    }
-
-    #[test]
-    fn markdown_list_spacing_is_eight_first_then_three() {
-        let item = MarkdownBlock::ListItem {
-            marker: ListMarker::Bullet,
-            spans: Vec::new(),
-        };
-        assert_eq!(markdown_block_top(&item, false), 8.0);
-        assert_eq!(markdown_block_top(&item, true), 3.0);
-        assert_eq!(
-            markdown_block_top(
-                &MarkdownBlock::Heading {
-                    level: 2,
-                    spans: Vec::new(),
-                },
-                false,
-            ),
-            16.0
-        );
-        assert_eq!(
-            markdown_block_top(
-                &MarkdownBlock::Heading {
-                    level: 1,
-                    spans: Vec::new(),
-                },
-                false,
-            ),
-            12.0
-        );
-        assert_eq!(
-            markdown_block_top(&MarkdownBlock::Paragraph(Vec::new()), false),
-            8.0
-        );
-        assert_eq!(
-            markdown_block_top(
-                &MarkdownBlock::CodeBlock {
-                    language: None,
-                    code: String::new(),
-                },
-                false,
-            ),
-            10.0
-        );
-    }
+            MarkdownStyle::skill_preview(),
+        ))
 }

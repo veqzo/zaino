@@ -10,6 +10,44 @@ use super::*;
 use crate::model::settings::CLIENT_SETTINGS_FILE;
 use crate::test_support;
 
+#[gpui::test]
+fn settings_sections_group_controls(app: &mut TestAppContext) {
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let (_, mut view) = app.add_window_view(|_, cx| SettingsPage::in_memory(rt, cx));
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds("ui-scale-100").is_some());
+    assert!(view.drawn_bounds("settings-machine").is_none());
+    for (row, field) in [
+        ("Workspaces", "settings-add-workspace"),
+        ("Approvals", "settings-approvals"),
+        ("Daemons", "settings-daemon-0"),
+        ("settings-daemon-0", "settings-machine"),
+    ] {
+        let bounds = view.drawn_bounds(row).unwrap();
+        view.simulate_click(bounds.center(), gpui::Modifiers::default());
+        view.run_until_parked_with_frame();
+        assert!(view.drawn_bounds(field).is_some(), "{field}");
+        assert!(view.drawn_bounds("ui-scale-100").is_none());
+    }
+}
+
+#[gpui::test]
+fn clean_settings_hide_save(app: &mut TestAppContext) {
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap(),
+    );
+    let (_, mut view) = app.add_window_view(|_, cx| SettingsPage::in_memory(rt, cx));
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds("settings-save").is_none());
+}
+
 fn approval_poll_counts(app: &mut TestAppContext, hide: bool) -> (usize, usize) {
     let rt = Arc::new(
         tokio::runtime::Builder::new_current_thread()
@@ -17,7 +55,11 @@ fn approval_poll_counts(app: &mut TestAppContext, hide: bool) -> (usize, usize) 
             .build()
             .unwrap(),
     );
-    let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::Approvals;
+        page
+    });
     let view = &mut view;
     page.update(view, |page, cx| {
         page.client = Some(Arc::new(crate::daemon_client::MockDaemonClient::new()));
@@ -98,13 +140,18 @@ fn local_motion_change_preserves_remote_editor(app: &mut TestAppContext) {
     app.update(|cx| {
         remote.update(cx, |page, cx| {
             page.model.set_editor_preset(EditorPreset::Zed);
-            page.persist_client_settings(cx);
+            page.save_general(cx);
         });
     });
     wait(app, &|_| {
         ClientSettings::load_from_path(&path).is_ok_and(|s| s.editor_preset == EditorPreset::Zed)
     });
-    app.update(|cx| local.update(cx, SettingsPage::toggle_reduce_motion));
+    app.update(|cx| {
+        local.update(cx, |page, cx| {
+            page.toggle_reduce_motion(cx);
+            page.save_general(cx);
+        });
+    });
     assert!(app.update(|cx| remote.read(cx).reduce_motion()));
     wait(app, &|_| {
         ClientSettings::load_from_path(&path).is_ok_and(|s| s.reduce_motion)
@@ -117,7 +164,7 @@ fn local_motion_change_preserves_remote_editor(app: &mut TestAppContext) {
 
 #[gpui::test]
 #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
-fn sidebar_progress_switch_persists_with_other_client_settings(app: &mut TestAppContext) {
+fn pin_change_saves_at_once_without_writing_settings_drafts(app: &mut TestAppContext) {
     let rt = Arc::new(
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -126,6 +173,7 @@ fn sidebar_progress_switch_persists_with_other_client_settings(app: &mut TestApp
     );
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join(CLIENT_SETTINGS_FILE);
+    let client = Arc::new(crate::daemon_client::MockDaemonClient::new());
     let page = app.update(|cx| cx.new(|cx| SettingsPage::new(rt.clone(), Some(path.clone()), cx)));
     let wait = |app: &mut TestAppContext, ready: &dyn Fn(&mut TestAppContext) -> bool| {
         let deadline = test_support::deadline();
@@ -138,22 +186,63 @@ fn sidebar_progress_switch_persists_with_other_client_settings(app: &mut TestApp
     wait(app, &|app| {
         app.update(|cx| page.read(cx).client_settings_writable)
     });
-    app.update(|cx| assert!(page.read(cx).show_session_progress_in_sidebar()));
     app.update(|cx| {
-        page.update(cx, SettingsPage::toggle_show_session_progress_in_sidebar);
-    });
-    wait(app, &|_| {
-        ClientSettings::load_from_path(&path).is_ok_and(|settings| {
-            !settings.show_session_progress_in_sidebar && !settings.reduce_motion
-        })
-    });
-    app.update(|cx| {
-        page.update(cx, SettingsPage::toggle_show_session_progress_in_sidebar);
+        page.update(cx, |page, _| {
+            page.client = Some(client.clone());
+        });
+        page.update(cx, |page, _| {
+            page.model.set_machine("draft-machine");
+        });
+        page.update(cx, |page, cx| {
+            page.set_usage_pins(vec!["alpha".into()], cx);
+        });
     });
     wait(app, &|_| {
         ClientSettings::load_from_path(&path)
-            .is_ok_and(|settings| settings.show_session_progress_in_sidebar)
+            .is_ok_and(|settings| settings.usage_pins == Some(vec!["alpha".into()]))
     });
+    assert_eq!(client.settings_update_count(), 0);
+    app.update(|cx| {
+        let page = page.read(cx);
+        assert!(page.model.daemon_fields_dirty());
+        assert_eq!(page.model.machine(), "draft-machine");
+    });
+
+    // A pin change does not write an unsaved General draft, and Discard keeps the pins.
+    app.update(|cx| {
+        page.update(cx, |page, cx| {
+            page.model.set_reduce_motion(true);
+            page.set_usage_pins(vec!["beta".into()], cx);
+        });
+    });
+    wait(app, &|_| {
+        ClientSettings::load_from_path(&path)
+            .is_ok_and(|settings| settings.usage_pins == Some(vec!["beta".into()]))
+    });
+    assert!(!ClientSettings::load_from_path(&path).unwrap().reduce_motion);
+    app.update(|cx| {
+        page.update(cx, |page, cx| {
+            assert!(page.general_dirty());
+            page.discard_general(cx);
+            assert!(!page.model.reduce_motion());
+            assert_eq!(page.usage_pins(), Some(vec!["beta".into()]));
+        });
+    });
+
+    // A later Settings save keeps the pins.
+    app.update(|cx| {
+        page.update(cx, |page, cx| {
+            page.model.set_reduce_motion(true);
+            page.save_general(cx);
+        });
+    });
+    wait(app, &|_| {
+        ClientSettings::load_from_path(&path)
+            .is_ok_and(|settings| settings.reduce_motion && settings.usage_pins.is_some())
+    });
+    let loaded = ClientSettings::load_from_path(&path).unwrap();
+    assert_eq!(loaded.usage_pins, Some(vec!["beta".into()]));
+    assert!(loaded.reduce_motion);
 }
 
 #[gpui::test]
@@ -202,6 +291,7 @@ fn completed_status_cannot_replace_pending_install(app: &mut TestAppContext) {
     );
     let page = app.new(|cx| {
         let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::General;
         page.client = Some(Arc::new(crate::daemon_client::MockDaemonClient::new()));
         page.run_rtk(RtkAction::Status, cx);
         page
@@ -236,6 +326,7 @@ async fn rtk_install_requires_confirmation(app: &mut TestAppContext) {
     let missing = mock.rtk(RtkAction::Status).await.expect("status");
     let page = app.new(|cx| {
         let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::General;
         page.client = Some(mock.clone());
         page.rtk = RtkView::Ready(missing);
         page
@@ -273,7 +364,13 @@ async fn settings_save_completion_starts_the_queued_write(app: &mut TestAppConte
     let path = tmp.path().join(CLIENT_SETTINGS_FILE);
     let page = app.update(|cx| {
         cx.new(|cx| SettingsPage {
+            section: Section::General,
             local: None,
+            compact: false,
+            peers: Vec::new(),
+            last_seen: None,
+            saved_general: General::default(),
+            saving_general: None,
             host_paths: None,
             connections: None,
             progress_subscriptions: Vec::new(),
@@ -292,12 +389,18 @@ async fn settings_save_completion_starts_the_queued_write(app: &mut TestAppConte
             archive_busy: false,
             archive_seq: 0,
             archive_feedback: None,
+            add_daemon: None,
+            remove_confirm: None,
+            ssh_probe: None,
+            shell_hosts_dialogs: false,
+            pill_clearance: 0.,
             script_runs: Vec::new(),
             rtk: RtkView::Pending("Disconnected"),
             approval_refresh: ApprovalRefresh::default(),
             scripts: None,
             rtk_status: None,
             save_queue: ClientSaveQueue::default(),
+            save_bar_top: std::rc::Rc::new(std::cell::Cell::new(None)),
         })
     });
 
@@ -306,7 +409,7 @@ async fn settings_save_completion_starts_the_queued_write(app: &mut TestAppConte
             page.model.set_editor_preset(EditorPreset::Custom);
             page.model
                 .set_text(SettingsField::CustomTemplate, "first".to_owned());
-            page.persist_client_settings(cx);
+            page.save_general(cx);
         });
     });
 
@@ -316,7 +419,7 @@ async fn settings_save_completion_starts_the_queued_write(app: &mut TestAppConte
         page.update(cx, |page, cx| {
             page.model
                 .set_text(SettingsField::CustomTemplate, "first-queued".to_owned());
-            page.persist_client_settings(cx);
+            page.save_general(cx);
         });
     });
 
@@ -351,7 +454,13 @@ fn focused_machine_field(
         let mut model = SettingsViewModel::new(ClientSettings::default());
         model.set_machine(value);
         SettingsPage {
+            section: Section::Daemon(0),
             local: None,
+            compact: false,
+            peers: Vec::new(),
+            last_seen: None,
+            saved_general: General::default(),
+            saving_general: None,
             host_paths: None,
             connections: None,
             progress_subscriptions: Vec::new(),
@@ -370,12 +479,18 @@ fn focused_machine_field(
             archive_busy: false,
             archive_seq: 0,
             archive_feedback: None,
+            add_daemon: None,
+            remove_confirm: None,
+            ssh_probe: None,
+            shell_hosts_dialogs: false,
+            pill_clearance: 0.,
             script_runs: Vec::new(),
             rtk: RtkView::Pending("Disconnected"),
             approval_refresh: ApprovalRefresh::default(),
             scripts: None,
             rtk_status: None,
             save_queue: ClientSaveQueue::default(),
+            save_bar_top: std::rc::Rc::new(std::cell::Cell::new(None)),
         }
     })
 }
@@ -472,6 +587,7 @@ fn workspace_add_confirmation_card_cancel_and_confirm_send_exact_common_dir(
 
     let (page, mut view) = app.add_window_view(|_, cx| {
         let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::Workspaces;
         page.connect(client.clone(), cx);
         page
     });
@@ -575,6 +691,7 @@ fn workspace_add_shows_changed_pin_error_without_confirmation(app: &mut TestAppC
     let response = client.hold_workspace_add();
     let (page, mut view) = app.add_window_view(|_, cx| {
         let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::Workspaces;
         page.connect(client.clone(), cx);
         page
     });
@@ -632,6 +749,7 @@ fn workspace_add_ignores_stale_response_for_other_daemon_or_path(app: &mut TestA
 
     let (page, mut view) = app.add_window_view(|_, cx| {
         let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::Workspaces;
         page.connect(client_one.clone(), cx);
         page
     });
@@ -701,6 +819,7 @@ fn workspace_add_confirmation_card_shows_matching_workspace_and_escapes_controls
 
     let (page, mut view) = app.add_window_view(|_, cx| {
         let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::Workspaces;
         page.connect(client.clone(), cx);
         page
     });
@@ -746,7 +865,11 @@ fn render_scripts_escapes_cyrillic_lookalike_store_path_and_preserves_ascii(
             .build()
             .expect("runtime"),
     );
-    let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::Approvals;
+        page
+    });
     let view = &mut view;
 
     let ascii_path = "/tmp/repo/zaino";
@@ -815,7 +938,11 @@ fn render_scripts_warns_when_command_names_checkout_path(app: &mut TestAppContex
             .build()
             .expect("runtime"),
     );
-    let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::Approvals;
+        page
+    });
     let view = &mut view;
 
     page.update(view, |page, cx| {
@@ -867,7 +994,11 @@ fn render_scripts_warns_when_interpreter_runs_checkout_script(app: &mut TestAppC
             .build()
             .expect("runtime"),
     );
-    let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::Approvals;
+        page
+    });
     let view = &mut view;
 
     page.update(view, |page, cx| {
@@ -934,7 +1065,11 @@ fn render_scripts_ignores_paths_outside_checkout(app: &mut TestAppContext) {
             .build()
             .expect("runtime"),
     );
-    let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::Approvals;
+        page
+    });
     let view = &mut view;
 
     page.update(view, |page, cx| {
@@ -1002,7 +1137,11 @@ fn render_scripts_ignores_inline_code_flags(app: &mut TestAppContext) {
             .build()
             .expect("runtime"),
     );
-    let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::Approvals;
+        page
+    });
     let view = &mut view;
 
     page.update(view, |page, cx| {
@@ -1109,7 +1248,11 @@ fn native_approvals_refresh_after_replacement_and_cli_approval(app: &mut TestApp
             ..entry(ApprovalKind::Hook, "hidden")
         },
     ];
-    let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::Approvals;
+        page
+    });
     let view = &mut view;
     page.update(view, |page, cx| {
         page.client = Some(client.clone());
@@ -1174,7 +1317,11 @@ fn incomplete_script_has_warning_and_no_approval(app: &mut TestAppContext) {
             .build()
             .expect("runtime"),
     );
-    let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::Approvals;
+        page
+    });
     let view = &mut view;
     page.update(view, |page, cx| {
         let legacy = serde_json::json!({
@@ -1218,7 +1365,11 @@ fn render_scripts_escapes_pending_command_bidi_and_keeps_ascii(app: &mut TestApp
             .build()
             .expect("runtime"),
     );
-    let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::Approvals;
+        page
+    });
     let view = &mut view;
 
     page.update(view, |page, cx| {
@@ -1376,6 +1527,7 @@ fn only_managed_worktrees_offer_archive_and_refusal_needs_a_second_hold(app: &mu
         .session;
     let (page, mut view) = app.add_window_view(|_, cx| {
         let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::Workspaces;
         page.connect(client.clone(), cx);
         page
     });
@@ -1462,6 +1614,7 @@ fn refused_cancelled_and_partial_archive_show_what_stays_on_disk(app: &mut TestA
     let managed = client.add_managed_worktree("/work/root/checkout", "wt-demo", "feat/demo");
     let (page, mut view) = app.add_window_view(|_, cx| {
         let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::Workspaces;
         page.connect(client.clone(), cx);
         page
     });
@@ -1549,6 +1702,7 @@ fn parallel_and_silent_scripts_keep_their_own_card_and_cancel(app: &mut TestAppC
     let client = Arc::new(crate::daemon_client::MockDaemonClient::new());
     let (page, mut view) = app.add_window_view(|_, cx| {
         let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::Workspaces;
         page.connect(client.clone(), cx);
         page
     });
@@ -1597,7 +1751,11 @@ fn script_output_scrolls_and_follows_the_last_line(app: &mut TestAppContext) {
             .build()
             .expect("runtime"),
     );
-    let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::Workspaces;
+        page
+    });
     let view = &mut view;
     view.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(4000.0)));
     for chunk in 0..3 {
@@ -1644,6 +1802,7 @@ fn running_workspace_script_shows_output_exit_code_and_cancel(app: &mut TestAppC
         .workspace;
     let (page, mut view) = app.add_window_view(|_, cx| {
         let mut page = SettingsPage::new(rt.clone(), None, cx);
+        page.section = Section::Workspaces;
         page.connect(client.clone(), cx);
         page
     });
@@ -1712,4 +1871,34 @@ fn running_workspace_script_shows_output_exit_code_and_cancel(app: &mut TestAppC
         assert_eq!(finished.exit_code, Some(7));
         assert!(!run.cancel_requested);
     });
+}
+
+#[gpui::test]
+fn preview_discard_preserves_scale_shortcut(app: &mut TestAppContext) {
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let (page, mut view) = app.add_window_view(|_, cx| SettingsPage::in_memory(rt, cx));
+    view.run_until_parked_with_frame();
+    let scale = view.drawn_bounds("ui-scale-125").unwrap();
+    view.simulate_click(scale.center(), gpui::Modifiers::default());
+    view.run_until_parked_with_frame();
+    assert_eq!(page.read_with(&view, |p, _| p.ui_scale()), UiScale::Large);
+    assert!(view.drawn_bounds("settings-save").is_some());
+    page.update(&mut view, |p, cx| {
+        p.toggle_reduce_motion(cx);
+        p.set_ui_scale(UiScale::Medium, cx);
+    });
+    view.run_until_parked_with_frame();
+    let discard = view.drawn_bounds("settings-discard").unwrap();
+    view.simulate_click(discard.center(), gpui::Modifiers::default());
+    view.run_until_parked_with_frame();
+    assert_eq!(
+        page.read_with(&view, |p, _| (p.ui_scale(), p.reduce_motion())),
+        (UiScale::Medium, false)
+    );
+    assert!(view.drawn_bounds("settings-save").is_none());
 }

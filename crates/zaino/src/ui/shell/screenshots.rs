@@ -1,6 +1,8 @@
 use super::{AgentConfigMode, NavRoute, SidebarItem, ZainoShell, demo};
 use crate::model::settings::UiScale;
 use crate::ui::title_bar::TitleBarOs;
+use crate::ui::views::SettingsPage;
+use crate::ui::views::settings::Section;
 use crate::{
     assets::{BundledFonts, ZainoAssets, register_bundled_fonts},
     daemon_client::{DaemonClient, MockDaemonClient},
@@ -43,6 +45,10 @@ fn capture_client_views() -> anyhow::Result<()> {
     let client = Arc::new(MockDaemonClient::new());
     let diff_client = client.clone();
     let (session, subagents) = runtime.block_on(demo::populate(&client))?;
+    let (work_closed, work_folded) = runtime.block_on(work_lines::populate_work_lines(&client))?;
+    let (md_full, md_streaming) =
+        runtime.block_on(agent_markdown::populate_agent_markdown(&client))?;
+    let perm_demo = runtime.block_on(permission_card::populate(&client))?;
     client.set_suggestions(zaino_protocol::DirectoriesSuggestResult {
         directories: vec![zaino_protocol::SuggestedDirectory {
             path: "/work/zaino".into(),
@@ -149,7 +155,6 @@ fn capture_client_views() -> anyhow::Result<()> {
         window.update(&mut app, |shell, window, cx| {
             if shell.state.route == NavRoute::Lineups {
                 shell.toast_view.update(cx, super::toast::ToastView::clear);
-                shell.usage.clear_suggestion_for_screenshot();
                 shell.lineups.settle_highlight_for_screenshot();
             }
             if shell.state.route == NavRoute::AgentConfig(AgentConfigMode::Effective) {
@@ -182,9 +187,9 @@ fn capture_client_views() -> anyhow::Result<()> {
     };
     shot("01-session", &|s, _, cx| {
         s.toast_view.update(cx, super::toast::ToastView::clear);
-        s.usage.clear_suggestion_for_screenshot();
         s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
     })?;
+    design_pictures::capture(&mut shot, &session)?;
     for scale in [UiScale::Large, UiScale::Largest, UiScale::Normal] {
         shot(&format!("01-session-{}pct", scale as u8), &|s, _, cx| {
             s.settings_page
@@ -206,7 +211,7 @@ fn capture_client_views() -> anyhow::Result<()> {
             s.workspace_shell.collapsed.insert(workspace.id.clone());
         }
     })?;
-    shot("usage-pins", &|s, _, cx| {
+    shot("usage-popover", &|s, _, cx| {
         s.screenshot_close_panel(cx);
         s.workspace_shell.collapsed.clear();
         s.usage.pins_open = true;
@@ -245,37 +250,13 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.edit_prompt(&session, "/", 1, cx);
     })?;
     shot("ticket-details", &|s, w, cx| {
-        s.edit_prompt(&session, "", 0, cx);
-        if let Some(current) = s.workspace_shell.model.session(&session) {
-            let mut dto = (**current).clone();
-            dto.progress = Some(zaino_protocol::SessionProgress {
-                binding: Some(zaino_protocol::TicketBinding {
-                    repo: "octo/zaino".into(),
-                    number: 42,
-                    source: zaino_protocol::BindingSource::Branch,
-                }),
-                github: zaino_protocol::TicketSnapshot {
-                    ticket: Some(zaino_protocol::TicketData {
-                        title: "Add keyboard navigation".into(),
-                        state: zaino_protocol::TicketState::Open,
-                        spec: None,
-                        counts: None,
-                    }),
-                    stale: false,
-                    error_reason: None,
-                    last_updated_ms: None,
-                },
-                ..Default::default()
-            });
-            s.workspace_shell.model.refresh_session(dto);
-        }
-        s.open_ticket_details(
-            &session,
-            crate::ui::views::ticket_details::TicketDetailsAnchor::Pill,
-            gpui::point(px(720.), px(640.)),
-            w,
-            cx,
-        );
+        plan_pill::prepare_ticket_details(s, &session, w, cx);
+    })?;
+    shot("440-session-pill", &|s, _, cx| {
+        plan_pill::prepare_session_pill(s, &session, cx);
+    })?;
+    shot("440-plan-popover", &|s, w, cx| {
+        plan_pill::open_plan_popover(s, &session, w, cx);
     })?;
     shot("sync-conflict", &|s, _, cx| {
         s.ticket_details.close();
@@ -470,7 +451,26 @@ fn capture_client_views() -> anyhow::Result<()> {
                 .update(cx, |page, cx| page.set_ui_scale(scale, cx));
         })?;
     }
+    for (name, section) in [
+        ("444-general", Section::General),
+        ("444-daemons", Section::Daemons),
+        ("444-daemon", Section::Daemon(0)),
+        ("444-approvals", Section::Approvals),
+        ("444-workspaces", Section::Workspaces),
+    ] {
+        shot(name, &|s, _, cx| {
+            s.settings_page.update(cx, |page, cx| {
+                page.section = section;
+                cx.notify();
+            });
+        })?;
+    }
+    shot("444-save-bar", &|s, _, cx| {
+        s.settings_page
+            .update(cx, SettingsPage::toggle_reduce_motion);
+    })?;
     shot("11-hold-to-delete", &|s, w, cx| {
+        s.settings_page.update(cx, SettingsPage::discard_all);
         let fonts = s.fonts.clone();
         let dialog =
             cx.new(|cx| {
@@ -628,9 +628,33 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.change_workspace_tabs(cx, |m| m.open_session(&subagents, false));
     })?;
     shot("04-subagents", &|s, _, cx| {
-        s.screenshot_expand_deck(&subagents, cx);
+        s.screenshot_expand_tool(&subagents, cx);
     })?;
+    shot("438-work-lines-closed", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&work_closed, false));
+        s.screenshot_set_open_work(&work_closed, &[], cx);
+    })?;
+    shot("438-work-group-open", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&work_closed, false));
+        s.screenshot_set_open_work(&work_closed, &["group:cmd-1", "tool:cmd-1"], cx);
+    })?;
+    shot("438-work-diff-open", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&work_closed, false));
+        s.screenshot_set_open_work(&work_closed, &["group:edit-1"], cx);
+    })?;
+    shot("438-user-message-folded", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&work_folded, false));
+    })?;
+    shot("438-work-lines-150pct", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&work_closed, false));
+        s.screenshot_set_open_work(&work_closed, &[], cx);
+        s.settings_page
+            .update(cx, |page, cx| page.set_ui_scale(UiScale::Largest, cx));
+    })?;
+    agent_markdown::capture_agent_markdown_shots(&md_full, &md_streaming, &mut shot)?;
     shot("05-island-collapsed", &|s, _, cx| {
+        s.settings_page
+            .update(cx, |page, cx| page.set_ui_scale(UiScale::Normal, cx));
         s.screenshot_close_panel(cx);
         s.change_workspace_tabs(cx, |m| m.open_session(&subagents, false));
     })?;
@@ -658,8 +682,15 @@ fn capture_client_views() -> anyhow::Result<()> {
     shot("257-title-bar-macos", &|_, _, cx| {
         cx.set_global(TitleBarOs::Macos);
     })?;
-    shot("257-title-bar-windows", &|_, _, cx| {
+    shot("257-title-bar-windows", &|_, w, cx| {
         cx.set_global(TitleBarOs::Windows);
+        w.dispatch_event(
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position: gpui::point(px(640.), px(400.)),
+                ..Default::default()
+            }),
+            cx,
+        );
     })?;
     shot("sidebar-remote", &|s, _, cx| {
         if let Some(peer) = s.remotes.first().cloned() {
@@ -685,6 +716,7 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
         s.edit_prompt(&session, &"A long prompt line.\n".repeat(12), 0, cx);
     })?;
+    permission_card::capture(&mut shot, &perm_demo)?;
     shot("252-offline-notice", &|s, _, cx| {
         s.edit_prompt(&session, "", 0, cx);
         s.toast_view.update(cx, super::toast::ToastView::clear);
@@ -692,5 +724,13 @@ fn capture_client_views() -> anyhow::Result<()> {
             reason: "connection closed".into(),
         };
     })?;
+    daemons::capture(&mut shot, &runtime, &sync_client)?;
     Ok(())
 }
+
+mod agent_markdown;
+mod daemons;
+mod design_pictures;
+mod permission_card;
+mod plan_pill;
+mod work_lines;

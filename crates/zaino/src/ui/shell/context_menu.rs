@@ -1,5 +1,6 @@
 //! Session context menu (`DESIGN.md` §11, §5.2).
 
+use crate::ui::row_selection::Selection;
 use gpui::{
     ClipboardItem, Context, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Pixels, Point, Render, Stateful, StatefulInteractiveElement as _,
@@ -99,7 +100,7 @@ struct OpenMenu {
     actions: Vec<ContextAction>,
     session_id: String,
     position: Option<Point<Pixels>>,
-    selected: usize,
+    selection: Selection<ContextAction>,
     focus: FocusHandle,
     return_focus: Option<FocusHandle>,
 }
@@ -149,7 +150,7 @@ impl ContextMenuView {
     pub(super) fn hide_ticket_actions(&mut self, cx: &mut Context<Self>) {
         if let Some(menu) = self.open.as_mut() {
             menu.actions.truncate(ContextAction::ALL.len());
-            menu.selected = menu.selected.min(menu.actions.len() - 1);
+            menu.selection.resolve(&menu.actions, |action| action);
             cx.notify();
         }
     }
@@ -158,14 +159,19 @@ impl ContextMenuView {
         let Some(menu) = &mut self.open else {
             return Key::NotOpen;
         };
-        let count = menu.actions.len();
-        match key {
-            "escape" => return Key::Close,
-            "up" => menu.selected = menu.selected.checked_sub(1).unwrap_or(count - 1),
-            "down" => menu.selected = (menu.selected + 1) % count,
-            "enter" => return Key::Run(menu.actions[menu.selected], menu.session_id.clone()),
-            _ => return Key::Unhandled,
+        if menu.actions.is_empty() && matches!(key, "up" | "down" | "enter") {
+            return Key::Handled;
         }
+        let count = menu.actions.len();
+        let selected = menu.selection.resolve(&menu.actions, |action| action);
+        let next = match key {
+            "escape" => return Key::Close,
+            "up" => selected.checked_sub(1).unwrap_or(count - 1),
+            "down" => (selected + 1) % count,
+            "enter" => return Key::Run(menu.actions[selected], menu.session_id.clone()),
+            _ => return Key::Unhandled,
+        };
+        menu.selection.select(next, menu.actions.get(next));
         cx.notify();
         Key::Handled
     }
@@ -225,7 +231,7 @@ impl ZainoShell {
             actions,
             session_id: session_id.to_owned(),
             position,
-            selected: 0,
+            selection: Selection::default(),
             focus,
             return_focus,
         };
@@ -305,8 +311,8 @@ impl ZainoShell {
 }
 
 impl ContextMenuView {
-    fn overlay(&self, window: &Window) -> Option<Stateful<gpui::Div>> {
-        let menu = self.open.as_ref()?;
+    fn overlay(&mut self, window: &Window) -> Option<Stateful<gpui::Div>> {
+        let menu = self.open.as_mut()?;
         let rem = window.rem_size();
         let menu_width = f32::from(unit(MENU_WIDTH).to_pixels(rem));
         let margin = f32::from(unit(WINDOW_MARGIN).to_pixels(rem));
@@ -327,7 +333,7 @@ impl ContextMenuView {
         let x = f32::from(raw.x).clamp(margin, max_x);
         let y = f32::from(raw.y).clamp(margin, max_y);
 
-        let selected = menu.selected;
+        let selected = menu.selection.resolve(&menu.actions, |action| action);
         let session_id = menu.session_id.clone();
         let focus = menu.focus.clone();
 

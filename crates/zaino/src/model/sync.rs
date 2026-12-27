@@ -91,6 +91,11 @@ impl SyncViewModel {
         Some(last + Duration::from_secs((age.as_secs() / unit + 1) * unit))
     }
 
+    pub(crate) fn last_sync_label(&self, now: Instant) -> String {
+        self.last_synced
+            .map_or_else(|| "Unknown".into(), |last| clean_label(Some(last), now))
+    }
+
     /// Returns the badge at a fixed instant for deterministic tests and label ageing.
     pub fn badge_at(&self, now: Instant) -> SyncBadge {
         if self.running {

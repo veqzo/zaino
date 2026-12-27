@@ -132,7 +132,7 @@ impl LineupsPage {
             .text_size(unit(11.0))
             .text_color(colors::TEXT_2.to_hsla())
             .children(legend_items.into_iter().map(|(harness, count)| {
-                let (name, color, _) = harness_details(harness);
+                let (name, color, _, _) = harness_details(harness);
                 let pct = (100 * count + total / 2) / total;
                 div()
                     .flex()
@@ -143,4 +143,77 @@ impl LineupsPage {
                     .child(format!("{name} {pct}%"))
             }))
     }
+}
+
+pub(super) fn sorted_roles(lineup: &LineupDto) -> Vec<(&str, &LineupAssignmentDto)> {
+    let mut roles: Vec<(&str, &LineupAssignmentDto)> = lineup
+        .roles
+        .iter()
+        .map(|(role, assignment)| (role.as_str(), assignment))
+        .collect();
+    roles.sort_by_key(|(role, _)| (role_order(role), *role));
+    roles
+}
+
+fn role_order(role: &str) -> u8 {
+    match role.to_ascii_lowercase().as_str() {
+        "planner" => 0,
+        "implementer" => 1,
+        "explorer" => 2,
+        "reviewer" => 3,
+        _ => 4,
+    }
+}
+
+pub(super) fn role_label(role: &str) -> String {
+    let mut label = role.to_owned();
+    if let Some(first) = label.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    label
+}
+
+fn harness_rank(id: &str) -> usize {
+    HarnessKind::ALL
+        .into_iter()
+        .position(|harness| harness.as_str() == id)
+        .unwrap_or(usize::MAX)
+}
+
+pub(super) fn orb_roles(lineup: &LineupDto) -> Vec<OrbRole> {
+    sorted_roles(lineup)
+        .into_iter()
+        .map(|(role, assignment)| {
+            let (_, color, _, _) = harness_details(&assignment.harness);
+            OrbRole {
+                id: role.to_owned(),
+                color: color.to_hsla(),
+            }
+        })
+        .collect()
+}
+
+pub(super) fn harness_details(id: &str) -> (String, ColorToken, IconName, ColorToken) {
+    HarnessKind::ALL
+        .into_iter()
+        .find(|harness| harness.as_str() == id)
+        .map_or_else(
+            || {
+                (
+                    id.to_owned(),
+                    colors::IDLE,
+                    harness_icon(id),
+                    colors::TEXT_2,
+                )
+            },
+            |harness| {
+                let look = harness_look(harness);
+                (
+                    harness.display_name().to_owned(),
+                    look.color,
+                    look.icon,
+                    look.icon_color,
+                )
+            },
+        )
 }

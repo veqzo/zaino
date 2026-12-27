@@ -3,6 +3,8 @@
 pub(crate) mod cache;
 pub(crate) mod frontmatter;
 pub(crate) mod markdown;
+pub(crate) mod markdown_links;
+pub(crate) mod markdown_streaming;
 
 pub use cache::ParsedFile;
 pub use frontmatter::{FrontmatterError, FrontmatterRow, FrontmatterView};
@@ -66,7 +68,8 @@ impl FileRow {
     /// Formats the `≈` token count for the list row, if known.
     #[must_use]
     pub fn token_label(&self) -> Option<String> {
-        self.approx_tokens.map(|tokens| format!("≈{tokens}"))
+        self.approx_tokens
+            .map(|tokens| format!("≈{}", crate::model::format_tokens(tokens)))
     }
 }
 

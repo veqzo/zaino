@@ -106,13 +106,10 @@ impl ZainoShell {
         let mut strip = div()
             .id("workspace-tabs")
             .debug_selector(|| "workspace-tabs".into())
-            .h(unit(46.0))
-            .flex_shrink_0()
+            .h_full()
             .flex()
             .overflow_x_scroll()
-            .track_scroll(&workspace.tab_scroll)
-            .border_b_1()
-            .border_color(colors::BORDER_FAINT.to_hsla());
+            .track_scroll(&workspace.tab_scroll);
         for (index, tab) in model.tabs().iter().enumerate() {
             let is_active = Some(tab) == active;
             let focus_tab = tab.clone();
@@ -171,12 +168,14 @@ impl ZainoShell {
                         .text_size(unit(10.0))
                         .line_height(unit(13.0))
                         .font_family(self.fonts.mono.clone())
+                        .font_features(crate::theme::mono_no_ligatures())
                         .text_color(workspace_color(&ws.id))
                         .child(ws.name.clone())
                 }));
             if let Tab::Diff { path, .. } = tab {
                 label = label
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(12.0))
                     .tooltip(sync_tooltip(path.clone().into()));
             }
@@ -220,6 +219,7 @@ impl ZainoShell {
                     .children((Some(tab) == remembered && opacity > 0.0).then(|| {
                         div()
                             .absolute()
+                            .debug_selector(|| "tab-underline".into())
                             .bottom(px(0.0))
                             .left(unit(underline_left))
                             .w(unit(128.0))
@@ -234,6 +234,8 @@ impl ZainoShell {
         div()
             .flex()
             .items_center()
+            .border_b_1()
+            .border_color(colors::BORDER_FAINT.to_hsla())
             .child(crate::ui::scrollbar::scrollbars_for(
                 "workspace-tabs",
                 crate::ui::scrollbar::ScrollSource::Handle(workspace.tab_scroll.clone()),
@@ -250,6 +252,7 @@ impl ZainoShell {
     pub(super) fn render_selection_control(
         &self,
         session_id: &str,
+        harness_icon: IconName,
         control: SelectionControl,
         selection: &SessionSelection,
         window: &mut Window,
@@ -258,7 +261,8 @@ impl ZainoShell {
         let menu = (session_id.to_owned(), control);
         let open = self.workspace_shell.selection_menu.as_ref() == Some(&menu);
         let label = control.label();
-        let trigger = self.selection_trigger(session_id, control, selection, window, cx);
+        let trigger =
+            self.selection_trigger(session_id, harness_icon, control, selection, window, cx);
         let option_ids: Vec<String> = selection
             .available
             .iter()
@@ -403,6 +407,7 @@ impl ZainoShell {
     fn selection_trigger(
         &self,
         session_id: &str,
+        harness_icon: IconName,
         control: SelectionControl,
         selection: &SessionSelection,
         window: &mut Window,
@@ -413,17 +418,29 @@ impl ZainoShell {
         let label = control.label();
         let current = Self::selection_display_name(selection);
         let current_selector = format!("session-current-{label}-{}", selection.current_id);
-        shared_button(label, Button::Quiet, true, window, cx)
+        let current_label_selector = format!("session-current-label-{current}");
+        let mut button = shared_button(label, Button::Quiet, true, window, cx)
             .debug_selector(move || format!("session-select-{label}"))
             .h(unit(28.0))
             .px(unit(11.0))
             .rounded_full()
-            .gap(unit(4.0))
+            .gap(unit(5.0));
+        if control == SelectionControl::Model {
+            button =
+                button.child(div().debug_selector(|| "session-model-icon".into()).child(
+                    crate::ui::components::icon(harness_icon, colors::TEXT_2).size(unit(12.0)),
+                ));
+        }
+        button
             .child(
                 div()
                     .id("current-choice")
                     .debug_selector(move || current_selector)
-                    .child(format!("{current} ▾")),
+                    .child(
+                        div()
+                            .debug_selector(move || current_label_selector.clone())
+                            .child(format!("{current} ▾")),
+                    ),
             )
             .on_click(cx.listener(move |shell, _, _, cx| {
                 shell.workspace_shell.selection_menu = (!open).then(|| menu.clone());

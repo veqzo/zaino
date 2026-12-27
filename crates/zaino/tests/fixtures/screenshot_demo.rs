@@ -98,16 +98,33 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
         (
             3,
             200,
-            SessionEventKind::AgentUpdate {
-                update: serde_json::json!({
-                    "sessionUpdate": "plan_update",
-                    "plan": {"type": "items", "planId": "plan", "entries": [
-                        {"content": "Inspect close_tab and focus wiring", "status": "completed"},
-                        {"content": "Restore focus to the adjacent tab", "status": "completed"},
-                        {"content": "Add a GPUI test", "status": "in_progress"},
-                        {"content": "Run UI tests and verify", "status": "pending"}
-                    ]},
-                }),
+            SessionEventKind::ProgressChanged {
+                progress: zaino_protocol::SessionProgress {
+                    step: Some(zaino_protocol::SessionStep {
+                        position: 3,
+                        count: 4,
+                        text: "Add a GPUI test".into(),
+                        entries: vec![
+                            zaino_protocol::StepEntry {
+                                text: "Inspect close_tab and focus wiring".into(),
+                                status: zaino_protocol::StepStatus::Done,
+                            },
+                            zaino_protocol::StepEntry {
+                                text: "Restore focus to the adjacent tab".into(),
+                                status: zaino_protocol::StepStatus::Done,
+                            },
+                            zaino_protocol::StepEntry {
+                                text: "Add a GPUI test".into(),
+                                status: zaino_protocol::StepStatus::Current,
+                            },
+                            zaino_protocol::StepEntry {
+                                text: "Run UI tests and verify".into(),
+                                status: zaino_protocol::StepStatus::Rest,
+                            },
+                        ],
+                    }),
+                    ..Default::default()
+                },
             },
         ),
         (
@@ -444,6 +461,7 @@ fn lineups(client: &MockDaemonClient) {
         },
         None,
     );
+    let now_seconds = crate::model::progress::now_epoch_ms() / 1_000;
     client.set_usage(UsageGetResult {
         harnesses: [
             (
@@ -453,15 +471,15 @@ fn lineups(client: &MockDaemonClient) {
                     default_thresholds: [("5h".into(), 80)].into(),
                     account: Some("personal-pro".into()),
                     windows: [
-                        ("5h", "5-hour", 18_000, 86.),
-                        ("7d", "Weekly", 604_800, 41.),
+                        ("5h", "5-hour", 18_000, 86., 2 * 3_600 + 630),
+                        ("7d", "Weekly", 604_800, 41., 3 * 86_400 + 4 * 3_600 + 30),
                     ]
-                    .map(|(id, label, seconds, used)| UsageWindowDto {
+                    .map(|(id, label, seconds, used, resets_in)| UsageWindowDto {
                         id: id.into(),
                         label: label.into(),
                         duration_seconds: Some(seconds),
                         used_percent: Some(used),
-                        resets_at_epoch_seconds: None,
+                        resets_at_epoch_seconds: Some(now_seconds + resets_in),
                     })
                     .into(),
                     ..Default::default()
@@ -492,12 +510,28 @@ fn model_mode_event() -> SessionEventKind {
             })
             .collect(),
     };
+    let modes = [
+        ("default", "Ask first"),
+        ("plan", "Plan"),
+        ("acceptEdits", "Accept edits"),
+    ];
     SessionEventKind::ModelModeChanged {
         model: Some(selection(
             "Sonnet 4.5",
             &["Opus 4.1", "Sonnet 4.5", "Codex 5.2", "agy-pro-2"],
         )),
-        mode: Some(selection("Default", &["Default", "Plan", "Accept edits"])),
+        mode: Some(SessionSelection {
+            current_id: "default".into(),
+            current_name: Some("Ask first".into()),
+            available: modes
+                .iter()
+                .map(|(id, name)| SessionSelectionOption {
+                    id: (*id).into(),
+                    name: (*name).into(),
+                    description: None,
+                })
+                .collect(),
+        }),
     }
 }
 
@@ -888,8 +922,10 @@ async fn demo_usage_in_sidebar_and_lineups(app: &mut gpui::TestAppContext) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         view.run_until_parked_with_frame();
-        if let Some(row) = view.drawn_bounds("usage-sidebar-claude-86%") {
-            let trigger = view.drawn_bounds("usage-pins").unwrap().center();
+        if let Some(line) = view.drawn_bounds("usage-line")
+            && view.drawn_bounds("usage-entry-claude").is_some()
+        {
+            let trigger = line.center();
             for escape in [true, false] {
                 view.simulate_click(trigger, gpui::Modifiers::default());
                 view.run_until_parked_with_frame();
@@ -905,12 +941,29 @@ async fn demo_usage_in_sidebar_and_lineups(app: &mut gpui::TestAppContext) {
                 view.run_until_parked_with_frame();
                 assert!(view.drawn_bounds("claude").is_none());
             }
-            view.simulate_click(row.center(), gpui::Modifiers::default());
+            view.simulate_keystrokes("escape");
+            view.run_until_parked_with_frame();
+            assert!(view.drawn_bounds("claude").is_none());
             break;
         }
-        assert!(Instant::now() < deadline, "missing 86% in the sidebar");
+        assert!(
+            Instant::now() < deadline,
+            "missing usage line in the sidebar"
+        );
         runtime.block_on(tokio::task::yield_now());
     }
+    for selector in [
+        "usage-line-claude-5h-86%",
+        "usage-line-claude-week-41%",
+        "usage-entry-claude",
+    ] {
+        assert!(view.drawn_bounds(selector).is_some(), "{selector}");
+    }
+    let lineups = view
+        .drawn_bounds("nav-lineups")
+        .expect("Lineups navigation");
+    view.simulate_click(lineups.center(), gpui::Modifiers::default());
+    view.run_until_parked_with_frame();
     for selector in [
         "usage-table-claude-account-personal-pro",
         "usage-table-claude-5h-86%",

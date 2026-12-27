@@ -8,7 +8,8 @@ This file is the source of truth for look, layout and motion. Where it differs f
 |---|---|---|
 | `DESIGN.md` (this file) | tokens, measurements, behaviour, motion | 1 |
 | `reference/App.dc.html` | exact values, markup, interaction logic | 2 |
-| `screenshots/26`–`37` | decided look of #339, from a prototype (§17.6) | 2 |
+| `screenshots/26`–`29`, `33`, `34`, `36`, `37` | decided look of #339, real Client captures (§17.6) | 2 |
+| `screenshots/30`–`32`, `35` | decided look of #339, from a prototype (§17.6) | 2 |
 | `screenshots/01`–`25` | first visual target (rendered with a fallback font); this file wins where #339 changed a part | 3 |
 
 `reference/*.dc.html` are design-tool mockups, not runnable web apps. Read them as code: the markup between `<x-dc>` tags holds the styles, `{{name}}` is filled by `renderVals()` in the script at the bottom. All data in them is fake demo data: the Client shows the real Harnesses, Roles and Lineups in the same look. Do not port the HTML/JS architecture.
@@ -160,7 +161,7 @@ Scrollbars: thin, overlay, thumb `#2c2c31`, no track. (The white scrollbar in so
 Tabs 160px: title (ellipsis) + `×`. A 2px, 128px white underline slides to the active tab. Tabs are per workspace and Lineups, Agent config and Settings are not tabs: see §9. Right side: "Panel ⌘B".
 
 ### 4.3 Usage suggestion
-There is no usage notice bar and no usage toast. When the active Lineup is near a Usage limit and a confirmed alternative exists, New session and Lineups show one quiet line at the top of their column: "Claude Code is near its Usage limit." with a "Switch" text button. No other view shows it.
+There is no usage notice bar and no usage toast. When the active Lineup is near a Usage limit and a confirmed alternative exists, New session and Lineups show one quiet line at the top of their column: "Claude Code is near a Usage limit." with a "Switch" text button. No other view shows it.
 
 ### 4.4 Session view (column max 660 outside its padding of 18×20, gap 14)
 The text column is 620 wide. The composer has the same outer edges as the messages. There is no meta line.
@@ -169,9 +170,9 @@ The timeline has two kinds of content. **Conversation** is the user's messages a
 
 1. **User message:** right-aligned bubble, max 82%, radius 14, padding 10×15, plain text. A message of more than 20 lines shows its first 10 lines and "Show more".
 2. **Agent message:** full-width Markdown (§17.1). It is never folded or cut. It can hold images (§17.2) and Rich Views (§17.3).
-3. **Work line:** one 26px row in `text_3`: chevron, short text ("Ran 4 commands", "Edited tab_bar.rs", "2 sub-agents", "Allowed cargo check"), result or duration at the right. Gap 4 between work lines. Consecutive commands of one kind become one line. A failure is `danger` with its reason at the right ("1 failed"). Raw JSON never shows.
-4. **Opened work line:** a click opens the output or the diff under the line, in a box with `bg_window`, 1px `border_card`, radius 10. The box is as high as its content, at most 280px, then it scrolls inside. A diff has tinted rows (mono 12/1.8) and "Open full diff", which opens the diff tab (§10). An opened group lists its commands as work lines.
-5. **Permission card:** only an open permission is a card. It sits directly above the composer context row, as wide as the composer, and does not scroll with the timeline. It has the title, the policy file name, the command in an inset box, "Allow once" (primary) and "Deny". Several open permissions show one at a time, oldest first, with "1 of 2". After the decision the card closes and the timeline gets a work line: "Allowed cargo test · 1 passed" or "Denied cargo test".
+3. **Work line:** one 26px row in `text_3`: chevron, short text ("Ran 4 commands", "Edited tab_bar.rs", "2 sub-agents", "Allowed cargo check"), result or duration at the right. Gap 4 between work lines. Consecutive commands of one kind become one line. A failure is `danger` with its reason at the right ("1 failed"). Edit counts use distinct paths and the added and removed rows in the preview. A line with no body has no chevron, pointer cursor, hover effect or keyboard control. Raw JSON never shows.
+4. **Opened work line:** a click opens the output or the diff under the line, in a box with `bg_window`, 1px `border_card`, radius 10. The box is as high as its content, at most 280px, then it scrolls inside. A diff has tinted rows (mono 12/1.8) and "Open full diff", which opens the diff tab (§10). An opened command shows the full escaped command above its output. A shortened command can open even without output. An opened group lists its items as work lines. Each Sub-agent shows its short title, or "1 sub-agent" if empty.
+5. **Permission card:** only an open permission is a card. It sits directly above the composer context row, as wide as the composer, and does not scroll with the timeline. It has the title, the policy file name, the command in an inset box, "Allow once" (primary) and "Deny". After the shown request changes (including when opening a Session or when another Client answers the previous request), "Allow once" stays inactive for 500 ms for mouse and keyboard while keeping its primary look without hover effect or pointer cursor; "Deny" stays active. When the command overflows its box, the box shows the app scrollbar and "Allow once" stays disabled with "Scroll down to read the full command." until the user scrolls to the end once for that request; both guards must pass before "Allow once" can send. Several open permissions show one at a time, oldest first, with "1 of 2". After the decision the card closes and the timeline gets a work line: "Allowed cargo test · 1 passed" or "Denied cargo test". When lines or characters are cut from the summary, it ends with " …" and can be opened (even without a result) to show the full escaped command above any result.
 6. **Thinking:** "Thinking…" with an opacity wave across the letters.
 
 There is no plan card: §16.3 has the plan. There is no Sub-agent deck: Sub-agents are a work line that opens to one line for each Sub-agent.
@@ -182,7 +183,7 @@ Offline, the composer stays at the bottom and is disabled. One line above it giv
 
 ### 4.5 Composer dock (max 660, padding 0 20 14)
 - **Context row** above the box, 30px chips: **branch chip** (18px workspace tile, branch icon, branch in mono 11.5) · **Session Progress pill** (§16.3) · spacer · **diff pill** `+40 −5` (opens the drawer on Diff).
-- **Box:** multiline input, placeholder "Ask the agent or reference @files…", model button with the Harness icon, mode button (popovers open upward), role button with the Role icon and a capitalized name ("Implementer", opens drawer), round 30px send. The three buttons use the quiet style of the mockup's model and role buttons. The mode that asks before each action is called "Ask first" for every Harness. Other modes keep the name of their Harness. Enter sends, Shift+Enter inserts a newline.
+- **Box:** multiline input, placeholder "Ask the agent or reference @files…", model button with the Harness icon, mode button (popovers open upward), role button with the Role icon and a capitalized name ("Implementer", opens drawer), round 30px send. The three buttons use the quiet style of the mockup's model and role buttons. The mode that asks before each action is called "Ask first" for every Harness. Other modes keep the name of their Harness. A Harness without a mode that asks before each action (OpenCode) keeps its own mode names. Enter sends, Shift+Enter inserts a newline.
 
 ### 4.6 New session (column 680, vertically centred, gap 14)
 1. Title "New session".
@@ -225,27 +226,27 @@ See §15.4.
 Card 460px, radius 22, padding 26, on a 74% scrim. Red icon tile, title, explanation, item row (name + branch), 406×60 hold button, hint "Release to cancel". Use Figtree and the tokens above (the mockup file still uses Geist).
 
 ### 4.13 Session island
-Floating black pill, centred, 12px above the composer dock, or 16px above the bottom edge of main on a page without a composer. Border `#34343c`. Shown when a permission is pending in a session you are **not** looking at. When the Session on screen has an open permission of its own, the island stays hidden, and the other Session shows only in the Sidebar. Collapsed 264×40 ("<session> needs you"); expanded 394×136 with command and "Allow once". The expanded island grows to the height of the command. For a command of more than 8 lines or 400 characters it shows the start with "…" and offers "Read in Session" in place of "Allow once". Hidden characters show as escapes here and on the permission card. Collapses on navigation.
+Floating black pill, centred, 12px above the composer dock, 12px above the Settings save bar while unsaved changes are shown, or 16px above the bottom edge of main on any other page without a composer. Border `#34343c`. Shown when a permission is pending in a session you are **not** looking at. When the Session on screen has an open permission of its own, the island stays hidden, and the other Session shows only in the Sidebar. Collapsed 264×40 ("<session> needs you"); expanded 394×136 with command and "Allow once". The expanded island grows to the height of the command. After the expanded Session or request changes, "Allow once" stays inactive for 500 ms for mouse and keyboard while keeping its primary look without hover effect or pointer cursor; "Deny" stays active. For a command of more than 8 lines or 400 characters it shows the start with "…" and offers "Read in Session" in place of "Allow once". Hidden characters show as escapes here and on the permission card. Collapses on navigation.
 
 ### 4.14 Toast
 Bottom right of main, 16px inset, radius 11, auto-hide after 2.2s. A new toast replaces the current one.
 
 ### Icons (16×16 viewBox, stroke 1.5, round caps; save as SVGs in `crates/zaino/assets/icons/`)
 
-```
-claude      M8 2v12M2 8h12M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4
-codex       M8 1.8l5.3 3.1v6.2L8 14.2l-5.3-3.1V4.9z
-gemini      M8 1.8C8.5 5.4 10.6 7.5 14.2 8C10.6 8.5 8.5 10.6 8 14.2C7.5 10.6 5.4 8.5 1.8 8C5.4 7.5 7.5 5.4 8 1.8z
-agy         M9.2 1.8L3.8 8.8H8l-1.2 5.4 5.4-7H8z
-planner     M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 1 0 0-11M10.2 5.8L8.9 8.9L5.8 10.2L7.1 7.1z
-implementer M5.5 5L2.5 8l3 3M10.5 5l3 3-3 3M9 3.5L7 12.5
-explorer    M7 2.8a4.2 4.2 0 1 0 0 8.4a4.2 4.2 0 1 0 0-8.4M10.4 10.4L13.5 13.5
-reviewer    M8 2.2l4.8 1.8v3.8c0 3-2 5.2-4.8 6-2.8-.8-4.8-3-4.8-6V4zM6 8l1.4 1.4L10.3 6.5
-branch      M5 2.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M5 10.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M11 5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M5 5.5v5M5 10.5c0-2 6-1.5 6-2.5
-trash       M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.5 6.5v4.5M9.5 6.5v4.5
-```
+Harness logos are brand marks from `@lobehub/icons-static-svg` 1.107.0 (MIT licence, repository `lobehub/lobe-icons`): `claude.svg` from `claudecode.svg`, `agy.svg` from `antigravity.svg`, `codex.svg` from `codex.svg`, and `opencode.svg` from `opencode.svg`. They keep the 24×24 viewBox and `fill="currentColor"`, with explicit `width="16"` and `height="16"` and no `style` or `title`. Every Harness logo draws in one grey tone (`text_2`); identity colours stay only for data on Lineups. `harness.svg` is the plain 16×16 fallback for an unknown Harness.
 
-The Harness paths here are placeholders. #340 replaces them with the brand logos, drawn in one grey tone.
+```
+planner       M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 1 0 0-11M10.2 5.8L8.9 8.9L5.8 10.2L7.1 7.1z
+implementer   M5.5 5L2.5 8l3 3M10.5 5l3 3-3 3M9 3.5L7 12.5
+explorer      M7 2.8a4.2 4.2 0 1 0 0 8.4a4.2 4.2 0 1 0 0-8.4M10.4 10.4L13.5 13.5
+reviewer      M8 2.2l4.8 1.8v3.8c0 3-2 5.2-4.8 6-2.8-.8-4.8-3-4.8-6V4zM6 8l1.4 1.4L10.3 6.5
+agent-config  M2.5 4h4.5M10 4h3.5M2.5 8h1.5M7 8h6.5M2.5 12h6.5M12 12h1.5M8.5 2.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M5.5 6.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M10.5 10.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3
+skill-packages M8 1.8l5.5 2.8v6.8L8 14.2l-5.5-2.8V4.6zM2.5 4.6L8 7.4l5.5-2.8M8 7.4v6.8M5.5 3.2l5.5 2.8
+lineups       M5.5 7.2a2.1 2.1 0 1 0 0-4.2a2.1 2.1 0 1 0 0 4.2M1.8 12.4c.4-1.9 1.9-3 3.7-3s3.3 1.1 3.7 3M10.4 7a1.8 1.8 0 1 0 0-3.6a1.8 1.8 0 1 0 0 3.6M9.8 9.5c2 0 3.5.9 4.2 2.6
+harness       M4.2 3h7.6a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H4.2a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2M5 6.4l2 1.6-2 1.6M8.5 10h3
+branch        M5 2.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M5 10.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M11 5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M5 5.5v5M5 10.5c0-2 6-1.5 6-2.5
+trash         M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.5 6.5v4.5M9.5 6.5v4.5
+```
 
 ---
 
@@ -699,6 +700,8 @@ Status dot · text (12px, `text_2`) · on hover a "Sync" text button right. A cl
 After each sync, a toast (§4.14) reports the result, for example "Synced · 2 drifted files skipped".
 
 ### 15.4 Settings
+Restart asks for confirmation when the target Daemon has running Sessions, Sessions waiting for a reply or Sessions that need you.
+
 Column 810: section list 150px at the left, gap 36, the section at the right (max 634). The section list has 34px rows, radius 9; the open section has `bg_selected`.
 
 | Section | Content | Stored in |
@@ -719,7 +722,7 @@ Later Client settings, for example shortcuts and notifications, go into General.
 
 **Daemons section** (`36`): title, **Add Daemon** (primary). A 62px row for each Daemon: status dot · name over "SSH · v0.1.0" · "12 Workspaces" · chevron. An offline Daemon has an idle dot, "last seen 2h ago" and "Offline". A row opens the **Daemon page** with a back link: status and version with **Restart**, or the reason with **Reconnect**; Machine name; sync (remote, branch, Store path with **Open in editor**, last sync); search directories; RTK. These are Daemon local settings and are never synced. A Daemon other than Local has **Remove**. Remove asks first, disconnects this Client and deletes nothing on the other Machine. Peers (#429) get their place on the same page.
 
-**Add Daemon dialog** (`37`, dialog look §4.12, 440px, no hold button): "SSH destination" and "Name in Zaino". The name follows the host until the user edits it. The dialog tests the connection after a short pause in typing and shows one line: "Connecting…", "Daemon found · v0.1.0 · Linux", or the reason and the next step in `danger`, for example "Zaino is not installed on this Machine. Install it there, then try again." **Add Daemon** is enabled after a successful test, adds the Daemon and connects. The `SSH | Pairing link` switch shows only when the Client supports the Relay (#341). Search has the action "Add Daemon".
+**Add Daemon dialog** (`37`, dialog look §4.12, 440px, no hold button): "SSH destination" and "Name in Zaino". The name follows the host until the user edits it. While nothing is tested, one quiet line in `text_muted` says "Zaino tests the connection when you leave this field." The test starts when the user presses Enter in the "SSH destination" field, when that field loses focus, or when the user clicks **Add Daemon** without a finished test. Editing the destination cancels a running test and clears the old result. The dialog shows one line: "Connecting…", "Daemon found · v0.1.0 · Linux", or the reason and the next step in `danger`, for example "Zaino is not installed on this Machine. Install it there, then try again." A test of the same destination does not run twice in a row while its result is there; Enter after a failure tests again. **Add Daemon** is enabled for each destination that `validate_ssh_destination` accepts. A click without a finished test tests first and adds the Daemon when the test succeeds; when it fails, the dialog stays open with the reason. Cancel, Escape and closing the dialog stop a running test. The `SSH | Pairing link` switch shows only when the Client supports the Relay (#341). Search has the action "Add Daemon".
 
 `zaino-daemon init --machine <name> --remote <url>` sets the same Machine values without a Client. The Machine Role is CLI-only: `init --role <name>` sets it, and the Client settings have no Role field.
 
@@ -808,12 +811,12 @@ Agent messages use the block styles of §12.3 with these differences and additio
 | Code block | `bg_window`, 1px `border_card`, radius 10; language (mono 10.5, muted) left and "Copy" right; mono 12 / 1.7; one code colour; scrolls horizontally, no wrap |
 | Table | no outer frame; header 12px muted; 1px `border_faint` under each row; a wide table scrolls horizontally in its own box |
 | Quote | 2px left rule `border_card`, `text_3` |
-| File link | mono, `accent_text`; opens the editor at the line (§10.6) |
-| Web link | `accent_text`; opens the system browser; the full address shows on hover |
+| File link | mono, `accent_text`; opens the editor at the line (§10.6). Outside the Workspace, hover shows "Outside the Workspace: " and the full resolved path, and the click toast names the full path |
+| Web link | `accent_text`; opens the system browser; the full address shows on hover, with hidden characters as escapes |
 
 - **Streaming:** a finished block shows its style at once. An unfinished code block already has its box. An unfinished table stays plain text until its first body row is complete. A finished block is not parsed or laid out again.
 - **Copy:** selected text copies as shown. "Copy message" on hover copies the original Markdown.
-- **Safety:** HTML shows as text. An image address from the internet never loads; it shows as a web link. Only `http`, `https` and `mailto` links open.
+- **Safety:** HTML shows as text. An image address from the internet never loads; it shows as a web link. Only `http`, `https` and `mailto` links open. Targets with control, bidi or zero-width format characters, and web links with user information, stay plain text. File links may open outside the Workspace only with the visible warning above.
 
 ### 17.2 Images from the agent (`32`)
 The agent attaches an image file from the Machine of its Daemon to its message.
@@ -857,4 +860,4 @@ A finished image or Rich View appears with the "New message" rise of §5.2. Tabs
 ### 17.6 Pictures
 `26` Sidebar · `27` Session · `28` opened work lines · `29` Markdown · `30` Rich View graph · `31` Rich View numbers · `32` image · `33` Search · `34` save bar · `35` restart bar · `36` Daemons · `37` Add Daemon.
 
-They come from a throwaway prototype, so some parts around the decided part are still old: the usage notice bar, the island at the top, the narrow composer, the "Default" and "implementer" buttons, the placeholder Harness icons, and the permission card inside the timeline. This file applies there.
+`26`–`29`, `33`, `34`, `36` and `37` are captures of the real Client. `30`–`32` and `35` come from a throwaway prototype, so some parts around the decided part are still old: the usage notice bar, the island at the top, the narrow composer, the "Default" and "implementer" buttons, and the placeholder Harness icons. This file applies there. `35` stays a prototype picture: no setting needs a Daemon restart, so the Client has no restart bar (§15.4).

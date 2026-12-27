@@ -1,12 +1,10 @@
-use gpui::prelude::FluentBuilder as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, BoxShadow, Context, Div, Hsla,
-    InteractiveElement as _, IntoElement as _, ParentElement as _, Role,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, list, px,
+    Animation, AnimationExt as _, AnyElement, Context, Div, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, Styled as _, WeakEntity, Window, div, list,
 };
 use zaino_protocol::{
     PermissionDecision, PermissionOptionDto, SessionArchiveParams, SessionDto,
@@ -14,25 +12,21 @@ use zaino_protocol::{
     SessionSubscribeParams, permission_text,
 };
 
+pub(super) mod agent_markdown;
 mod composer;
 pub(super) mod island;
 mod motion;
-mod rows;
+mod permission_card;
 mod selecting;
 mod timeline;
+mod tool_parsing;
 mod views;
+mod work_lines;
+mod work_rows;
 
-use self::motion::{
-    ColorTransition, DECK_FAN_DURATION, PERMISSION_BORDER_DURATION, PERMISSION_BUTTONS_DURATION,
-    PLAN_COLOR_DURATION, TOOL_OUTPUT_DURATION,
-};
-use self::timeline::{
-    Content, Permission, PermissionStatus, PreparedEvent, ResultKind, StepStatus, Timeline, Tool,
-    ToolStatus,
-};
+use self::timeline::{Content, PermissionStatus, PreparedEvent, Timeline};
 use super::{Tab, ZainoShell};
-use crate::theme::{ColorToken, colors, layout, unit};
-use crate::ui::KeyboardControl as _;
+use crate::theme::{colors, unit};
 use crate::ui::pixel_wave::PixelWave;
 use crate::ui::selection::{Part, SelectableText, Selection};
 
@@ -119,6 +113,9 @@ pub(in crate::ui::shell) struct Sessions {
     deferred: Vec<PreparedEvent>,
     pub(in crate::ui::shell) timelines: HashMap<String, Timeline>,
     answering: HashSet<(String, String)>,
+    permission_errors: HashMap<(String, String), String>,
+    card_allow_guard: island::AllowGuard,
+    pub(super) composer_height: std::rc::Rc<std::cell::Cell<Option<gpui::Pixels>>>,
     drafts: HashMap<String, composer::Draft>,
     pub(super) progress_pill: crate::ui::progress_pill::ProgressPillState,
     completion_workspace: Option<String>,
@@ -153,6 +150,25 @@ impl Sessions {
     pub(super) fn draft_text(&self, id: &str) -> Option<&str> {
         self.drafts.get(id).map(composer::Draft::text)
     }
+
+    #[cfg(test)]
+    pub(super) fn has_permission_error(&self, session_id: &str, request_id: &str) -> bool {
+        self.permission_errors
+            .contains_key(&(session_id.to_owned(), request_id.to_owned()))
+    }
+
+    fn retain_pending_permission_errors(&mut self) {
+        if self.permission_errors.is_empty() {
+            return;
+        }
+        let timelines = &self.timelines;
+        self.permission_errors
+            .retain(|(session_id, request_id), _| {
+                timelines
+                    .get(session_id)
+                    .is_some_and(|timeline| timeline.is_permission_pending(request_id))
+            });
+    }
 }
 
 pub(super) fn harness_display_name(harness: &str) -> &str {
@@ -163,53 +179,6 @@ pub(super) fn harness_display_name(harness: &str) -> &str {
 }
 
 impl ZainoShell {
-    pub(super) fn render_session_metadata(
-        &self,
-        session: &SessionDto,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let model = &self.workspace_shell.model;
-        let harness = harness_display_name(&session.harness);
-        let metadata = model.workspace(&session.workspace_id).map_or_else(
-            || harness.to_owned(),
-            |workspace| match &workspace.branch {
-                Some(branch) => format!("{} / {branch} · {harness}", workspace.name),
-                None => format!("{} · {harness}", workspace.name),
-            },
-        );
-        let id = session.id.clone();
-        let archiving = self.workspace_shell.sessions.archiving.contains(&id);
-        div()
-            .debug_selector(|| "session-meta".into())
-            .w_full()
-            .max_w(unit(660.0))
-            .px(unit(20.0))
-            .pt(unit(18.0))
-            .pb(unit(8.0))
-            .border_b_1()
-            .border_color(colors::BORDER_FAINT.to_hsla())
-            .text_size(unit(12.0))
-            .text_color(colors::TEXT_3.to_hsla())
-            .flex()
-            .justify_between()
-            .items_center()
-            .child(div().truncate().child(metadata))
-            .child(
-                div()
-                    .id("session-archive")
-                    .debug_selector(|| "session-archive".into())
-                    .keyboard_control()
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .px(unit(8.0))
-                    .py(unit(2.0))
-                    .rounded(unit(7.0))
-                    .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                    .child(if archiving { "Archiving…" } else { "Archive" })
-                    .on_click(cx.listener(move |shell, _, _, cx| shell.archive_session(&id, cx))),
-            )
-    }
-
     pub(in crate::ui::shell) fn archive_session(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -234,6 +203,7 @@ impl ZainoShell {
                     Ok(Ok(_)) => {
                         sessions.timelines.remove(&id);
                         sessions.drafts.remove(&id);
+                        sessions.retain_pending_permission_errors();
                         shell.workspace_shell.model.remove_archived_session(&id);
                         shell.save_workspace_tabs();
                         shell.watch_selected_session(cx);
@@ -286,18 +256,65 @@ impl ZainoShell {
                 event.wire(),
                 Some(SessionEventKind::AgentMessageChunk { .. })
             )
-            && let Some(view) = &sessions.views.messages
+            && sessions.timelines.contains_key(&event.session_id)
         {
-            if sessions.pending.is_empty() {
-                gpui::App::notify(cx, view.entity_id());
-            }
-            sessions.pending.push(event);
+            let session_id = event.session_id.clone();
+            let parse_jobs = {
+                let Some(timeline) = sessions.timelines.get_mut(&session_id) else {
+                    return;
+                };
+                let _moment = timeline.ingest(event);
+                timeline.take_agent_parse_jobs()
+            };
+            Self::spawn_agent_parse_jobs(&session_id, parse_jobs, cx);
         } else {
             self.flush_session_events(cx);
             self.session_event(event, cx);
             self.notify_island(cx);
             self.publish_ticket_details(cx);
             cx.notify();
+        }
+    }
+
+    fn spawn_agent_parse_jobs(
+        session_id: &str,
+        jobs: Vec<timeline::AgentParseJob>,
+        cx: &mut Context<Self>,
+    ) {
+        for job in jobs {
+            let session_id = session_id.to_owned();
+            let executor = cx.background_executor().clone();
+            let generation = job.generation;
+            let msg_id = job.msg_id;
+            let request = job.request;
+            cx.spawn(async move |this, cx| {
+                let result = executor
+                    .spawn(async move {
+                        crate::model::agent_config::markdown_streaming::parse_tail_incremental(
+                            request,
+                        )
+                    })
+                    .await;
+                drop(this.update(cx, |shell, cx| {
+                    let Some(timeline) = shell
+                        .workspace_shell
+                        .sessions
+                        .timelines
+                        .get_mut(&session_id)
+                    else {
+                        return;
+                    };
+                    let (changed, next_job) =
+                        timeline.apply_agent_parse_result(&generation, msg_id, result);
+                    if let Some(next_job) = next_job {
+                        Self::spawn_agent_parse_jobs(&session_id, vec![next_job], cx);
+                    }
+                    if changed {
+                        shell.notify_messages(cx);
+                    }
+                }));
+            })
+            .detach();
         }
     }
 
@@ -311,6 +328,9 @@ impl ZainoShell {
             && let Some(timeline) = sessions.timelines.get_mut(&first.session_id)
             && timeline.ingest_chunks(&pending)
         {
+            let session_id = first.session_id.clone();
+            let jobs = timeline.take_agent_parse_jobs();
+            Self::spawn_agent_parse_jobs(&session_id, jobs, cx);
             return;
         }
         for event in pending {
@@ -422,7 +442,7 @@ impl ZainoShell {
                     timeline
                 });
         }
-        let (moment, needs_replay) = {
+        let (moment, needs_replay, parse_jobs) = {
             let Some(timeline) = self.workspace_shell.sessions.timelines.get_mut(&id) else {
                 return;
             };
@@ -430,8 +450,15 @@ impl ZainoShell {
             if let Some(state_seq) = state_seq.filter(|_| !waits) {
                 timeline.expire_permissions_through(state_seq);
             }
-            (moment, !timeline.waiting.is_empty())
+            let parse_jobs = timeline.take_agent_parse_jobs();
+            (moment, !timeline.waiting.is_empty(), parse_jobs)
         };
+        self.workspace_shell
+            .sessions
+            .retain_pending_permission_errors();
+        if !parse_jobs.is_empty() {
+            Self::spawn_agent_parse_jobs(&id, parse_jobs, cx);
+        }
         if needs_replay {
             self.replay_session(&id, cx);
         }
@@ -491,6 +518,14 @@ impl ZainoShell {
             _ => None,
         };
         self.workspace_shell.sessions.selecting.keep_only(shown);
+        if let Some(shown) = shown {
+            self.workspace_shell
+                .sessions
+                .card_allow_guard
+                .clear_if_other_session(shown);
+        } else {
+            self.workspace_shell.sessions.card_allow_guard.clear();
+        }
         let model = &self.workspace_shell.model;
         let active = match model.active() {
             Some(Tab::Session(id)) => model.session(id),
@@ -507,6 +542,7 @@ impl ZainoShell {
             }
             timeline.replay.is_some() || timeline.pending_permissions().next().is_some()
         });
+        sessions.retain_pending_permission_errors();
         for (id, draft) in &mut sessions.drafts {
             if active.is_none_or(|s| s.id != *id) {
                 draft.stop_completion();
@@ -551,6 +587,9 @@ impl ZainoShell {
             }
         }
         if expired {
+            self.workspace_shell
+                .sessions
+                .retain_pending_permission_errors();
             self.notify_island(cx);
             cx.notify();
         }
@@ -572,6 +611,12 @@ impl ZainoShell {
         for id in unread_or_needs_you {
             self.replay_session(&id, cx);
         }
+    }
+
+    fn prune_permission_errors(&mut self) {
+        self.workspace_shell
+            .sessions
+            .retain_pending_permission_errors();
     }
 
     pub(in crate::ui::shell) fn replay_session(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -643,6 +688,9 @@ impl ZainoShell {
                         for event in batch {
                             let _moment = timeline.ingest(event);
                         }
+                        let parse_jobs = timeline.take_agent_parse_jobs();
+                        Self::spawn_agent_parse_jobs(&id, parse_jobs, cx);
+                        shell.prune_permission_errors();
                         shell.notify_island(cx);
                         cx.notify();
                         true
@@ -719,6 +767,7 @@ impl ZainoShell {
                 if newly_subscribed {
                     shell.report_shown_sessions();
                 }
+                shell.prune_permission_errors();
                 shell.notify_island(cx);
                 cx.notify();
             }));
@@ -734,6 +783,7 @@ impl ZainoShell {
         if !self.workspace_shell.sessions.answering.insert(key.clone()) {
             return;
         }
+        self.workspace_shell.sessions.permission_errors.remove(&key);
         let decision = params.decision;
         let request = self
             .tokio_rt
@@ -745,6 +795,11 @@ impl ZainoShell {
                 shell.workspace_shell.sessions.answering.remove(&key);
                 match result {
                     Ok(Ok(reply)) => {
+                        shell
+                            .workspace_shell
+                            .sessions
+                            .permission_errors
+                            .remove(&key);
                         if let Some(timeline) =
                             shell.workspace_shell.sessions.timelines.get_mut(&key.0)
                         {
@@ -752,8 +807,24 @@ impl ZainoShell {
                         }
                         shell.workspace_shell.model.refresh_session(reply.session);
                     }
-                    Ok(Err(err)) => shell.show_toast(err.to_string(), true, cx),
-                    Err(err) => shell.show_toast(err.to_string(), true, cx),
+                    Ok(Err(err)) => {
+                        let message = err.to_string();
+                        shell
+                            .workspace_shell
+                            .sessions
+                            .permission_errors
+                            .insert(key.clone(), message.clone());
+                        shell.show_toast(message, true, cx);
+                    }
+                    Err(err) => {
+                        let message = err.to_string();
+                        shell
+                            .workspace_shell
+                            .sessions
+                            .permission_errors
+                            .insert(key.clone(), message.clone());
+                        shell.show_toast(message, true, cx);
+                    }
                 }
                 shell.notify_island(cx);
                 shell.publish_ticket_details(cx);
@@ -803,35 +874,38 @@ impl ZainoShell {
                         let painted = self.workspace_shell.sessions.selecting.painted.clone();
                         gpui::canvas(|_, _, _| {}, move |_, (), _, _| painted.clear()).absolute()
                     })
-                    .child(crate::ui::scrollbar::scrollbars_for(
-                        "session-timeline",
-                        crate::ui::scrollbar::ScrollSource::List(timeline.list.clone()),
-                        list(timeline.list.clone(), move |index, window, cx| {
-                            let now = cx.background_executor().now();
-                            let reduce = !motion_enabled(window, cx);
-                            let Some(shell) = weak.upgrade() else {
-                                return div().into_any_element();
-                            };
-                            let shell = shell.read(cx);
-                            let sessions = &shell.workspace_shell.sessions;
-                            let row = &sessions.timelines[&id].rows[index];
-                            shell.render_timeline_row(
-                                &id,
-                                index,
-                                row,
-                                &weak,
-                                RowRender {
-                                    window,
-                                    now,
-                                    reduce,
-                                    row: row.id,
-                                    selection: sessions.selecting.selection(&id),
-                                    painted: sessions.selecting.painted.clone(),
-                                },
-                            )
-                        })
-                        .size_full(),
-                    ))
+                    .child(
+                        crate::ui::scrollbar::scrollbars_for(
+                            "session-timeline",
+                            crate::ui::scrollbar::ScrollSource::List(timeline.list.clone()),
+                            list(timeline.list.clone(), move |index, window, cx| {
+                                let now = cx.background_executor().now();
+                                let reduce = !motion_enabled(window, cx);
+                                let Some(shell) = weak.upgrade() else {
+                                    return div().into_any_element();
+                                };
+                                let shell = shell.read(cx);
+                                let sessions = &shell.workspace_shell.sessions;
+                                let row = &sessions.timelines[&id].rows[index];
+                                shell.render_timeline_row(
+                                    &id,
+                                    index,
+                                    row,
+                                    &weak,
+                                    RowRender {
+                                        window,
+                                        now,
+                                        reduce,
+                                        row: row.id,
+                                        selection: sessions.selecting.selection(&id),
+                                        painted: sessions.selecting.painted.clone(),
+                                    },
+                                )
+                            })
+                            .size_full(),
+                        )
+                        .in_right_gutter(),
+                    )
                     .child(selecting::listener(
                         session.id.clone(),
                         timeline.list.clone(),
@@ -902,63 +976,67 @@ impl ZainoShell {
         if rise_active {
             crate::ui::next_motion_frame(render.window);
         }
-        let toggle = |label: &'static str| {
-            let id = id.to_owned();
-            let shell = shell.clone();
-            div()
-                .id((label, seq))
-                .debug_selector(move || format!("session-{label}-{seq}"))
-                .keyboard_control()
-                .cursor_pointer()
-                .on_click(move |event, _, cx| {
-                    drop(shell.update(cx, |shell, cx| {
-                        if shell.click_selected_text(event) {
-                            return;
-                        }
-                        if let Some(timeline) =
-                            shell.workspace_shell.sessions.timelines.get_mut(&id)
-                        {
-                            timeline.toggle(index);
-                            cx.notify();
-                        }
-                    }));
-                })
-        };
         let body = match &row.content {
-            Content::User(text) => div().flex().justify_end().child(
-                marked("user", seq)
-                    .max_w(gpui::relative(0.82))
-                    .rounded(unit(14.0))
-                    .bg(colors::USER_MESSAGE.to_hsla())
-                    .px(unit(15.0))
-                    .py(unit(10.0))
-                    .line_height(gpui::relative(1.6))
-                    .child(render.text(0, Part::new(text.clone()))),
-            ),
+            Content::User(text) => {
+                let expanded = self
+                    .workspace_shell
+                    .sessions
+                    .timelines
+                    .get(id)
+                    .is_some_and(|timeline| timeline.expanded_user.contains(&seq));
+                Self::render_user_message(id, row.id, seq, text, expanded, shell, &render)
+            }
             Content::ChildResult(text) => div().child(
                 marked("child-result", seq)
                     .line_height(gpui::relative(1.6))
                     .text_color(colors::TEXT_2.to_hsla())
                     .child(render.text(0, Part::new(text.clone()))),
             ),
-            Content::Agent(text) => {
-                #[cfg(all(test, debug_assertions))]
-                crate::ui::redraw_budget::MESSAGE_BYTES
-                    .with(|bytes| bytes.set(bytes.get() + text.len()));
-                let line = timeline::agent_line(text);
-                div().child(
-                    marked("agent", seq)
-                        .line_height(gpui::relative(1.6))
-                        .when(line.is_empty(), |row| row.h(unit(13.0 * 1.6)))
-                        .child(render.text(0, Part::new(line.to_owned()))),
-                )
+            Content::AgentBlock(block_row) => {
+                if matches!(
+                    block_row.block.as_ref(),
+                    crate::model::agent_config::markdown::MarkdownBlock::Paragraph(inlines)
+                        if inlines.is_empty()
+                ) {
+                    return div().into_any_element();
+                }
+                self.render_agent_block(id, seq, block_row, shell, &render)
             }
             Content::Permission(permission) => {
-                self.render_permission(id, index, seq, permission, shell, &mut render)
+                if matches!(permission.status, PermissionStatus::Pending) {
+                    return div().into_any_element();
+                }
+                self.render_permission_work_line(id, row.id, seq, permission, shell, &render)
             }
-            Content::Plan(plan) => Self::plan_row(plan, seq, &mut render),
-            Content::Tool(tool) => self.tool_row(tool, seq, toggle, &mut render),
-            Content::Deck(deck) => self.deck_row(deck, seq, toggle, &mut render),
+            Content::WorkGroup(group) => {
+                let timeline = &self.workspace_shell.sessions.timelines[id];
+                let ctx = work_rows::WorkRowContext {
+                    id,
+                    row_id: row.id,
+                    list: &timeline.list,
+                    shell,
+                };
+                self.work_group_row(ctx, seq, group, &timeline.opened_work, &mut render)
+            }
+        };
+        let gap = match &row.content {
+            Content::WorkGroup(_) | Content::Permission(_) => 4.0,
+            Content::AgentBlock(block) => {
+                let has_next_same_msg = self
+                    .workspace_shell
+                    .sessions
+                    .timelines
+                    .get(id)
+                    .and_then(|timeline| timeline.rows.get(index + 1))
+                    .is_some_and(|next| {
+                        matches!(
+                            &next.content,
+                            Content::AgentBlock(next_block) if next_block.msg_id == block.msg_id
+                        )
+                    });
+                if has_next_same_msg { 0.0 } else { 14.0 }
+            }
+            _ => 14.0,
         };
         div()
             .id(("timeline-row", index))
@@ -966,270 +1044,13 @@ impl ZainoShell {
             .top(unit(8.0 * (1.0 - rise)))
             .opacity(rise)
             .w_full()
-            .when(
-                !matches!(&row.content, Content::Agent(text) if text.ends_with('\n')),
-                |row| row.pb(unit(14.0)),
-            )
+            .pb(unit(gap))
             .text_size(unit(13.0))
             .line_height(gpui::relative(1.5))
             .text_color(colors::TEXT_BODY.to_hsla())
             .child(body)
             .into_any_element()
     }
-
-    fn permission_border_color(row: &Permission, render: &mut RowRender<'_>) -> gpui::Rgba {
-        let now = render.now;
-        let reduce = render.reduce;
-        let border_token = permission_border(row.status, row.result.is_some());
-        let mut border_anim = row.border_anim.borrow_mut();
-        let anim = border_anim.get_or_insert_with(|| {
-            ColorTransition::settled(border_token, PERMISSION_BORDER_DURATION)
-        });
-        let active = anim.retarget_at(border_token, now, reduce, PERMISSION_BORDER_DURATION);
-        let color = anim.color_at(now);
-        drop(border_anim);
-        if active {
-            crate::ui::next_motion_frame(render.window);
-        }
-        color
-    }
-    fn render_permission(
-        &self,
-        id: &str,
-        index: usize,
-        seq: u64,
-        row: &Permission,
-        shell: &WeakEntity<Self>,
-        render: &mut RowRender<'_>,
-    ) -> Div {
-        let now = render.now;
-        let reduce = render.reduce;
-        let pending = self
-            .workspace_shell
-            .sessions
-            .answering
-            .contains(&(id.to_owned(), row.request_id.clone()));
-        let border_color = Self::permission_border_color(row, render);
-        let actions_open = matches!(row.status, PermissionStatus::Pending) && !pending;
-        let (actions, actions_active) = row.buttons_anim.borrow_mut().value(
-            actions_open,
-            now,
-            reduce,
-            PERMISSION_BUTTONS_DURATION,
-        );
-        if actions_active {
-            crate::ui::next_motion_frame(render.window);
-        }
-        let mut card = div()
-            .debug_selector(move || format!("session-permission-card-{seq}"))
-            .flex()
-            .flex_col()
-            .px(unit(16.0))
-            .py(unit(14.0))
-            .rounded(unit(16.0))
-            .border_1()
-            .border_color(border_color)
-            .bg(colors::PERMISSION_BG.to_hsla());
-        let title_row = self.permission_title(id, index, seq, row, shell);
-        card = card.child(title_row).child(
-            div()
-                .debug_selector(move || format!("session-permission-command-{seq}"))
-                .mt(unit(8.0))
-                .px(unit(12.0))
-                .py(unit(9.0))
-                .rounded(unit(9.0))
-                .bg(colors::BG_WINDOW.to_hsla())
-                .font_family(self.fonts.mono.clone())
-                .text_size(unit(12.0))
-                .text_color(colors::TEXT.to_hsla())
-                .child(render.text(0, Part::new(row.title.clone()))),
-        );
-        if self
-            .workspace_shell
-            .model
-            .session(id)
-            .is_some_and(|session| session.policy_rules_unenforced)
-        {
-            card = card.child(
-                div()
-                    .debug_selector(move || format!("session-permission-policy-notice-{seq}"))
-                    .mt(unit(8.0))
-                    .text_size(unit(12.0))
-                    .text_color(colors::WARNING.to_hsla())
-                    .child("This Harness may skip some policy rules."),
-            );
-        }
-        if row.result_expanded
-            && let Some(result) = &row.result
-        {
-            card = card.child(
-                div()
-                    .debug_selector(move || format!("session-permission-result-{seq}"))
-                    .mt(unit(6.0))
-                    .border_l(unit(2.0))
-                    .border_color(colors::TREE_LINE.to_hsla())
-                    .pl(unit(12.0))
-                    .py(unit(4.0))
-                    .font_family(self.fonts.mono.clone())
-                    .text_size(unit(11.5))
-                    .line_height(unit(17.0))
-                    .text_color(colors::TEXT_2.to_hsla())
-                    .children((1..).zip(result.lines()).map(|(part, line)| {
-                        div().child(render.text(part, Part::new(line.to_owned())))
-                    })),
-            );
-        }
-        if pending && matches!(row.status, PermissionStatus::Pending) {
-            card = card.child(
-                div()
-                    .pt(unit(12.0))
-                    .text_size(unit(12.0))
-                    .text_color(colors::TEXT_3.to_hsla())
-                    .child("Sending decision…"),
-            );
-        }
-        if matches!(row.status, PermissionStatus::Pending) && actions > 0.0 {
-            card = card.child(
-                div()
-                    .debug_selector(move || format!("session-permission-actions-{seq}"))
-                    .h(unit(42.0 * actions))
-                    .overflow_hidden()
-                    .child(div().pt(unit(12.0)).flex().gap(unit(8.0)).children(
-                        PERMISSION_BUTTONS.into_iter().filter_map(|button| {
-                            let params =
-                                permission_params(id, &row.request_id, &row.options, button)?;
-                            let shell = shell.clone();
-                            Some(
-                                div()
-                                    .id((button.action, seq))
-                                    .debug_selector(move || {
-                                        format!("session-{}-{seq}", button.action)
-                                    })
-                                    .keyboard_control()
-                                    .cursor_pointer()
-                                    .h(unit(30.0))
-                                    .px(if button.decision == PermissionDecision::Allow {
-                                        unit(14.0)
-                                    } else {
-                                        unit(12.0)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .rounded(unit(layout::BUTTON_RADIUS))
-                                    .when(button.decision == PermissionDecision::Allow, |el| {
-                                        el.bg(colors::PRIMARY_BG.to_hsla())
-                                            .text_color(colors::PRIMARY_FG.to_hsla())
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .hover(|style| {
-                                                style.bg(colors::PRIMARY_HOVER.to_hsla())
-                                            })
-                                    })
-                                    .when(button.decision == PermissionDecision::Deny, |el| {
-                                        el.text_color(colors::TEXT_2.to_hsla())
-                                            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                                    })
-                                    .child(button.label)
-                                    .on_click(move |_, _, cx| {
-                                        drop(shell.update(cx, |shell, cx| {
-                                            shell.answer_permission(params.clone(), cx);
-                                        }));
-                                    }),
-                            )
-                        }),
-                    )),
-            );
-        }
-        card
-    }
-}
-
-const SHORT_RESULT_CHARS: usize = 48;
-
-fn permission_border(status: PermissionStatus, has_result: bool) -> ColorToken {
-    match status {
-        PermissionStatus::Pending => colors::PERMISSION_BORDER_PENDING,
-        PermissionStatus::Answered(PermissionDecision::Allow) if has_result => {
-            colors::PERMISSION_BORDER_DONE
-        }
-        PermissionStatus::Answered(_) | PermissionStatus::Expired => colors::TREE_LINE,
-    }
-}
-
-#[cfg(test)]
-fn answered_permission_title(
-    decision: PermissionDecision,
-    progress: Option<&str>,
-    result: Option<&str>,
-) -> (String, bool) {
-    answered_permission_title_for(decision, progress, result, ResultKind::Success)
-}
-
-fn answered_permission_title_for(
-    decision: PermissionDecision,
-    progress: Option<&str>,
-    result: Option<&str>,
-    kind: ResultKind,
-) -> (String, bool) {
-    match decision {
-        PermissionDecision::Deny => ("Denied · skipped".to_owned(), false),
-        PermissionDecision::Allow => {
-            if let Some(result) = result {
-                let title = permission_result_title(short_result(result), kind);
-                return (title, true);
-            }
-            match progress
-                .map(str::trim)
-                .filter(|progress| !progress.is_empty())
-            {
-                Some(progress) => (progress.to_owned(), false),
-                None => ("Allowed".to_owned(), false),
-            }
-        }
-    }
-}
-
-fn permission_result_title(short: Option<String>, kind: ResultKind) -> String {
-    match kind {
-        ResultKind::Success => short.map_or_else(
-            || "Allowed".to_owned(),
-            |short| format!("Allowed · {short}"),
-        ),
-        ResultKind::Failed => match short {
-            Some(short)
-                if short == "failed" || short.to_ascii_lowercase().starts_with("failed:") =>
-            {
-                format!("Allowed · {short}")
-            }
-            Some(short) => format!("Allowed · failed: {short}"),
-            None => "Allowed · failed".to_owned(),
-        },
-        ResultKind::Cancelled => "Allowed · cancelled".to_owned(),
-    }
-}
-
-fn short_result(result: &str) -> Option<String> {
-    let trimmed = result.trim();
-    if is_raw_json(trimmed) {
-        return None;
-    }
-    let line = trimmed
-        .lines()
-        .map(str::trim)
-        .rfind(|line| !line.is_empty())?;
-    if line.starts_with('{') || line.starts_with('[') || matches!(line, "}" | "]" | "{" | "[") {
-        return None;
-    }
-    let count = line.chars().count();
-    if count <= SHORT_RESULT_CHARS {
-        return Some(line.to_owned());
-    }
-    let mut short: String = line.chars().take(SHORT_RESULT_CHARS - 1).collect();
-    short.push('…');
-    Some(short)
-}
-
-fn is_raw_json(text: &str) -> bool {
-    (text.starts_with('{') && text.ends_with('}')) || (text.starts_with('[') && text.ends_with(']'))
 }
 
 fn marked(label: &'static str, seq: u64) -> gpui::Stateful<Div> {
@@ -1238,85 +1059,35 @@ fn marked(label: &'static str, seq: u64) -> gpui::Stateful<Div> {
         .debug_selector(move || format!("session-{label}-{seq}"))
 }
 
-fn step_bar_color(status: StepStatus) -> ColorToken {
-    match status {
-        StepStatus::Done => colors::SUCCESS,
-        StepStatus::Current => colors::ACCENT,
-        StepStatus::Pending => colors::TRACK_TICK,
-    }
-}
-
-fn step_dot_color(status: StepStatus) -> ColorToken {
-    match status {
-        StepStatus::Done => colors::SUCCESS,
-        StepStatus::Current => colors::ACCENT,
-        StepStatus::Pending => colors::PLAN_DOT_PENDING,
-    }
-}
-
-fn step_text_color(status: StepStatus) -> ColorToken {
-    match status {
-        StepStatus::Done => colors::TEXT_MUTED,
-        StepStatus::Current | StepStatus::Pending => colors::TEXT_BODY,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ToolAppearance {
-    row: ColorToken,
-    output: ColorToken,
-    rule: ColorToken,
-}
-
-fn tool_appearance(status: &ToolStatus) -> ToolAppearance {
-    if status.is_failed() {
-        ToolAppearance {
-            row: colors::DANGER,
-            output: colors::DANGER,
-            rule: colors::DANGER,
-        }
-    } else {
-        ToolAppearance {
-            row: colors::TEXT_3,
-            output: colors::TEXT_2,
-            rule: colors::TREE_LINE,
-        }
-    }
-}
-
-fn tool_accessible_label(tool: &Tool) -> String {
-    let mut label = tool.title.to_string();
-    if tool.status.is_failed() {
-        label.push_str(" · failed");
-    }
-    if let Some(ms) = tool.duration {
-        label.push_str(" · ");
-        label.push_str(&ms.to_string());
-        label.push_str("ms");
-    }
-    label
-}
-
-fn subagent_state(status: &ToolStatus) -> (String, ColorToken) {
-    match status {
-        ToolStatus::InProgress => ("Running".to_owned(), colors::SUCCESS),
-        ToolStatus::Completed => ("Done".to_owned(), colors::ACCENT_TEXT),
-        ToolStatus::Failed => ("Failed".to_owned(), colors::DANGER),
-        ToolStatus::Other(label) if !label.is_empty() => (label.to_string(), colors::TEXT_3),
-        ToolStatus::Pending | ToolStatus::Other(_) => ("Queued".to_owned(), colors::TEXT_3),
-    }
-}
-
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 impl ZainoShell {
     pub(crate) fn screenshot_expand_tool(&mut self, session_id: &str, cx: &mut Context<Self>) {
         if let Some(timeline) = self.workspace_shell.sessions.timelines.get_mut(session_id) {
             for index in 0..timeline.rows.len() {
-                if let Content::Tool(tool) = &mut timeline.rows[index].content {
-                    tool.expanded = true;
+                if let Content::WorkGroup(group) = &timeline.rows[index].content {
+                    timeline.opened_work.insert(group.key.clone());
+                    for tool in &group.tools {
+                        timeline.opened_work.insert(format!("tool:{}", tool.id));
+                    }
                     timeline.list.remeasure_items(index..index + 1);
                 }
             }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn screenshot_set_open_work(
+        &mut self,
+        session_id: &str,
+        keys: &[&str],
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(timeline) = self.workspace_shell.sessions.timelines.get_mut(session_id) {
+            timeline.opened_work.clear();
+            for key in keys {
+                timeline.opened_work.insert((*key).to_owned());
+            }
+            timeline.list.remeasure_items(0..timeline.rows.len());
         }
         cx.notify();
     }
@@ -1332,20 +1103,8 @@ impl ZainoShell {
                     permission.status = PermissionStatus::Answered(PermissionDecision::Allow);
                     permission.progress = None;
                     permission.result = Some("1 passed".into());
-                    permission.result_kind = ResultKind::Success;
+                    permission.result_kind = timeline::ResultKind::Success;
                     permission.result_expanded = true;
-                    timeline.list.remeasure_items(index..index + 1);
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn screenshot_expand_deck(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if let Some(timeline) = self.workspace_shell.sessions.timelines.get_mut(session_id) {
-            for index in 0..timeline.rows.len() {
-                if let Content::Deck(deck) = &mut timeline.rows[index].content {
-                    deck.expanded = true;
                     timeline.list.remeasure_items(index..index + 1);
                 }
             }
@@ -1470,148 +1229,4 @@ fn thinking_frames_leave_parent_idle(app: &mut gpui::TestAppContext) {
     view.update(gpui::Window::run_next_frame_callbacks);
     view.run_until_parked_with_frame();
     assert_eq!(view.update(gpui::Window::run_next_frame_callbacks), 0);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        PermissionStatus, ResultKind, ToolAppearance, answered_permission_title,
-        answered_permission_title_for, colors, permission_border, short_result,
-        tool_accessible_label, tool_appearance,
-    };
-    use zaino_protocol::PermissionDecision;
-
-    #[test]
-    fn failed_tool_rows_use_danger_and_other_statuses_keep_todays_colors() {
-        assert_eq!(
-            tool_appearance(&super::ToolStatus::Failed),
-            ToolAppearance {
-                row: colors::DANGER,
-                output: colors::DANGER,
-                rule: colors::DANGER,
-            }
-        );
-        for status in [
-            super::ToolStatus::default(),
-            super::ToolStatus::Pending,
-            super::ToolStatus::InProgress,
-            super::ToolStatus::Completed,
-            super::ToolStatus::Other("cancelled".into()),
-        ] {
-            assert_eq!(
-                tool_appearance(&status),
-                ToolAppearance {
-                    row: colors::TEXT_3,
-                    output: colors::TEXT_2,
-                    rule: colors::TREE_LINE,
-                },
-                "{status:?}"
-            );
-        }
-
-        let mut failed = super::Tool::default();
-        failed.title = "cargo test".into();
-        failed.status = super::ToolStatus::Failed;
-        failed.duration = Some(42);
-        assert_eq!(tool_accessible_label(&failed), "cargo test · failed · 42ms");
-        let mut statusless = super::Tool::default();
-        statusless.title = "cargo test".into();
-        statusless.duration = Some(42);
-        assert_eq!(tool_accessible_label(&statusless), "cargo test · 42ms");
-    }
-
-    #[test]
-    fn permission_card_uses_its_surface_and_status_border_colours() {
-        assert_eq!(colors::PERMISSION_BG.hex, 0x15_15_19);
-        assert_eq!(
-            permission_border(PermissionStatus::Pending, false),
-            colors::PERMISSION_BORDER_PENDING
-        );
-        assert_eq!(
-            permission_border(PermissionStatus::Answered(PermissionDecision::Allow), false),
-            colors::TREE_LINE
-        );
-        assert_eq!(
-            permission_border(PermissionStatus::Answered(PermissionDecision::Allow), true),
-            colors::PERMISSION_BORDER_DONE
-        );
-        assert_eq!(
-            permission_border(PermissionStatus::Answered(PermissionDecision::Deny), false),
-            colors::TREE_LINE
-        );
-        assert_eq!(
-            permission_border(PermissionStatus::Expired, false),
-            colors::TREE_LINE
-        );
-    }
-
-    #[test]
-    fn permission_titles_stay_short_and_hide_raw_json() {
-        assert_eq!(
-            answered_permission_title(PermissionDecision::Deny, None, None),
-            ("Denied · skipped".to_owned(), false)
-        );
-        assert_eq!(
-            answered_permission_title(PermissionDecision::Allow, Some("Running tests…"), None),
-            ("Running tests…".to_owned(), false)
-        );
-        assert_eq!(
-            answered_permission_title(PermissionDecision::Allow, None, Some("1 passed")),
-            ("Allowed · 1 passed".to_owned(), true)
-        );
-        assert_eq!(
-            answered_permission_title(PermissionDecision::Allow, None, Some("{\"ok\":true}")),
-            ("Allowed".to_owned(), true)
-        );
-        let long = "x".repeat(200);
-        let (title, expandable) =
-            answered_permission_title(PermissionDecision::Allow, None, Some(&long));
-        assert!(expandable);
-        assert!(title.chars().count() <= 64);
-        assert_eq!(short_result("[1,2,3]"), None);
-    }
-
-    #[test]
-    fn permission_result_titles_show_outcome_and_real_last_line() {
-        assert_eq!(
-            answered_permission_title_for(
-                PermissionDecision::Allow,
-                None,
-                Some("{\n  \"session\": \"sess-1\"\n}"),
-                ResultKind::Success,
-            ),
-            ("Allowed".to_owned(), true)
-        );
-        assert_eq!(
-            short_result("compiling\n1 passed"),
-            Some("1 passed".to_owned())
-        );
-        assert_eq!(
-            answered_permission_title_for(
-                PermissionDecision::Allow,
-                None,
-                Some("1 passed"),
-                ResultKind::Failed,
-            ),
-            ("Allowed · failed: 1 passed".to_owned(), true)
-        );
-        assert_eq!(
-            answered_permission_title_for(
-                PermissionDecision::Allow,
-                None,
-                Some("failed: exit 1"),
-                ResultKind::Failed,
-            ),
-            ("Allowed · failed: exit 1".to_owned(), true)
-        );
-        assert_eq!(
-            answered_permission_title_for(
-                PermissionDecision::Allow,
-                None,
-                Some("1 passed"),
-                ResultKind::Cancelled,
-            ),
-            ("Allowed · cancelled".to_owned(), true)
-        );
-    }
 }

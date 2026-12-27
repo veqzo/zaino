@@ -22,7 +22,6 @@ pub(crate) enum View {
     Lineups,
     UsageSidebar,
     UsageTable,
-    Notice,
     OfflineBar,
     RightPanel,
     Settings,
@@ -46,7 +45,7 @@ pub(crate) enum View {
 }
 
 impl View {
-    pub(crate) const ALL: [Self; 30] = [
+    pub(crate) const ALL: [Self; 29] = [
         Self::Shell,
         Self::Sidebar,
         Self::TabBar,
@@ -56,7 +55,6 @@ impl View {
         Self::Lineups,
         Self::UsageSidebar,
         Self::UsageTable,
-        Self::Notice,
         Self::OfflineBar,
         Self::RightPanel,
         Self::Settings,
@@ -90,7 +88,6 @@ impl View {
             Self::Lineups => "lineups",
             Self::UsageSidebar => "usage sidebar",
             Self::UsageTable => "usage table",
-            Self::Notice => "usage notice",
             Self::OfflineBar => "offline bar",
             Self::RightPanel => "right panel",
             Self::Settings => "settings",

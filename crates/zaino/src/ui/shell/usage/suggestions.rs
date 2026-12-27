@@ -1,15 +1,13 @@
 //! Usage warnings and confirmed Lineup switches.
 
 use super::{HarnessKind, Lineups, UsageStatus, UsageView, WARNING_PERCENT, ZainoShell, colors};
-use std::sync::Arc;
 use zaino_protocol::{LineupDto, UsageGetResult, UsageSnapshot};
 
-use crate::theme::{layout, unit};
-use crate::ui::components::{Button, button, presence};
-use gpui::prelude::FluentBuilder as _;
+use crate::theme::unit;
+use crate::ui::KeyboardControl as _;
 use gpui::{
-    Context, Div, Entity, InteractiveElement as _, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div,
+    Context, Div, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, Window, div,
 };
 
 /// A Usage window reset time in Unix epoch seconds.
@@ -54,163 +52,6 @@ impl PartialEq for NoticeKey {
 
 impl Eq for NoticeKey {}
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct Notice {
-    key: NoticeKey,
-    target: Option<(String, String)>,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub(in crate::ui::shell) struct UsageNoticeSnapshot {
-    notice: Option<Notice>,
-    live: bool,
-    can_switch: bool,
-    connected: bool,
-}
-
-pub(in crate::ui::shell) struct UsageNotice {
-    shell: WeakEntity<ZainoShell>,
-    snapshot: Option<UsageNoticeSnapshot>,
-    model: Option<Subscription>,
-}
-
-pub(in crate::ui::shell) fn notice_snapshot_from(shell: &ZainoShell) -> UsageNoticeSnapshot {
-    let current = shell.usage.notice(&shell.lineups);
-    let live = current.is_some();
-    let notice = current.or_else(|| shell.usage.shown_notice.clone());
-    UsageNoticeSnapshot {
-        notice,
-        live,
-        can_switch: live && !shell.lineups.busy(),
-        connected: shell.connection.is_connected(),
-    }
-}
-
-impl UsageNotice {
-    pub(in crate::ui::shell) fn new(shell: &Entity<ZainoShell>) -> Self {
-        Self {
-            shell: shell.downgrade(),
-            snapshot: None,
-            model: None,
-        }
-    }
-
-    pub(in crate::ui::shell) fn attach(
-        &mut self,
-        model: &Entity<Arc<Option<UsageNoticeSnapshot>>>,
-        cx: &mut Context<Self>,
-    ) {
-        self.model = Some(cx.observe(model, |view, model, cx| {
-            if let Some(snapshot) = model.read(cx).as_ref().clone() {
-                view.set_snapshot(snapshot, cx);
-            }
-        }));
-        if let Some(snapshot) = model.read(cx).as_ref().clone() {
-            self.set_snapshot(snapshot, cx);
-        }
-    }
-
-    fn set_snapshot(&mut self, snapshot: UsageNoticeSnapshot, cx: &mut Context<Self>) {
-        if self.snapshot.as_ref() != Some(&snapshot) {
-            self.snapshot = Some(snapshot);
-            cx.notify();
-        }
-    }
-}
-
-impl Render for UsageNotice {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        crate::ui::count_render!(crate::ui::redraw_budget::View::Notice);
-        let Some(snapshot) = self.snapshot.clone() else {
-            return div();
-        };
-        let Some(notice) = snapshot.notice else {
-            return div();
-        };
-        let label = notice.key.label();
-        let mut row = div()
-            .size_full()
-            .px(unit(16.))
-            .flex()
-            .items_center()
-            .gap(unit(10.))
-            .border_b_1()
-            .border_color(colors::NOTICE_BORDER.to_hsla())
-            .bg(colors::NOTICE_BG.to_hsla())
-            .when(!snapshot.connected, |row| {
-                row.rounded_t(unit(layout::PANEL_RADIUS - 1.))
-            })
-            .text_size(unit(12.))
-            .child(
-                div()
-                    .debug_selector(|| "usage-badge".into())
-                    .flex_none()
-                    .px(unit(8.))
-                    .py(unit(1.))
-                    .rounded(unit(6.))
-                    .bg(colors::BADGE_BG.to_hsla())
-                    .text_color(colors::BADGE_FG.to_hsla())
-                    .text_size(unit(11.))
-                    .child("Usage limit"),
-            )
-            .child(div().flex_1().min_w(unit(0.)).truncate().child(label));
-        if let Some((id, target)) = notice.target.clone() {
-            let key = notice.key.clone();
-            let shell = self.shell.clone();
-            let text = if notice.key.returning {
-                "Switch back"
-            } else {
-                "Switch"
-            };
-            row = row
-                .child(div().text_color(colors::TEXT_2.to_hsla()).child(target))
-                .child(
-                    button("usage-switch", Button::Bordered, true, window, cx)
-                        .debug_selector(|| "usage-switch".into())
-                        .h(unit(26.))
-                        .px(unit(10.))
-                        .rounded(unit(8.))
-                        .child(text)
-                        .when(snapshot.can_switch, |button| {
-                            button.on_click(cx.listener(move |_, _, _, cx| {
-                                if let Some(shell) = shell.upgrade() {
-                                    shell.update(cx, |shell, cx| {
-                                        shell.confirm_suggestion(&key, &id, cx);
-                                        cx.notify();
-                                    });
-                                }
-                            }))
-                        }),
-                );
-        }
-        let dismiss_key = notice.key;
-        let dismiss_shell = self.shell.clone();
-        row.child(
-            button("usage-dismiss", Button::Quiet, true, window, cx)
-                .debug_selector(|| "usage-dismiss".into())
-                .size(unit(24.))
-                .px(unit(0.))
-                .rounded(unit(6.))
-                .child("×")
-                .when(snapshot.live, |button| {
-                    button.on_click(cx.listener(move |_, _, _, cx| {
-                        if let Some(shell) = dismiss_shell.upgrade() {
-                            shell.update(cx, |shell, cx| {
-                                shell.dismiss_suggestion(&dismiss_key, cx);
-                                cx.notify();
-                            });
-                        }
-                    }))
-                }),
-        )
-    }
-}
-
-pub(super) struct LastSwitch {
-    from: NoticeKey,
-    pub(super) to: String,
-}
-
 impl NoticeKey {
     fn label(&self) -> String {
         let name = self.harness.display_name();
@@ -221,6 +62,45 @@ impl NoticeKey {
         } else {
             format!("{name} is near a Usage limit.")
         }
+    }
+
+    fn action(&self) -> &'static str {
+        if self.returning {
+            "Switch back"
+        } else {
+            "Switch"
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Notice {
+    key: NoticeKey,
+    target: Option<String>,
+}
+
+/// The quiet Switch line on New session and Lineups (`DESIGN.md` §4.3).
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::ui::shell) struct QuietSuggestion {
+    key: NoticeKey,
+    target_id: String,
+}
+
+impl QuietSuggestion {
+    pub(in crate::ui::shell) fn label(&self) -> String {
+        self.key.label()
+    }
+
+    pub(in crate::ui::shell) fn action(&self) -> &'static str {
+        self.key.action()
+    }
+
+    pub(in crate::ui::shell) fn key(&self) -> &NoticeKey {
+        &self.key
+    }
+
+    pub(in crate::ui::shell) fn target(&self) -> String {
+        self.target_id.clone()
     }
 }
 
@@ -314,12 +194,6 @@ fn can_take_over(
     Ok(())
 }
 
-pub(super) struct Suggestion {
-    key: NoticeKey,
-    target: String,
-    sequence: u64,
-}
-
 impl UsageView {
     fn notice(&self, lineups: &Lineups) -> Option<Notice> {
         let usage = self.observed.as_ref()?;
@@ -333,7 +207,7 @@ impl UsageView {
                 .find(|candidate| candidate.id == id && candidate.id != active)?;
             can_take_over(lineup, candidate, usage)
                 .ok()
-                .map(|()| (candidate.id.clone(), candidate.name.clone()))
+                .map(|()| candidate.id.clone())
         };
         for harness in HarnessKind::ALL {
             let id = harness.as_str();
@@ -371,12 +245,9 @@ impl UsageView {
             };
             // A Session can signal a limit without reporting any windows.
             let key = if limited {
-                let key = make_key(crossed.next());
-                (!self.dismissed.contains(&key)).then_some(key)
+                Some(make_key(crossed.next()))
             } else {
-                crossed
-                    .map(|window| make_key(Some(window)))
-                    .find(|key| !self.dismissed.contains(key))
+                crossed.map(|window| make_key(Some(window))).next()
             };
             if let Some(key) = key {
                 return Some(Notice {
@@ -415,133 +286,91 @@ impl UsageView {
             returning: true,
             ..last.from.clone()
         };
-        (!self.dismissed.contains(&key)).then(|| Notice {
+        Some(Notice {
             key,
             target: target(&last.from.lineup),
         })
     }
 
-    /// Returns whether the usage notice is currently shown.
-    pub(in crate::ui::shell) fn has_notice(&self, lineups: &Lineups) -> bool {
-        self.notice(lineups).is_some()
+    /// The confirmed alternative for the active Lineup, when the Usage line has one.
+    pub(in crate::ui::shell) fn suggestion(&self, lineups: &Lineups) -> Option<QuietSuggestion> {
+        let Notice {
+            key,
+            target: Some(target_id),
+        } = self.notice(lineups)?
+        else {
+            return None;
+        };
+        Some(QuietSuggestion { key, target_id })
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui::shell) fn has_suggestion(&self, lineups: &Lineups) -> bool {
+        self.suggestion(lineups).is_some()
     }
 }
 
 impl ZainoShell {
-    /// The usage notice (`DESIGN.md` §4.3). It opens and collapses in 200 ms and keeps
-    /// its last content while it closes.
-    pub(in crate::ui::shell) fn render_usage_notice(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let current = self.usage.notice(&self.lineups);
-        let live = current.is_some();
-        if live {
-            self.usage.shown_notice = current;
-        }
-        let progress = presence("usage-notice-height", live, 200, window, cx);
-        if !live && progress <= 0. {
-            self.usage.shown_notice = None;
-        }
-        let _ = self.usage.shown_notice.as_ref()?;
-        Some(
-            div()
-                .debug_selector(|| "usage-notice".into())
-                .w_full()
-                .flex_none()
-                .h(unit(40. * progress))
-                .overflow_hidden()
-                .child(
-                    div().w_full().h(unit(40.0)).child(
-                        self.usage_notice
-                            .clone()
-                            .cached(gpui::StyleRefinement::default().size_full()),
-                    ),
-                ),
-        )
-    }
-
-    fn clear_suggestion(&mut self, cx: &mut Context<Self>) {
-        if let Some(previous) = self.usage.suggestion.take() {
-            self.toast_view
-                .update(cx, |toast, cx| toast.hide(previous.sequence, cx));
-        }
-    }
-
-    pub(in crate::ui::shell) fn dismiss_suggestion(
-        &mut self,
-        key: &NoticeKey,
-        cx: &mut Context<Self>,
-    ) {
-        self.clear_suggestion(cx);
-        // Keep only the latest dismissal for each window and event kind.
-        self.usage.dismissed.retain(|old| {
-            old.lineup != key.lineup
-                || old.harness != key.harness
-                || old.window != key.window
-                || old.returning != key.returning
-                || old.limited != key.limited
-        });
-        self.usage.dismissed.push(key.clone());
-    }
-
     pub(in crate::ui::shell) fn confirm_suggestion(
         &mut self,
         key: &NoticeKey,
         id: &str,
         cx: &mut Context<Self>,
     ) {
-        if self.lineups.busy() {
-            return;
-        }
-        self.clear_suggestion(cx);
         if !key.returning {
-            self.usage.last_switch = Some(LastSwitch {
+            self.usage.last_switch = Some(super::suggestions::LastSwitch {
                 from: key.clone(),
                 to: id.to_owned(),
             });
         }
         self.update_lineups(Some(id.to_owned()), cx);
     }
+}
 
-    pub(in crate::ui::shell) fn refresh_suggestion(&mut self, cx: &mut Context<Self>) {
-        let Some(Notice {
-            key,
-            target: Some((target, name)),
-        }) = self.usage.notice(&self.lineups)
-        else {
-            self.clear_suggestion(cx);
-            return;
-        };
-        // Remember the event after auto-hide so polling cannot reopen the same toast.
-        if self
-            .usage
-            .suggestion
-            .as_ref()
-            .is_some_and(|old| old.key == key && old.target == target)
-        {
-            return;
-        }
-        let action = if key.returning {
-            "Switch back"
-        } else {
-            "Switch"
-        };
-        let text = format!("{} {action} to {name}?", key.label());
-        let offer = crate::ui::shell::toast::Offer {
-            key: key.clone(),
-            target: target.clone(),
-        };
-        let sequence = self
-            .toast_view
-            .update(cx, |toast, cx| toast.show(&text, false, Some(offer), cx));
-        self.usage.suggestion = Some(Suggestion {
-            key,
-            target,
-            sequence,
-        });
-    }
+pub(in crate::ui::shell) fn render_quiet_suggestion(
+    suggestion: &QuietSuggestion,
+    on_switch: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Div {
+    let label = suggestion.label();
+    let action = suggestion.action();
+    let label_selector = format!("usage-suggestion-{label}");
+    div()
+        .debug_selector(|| "usage-suggestion".into())
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(unit(8.0))
+        .text_size(unit(12.0))
+        .child(
+            div()
+                .debug_selector(move || label_selector.clone())
+                .text_color(colors::TEXT_3.to_hsla())
+                .child(label),
+        )
+        .child(
+            div()
+                .id("usage-switch")
+                .debug_selector(|| "usage-switch".into())
+                .tab_stop(true)
+                .keyboard_control()
+                .cursor_pointer()
+                .flex_none()
+                .h(unit(24.0))
+                .px(unit(6.0))
+                .rounded(unit(6.0))
+                .flex()
+                .items_center()
+                .text_size(unit(12.0))
+                .text_color(colors::TEXT_2.to_hsla())
+                .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                .on_click(on_switch)
+                .child(action),
+        )
+}
+
+pub(super) struct LastSwitch {
+    from: NoticeKey,
+    pub(super) to: String,
 }
 
 #[cfg(test)]
@@ -579,9 +408,11 @@ mod tests {
             key(100, false).label(),
             format!("{name} is near a Usage limit.")
         );
+        assert_eq!(key(100, false).action(), "Switch");
         let mut returning = key(100, true);
         returning.limited = true;
         assert_eq!(returning.label(), format!("{name} Usage has reset."));
+        assert_eq!(returning.action(), "Switch back");
     }
 
     fn lineup_with(roles: &[(&str, &str)]) -> LineupDto {

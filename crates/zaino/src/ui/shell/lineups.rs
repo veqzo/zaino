@@ -4,6 +4,8 @@ mod rows;
 #[cfg(all(test, debug_assertions))]
 mod tests;
 
+use rows::{harness_details, orb_roles, role_label, sorted_roles};
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -23,7 +25,7 @@ use zaino_protocol::{
 
 use crate::assets::{FontFamilies, IconName};
 use crate::daemon_client::{DaemonClient, DaemonClientError};
-use crate::harness_look::harness_look;
+use crate::harness_look::{harness_icon, harness_look};
 use crate::motion::Tween;
 use crate::motion::orb::{BOX_HEIGHT, BOX_WIDTH};
 use crate::theme::{ColorToken, colors, unit};
@@ -45,6 +47,7 @@ pub(super) struct Lineups {
     clients: Vec<Arc<dyn DaemonClient>>,
     task: Option<gpui::Task<()>>,
     refresh_pending: bool,
+    pending_switch: Option<String>,
     choice: Option<String>,
     pub(super) role: Option<String>,
     pub(super) highlight: Rc<RefCell<Option<Tween>>>,
@@ -62,6 +65,7 @@ impl Lineups {
             clients: Vec::new(),
             task: None,
             refresh_pending: false,
+            pending_switch: None,
             choice: None,
             role: None,
             highlight: Rc::new(RefCell::new(None)),
@@ -136,6 +140,7 @@ impl Lineups {
         );
         self.task = None;
         self.refresh_pending = false;
+        self.pending_switch = None;
         self.choice = None;
         self.role = None;
         *self.highlight.borrow_mut() = None;
@@ -149,7 +154,11 @@ impl ZainoShell {
             return;
         }
         if lineups.task.is_some() {
-            lineups.refresh_pending |= target.is_none();
+            if let Some(target) = target {
+                lineups.pending_switch = Some(target);
+            } else {
+                lineups.refresh_pending = true;
+            }
             return;
         }
         let switching = target.is_some();
@@ -184,14 +193,21 @@ impl ZainoShell {
                 let lineups = &mut shell.lineups;
                 lineups.task = None;
                 lineups.apply_results(results, operation);
-                if let Some(status) = lineups.first_status() {
+                if matches!(operation, LineupOperation::Activate)
+                    && let Some(status) = lineups.first_status()
+                {
                     shell.usage.lineup_selected(status.active_id.as_deref());
                 }
-                let pending = std::mem::take(&mut lineups.refresh_pending);
+                let refresh_pending = std::mem::take(&mut lineups.refresh_pending);
+                let pending_switch = lineups.pending_switch.take();
                 shell.sync_new_session(cx);
-                shell.refresh_suggestion(cx);
-                if pending {
+                if refresh_pending {
+                    if pending_switch.is_some() {
+                        shell.lineups.pending_switch = pending_switch;
+                    }
                     shell.update_lineups(None, cx);
+                } else if let Some(target) = pending_switch {
+                    shell.update_lineups(Some(target), cx);
                 }
                 cx.notify();
             }));
@@ -208,6 +224,7 @@ pub(super) struct LineupsSnapshot {
     busy: bool,
     table_height: Option<f32>,
     reduce_motion: bool,
+    suggestion: Option<super::usage::QuietSuggestion>,
 }
 
 pub(super) struct LineupsPage {
@@ -229,6 +246,7 @@ pub(super) fn lineups_snapshot_from(shell: &ZainoShell, reduce_motion: bool) -> 
         busy: shell.lineups.busy(),
         table_height: super::usage::table_height_design(&shell.usage),
         reduce_motion,
+        suggestion: shell.usage.suggestion(&shell.lineups),
     }
 }
 
@@ -482,31 +500,46 @@ impl Render for LineupsPage {
             .mx_auto()
             .flex()
             .flex_col()
-            .gap(unit(12.0))
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .gap(unit(8.0))
-                    .child(
-                        div()
-                            .debug_selector(|| "lineup-title".into())
-                            .flex_none()
-                            .text_size(unit(22.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(colors::TEXT.to_hsla())
-                            .child("Lineups"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(unit(0.0))
-                            .flex()
-                            .justify_end()
-                            .child(crate::ui::scrollbar::scrolled("lineup-switch", switch)),
-                    ),
-            );
+            .gap(unit(12.0));
+        if let Some(suggestion) = &lineups.suggestion {
+            let key = suggestion.key().clone();
+            let target = suggestion.target();
+            let shell = self.shell.clone();
+            body = body.child(super::usage::render_quiet_suggestion(
+                suggestion,
+                cx.listener(move |_, _, _, cx| {
+                    if let Some(shell) = shell.upgrade() {
+                        shell.update(cx, |shell, cx| {
+                            shell.confirm_suggestion(&key, &target, cx);
+                        });
+                    }
+                }),
+            ));
+        }
+        body = body.child(
+            div()
+                .flex()
+                .justify_between()
+                .items_center()
+                .gap(unit(8.0))
+                .child(
+                    div()
+                        .debug_selector(|| "lineup-title".into())
+                        .flex_none()
+                        .text_size(unit(22.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(colors::TEXT.to_hsla())
+                        .child("Lineups"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(unit(0.0))
+                        .flex()
+                        .justify_end()
+                        .child(crate::ui::scrollbar::scrolled("lineup-switch", switch)),
+                ),
+        );
         if let Some(lineup) = preview {
             let selected_role = selected_role(lineups, lineup);
             body = body.child(self.render_lineup_card(lineup, selected_role, cx));
@@ -599,7 +632,7 @@ impl LineupsPage {
         let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
         for &(role, assignment) in &roles {
             *counts.entry(assignment.harness.as_str()).or_insert(0_u32) += 1;
-            let (name, color, icon_name) = harness_details(&assignment.harness);
+            let (name, _, icon_name, icon_color) = harness_details(&assignment.harness);
             let selected = selected_role == Some(role);
             let label = role_label(role);
             let model = assignment
@@ -609,6 +642,7 @@ impl LineupsPage {
             let row_id = format!("lineup-role-{role}");
             let row_selector = row_id.clone();
             let tile_selector = format!("lineup-role-tile-{role}");
+            let icon_selector = format!("lineup-role-icon-{role}");
             let name_selector = format!("lineup-role-name-{role}");
             let harness_selector = format!("lineup-role-harness-{role}");
             let model_selector = format!("lineup-role-model-{role}");
@@ -623,11 +657,11 @@ impl LineupsPage {
                 .flex()
                 .items_center()
                 .justify_center();
-            let tile = if let Some(name) = icon_name {
-                tile.child(icon(name, color).size(unit(15.0)))
-            } else {
-                tile
-            };
+            let tile = tile.child(
+                icon(icon_name, icon_color)
+                    .debug_selector(move || icon_selector.clone())
+                    .size(unit(15.0)),
+            );
             left = left.child(
                 div()
                     .id(row_id)
@@ -689,6 +723,7 @@ impl LineupsPage {
                             .debug_selector(move || model_selector.clone())
                             .flex_none()
                             .font_family(self.fonts.mono.clone())
+                            .font_features(crate::theme::mono_no_ligatures())
                             .text_size(unit(12.0))
                             .text_color(colors::TEXT_3.to_hsla())
                             .child(model),
@@ -722,69 +757,4 @@ impl LineupsPage {
             .child(left)
             .when(total != 0, |card| card.child(orb_column))
     }
-}
-
-fn sorted_roles(lineup: &LineupDto) -> Vec<(&str, &LineupAssignmentDto)> {
-    let mut roles: Vec<(&str, &LineupAssignmentDto)> = lineup
-        .roles
-        .iter()
-        .map(|(role, assignment)| (role.as_str(), assignment))
-        .collect();
-    roles.sort_by_key(|(role, _)| (role_order(role), *role));
-    roles
-}
-
-fn role_order(role: &str) -> u8 {
-    match role.to_ascii_lowercase().as_str() {
-        "planner" => 0,
-        "implementer" => 1,
-        "explorer" => 2,
-        "reviewer" => 3,
-        _ => 4,
-    }
-}
-
-fn role_label(role: &str) -> String {
-    let mut label = role.to_owned();
-    if let Some(first) = label.get_mut(..1) {
-        first.make_ascii_uppercase();
-    }
-    label
-}
-
-fn harness_rank(id: &str) -> usize {
-    HarnessKind::ALL
-        .into_iter()
-        .position(|harness| harness.as_str() == id)
-        .unwrap_or(usize::MAX)
-}
-
-fn orb_roles(lineup: &LineupDto) -> Vec<OrbRole> {
-    sorted_roles(lineup)
-        .into_iter()
-        .map(|(role, assignment)| {
-            let (_, color, _) = harness_details(&assignment.harness);
-            OrbRole {
-                id: role.to_owned(),
-                color: color.to_hsla(),
-            }
-        })
-        .collect()
-}
-
-fn harness_details(id: &str) -> (String, ColorToken, Option<IconName>) {
-    HarnessKind::ALL
-        .into_iter()
-        .find(|harness| harness.as_str() == id)
-        .map_or_else(
-            || (id.to_owned(), colors::IDLE, None),
-            |harness| {
-                let look = harness_look(harness);
-                (
-                    harness.display_name().to_owned(),
-                    look.color,
-                    Some(look.icon),
-                )
-            },
-        )
 }

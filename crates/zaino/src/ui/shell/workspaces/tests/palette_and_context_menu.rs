@@ -2,7 +2,7 @@ use super::*;
 use crate::daemon_client::DaemonNotification;
 use crate::model::progress::now_epoch_ms;
 use crate::ui::test_frames::DrawnBounds as _;
-use gpui::{Entity, Modifiers, MouseButton, VisualTestContext};
+use gpui::{Entity, Modifiers, MouseButton, TestBackgroundExecutorExt as _, VisualTestContext};
 use zaino_protocol::{
     HarnessKind, SessionArchiveParams, SessionCreateParams, SessionStateKind, WorkspaceAddParams,
 };
@@ -27,6 +27,72 @@ fn palette_shortcut() -> &'static str {
     } else {
         "ctrl-k"
     }
+}
+
+#[gpui::test]
+async fn palette_focus_ring_follows_the_card_corners(app: &mut TestAppContext) {
+    let (runtime, _client, _shell, mut view, _s1, _s2) = two_workspace_fixture(app).await.unwrap();
+    let view = &mut view;
+    open_palette(&runtime, view);
+    wait_for(&runtime, view, "palette-input");
+    view.background_executor()
+        .advance_clock(Duration::from_millis(220));
+    view.update(|window, _| crate::ui::full_redraw(window));
+    view.run_until_parked_with_frame();
+    let input = wait_for(&runtime, view, "palette-input");
+    let card = wait_for(&runtime, view, "palette-card");
+    let scale = view.update(|window, _| window.scale_factor());
+    let input_scaled = input.scale(scale);
+    let card_scaled = card.scale(scale);
+    let near = |left: f32, right: f32| (left - right).abs() <= 0.6;
+    let quads = view.update(|window, _| window.painted_quads());
+    let card_quad = quads
+        .iter()
+        .filter(|quad| {
+            quad.background == gpui::Background::from(crate::theme::colors::BG_RAISED.to_hsla())
+                && near(quad.bounds.left().as_f32(), card_scaled.left().as_f32())
+                && near(quad.bounds.right().as_f32(), card_scaled.right().as_f32())
+                && near(quad.bounds.top().as_f32(), card_scaled.top().as_f32())
+                && near(quad.bounds.bottom().as_f32(), card_scaled.bottom().as_f32())
+        })
+        .max_by(|left, right| {
+            left.corner_radii
+                .top_left
+                .as_f32()
+                .total_cmp(&right.corner_radii.top_left.as_f32())
+        })
+        .expect("palette card quad");
+    let ring = quads
+        .iter()
+        .find(|quad| {
+            quad.border_color == crate::theme::colors::ACCENT.to_hsla()
+                && near(quad.bounds.left().as_f32(), input_scaled.left().as_f32())
+                && near(quad.bounds.right().as_f32(), input_scaled.right().as_f32())
+                && near(quad.bounds.top().as_f32(), input_scaled.top().as_f32())
+                && near(
+                    quad.bounds.bottom().as_f32(),
+                    input_scaled.bottom().as_f32(),
+                )
+        })
+        .expect("palette input focus ring");
+    assert!(
+        near(
+            ring.corner_radii.top_left.as_f32(),
+            card_quad.corner_radii.top_left.as_f32()
+        ),
+        "focus ring top left corner is square: ring {:?}, card {:?}",
+        ring.corner_radii,
+        card_quad.corner_radii
+    );
+    assert!(
+        near(
+            ring.corner_radii.top_right.as_f32(),
+            card_quad.corner_radii.top_right.as_f32()
+        ),
+        "focus ring top right corner is square: ring {:?}, card {:?}",
+        ring.corner_radii,
+        card_quad.corner_radii
+    );
 }
 
 async fn two_workspace_fixture(
@@ -328,7 +394,9 @@ async fn keyboard_context_menu_opens_at_focused_row_far_down_and_stays_in_window
     view.simulate_resize(gpui::size(gpui::px(1280.0), gpui::px(800.0)));
     view.update(|_, cx| cx.set_reduce_motion(true));
     wait_for(&runtime, view, first_selector);
-    let tree = wait_for(&runtime, view, "scrollbar-workspace-tree");
+    // The scrollbar thumb is in the right gutter, so wheel over the list itself.
+    wait_for(&runtime, view, "scrollbar-workspace-tree");
+    let list_point = wait_for(&runtime, view, first_selector).center();
 
     // Scroll until the target row, far down in the list, is near the middle of
     // the window. Its bounds must follow the scroll position.
@@ -343,7 +411,7 @@ async fn keyboard_context_menu_opens_at_focused_row_far_down_and_stays_in_window
             break;
         }
         view.simulate_event(gpui::ScrollEvent {
-            position: tree.center(),
+            position: list_point,
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-40.0))),
             ..Default::default()
         });
@@ -820,6 +888,7 @@ async fn palette_groups_show_needs_you_recent_and_actions_across_daemons(app: &m
         (11, "Lineups"),
         (12, "Settings"),
         (13, "Toggle panel"),
+        (14, "Add Daemon"),
     ] {
         let selector: &'static str = format!("palette-title-{index}-{title}").leak();
         wait_for(&runtime, &mut view, selector);
@@ -849,7 +918,7 @@ async fn palette_groups_show_needs_you_recent_and_actions_across_daemons(app: &m
     wait_for(&runtime, &mut view, shortcut_b);
     assert!(view.drawn_bounds("palette-shortcut-8").is_none());
     assert!(view.drawn_bounds("palette-shortcut-12").is_none());
-    assert!(view.drawn_bounds("palette-item-14").is_none());
+    assert!(view.drawn_bounds("palette-item-15").is_none());
 
     // Enter on the first row opens a Session from the other Daemon.
     view.simulate_keystrokes("enter");
@@ -921,11 +990,12 @@ async fn palette_needs_you_has_no_limit_and_hides_empty_recent_group(app: &mut T
         (10, "Lineups"),
         (11, "Settings"),
         (12, "Toggle panel"),
+        (13, "Add Daemon"),
     ] {
         let selector: &'static str = format!("palette-title-{index}-{title}").leak();
         wait_for(&runtime, &mut view, selector);
     }
-    assert!(view.drawn_bounds("palette-item-13").is_none());
+    assert!(view.drawn_bounds("palette-item-14").is_none());
 }
 
 #[gpui::test]
@@ -959,7 +1029,8 @@ async fn palette_hides_needs_you_group_without_waiting_sessions(app: &mut TestAp
     wait_for(&runtime, &mut view, "palette-meta-0-just now");
     wait_for(&runtime, &mut view, "palette-title-1-New session");
     wait_for(&runtime, &mut view, "palette-title-7-Toggle panel");
-    assert!(view.drawn_bounds("palette-item-8").is_none());
+    wait_for(&runtime, &mut view, "palette-title-8-Add Daemon");
+    assert!(view.drawn_bounds("palette-item-9").is_none());
 }
 
 #[gpui::test]
@@ -1054,7 +1125,8 @@ async fn palette_toggle_panel_action_has_its_name_and_shortcut(app: &mut TestApp
         format!("palette-shortcut-label-{}", expected_shortcut("B")).leak();
     wait_for(&runtime, &mut view, shortcut_b);
 
-    // Up wraps from the first row to the last action.
+    // Up wraps from the first row to the last action ("Add Daemon"); one more selects "Toggle panel".
+    view.simulate_keystrokes("up");
     view.simulate_keystrokes("up");
     view.simulate_keystrokes("enter");
     view.run_until_parked_with_frame();
@@ -1094,8 +1166,9 @@ async fn palette_selection_stays_valid_when_sessions_are_removed(app: &mut TestA
     open_palette(&runtime, &mut view);
     wait_for(&runtime, &mut view, "palette-title-10-Toggle panel");
 
-    // Select the last row, then remove two Sessions so the list is shorter than
+    // Select Toggle panel, then remove two Sessions so the list is shorter than
     // the remembered index.
+    view.simulate_keystrokes("up");
     view.simulate_keystrokes("up");
     view.run_until_parked_with_frame();
     for id in &ids[..2] {

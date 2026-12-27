@@ -76,6 +76,7 @@ impl Fixture {
     fn open_settings(&mut self) {
         self.click("nav-settings");
         self.wait("settings-panel");
+        self.click("Workspaces");
     }
 
     fn frame(&mut self) {

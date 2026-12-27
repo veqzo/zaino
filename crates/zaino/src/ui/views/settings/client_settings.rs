@@ -1,5 +1,39 @@
 use super::*;
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct General {
+    scale: UiScale,
+    motion: bool,
+    preset: EditorPreset,
+    local: String,
+    remote: String,
+}
+impl Default for General {
+    fn default() -> Self {
+        Self::from(&ClientSettings::default())
+    }
+}
+impl From<&ClientSettings> for General {
+    fn from(settings: &ClientSettings) -> Self {
+        Self {
+            scale: settings.ui_scale,
+            motion: settings.reduce_motion,
+            preset: settings.editor_preset,
+            local: settings.custom_local_template.clone(),
+            remote: settings.custom_remote_template.clone(),
+        }
+    }
+}
+impl General {
+    fn apply(&self, settings: &mut ClientSettings) {
+        settings.ui_scale = self.scale;
+        settings.reduce_motion = self.motion;
+        settings.editor_preset = self.preset;
+        settings.custom_local_template.clone_from(&self.local);
+        settings.custom_remote_template.clone_from(&self.remote);
+    }
+}
+
 impl SettingsPage {
     /// Returns the Reduce motion preference loaded from local Client settings.
     pub fn reduce_motion(&self) -> bool {
@@ -32,23 +66,8 @@ impl SettingsPage {
         cx: &mut Context<Self>,
     ) {
         self.model.set_reduce_motion(reduce_motion);
+        self.saved_general.motion = reduce_motion;
         cx.set_reduce_motion(reduce_motion);
-        cx.notify();
-    }
-
-    /// Returns whether sidebar Session rows show the Session Progress line.
-    pub fn show_session_progress_in_sidebar(&self) -> bool {
-        self.model.show_session_progress_in_sidebar()
-    }
-
-    /// Applies the sidebar Session Progress setting and notifies the shell.
-    pub(crate) fn set_show_session_progress_in_sidebar(
-        &mut self,
-        show: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.model.set_show_session_progress_in_sidebar(show);
-        cx.emit(SettingsEvent::ClientSettingsChanged);
         cx.notify();
     }
 
@@ -81,6 +100,7 @@ impl SettingsPage {
                         if page.connections.is_some() && !settings.daemons.is_empty() {
                             cx.emit(SettingsEvent::Destinations(settings.daemons.clone()));
                         }
+                        page.saved_general = General::from(&settings);
                         page.model.set_client_settings(settings);
                         cx.emit(SettingsEvent::ClientSettingsChanged);
                     }
@@ -97,7 +117,6 @@ impl SettingsPage {
         .detach();
     }
 
-    // Publish edits before debouncing so another page sees pending template edits too.
     fn forward_client_edit(
         &self,
         save: fn(&mut Self, &mut Context<Self>),
@@ -106,13 +125,13 @@ impl SettingsPage {
         let Some(local) = &self.local else {
             return false;
         };
-        let before = local.read(cx).model.show_session_progress_in_sidebar();
         let scale = local.read(cx).ui_scale();
         local.update(cx, |page, cx| {
-            page.model
-                .set_client_settings(self.model.client_settings().clone());
+            let mut settings = page.model.client_settings().clone();
+            General::from(self.model.client_settings()).apply(&mut settings);
+            page.model.set_client_settings(settings);
             save(page, cx);
-            if page.ui_scale() != scale || page.model.show_session_progress_in_sidebar() != before {
+            if page.ui_scale() != scale {
                 cx.emit(SettingsEvent::ClientSettingsChanged);
             }
             cx.notify();
@@ -143,7 +162,12 @@ impl SettingsPage {
     }
 
     fn start_client_save(&mut self, generation: u64, path: PathBuf, cx: &mut Context<Self>) {
-        let settings = self.model.client_settings().clone();
+        let mut settings = self.model.client_settings().clone();
+        self.saving_general
+            .as_ref()
+            .unwrap_or(&self.saved_general)
+            .apply(&mut settings);
+        let written = General::from(&settings);
         let (tx, rx) = oneshot::channel();
         self.rt.spawn(async move {
             let result = tokio::task::spawn_blocking(move || settings.save_to_path(&path))
@@ -167,10 +191,16 @@ impl SettingsPage {
                         superseded,
                     } => (superseded, Some((generation, path))),
                 };
-                if let Err(error) = result {
-                    if superseded {
+
+                if next.is_none() {
+                    page.saving_general = None;
+                }
+                match result {
+                    Ok(()) => page.saved_general = written,
+                    Err(error) if superseded => {
                         tracing::warn!(error, "superseded Client settings save failed");
-                    } else {
+                    }
+                    Err(error) => {
                         tracing::warn!(error, "failed to save Client settings");
                         page.model.set_error(error.clone());
                         Self::emit_toast(format!("Client settings: {error}"), true, cx);
@@ -186,24 +216,33 @@ impl SettingsPage {
         .detach();
     }
 
-    pub(super) fn schedule_client_save(&mut self, cx: &mut Context<Self>) {
-        if self.forward_client_edit(Self::schedule_client_save, cx) {
+    pub(super) fn general_dirty(&self) -> bool {
+        General::from(self.model.client_settings()) != self.saved_general
+    }
+    pub(super) fn publish_general(&mut self, cx: &mut Context<Self>) {
+        self.forward_client_edit(Self::publish_general, cx);
+        cx.notify();
+    }
+    pub(super) fn save_general(&mut self, cx: &mut Context<Self>) {
+        if self.forward_client_edit(Self::save_general, cx) || !self.general_dirty() {
             return;
         }
-        let generation = self.save_queue.next_debounce();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(400))
-                .await;
-            drop(this.update(cx, |page, cx| {
-                if page.save_queue.is_current_debounce(generation) {
-                    page.persist_client_settings(cx);
-                }
-            }));
-        })
-        .detach();
+        if !self.client_settings_writable {
+            self.model.set_error("Client settings are unavailable");
+            cx.notify();
+            return;
+        }
+        self.saving_general = Some(General::from(self.model.client_settings()));
+        self.persist_client_settings(cx);
     }
-
+    pub(super) fn discard_general(&mut self, cx: &mut Context<Self>) {
+        let mut settings = self.model.client_settings().clone();
+        self.saved_general.apply(&mut settings);
+        self.model.set_client_settings(settings);
+        cx.set_reduce_motion(self.saved_general.motion);
+        self.publish_general(cx);
+        cx.emit(SettingsEvent::ClientSettingsChanged);
+    }
     pub(super) fn choose_preset(
         &mut self,
         preset: EditorPreset,
@@ -212,7 +251,7 @@ impl SettingsPage {
     ) {
         self.model.clear_status();
         self.model.set_editor_preset(preset);
-        self.persist_client_settings(cx);
+        self.publish_general(cx);
         if preset == EditorPreset::Custom {
             window.focus(self.focus.handle(SettingsField::CustomTemplate), cx);
         }
@@ -224,6 +263,18 @@ impl SettingsPage {
     }
 
     pub(crate) fn set_ui_scale(&mut self, scale: UiScale, cx: &mut Context<Self>) {
+        if let Some(local) = &self.local {
+            local.update(cx, |page, cx| page.set_ui_scale(scale, cx));
+            return;
+        }
+        self.preview_scale(scale, cx);
+        self.saved_general.scale = scale;
+        if let Some(pending) = &mut self.saving_general {
+            pending.scale = scale;
+        }
+        self.persist_client_settings(cx);
+    }
+    pub(super) fn preview_scale(&mut self, scale: UiScale, cx: &mut Context<Self>) {
         if self.ui_scale() == scale {
             return;
         }
@@ -231,24 +282,93 @@ impl SettingsPage {
         let mut settings = self.model.client_settings().clone();
         settings.ui_scale = scale;
         self.model.set_client_settings(settings);
+        self.publish_general(cx);
+        cx.emit(SettingsEvent::ClientSettingsChanged);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_reduce_motion(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_status();
+        let reduce = !self.model.reduce_motion();
+        self.model.set_reduce_motion(reduce);
+        cx.set_reduce_motion(reduce);
+        self.publish_general(cx);
+        cx.notify();
+    }
+
+    /// The saved Sidebar Usage pins; `None` before the user saves a choice.
+    pub(crate) fn usage_pins(&self) -> Option<Vec<String>> {
+        self.model.client_settings().usage_pins.clone()
+    }
+
+    /// Saves the Usage pins at once without touching Daemon settings drafts.
+    pub(crate) fn set_usage_pins(&mut self, pins: Vec<String>, cx: &mut Context<Self>) {
+        if let Some(local) = self.local.clone() {
+            local.update(cx, |page, cx| page.set_usage_pins(pins, cx));
+            return;
+        }
+        let mut settings = self.model.client_settings().clone();
+        if settings.usage_pins.as_deref() == Some(pins.as_slice()) {
+            return;
+        }
+        settings.usage_pins = Some(pins);
+        self.model.set_client_settings(settings);
+        self.model.clear_status();
         self.persist_client_settings(cx);
         cx.emit(SettingsEvent::ClientSettingsChanged);
         cx.notify();
     }
 
-    pub(super) fn toggle_reduce_motion(&mut self, cx: &mut Context<Self>) {
+    /// Adds a remote Daemon immediately without writing unsaved General drafts or losing `usage_pins`.
+    pub(crate) fn add_remote_daemon(
+        &mut self,
+        entry: crate::model::settings::RemoteDaemon,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if let Some(local) = self.local.clone() {
+            return local.update(cx, |page, cx| page.add_remote_daemon(entry, cx));
+        }
+        let mut settings = self.model.client_settings().clone();
+        if settings
+            .daemons
+            .iter()
+            .any(|existing| existing.destination == entry.destination)
+        {
+            return Err("Daemon is already added");
+        }
+        settings.daemons.push(entry.clone());
+        self.model.set_client_settings(settings);
         self.model.clear_status();
-        let reduce = !self.model.reduce_motion();
-        self.model.set_reduce_motion(reduce);
-        cx.set_reduce_motion(reduce);
         self.persist_client_settings(cx);
+        cx.emit(SettingsEvent::DaemonAdded(entry));
+        cx.emit(SettingsEvent::ClientSettingsChanged);
         cx.notify();
+        Ok(())
     }
 
-    pub(super) fn toggle_show_session_progress_in_sidebar(&mut self, cx: &mut Context<Self>) {
+    /// Removes a remote Daemon immediately without writing unsaved General drafts or losing `usage_pins`.
+    pub(crate) fn remove_remote_daemon(
+        &mut self,
+        destination: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(local) = self.local.clone() {
+            return local.update(cx, |page, cx| page.remove_remote_daemon(destination, cx));
+        }
+        let mut settings = self.model.client_settings().clone();
+        let before = settings.daemons.len();
+        settings
+            .daemons
+            .retain(|existing| existing.destination != destination);
+        if settings.daemons.len() == before {
+            return false;
+        }
+        self.model.set_client_settings(settings);
         self.model.clear_status();
-        let show = !self.model.show_session_progress_in_sidebar();
-        self.set_show_session_progress_in_sidebar(show, cx);
         self.persist_client_settings(cx);
+        cx.emit(SettingsEvent::DaemonRemoved(destination.to_owned()));
+        cx.emit(SettingsEvent::ClientSettingsChanged);
+        cx.notify();
+        true
     }
 }

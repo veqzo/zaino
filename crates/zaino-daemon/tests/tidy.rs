@@ -1436,6 +1436,137 @@ fn normalize_source_path(path: &str) -> String {
     path.replace('\\', "/")
 }
 
+#[test]
+fn selection_guard_rejects_old_search_and_accepts_action_ids() -> anyhow::Result<()> {
+    let old = r"
+pub(super) struct PaletteView {
+    shell: WeakEntity<ZainoShell>,
+    models: Vec<Entity<Arc<Workspaces>>>,
+    observations: Vec<Subscription>,
+    open: bool,
+    query: String,
+    selected: usize,
+    pub(super) focus: FocusHandle,
+    return_focus: Option<FocusHandle>,
+    focus_pending: bool,
+    rise: Tween,
+    scrim: Tween,
+    scroll: ScrollHandle,
+}
+";
+    let new = old.replace("selected: usize", "selection: Selection<PaletteAction>");
+    assert_eq!(selection_fields(old)?, ["PaletteView.selected"]);
+    assert_eq!(selection_fields(&new)?, Vec::<String>::new());
+    Ok(())
+}
+
+fn is_row_number(ty: &syn::Type) -> bool {
+    let syn::Type::Path(path) = ty else {
+        return false;
+    };
+    let Some(segment) = path.path.segments.last() else {
+        return false;
+    };
+    segment.ident == "usize"
+        || segment.ident == "Option"
+            && matches!(
+                &segment.arguments,
+                syn::PathArguments::AngleBracketed(args)
+                    if matches!(args.args.first(), Some(syn::GenericArgument::Type(inner)) if is_row_number(inner))
+            )
+}
+
+#[derive(Default)]
+struct SelectionFields(Vec<String>);
+
+impl<'ast> Visit<'ast> for SelectionFields {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if !is_test_item(&item.attrs) {
+            visit::visit_item_mod(self, item);
+        }
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if !is_test_item(&item.attrs) {
+            visit::visit_item_fn(self, item);
+        }
+    }
+
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        for field in &item.fields {
+            if let Some(name) = &field.ident
+                && name.to_string().contains("selected")
+                && !is_test_item(&field.attrs)
+                && is_row_number(&field.ty)
+            {
+                self.0.push(format!("{}.{name}", item.ident));
+            }
+        }
+    }
+}
+
+fn selection_fields(source: &str) -> syn::Result<Vec<String>> {
+    let mut fields = SelectionFields::default();
+    fields.visit_file(&syn::parse_file(source)?);
+    Ok(fields.0)
+}
+
+fn check_selections(files: &[(String, String)], exceptions: &[&str]) -> anyhow::Result<()> {
+    let mut stale: BTreeSet<_> = exceptions.iter().copied().collect();
+    for (path, source) in files {
+        if is_test_only_path(path) {
+            continue;
+        }
+        for field in selection_fields(source)? {
+            let key = format!("{path}:{field}");
+            anyhow::ensure!(
+                stale.remove(key.as_str()),
+                "{key}: store the row id with Selection"
+            );
+        }
+    }
+    anyhow::ensure!(stale.is_empty(), "stale selection exceptions: {stale:?}");
+    Ok(())
+}
+
+#[test]
+fn ui_selections_use_row_ids() -> anyhow::Result<()> {
+    let root = workspace_root().join("crates/zaino/src/ui");
+    let mut paths = Vec::new();
+    collect_rs_files(&root, &mut paths)?;
+    let mut files = Vec::new();
+    for path in paths {
+        let relative = normalize_source_path(&path.strip_prefix(&root)?.to_string_lossy());
+        files.push((relative, fs::read_to_string(path)?));
+    }
+    check_selections(
+        &files,
+        &[
+            // Both views index the constant HarnessKind::ALL array.
+            "shell/usage.rs:UsageView.pin_selected",
+            "shell/usage.rs:UsageSidebarSnapshot.pin_selected",
+            // Connections owns immutable rows. Rebuilding it maps the previous Daemon by id.
+            "shell/daemons.rs:Connections.selected",
+        ],
+    )
+}
+
+#[test]
+fn selection_guard_checks_optional_indices_and_stale_exceptions() -> anyhow::Result<()> {
+    let files = [(
+        "menu.rs".to_owned(),
+        "struct Menu { pin_selected: Option<usize> }".to_owned(),
+    )];
+    let exceptions = ["menu.rs:Menu.pin_selected"];
+    assert!(check_selections(&files, &[]).is_err());
+    check_selections(&files, &exceptions)?;
+    assert!(check_selections(&[], &exceptions).is_err());
+    Ok(())
+}
+
 fn is_test_only_path(path: &str) -> bool {
     let components = path.split('/').collect::<Vec<_>>();
     components.contains(&"tests")

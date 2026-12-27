@@ -80,6 +80,15 @@ impl TitleBar {
         }
     }
 
+    /// Height that the button strip takes from the panels below it.
+    pub(crate) fn strip_height(self) -> f32 {
+        if self.buttons {
+            layout::TITLE_BAR_HEIGHT - layout::MAIN_PANEL_MARGIN
+        } else {
+            0.0
+        }
+    }
+
     /// A free area that drags the window and maximizes it on a double-click.
     /// Use it only for a leaf element: the platform does not see what lies on top
     /// of it, unless that element occludes it.
@@ -290,6 +299,12 @@ impl TitleBar {
                     cx.stop_propagation();
                 }
                 if click.action {
+                    if close
+                        && let Some(Some(owner)) = window.root::<crate::ui::shell::ZainoShell>()
+                        && crate::ui::shell::ZainoShell::confirm_quit(&owner, cx)
+                    {
+                        return;
+                    }
                     action(window);
                 }
             })

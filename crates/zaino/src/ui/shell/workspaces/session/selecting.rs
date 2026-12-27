@@ -132,6 +132,59 @@ fn edge_scroll(list: &ListState, pointer: Point<Pixels>, rem: Pixels) -> Pixels 
     speed(pointer.y - (view.bottom() - zone)) - speed(view.top() + zone - pointer.y)
 }
 
+/// Listens for mouse selection inside the open permission card.
+pub(super) fn card_listener(session: String, shell: WeakEntity<ZainoShell>) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let down = shell.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                    return;
+                }
+                if !hitbox.is_hovered(window) {
+                    return;
+                }
+                update(&down, cx, |shell, cx| {
+                    let state = &mut shell.workspace_shell.sessions.selecting;
+                    if state.press(&session, event, true) {
+                        cx.notify();
+                    }
+                });
+            });
+            let moved = shell.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                update(&moved, cx, |shell, cx| {
+                    let state = &mut shell.workspace_shell.sessions.selecting;
+                    let Some(drag) = &mut state.drag else {
+                        return;
+                    };
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        state.drag = None;
+                        return;
+                    }
+                    drag.pointer = event.position;
+                    let distance = event.position - drag.origin;
+                    drag.moved |=
+                        distance.x.abs() > DRAG_THRESHOLD || distance.y.abs() > DRAG_THRESHOLD;
+                    if drag.moved {
+                        state.pressed_text = true;
+                        if state.extend() {
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
 /// Listens for the mouse while the timeline is drawn. Paint it after the list.
 pub(super) fn listener(
     session: String,
@@ -277,7 +330,7 @@ impl ZainoShell {
                 .rows
                 .iter()
                 .filter(|row| selection.covers_row(row.id))
-                .map(|row| (row.id, row.content.parts())),
+                .map(|row| (row.id, row.content.parts(&timeline.opened_work))),
         );
         cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(text));
         true

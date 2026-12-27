@@ -908,9 +908,8 @@ fn session_settings(
     ))
 }
 
-use crate::NativeTargetKind;
-use crate::harness::Adapter;
 use crate::import::{PathClassification, canonical_or_raw, single_md_filename, skill_rel_parts};
+use crate::{NativeTargetKind, harness::Adapter};
 const ROOT_INSTRUCTION_NAME: &str = "AGENTS.md";
 const ROOT_STORE_NAME: &str = "agents.md";
 
@@ -998,6 +997,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     usage_source: |_| crate::UsageSource::Command(usage::READER),
     usage_program: Some(usage::READER.program),
     default_login_mode: crate::LoginMode::Private,
+    asking_mode: Some("default"),
     secret_env_vars: &[],
     account_reader: None,
     acp_input_limit: None,

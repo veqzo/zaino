@@ -9,7 +9,7 @@ use super::orchestration::{
 use super::permissions::{
     PendingPermission, PendingPermissions, parse_permission_request, request_permission,
 };
-use super::selections::update_selection;
+use super::selections::{apply_advertisement, update_selection};
 use super::store::SessionDiskStore;
 use super::wire::{
     encoded_len, truncate_event_for_wire, truncate_selection_for_wire,
@@ -280,6 +280,70 @@ async fn unknown_persisted_harness_keeps_its_name_without_an_adapter() {
     assert_eq!(restored.dto.harness, "unknown-agent");
     assert_eq!(restored.dto.state, SessionStateKind::Idle);
     assert_eq!(restored.harness, None);
+}
+
+#[test]
+fn mode_labels_name_the_asking_mode_ask_first_for_each_harness() {
+    let cases = [
+        (
+            zaino_harness::Harness::ALL[0],
+            "default",
+            "Harness default",
+            "Ask first",
+        ),
+        (
+            zaino_harness::Harness::ALL[1],
+            "default",
+            "Harness default",
+            "Ask first",
+        ),
+        (
+            zaino_harness::Harness::ALL[2],
+            "read-only",
+            "Harness default",
+            "Ask first",
+        ),
+        (zaino_harness::Harness::ALL[3], "build", "Build", "Build"),
+    ];
+    for (harness, asking, harness_name, expected_label) in cases {
+        let (mut record, notifications, _tmp) = test_session_record();
+        record.harness = Some(harness);
+        let advertised = serde_json::json!({
+            "modes": {
+                "currentModeId": asking,
+                "availableModes": [
+                    {"id": "plan", "name": "Plan"},
+                    {"id": asking, "name": harness_name}
+                ]
+            }
+        });
+        assert!(apply_advertisement(&mut record, &advertised));
+        let mode = record.dto.mode.as_ref().expect("mode");
+        assert_eq!(mode.current_id, asking);
+        assert_eq!(mode.current_name.as_deref(), Some(expected_label));
+        assert_eq!(
+            mode.available
+                .iter()
+                .find(|option| option.id == asking)
+                .map(|option| option.name.as_str()),
+            Some(expected_label)
+        );
+        assert_eq!(
+            mode.available
+                .iter()
+                .find(|option| option.id == "plan")
+                .map(|option| option.name.as_str()),
+            Some("Plan")
+        );
+
+        update_selection(&mut record, &notifications, SelectionKind::Mode, "plan");
+        let mode = record.dto.mode.as_ref().expect("mode");
+        assert_eq!(mode.current_name.as_deref(), Some("Plan"));
+        update_selection(&mut record, &notifications, SelectionKind::Mode, asking);
+        let mode = record.dto.mode.as_ref().expect("mode");
+        assert_eq!(mode.current_id, asking);
+        assert_eq!(mode.current_name.as_deref(), Some(expected_label));
+    }
 }
 
 fn test_session_record() -> (SessionRecord, Notifier, tempfile::TempDir) {

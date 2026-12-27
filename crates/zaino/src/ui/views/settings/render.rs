@@ -1,8 +1,13 @@
 use super::*;
+use crate::ui::KeyboardControl as _;
 use crate::ui::components::{Button, button, chip};
 use crate::{theme::unit, ui::components::card};
 
 mod approvals;
+mod daemons;
+mod general;
+mod review;
+mod workspaces;
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
@@ -11,25 +16,50 @@ impl Render for SettingsPage {
         }
         self.schedule_approval_refresh(window, cx);
         crate::ui::count_render!(crate::ui::redraw_budget::View::Settings);
-        let cards = div()
-            .debug_selector(|| "settings-content".into())
-            .w_full()
+        let cards = self.section_cards(window, cx);
+        let compact = self.compact;
+        let sections = div()
             .flex()
-            .flex_col()
-            .gap(unit(12.0))
-            .child(self.render_daemon_card(window, cx))
-            .children(self.render_worktree_cards(window, cx))
-            .child(self.render_machine_card(window, cx))
-            .child(self.render_sync_card(window, cx))
-            .child(self.render_directories_card(window, cx))
-            .child(self.render_editor_card(window, cx))
-            .child(self.render_appearance_card(window, cx))
-            .child(self.render_motion_card(window, cx))
-            .child(self.render_workspaces_card(window, cx))
-            .children(self.render_script_card(window, cx))
-            .child(self.render_rtk_card(window, cx))
-            .child(self.render_scripts(window, cx))
-            .child(self.render_session_progress_card(window, cx));
+            .when(!compact, |list| list.flex_col().w(unit(150.)))
+            .flex_none()
+            .children(
+                [
+                    ("General", Section::General),
+                    ("Daemons", Section::Daemons),
+                    ("Workspaces", Section::Workspaces),
+                    ("Approvals", Section::Approvals),
+                ]
+                .into_iter()
+                .map(|(name, section)| {
+                    let selected = self.section == section
+                        || section == Section::Daemons
+                            && matches!(self.section, Section::Daemon(_));
+                    div()
+                        .id(name)
+                        .keyboard_control()
+                        .when(section == Section::Daemons, |row| {
+                            row.track_focus(&self.focus.daemons)
+                        })
+                        .role(gpui::Role::Tab)
+                        .aria_label(name)
+                        .aria_selected(selected)
+                        .debug_selector(move || name.into())
+                        .flex()
+                        .items_center()
+                        .h(unit(34.))
+                        .px(unit(10.))
+                        .rounded(unit(9.))
+                        .cursor_pointer()
+                        .text_size(unit(14.))
+                        .text_color(colors::TEXT.to_hsla())
+                        .when(selected, |row| row.bg(colors::BG_SELECTED.to_hsla()))
+                        .on_click(cx.listener(move |page, _, _, cx| {
+                            page.section = section;
+                            cx.notify();
+                        }))
+                        .child(name)
+                }),
+            );
         let content = crate::ui::scrollbar::scrolled(
             "settings-scroll",
             div()
@@ -43,14 +73,26 @@ impl Render for SettingsPage {
         )
         .in_right_gutter();
 
+        let dirty = self.dirty(cx);
+        if !dirty && self.save_bar_top.replace(None).is_some() {
+            let page = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                drop(page.update(cx, |_, cx| cx.emit(super::SettingsEvent::SaveBarChanged)));
+            });
+        }
+        let save_bar_shows_local_error =
+            dirty && self.model.daemon_fields_dirty() && self.model.error().is_some();
         let mut page = div()
             .w_full()
-            .max_w(unit(600.))
+            .max_w(unit(810.))
             .h_full()
             .flex()
             .flex_col()
             .gap(unit(10.0))
-            .on_key_down(cx.listener(Self::handle_key_down))
+            .when(!dirty, |page| page.pb(unit(self.pill_clearance)))
+            .when(!matches!(self.section, Section::Daemon(_)), |page| {
+                page.on_key_down(cx.listener(Self::handle_key_down))
+            })
             .child(
                 div()
                     .text_size(unit(22.0))
@@ -58,10 +100,37 @@ impl Render for SettingsPage {
                     .text_color(colors::TEXT.to_hsla())
                     .child("Settings"),
             )
-            .child(self.render_save_bar(window, cx))
-            .child(content);
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(unit(0.))
+                    .when(dirty, |body| body.mb(unit(self.pill_clearance)))
+                    .when(!compact, |body| body.gap(unit(36.)))
+                    .when(compact, |body| body.flex_col().gap(unit(10.)))
+                    .child(sections)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(unit(0.))
+                            .min_w(unit(0.))
+                            .child(content),
+                    ),
+            )
+            .when(dirty, |page| page.child(self.render_save_bar(window, cx)));
 
-        if let Some(error) = self.model.error() {
+        if let Some(notice) = self.model.notice() {
+            let selector = format!("settings-notice-{notice}");
+            page = page.child(
+                div()
+                    .debug_selector(move || selector.clone())
+                    .text_color(colors::SUCCESS.to_hsla())
+                    .child(notice.to_owned()),
+            );
+        }
+        if !save_bar_shows_local_error && let Some(error) = self.model.error() {
             let selector = format!("settings-error-{error}");
             page = page.child(
                 div()
@@ -74,912 +143,148 @@ impl Render for SettingsPage {
 
         div()
             .debug_selector(|| "settings-panel".into())
+            .relative()
             .size_full()
             .p(unit(24.))
             .flex()
             .justify_center()
             .child(page)
+            .when(!self.shell_hosts_dialogs, |div| {
+                div.children(self.render_add_daemon_dialog(window, cx))
+                    .children(self.render_remove_daemon_dialog(window, cx))
+            })
     }
 }
 
 impl SettingsPage {
-    fn render_save_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let mut bar = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(unit(8.0))
-            .text_size(unit(12.0))
-            .text_color(colors::TEXT_3.to_hsla());
-        if let Some(notice) = self.model.notice() {
-            let selector = format!("settings-notice-{notice}");
-            bar = bar.child(
-                div()
-                    .debug_selector(move || selector.clone())
-                    .flex_1()
-                    .min_w(unit(0.0))
-                    .truncate()
-                    .text_color(colors::SUCCESS.to_hsla())
-                    .child(notice.to_owned()),
-            );
-        } else {
-            bar = bar.child(
-                div()
-                    .flex_1()
-                    .min_w(unit(0.0))
-                    .truncate()
-                    .child("Daemon settings stay on this Machine."),
-            );
+    /// Reserves space for the Session island at the end of the page, or above the save bar.
+    pub(crate) fn set_pill_clearance(&mut self, clearance: f32, cx: &mut Context<Self>) {
+        self.pill_clearance = clearance;
+        cx.notify();
+    }
+
+    fn target_title(&self, title: &str, cx: &Context<Self>) -> String {
+        if self.peers.len() > 1
+            && let Some(group) = &self.connections
+        {
+            let group = group.read(cx);
+            return format!("{title} · {}", group.name(group.selected()));
         }
-        bar.child(
-            button(
-                "settings-save",
-                Button::Primary,
-                self.model.daemon_fields_dirty(),
-                window,
-                cx,
-            )
-            .debug_selector(|| "settings-save".into())
-            .on_click(cx.listener(|this, _, _, cx| this.save_daemon(cx)))
-            .child("Save changes"),
-        )
+        title.to_owned()
     }
-
-    fn render_daemon_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let (dot, text) = match self.model.daemon_status() {
-            Some(status) => (
-                colors::SUCCESS.to_hsla(),
-                format!(
-                    "Connected · v{} · {}",
-                    status.version,
-                    status.machine.as_deref().unwrap_or("unconfigured")
-                ),
-            ),
-            None => (
-                colors::IDLE.to_hsla(),
-                "Daemon status unavailable".to_owned(),
-            ),
-        };
-        card("Daemon").children(self.connections.clone()).child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(unit(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(unit(0.0))
-                        .flex()
-                        .items_center()
-                        .gap(unit(8.0))
-                        .child(div().flex_none().size(unit(6.0)).rounded_full().bg(dot))
-                        .child(
-                            div()
-                                .min_w(unit(0.0))
-                                .truncate()
-                                .text_size(unit(13.0))
-                                .text_color(colors::TEXT_2.to_hsla())
-                                .child(text),
-                        ),
-                )
-                .child(
-                    button("settings-restart", Button::Bordered, true, window, cx)
-                        .debug_selector(|| "settings-restart".into())
-                        .on_click(cx.listener(|this, _, _, cx| this.restart_daemon(cx)))
-                        .child("Restart"),
-                ),
-        )
-    }
-
-    fn render_worktree_cards(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
-        self.model
-            .workspaces()
-            .iter()
-            .filter(|workspace| workspace.managed_worktree)
-            .map(|workspace| {
-                let id = workspace.id.clone();
-                let selector = format!("settings-worktree-{id}");
-                let button_selector = format!("settings-archive-{id}");
-                let progress_selector = format!("settings-archive-progress-{id}");
-                let feedback_selector = format!("settings-archive-feedback-{id}");
-                let click_id = id.clone();
-                let busy = self.archive_busy;
-                let feedback = self.archive_feedback(&id).map(str::to_owned);
-                let archiving = busy
-                    && self
-                        .archive
-                        .as_ref()
-                        .is_some_and(|flow| flow.workspace_id == id);
-                let mut card = div()
-                    .debug_selector(move || selector.clone())
-                    .w_full()
-                    .p(unit(14.0))
-                    .rounded(unit(16.0))
-                    .border_1()
-                    .border_color(colors::DANGER_BORDER.to_hsla())
-                    .bg(colors::DANGER_BG.to_hsla())
-                    .flex()
-                    .flex_col()
-                    .gap(unit(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(unit(12.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(unit(0.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(unit(2.0))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(unit(13.0))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(colors::TEXT.to_hsla())
-                                            .child(escape_terminal_text(&workspace.name)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(unit(12.0))
-                                            .text_color(colors::TEXT_3.to_hsla())
-                                            .child("Delete this worktree and its sessions"),
-                                    ),
-                            )
-                            .child(
-                                button(
-                                    gpui::SharedString::from(format!("settings-archive-{id}")),
-                                    Button::Bordered,
-                                    !busy,
-                                    window,
-                                    cx,
-                                )
-                                .debug_selector(move || button_selector.clone())
-                                .border_color(colors::DANGER_BORDER.to_hsla())
-                                .text_color(colors::DANGER.to_hsla())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.request_archive(&click_id, cx);
-                                }))
-                                .child("Delete…"),
-                            ),
-                    );
-                if archiving {
-                    card = card.child(
-                        div()
-                            .debug_selector(move || progress_selector.clone())
-                            .text_size(unit(11.0))
-                            .text_color(colors::TEXT_3.to_hsla())
-                            .child("Archiving…"),
-                    );
-                }
-                if let Some(feedback) = feedback {
-                    card = card.child(
-                        div()
-                            .debug_selector(move || feedback_selector.clone())
-                            .text_size(unit(11.0))
-                            .line_height(unit(16.0))
-                            .text_color(colors::DANGER.to_hsla())
-                            .child(feedback),
-                    );
-                }
-                card
-            })
-            .collect()
-    }
-
-    fn render_script_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
-        self.script_runs
-            .iter()
-            .map(|run| self.render_script_run(run, window, cx))
-            .collect()
-    }
-
-    fn render_script_run(
-        &self,
-        run: &ScriptRunView,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let workspace_name = self
-            .model
-            .workspaces()
-            .iter()
-            .find(|workspace| workspace.id == run.workspace_id)
-            .map_or_else(
-                || run.workspace_id.clone(),
-                |workspace| workspace.name.clone(),
-            );
-        let workspace_name = escape_terminal_text(&workspace_name);
-        let operation = run.operation_id.clone();
-        let cancel_operation = run.operation_id.clone();
-        let script_label = match run.script {
-            zaino_protocol::WorkspaceScript::Setup => "Setup",
-            zaino_protocol::WorkspaceScript::Check => "Check",
-        };
-        let status = match &run.finished {
-            Some(finished) => match (
-                &finished.exit_code,
-                finished.error.as_deref().map(escape_terminal_text),
-            ) {
-                (Some(code), None) => format!("Exit code {code}"),
-                (Some(code), Some(error)) => format!("Exit code {code} · {error}"),
-                (None, Some(error)) => format!("Stopped: {error}"),
-                (None, None) => "Finished".to_owned(),
-            },
-            None if run.cancel_requested => "Cancelling…".to_owned(),
-            None => "Running…".to_owned(),
-        };
-        let output_selector = "settings-script-output";
-        let status_selector = "settings-script-status";
-        let (head, tail) = if run.output.is_empty() {
-            (String::new(), "(no output yet)".to_owned())
-        } else {
-            visible_script_output(&run.output)
-        };
-        let run_selector = format!("settings-script-run-{operation}");
-        let cancel_selector = format!("settings-script-cancel-{operation}");
-        let end_selector = format!("settings-script-output-end-{operation}");
-        let scroll_name = gpui::SharedString::from(format!("settings-script-output-{operation}"));
-        let output_box = div()
-            .id(scroll_name.clone())
-            .debug_selector(move || output_selector.into())
+    fn section_cards(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let cards = div()
+            .debug_selector(|| "settings-content".into())
             .w_full()
-            .max_h(unit(200.0))
-            .overflow_y_scroll()
-            .track_scroll(&run.scroll)
-            .rounded(unit(8.0))
-            .bg(colors::BG_WINDOW.to_hsla())
-            .p(unit(10.0))
-            .font_family(layout::FONT_MONO)
-            .text_size(unit(11.0))
-            .line_height(unit(16.0))
-            .text_color(colors::TEXT_2.to_hsla())
-            .when(!head.is_empty(), |output| output.child(head))
-            .child(div().debug_selector(move || end_selector).child(tail));
-        let finished = run.finished.is_some();
-        let cancel_enabled = !finished && !run.cancel_requested;
-        let body = div().debug_selector(move || run_selector).child(
-            div()
-                .debug_selector(|| "settings-script-card".into())
-                .flex()
-                .flex_col()
-                .gap(unit(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(unit(10.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(unit(0.0))
-                                .text_size(unit(12.0))
-                                .text_color(colors::TEXT_2.to_hsla())
-                                .child(format!("{script_label} · {workspace_name}")),
-                        )
-                        .child(
-                            div()
-                                .debug_selector(move || status_selector.into())
-                                .text_size(unit(11.0))
-                                .text_color(colors::TEXT_3.to_hsla())
-                                .child(status.clone()),
-                        )
-                        .child(
-                            div().debug_selector(move || cancel_selector).child(
-                                button(
-                                    gpui::SharedString::from(format!(
-                                        "settings-script-cancel-{operation}"
-                                    )),
-                                    Button::Bordered,
-                                    cancel_enabled,
-                                    window,
-                                    cx,
-                                )
-                                .debug_selector(|| "settings-script-cancel".into())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.cancel_script(&cancel_operation, cx);
-                                }))
-                                .child(if run.cancel_requested {
-                                    "Cancelling…"
-                                } else {
-                                    "Cancel"
-                                }),
-                            ),
-                        ),
-                )
-                .child(crate::ui::scrollbar::scrollbars_for(
-                    scroll_name,
-                    crate::ui::scrollbar::ScrollSource::Handle(run.scroll.clone()),
-                    output_box,
-                )),
-        );
-        let mut card = card("Workspace script").child(body);
-        if let Some(error) = &run.cancel_error {
-            card = card.child(
-                div()
-                    .text_size(unit(11.0))
-                    .text_color(colors::DANGER.to_hsla())
-                    .child(format!("Cancel failed: {}", escape_terminal_text(error))),
-            );
-        }
-        card
-    }
-
-    fn render_workspaces_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let mut view = card("Workspaces").child(
-            div()
-                .flex()
-                .w_full()
-                .min_w(unit(0.0))
-                .items_center()
-                .gap(unit(8.0))
-                .child(text_field(
-                    "settings-new-workspace",
-                    self.model.workspace_path(),
-                    "Add a git repository…",
-                    SettingsField::WorkspacePath,
-                    &self.focus,
-                    cx,
-                ))
-                .child(
-                    button("settings-add-workspace", Button::Bordered, true, window, cx)
-                        .debug_selector(|| "settings-add-workspace".into())
-                        .on_click(cx.listener(|this, _, _, cx| this.add_workspace(cx)))
-                        .child("Add workspace"),
-                ),
-        );
-        if let Some(pending) = &self.workspace_confirm {
-            let lines = super::workspace_confirm_display_lines(pending);
-            let mut details = div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(unit(2.0))
-                .font_family(layout::FONT_MONO)
-                .text_size(unit(11.0))
-                .text_color(colors::TEXT_2.to_hsla());
-            if let Some(matched) = lines.matches_workspace {
-                details = details.child(
-                    div()
-                        .debug_selector(|| "workspace-confirm-match".into())
-                        .w_full()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(colors::TEXT.to_hsla())
-                        .child(matched),
-                );
-            }
-            details = details
-                .child(
-                    div()
-                        .debug_selector(|| "workspace-confirm-path".into())
-                        .w_full()
-                        .min_w_0()
-                        .truncate()
-                        .child(lines.path),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "workspace-confirm-common-dir".into())
-                        .w_full()
-                        .min_w_0()
-                        .truncate()
-                        .child(lines.common_dir),
-                );
-            view = view.child(
-                div()
-                    .id("workspace-confirm-card")
-                    .debug_selector(|| "workspace-confirm-card".into())
-                    .w_full()
-                    .min_w_0()
-                    .p(unit(12.0))
-                    .rounded(unit(11.0))
-                    .border_1()
-                    .border_color(colors::NOTICE_BORDER.to_hsla())
-                    .bg(colors::NOTICE_BG.to_hsla())
-                    .flex()
-                    .flex_col()
-                    .gap(unit(8.0))
-                    .child(
-                        div()
-                            .text_size(unit(12.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(colors::TEXT.to_hsla())
-                            .child("Confirm repository"),
-                    )
-                    .child(
-                        div()
-                            .text_size(unit(11.0))
-                            .text_color(colors::TEXT_3.to_hsla())
-                            .child("This checkout belongs to another repository. Add it only if you chose this path."),
-                    )
-                    .child(details)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(unit(8.0))
-                            .child(
-                                button("workspace-confirm-add", Button::Primary, true, window, cx)
-                                    .debug_selector(|| "workspace-confirm-add".into())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_workspace_add(cx);
-                                    }))
-                                    .child("Add"),
-                            )
-                            .child(
-                                button("workspace-confirm-cancel", Button::Quiet, true, window, cx)
-                                    .debug_selector(|| "workspace-confirm-cancel".into())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_workspace_confirm(cx);
-                                    }))
-                                    .child("Cancel"),
-                            ),
-                    ),
-            );
-        }
-        view
-    }
-
-    fn render_scripts(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let mut button = |label: &'static str, id: Option<String>| {
-            // A replacement in the same row must not inherit a press in progress.
-            let key =
-                gpui::SharedString::from(format!("approval-{}", id.as_deref().unwrap_or("review")));
-            button(key, Button::Bordered, true, window, cx)
-                .on_click(cx.listener(move |page, _, _, cx| page.review_scripts(id.clone(), cx)))
-                .child(label)
-        };
-        let mut view = card("Machine approvals")
-            .text_size(unit(13.))
-            .text_color(colors::TEXT_2.to_hsla())
-            .child(button("Review pending approvals", None));
-        if let Some(scripts) = &self.scripts {
-            if scripts.is_empty() {
-                return view.child("No pending approvals.");
-            }
-            view = view.child(
-                "Approve only trusted checkouts. Commands can run other files in the checkout.",
-            );
-            for (index, script) in scripts.iter().enumerate() {
-                use zaino_protocol::ApprovalKind;
-                let kind = match script.kind {
-                    ApprovalKind::Hook => "Hook",
-                    ApprovalKind::McpServer => "MCP server",
-                    ApprovalKind::GuardedSetting => "Guarded setting",
-                    ApprovalKind::WorkspaceScript => "Workspace script",
-                    ApprovalKind::Unknown if script.harness == "workspace" => "Workspace script",
-                    ApprovalKind::Unknown => "Unknown kind",
-                };
-                let harness = zaino_protocol::escape_terminal_text(&script.harness);
-                let escaped_path = zaino_protocol::escape_terminal_text(&script.store_path);
-                let selector_path = escaped_path.clone();
-                let escaped_command = zaino_protocol::escape_terminal_text(&script.new);
-                let selector_command = escaped_command.clone();
-                view = view
-                    .child(
-                        div()
-                            .debug_selector(move || format!("approval-kind-{index}-{kind}"))
-                            .child(format!("{kind} · {harness}")),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(move || format!("settings-script-path-{selector_path}"))
-                            .child(escaped_path),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(move || {
-                                format!("settings-script-command-{selector_command}")
-                            })
-                            .child(escaped_command),
-                    );
-                if script.harness == "workspace"
-                    && let Some(warning) =
-                        script_checkout_path_warning(&approval_command(&script.new))
-                {
-                    view = view.child(
-                        div()
-                            .debug_selector(move || format!("settings-script-path-warning-{index}"))
-                            .text_size(unit(12.))
-                            .text_color(colors::WARNING.to_hsla())
-                            .child(warning),
-                    );
-                }
-                if script.has_complete_preview() {
-                    view = view.child(
-                        button("Approve", Some(script.id.clone()))
-                            .debug_selector(move || format!("settings-script-approve-{index}")),
-                    );
+            .flex()
+            .flex_col()
+            .gap(unit(12.0));
+        match self.section {
+            Section::General => cards
+                .child(self.render_appearance_card(window, cx))
+                .child(self.render_motion_card(window, cx))
+                .child(self.render_editor_card(window, cx)),
+            Section::Workspaces => cards
+                .child(self.render_session_progress_card(window, cx))
+                .child(self.render_workspaces_card(window, cx))
+                .children(self.render_worktree_cards(window, cx))
+                .children(self.render_script_card(window, cx)),
+            Section::Approvals => cards.child(self.render_scripts(window, cx)),
+            Section::Daemons => cards.child(self.render_daemons_section(window, cx)),
+            Section::Daemon(index) => {
+                let target = self.page_at(index, cx);
+                let detail = if target == cx.entity() {
+                    self.detail(index, window, cx)
                 } else {
-                    view = view.child(
-                        div()
-                            .debug_selector(move || format!("settings-script-incomplete-{index}"))
-                            .text_color(colors::WARNING.to_hsla())
-                            .child(
-                                "The command is redacted or incomplete. Approval is unavailable.",
-                            ),
-                    );
+                    target.update(cx, |page, cx| page.detail(index, window, cx))
+                };
+                cards
+                    .child(
+                        div().flex().child(
+                            button("settings-back", Button::Quiet, true, window, cx)
+                                .role(gpui::Role::Button)
+                                .aria_label("Back to Daemons")
+                                .debug_selector(|| "settings-back".into())
+                                .px(unit(0.))
+                                .on_click(cx.listener(|page, _, window, cx| {
+                                    page.section = Section::Daemons;
+                                    window.focus(&page.focus.daemons, cx);
+                                    cx.notify();
+                                }))
+                                .child("‹ Daemons"),
+                        ),
+                    )
+                    .child(detail)
+            }
+        }
+    }
+
+    fn render_save_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let enabled = !self.saving(cx);
+        let bar_top = self.save_bar_top.clone();
+        let bar_page = cx.entity().downgrade();
+        let measure = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, (), _window, cx| {
+                let top = bounds.top();
+                if bar_top.get() != Some(top) {
+                    bar_top.set(Some(top));
+                    let page = bar_page.clone();
+                    cx.defer(move |cx| {
+                        drop(page.update(cx, |_, cx| {
+                            cx.emit(super::SettingsEvent::SaveBarChanged);
+                        }));
+                    });
                 }
-            }
-        }
-        view
-    }
-
-    fn render_rtk_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let mut button = |label: &'static str, cx: &mut Context<Self>| {
-            button(label, Button::Bordered, true, window, cx).child(label)
-        };
-        let mut row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(unit(8.))
-            .text_size(unit(13.))
-            .text_color(colors::TEXT_2.to_hsla());
-        let refresh = button("Refresh RTK", cx)
-            .on_click(cx.listener(|page, _, _, cx| page.run_rtk(RtkAction::Status, cx)));
-        row = match &self.rtk {
-            RtkView::Pending(text) => row.child(*text),
-            RtkView::Failed(reason) => row
-                .child(
-                    div()
-                        .text_color(colors::DANGER.to_hsla())
-                        .child(reason.clone()),
-                )
-                .child(refresh),
-            RtkView::Confirm => {
-                row.child("Run the RTK installer on this Daemon?")
-                    .child(
-                        button("Confirm install", cx).on_click(cx.listener(|page, _, _, cx| {
-                            page.confirm_rtk_install(cx);
-                        })),
-                    )
-                    .child(button("Cancel install", cx).on_click(
-                        cx.listener(|page, _, _, cx| page.run_rtk(RtkAction::Status, cx)),
-                    ))
-            }
-            RtkView::Ready(status) if status.other_tool => row
-                .child("Other tool named rtk on the Daemon PATH")
-                .child(refresh),
-            RtkView::Ready(status) => match &status.version {
-                None => row
-                    .child("Missing")
-                    .child(
-                        button("Install RTK", cx).on_click(cx.listener(|page, _, _, cx| {
-                            page.request_rtk_install(cx);
-                        })),
-                    )
-                    .child(refresh),
-                Some(version) => row
-                    .child(version.clone())
-                    .when_else(
-                        status.wired,
-                        |row| row.child("Store hooks added. Check Machine approvals before use."),
-                        |row| {
-                            row.child(button("Wire RTK", cx).on_click(
-                                cx.listener(|page, _, _, cx| page.run_rtk(RtkAction::Wire, cx)),
-                            ))
-                        },
-                    )
-                    .child(refresh),
             },
-        };
-        card("Rust Token Killer").child(row)
-    }
-
-    fn render_machine_card(&self, _: &mut Window, cx: &mut Context<Self>) -> Div {
-        card("Machine").child(self.edit_row(
-            "settings-machine",
-            "Machine name",
-            self.model.machine(),
-            "workstation",
-            SettingsField::Machine,
-            cx,
-        ))
-    }
-
-    fn render_sync_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let branch = self.model.branch().unwrap_or("unconfigured");
-        let store = self
-            .model
-            .store_path()
-            .map_or_else(|| "~/.zaino".to_owned(), str::to_owned);
-        card("Sync")
-            .child(self.edit_row(
-                "settings-remote",
-                "Remote",
-                self.model.remote(),
-                "git@example.com:zaino.git",
-                SettingsField::Remote,
-                cx,
-            ))
-            .child(read_only_row("Branch", branch))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(unit(12.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(unit(0.0))
-                            .child(read_only_row("Store path", &store)),
-                    )
-                    .child(
-                        button(
-                            "settings-open-store",
-                            Button::Bordered,
-                            self.store_editor_disabled().is_none(),
-                            window,
-                            cx,
-                        )
-                        .map(|button| match self.store_editor_disabled() {
-                            Some(reason) => {
-                                button.tooltip(crate::ui::sync_row::sync_tooltip(reason.into()))
-                            }
-                            None => button.on_click(cx.listener(|this, _, _, cx| {
-                                this.open_store_in_editor(cx);
-                                cx.notify();
-                            })),
-                        })
-                        .child("Open in editor"),
-                    ),
-            )
-    }
-
-    fn render_directories_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let mut card = card("Directories");
-        for (index, root) in self.model.search_roots().iter().enumerate() {
-            let root = root.clone();
-            card = card.child(
-                div()
-                    .flex()
-                    .w_full()
-                    .min_w(unit(0.0))
-                    .items_center()
-                    .justify_between()
-                    .gap(unit(8.0))
-                    .child(
-                        div()
-                            .debug_selector(move || format!("settings-root-path-{index}"))
-                            .flex_1()
-                            .min_w(unit(0.0))
-                            .truncate()
-                            .font_family(layout::FONT_MONO)
-                            .text_size(unit(11.0))
-                            .text_color(colors::TEXT_2.to_hsla())
-                            .child(root),
-                    )
-                    .child(
-                        button(
-                            gpui::ElementId::named_usize("settings-remove-root", index),
-                            Button::Quiet,
-                            true,
-                            window,
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.remove_root(index, cx);
-                        }))
-                        .child("×"),
-                    ),
-            );
-        }
-        card.child(
-            div()
-                .flex()
-                .w_full()
-                .min_w(unit(0.0))
-                .items_center()
-                .gap(unit(8.0))
-                .child(text_field(
-                    "settings-new-root",
-                    self.model.new_root(),
-                    "Add a search root…",
-                    SettingsField::SearchRoot,
-                    &self.focus,
-                    cx,
-                ))
-                .child(
-                    button("settings-add-root", Button::Bordered, true, window, cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.add_root(cx)))
-                        .child("Add root"),
-                ),
         )
-    }
-
-    fn render_editor_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let mut card = card("Editor").child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(unit(6.0))
-                .children(
-                    EditorPreset::ALL
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, preset)| {
-                            let active = self.model.editor_preset() == preset;
-                            chip(
-                                gpui::ElementId::named_usize("editor-preset", index),
-                                active,
-                                window,
-                                cx,
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.choose_preset(preset, window, cx);
-                            }))
-                            .child(preset.label())
-                        }),
-                ),
-        );
-        if self.model.editor_preset() == EditorPreset::Custom {
-            card = card
-                .child(self.edit_row(
-                    "settings-custom-template",
-                    "Local template",
-                    self.model.custom_template(),
-                    "{path}:{line}",
-                    SettingsField::CustomTemplate,
-                    cx,
-                ))
-                .child(self.edit_row(
-                    "settings-remote-template",
-                    "Remote template",
-                    &self.model.client_settings().custom_remote_template,
-                    "editor {host} {path}:{line}",
-                    SettingsField::RemoteTemplate,
-                    cx,
-                ));
-        }
-        card
-    }
-
-    fn render_appearance_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        card("Appearance").child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(unit(8.))
-                .child(
-                    div()
-                        .text_size(unit(13.))
-                        .text_color(colors::TEXT_2.to_hsla())
-                        .child("UI scale"),
-                )
-                .children(
-                    [
-                        UiScale::Normal,
-                        UiScale::Medium,
-                        UiScale::Large,
-                        UiScale::Largest,
-                    ]
-                    .into_iter()
-                    .map(|scale| {
-                        let percent = scale as u8;
-                        chip(
-                            gpui::ElementId::named_usize("ui-scale", usize::from(percent)),
-                            self.ui_scale() == scale,
-                            window,
-                            cx,
-                        )
-                        .debug_selector(move || format!("ui-scale-{percent}"))
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_ui_scale(scale, cx)))
-                        .child(format!("{percent}%"))
-                    }),
-                ),
-        )
-    }
-
-    fn render_motion_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let on = self.model.reduce_motion();
-        card("Motion").child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(unit(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(unit(0.0))
-                        .text_size(unit(13.0))
-                        .text_color(colors::TEXT_2.to_hsla())
-                        .child("Reduce motion"),
-                )
-                .child(
-                    crate::ui::components::switch("settings-reduce-motion".into(), on, window, cx)
-                        .flex_none()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_reduce_motion(cx);
-                        })),
-                ),
-        )
-    }
-
-    fn render_session_progress_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let mut card = card("Session Progress");
-        let pages = self.connections.as_ref().map_or_else(
-            || {
-                self.client
-                    .as_ref()
-                    .map(|_| ("Local".to_owned(), cx.entity()))
-                    .into_iter()
-                    .collect()
-            },
-            |group| group.read(cx).connected_settings(cx),
-        );
-        for (index, (name, page)) in pages.into_iter().enumerate() {
-            let on = if page == cx.entity() {
-                self.show_github_tickets()
-            } else {
-                page.read(cx).show_github_tickets()
-            };
-            card = card.child(Self::progress_switch(
-                window,
-                format!("settings-github-tickets-{index}"),
-                format!("Show GitHub Tickets · {name}"),
-                on,
-                Some(page),
-                cx,
-            ));
-        }
-        card.child(Self::progress_switch(
-            window,
-            "settings-session-progress-sidebar".into(),
-            "Show Session Progress in the sidebar".into(),
-            self.model.show_session_progress_in_sidebar(),
-            None,
-            cx,
-        ))
-    }
-
-    fn progress_switch(
-        window: &mut Window,
-        id: String,
-        label: String,
-        on: bool,
-        target: Option<gpui::Entity<Self>>,
-        cx: &mut Context<Self>,
-    ) -> Div {
+        .absolute()
+        .inset_0()
+        .size_full();
         div()
+            .debug_selector(|| "settings-save-bar".into())
+            .relative()
             .flex()
             .items_center()
-            .justify_between()
-            .gap(unit(8.0))
+            .gap(unit(10.))
+            .p(unit(10.))
+            .rounded(unit(12.))
+            .bg(colors::BG_SELECTED.to_hsla())
+            .text_size(unit(13.))
+            .text_color(colors::TEXT.to_hsla())
+            .child(measure)
             .child(
-                div()
-                    .flex_1()
-                    .min_w(unit(0.0))
-                    .truncate()
-                    .text_size(unit(13.0))
-                    .text_color(colors::TEXT_2.to_hsla())
-                    .child(label),
+                div().flex_1().child("Unsaved changes").children(
+                    self.each_page(cx, |_, name, page| {
+                        if !page.model.daemon_fields_dirty() {
+                            return None;
+                        }
+                        let error = page.model.error()?;
+                        let selector = format!("settings-failed-{name}");
+                        Some(
+                            div()
+                                .debug_selector(move || selector.clone())
+                                .text_color(colors::DANGER.to_hsla())
+                                .child(format!("{name} · {error}")),
+                        )
+                    })
+                    .into_iter()
+                    .flatten(),
+                ),
             )
             .child(
-                crate::ui::components::switch(id, on, window, cx)
-                    .flex_none()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(page) = &target {
-                            if page == &cx.entity() {
-                                this.toggle_github_tickets(cx);
-                            } else {
-                                page.update(cx, Self::toggle_github_tickets);
-                            }
-                        } else {
-                            this.toggle_show_session_progress_in_sidebar(cx);
-                        }
-                    })),
+                button("settings-discard", Button::Bordered, enabled, window, cx)
+                    .debug_selector(|| "settings-discard".into())
+                    .on_click(cx.listener(|page, _, _, cx| page.discard_all(cx)))
+                    .child("Discard"),
+            )
+            .child(
+                button("settings-save", Button::Primary, enabled, window, cx)
+                    .debug_selector(|| "settings-save".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.save_all(cx);
+                    }))
+                    .child("Save settings"),
             )
     }
 

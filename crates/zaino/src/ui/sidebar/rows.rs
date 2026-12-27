@@ -1,11 +1,14 @@
 use super::*;
+use crate::model::progress::{STALE_DOT_SIZE, TicketPartView, sidebar_activity_age};
 use crate::model::workspaces::OwnedByDaemon;
+use crate::ui::relative_clock::TicketTime;
+
+const SESSION_ROW_HEIGHT: f32 = 28.0;
+
 pub(super) struct RowFrame<'a> {
     pub(super) state: &'a SidebarModel,
     pub(super) model: &'a Workspaces,
-    pub(super) now: Instant,
     pub(super) now_ms: u64,
-    pub(super) animate: bool,
 }
 
 impl Sidebar {
@@ -14,6 +17,7 @@ impl Sidebar {
         workspace: &OwnedByDaemon<zaino_protocol::WorkspaceDto>,
         tag: Option<String>,
         progress: f32,
+        needs_you: bool,
         model: &Workspaces,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -22,6 +26,7 @@ impl Sidebar {
         let identity = workspace_color(&id);
         let toggle_id = id.clone();
         let chevron_selector = format!("workspace-chevron-{id}");
+        let needs_you_selector = format!("workspace-needs-you-{id}");
         let rotation = -std::f32::consts::FRAC_PI_2 * (1.0 - progress);
         let group = div().mb(unit(8.0));
         let shell = self.shell.clone();
@@ -107,6 +112,7 @@ impl Sidebar {
                                     .truncate()
                                     .text_size(unit(10.0))
                                     .font_family(self.fonts.mono.clone())
+                                    .font_features(crate::theme::mono_no_ligatures())
                                     .text_color(colors::TEXT_MUTED.to_hsla())
                                     .child(branch.clone())
                             }),
@@ -119,6 +125,14 @@ impl Sidebar {
                     .text_size(unit(11.0))
                     .text_color(colors::TEXT_MUTED.to_hsla())
                     .child(tag)
+            }))
+            .children(needs_you.then(|| {
+                div()
+                    .debug_selector(move || needs_you_selector.clone())
+                    .size(unit(6.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(colors::ACCENT.to_hsla())
             }))
             .child(
                 div()
@@ -144,45 +158,32 @@ impl Sidebar {
         &mut self,
         session: &zaino_protocol::SessionDto,
         frame: &RowFrame<'_>,
-        window: &Window,
         cx: &mut Context<Self>,
     ) -> (gpui::Stateful<Div>, f32) {
         let RowFrame {
             state,
             model,
-            now,
             now_ms,
-            animate,
         } = *frame;
-        let show_progress = state.show_progress;
         let id = session.id.clone();
         let selected = state.route == NavRoute::Workspace
             && model.active().and_then(Tab::session_id) == Some(id.as_str());
-        let (dot, tag, tag_color) = session_status(session.state);
+        let (dot, static_tag, tag_color) = session_status(session.state);
+        let tag = static_tag.map_or_else(
+            || sidebar_activity_age(session.updated_at_ms, now_ms),
+            str::to_owned,
+        );
         let title = session_title(session);
-        let progress_view = SessionProgressView::from_session(
-            session.progress.as_ref(),
-            session.state,
+        let ticket = TicketPartView::from_session(
+            session
+                .progress
+                .as_ref()
+                .filter(|_| state.show_github_tickets),
             &title,
             now_ms,
-            state.show_github_tickets,
         );
-        let progress_line = progress_view.sidebar_line();
-        let motion = self
-            .row_motion
-            .entry(id.clone())
-            .or_insert_with(|| SidebarRowMotion::new_at(show_progress, !animate, now));
-        motion.prepare(show_progress, Some(&progress_line), animate, now);
-        let row_height = motion.height_at(now);
-        let row_active = motion.active_at(now);
-        let phase = motion.fade().phase_at(now);
-        let shown = motion.fade().shown().map(str::to_owned);
-        let previous = motion.fade().previous().map(str::to_owned);
-        if row_active && window.is_visible() {
-            crate::ui::next_motion_frame(window);
-        }
         let dot_color = dot.to_hsla();
-        let running = session.state == SessionStateKind::Running;
+        let running = session_pulses(session.state);
         let dot: AnyElement = if let Some(pulse) = self.pulses.get(&id) {
             pulse.update(cx, |ring, cx| ring.configure(running, dot, cx));
             let slot = self.pulse_slots.get(&id);
@@ -207,7 +208,6 @@ impl Sidebar {
                 .bg(dot_color)
                 .into_any_element()
         };
-        let tag = tag.map(str::to_owned);
         let mut row = div()
             .id(SharedString::from(format!("session-{id}")))
             .debug_selector(|| format!("session-{id}"))
@@ -220,54 +220,42 @@ impl Sidebar {
         } else {
             colors::SIDEBAR_SESSION_TEXT
         };
-        let mut line1 = div()
+        let mut line = div()
+            .flex_1()
             .flex()
             .items_center()
-            .gap(unit(9.0))
+            .gap(unit(8.0))
             .min_w(unit(0.0))
-            .child(dot)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(unit(0.0))
-                    .truncate()
-                    .text_size(unit(12.5))
-                    .text_color(title_color.to_hsla())
-                    .child(title),
-            );
-        if let Some(tag) = tag {
-            line1 = line1.child(
-                div()
-                    .text_size(unit(11.0))
-                    .text_color(tag_color.to_hsla())
-                    .child(tag),
-            );
+            .child(dot);
+        if let Some(ticket) = self.session_ticket_badge(&id, session, &ticket) {
+            line = line.child(ticket);
         }
-        let mut row = row
-            .h(unit(row_height))
+        let title_selector = format!("session-row-title-{id}");
+        line = line.child(
+            div()
+                .debug_selector(move || title_selector.clone())
+                .flex_1()
+                .min_w(unit(0.0))
+                .truncate()
+                .text_size(unit(12.5))
+                .text_color(title_color.to_hsla())
+                .child(title),
+        );
+        let tag_selector = format!("session-row-tag-{id}-{tag}");
+        line = line.child(
+            div()
+                .debug_selector(move || tag_selector.clone())
+                .flex_shrink_0()
+                .text_size(unit(11.0))
+                .text_color(tag_color.to_hsla())
+                .child(tag),
+        );
+        let row = row
+            .h(unit(SESSION_ROW_HEIGHT))
             .px(unit(8.0))
             .flex()
-            .flex_col()
-            .justify_center()
-            .child(line1);
-        if show_progress {
-            let shown = shown.as_deref().unwrap_or(progress_line.text.as_str());
-            row = row.child(sidebar_progress_line(
-                &id,
-                &progress_line,
-                phase,
-                shown,
-                previous.as_deref(),
-                &self.fonts,
-                &TicketTime(
-                    self.clock.clone(),
-                    session
-                        .progress
-                        .as_ref()
-                        .and_then(|p| p.github.last_updated_ms),
-                ),
-            ));
-        }
+            .items_center()
+            .child(line);
         let menu_open = state.context_menu_target.as_deref() == Some(id.as_str());
         let row = row
             .rounded(unit(layout::ROW_RADIUS))
@@ -281,7 +269,64 @@ impl Sidebar {
             }
             .to_hsla())
             .hover(|style| style.bg(colors::BG_HOVER.to_hsla()));
-        (self.session_actions(row, id, cx), row_height)
+        (self.session_actions(row, id, cx), SESSION_ROW_HEIGHT)
+    }
+
+    fn session_ticket_badge(
+        &self,
+        id: &str,
+        session: &zaino_protocol::SessionDto,
+        ticket: &TicketPartView,
+    ) -> Option<Div> {
+        let (number, stale, stale_tooltip) = match ticket {
+            TicketPartView::Bound {
+                number,
+                stale,
+                stale_tooltip,
+                ..
+            }
+            | TicketPartView::NumberOnly {
+                number,
+                stale,
+                stale_tooltip,
+            } => (*number, *stale, stale_tooltip.clone()),
+            TicketPartView::Unavailable { number } => (*number, false, None),
+            TicketPartView::SessionTitle(_) => return None,
+        };
+        let ticket_selector = format!("session-row-ticket-{id}-#{number}");
+        let mut badge = div()
+            .debug_selector(move || ticket_selector.clone())
+            .flex()
+            .items_center()
+            .gap(unit(4.0))
+            .flex_shrink_0()
+            .font_family(self.fonts.mono.clone())
+            .font_features(crate::theme::mono_no_ligatures())
+            .text_size(unit(11.0))
+            .text_color(colors::TEXT_MUTED.to_hsla())
+            .child(format!("#{number}"));
+        if stale {
+            let dot_id = format!("session-row-stale-{id}");
+            let mut stale_dot = div()
+                .id(dot_id.clone())
+                .debug_selector(move || dot_id.clone())
+                .size(unit(STALE_DOT_SIZE))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(colors::WARNING.to_hsla());
+            if let Some(tooltip) = stale_tooltip {
+                let time = TicketTime(
+                    self.clock.clone(),
+                    session
+                        .progress
+                        .as_ref()
+                        .and_then(|progress| progress.github.last_updated_ms),
+                );
+                stale_dot = stale_dot.tooltip(time.tooltip(&tooltip));
+            }
+            badge = badge.child(stale_dot);
+        }
+        Some(badge)
     }
 
     fn session_actions(

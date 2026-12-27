@@ -21,7 +21,7 @@ impl ZainoShell {
             cx.bind_keys([gpui::KeyBinding::new("ctrl-q", Quit, None)]);
         }
         let owner = shell.clone();
-        cx.on_action(move |_: &Quit, cx| Self::quit(&owner, cx));
+        cx.on_action(move |_: &Quit, cx| Self::request_quit(&owner, cx));
         let owner = shell.clone();
         cx.on_window_closed(move |cx, _| {
             if cx.windows().is_empty() {
@@ -29,6 +29,35 @@ impl ZainoShell {
             }
         })
         .detach();
+    }
+
+    /// Registers the system close request before the first frame.
+    pub fn guard_window(shell: &Entity<Self>, window: &gpui::Window, cx: &App) {
+        let owner = shell.clone();
+        window.on_window_should_close(cx, move |_, cx| !Self::confirm_quit(&owner, cx));
+    }
+    pub(crate) fn confirm_quit(owner: &Entity<Self>, cx: &mut App) -> bool {
+        let active = owner
+            .read(cx)
+            .selected_remote
+            .clone()
+            .unwrap_or_else(|| owner.clone());
+        let drafts = std::iter::once(owner)
+            .chain(&owner.read(cx).remotes)
+            .map(|daemon| {
+                let shell = daemon.read(cx);
+                shell.unsent_session_count() + usize::from(shell.has_unsent_new_session())
+            })
+            .sum();
+        let owner = owner.clone();
+        active.update(cx, |shell, cx| {
+            shell.ask_quit(drafts, move |cx| Self::quit(&owner, cx), cx)
+        })
+    }
+    fn request_quit(owner: &Entity<Self>, cx: &mut App) {
+        if !Self::confirm_quit(owner, cx) {
+            Self::quit(owner, cx);
+        }
     }
 
     fn quit(owner: &Entity<Self>, cx: &mut App) {
@@ -158,6 +187,9 @@ mod tests {
         });
         let view = &mut view;
         view.update(|_, cx| ZainoShell::register_quit(&root, cx));
+        let list = view.drawn_bounds("Daemons").unwrap();
+        view.simulate_click(list.center(), gpui::Modifiers::default());
+        view.run_until_parked_with_frame();
         let button = view.drawn_bounds("daemon-select-1").unwrap();
         view.simulate_click(button.center(), gpui::Modifiers::default());
         view.update(|_, cx| assert!(root.read(cx).selected_remote.is_some()));

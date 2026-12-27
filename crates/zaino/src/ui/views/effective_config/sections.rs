@@ -121,6 +121,7 @@ impl EffectiveConfigView {
                                 .whitespace_nowrap()
                                 .text_ellipsis_start()
                                 .font_family(self.fonts.mono.clone())
+                                .font_features(crate::theme::mono_no_ligatures())
                                 .text_size(unit(11.0))
                                 .text_color(colors::TEXT_2.to_hsla())
                                 .child(entry.path),
@@ -271,6 +272,8 @@ impl EffectiveConfigView {
         } else {
             self.count_up.displayed()
         };
+        let total_text = format!("≈{}", crate::model::format_tokens(count));
+        let total_selector = format!("effective-total-value-{total_text}");
         let totals = self.model.category_totals();
         let targets = segment_fractions(totals.map(|total| total.tokens));
         self.category_bar.retarget_at(targets, now);
@@ -278,9 +281,16 @@ impl EffectiveConfigView {
         let bar = Self::render_category_bar(&totals, &values);
         let legend = totals
             .iter()
-            .map(|total| format!("{} {}", category_legend(total.category), total.tokens))
+            .map(|total| {
+                format!(
+                    "{} {}",
+                    category_legend(total.category),
+                    crate::model::format_tokens(total.tokens)
+                )
+            })
             .collect::<Vec<_>>()
             .join(" · ");
+        let legend_selector = format!("effective-legend-{legend}");
 
         surface()
             .debug_selector(|| "effective-summary".into())
@@ -302,7 +312,11 @@ impl EffectiveConfigView {
                             .text_size(unit(34.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(colors::TEXT.to_hsla())
-                            .child(format!("≈{count}")),
+                            .child(
+                                div()
+                                    .debug_selector(move || total_selector.clone())
+                                    .child(total_text),
+                            ),
                     )
                     .child(
                         div()
@@ -315,6 +329,7 @@ impl EffectiveConfigView {
             .child(bar)
             .child(
                 div()
+                    .debug_selector(move || legend_selector.clone())
                     .text_size(unit(11.0))
                     .text_color(colors::TEXT_MUTED.to_hsla())
                     .child(legend),
@@ -410,6 +425,7 @@ impl EffectiveConfigView {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(11.5))
                     .text_color(colors::TEXT_2.to_hsla())
                     .child(row.name.clone()),
@@ -420,6 +436,7 @@ impl EffectiveConfigView {
                     .whitespace_nowrap()
                     .text_ellipsis_start()
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(10.0))
                     .text_color(colors::TEXT_MUTED.to_hsla())
                     .child(row.path.clone()),
@@ -474,9 +491,11 @@ impl EffectiveConfigView {
             }
         }
         let token_label_text = token_label(row);
+        let token_selector = format!("effective-token-{group}-{index}-{token_label_text}");
         let token = div()
+            .debug_selector(move || token_selector.clone())
             .font_family(self.fonts.mono.clone())
-            .font_features(tabular_figures())
+            .font_features(crate::theme::mono_tabular_features())
             .text_size(unit(11.0))
             .text_color(colors::TEXT_3.to_hsla())
             .child(token_label_text);
@@ -496,9 +515,10 @@ impl EffectiveConfigView {
         if drifted {
             row_element = row_element.child(
                 div()
+                    .debug_selector(move || format!("effective-drift-dot-{group}-{index}"))
                     .size(unit(6.0))
                     .rounded_full()
-                    .bg(colors::WARNING.to_hsla()),
+                    .bg(colors::ACCENT.to_hsla()),
             );
         }
 

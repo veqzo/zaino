@@ -7,7 +7,7 @@ struct ShellViews {
     lineups_page: gpui::Entity<lineups::LineupsPage>,
     usage_sidebar: gpui::Entity<usage::UsageSidebar>,
     usage_pin_trigger: gpui::FocusHandle,
-    usage_notice: gpui::Entity<usage::UsageNotice>,
+    usage_popover_focus: gpui::FocusHandle,
     offline_bar_view: gpui::Entity<daemons::OfflineBar>,
     right_panel: gpui::Entity<workspaces::RightPanel>,
     files_view: gpui::Entity<AgentConfigFiles>,
@@ -47,6 +47,7 @@ impl ZainoShell {
             gpui::KeyBinding::new("tab", FocusNext, None),
             gpui::KeyBinding::new("shift-tab", FocusPrev, None),
         ]);
+        settings_page.update(cx, |page, _| page.set_shell_hosts_dialogs(true));
         let views = Self::create_views(&tokio_rt, &fonts, &settings_page, cx);
         let reduce_motion = views.reduce_motion;
         let mut shell = Self {
@@ -69,7 +70,7 @@ impl ZainoShell {
             usage: usage::UsageView::default(),
             usage_sidebar: views.usage_sidebar,
             usage_pin_trigger: views.usage_pin_trigger,
-            usage_notice: views.usage_notice,
+            usage_popover_focus: views.usage_popover_focus,
             offline_bar_view: views.offline_bar_view,
             right_panel: views.right_panel,
             view_models: ViewModels::default(),
@@ -79,6 +80,7 @@ impl ZainoShell {
             ssh: None,
             connecting: None,
             quitting: false,
+            leave: leave::Leave::default(),
             files_view: views.files_view,
             effective_view: views.effective_view,
             root_focus: cx.focus_handle(),
@@ -108,6 +110,7 @@ impl ZainoShell {
             settings_subscription: None,
             effective_subscription: None,
             restart_pending: false,
+            restart: None,
             palette_view: views.palette_view,
             context_menu_view: views.context_menu_view,
             toast_view: views.toast_view,
@@ -199,9 +202,14 @@ impl ZainoShell {
         let lineups = lineups::Lineups::new(cx, orb_bounds);
         let usage_table = cx.new(|_| usage::UsageTable::new(&shell_entity, fonts.clone()));
         let usage_pin_trigger = cx.focus_handle().tab_stop(true);
-        let usage_sidebar =
-            cx.new(|_| usage::UsageSidebar::new(&shell_entity, usage_pin_trigger.clone()));
-        let usage_notice = cx.new(|_| usage::UsageNotice::new(&shell_entity));
+        let usage_popover_focus = cx.focus_handle().tab_stop(true);
+        let usage_sidebar = cx.new(|_| {
+            usage::UsageSidebar::new(
+                &shell_entity,
+                usage_pin_trigger.clone(),
+                usage_popover_focus.clone(),
+            )
+        });
         let lineups_page = cx.new(|_| {
             lineups::LineupsPage::new(
                 &shell_entity,
@@ -218,7 +226,7 @@ impl ZainoShell {
         let palette_view =
             cx.new(|cx| palette::PaletteView::new(shell_weak.clone(), reduce_motion, cx));
         let context_menu_view = cx.new(|_| context_menu::ContextMenuView::new(shell_weak.clone()));
-        let toast_view = cx.new(|_| toast::ToastView::new(shell_weak.clone()));
+        let toast_view = cx.new(|_| toast::ToastView::new());
         let island_view = cx.new(|_| workspaces::IslandView::new(shell_weak.clone()));
         let ticket_details_view =
             cx.new(|_| ticket_popover::TicketPopover::new(shell_weak.clone()));
@@ -245,7 +253,7 @@ impl ZainoShell {
             lineups_page,
             usage_sidebar,
             usage_pin_trigger,
-            usage_notice,
+            usage_popover_focus,
             offline_bar_view,
             right_panel,
             files_view,
@@ -283,6 +291,17 @@ impl ZainoShell {
         shell.publish_models(cx);
         cx.observe_self(Self::publish_models).detach();
         shell.attach_view_models(usage_table, cx);
+        cx.subscribe(
+            &shell.pin_view,
+            |shell, _, request: &ticket_pin::PinRequest, cx| {
+                shell.change_pin(
+                    &request.id,
+                    ticket_pin::Change::Pin(Some(request.ticket.clone())),
+                    cx,
+                );
+            },
+        )
+        .detach();
         cx.subscribe(&shell.packages, |shell, page, event, cx| {
             shell.handle_packages_event(&page, event, cx);
         })
@@ -307,8 +326,26 @@ impl ZainoShell {
         })
         .detach();
         let settings_page = shell.settings_page.clone();
-        cx.observe(&settings_page, |shell, _, cx| {
+        let mut last_dialog = settings_page
+            .read(cx)
+            .dialog_owner()
+            .unwrap_or_else(|| settings_page.clone())
+            .read(cx)
+            .has_daemon_dialog();
+        cx.observe(&settings_page, move |shell, _, cx| {
+            shell.finish_leave(cx);
             shell.publish_models(cx);
+            let now_dialog = shell
+                .settings_page
+                .read(cx)
+                .dialog_owner()
+                .unwrap_or_else(|| shell.settings_page.clone())
+                .read(cx)
+                .has_daemon_dialog();
+            if now_dialog || last_dialog {
+                last_dialog = now_dialog;
+                cx.notify();
+            }
         })
         .detach();
         let subscription = cx.subscribe(
@@ -319,6 +356,13 @@ impl ZainoShell {
                         shell.start_remotes(entries, cx);
                     }
                 }
+                SettingsEvent::DaemonAdded(entry) => {
+                    shell.add_remote(entry, cx);
+                }
+                SettingsEvent::DaemonRemoved(destination) => {
+                    shell.remove_remote(destination, cx);
+                }
+                SettingsEvent::RestartRequested => shell.request_restart(cx),
                 SettingsEvent::RestartAccepted => {
                     if shell.connection.is_offline() {
                         shell.reconnect_after_restart(cx);
@@ -347,6 +391,9 @@ impl ZainoShell {
                 SettingsEvent::CloseHoldDelete => {
                     shell.hold_delete_dialog = None;
                     cx.notify();
+                }
+                SettingsEvent::SaveBarChanged => {
+                    shell.notify_island(cx);
                 }
                 SettingsEvent::WorkspaceArchived { workspace_id, name } => {
                     shell.workspace_archived(workspace_id, name, cx);

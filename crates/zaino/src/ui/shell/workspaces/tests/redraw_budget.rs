@@ -750,7 +750,7 @@ async fn burst_at_end_of_long_answer_has_bounded_layout(app: &mut TestAppContext
     fixture.record(
         1,
         SessionEventKind::AgentMessageChunk {
-            text: "completed paragraph\n".repeat(4096),
+            text: "completed paragraph\n\n".repeat(4096),
         },
     );
     fixture.open_session();
@@ -775,6 +775,40 @@ async fn burst_at_end_of_long_answer_has_bounded_layout(app: &mut TestAppContext
     assert!(
         (160..=4096).contains(&bytes),
         "{bytes} bytes sent to layout"
+    );
+}
+
+#[gpui::test]
+async fn burst_in_long_open_paragraph_joins_chunks_into_bounded_parses(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.record(
+        1,
+        SessionEventKind::AgentMessageChunk {
+            text: "line text\n".repeat(128),
+        },
+    );
+    fixture.open_session();
+    fixture.wait("session-agent-1");
+    fixture.settle(Duration::from_secs(1));
+    let before = fixture.shell.read_with(&fixture.view, |shell, _| {
+        shell.workspace_shell.sessions.timelines[&fixture.session_id].agent_parse_jobs()
+    });
+    for seq in 2..=33 {
+        fixture.emit(
+            seq,
+            SessionEventKind::AgentMessageChunk {
+                text: "word\n".into(),
+            },
+        );
+    }
+    fixture.view.run_until_parked_with_frame();
+    let after = fixture.shell.read_with(&fixture.view, |shell, _| {
+        shell.workspace_shell.sessions.timelines[&fixture.session_id].agent_parse_jobs()
+    });
+    let burst_parses = after.saturating_sub(before);
+    assert!(
+        (1..=4).contains(&burst_parses),
+        "expected burst of 32 single-newline chunks to join into 1..=4 parses, got {burst_parses}"
     );
 }
 
@@ -850,7 +884,7 @@ async fn session_state_change_renders_sidebar_once(app: &mut TestAppContext) {
     let mut fixture = Fixture::base(app).await.unwrap();
     fixture.open_session();
     fixture.wait("session-composer");
-    fixture.wait(format!("session-row-step-{}-Idle", fixture.session_id).leak());
+    fixture.wait(format!("session-row-title-{}", fixture.session_id).leak());
     fixture.activate();
     fixture.settle(Duration::from_secs(1));
 
@@ -866,7 +900,7 @@ async fn session_state_change_renders_sidebar_once(app: &mut TestAppContext) {
     frame_until(&mut fixture, |fixture| {
         fixture
             .view
-            .debug_bounds(format!("session-row-step-{}-Needs you", fixture.session_id).leak())
+            .debug_bounds(format!("session-row-tag-{}-Allow?", fixture.session_id).leak())
             .is_some()
     });
     let measured = redraw_budget::measurement(0);
@@ -1004,7 +1038,6 @@ async fn usage_update_renders_only_usage_views(app: &mut TestAppContext) {
             (View::Lineups, 1, ""),
             (View::UsageSidebar, 1, ""),
             (View::UsageTable, 1, ""),
-            (View::Notice, 0, ""),
             (View::OfflineBar, 0, ""),
             (View::RightPanel, 0, ""),
             (View::Orb, 0, ""),
@@ -1018,7 +1051,7 @@ async fn usage_update_renders_only_usage_views(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn orb_does_not_render_usage_table_or_notice(app: &mut TestAppContext) {
+async fn orb_does_not_render_usage_table_or_usage_line(app: &mut TestAppContext) {
     let mut fixture = Fixture::with_notice(app).await.unwrap();
     fixture.activate();
     let nav = fixture.wait("nav-lineups");
@@ -1029,7 +1062,7 @@ async fn orb_does_not_render_usage_table_or_notice(app: &mut TestAppContext) {
     fixture.wait_lineups_loaded();
     fixture.wait("lineup-choice-one");
     fixture.wait("lineup-orb");
-    fixture.wait("usage-dismiss");
+    fixture.wait("usage-sidebar");
     fixture.settle(Duration::from_secs(1));
     let measured = fixture.measure(Duration::from_secs(1));
     assert_render_budgets(
@@ -1041,7 +1074,6 @@ async fn orb_does_not_render_usage_table_or_notice(app: &mut TestAppContext) {
             (View::Lineups, 63, "#303"),
             (View::UsageSidebar, 0, ""),
             (View::UsageTable, 0, ""),
-            (View::Notice, 0, ""),
             (View::OfflineBar, 0, ""),
             (View::RightPanel, 0, ""),
             (View::Orb, 63, ""),
@@ -1199,7 +1231,6 @@ async fn open_right_panel_skips_unrelated_stream_frames(app: &mut TestAppContext
             (View::RightPanel, 0, ""),
             (View::UsageSidebar, 0, ""),
             (View::UsageTable, 0, ""),
-            (View::Notice, 0, ""),
             (View::OfflineBar, 0, ""),
         ],
     );
@@ -1224,7 +1255,6 @@ async fn open_right_panel_skips_unrelated_stream_frames(app: &mut TestAppContext
             (View::RightPanel, 1, ""),
             (View::UsageSidebar, 0, ""),
             (View::UsageTable, 0, ""),
-            (View::Notice, 0, ""),
             (View::OfflineBar, 0, ""),
         ],
     );
@@ -1263,7 +1293,7 @@ async fn a_new_drift_count_redraws_the_cached_sidebar(app: &mut TestAppContext) 
 }
 
 #[gpui::test]
-async fn offline_typing_redraws_the_draft_with_reduce_motion(app: &mut TestAppContext) {
+async fn offline_typing_leaves_the_draft_and_composer_unchanged(app: &mut TestAppContext) {
     let mut fixture = Fixture::base(app).await.unwrap();
     fixture.open_session();
     let composer = fixture.wait("session-composer");
@@ -1272,22 +1302,37 @@ async fn offline_typing_redraws_the_draft_with_reduce_motion(app: &mut TestAppCo
     fixture
         .view
         .simulate_click(composer.center(), Modifiers::default());
+    fixture.view.simulate_input("before");
+    fixture.settle(Duration::from_secs(1));
     fixture.shell.update(&mut fixture.view, |shell, cx| {
         *shell.connection = crate::model::ConnectionState::Offline {
             reason: "gone".into(),
         };
         cx.notify();
     });
-    fixture.wait("session-composer");
-    // The first key after a click redraws the window. The later keys do not.
+    fixture.wait("session-composer-disabled");
+    fixture
+        .view
+        .simulate_click(composer.center(), Modifiers::default());
     fixture.view.simulate_input("d");
     fixture.settle(Duration::from_secs(1));
     redraw_budget::reset();
     fixture.view.simulate_input("raft");
     fixture.view.run_until_parked_with_frame();
-    assert!(
-        redraw_budget::measurement(0).renders(View::Composer) > 0,
-        "the typed text must be drawn"
+    fixture.shell.read_with(&fixture.view, |shell, _| {
+        assert_eq!(
+            shell
+                .workspace_shell
+                .sessions
+                .draft_text(&fixture.session_id),
+            Some("before"),
+            "offline typing must not change the draft"
+        );
+    });
+    assert_eq!(
+        redraw_budget::measurement(0).renders(View::Composer),
+        0,
+        "offline typing must not redraw the disabled composer"
     );
 }
 
@@ -1876,6 +1921,10 @@ async fn sidebar_sync_label_is_current_after_a_remote_daemon(app: &mut TestAppCo
         shell.state.navigate(crate::model::NavRoute::Settings);
         cx.notify();
     });
+    let list = fixture.wait("Daemons");
+    fixture
+        .view
+        .simulate_click(list.center(), Modifiers::default());
     let remote = fixture.wait("daemon-select-1");
     fixture
         .view
@@ -1997,7 +2046,7 @@ async fn offline_bar_height_follows_the_connections(app: &mut TestAppContext) {
     });
     fixture.view.run_until_parked_with_frame();
     let offline = height(&mut fixture);
-    assert!((offline - 90.5).abs() <= 1.0, "offline {offline}");
+    assert!((offline - 80.0).abs() <= 1.0, "offline {offline}");
 
     peer.update(&mut fixture.view, |shell, cx| {
         *shell.connection = ConnectionState::Offline {
@@ -2007,7 +2056,7 @@ async fn offline_bar_height_follows_the_connections(app: &mut TestAppContext) {
     });
     fixture.view.run_until_parked_with_frame();
     let both = height(&mut fixture);
-    assert!((both - 101.0).abs() <= 1.0, "both offline {both}");
+    assert!((both - 90.5).abs() <= 1.0, "both offline {both}");
 }
 
 #[gpui::test]

@@ -368,12 +368,7 @@ impl WsDaemonClient {
         use tokio_tungstenite::WebSocketStream;
         use tokio_tungstenite::tungstenite::protocol::Role;
         let error = |detail: String| DaemonClientError::Transport { detail };
-        if destination.is_empty()
-            || destination.starts_with('-')
-            || !destination
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"@._-:[]".contains(&b))
-        {
+        if super::ssh::validate_ssh_destination(destination).is_err() {
             return Err(error("invalid SSH destination".into()));
         }
         #[cfg(windows)]

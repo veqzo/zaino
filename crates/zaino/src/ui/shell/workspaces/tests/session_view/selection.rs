@@ -144,7 +144,7 @@ async fn a_double_click_selects_a_word_and_a_triple_click_a_line(app: &mut TestA
 async fn a_click_elsewhere_ends_the_selection(app: &mut TestAppContext) {
     let mut fixture = conversation(app).await.unwrap();
     select_all_messages(&mut fixture);
-    fixture.click("session-meta");
+    fixture.click("session-composer-box");
     assert_eq!(copied(&mut fixture), "kept");
 
     select_all_messages(&mut fixture);
@@ -246,7 +246,7 @@ async fn tool_output_copies_as_shown_and_a_drag_does_not_toggle_the_row(app: &mu
         fixture.view.drawn_bounds("session-tool-output-5").is_none(),
         "a drag does not open the row"
     );
-    assert_eq!(copied(&mut fixture), "Read \\u{202e}notes · 0ms");
+    assert_eq!(copied(&mut fixture), "Read \\u{202e}notes");
 
     fixture.click("session-tool-5");
     let output = fixture.wait("session-tool-output-5");
@@ -296,6 +296,30 @@ async fn a_selection_in_a_text_field_has_priority(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn a_plan_update_adds_no_row_and_messages_still_copy(app: &mut TestAppContext) {
+    let mut fixture = conversation(app).await.unwrap();
+    select_all_messages(&mut fixture);
+    fixture.emit(
+        5,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "plan_update",
+                "plan": {"type": "items", "planId": "plan", "entries": [
+                    {"content": "Review changes", "status": "in_progress"}
+                ]},
+            }),
+        },
+    );
+    fixture.view.run_until_parked_with_frame();
+    assert!(fixture.view.drawn_bounds("session-plan-5").is_none());
+    assert_eq!(copied(&mut fixture), ALL_MESSAGES);
+    let from = start_of(fixture.wait("session-user-1"));
+    let to = end_of(fixture.wait("session-agent-4"));
+    drag(&mut fixture, from, to);
+    assert_eq!(copied(&mut fixture), ALL_MESSAGES);
+}
+
+#[gpui::test]
 async fn the_selection_is_painted_in_the_accent_colour(app: &mut TestAppContext) {
     let mut fixture = conversation(app).await.unwrap();
     let accent = crate::theme::colors::SELECTION_BG.to_hsla();
@@ -315,7 +339,7 @@ async fn the_selection_is_painted_in_the_accent_colour(app: &mut TestAppContext)
     assert_eq!(painted(&mut fixture), 0);
     select_all_messages(&mut fixture);
     assert_eq!(painted(&mut fixture), 4);
-    fixture.click("session-meta");
+    fixture.click("session-composer-box");
     assert_eq!(painted(&mut fixture), 0);
 }
 
@@ -343,4 +367,93 @@ async fn the_selection_stays_on_its_text_while_older_history_loads(app: &mut Tes
     });
     fixture.wait("session-user-200");
     assert_eq!(copied(&mut fixture), "message 128");
+}
+
+#[gpui::test]
+async fn open_work_diff_copies_selected_middle_line_without_sign(app: &mut TestAppContext) {
+    let mut fixture = conversation(app).await.unwrap();
+    fixture.emit(
+        5,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "edit-1",
+                "title": "Edit src/lib.rs",
+                "kind": "edit",
+                "status": "completed",
+                "content": [{
+                    "type": "diff",
+                    "path": "src/lib.rs",
+                    "oldText": "ctx_top\nold_mid\nctx_bot",
+                    "newText": "ctx_top\nnew_mid\nctx_bot",
+                }],
+            }),
+        },
+    );
+    fixture.click("session-tool-5");
+    let diff = fixture.wait("session-work-diff-5-0");
+    // Header is 30px, each preview line is 21.6px: line 2 ("new_mid") is the third line.
+    let line_y = diff.top() + px(30.0 + 21.6 * 2.5);
+    drag(
+        &mut fixture,
+        point(diff.left() + px(14.), line_y),
+        point(diff.right() - px(14.), line_y),
+    );
+    assert_eq!(copied(&mut fixture), "new_mid");
+}
+
+#[gpui::test]
+async fn tool_after_open_work_diff_in_same_group_copies_its_own_title(app: &mut TestAppContext) {
+    let mut fixture = conversation(app).await.unwrap();
+    fixture.emit(
+        5,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "edit-1",
+                "title": "Edit src/first.rs",
+                "kind": "edit",
+                "status": "completed",
+                "content": [{
+                    "type": "diff",
+                    "path": "src/first.rs",
+                    "oldText": "ctx_top\nold_mid\nctx_bot",
+                    "newText": "ctx_top\nnew_mid\nctx_bot",
+                }],
+            }),
+        },
+    );
+    fixture.emit(
+        6,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "edit-2",
+                "title": "Edit src/second.rs",
+                "kind": "edit",
+                "status": "completed",
+                "content": [{
+                    "type": "diff",
+                    "path": "src/second.rs",
+                    "oldText": "before",
+                    "newText": "after",
+                }],
+            }),
+        },
+    );
+    fixture.click("session-work-group-5");
+    fixture.wait("session-tool-5-1");
+    fixture.click("session-tool-5-1");
+    let first_diff = fixture.wait("session-work-diff-5-1-0");
+    let line_y = first_diff.top() + px(30.0 + 21.6 * 2.5);
+    drag(
+        &mut fixture,
+        point(first_diff.left() + px(14.), line_y),
+        point(first_diff.right() - px(14.), line_y),
+    );
+    assert_eq!(copied(&mut fixture), "new_mid");
+
+    let second = fixture.wait("session-tool-5-2");
+    drag(&mut fixture, start_of(second), end_of(second));
+    assert_eq!(copied(&mut fixture), "Edited second.rs");
 }

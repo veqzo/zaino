@@ -90,6 +90,7 @@ impl SyncPopoverView {
             file_list = file_list.child(
                 div()
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(11.0))
                     .text_color(colors::TEXT_2.to_hsla())
                     .child(file.clone()),

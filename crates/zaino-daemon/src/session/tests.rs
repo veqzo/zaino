@@ -346,6 +346,49 @@ fn mode_labels_name_the_asking_mode_ask_first_for_each_harness() {
     }
 }
 
+#[tokio::test]
+async fn display_refuses_archiving_and_archived_sessions() -> anyhow::Result<()> {
+    use std::sync::Arc;
+    let (mut record, notifications, tmp) = test_session_record();
+    let paths = DaemonPaths::resolve(&crate::PathOverrides {
+        home_dir: Some(tmp.path().to_owned()),
+        config_dir: Some(tmp.path().join("config")),
+        ..Default::default()
+    })?;
+    record.store = SessionDiskStore::new(paths.data_dir());
+    record.dto.state = SessionStateKind::Idle;
+    record.save_meta("save fixture");
+    let manager = super::SessionManager::new(
+        ([127, 0, 0, 1], 0).into(),
+        paths.clone(),
+        None,
+        notifications.clone(),
+        Arc::new(HarnessRegistry::with_builtins()),
+        Arc::new(super::WorkspaceManager::load_or_new(paths.data_dir())?),
+        Arc::new(crate::usage::UsageManager::new(paths, notifications)),
+    )?;
+    manager.load_persisted().await?;
+    let entry = manager.lookup("sess-1").await?;
+    let path = tmp.path().join("source.gif");
+    std::fs::write(&path, b"GIF89a\x01\x00\x01\x00")?;
+    for archived in [false, true] {
+        {
+            let mut guard = entry.record.lock().await;
+            guard.archiving = !archived;
+            guard.dto.archived = archived;
+        }
+        let image = manager
+            .attach_image("sess-1", path.display().to_string(), None, None)
+            .await;
+        let view = manager
+            .render_view("sess-1", serde_json::json!({"title":"Report"}))
+            .await;
+        assert!(!record.store.session_dir("sess-1").join("images").exists());
+        assert!(image.is_err() && view.is_err());
+    }
+    Ok(())
+}
+
 fn test_session_record() -> (SessionRecord, Notifier, tempfile::TempDir) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dir = tmp.path().to_path_buf();

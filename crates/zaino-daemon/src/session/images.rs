@@ -101,6 +101,12 @@ pub(crate) fn inspect_image_file(
 }
 
 fn read_bounded_regular_file(path: &Path) -> Result<Vec<u8>, ImageError> {
+    if matches!(
+        path.as_os_str().as_encoded_bytes(),
+        [b'/' | b'\\', b'/' | b'\\', ..]
+    ) {
+        return Err(ImageError::InvalidPath);
+    }
     let meta = fs::metadata(path).map_err(|err| match err.kind() {
         ErrorKind::NotFound => ImageError::NotFound,
         _ => ImageError::Io(err),
@@ -154,7 +160,12 @@ pub(crate) fn detect_and_measure(bytes: &[u8]) -> Result<(ImageMediaType, u32, u
     } else {
         return Err(ImageError::UnsupportedType);
     };
-    if width == 0 || height == 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+    if width == 0
+        || height == 0
+        || width > MAX_IMAGE_DIMENSION
+        || height > MAX_IMAGE_DIMENSION
+        || u64::from(width) * u64::from(height) > 40_000_000
+    {
         return Err(ImageError::InvalidHeader);
     }
     Ok((media, width, height))
@@ -390,6 +401,29 @@ pub(crate) fn read_session_image_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_excessive_pixel_count() {
+        assert!(detect_and_measure(&tiny_png(8000, 5000)).is_ok());
+        assert!(detect_and_measure(&tiny_png(8000, 5001)).is_err());
+    }
+
+    #[test]
+    fn refuses_network_and_device_paths() {
+        for path in [
+            r"\\host\share",
+            "//host/share",
+            r"\\?\UNC\host\share",
+            r"\\.\pipe\x",
+            r"\\wsl$\linux\x",
+            r"/\host\share",
+        ] {
+            assert!(matches!(
+                inspect_image_file(path, None, None),
+                Err(ImageError::InvalidPath)
+            ));
+        }
+    }
 
     fn tiny_png(width: u32, height: u32) -> Vec<u8> {
         let mut bytes = Vec::new();

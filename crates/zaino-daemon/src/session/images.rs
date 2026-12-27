@@ -86,7 +86,7 @@ pub(crate) fn inspect_image_file(
     let path = Path::new(trimmed);
     let bytes = read_bounded_regular_file(path)?;
     let (media_type, width, height) = detect_and_measure(&bytes)?;
-    let name = sanitize_display_name(raw_name, path);
+    let name = sanitize_display_name(raw_name, path, media_type);
     let caption = sanitize_caption(raw_caption);
     let image_id = new_image_id()?;
     Ok(InspectedImage {
@@ -297,23 +297,33 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
-fn sanitize_display_name(raw_name: Option<&str>, fallback_path: &Path) -> String {
+fn sanitize_display_name(
+    raw_name: Option<&str>,
+    fallback_path: &Path,
+    media_type: ImageMediaType,
+) -> String {
     let candidate = raw_name
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .or_else(|| fallback_path.file_name().and_then(|name| name.to_str()))
         .unwrap_or("image");
     let stripped = strip_unsafe_chars(candidate)
+        .replace(':', "")
         .replace(['/', '\\'], "_")
         .trim()
         .trim_start_matches('.')
         .to_owned();
-    let bounded = truncate_chars(&stripped, 120);
-    if bounded.trim().is_empty() {
-        "image".to_owned()
+    let extension = media_type.extension();
+    let stem = stripped
+        .rsplit_once('.')
+        .map_or(stripped.as_str(), |(stem, _)| stem);
+    let bounded = truncate_chars(stem, 119 - extension.len());
+    let stem = if bounded.trim().is_empty() {
+        "image"
     } else {
-        bounded
-    }
+        bounded.trim()
+    };
+    format!("{stem}.{extension}")
 }
 
 fn sanitize_caption(raw_caption: Option<&str>) -> Option<String> {
@@ -535,6 +545,18 @@ mod tests {
             inspect_image_file(&large.to_string_lossy(), None, None),
             Err(ImageError::TooLarge)
         ));
+    }
+
+    #[test]
+    fn image_name_uses_detected_extension() {
+        let dir = tempfile::tempdir().expect("valid GIF fixture");
+        let path = dir.path().join("report.hta");
+        fs::write(&path, tiny_gif(16, 16)).expect("valid GIF fixture");
+        for name in [None, Some("re:port.hta")] {
+            let image =
+                inspect_image_file(&path.to_string_lossy(), name, None).expect("valid GIF fixture");
+            assert_eq!(image.name, "report.gif");
+        }
     }
 
     #[test]

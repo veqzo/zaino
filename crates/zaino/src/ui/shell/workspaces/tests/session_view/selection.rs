@@ -442,9 +442,9 @@ async fn tool_after_open_work_diff_in_same_group_copies_its_own_title(app: &mut 
         },
     );
     fixture.click("session-work-group-5");
-    fixture.wait("session-tool-5001");
-    fixture.click("session-tool-5001");
-    let first_diff = fixture.wait("session-work-diff-5001-0");
+    fixture.wait("session-tool-5-1");
+    fixture.click("session-tool-5-1");
+    let first_diff = fixture.wait("session-work-diff-5-1-0");
     let line_y = first_diff.top() + px(30.0 + 21.6 * 2.5);
     drag(
         &mut fixture,
@@ -453,7 +453,7 @@ async fn tool_after_open_work_diff_in_same_group_copies_its_own_title(app: &mut 
     );
     assert_eq!(copied(&mut fixture), "new_mid");
 
-    let second = fixture.wait("session-tool-5002");
+    let second = fixture.wait("session-tool-5-2");
     drag(&mut fixture, start_of(second), end_of(second));
     assert_eq!(copied(&mut fixture), "Edited second.rs");
 }

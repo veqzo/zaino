@@ -4796,8 +4796,8 @@ async fn timeline_motion_rises_live_messages_and_honors_reduce_motion(app: &mut 
     }
     fixture.wait("session-work-group-7");
     fixture.click("session-work-group-7");
-    fixture.wait("session-tool-7001");
-    fixture.wait("session-tool-7002");
+    fixture.wait("session-tool-7-1");
+    fixture.wait("session-tool-7-2");
     assert!(!fixture.requests_frames());
 
     fixture.permission(9);
@@ -4805,6 +4805,50 @@ async fn timeline_motion_rises_live_messages_and_honors_reduce_motion(app: &mut 
     fixture.wait("session-permission-answered-9");
     assert!(fixture.view.drawn_bounds("session-allow-9").is_none());
     assert!(!fixture.requests_frames());
+}
+
+#[gpui::test]
+async fn colliding_group_item_and_single_row_have_different_ids(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.tool_started(1, "c1", "ls");
+    fixture.tool_started(2, "c2", "pwd");
+    fixture.wait("session-work-group-1");
+    for chunk_start in (3..=1000).step_by(8) {
+        for seq in chunk_start..=(chunk_start + 7).min(1000) {
+            fixture.emit(
+                seq,
+                SessionEventKind::ModelModeChanged {
+                    model: None,
+                    mode: None,
+                },
+            );
+        }
+        fixture.view.run_until_parked_with_frame();
+        fixture
+            .runtime
+            .block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+    }
+    fixture.emit(
+        1001,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "edit-1",
+                "kind": "edit",
+                "title": "Edit lib.rs",
+                "status": "completed",
+            }),
+        },
+    );
+    fixture.wait("session-tool-1001");
+    fixture.click("session-work-group-1");
+    let group_item = fixture.wait("session-tool-1-1");
+    let single_row = fixture.wait("session-tool-1001");
+    assert_ne!(group_item, single_row);
+    fixture.wait("session-tool-1-2");
 }
 
 #[gpui::test]
@@ -4955,9 +4999,9 @@ async fn plan_updates_add_no_row_and_subagent_deck_animates(app: &mut TestAppCon
     fixture.wait("session-work-group-3");
     fixture.click("session-work-group-3");
     fixture.advance(220);
-    fixture.wait("session-tool-3001");
-    fixture.wait("session-tool-3002");
-    fixture.wait("session-tool-3003");
+    fixture.wait("session-tool-3-1");
+    fixture.wait("session-tool-3-2");
+    fixture.wait("session-tool-3-3");
     assert!(!fixture.requests_frames());
 }
 
@@ -7705,17 +7749,17 @@ async fn work_lines_stay_open_cap_height_open_diff_and_fold_user_message(app: &m
 
     fixture.wait("session-work-group-3");
     fixture.click("session-work-group-3");
-    fixture.wait("session-tool-3001");
-    fixture.wait("session-tool-3002");
+    fixture.wait("session-tool-3-1");
+    fixture.wait("session-tool-3-2");
 
     // A third command joining the group must keep the opened group open.
     fixture.tool_started(7, "c3", "git status");
     fixture.tool_finished(8, "c3", "completed");
-    fixture.wait("session-tool-3003");
+    fixture.wait("session-tool-3-3");
 
     // Long output caps at 280 design pixels.
-    fixture.click("session-tool-3001");
-    let long_box = fixture.wait("session-tool-output-3001");
+    fixture.click("session-tool-3-1");
+    let long_box = fixture.wait("session-tool-output-3-1");
     assert!(
         long_box.size.height <= px(281.0),
         "expected capped box height <= 280px, got {:?}",

@@ -31,6 +31,39 @@ pub(super) struct WorkRowContext<'a> {
     pub(super) shell: &'a WeakEntity<ZainoShell>,
 }
 
+#[derive(Clone, Copy)]
+struct WorkItemId {
+    row_seq: u64,
+    item_ix: Option<usize>,
+}
+
+impl WorkItemId {
+    fn single(row_seq: u64) -> Self {
+        Self {
+            row_seq,
+            item_ix: None,
+        }
+    }
+
+    fn grouped(row_seq: u64, item_ix: usize) -> Self {
+        Self {
+            row_seq,
+            item_ix: Some(item_ix),
+        }
+    }
+
+    fn label(self) -> String {
+        match self.item_ix {
+            Some(ix) => format!("{}-{}", self.row_seq, ix + 1),
+            None => self.row_seq.to_string(),
+        }
+    }
+
+    fn element_id(self, kind: &'static str) -> String {
+        format!("{kind}-{}", self.label())
+    }
+}
+
 impl ZainoShell {
     /// Renders a user message bubble, folding messages taller than 20 visual lines.
     pub(super) fn render_user_message(
@@ -108,7 +141,7 @@ impl ZainoShell {
         if group.tools.len() == 1 {
             return self.single_work_item(
                 ctx,
-                seq,
+                WorkItemId::single(seq),
                 &group.key,
                 &group.tools[0],
                 (group_open, 0),
@@ -206,10 +239,9 @@ impl ZainoShell {
             for (item_ix, tool) in group.tools.iter().enumerate() {
                 let item_key = format!("tool:{}", tool.id);
                 let item_open = opened_work.contains(&item_key);
-                let item_seq = seq.saturating_mul(1000).saturating_add(item_ix as u64 + 1);
                 items_col = items_col.child(self.single_work_item(
                     ctx,
-                    item_seq,
+                    WorkItemId::grouped(seq, item_ix),
                     &item_key,
                     tool,
                     (item_open, part_offset),
@@ -225,7 +257,7 @@ impl ZainoShell {
     fn single_work_item(
         &self,
         ctx: WorkRowContext<'_>,
-        seq: u64,
+        id: WorkItemId,
         key: &str,
         tool: &Tool,
         (expanded, part_base): (bool, usize),
@@ -258,8 +290,8 @@ impl ZainoShell {
         };
 
         let header = div()
-            .id(("tool", seq))
-            .debug_selector(move || format!("session-tool-{seq}"))
+            .id(id.element_id("tool"))
+            .debug_selector(move || format!("session-tool-{}", id.label()))
             .keyboard_control()
             .role(Role::Button)
             .aria_label(accessible)
@@ -320,7 +352,7 @@ impl ZainoShell {
         if box_anim > 0.0 && expandable {
             wrapper = wrapper.child(self.render_work_box(
                 ctx,
-                seq,
+                id,
                 tool,
                 (box_anim, label.danger, part_base + 1),
                 render,
@@ -336,7 +368,7 @@ impl ZainoShell {
     fn render_work_box(
         &self,
         ctx: WorkRowContext<'_>,
-        seq: u64,
+        id: WorkItemId,
         tool: &Tool,
         (box_anim, danger, mut next_part): (f32, bool, usize),
         render: &RowRender<'_>,
@@ -360,8 +392,8 @@ impl ZainoShell {
         let inner_scroll = tool.scroll.clone();
 
         let mut inner = div()
-            .id(("tool-output-scroll", seq))
-            .debug_selector(move || format!("session-tool-output-{seq}"))
+            .id(id.element_id("tool-output-scroll"))
+            .debug_selector(move || format!("session-tool-output-{}", id.label()))
             .keyboard_control()
             .h(unit(natural_height * box_anim))
             .w_full()
@@ -412,7 +444,7 @@ impl ZainoShell {
         for (diff_ix, diff) in tool.diffs.iter().enumerate() {
             let (block, updated_part) = self.render_work_diff(
                 ctx,
-                seq,
+                id,
                 (diff_ix, diff, diff_ix > 0 || !tool.output.is_empty()),
                 next_part,
                 render,
@@ -427,7 +459,7 @@ impl ZainoShell {
     fn render_work_diff(
         &self,
         ctx: WorkRowContext<'_>,
-        seq: u64,
+        id: WorkItemId,
         (diff_ix, diff, has_top_border): (usize, &Diff, bool),
         mut next_part: usize,
         render: &RowRender<'_>,
@@ -440,8 +472,8 @@ impl ZainoShell {
         next_part += 1;
 
         let block = div()
-            .id(("work-diff", diff_ix))
-            .debug_selector(move || format!("session-work-diff-{seq}-{diff_ix}"))
+            .id(format!("work-diff-{}-{diff_ix}", id.label()))
+            .debug_selector(move || format!("session-work-diff-{}-{diff_ix}", id.label()))
             .when(has_top_border, |el| {
                 el.border_t_1().border_color(colors::BORDER_FAINT.to_hsla())
             })
@@ -467,9 +499,9 @@ impl ZainoShell {
                     )
                     .child(
                         div()
-                            .id(("open-full-diff", diff_ix))
+                            .id(format!("open-full-diff-{}-{diff_ix}", id.label()))
                             .debug_selector(move || {
-                                format!("session-open-full-diff-{seq}-{diff_ix}")
+                                format!("session-open-full-diff-{}-{diff_ix}", id.label())
                             })
                             .keyboard_control()
                             .role(Role::Button)

@@ -50,6 +50,42 @@ pub(in crate::ui::shell::workspaces) fn resolve_file_link(
     Ok((resolved, name))
 }
 
+/// Returns whether a resolved link target stays inside the Workspace root.
+///
+/// Resolves the Workspace root through the same editor path rules and compares whole
+/// path parts, so sibling prefixes like `/work/zaino-other` stay outside `/work/zaino`.
+pub(in crate::ui::shell::workspaces) fn is_inside_workspace(
+    editor: &crate::editor::Editor,
+    workspace_path: Option<&str>,
+    resolved: &str,
+) -> bool {
+    let Some(root) = workspace_path.and_then(|root| editor.path(root).ok()) else {
+        return false;
+    };
+    let root_parts: Vec<_> = path_parts(&root).collect();
+    let target_parts: Vec<_> = path_parts(resolved).collect();
+    if root_parts.is_empty() {
+        return resolved.starts_with('/') || resolved.starts_with('\\');
+    }
+    target_parts.len() >= root_parts.len()
+        && root_parts
+            .iter()
+            .zip(&target_parts)
+            .all(|(root, target)| path_parts_equal(root, target))
+}
+
+fn path_parts(path: &str) -> impl Iterator<Item = &str> {
+    path.split(['/', '\\']).filter(|part| !part.is_empty())
+}
+
+fn path_parts_equal(left: &str, right: &str) -> bool {
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left == right
+    }
+}
+
 impl Timeline {
     pub(super) fn agent_message_raw(&self, msg_id: u64) -> Option<&str> {
         self.agent_messages
@@ -343,6 +379,12 @@ impl ZainoShell {
                 return;
             }
         };
+        let outside = !is_inside_workspace(&editor, workspace_path.as_deref(), &full);
+        let opened = if outside {
+            format!("Opened {full} (outside the Workspace)")
+        } else {
+            format!("Opened {name} in editor")
+        };
         let line = file_ref.line;
         let job = self
             .tokio_rt
@@ -350,7 +392,7 @@ impl ZainoShell {
         cx.spawn(async move |this, cx| {
             let result = job.await;
             drop(this.update(cx, |shell, cx| match result {
-                Ok(Ok(())) => shell.show_toast(format!("Opened {name} in editor"), false, cx),
+                Ok(Ok(())) => shell.show_toast(opened, false, cx),
                 Ok(Err(e)) => shell.show_toast(e, true, cx),
                 Err(e) => shell.show_toast(e.to_string(), true, cx),
             }));
@@ -371,6 +413,14 @@ impl ZainoShell {
             .with(|bytes| bytes.set(bytes.get() + block_row.block.plain_text().len()));
 
         let session_id = id.to_owned();
+        let workspace_path = self
+            .workspace_shell
+            .model
+            .session(id)
+            .and_then(|session| self.workspace_shell.model.workspace(&session.workspace_id))
+            .map(|workspace| workspace.path.clone());
+        let settings_page = self.settings_page.clone();
+        let label_workspace = workspace_path;
         let file_shell = shell.clone();
         let can_shell = shell.clone();
         let actions = MarkdownActions {
@@ -378,6 +428,12 @@ impl ZainoShell {
                 drop(file_shell.update(cx, |shell, cx| {
                     shell.open_agent_file_link(&session_id, &file_ref, cx);
                 }));
+            })),
+            file_link_label: Some(Rc::new(move |file_ref, cx| {
+                let editor = settings_page.read(cx).editor();
+                let (full, _) =
+                    resolve_file_link(&editor, label_workspace.as_deref(), file_ref).ok()?;
+                (!is_inside_workspace(&editor, label_workspace.as_deref(), &full)).then_some(full)
             })),
             on_copy_code: Some(Rc::new(|code, _, cx| {
                 cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(code));

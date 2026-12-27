@@ -7,7 +7,7 @@ use super::markdown::{FileRef, InlineSpan, MarkdownBlock, append_span_to};
 /// Allows only `http://`, `https://`, and `mailto:` with no control characters.
 #[must_use]
 pub fn is_allowed_web_url(url: &str) -> bool {
-    if url.is_empty() || url.chars().any(char::is_control) {
+    if url.is_empty() || url.chars().any(char::is_control) || has_hidden_format_character(url) {
         return false;
     }
     let lower = url.to_ascii_lowercase();
@@ -15,7 +15,11 @@ pub fn is_allowed_web_url(url: &str) -> bool {
         .strip_prefix("https://")
         .or_else(|| lower.strip_prefix("http://"))
     {
-        return !rest.is_empty() && !rest.starts_with(char::is_whitespace);
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return false;
+        }
+        let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+        return !authority.is_empty() && !authority.contains('@');
     }
     if let Some(rest) = lower.strip_prefix("mailto:") {
         return !rest.is_empty() && !rest.starts_with(char::is_whitespace);
@@ -32,6 +36,7 @@ pub fn parse_file_ref(target: &str) -> Option<FileRef> {
     if target.is_empty()
         || target.chars().any(char::is_control)
         || target.contains(char::is_whitespace)
+        || has_hidden_format_character(target)
     {
         return None;
     }
@@ -59,6 +64,28 @@ pub fn parse_file_ref(target: &str) -> Option<FileRef> {
         path: raw_path.to_owned(),
         line,
     })
+}
+
+fn has_hidden_format_character(value: &str) -> bool {
+    value.chars().any(is_bidi_or_zero_width_format)
+}
+
+fn is_bidi_or_zero_width_format(character: char) -> bool {
+    matches!(
+        character,
+        '\u{00ad}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 fn is_unc_path(path: &str) -> bool {
@@ -236,4 +263,76 @@ fn candidate_file_ref(token: &str) -> Option<FileRef> {
         return (has_ext || has_sep).then_some(file_ref);
     }
     (has_sep && has_ext).then_some(file_ref)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_allowed_web_url, parse_file_ref};
+    use crate::model::agent_config::markdown::{MarkdownBlock, parse_message_markdown};
+
+    #[test]
+    #[expect(
+        clippy::panic,
+        reason = "test asserts the parsed paragraph block variant"
+    )]
+    fn markdown_rejects_links_with_hidden_format_chars_and_web_userinfo() {
+        for hidden in [
+            "https://example.com/\u{202e}evil",
+            "https://example.com/a\u{200b}b",
+            "https://example.com/a\u{200d}b",
+            "https://example.com/a\u{feff}b",
+            "https://example.com/a\u{2066}b",
+            "https://example.com/a\u{2069}b",
+            "mailto:me@example.com\u{200b}",
+        ] {
+            assert!(!is_allowed_web_url(hidden), "should reject {hidden:?}");
+        }
+        for hidden in [
+            "src/\u{202e}main.rs",
+            "src/a\u{200b}b.rs",
+            "src/a\u{200d}b.rs",
+            "src/a\u{feff}b.rs",
+        ] {
+            assert!(parse_file_ref(hidden).is_none(), "should reject {hidden:?}");
+        }
+        for allowed in [
+            "https://example.com/@user",
+            "https://example.com/?email=me@example.com",
+            "mailto:me@example.com",
+        ] {
+            assert!(is_allowed_web_url(allowed), "should allow {allowed:?}");
+        }
+        for rejected in [
+            "https://github.com@evil.example/",
+            "https://user:pass@example.com/",
+            "http://user@example.com",
+        ] {
+            assert!(!is_allowed_web_url(rejected), "should reject {rejected:?}");
+        }
+
+        let doc = parse_message_markdown(concat!(
+            "[userinfo](https://github.com@evil.example/) ",
+            "[hidden](https://example.com/\u{202e}evil) ",
+            "src/\u{200b}bind.rs ",
+            "`src/\u{202e}bind.rs`\n"
+        ));
+        let MarkdownBlock::Paragraph(spans) = &doc.blocks[0] else {
+            panic!("paragraph expected");
+        };
+        for label in ["userinfo", "hidden"] {
+            assert!(
+                spans
+                    .iter()
+                    .filter(|span| span.text.contains(label))
+                    .all(|span| span.link.is_none() && span.file_link.is_none()),
+                "{label} must stay plain text"
+            );
+        }
+        assert!(
+            spans
+                .iter()
+                .all(|span| span.link.is_none() && span.file_link.is_none()),
+            "hidden file and web targets must stay plain text"
+        );
+    }
 }

@@ -312,7 +312,9 @@ pub(super) async fn fetch_and_decode(
             return Err("Image stream made no progress.".to_owned());
         }
     }
-    decode_image_bytes(raw, media_type)
+    tokio::task::spawn_blocking(move || decode_image_bytes(raw, media_type))
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 pub(super) fn request_image_load(
@@ -341,11 +343,11 @@ pub(super) fn request_image_load(
     let media_type = image.media_type;
     let load_session_id = session_id.clone();
     let load_image_id = image_id.clone();
-    let task = cx.background_executor().spawn(async move {
+    let task = shell.tokio_rt.spawn(async move {
         fetch_and_decode(client, load_session_id, load_image_id, media_type).await
     });
     cx.spawn(async move |this, cx| {
-        let result = task.await;
+        let result = task.await.unwrap_or_else(|err| Err(err.to_string()));
         drop(this.update(cx, |shell, cx| {
             if !matches!(
                 shell

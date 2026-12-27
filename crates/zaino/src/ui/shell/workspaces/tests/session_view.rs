@@ -4229,7 +4229,10 @@ async fn inline_image_scales_with_rem(app: &mut TestAppContext) {
             byte_len,
         },
     );
-    fixture.wait("agent-inline-image");
+    assert_eq!(
+        fixture.wait("agent-inline-image").size,
+        gpui::size(px(100.), px(50.))
+    );
     fixture.view.update(|window, _| {
         window.set_rem_size(px(24.));
         crate::ui::full_redraw(window);

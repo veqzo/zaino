@@ -2185,6 +2185,8 @@ impl DaemonClient for MockDaemonClient {
             .get(&(params.session_id.clone(), params.image_id.clone()))
             .cloned();
         Box::pin(async move {
+            // Mirror the WebSocket deadline so GPUI-only executors fail here too.
+            drop(tokio::time::sleep(std::time::Duration::ZERO));
             let Some(entry) = entry else {
                 return Err(DaemonClientError::Transport {
                     detail: "Image file not found.".to_owned(),

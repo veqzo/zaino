@@ -168,12 +168,14 @@ impl ZainoShell {
                         .text_size(unit(10.0))
                         .line_height(unit(13.0))
                         .font_family(self.fonts.mono.clone())
+                        .font_features(crate::theme::mono_no_ligatures())
                         .text_color(workspace_color(&ws.id))
                         .child(ws.name.clone())
                 }));
             if let Tab::Diff { path, .. } = tab {
                 label = label
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(12.0))
                     .tooltip(sync_tooltip(path.clone().into()));
             }

@@ -112,6 +112,7 @@ impl ZainoShell {
                             .min_w(unit(0.))
                             .truncate()
                             .font_family(self.fonts.mono.clone())
+                            .font_features(crate::theme::mono_no_ligatures())
                             .text_size(unit(12.))
                             .text_color(colors::TEXT_3.to_hsla())
                             .child(branch),

@@ -212,6 +212,7 @@ impl ZainoShell {
                     .rounded(unit(9.0))
                     .bg(colors::BG_WINDOW.to_hsla())
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(12.0))
                     .text_color(colors::TEXT.to_hsla())
                     .child(command_text),
@@ -295,6 +296,7 @@ impl ZainoShell {
                                 .debug_selector(|| "session-permission-counter".into())
                                 .flex_shrink_0()
                                 .font_family(self.fonts.mono.clone())
+                                .font_features(crate::theme::mono_no_ligatures())
                                 .text_size(unit(11.0))
                                 .text_color(colors::TEXT_MUTED.to_hsla())
                                 .child(counter),
@@ -316,6 +318,7 @@ impl ZainoShell {
                     .text_size(unit(11.0))
                     .text_color(colors::TEXT_MUTED.to_hsla())
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .child(
                         div()
                             .debug_selector(move || policy_selector.clone())
@@ -508,6 +511,7 @@ impl ZainoShell {
                         })
                         .flex_shrink_0()
                         .font_family(self.fonts.mono.clone())
+                        .font_features(crate::theme::mono_no_ligatures())
                         .text_size(unit(11.5))
                         .text_color(right_color.to_hsla())
                         .child(label.right),
@@ -531,6 +535,7 @@ impl ZainoShell {
                     .px(unit(14.0))
                     .py(unit(9.0))
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(12.0))
                     .line_height(unit(17.0))
                     .text_color(if label.danger {

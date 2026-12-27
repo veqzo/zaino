@@ -14,7 +14,8 @@ use crate::model::progress::{
     SessionProgressView, SessionStateView, StepTextFade, StepView, TICKET_TITLE_FLEX_SHRINK,
     TicketPartView,
 };
-use crate::theme::{ColorToken, colors, unit};
+use crate::motion::{SegmentColorState, step_status_color};
+use crate::theme::{colors, unit};
 use crate::ui::relative_clock::TicketTime;
 
 /// Segment width in the pill (`DESIGN.md` §16.3).
@@ -26,11 +27,12 @@ const SEGMENT_GAP: f32 = 2.0;
 /// Width of the single bar that replaces more than 12 segments: 12 * 6 + 11 * 2.
 const BAR_WIDTH: f32 = 94.0;
 
-/// Crossfade state for the open Session's pill.
+/// Crossfade and segment colour transition state for the open Session's pill.
 #[derive(Debug, Default)]
 pub(crate) struct ProgressPillState {
     session: Option<String>,
     fade: Option<StepTextFade>,
+    segments: SegmentColorState,
 }
 
 impl ProgressPillState {
@@ -45,16 +47,30 @@ impl ProgressPillState {
         if self.session.as_deref() != Some(session_id) || self.fade.is_none() {
             self.session = Some(session_id.to_owned());
             self.fade = Some(StepTextFade::new(!animate));
+            self.segments.clear();
         } else if let Some(fade) = self.fade.as_mut() {
             fade.set_reduce_motion(!animate);
         }
         if let Some(fade) = self.fade.as_mut() {
             fade.update(view.step_text(), now);
         }
+        match view {
+            ProgressView::Step(step) => match &step.segments {
+                PlanSegments::Segmented(statuses) => {
+                    self.segments.prepare(session_id, statuses, animate, now);
+                }
+                PlanSegments::Bar { .. } => self.segments.clear(),
+            },
+            ProgressView::State(_) => self.segments.clear(),
+        }
     }
 
     fn active_at(&self, now: Instant) -> bool {
-        self.fade.as_ref().is_some_and(|fade| fade.active_at(now))
+        self.fade.as_ref().is_some_and(|fade| fade.active_at(now)) || self.segments.active_at(now)
+    }
+
+    fn segment_color(&self, index: usize, status: StepStatus, now: Instant) -> gpui::Rgba {
+        self.segments.color_at(index, status, now)
     }
 
     fn phase_at(&self, now: Instant) -> f32 {
@@ -92,12 +108,13 @@ pub(crate) fn render_progress_pill(
             let position_selector =
                 format!("session-progress-position-{}-{}", step.position, step.count);
             pill = pill
-                .child(render_segments(step))
+                .child(render_segments(step, state, now))
                 .child(
                     div()
                         .debug_selector(move || position_selector.clone())
                         .flex_shrink_0()
                         .font_family(fonts.mono.clone())
+                        .font_features(crate::theme::mono_tabular_features())
                         .text_size(unit(11.0))
                         .text_color(colors::TEXT_MUTED.to_hsla())
                         .child(format!("{}/{}", step.position, step.count)),
@@ -249,6 +266,7 @@ fn ticket_number(number: u64, fonts: &FontFamilies) -> Div {
         .debug_selector(move || selector.clone())
         .flex_shrink_0()
         .font_family(fonts.mono.clone())
+        .font_features(crate::theme::mono_tabular_features())
         .text_size(unit(11.0))
         .text_color(colors::TEXT_MUTED.to_hsla())
         .child(format!("#{number}"))
@@ -268,7 +286,7 @@ fn stale_dot(tooltip: Option<&str>, time: &TicketTime) -> gpui::Stateful<Div> {
     dot
 }
 
-fn render_segments(step: &StepView) -> Div {
+fn render_segments(step: &StepView, state: &ProgressPillState, now: Instant) -> Div {
     match &step.segments {
         PlanSegments::Segmented(statuses) => div()
             .flex()
@@ -282,7 +300,7 @@ fn render_segments(step: &StepView) -> Div {
                     .w(unit(SEGMENT_WIDTH))
                     .h(unit(SEGMENT_HEIGHT))
                     .rounded(unit(2.0))
-                    .bg(step_status_color(*status).to_hsla())
+                    .bg(state.segment_color(index, *status, now))
             })),
         PlanSegments::Bar { done, total } => {
             let mut bar = div()
@@ -301,7 +319,7 @@ fn render_segments(step: &StepView) -> Div {
                         div()
                             .h_full()
                             .w(gpui::relative(done_fraction))
-                            .bg(colors::SUCCESS.to_hsla()),
+                            .bg(step_status_color(StepStatus::Done).to_hsla()),
                     );
                 }
                 if current_fraction > 0.0 {
@@ -309,7 +327,7 @@ fn render_segments(step: &StepView) -> Div {
                         div()
                             .h_full()
                             .w(gpui::relative(current_fraction))
-                            .bg(colors::ACCENT.to_hsla()),
+                            .bg(step_status_color(StepStatus::Current).to_hsla()),
                     );
                 }
             }
@@ -389,13 +407,5 @@ fn status_name(status: StepStatus) -> &'static str {
         StepStatus::Done => "done",
         StepStatus::Current => "current",
         StepStatus::Rest => "rest",
-    }
-}
-
-fn step_status_color(status: StepStatus) -> ColorToken {
-    match status {
-        StepStatus::Done => colors::SUCCESS,
-        StepStatus::Current => colors::ACCENT,
-        StepStatus::Rest => colors::TRACK,
     }
 }

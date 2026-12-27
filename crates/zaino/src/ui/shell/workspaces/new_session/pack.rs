@@ -2,7 +2,7 @@ use super::*;
 use crate::model::effective::{bar_category, category_color, category_totals, token_label};
 use crate::model::format_tokens;
 use crate::motion::Tween;
-use crate::theme::{ColorToken, colors, tabular_figures};
+use crate::theme::{ColorToken, colors};
 use crate::ui::segmented::{StackedBar, segment_fractions};
 use std::time::Duration;
 use zaino_protocol::{
@@ -299,6 +299,7 @@ fn pack_rows(config: &EffectiveComputeResult, fonts: &crate::assets::FontFamilie
                         .min_w(unit(0.))
                         .truncate()
                         .font_family(fonts.mono.clone())
+                        .font_features(crate::theme::mono_no_ligatures())
                         .text_size(unit(12.))
                         .text_color(colors::TEXT_BODY.to_hsla())
                         .child(row.name.clone()),
@@ -317,8 +318,8 @@ fn pack_rows(config: &EffectiveComputeResult, fonts: &crate::assets::FontFamilie
                         .w(unit(44.))
                         .text_right()
                         .font_family(fonts.mono.clone())
+                        .font_features(crate::theme::mono_tabular_features())
                         .text_size(unit(11.5))
-                        .font_features(tabular_figures())
                         .text_color(colors::TEXT_3.to_hsla())
                         .child(token_label(row)),
                 ),

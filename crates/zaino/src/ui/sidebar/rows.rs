@@ -112,6 +112,7 @@ impl Sidebar {
                                     .truncate()
                                     .text_size(unit(10.0))
                                     .font_family(self.fonts.mono.clone())
+                                    .font_features(crate::theme::mono_no_ligatures())
                                     .text_color(colors::TEXT_MUTED.to_hsla())
                                     .child(branch.clone())
                             }),
@@ -300,6 +301,7 @@ impl Sidebar {
             .gap(unit(4.0))
             .flex_shrink_0()
             .font_family(self.fonts.mono.clone())
+            .font_features(crate::theme::mono_no_ligatures())
             .text_size(unit(11.0))
             .text_color(colors::TEXT_MUTED.to_hsla())
             .child(format!("#{number}"));

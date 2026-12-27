@@ -613,6 +613,7 @@ impl ZainoShell {
             .debug_selector(|| "diff-pill".into())
             .flex_shrink_0()
             .font_family(self.fonts.mono.clone())
+            .font_features(crate::theme::mono_no_ligatures())
             .cursor_pointer()
             .keyboard_control()
             .on_click(cx.listener(|shell, _, _, cx| {
@@ -925,6 +926,7 @@ impl RightPanel {
                     .debug_selector(|| format!("session-context-{used}-{size}"))
                     .mb(unit(6.0))
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_color(colors::TEXT_2.to_hsla())
                     .child(format!("Context {used} / {size} tok")),
             );
@@ -1017,6 +1019,7 @@ impl RightPanel {
                     .flex_1()
                     .min_w(unit(0.0))
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(11.5))
                     .truncate()
                     .text_color(colors::TEXT_BODY.to_hsla())
@@ -1028,6 +1031,7 @@ impl RightPanel {
                     .debug_selector(|| format!("session-config-token-{}", row.name))
                     .flex_shrink_0()
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(11.0))
                     .text_color(colors::TEXT_3.to_hsla())
                     .child(token_label(row)),
@@ -1125,6 +1129,7 @@ impl RightPanel {
                     .rounded(unit(9.0))
                     .cursor_pointer()
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(11.0))
                     .bg(if selected {
                         colors::BG_SELECTED
@@ -1442,6 +1447,7 @@ impl ZainoShell {
             .size_full()
             .overflow_hidden()
             .font_family(self.fonts.mono.clone())
+            .font_features(crate::theme::mono_no_ligatures())
             .text_size(unit(12.0));
         let rem = window.rem_size();
         let (file, patch) = match &drawer.patch {
@@ -1542,6 +1548,7 @@ impl ZainoShell {
                                 div()
                                     .debug_selector(|| "diff-binary-size".into())
                                     .font_family(self.fonts.mono.clone())
+                                    .font_features(crate::theme::mono_no_ligatures())
                                     .text_size(unit(12.0))
                                     .text_color(colors::TEXT_2.to_hsla())
                                     .child(size),

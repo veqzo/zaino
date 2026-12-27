@@ -48,6 +48,7 @@ fn island_details(
                 .bg(colors::BG_CARD.to_hsla())
                 .text_size(unit(12.0))
                 .font_family(fonts.mono.clone())
+                .font_features(crate::theme::mono_no_ligatures())
                 .debug_selector(move || format!("session-island-command-{selector_command}"))
                 .child(command),
         )

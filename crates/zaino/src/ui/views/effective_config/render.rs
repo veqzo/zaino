@@ -32,6 +32,7 @@ impl EffectiveConfigView {
             .border_color(colors::BORDER.to_hsla())
             .bg(colors::BG_INPUT.to_hsla())
             .font_family(self.fonts.mono.clone())
+            .font_features(crate::theme::mono_no_ligatures())
             .text_size(unit(12.0))
             .cursor_text()
             .on_click(cx.listener(|view, _, _, cx| {
@@ -97,6 +98,7 @@ impl EffectiveConfigView {
                             .whitespace_nowrap()
                             .text_ellipsis_start()
                             .font_family(self.fonts.mono.clone())
+                            .font_features(crate::theme::mono_no_ligatures())
                             .text_size(unit(11.0))
                             .text_color(colors::TEXT_2.to_hsla())
                             .child(entry.path),

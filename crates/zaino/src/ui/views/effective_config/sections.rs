@@ -121,6 +121,7 @@ impl EffectiveConfigView {
                                 .whitespace_nowrap()
                                 .text_ellipsis_start()
                                 .font_family(self.fonts.mono.clone())
+                                .font_features(crate::theme::mono_no_ligatures())
                                 .text_size(unit(11.0))
                                 .text_color(colors::TEXT_2.to_hsla())
                                 .child(entry.path),
@@ -424,6 +425,7 @@ impl EffectiveConfigView {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(11.5))
                     .text_color(colors::TEXT_2.to_hsla())
                     .child(row.name.clone()),
@@ -434,6 +436,7 @@ impl EffectiveConfigView {
                     .whitespace_nowrap()
                     .text_ellipsis_start()
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(10.0))
                     .text_color(colors::TEXT_MUTED.to_hsla())
                     .child(row.path.clone()),
@@ -492,7 +495,7 @@ impl EffectiveConfigView {
         let token = div()
             .debug_selector(move || token_selector.clone())
             .font_family(self.fonts.mono.clone())
-            .font_features(tabular_figures())
+            .font_features(crate::theme::mono_tabular_features())
             .text_size(unit(11.0))
             .text_color(colors::TEXT_3.to_hsla())
             .child(token_label_text);

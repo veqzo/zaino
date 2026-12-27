@@ -10,8 +10,7 @@ use base64::Engine as _;
 use gpui::{
     AnyElement, ClipboardItem, ClipboardKind, Context, FocusHandle, Image, ImageFormat, ImageFrame,
     InteractiveElement as _, IntoElement as _, ObjectFit, ParentElement as _, RenderImage,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img, px,
-    rgba,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img,
 };
 use image::{AnimationDecoder as _, RgbaImage};
 use zaino_protocol::{
@@ -392,8 +391,9 @@ pub(super) fn render_inline_image(
                 .child(
                     div()
                         .id(element_id)
-                        .w(px(w))
-                        .h(px(h))
+                        .debug_selector(|| "agent-inline-image".to_owned())
+                        .w(unit(w))
+                        .h(unit(h))
                         .rounded(unit(12.0))
                         .border_1()
                         .border_color(colors::BORDER_CARD.to_hsla())
@@ -439,8 +439,8 @@ pub(super) fn render_inline_image(
             .gap(unit(6.0))
             .child(
                 div()
-                    .w(px(w))
-                    .h(px(h))
+                    .w(unit(w))
+                    .h(unit(h))
                     .rounded(unit(12.0))
                     .border_1()
                     .border_color(colors::BORDER_CARD.to_hsla())
@@ -499,7 +499,7 @@ pub(in crate::ui::shell) fn render_lightbox(
         .track_focus(&lightbox.focus)
         .absolute()
         .inset_0()
-        .bg(rgba(0x00_00_00_cc))
+        .bg(colors::IMAGE_SCRIM.to_rgba())
         .flex()
         .flex_col()
         .items_center()

@@ -4,6 +4,7 @@ use crate::ui::KeyboardControl as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
@@ -802,6 +803,7 @@ fn render_file_row(
                 .min_w(unit(0.0))
                 .overflow_hidden()
                 .font_family(fonts.mono.clone())
+                .font_features(crate::theme::mono_no_ligatures())
                 .text_size(unit(12.0))
                 .text_color(colors::TEXT.to_hsla())
                 .child(row.name.clone()),
@@ -827,6 +829,7 @@ fn render_file_row(
                     div()
                         .debug_selector(move || token_selector)
                         .font_family(fonts.mono.clone())
+                        .font_features(crate::theme::mono_no_ligatures())
                         .text_size(unit(12.0))
                         .text_color(colors::TEXT_MUTED.to_hsla())
                         .child(token_label),
@@ -896,6 +899,7 @@ fn render_frontmatter_card(frontmatter: &FrontmatterView, fonts: &FontFamilies) 
                     .bg(colors::BG_WINDOW.to_hsla())
                     .p(unit(10.0))
                     .font_family(fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(12.0))
                     .text_color(colors::TEXT_2.to_hsla())
                     .child(error.raw.clone()),
@@ -932,6 +936,7 @@ fn render_frontmatter_card(frontmatter: &FrontmatterView, fonts: &FontFamilies) 
                         .w(unit(130.0))
                         .flex_shrink_0()
                         .font_family(fonts.mono.clone())
+                        .font_features(crate::theme::mono_no_ligatures())
                         .text_size(unit(11.5))
                         .text_color(colors::TEXT_MUTED.to_hsla())
                         .child(row.key.clone()),
@@ -944,6 +949,9 @@ fn render_frontmatter_card(frontmatter: &FrontmatterView, fonts: &FontFamilies) 
                             fonts.ui.clone()
                         } else {
                             fonts.mono.clone()
+                        })
+                        .when(!row.is_description, |el| {
+                            el.font_features(crate::theme::mono_no_ligatures())
                         })
                         .text_size(unit(if row.is_description { 13.0 } else { 12.0 }))
                         .text_color(colors::TEXT_BODY.to_hsla())

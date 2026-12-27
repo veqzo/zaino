@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Font, FontStyle, FontWeight, HighlightStyle,
     InteractiveElement as _, InteractiveText, IntoElement as _, ParentElement as _, SharedString,
@@ -161,6 +162,9 @@ pub(super) fn render_inline(
             .flex_none()
             .whitespace_nowrap()
             .font_family(family)
+            .when(piece.code || file_link.is_some(), |el| {
+                el.font_features(crate::theme::mono_no_ligatures())
+            })
             .text_size(unit(size))
             .font_weight(if piece.bold {
                 FontWeight::SEMIBOLD
@@ -277,6 +281,7 @@ fn build_inline_runs(
         } else {
             fonts.ui.clone()
         };
+        let is_mono = span.code || file_link.is_some();
         let font = Font {
             family,
             weight: if span.bold {
@@ -288,6 +293,11 @@ fn build_inline_runs(
                 FontStyle::Italic
             } else {
                 FontStyle::Normal
+            },
+            features: if is_mono {
+                crate::theme::mono_no_ligatures()
+            } else {
+                gpui::FontFeatures::default()
             },
             ..Font::default()
         };

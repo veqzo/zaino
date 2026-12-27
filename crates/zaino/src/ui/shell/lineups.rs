@@ -723,6 +723,7 @@ impl LineupsPage {
                             .debug_selector(move || model_selector.clone())
                             .flex_none()
                             .font_family(self.fonts.mono.clone())
+                            .font_features(crate::theme::mono_no_ligatures())
                             .text_size(unit(12.0))
                             .text_color(colors::TEXT_3.to_hsla())
                             .child(model),

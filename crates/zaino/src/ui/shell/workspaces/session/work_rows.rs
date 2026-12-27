@@ -192,6 +192,7 @@ impl ZainoShell {
                     div()
                         .flex_shrink_0()
                         .font_family(self.fonts.mono.clone())
+                        .font_features(crate::theme::mono_no_ligatures())
                         .text_size(unit(11.5))
                         .text_color(right_color.to_hsla())
                         .child(label.right),
@@ -316,6 +317,7 @@ impl ZainoShell {
                     div()
                         .flex_shrink_0()
                         .font_family(self.fonts.mono.clone())
+                        .font_features(crate::theme::mono_no_ligatures())
                         .text_size(unit(11.5))
                         .text_color(if label.danger {
                             colors::DANGER.to_hsla()
@@ -407,6 +409,7 @@ impl ZainoShell {
                     .px(unit(14.0))
                     .py(unit(9.0))
                     .font_family(self.fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(12.0))
                     .line_height(unit(OUTPUT_LINE_HEIGHT))
                     .text_color(output_color.to_hsla())
@@ -455,6 +458,7 @@ impl ZainoShell {
                 el.border_t_1().border_color(colors::BORDER_FAINT.to_hsla())
             })
             .font_family(self.fonts.mono.clone())
+            .font_features(crate::theme::mono_no_ligatures())
             .text_size(unit(12.0))
             .line_height(gpui::relative(1.8))
             .child(

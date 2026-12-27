@@ -29,6 +29,7 @@ pub(super) struct TicketPopover {
     shell: WeakEntity<ZainoShell>,
     model: Option<Arc<Option<TicketPopoverModel>>>,
     observation: Option<Subscription>,
+    segments: crate::motion::SegmentColorState,
 }
 
 impl TicketPopover {
@@ -37,6 +38,7 @@ impl TicketPopover {
             shell,
             model: None,
             observation: None,
+            segments: crate::motion::SegmentColorState::default(),
         }
     }
 
@@ -53,21 +55,44 @@ impl TicketPopover {
     }
 
     fn overlay(
-        &self,
+        &mut self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<gpui::Div>> {
-        let model = self.model.as_ref()?.as_ref().as_ref()?;
+        let Some(model) = self
+            .model
+            .as_ref()
+            .and_then(|m| m.as_ref().as_ref())
+            .cloned()
+        else {
+            self.segments.clear();
+            return None;
+        };
+        let now = cx.background_executor().now();
+        let animate = !cx.reduce_motion() && window.is_window_active() && window.is_visible();
+        if let Some(plan) = &model.details.plan {
+            let statuses: Vec<zaino_protocol::StepStatus> =
+                plan.entries.iter().map(|entry| entry.status).collect();
+            self.segments
+                .prepare(&model.session_id, &statuses, animate, now);
+            if self.segments.active_at(now) && window.is_visible() {
+                crate::ui::next_motion_frame(window);
+            }
+        } else {
+            self.segments.clear();
+        }
         crate::ui::count_render!(crate::ui::redraw_budget::View::TicketDetails);
         let refresh_id = model.session_id.clone();
         let pin_id = model.session_id.clone();
-        let placement = placement(model, window);
+        let placement = placement(&model, window);
         let card = render_ticket_details(
             &model.details,
             TicketDetailsSize {
                 max_height: px(placement.max_height),
                 max_list_height: px(placement.max_list_height),
             },
+            &self.segments,
+            now,
             &model.first,
             cx,
             move |view: &mut Self, _, cx| {

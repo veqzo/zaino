@@ -390,6 +390,7 @@ impl UsageTable {
                             div()
                                 .truncate()
                                 .font_family(self.fonts.mono.clone())
+                                .font_features(crate::theme::mono_no_ligatures())
                                 .text_size(unit(10.5))
                                 .text_color(colors::TEXT_MUTED.to_hsla())
                                 .debug_selector(move || selector.clone())

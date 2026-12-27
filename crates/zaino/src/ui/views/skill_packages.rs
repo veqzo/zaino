@@ -245,6 +245,7 @@ fn render_package_head(
         .child(
             div()
                 .font_family(fonts.mono.clone())
+                .font_features(crate::theme::mono_no_ligatures())
                 .text_size(unit(11.0))
                 .text_color(colors::TEXT_MUTED.to_hsla())
                 .child(card.short_commit.clone()),
@@ -371,6 +372,7 @@ fn render_skill_row(
                 .border_1()
                 .border_color(colors::ACCENT_BORDER.to_hsla())
                 .font_family(fonts.mono.clone())
+                .font_features(crate::theme::mono_no_ligatures())
                 .text_size(unit(11.0))
                 .text_color(colors::ACCENT_TEXT.to_hsla())
                 .child(format!("patched  +{} −{}", patch.added, patch.removed)),
@@ -380,6 +382,7 @@ fn render_skill_row(
         div()
             .debug_selector(move || token_selector.clone())
             .font_family(fonts.mono.clone())
+            .font_features(crate::theme::mono_no_ligatures())
             .text_size(unit(11.0))
             .text_color(colors::TEXT_3.to_hsla())
             .font_features(tabular_figures())
@@ -408,6 +411,7 @@ fn render_skill_row(
                 .child(
                     div()
                         .font_family(fonts.mono.clone())
+                        .font_features(crate::theme::mono_no_ligatures())
                         .text_size(unit(11.5))
                         .text_color(colors::TEXT_BODY.to_hsla())
                         .child(skill.name.clone()),
@@ -415,6 +419,7 @@ fn render_skill_row(
                 .child(
                     div()
                         .font_family(fonts.mono.clone())
+                        .font_features(crate::theme::mono_no_ligatures())
                         .text_size(unit(10.0))
                         .text_color(colors::TEXT_MUTED.to_hsla())
                         .child(skill.store_path.clone()),
@@ -552,6 +557,7 @@ pub(crate) fn render_add_dialog(
                                 .child(
                                     div()
                                         .font_family(fonts.mono.clone())
+                                        .font_features(crate::theme::mono_no_ligatures())
                                         .text_size(unit(11.5))
                                         .text_color(colors::TEXT_BODY.to_hsla())
                                         .child(skill.name.clone()),
@@ -559,6 +565,7 @@ pub(crate) fn render_add_dialog(
                                 .child(
                                     div()
                                         .font_family(fonts.mono.clone())
+                                        .font_features(crate::theme::mono_no_ligatures())
                                         .text_size(unit(10.0))
                                         .text_color(colors::TEXT_MUTED.to_hsla())
                                         .child(skill.rel_path.clone()),
@@ -678,6 +685,7 @@ fn render_text_field(
         .flex()
         .items_center()
         .font_family(fonts.mono.clone())
+        .font_features(crate::theme::mono_no_ligatures())
         .text_size(unit(12.0))
         .cursor_text()
         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {

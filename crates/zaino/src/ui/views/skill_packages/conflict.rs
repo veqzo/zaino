@@ -23,6 +23,7 @@ pub(super) fn render_conflict_card(
         files = files.child(
             div()
                 .font_family(fonts.mono.clone())
+                .font_features(crate::theme::mono_no_ligatures())
                 .text_size(unit(11.0))
                 .text_color(colors::DANGER.to_hsla())
                 .child(file.clone()),

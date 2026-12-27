@@ -1,5 +1,7 @@
 //! Ticket details popover (`DESIGN.md` §16.3, §16.4, §11).
 
+use std::time::Instant;
+
 use gpui::{
     Context, Div, FontWeight, InteractiveElement as _, MouseButton, ParentElement as _, Pixels,
     Point, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px,
@@ -7,6 +9,7 @@ use gpui::{
 use zaino_protocol::StepStatus;
 
 use crate::model::progress::{PlanDetailsView, PlanEntryView, TicketDetails, TicketDetailsView};
+use crate::motion::SegmentColorState;
 use crate::theme::{ColorToken, colors, layout};
 use crate::ui::KeyboardControl as _;
 
@@ -104,7 +107,12 @@ impl TicketDetailsState {
     }
 }
 
-fn plan_section(plan: &PlanDetailsView, max_list_height: Pixels) -> Div {
+fn plan_section(
+    plan: &PlanDetailsView,
+    max_list_height: Pixels,
+    segments: &SegmentColorState,
+    now: Instant,
+) -> Div {
     let position_selector = format!(
         "ticket-details-plan-position-{}-{}",
         plan.position, plan.count
@@ -125,7 +133,7 @@ fn plan_section(plan: &PlanDetailsView, max_list_height: Pixels) -> Div {
                 .h(crate::theme::unit(5.0))
                 .flex_1()
                 .rounded(crate::theme::unit(3.0))
-                .bg(plan_segment_color(entry.status).to_hsla()),
+                .bg(segments.color_at(index, entry.status, now)),
         );
     }
 
@@ -282,9 +290,15 @@ fn action_button(
 }
 
 /// Renders the Ticket details card, anchored by the caller.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes view data, layout bounds, animation state and callbacks directly to the card builder"
+)]
 pub(crate) fn render_ticket_details<V: 'static>(
     view: &TicketDetailsView,
     size: TicketDetailsSize,
+    segments: &SegmentColorState,
+    now: Instant,
     first: &gpui::FocusHandle,
     cx: &mut Context<V>,
     on_refresh: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
@@ -307,7 +321,7 @@ pub(crate) fn render_ticket_details<V: 'static>(
         .gap(crate::theme::unit(8.0));
 
     if let Some(plan) = &view.plan {
-        card = card.child(plan_section(plan, size.max_list_height));
+        card = card.child(plan_section(plan, size.max_list_height, segments, now));
     }
     if let Some(ticket) = &view.ticket {
         card = ticket_rows(ticket, card);
@@ -396,14 +410,6 @@ fn status_name(status: StepStatus) -> &'static str {
         StepStatus::Done => "done",
         StepStatus::Current => "current",
         StepStatus::Rest => "rest",
-    }
-}
-
-fn plan_segment_color(status: StepStatus) -> ColorToken {
-    match status {
-        StepStatus::Done => colors::SUCCESS,
-        StepStatus::Current => colors::ACCENT,
-        StepStatus::Rest => colors::TRACK,
     }
 }
 

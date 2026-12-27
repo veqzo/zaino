@@ -343,6 +343,7 @@ fn render_code_block(
         header = header.child(
             div()
                 .font_family(fonts.mono.clone())
+                .font_features(crate::theme::mono_no_ligatures())
                 .text_size(unit(10.5))
                 .text_color(colors::TEXT_MUTED.to_hsla())
                 .child(language.unwrap_or("").to_owned()),
@@ -399,6 +400,7 @@ fn render_code_block(
                 div()
                     .flex_shrink_0()
                     .font_family(fonts.mono.clone())
+                    .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(12.0))
                     .line_height(relative(CODE_LINE_HEIGHT))
                     .whitespace_nowrap()

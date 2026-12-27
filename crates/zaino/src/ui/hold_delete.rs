@@ -481,6 +481,7 @@ impl Render for HoldDeleteDialog {
             .border_1()
             .border_color(colors::BORDER_STRONG.to_hsla())
             .font_family(self.fonts.mono.clone())
+            .font_features(crate::theme::mono_no_ligatures())
             .child(
                 div()
                     .debug_selector(|| "hold-delete-name".into())

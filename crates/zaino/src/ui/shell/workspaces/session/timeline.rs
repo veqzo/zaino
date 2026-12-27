@@ -1592,6 +1592,84 @@ mod tests {
     }
 
     #[test]
+    fn empty_finished_agent_message_removes_placeholder_row() {
+        use crate::model::agent_config::markdown_streaming::parse_tail_incremental;
+
+        for source in ["   \n\n  ", "[x]: https://example.com"] {
+            let mut timeline = super::Timeline::default();
+            let mut ingest = |seq, event| {
+                timeline.ingest(super::PreparedEvent::from_wire(
+                    super::SessionEventEnvelope {
+                        session_id: "s".into(),
+                        seq,
+                        timestamp_ms: seq,
+                        event,
+                    },
+                ));
+            };
+            ingest(
+                1,
+                super::SessionEventKind::AgentUpdate {
+                    update: serde_json::json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "t-before",
+                        "title": "Before",
+                        "status": "completed",
+                    }),
+                },
+            );
+            ingest(
+                2,
+                super::SessionEventKind::AgentMessageChunk {
+                    text: source.into(),
+                },
+            );
+            ingest(
+                3,
+                super::SessionEventKind::AgentUpdate {
+                    update: serde_json::json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "t-after",
+                        "title": "After",
+                        "status": "completed",
+                    }),
+                },
+            );
+            let job = timeline.take_agent_parse_jobs().pop().unwrap();
+            let (changed, next_job) = timeline.apply_agent_parse_result(
+                &job.generation,
+                job.msg_id,
+                parse_tail_incremental(job.request),
+            );
+            assert!(changed);
+            assert!(next_job.is_none());
+
+            let labels: Vec<String> = timeline
+                .rows
+                .iter()
+                .map(|row| match &row.content {
+                    super::Content::AgentBlock(b) => format!("agent:{}", b.block.plain_text()),
+                    super::Content::WorkGroup(g) => format!("tool:{}", g.tools[0].id),
+                    _ => "other".into(),
+                })
+                .collect();
+            assert_eq!(
+                labels,
+                vec!["tool:t-before", "tool:t-after"],
+                "source {source:?} must leave no placeholder row"
+            );
+            assert_eq!(
+                timeline
+                    .tools
+                    .get("t-after")
+                    .and_then(|&seq| timeline.row_index_by_seq(seq)),
+                Some(1),
+                "source {source:?} must keep following tool index accurate"
+            );
+        }
+    }
+
+    #[test]
     fn permission_rows_show_hidden_characters_and_keep_the_wire_answer() {
         let hostile = format!("a \u{202e}\u{1b}\u{200b}\nb{}c", " ".repeat(200));
         let shown = "a \\u{202e}\\u{1b}\\u{200b}\nb\\x20{200}c";

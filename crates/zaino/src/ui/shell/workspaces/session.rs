@@ -949,6 +949,13 @@ impl ZainoShell {
                     .child(render.text(0, Part::new(text.clone()))),
             ),
             Content::AgentBlock(block_row) => {
+                if matches!(
+                    block_row.block.as_ref(),
+                    crate::model::agent_config::markdown::MarkdownBlock::Paragraph(inlines)
+                        if inlines.is_empty()
+                ) {
+                    return div().into_any_element();
+                }
                 self.render_agent_block(id, seq, block_row, shell, &render)
             }
             Content::Permission(permission) => {

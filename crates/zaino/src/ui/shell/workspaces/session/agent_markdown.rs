@@ -176,10 +176,15 @@ impl Timeline {
         let finished = &state.finished_blocks;
         let open = &state.open_blocks;
         let total_blocks = finished.len() + open.len();
+        let is_finished = state.finished;
         let msg_seq = state.msg_seq;
         let fresh = state.fresh;
 
         if total_blocks == 0 {
+            if is_finished {
+                self.rows.drain(range.clone());
+                self.list.splice(range, 0);
+            }
             return;
         }
 

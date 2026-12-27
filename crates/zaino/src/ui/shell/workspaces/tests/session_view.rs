@@ -4287,7 +4287,7 @@ async fn archiving_releases_session_images(app: &mut TestAppContext) {
                 cx,
             );
             shell.archive_session(&id, cx);
-        })
+        });
     });
     fixture.wait("workspace-no-tabs");
     fixture.root_shell.update(&mut fixture.view, |shell, _| {

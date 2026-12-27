@@ -71,8 +71,6 @@ pub(crate) struct Outgoing(Arc<Frames>);
 pub(crate) struct Frames {
     notification: JsonRpcNotification,
     current: OnceLock<Result<Frame, FrameTooLarge>>,
-    /// For a Client without Session Progress.
-    legacy: OnceLock<Result<Frame, FrameTooLarge>>,
 }
 
 impl Deref for Outgoing {
@@ -88,7 +86,6 @@ impl Outgoing {
         Self(Arc::new(Frames {
             notification,
             current: OnceLock::new(),
-            legacy: OnceLock::new(),
         }))
     }
 
@@ -103,20 +100,23 @@ impl Outgoing {
     /// The checked wire frame. `adapt` changes the event of a Session for an older Client.
     pub(crate) fn frame(
         &self,
-        adapt: Option<fn(&mut serde_json::Value)>,
+        adapt: Option<impl Fn(&mut serde_json::Value)>,
     ) -> Result<Frame, FrameTooLarge> {
         let encode =
             |notification: &JsonRpcNotification| Frame::encode(notification, &notification.method);
         match adapt {
-            Some(adapt) if self.method == NOTIFY_SESSION_EVENT => self.0.legacy.get_or_init(|| {
+            Some(adapt) if self.method == NOTIFY_SESSION_EVENT => {
                 let mut notification = self.0.notification.clone();
                 if let Some(event) = notification.params.as_mut() {
                     adapt(event);
                 }
                 encode(&notification)
-            }),
-            _ => self.0.current.get_or_init(|| encode(&self.0.notification)),
+            }
+            _ => self
+                .0
+                .current
+                .get_or_init(|| encode(&self.0.notification))
+                .clone(),
         }
-        .clone()
     }
 }

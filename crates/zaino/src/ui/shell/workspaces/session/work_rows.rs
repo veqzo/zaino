@@ -137,6 +137,21 @@ impl ZainoShell {
         render: &mut RowRender<'_>,
     ) -> Div {
         let group_open = group.is_open(opened_work);
+        let preparing = group.tools.iter().any(|tool| {
+            tool.title.ends_with("render_view")
+                && matches!(
+                    tool.status,
+                    super::timeline::ToolStatus::InProgress | super::timeline::ToolStatus::Pending
+                )
+        });
+        let preparing_line = || {
+            marked("preparing-view", seq)
+                .text_color(colors::TEXT_MUTED.to_hsla())
+                .child("Preparing view…")
+        };
+        if preparing && group.tools.len() == 1 {
+            return div().child(preparing_line());
+        }
         if group.tools.len() == 1 {
             return self.single_work_item(
                 ctx,
@@ -250,7 +265,7 @@ impl ZainoShell {
             }
             container = container.child(div().overflow_hidden().opacity(progress).child(items_col));
         }
-        container
+        container.when(preparing, |group| group.child(preparing_line()))
     }
 
     fn single_work_item(

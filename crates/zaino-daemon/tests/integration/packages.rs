@@ -1925,6 +1925,105 @@ fn package_add_rejects_embedded_credentials_and_disallowed_protocols_and_ignores
     );
 }
 
+const RICH_VIEWS_PACKAGE: &str = "rich-views";
+const RICH_VIEWS_SKILL: &str = "skills/rich-views/SKILL.md";
+const NATIVE_SKILL_ROOTS: [(&str, &str); 4] = [
+    ("claude", ".claude"),
+    ("agy", ".gemini/config"),
+    ("codex", ".codex"),
+    ("opencode", ".config/opencode"),
+];
+
+#[expect(clippy::expect_used, reason = "test helper")]
+fn rich_views_skill_text() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(RICH_VIEWS_SKILL);
+    fs::read_to_string(&path).expect("read workspace Rich Views skill")
+}
+
+fn rich_views_fixture() -> (BareRepoFixture, String) {
+    let skill = rich_views_skill_text();
+    let fixture = BareRepoFixture::new(RICH_VIEWS_PACKAGE);
+    fixture.write_file(RICH_VIEWS_SKILL, &skill);
+    fixture.commit_and_push("add Rich Views skill");
+    (fixture, skill)
+}
+
+#[expect(clippy::expect_used, reason = "test helper")]
+fn run_daemon_ok(home: &TempDir, args: &[&str]) -> String {
+    let out = daemon_cmd(home).args(args).output().expect("run daemon");
+    assert!(
+        out.status.success(),
+        "zaino-daemon {args:?} failed:\nstdout: {}\nstderr: {}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    stdout_text(&out)
+}
+
+#[expect(clippy::expect_used, reason = "test helper")]
+fn ready_rich_views_skill(home: &TempDir) {
+    let fixture = rich_views_fixture().0;
+    let stdout = run_daemon_ok(home, &["package", "add", &fixture.repo_arg()]);
+    assert!(stdout.contains("Added package `rich-views`"), "{stdout}");
+    let store_skill = home.path().join(".zaino").join(RICH_VIEWS_SKILL);
+    assert!(store_skill.is_file(), "{}", store_skill.display());
+    run_daemon_ok(home, &["generate"]);
+    for (harness, root) in NATIVE_SKILL_ROOTS {
+        let native = home.path().join(root).join("skills/rich-views/SKILL.md");
+        assert!(native.is_file(), "{harness}: missing {}", native.display());
+        let content = fs::read_to_string(&native).expect("read native skill");
+        assert!(
+            content.contains("render_view"),
+            "{harness}: native skill lost render_view guidance"
+        );
+    }
+}
+
+#[test]
+fn rich_views_package_add_and_generate_enables_skill_for_every_harness() {
+    let skill = rich_views_skill_text();
+    assert!(
+        skill.lines().count() <= 60,
+        "Rich Views skill has {} lines, limit is 60",
+        skill.lines().count()
+    );
+
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+    ready_rich_views_skill(&home);
+    let store = home.path().join(".zaino");
+    assert!(store.join("packages/rich-views.toml").is_file());
+    assert_eq!(
+        fs::read_to_string(store.join(RICH_VIEWS_SKILL)).expect("read vendored skill"),
+        skill
+    );
+}
+
+#[test]
+fn rich_views_package_remove_and_generate_disables_skill_for_every_harness() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+    ready_rich_views_skill(&home);
+
+    let stdout = run_daemon_ok(&home, &["package", "remove", RICH_VIEWS_PACKAGE]);
+    assert!(stdout.contains("Removed package `rich-views`"), "{stdout}");
+    let store = home.path().join(".zaino");
+    assert!(!store.join("packages/rich-views.toml").exists());
+    assert!(!store.join(RICH_VIEWS_SKILL).exists());
+
+    run_daemon_ok(&home, &["generate"]);
+    for (harness, root) in NATIVE_SKILL_ROOTS {
+        let native = home.path().join(root).join("skills/rich-views/SKILL.md");
+        assert!(
+            !native.exists(),
+            "{harness}: native skill remains at {}",
+            native.display()
+        );
+    }
+}
+
 fn check_added_manifest(store: &std::path::Path, commit: &str) -> anyhow::Result<()> {
     use anyhow::Context as _;
     // Manifest written under packages/acme-skills.toml.

@@ -1155,6 +1155,7 @@ impl ZainoShell {
                 Some(Tab::Session(session)) => format!("session-{session}"),
                 Some(Tab::NewSession) => "new-session".to_owned(),
                 Some(Tab::Diff { session, path }) => format!("diff-{session}-{path}"),
+                Some(Tab::View { session, seq, .. }) => format!("view-{session}-{seq}"),
                 None => "workspace".to_owned(),
             },
         }
@@ -1643,6 +1644,23 @@ impl ZainoShell {
         {
             overlays.push(overlay);
         }
+        if let Some(lightbox) = &self.workspace_shell.sessions.images.lightbox {
+            let cached = self
+                .workspace_shell
+                .sessions
+                .images
+                .get(&lightbox.session_id, &lightbox.image.image_id);
+            overlays.push(
+                Layer::Palette
+                    .raise(workspaces::session::agent_images::render_lightbox(
+                        lightbox,
+                        cached,
+                        cx.reduce_motion(),
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
+        }
         overlays
     }
 }
@@ -1681,6 +1699,7 @@ impl Render for OverlayWake {
 
 impl Render for ZainoShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.workspace_shell.sessions.images.begin_frame(cx);
         if let Some(remote) = &self.selected_remote {
             self.clock.update(cx, |clock, _| clock.hide());
             return div().size_full().child(remote.clone()).into_any_element();

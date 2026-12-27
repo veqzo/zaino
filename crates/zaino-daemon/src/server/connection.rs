@@ -220,9 +220,10 @@ async fn send_notifications<S: Sink<Message> + Unpin>(
     held: &mut VecDeque<Outgoing>,
     client: Option<&zaino_protocol::ClientCapabilities>,
 ) -> bool {
-    let adapt = client
-        .is_some_and(|c| !c.session_progress)
-        .then_some(handlers::session::adapt_legacy_event as fn(&mut serde_json::Value));
+    let adapt = (!client.is_some_and(|c| c.session_progress && c.agent_images && c.rich_views))
+        .then_some(|event: &mut serde_json::Value| {
+            handlers::session::adapt_session_event(client, event);
+        });
     let lists = client.is_some_and(|c| c.list_notifications);
     while let Some(notif) = held.pop_front() {
         if lists || notif.method != NOTIFY_LISTS_CHANGED {

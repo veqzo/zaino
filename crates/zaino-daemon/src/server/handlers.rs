@@ -39,8 +39,9 @@ use packages::{
 };
 use session::{
     handle_session_archive, handle_session_cancel, handle_session_create, handle_session_get,
-    handle_session_list, handle_session_permission, handle_session_prompt, handle_session_set_mode,
-    handle_session_set_model, handle_session_subscribe,
+    handle_session_image_read, handle_session_list, handle_session_permission,
+    handle_session_prompt, handle_session_set_mode, handle_session_set_model,
+    handle_session_subscribe,
 };
 use status::{
     handle_daemon_restart, handle_daemon_status, handle_directories_suggest,
@@ -180,14 +181,9 @@ pub(crate) async fn dispatch_request(
         Method::SessionProgressRefresh => session::refresh(state, req.params, cancellation).await,
         Method::SessionProgressShown => session::shown(state, visibility, req.params),
         Method::SessionSubscribe => {
-            handle_session_subscribe(
-                state,
-                visibility,
-                req.params,
-                client.as_ref().is_some_and(|c| c.session_progress),
-            )
-            .await
+            handle_session_subscribe(state, visibility, req.params, client.as_ref()).await
         }
+        Method::SessionImageRead => handle_session_image_read(state, req.params).await,
         Method::RequestCancel => Err(JsonRpcError::method_not_found(&req.method)),
     };
 

@@ -231,11 +231,24 @@ pub(super) async fn handle_session_archive(
     to_json(&SessionArchiveResult { session })
 }
 
+pub(super) async fn handle_session_image_read(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: zaino_protocol::SessionImageReadParams = parse_required_params(params)?;
+    let result = state
+        .sessions
+        .read_image(&parsed)
+        .await
+        .map_err(JsonRpcError::domain_error)?;
+    to_json(&result)
+}
+
 pub(super) async fn handle_session_subscribe(
     state: &ServerState,
     visibility: &crate::session::ticket_cache::Visibility,
     params: Option<Value>,
-    session_progress: bool,
+    client: Option<&zaino_protocol::ClientCapabilities>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SessionSubscribeParams = parse_required_params(params)?;
     let result = state
@@ -248,9 +261,10 @@ pub(super) async fn handle_session_subscribe(
     });
     state.sessions.visibility_changed();
     let mut wire = to_json(&result)?;
-    if !session_progress && let Some(events) = wire["events"].as_array_mut() {
+
+    if let Some(events) = wire["events"].as_array_mut() {
         for event in events {
-            adapt_legacy_event(event);
+            adapt_session_event(client, event);
         }
     }
     Ok(wire)
@@ -267,6 +281,26 @@ pub(in crate::server) fn adapt_legacy_event(envelope: &mut Value) {
         && let Some(entries) = zaino_protocol::main_plan_entries(&event["update"])
     {
         event["update"] = serde_json::json!({"sessionUpdate":"plan","entries":entries});
+    }
+}
+
+/// Adapts `agent_image_attached` to a plain-text `agent_message_chunk` for Clients
+/// that do not advertise `agent_images`.
+pub(in crate::server) fn adapt_legacy_image_event(envelope: &mut Value) {
+    let event = &mut envelope["event"];
+    if event["kind"] == "agent_image_attached" {
+        let name = event["name"].as_str().unwrap_or("image");
+        let caption = event["caption"].as_str();
+        let width = event["width"]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(0);
+        let height = event["height"]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(0);
+        let text = zaino_protocol::image_fallback_text(name, caption, width, height);
+        *event = serde_json::json!({"kind":"agent_message_chunk","text":text});
     }
 }
 
@@ -321,4 +355,31 @@ pub(super) async fn unpin(
         )
         .await?;
     to_json(&zaino_protocol::RefreshProgressResult { progress })
+}
+
+pub(in crate::server) fn adapt_session_event(
+    client: Option<&zaino_protocol::ClientCapabilities>,
+    envelope: &mut Value,
+) {
+    if !client.is_some_and(|c| c.session_progress) {
+        adapt_legacy_event(envelope);
+    }
+    if !client.is_some_and(|c| c.agent_images) {
+        adapt_legacy_image_event(envelope);
+    }
+    if !client.is_some_and(|c| c.rich_views) && envelope["event"]["kind"] == "agent_view" {
+        let text = zaino_protocol::rich_view::parse_view(&envelope["event"]["view"]).map_or_else(
+            |reason| format!("Invalid view: {reason}"),
+            |view| view.text(),
+        );
+        let fence = "~".repeat(
+            text.lines()
+                .map(|line| line.trim_start().chars().take_while(|c| *c == '~').count())
+                .max()
+                .unwrap_or_default()
+                .max(2)
+                + 1,
+        );
+        envelope["event"] = serde_json::json!({"kind":"agent_message_chunk","text":format!("\n\n{fence}text\n{text}\n{fence}\n\n")});
+    }
 }

@@ -48,6 +48,14 @@ fn capture_client_views() -> anyhow::Result<()> {
     let (work_closed, work_folded) = runtime.block_on(work_lines::populate_work_lines(&client))?;
     let (md_full, md_streaming) =
         runtime.block_on(agent_markdown::populate_agent_markdown(&client))?;
+    let scaled = runtime.block_on(rich_view::populate(&client, "scaled"))?;
+    let graph = runtime.block_on(rich_view::populate(&client, "graph"))?;
+    let numbers = runtime.block_on(rich_view::populate(&client, "numbers"))?;
+    let overflow = runtime.block_on(rich_view::populate(&client, "overflow"))?;
+    let unknown = runtime.block_on(rich_view::populate(&client, "unknown"))?;
+    let widgets = runtime.block_on(rich_view::populate(&client, "widgets"))?;
+    let table = runtime.block_on(rich_view::populate(&client, "table"))?;
+    let agent_img_session = runtime.block_on(agent_image::populate_agent_image(&client))?;
     let perm_demo = runtime.block_on(permission_card::populate(&client))?;
     client.set_suggestions(zaino_protocol::DirectoriesSuggestResult {
         directories: vec![zaino_protocol::SuggestedDirectory {
@@ -167,6 +175,14 @@ fn capture_client_views() -> anyhow::Result<()> {
             cx.notify();
         })?;
         app.run_until_parked_with_frame();
+        if name == "451-graph" {
+            let mut view = gpui::VisualTestContext::from_window(window.into(), &app);
+            let node = view
+                .debug_bounds("session-graph-node-1")
+                .context("missing daemon node")?;
+            view.simulate_click(node.center(), gpui::Modifiers::default());
+            view.run_until_parked_with_frame();
+        }
         let image = app
             .capture_screenshot(window.into())
             .context("cannot render Client")?;
@@ -652,6 +668,47 @@ fn capture_client_views() -> anyhow::Result<()> {
             .update(cx, |page, cx| page.set_ui_scale(UiScale::Largest, cx));
     })?;
     agent_markdown::capture_agent_markdown_shots(&md_full, &md_streaming, &mut shot)?;
+    agent_image::capture_agent_image_shots(&agent_img_session, &mut shot)?;
+    for (name, id, scale) in [
+        ("451-graph", &graph, UiScale::Normal),
+        ("449-numbers", &numbers, UiScale::Normal),
+        ("449-numbers-150", &scaled, UiScale::Largest),
+        ("449-overflow", &overflow, UiScale::Normal),
+        ("449-unknown", &unknown, UiScale::Normal),
+        ("450-tabs-bars", &widgets, UiScale::Normal),
+    ] {
+        shot(name, &|s, _, cx| {
+            s.close_image_lightbox(cx);
+            s.toast_view.update(cx, super::toast::ToastView::clear);
+            s.settings_page
+                .update(cx, |page, cx| page.set_ui_scale(scale, cx));
+            s.change_workspace_tabs(cx, |m| m.open_session(id, false));
+        })?;
+    }
+    shot("452-view-tab", &|s, _, cx| {
+        s.close_image_lightbox(cx);
+        s.toast_view.update(cx, super::toast::ToastView::clear);
+        s.settings_page
+            .update(cx, |page, cx| page.set_ui_scale(UiScale::Normal, cx));
+        s.change_workspace_tabs(cx, |m| {
+            m.open_session(&graph, false);
+            m.open(Tab::View {
+                session: graph.clone(),
+                seq: 2,
+                title: "Path of a prompt".into(),
+            })
+        });
+    })?;
+    shot("450-table-sorted", &|s, _, cx| {
+        s.toast_view.update(cx, super::toast::ToastView::clear);
+        s.settings_page
+            .update(cx, |page, cx| page.set_ui_scale(UiScale::Normal, cx));
+        s.change_workspace_tabs(cx, |m| m.open_session(&table, false));
+        s.screenshot_rich_view_table(&table, 2, &[0], Some((2, true)), "", cx);
+    })?;
+    shot("450-table-filtered", &|s, _, cx| {
+        s.screenshot_rich_view_table(&table, 2, &[0], Some((2, true)), "harness", cx);
+    })?;
     shot("05-island-collapsed", &|s, _, cx| {
         s.settings_page
             .update(cx, |page, cx| page.set_ui_scale(UiScale::Normal, cx));
@@ -728,9 +785,11 @@ fn capture_client_views() -> anyhow::Result<()> {
     Ok(())
 }
 
+mod agent_image;
 mod agent_markdown;
 mod daemons;
 mod design_pictures;
 mod permission_card;
 mod plan_pill;
+mod rich_view;
 mod work_lines;

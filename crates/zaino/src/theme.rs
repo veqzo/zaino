@@ -71,6 +71,8 @@ impl From<ColorToken> for Hsla {
 /// Core Zaino dark-mode colour tokens (`DESIGN.md` §2).
 pub mod colors {
     use super::ColorToken;
+    /// Backdrop behind an expanded Session image.
+    pub const IMAGE_SCRIM: ColorToken = ColorToken::alpha(0x00_00_00_cc);
 
     /// Window, sidebar, and code inset background (`#0c0c0d`).
     pub const BG_WINDOW: ColorToken = ColorToken::opaque(0x0c_0c_0d);

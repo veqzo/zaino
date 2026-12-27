@@ -192,6 +192,8 @@ pub(super) enum Content {
     User(SharedString),
     ChildResult(SharedString),
     AgentBlock(AgentBlockRow),
+    View(super::rich_view::ViewRow),
+    AgentImage(super::agent_images::AgentImageRow),
     Permission(Permission),
     WorkGroup(WorkGroupRow),
 }
@@ -238,6 +240,8 @@ impl Content {
         match self {
             Self::User(text) | Self::ChildResult(text) => vec![Part::new(text.clone())],
             Self::AgentBlock(block_row) => super::agent_markdown::block_parts(&block_row.block),
+            Self::View(_) => Vec::new(),
+            Self::AgentImage(image) => vec![Part::new(image.label())],
             Self::Permission(permission) => permission.parts(),
             Self::WorkGroup(group) => group.parts(opened_work),
         }
@@ -495,6 +499,18 @@ impl Timeline {
         }
     }
 
+    pub(in crate::ui::shell::workspaces) fn view_row(
+        &self,
+        seq: u64,
+    ) -> Option<&super::rich_view::ViewRow> {
+        self.rows.iter().find_map(|row| match &row.content {
+            Content::View(view) if row.seq == seq => Some(view),
+            _ => None,
+        })
+    }
+    pub(in crate::ui::shell::workspaces) fn is_replaying(&self) -> bool {
+        self.replay.is_some()
+    }
     /// The last applied sequence number and the counts of unanswered requests and rows.
     #[cfg(test)]
     pub(in crate::ui::shell) fn replay_state(&self) -> (u64, usize, usize) {
@@ -666,6 +682,32 @@ impl Timeline {
             SessionEventKind::AgentMessageChunk { text } => {
                 self.thinking = false;
                 self.append_message(&text, live);
+            }
+            SessionEventKind::AgentView { view } => {
+                self.thinking = false;
+                self.push(Content::View(super::rich_view::ViewRow::new(&view)), live);
+            }
+            SessionEventKind::AgentImageAttached {
+                image_id,
+                name,
+                caption,
+                media_type,
+                width,
+                height,
+                ..
+            } => {
+                self.thinking = false;
+                self.push(
+                    Content::AgentImage(super::agent_images::AgentImageRow {
+                        image_id,
+                        name: name.into(),
+                        caption: caption.map(Into::into),
+                        media_type,
+                        width,
+                        height,
+                    }),
+                    live,
+                );
             }
             SessionEventKind::PermissionRequested {
                 request_id,

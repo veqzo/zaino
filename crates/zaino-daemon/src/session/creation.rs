@@ -178,7 +178,7 @@ impl SessionManager {
             parent_id,
             pending_results: std::collections::VecDeque::new(),
             login_mode: launch.login_mode,
-            orchestration: launch.authorization.is_some(),
+            orchestration: launch.orchestration,
             authorization: launch.authorization.take(),
             dto: dto.clone(),
             cwd,

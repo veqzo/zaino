@@ -87,6 +87,34 @@ fn path_parts_equal(left: &str, right: &str) -> bool {
 }
 
 impl Timeline {
+    pub(super) fn message_text(&self, seq: u64) -> Option<String> {
+        let index = self.rows.iter().position(|row| row.seq == seq)?;
+        let boundary =
+            |row: &Row| matches!(row.content, Content::User(_) | Content::ChildResult(_));
+        let start = self.rows[..index]
+            .iter()
+            .rposition(boundary)
+            .map_or(0, |i| i + 1);
+        let mut parts = Vec::new();
+        let mut has_view = false;
+        for row in self.rows[start..].iter().take_while(|row| !boundary(row)) {
+            match &row.content {
+                Content::AgentBlock(block) if block.is_first => {
+                    parts.push(self.agent_message_raw(block.msg_id)?.to_owned());
+                }
+                Content::View(super::rich_view::ViewRow::Ready(view, _)) => {
+                    has_view = true;
+                    parts.push(view.text());
+                }
+                _ => {}
+            }
+        }
+        if !has_view && let Content::AgentBlock(block) = &self.rows[index].content {
+            return self.agent_message_raw(block.msg_id).map(str::to_owned);
+        }
+        Some(parts.join("\n"))
+    }
+
     pub(super) fn agent_message_raw(&self, msg_id: u64) -> Option<&str> {
         self.agent_messages
             .get(&msg_id)
@@ -500,11 +528,11 @@ impl ZainoShell {
                                 .sessions
                                 .timelines
                                 .get(&copy_session)
-                                .and_then(|timeline| timeline.agent_message_raw(msg_id))
+                                .and_then(|timeline| timeline.message_text(seq))
                             {
                                 cx.write_clipboard(
                                     ClipboardKind::Standard,
-                                    ClipboardItem::new_string(raw.to_owned()),
+                                    ClipboardItem::new_string(raw),
                                 );
                             }
                         }));

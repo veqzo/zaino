@@ -1,6 +1,7 @@
 //! Authenticated localhost WebSocket [`DaemonClient`] implementation.
 
 mod connection;
+use super::cancel_frame;
 use connection::run_ws_loop;
 
 use std::collections::HashMap;
@@ -565,6 +566,8 @@ impl DaemonClient for WsDaemonClient {
                 client_version: env!("CARGO_PKG_VERSION").to_owned(),
                 capabilities: ClientCapabilities {
                     session_progress: true,
+                    agent_images: true,
+                    rich_views: true,
                     live_notifications: true,
                     list_notifications: true,
                 },
@@ -854,6 +857,16 @@ impl DaemonClient for WsDaemonClient {
         Box::pin(async move { self.call(METHOD_SESSION_SUBSCRIBE, Some(&params)).await })
     }
 
+    fn session_image_read(
+        &self,
+        p: zaino_protocol::SessionImageReadParams,
+    ) -> ClientFuture<'_, zaino_protocol::SessionImageReadResult> {
+        Box::pin(async move {
+            self.call(zaino_protocol::METHOD_SESSION_IMAGE_READ, Some(&p))
+                .await
+        })
+    }
+
     /// Set the manual Ticket binding.
     fn session_progress_pin(
         &self,
@@ -897,20 +910,6 @@ impl DaemonClient for WsDaemonClient {
     fn subscribe_notifications(&self) -> broadcast::Receiver<DaemonNotification> {
         self.notifications.subscribe()
     }
-}
-
-fn cancel_frame(id: i64) -> Result<Frame, DaemonClientError> {
-    let params = serde_json::to_value(zaino_protocol::CancelRequestParams {
-        id: RequestId::Number(id),
-    })?;
-    let notification = JsonRpcNotification::new(zaino_protocol::METHOD_REQUEST_CANCEL, params);
-    Frame::encode(&notification, zaino_protocol::METHOD_REQUEST_CANCEL).map_err(|err| {
-        DaemonClientError::RequestTooLarge {
-            method: err.method,
-            size: err.bytes,
-            limit: err.limit,
-        }
-    })
 }
 
 async fn send_with_timeout<S>(sink: &mut S, message: Message) -> Result<(), String>

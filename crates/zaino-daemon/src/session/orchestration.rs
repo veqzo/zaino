@@ -263,6 +263,120 @@ impl SessionManager {
         Ok(result)
     }
 
+    pub(crate) async fn render_view(&self, session_id: &str, view: Value) -> Result<(), String> {
+        let entry = self.lookup(session_id).await.map_err(|e| e.to_string())?;
+        let mut guard = entry.record.lock().await;
+        if guard.dto.archived || guard.archiving {
+            return Err("Session is archived or archiving.".into());
+        }
+        super::record_and_emit(
+            &mut guard,
+            &self.notifications,
+            SessionEventKind::AgentView { view },
+        );
+        Ok(())
+    }
+    pub(crate) async fn attach_image(
+        &self,
+        session_id: &str,
+        raw_path: String,
+        raw_name: Option<String>,
+        raw_caption: Option<String>,
+    ) -> Result<Value, String> {
+        let entry = self
+            .lookup(session_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        let session_dir = self.store.session_dir(session_id);
+        let inspected = tokio::task::spawn_blocking(move || {
+            let inspected = super::images::inspect_image_file(
+                &raw_path,
+                raw_name.as_deref(),
+                raw_caption.as_deref(),
+            )?;
+
+            Ok::<_, super::images::ImageError>(inspected)
+        })
+        .await
+        .map_err(|_| "Image inspection task failed.".to_owned())?
+        .map_err(|err| err.to_string())?;
+        let mut guard = entry.record.lock().await;
+        if guard.dto.archived || guard.archiving {
+            return Err("Session is archived or archiving.".into());
+        }
+        let inspected = tokio::task::spawn_blocking(move || {
+            super::images::store_session_image(&session_dir, &inspected)?;
+            Ok::<_, super::images::ImageError>(inspected)
+        })
+        .await
+        .map_err(|_| "Image storage task failed.".to_owned())?
+        .map_err(|err| err.to_string())?;
+        let byte_len = inspected.bytes.len() as u64;
+        let response = serde_json::json!({
+            "image_id": inspected.image_id,
+            "name": inspected.name,
+            "caption": inspected.caption,
+            "media_type": inspected.media_type,
+            "width": inspected.width,
+            "height": inspected.height,
+            "byte_len": byte_len,
+        });
+        let event = SessionEventKind::AgentImageAttached {
+            image_id: inspected.image_id,
+            name: inspected.name,
+            caption: inspected.caption,
+            media_type: inspected.media_type,
+            width: inspected.width,
+            height: inspected.height,
+            byte_len,
+        };
+        super::record_and_emit(&mut guard, &self.notifications, event);
+        Ok(response)
+    }
+
+    pub(crate) async fn read_image(
+        &self,
+        params: &zaino_protocol::SessionImageReadParams,
+    ) -> Result<zaino_protocol::SessionImageReadResult, String> {
+        if self.wait_loaded().await.is_err() {
+            return Err("Session list is not available.".to_owned());
+        }
+        let _entry = self
+            .lookup(&params.session_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        let session_dir = self.store.session_dir(&params.session_id);
+        let image_id = params.image_id.clone();
+        let offset = params.offset;
+        let length = params.length;
+        tokio::task::spawn_blocking(move || {
+            super::images::read_session_image_chunk(&session_dir, &image_id, offset, length)
+        })
+        .await
+        .map_err(|_| "Image read task failed.".to_owned())?
+        .map_err(|err| err.to_string())
+    }
+
+    pub(crate) async fn caller_has_orchestration(&self, authorization: &str) -> Option<bool> {
+        if self.wait_loaded().await.is_err() {
+            return None;
+        }
+        let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
+        for entry in entries {
+            let record = entry.record.lock().await;
+            if !record.dto.archived
+                && !record.archiving
+                && record.acp.is_some()
+                && record.authorization.as_ref().is_some_and(|expected| {
+                    bool::from(expected.as_bytes().ct_eq(authorization.as_bytes()))
+                })
+            {
+                return Some(record.orchestration);
+            }
+        }
+        None
+    }
+
     pub(crate) async fn caller(
         &self,
         authorization: &str,

@@ -24,6 +24,7 @@ use super::credential_relay::{self, RelayedLink, Repair};
 
 pub(super) struct PreparedLaunch {
     pub(super) login_mode: zaino_harness::LoginMode,
+    pub(super) orchestration: bool,
     pub(super) authorization: Option<String>,
     pub(super) spec: AcpLaunchSpec,
     pub(super) metadata: Value,
@@ -102,6 +103,7 @@ pub(super) fn prepare(
     let previous = previous.map(|(enabled, _)| enabled);
     let mut launch = PreparedLaunch {
         login_mode,
+        orchestration: false,
         authorization: None,
         spec: adapter.launch_spec(cwd),
         metadata: Value::Null,
@@ -362,12 +364,11 @@ fn install_plan(
         }
         write_plan_files(root, plan.files)?;
     }
+    launch.orchestration = enabled;
     match plan.mcp {
         zaino_harness::McpInjection::JsonFile(native) => {
-            if enabled {
-                launch.authorization =
-                    configure_server(root, &native, endpoint, config_exists && !refresh)?;
-            }
+            launch.authorization =
+                configure_server(root, &native, endpoint, enabled, config_exists && !refresh)?;
         }
         zaino_harness::McpInjection::AcpSession(acp_mcp) => {
             launch.mcp_servers = acp_mcp
@@ -375,16 +376,22 @@ fn install_plan(
                 .into_iter()
                 .map(|server| server.payload)
                 .collect();
+            let auth = authorization()?;
+            launch.mcp_servers.push(serde_json::json!({
+                "type": "http",
+                "name": acp_mcp.display_name,
+                "url": format!("http://{endpoint}/display"),
+                "headers": [{ "name": "Authorization", "value": auth.clone() }],
+            }));
             if enabled {
-                let auth = authorization()?;
                 launch.mcp_servers.push(serde_json::json!({
                     "type": "http",
                     "name": acp_mcp.orchestration_name,
                     "url": format!("http://{endpoint}/mcp"),
                     "headers": [{ "name": "Authorization", "value": auth.clone() }],
                 }));
-                launch.authorization = Some(auth);
             }
+            launch.authorization = Some(auth);
         }
     }
     launch.spec = plan.launch;
@@ -461,6 +468,7 @@ fn configure_server(
     root: &Path,
     native: &zaino_harness::JsonMcp,
     endpoint: std::net::SocketAddr,
+    orchestration: bool,
     resume: bool,
 ) -> anyhow::Result<Option<String>> {
     ensure!(
@@ -479,7 +487,6 @@ fn configure_server(
             ensure!(meta.is_file(), "invalid MCP configuration");
             serde_json::from_slice(&std::fs::read(&path)?)?
         }
-        Err(err) if err.kind() == ErrorKind::NotFound && resume => return Ok(None),
         Err(err) if err.kind() == ErrorKind::NotFound => serde_json::json!({(native.servers):{}}),
         Err(err) => return Err(err.into()),
     };
@@ -495,20 +502,38 @@ fn configure_server(
         servers.is_object() || servers.is_null(),
         "invalid MCP servers"
     );
-    let existing = &servers["orchestration"];
-    if resume
-        && !existing["url"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("http://127.0.0.1:") && s.ends_with("/mcp"))
-    {
+    let existing_display = &servers["display"];
+    let valid_existing_display = existing_display["url"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("http://127.0.0.1:") && s.ends_with("/display"));
+    ensure!(
+        resume || existing_display.is_null(),
+        "display MCP name already in use"
+    );
+    if resume && !existing_display.is_null() && !valid_existing_display {
         return Ok(None);
     }
-    ensure!(
-        resume || existing.is_null(),
-        "orchestration MCP name already in use"
-    );
+    if orchestration {
+        let existing_orch = &servers["orchestration"];
+        if resume
+            && !existing_orch.is_null()
+            && !existing_orch["url"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("http://127.0.0.1:") && s.ends_with("/mcp"))
+        {
+            return Ok(None);
+        }
+        ensure!(
+            resume || existing_orch.is_null(),
+            "orchestration MCP name already in use"
+        );
+    }
     let auth = authorization()?;
-    servers["orchestration"] = (native.http_server)(format!("http://{endpoint}/mcp"), auth.clone());
+    servers["display"] = (native.http_server)(format!("http://{endpoint}/display"), auth.clone());
+    if orchestration {
+        servers["orchestration"] =
+            (native.http_server)(format!("http://{endpoint}/mcp"), auth.clone());
+    }
     create_private_dir_all(parent)?;
     write_bytes_atomic_nofollow(
         &path,

@@ -93,7 +93,9 @@ fn rule(method: Method, params: Option<&Value>) -> Rule {
             changes: session(),
             ..Rule::default()
         },
-        Method::SessionGet | Method::SessionSubscribe => follows(session().into_iter().collect()),
+        Method::SessionGet | Method::SessionSubscribe | Method::SessionImageRead => {
+            follows(session().into_iter().collect())
+        }
         Method::SessionProgressShown => changes(Lane::Shown),
         Method::DaemonShutdown | Method::DaemonRestart => Rule {
             follows: vec![Lane::Store, Lane::Workspaces, Lane::Rtk],

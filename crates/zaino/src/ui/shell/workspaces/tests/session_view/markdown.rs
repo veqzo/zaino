@@ -693,3 +693,103 @@ async fn selection_in_blockquote_after_table_and_nested_quote_copies_target_text
     fixture.view.simulate_keystrokes(COPY);
     assert_eq!(read_clipboard(&mut fixture), "After");
 }
+
+#[gpui::test]
+async fn rich_view_copy_and_unknown_widget(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    let event = |widgets| {
+        serde_json::from_value(serde_json::json!({"kind":"agent_view","view":{"version":1,"title":"Report","widgets":widgets}})).unwrap()
+    };
+    fixture.emit(
+        1,
+        event(serde_json::json!([
+        {"type":"metric","value":"3s","label":"Build"},
+        {"type":"callout","text":"Done"},
+        {"type":"table","columns":["File"],"rows":[["main.rs"]]},
+        {"type":"file_link","path":"src/main.rs"}
+        ])),
+    );
+    fixture.wait("session-view-1");
+    let copy_msg = fixture.wait("session-copy-message-1");
+    clear_clipboard(&mut fixture);
+    fixture
+        .view
+        .simulate_mouse_down(copy_msg.center(), MouseButton::Left, Modifiers::default());
+    fixture
+        .view
+        .simulate_mouse_up(copy_msg.center(), MouseButton::Left, Modifiers::default());
+    fixture.view.run_until_parked_with_frame();
+
+    assert_eq!(
+        read_clipboard(&mut fixture),
+        "Report\nBuild: 3s\nDone\nFile\nmain.rs\nsrc/main.rs"
+    );
+    fixture.emit(2, event(serde_json::json!([{"type":"unknown"}])));
+    fixture.wait("session-view-error-2");
+}
+
+#[gpui::test]
+async fn rich_view_preparing_work_line(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.emit(1,SessionEventKind::AgentUpdate{update:serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"display","title":"render_view","status":"in_progress"})});
+    fixture.wait("session-preparing-view-1");
+}
+
+#[gpui::test]
+async fn rich_graph_selection(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.emit(1,serde_json::from_value(serde_json::json!({"kind":"agent_view","view":{"version":1,"title":"Report","widgets":[{"type":"graph","nodes":[{"id":"a","title":"Client","detail":"Connect"},{"id":"b","title":"Daemon","detail":"Serve","path":"src/main.rs"}],"edges":[{"from":"a","to":"b"}]}]}})).unwrap());
+    let node = fixture.wait("session-graph-node-0");
+    fixture
+        .view
+        .simulate_mouse_down(node.center(), MouseButton::Left, Modifiers::default());
+    fixture
+        .view
+        .simulate_mouse_up(node.center(), MouseButton::Left, Modifiers::default());
+    fixture.wait("session-graph-detail-0");
+    fixture.view.simulate_keystrokes("tab enter");
+    fixture.wait("session-graph-detail-1");
+    fixture.wait("graph-file");
+}
+
+#[gpui::test]
+async fn rich_graph_large_preview_keeps_detail_and_timeline_scroll(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.activate();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    for seq in 1..=12 {
+        fixture.emit(
+            seq,
+            SessionEventKind::PromptSubmitted {
+                text: format!("Message {seq}"),
+                prompt_id: None,
+            },
+        );
+    }
+    let nodes = (0..100)
+        .map(|id| serde_json::json!({"id":id.to_string(),"title":"Client","detail":"Connect"}))
+        .collect::<Vec<_>>();
+    fixture.emit(13,SessionEventKind::AgentView{view:serde_json::json!({"version":1,"title":"Report","widgets":[{"type":"graph","nodes":nodes,"edges":[]}]})});
+    fixture.click("session-graph-node-4");
+    let detail = fixture.wait("session-graph-detail-4");
+    let frame = fixture.wait("session-view-13");
+    assert!(detail.bottom() <= frame.bottom());
+    let node = fixture.wait("session-graph-node-4");
+    fixture.view.simulate_event(gpui::ScrollEvent {
+        position: node.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(90.))),
+        ..Default::default()
+    });
+    fixture.view.run_until_parked_with_frame();
+    assert!(fixture.wait("session-view-13").origin.y > frame.origin.y);
+}

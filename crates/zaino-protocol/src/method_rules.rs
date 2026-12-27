@@ -177,6 +177,7 @@ impl Method {
             | Self::SessionList
             | Self::SessionGet
             | Self::SessionSubscribe
+            | Self::SessionImageRead
             | Self::SessionProgressRefresh
             | Self::LineupList
             | Self::UsageGet

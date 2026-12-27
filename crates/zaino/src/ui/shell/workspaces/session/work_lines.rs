@@ -714,6 +714,7 @@ pub(super) fn fold_user_message(text: &str, max_chars: usize) -> Option<String> 
 pub(super) fn wrap_visual_lines(text: &str, max_chars: usize) -> Vec<String> {
     let mut out = Vec::new();
     for raw_line in text.split('\n') {
+        let raw_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if raw_line.is_empty() {
             out.push(String::new());
             continue;
@@ -1002,6 +1003,14 @@ mod tests {
         assert_eq!(sub_label.text, "2 sub-agents");
         assert_eq!(sub_label.right, "1 running · 1 done");
         assert!(!sub_label.danger);
+    }
+
+    #[test]
+    fn windows_line_endings_do_not_change_wrapping() {
+        assert_eq!(
+            super::wrap_visual_lines("abcd\r\n\r\nef", 4),
+            ["abcd", "", "ef"]
+        );
     }
 
     #[test]

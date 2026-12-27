@@ -339,7 +339,8 @@ pub(crate) fn tabular_figures() -> gpui::FontFeatures {
 pub(crate) fn mono_no_ligatures() -> gpui::FontFeatures {
     const CALT: gpui::FontFeatureTag = gpui::FontFeatureTag::expect_valid(*b"calt");
     const LIGA: gpui::FontFeatureTag = gpui::FontFeatureTag::expect_valid(*b"liga");
-    gpui::FontFeatures::new([(CALT, 0), (LIGA, 0)])
+    const CLIG: gpui::FontFeatureTag = gpui::FontFeatureTag::expect_valid(*b"clig");
+    gpui::FontFeatures::new([(CALT, 0), (LIGA, 0), (CLIG, 0)])
 }
 
 /// Combines tabular figures with disabled ligatures for monospace counters and token totals.
@@ -347,7 +348,8 @@ pub(crate) fn mono_tabular_features() -> gpui::FontFeatures {
     const TNUM: gpui::FontFeatureTag = gpui::FontFeatureTag::expect_valid(*b"tnum");
     const CALT: gpui::FontFeatureTag = gpui::FontFeatureTag::expect_valid(*b"calt");
     const LIGA: gpui::FontFeatureTag = gpui::FontFeatureTag::expect_valid(*b"liga");
-    gpui::FontFeatures::new([(TNUM, 1), (CALT, 0), (LIGA, 0)])
+    const CLIG: gpui::FontFeatureTag = gpui::FontFeatureTag::expect_valid(*b"clig");
+    gpui::FontFeatures::new([(TNUM, 1), (CALT, 0), (LIGA, 0), (CLIG, 0)])
 }
 
 #[cfg(test)]
@@ -386,14 +388,15 @@ mod tests {
     fn mono_features_turn_off_ligatures_and_keep_tabular_figures() {
         let calt = gpui::FontFeatureTag::expect_valid(*b"calt");
         let liga = gpui::FontFeatureTag::expect_valid(*b"liga");
+        let clig = gpui::FontFeatureTag::expect_valid(*b"clig");
         let tnum = gpui::FontFeatureTag::expect_valid(*b"tnum");
         assert_eq!(
             super::mono_no_ligatures().tag_value_list(),
-            &[(calt, 0), (liga, 0)]
+            &[(calt, 0), (liga, 0), (clig, 0)]
         );
         assert_eq!(
             super::mono_tabular_features().tag_value_list(),
-            &[(tnum, 1), (calt, 0), (liga, 0)]
+            &[(tnum, 1), (calt, 0), (liga, 0), (clig, 0)]
         );
     }
 

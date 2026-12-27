@@ -741,3 +741,77 @@ async fn island_allow_waits_500ms_after_expand_and_after_request_changes(
         zaino_protocol::PermissionDecision::Deny
     );
 }
+
+#[gpui::test]
+async fn permission_errors_are_cleared_on_resolve_expire_and_archive(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    let session_id = fixture.session_id.clone();
+
+    emit_permission(&fixture, 1, "req-resolved", "cargo test".into());
+    fixture.wait("session-allow-1");
+    fixture.client.fail_next_permission("temporary error");
+    fixture.advance(500);
+    fixture.click("session-allow-1");
+    fixture.wait("session-permission-error-1");
+    assert!(fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        shell
+            .workspace_shell
+            .sessions
+            .has_permission_error(&session_id, "req-resolved")
+    }));
+
+    fixture.emit(
+        2,
+        SessionEventKind::PermissionResolved {
+            request_id: "req-resolved".into(),
+            decision: zaino_protocol::PermissionDecision::Allow,
+        },
+    );
+    fixture.wait("session-permission-answered-1");
+    assert!(!fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        shell
+            .workspace_shell
+            .sessions
+            .has_permission_error(&session_id, "req-resolved")
+    }));
+
+    emit_permission(&fixture, 3, "req-expired", "cargo check".into());
+    fixture.wait("session-allow-3");
+    fixture.client.fail_next_permission("temporary error");
+    fixture.advance(500);
+    fixture.click("session-allow-3");
+    fixture.wait("session-permission-error-3");
+    fixture.emit(
+        4,
+        SessionEventKind::TurnCompleted {
+            stop_reason: "cancelled".into(),
+        },
+    );
+    fixture.wait("session-permission-expired-3");
+    assert!(!fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        shell
+            .workspace_shell
+            .sessions
+            .has_permission_error(&session_id, "req-expired")
+    }));
+
+    emit_permission(&fixture, 5, "req-archived", "cargo clippy".into());
+    fixture.wait("session-allow-5");
+    fixture.client.fail_next_permission("temporary error");
+    fixture.advance(500);
+    fixture.click("session-allow-5");
+    fixture.wait("session-permission-error-5");
+    fixture.root_shell.update(&mut fixture.view, |shell, cx| {
+        shell.archive_session(&session_id, cx);
+    });
+    fixture.wait_until("session archived error cleared", |f| {
+        !f.root_shell.read_with(&f.view, |shell, _| {
+            shell
+                .workspace_shell
+                .sessions
+                .has_permission_error(&session_id, "req-archived")
+        })
+    });
+}

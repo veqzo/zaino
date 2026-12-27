@@ -548,6 +548,10 @@ impl Timeline {
             .map(|_| index)
     }
 
+    pub(super) fn is_permission_pending(&self, request_id: &str) -> bool {
+        self.permissions.contains_key(request_id)
+    }
+
     pub(super) fn pending_permissions(&self) -> impl Iterator<Item = &Row> {
         let mut seqs: Vec<u64> = self.permissions.values().copied().collect();
         seqs.sort_unstable();

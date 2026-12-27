@@ -150,6 +150,24 @@ impl Sessions {
     pub(super) fn draft_text(&self, id: &str) -> Option<&str> {
         self.drafts.get(id).map(composer::Draft::text)
     }
+
+    #[cfg(test)]
+    pub(super) fn has_permission_error(&self, session_id: &str, request_id: &str) -> bool {
+        self.permission_errors
+            .contains_key(&(session_id.to_owned(), request_id.to_owned()))
+    }
+
+    fn retain_pending_permission_errors(&mut self) {
+        if self.permission_errors.is_empty() {
+            return;
+        }
+        let timelines = &self.timelines;
+        self.permission_errors.retain(|(session_id, request_id), _| {
+            timelines
+                .get(session_id)
+                .is_some_and(|timeline| timeline.is_permission_pending(request_id))
+        });
+    }
 }
 
 pub(super) fn harness_display_name(harness: &str) -> &str {
@@ -184,6 +202,7 @@ impl ZainoShell {
                     Ok(Ok(_)) => {
                         sessions.timelines.remove(&id);
                         sessions.drafts.remove(&id);
+                        sessions.retain_pending_permission_errors();
                         shell.workspace_shell.model.remove_archived_session(&id);
                         shell.save_workspace_tabs();
                         shell.watch_selected_session(cx);
@@ -433,6 +452,9 @@ impl ZainoShell {
             let parse_jobs = timeline.take_agent_parse_jobs();
             (moment, !timeline.waiting.is_empty(), parse_jobs)
         };
+        self.workspace_shell
+            .sessions
+            .retain_pending_permission_errors();
         if !parse_jobs.is_empty() {
             Self::spawn_agent_parse_jobs(&id, parse_jobs, cx);
         }
@@ -519,6 +541,7 @@ impl ZainoShell {
             }
             timeline.replay.is_some() || timeline.pending_permissions().next().is_some()
         });
+        sessions.retain_pending_permission_errors();
         for (id, draft) in &mut sessions.drafts {
             if active.is_none_or(|s| s.id != *id) {
                 draft.stop_completion();
@@ -563,6 +586,9 @@ impl ZainoShell {
             }
         }
         if expired {
+            self.workspace_shell
+                .sessions
+                .retain_pending_permission_errors();
             self.notify_island(cx);
             cx.notify();
         }
@@ -657,6 +683,10 @@ impl ZainoShell {
                         }
                         let parse_jobs = timeline.take_agent_parse_jobs();
                         Self::spawn_agent_parse_jobs(&id, parse_jobs, cx);
+                        shell
+                            .workspace_shell
+                            .sessions
+                            .retain_pending_permission_errors();
                         shell.notify_island(cx);
                         cx.notify();
                         true
@@ -733,6 +763,10 @@ impl ZainoShell {
                 if newly_subscribed {
                     shell.report_shown_sessions();
                 }
+                shell
+                    .workspace_shell
+                    .sessions
+                    .retain_pending_permission_errors();
                 shell.notify_island(cx);
                 cx.notify();
             }));

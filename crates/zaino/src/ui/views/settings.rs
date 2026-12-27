@@ -170,7 +170,7 @@ pub(crate) struct SettingsPage {
     archive_busy: bool,
     archive_seq: u64,
     archive_feedback: Option<ArchiveFeedback>,
-    save_bar_height: std::rc::Rc<std::cell::Cell<Option<gpui::Pixels>>>,
+    save_bar_top: std::rc::Rc<std::cell::Cell<Option<gpui::Pixels>>>,
     /// One entry per script operation, oldest first.
     script_runs: Vec<ScriptRunView>,
     approval_refresh: ApprovalRefresh,
@@ -191,8 +191,8 @@ impl Drop for SettingsPage {
 }
 
 impl SettingsPage {
-    pub(crate) fn save_bar_height(&self) -> Option<gpui::Pixels> {
-        self.save_bar_height.get()
+    pub(crate) fn save_bar_top(&self) -> Option<gpui::Pixels> {
+        self.save_bar_top.get()
     }
 
     pub(crate) fn set_connections(
@@ -290,7 +290,7 @@ impl SettingsPage {
             archive_busy: false,
             archive_seq: 0,
             archive_feedback: None,
-            save_bar_height: std::rc::Rc::new(std::cell::Cell::new(None)),
+            save_bar_top: std::rc::Rc::new(std::cell::Cell::new(None)),
             script_runs: Vec::new(),
             rtk: RtkView::Pending("Disconnected"),
             approval_refresh: ApprovalRefresh::default(),

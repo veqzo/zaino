@@ -244,6 +244,16 @@ impl ZainoShell {
         }
     }
 
+    fn settings_save_bar_height(&self, cx: &Context<Self>) -> Option<gpui::Pixels> {
+        if self.state.route != NavRoute::Settings {
+            return None;
+        }
+        // Measure the save bar from the same inner bottom edge of `main-panel` that anchors the island.
+        let bar_top = self.settings_page.read(cx).save_bar_top()?;
+        let panel_bottom = self.wave_bounds.bounds()?.element.bottom();
+        Some((panel_bottom - bar_top).max(gpui::Pixels::ZERO))
+    }
+
     pub(in crate::ui::shell) fn render_session_island(
         &mut self,
         window: &mut Window,
@@ -251,6 +261,7 @@ impl ZainoShell {
         now: Instant,
     ) -> Option<Div> {
         let animate = motion_enabled(window, cx);
+        let save_bar_height = self.settings_save_bar_height(cx);
         let workspace = &mut self.workspace_shell;
         let tab = workspace.model.active();
         let location = (
@@ -264,9 +275,6 @@ impl ZainoShell {
         };
         let has_composer = self.connection.is_connected()
             && viewed.is_some_and(|id| workspace.model.session(id).is_some());
-        let save_bar_height = (self.state.route == NavRoute::Settings)
-            .then(|| self.settings_page.read(cx).save_bar_height())
-            .flatten();
         let bottom = island_bottom_offset(
             has_composer,
             workspace.sessions.composer_height.get(),

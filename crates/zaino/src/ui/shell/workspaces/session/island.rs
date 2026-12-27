@@ -339,8 +339,14 @@ impl Render for IslandView {
         if self.visible != island.is_some() {
             self.visible = island.is_some();
             if let Some(owner) = self.owner.upgrade() {
-                let view = owner.read(cx).shell_view.entity_id();
-                cx.defer(move |cx| cx.notify(view));
+                let shell = owner.read(cx);
+                let view = shell.shell_view.entity_id();
+                let settings = shell.settings_page.clone();
+                let clearance = self.clearance();
+                cx.defer(move |cx| {
+                    settings.update(cx, |page, cx| page.set_pill_clearance(clearance, cx));
+                    cx.notify(view);
+                });
             }
         }
         div().relative().size_full().children(island)

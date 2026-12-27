@@ -149,6 +149,31 @@ async fn settings_island_clearance(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn settings_save_bar_stays_at_the_bottom_under_the_island(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    f.wait("session-composer");
+    f.freeze_motion();
+    f.click("nav-settings");
+    f.root_shell.update(&mut f.view, |shell, cx| {
+        shell.settings_page.update(
+            cx,
+            crate::ui::views::settings::SettingsPage::toggle_reduce_motion,
+        );
+    });
+    f.view.simulate_resize(gpui::size(px(1024.), px(400.)));
+    let without_pill = f.wait("settings-save-bar");
+    f.permission(1);
+    let pill = f.wait("session-island-pill");
+    f.view.run_until_parked_with_frame();
+    let bar = f.wait("settings-save-bar");
+    let content = f.wait("scrollbar-settings-scroll");
+    assert_eq!(bar, without_pill);
+    assert!(pill.bottom() < bar.top(), "{pill:?} {bar:?}");
+    assert!(content.bottom() <= pill.top(), "{content:?} {pill:?}");
+}
+
+#[gpui::test]
 async fn scrollbar_appears_only_for_long_content_and_follows_the_wheel(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.wait("main-panel");

@@ -89,6 +89,7 @@ impl Render for SettingsPage {
             .flex()
             .flex_col()
             .gap(unit(10.0))
+            .when(!dirty, |page| page.pb(unit(self.pill_clearance)))
             .when(!matches!(self.section, Section::Daemon(_)), |page| {
                 page.on_key_down(cx.listener(Self::handle_key_down))
             })
@@ -104,6 +105,7 @@ impl Render for SettingsPage {
                     .flex()
                     .flex_1()
                     .min_h(unit(0.))
+                    .when(dirty, |body| body.mb(unit(self.pill_clearance)))
                     .when(!compact, |body| body.gap(unit(36.)))
                     .when(compact, |body| body.flex_col().gap(unit(10.)))
                     .child(sections)
@@ -155,6 +157,12 @@ impl Render for SettingsPage {
 }
 
 impl SettingsPage {
+    /// Reserves space for the Session island at the end of the page, or above the save bar.
+    pub(crate) fn set_pill_clearance(&mut self, clearance: f32, cx: &mut Context<Self>) {
+        self.pill_clearance = clearance;
+        cx.notify();
+    }
+
     fn target_title(&self, title: &str, cx: &Context<Self>) -> String {
         if self.peers.len() > 1
             && let Some(group) = &self.connections

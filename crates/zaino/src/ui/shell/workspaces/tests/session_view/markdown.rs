@@ -392,12 +392,14 @@ async fn remote_daemon_file_link_with_line_opens_resolved_path_at_line(app: &mut
         .simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
     let expected = format!("{}/tab_bar.rs", workspace_path.trim_end_matches('/'));
     let record = format!("{expected}.142.record");
-    fixture.wait_until("remote editor launch", |f| {
+    fixture.wait_until("remote editor copy", |f| {
         let path = record.clone();
         f.runtime.block_on(async move {
-            tokio::task::spawn_blocking(move || std::path::Path::new(&path).is_file())
-                .await
-                .unwrap_or(false)
+            tokio::task::spawn_blocking(move || {
+                std::fs::read(path).is_ok_and(|bytes| bytes.len() == source.len())
+            })
+            .await
+            .unwrap_or(false)
         })
     });
     let contents = fixture
@@ -420,7 +422,7 @@ async fn click_on_outside_workspace_file_link_toasts_resolved_path(app: &mut Tes
     let template = if cfg!(windows) {
         "cmd.exe /C exit"
     } else {
-        "/bin/true"
+        "true"
     };
     fixture.root_shell.update(&mut fixture.view, |shell, cx| {
         shell.settings_page.update(cx, |page, cx| {

@@ -161,7 +161,7 @@ Scrollbars: thin, overlay, thumb `#2c2c31`, no track. (The white scrollbar in so
 Tabs 160px: title (ellipsis) + `×`. A 2px, 128px white underline slides to the active tab. Tabs are per workspace and Lineups, Agent config and Settings are not tabs: see §9. Right side: "Panel ⌘B".
 
 ### 4.3 Usage suggestion
-There is no usage notice bar and no usage toast. When the active Lineup is near a Usage limit and a confirmed alternative exists, New session and Lineups show one quiet line at the top of their column: "Claude Code is near its Usage limit." with a "Switch" text button. No other view shows it.
+There is no usage notice bar and no usage toast. When the active Lineup is near a Usage limit and a confirmed alternative exists, New session and Lineups show one quiet line at the top of their column: "Claude Code is near a Usage limit." with a "Switch" text button. No other view shows it.
 
 ### 4.4 Session view (column max 660 outside its padding of 18×20, gap 14)
 The text column is 620 wide. The composer has the same outer edges as the messages. There is no meta line.

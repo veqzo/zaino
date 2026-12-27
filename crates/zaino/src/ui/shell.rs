@@ -11,6 +11,7 @@ mod offline;
 pub(crate) mod packages;
 mod palette;
 pub(crate) mod quit;
+mod restart;
 #[cfg(all(test, debug_assertions))]
 mod scale_layout;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -219,6 +220,7 @@ pub struct ZainoShell {
     settings_subscription: Option<gpui::Subscription>,
     effective_subscription: Option<gpui::Subscription>,
     restart_pending: bool,
+    restart: Option<restart::Restart>,
     palette_view: gpui::Entity<palette::PaletteView>,
     context_menu_view: gpui::Entity<context_menu::ContextMenuView>,
     toast_view: gpui::Entity<toast::ToastView>,
@@ -1767,6 +1769,10 @@ impl Render for ZainoShell {
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(self.shell_view.clone().cached(overlay_fill()))
             .child(self.wake.clone())
+            .children(
+                self.restart_dialog(window, cx)
+                    .map(|dialog| Layer::Overlay.raise(dialog)),
+            )
             .children(overlays)
             .children(
                 self.leave_dialog(window, cx)

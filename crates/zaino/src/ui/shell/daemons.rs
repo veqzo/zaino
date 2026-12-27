@@ -357,6 +357,9 @@ impl Connections {
             })
             .collect()
     }
+    pub(super) fn selected_shell(&self) -> WeakEntity<ZainoShell> {
+        self.rows[self.selected].1.clone()
+    }
     pub(crate) fn selected(&self) -> usize {
         self.selected
     }

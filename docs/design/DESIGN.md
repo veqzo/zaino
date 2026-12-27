@@ -700,6 +700,8 @@ Status dot · text (12px, `text_2`) · on hover a "Sync" text button right. A cl
 After each sync, a toast (§4.14) reports the result, for example "Synced · 2 drifted files skipped".
 
 ### 15.4 Settings
+Restart asks for confirmation when the target Daemon has running Sessions, Sessions waiting for a reply or Sessions that need you.
+
 Column 810: section list 150px at the left, gap 36, the section at the right (max 634). The section list has 34px rows, radius 9; the open section has `bg_selected`.
 
 | Section | Content | Stored in |

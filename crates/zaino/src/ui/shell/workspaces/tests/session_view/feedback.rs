@@ -99,6 +99,33 @@ async fn offline_bar_stays_inside_the_rounded_panel(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn settings_restart_confirmation(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.client
+        .set_session_state(&f.session_id, SessionStateKind::NeedsYou);
+    f.advance(3000);
+    f.open_session();
+    f.wait("session-composer");
+    f.permission(1);
+    f.freeze_motion();
+    f.click("nav-settings");
+    f.wait("session-island-pill");
+    f.click("Daemons");
+    f.click("settings-daemon-0");
+    f.click("settings-restart");
+    f.runtime.block_on(tokio::task::yield_now());
+    assert_eq!(f.client.restart_count(), 0);
+    f.wait("restart-confirm");
+    f.view.simulate_keystrokes("escape");
+    f.view.run_until_parked_with_frame();
+    assert!(f.view.drawn_bounds("restart-confirm").is_none());
+    f.click("settings-restart");
+    f.click("restart-confirm");
+    f.runtime.block_on(tokio::task::yield_now());
+    assert_eq!(f.client.restart_count(), 1);
+}
+
+#[gpui::test]
 async fn scrollbar_appears_only_for_long_content_and_follows_the_wheel(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.wait("main-panel");

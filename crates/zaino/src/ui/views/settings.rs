@@ -61,6 +61,7 @@ pub(crate) enum SettingsEvent {
     DaemonAdded(crate::model::settings::RemoteDaemon),
     /// A remote Daemon was removed by the user; disconnect and drop it without touching the remote Machine.
     DaemonRemoved(String),
+    RestartRequested,
     /// The Daemon accepted `daemon.restart`; reconnect when the transport closes.
     RestartAccepted,
     /// A short result toast.

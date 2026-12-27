@@ -267,7 +267,9 @@ impl SettingsPage {
                         .child(
                             button("settings-restart", Button::Bordered, true, window, cx)
                                 .debug_selector(|| "settings-restart".into())
-                                .on_click(cx.listener(|this, _, _, cx| this.restart_daemon(cx)))
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(SettingsEvent::RestartRequested);
+                                }))
                                 .child("Restart"),
                         )
                         .children(remove),

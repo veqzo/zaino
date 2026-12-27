@@ -155,7 +155,7 @@ impl SettingsPage {
         .detach();
     }
 
-    pub(super) fn restart_daemon(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn restart_daemon(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             self.model.set_error("Daemon is not connected");
             return;

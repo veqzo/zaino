@@ -364,6 +364,15 @@ impl Workspaces {
         self.workspaces().iter().find(|ws| ws.id == id)
     }
 
+    pub(crate) fn active_session_count(&self) -> usize {
+        use zaino_protocol::SessionStateKind::{NeedsYou, Running, WaitingForReply};
+        self.snapshot
+            .sessions
+            .values()
+            .filter(|session| matches!(session.state, Running | WaitingForReply | NeedsYou))
+            .count()
+    }
+
     pub(crate) fn sessions_in<'a>(
         &'a self,
         workspace: &'a str,

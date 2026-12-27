@@ -196,6 +196,21 @@ fn click_copy_message(fixture: &mut Fixture, seq: u64) {
 }
 
 #[gpui::test]
+async fn view_copy_action_stays_below_the_frame(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.emit(
+        1,
+        view_event(serde_json::json!([{"type": "metric", "label": "passed", "value": "1"}])),
+    );
+    let frame = fixture.wait("session-view-1");
+    let copy = fixture.wait("session-copy-message-1");
+    assert!(copy.top() >= frame.bottom());
+}
+
+#[gpui::test]
 async fn rich_view_tabs_switch_content_and_keep_their_choice(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();

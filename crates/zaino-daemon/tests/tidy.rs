@@ -1456,7 +1456,7 @@ pub(super) struct PaletteView {
 ";
     let new = old.replace("selected: usize", "selection: Selection<PaletteAction>");
     assert_eq!(selection_fields(old)?, ["PaletteView.selected"]);
-    assert!(selection_fields(&new)?.is_empty());
+    assert_eq!(selection_fields(&new)?, Vec::<String>::new());
     Ok(())
 }
 

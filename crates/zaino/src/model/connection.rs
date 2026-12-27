@@ -114,6 +114,7 @@ mod tests {
                 lineups: false,
                 usage: false,
                 list_notifications: false,
+                agent_images: false,
                 supported_harnesses: Vec::new(),
             },
         });

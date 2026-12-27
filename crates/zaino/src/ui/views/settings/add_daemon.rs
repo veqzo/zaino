@@ -179,8 +179,8 @@ impl SettingsPage {
         cx: &mut Context<Self>,
     ) {
         let mut state = AddDaemonState::new(window.focused(cx), cx);
-        state.destination = destination.to_owned();
-        state.name = name.to_owned();
+        destination.clone_into(&mut state.destination);
+        name.clone_into(&mut state.name);
         state.name_edited = true;
         state.focus_pending = false;
         state.probe = if found.is_some() || error.is_some() {

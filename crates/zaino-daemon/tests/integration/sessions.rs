@@ -2,6 +2,7 @@ mod appends;
 mod bad_behavior;
 mod codex;
 mod completion;
+mod display;
 #[cfg(unix)]
 mod github;
 mod guards;

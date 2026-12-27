@@ -25,6 +25,8 @@ use super::{
 
 const ORCHESTRATION_DEFAULT_NAME: &str = "orchestration";
 const ORCHESTRATION_FALLBACK_PREFIX: &str = "zaino_orchestration";
+const DISPLAY_DEFAULT_NAME: &str = "display";
+const DISPLAY_FALLBACK_PREFIX: &str = "zaino_display";
 const AUTH_LOGIN_MESSAGE: &str = "Codex login required. Sign in with `codex login`.";
 /// Matches `MAX_SCAN_DEPTH` in `openai/codex` (`rust-v0.180.0`, `codex-rs/ext/skills/src/loader/mod.rs`).
 const MAX_SKILL_SCAN_DEPTH: usize = 6;
@@ -108,6 +110,11 @@ fn launch_session(
         ORCHESTRATION_FALLBACK_PREFIX,
         &mut used_names,
     );
+    let display_name = pick_unique_name(
+        DISPLAY_DEFAULT_NAME,
+        DISPLAY_FALLBACK_PREFIX,
+        &mut used_names,
+    );
     let servers = build_acp_mcp_servers(input.generate, input.allow, &mut used_names)?;
     let system_prompt = resolve_system_prompt(input.generate)?;
     let always_loaded = collect_always_loaded(&codex_home);
@@ -123,6 +130,7 @@ fn launch_session(
         login: login.binding().clone(),
         mcp: McpInjection::AcpSession(AcpMcp {
             orchestration_name,
+            display_name,
             servers,
         }),
         launch,

@@ -5,10 +5,12 @@ mod bind;
 mod completion;
 mod diff;
 mod harness_kind;
+mod image;
 mod jsonrpc;
 mod lineup;
 mod method_rules;
 mod methods;
+mod packages;
 mod progress;
 pub use progress::{
     BindingSource, METHOD_SESSION_PROGRESS_PIN, METHOD_SESSION_PROGRESS_REFRESH,
@@ -31,6 +33,11 @@ pub use bind::{BindAddrError, DEFAULT_DAEMON_PORT, ENV_BIND, resolve_bind_addr};
 pub use completion::*;
 pub use diff::*;
 pub use harness_kind::HarnessKind;
+pub use image::{
+    ImageMediaType, MAX_IMAGE_BYTES, MAX_IMAGE_CHUNK_BYTES, MAX_IMAGE_DIMENSION,
+    METHOD_SESSION_IMAGE_READ, SessionImageReadParams, SessionImageReadResult, fit_image_size,
+    image_fallback_text, is_valid_image_id,
+};
 pub use jsonrpc::{
     ACP_HANDSHAKE_TIMEOUT, CancelRequestParams, DOMAIN_ERROR, Frame, FrameTooLarge,
     INCOMPATIBLE_VERSION, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, ImportFileErrorData,

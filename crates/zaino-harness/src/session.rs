@@ -126,11 +126,13 @@ impl std::fmt::Debug for AcpMcpServer {
     }
 }
 
-/// Orchestration and Role MCP servers sent in ACP `session/new` and `session/load`.
+/// Orchestration, display, and Role MCP servers sent in ACP `session/new` and `session/load`.
 #[derive(Clone, Debug, Default)]
 pub struct AcpMcp {
     /// Name of the orchestration HTTP MCP server when enabled.
     pub orchestration_name: String,
+    /// Name of the always-on display HTTP MCP server.
+    pub display_name: String,
     /// Resolved Role MCP servers delivered over stdin JSON-RPC.
     pub servers: Vec<AcpMcpServer>,
 }

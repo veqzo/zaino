@@ -81,6 +81,11 @@ struct MockWorkspaceConfirmation {
 }
 
 /// Deterministic in-memory mock implementing [`DaemonClient`].
+type MockSessionImages = std::collections::BTreeMap<
+    (String, String),
+    Result<(zaino_protocol::ImageMediaType, Vec<u8>), String>,
+>;
+
 #[derive(Debug)]
 pub struct MockDaemonClient {
     notifications: broadcast::Sender<DaemonNotification>,
@@ -143,6 +148,7 @@ pub struct MockDaemonClient {
     session_permission_error: Mutex<Option<String>>,
     session_permission_calls: Mutex<Vec<SessionPermissionParams>>,
     session_subscribe_pages: Mutex<VecDeque<SessionSubscribeResult>>,
+    session_images: Mutex<MockSessionImages>,
     session_subscribe_calls: Mutex<Vec<SessionSubscribeParams>>,
     progress_refresh_calls: Mutex<Vec<SessionGetParams>>,
     progress_shown_calls: Mutex<Vec<Vec<String>>>,
@@ -313,6 +319,7 @@ impl MockDaemonClient {
             session_permission_error: Mutex::new(None),
             session_permission_calls: Mutex::new(Vec::new()),
             session_subscribe_pages: Mutex::default(),
+            session_images: Mutex::default(),
             session_subscribe_calls: Mutex::new(Vec::new()),
             progress_refresh_calls: Mutex::new(Vec::new()),
             progress_shown_calls: Mutex::new(Vec::new()),
@@ -749,6 +756,34 @@ impl MockDaemonClient {
         *self.session_subscribe_pages.lock().expect("mock lock") = VecDeque::from(pages);
     }
 
+    pub fn set_session_image(
+        &self,
+        session_id: impl Into<String>,
+        image_id: impl Into<String>,
+        media_type: zaino_protocol::ImageMediaType,
+        bytes: Vec<u8>,
+    ) {
+        self.session_images
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                (session_id.into(), image_id.into()),
+                Ok((media_type, bytes)),
+            );
+    }
+
+    pub fn set_session_image_error(
+        &self,
+        session_id: impl Into<String>,
+        image_id: impl Into<String>,
+        reason: impl Into<String>,
+    ) {
+        self.session_images
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((session_id.into(), image_id.into()), Err(reason.into()));
+    }
+
     /// Returns every `session.subscribe` call received so far.
     pub fn session_subscribe_calls(&self) -> Vec<SessionSubscribeParams> {
         self.session_subscribe_calls
@@ -1091,6 +1126,7 @@ impl DaemonClient for MockDaemonClient {
                     lineups: true,
                     usage: false,
                     list_notifications: self.list_notifications.load(Ordering::SeqCst),
+                    agent_images: true,
                     supported_harnesses: Vec::new(),
                 },
             })
@@ -2136,6 +2172,46 @@ impl DaemonClient for MockDaemonClient {
     }
 
     /// Set the manual Ticket binding.
+    fn session_image_read(
+        &self,
+        params: zaino_protocol::SessionImageReadParams,
+    ) -> ClientFuture<'_, zaino_protocol::SessionImageReadResult> {
+        use base64::Engine as _;
+        let entry = self
+            .session_images
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(params.session_id.clone(), params.image_id.clone()))
+            .cloned();
+        Box::pin(async move {
+            let Some(entry) = entry else {
+                return Err(DaemonClientError::Transport {
+                    detail: "Image file not found.".to_owned(),
+                });
+            };
+            let (media_type, bytes) =
+                entry.map_err(|detail| DaemonClientError::Transport { detail })?;
+            let total = bytes.len() as u64;
+            let start = usize::try_from(params.offset)
+                .unwrap_or(bytes.len())
+                .min(bytes.len());
+            let max_len = usize::try_from(params.length)
+                .unwrap_or(zaino_protocol::MAX_IMAGE_CHUNK_BYTES)
+                .min(zaino_protocol::MAX_IMAGE_CHUNK_BYTES);
+            let end = start.saturating_add(max_len).min(bytes.len());
+            let chunk = &bytes[start..end];
+            Ok(zaino_protocol::SessionImageReadResult {
+                image_id: params.image_id,
+                name: format!("image.{}", media_type.extension()),
+                media_type,
+                byte_len: total,
+                offset: params.offset,
+                data_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
+                has_more: (end as u64) < total,
+            })
+        })
+    }
+
     fn session_progress_pin(
         &self,
         params: zaino_protocol::PinProgressParams,

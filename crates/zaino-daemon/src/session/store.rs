@@ -108,7 +108,7 @@ impl SessionDiskStore {
         }
     }
 
-    fn session_dir(&self, session_id: &str) -> PathBuf {
+    pub(crate) fn session_dir(&self, session_id: &str) -> PathBuf {
         self.sessions_root.join(session_id)
     }
 

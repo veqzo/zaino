@@ -81,6 +81,7 @@ methods! {
     SessionPermission => METHOD_SESSION_PERMISSION,
     SessionArchive => METHOD_SESSION_ARCHIVE,
     SessionSubscribe => METHOD_SESSION_SUBSCRIBE,
+    SessionImageRead => METHOD_SESSION_IMAGE_READ,
     SessionProgressRefresh => METHOD_SESSION_PROGRESS_REFRESH,
     SessionProgressShown => METHOD_SESSION_PROGRESS_SHOWN,
     SessionProgressPin => METHOD_SESSION_PROGRESS_PIN,
@@ -199,10 +200,17 @@ pub enum ConfigCategoryKind {
 
 /// Client capability flags sent during `initialize`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "JSON-RPC initialize capability flags map directly to boolean wire fields"
+)]
 pub struct ClientCapabilities {
     /// Client understands the `progress_changed` Session event.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub session_progress: bool,
+    /// Client understands `agent_image_attached` Session events and `session.image.read`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_images: bool,
     /// Client supports receiving live `config.changed` / `sync.status_changed` / `packages.changed` pushes.
     #[serde(default)]
     pub live_notifications: bool,
@@ -239,6 +247,9 @@ pub struct DaemonCapabilities {
     /// `lists.changed`. Without it a Client has to ask again and again.
     #[serde(default)]
     pub list_notifications: bool,
+    /// Daemon offers the always-on `display` MCP server and `session.image.read`.
+    #[serde(default)]
+    pub agent_images: bool,
     /// Harnesses supported by this Daemon build.
     pub supported_harnesses: Vec<HarnessKind>,
 }
@@ -691,66 +702,9 @@ pub struct DirectoriesSuggestResult {
     pub directories: Vec<SuggestedDirectory>,
 }
 
-/// Upstream status of an installed Skill package.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum UpstreamStatusDto {
-    /// Remote ref matches the pinned commit.
-    UpToDate,
-    /// Remote ref points to a newer/different commit.
-    UpdateAvailable {
-        /// Upstream commit SHA.
-        commit: String,
-    },
-    /// Pinned to a commit SHA, so there is no upstream ref to compare.
-    PinnedToCommit,
-    /// Checking the upstream ref failed.
-    CheckFailed {
-        /// Error reason.
-        reason: String,
-    },
-}
-
-/// Local patch summary for a skill in a Skill package.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PackageSkillPatchDto {
-    /// Skill name.
-    pub skill: String,
-    /// Lines added locally.
-    pub added: usize,
-    /// Lines removed locally.
-    pub removed: usize,
-    /// Relative path to patch file if patched.
-    pub patch_path: Option<String>,
-}
-
-/// Installed Skill package entry returned by `packages.list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PackageListItemDto {
-    /// Package name.
-    pub name: String,
-    /// Git repository URL or path.
-    pub repo: String,
-    /// Pinned git ref, if any.
-    pub git_ref: Option<String>,
-    /// Installed commit SHA.
-    pub commit: String,
-    /// Detected SPDX/license name, if any.
-    pub license: Option<String>,
-    /// Installed skill names.
-    pub skills: Vec<String>,
-    /// Local patch summaries.
-    pub patches: Vec<PackageSkillPatchDto>,
-    /// Upstream update check result.
-    pub upstream: UpstreamStatusDto,
-}
-
-/// Result returned by `packages.list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PackagesListResult {
-    /// Installed packages.
-    pub packages: Vec<PackageListItemDto>,
-}
+pub use crate::packages::{
+    PackageListItemDto, PackageSkillPatchDto, PackagesListResult, UpstreamStatusDto,
+};
 
 /// Parameters for `packages.discover`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1262,6 +1216,24 @@ pub enum SessionEventKind {
     AgentMessageChunk {
         /// Text chunk content.
         text: String,
+    },
+    /// Agent attached an image file stored in the Session directory.
+    AgentImageAttached {
+        /// Daemon-assigned image identifier.
+        image_id: String,
+        /// Sanitized display filename.
+        name: String,
+        /// Optional caption supplied by the agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+        /// Verified image media type.
+        media_type: crate::ImageMediaType,
+        /// Natural pixel width.
+        width: u32,
+        /// Natural pixel height.
+        height: u32,
+        /// Total byte length of the stored image copy.
+        byte_len: u64,
     },
     /// Agent requested user permission for a tool call.
     PermissionRequested {

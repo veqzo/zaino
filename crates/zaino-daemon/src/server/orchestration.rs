@@ -94,9 +94,11 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
     {
         return empty(StatusCode::FORBIDDEN);
     }
-    if request.uri().path() != "/mcp" {
-        return empty(StatusCode::NOT_FOUND);
-    }
+    let is_display = match request.uri().path() {
+        "/mcp" => false,
+        "/display" => true,
+        _ => return empty(StatusCode::NOT_FOUND),
+    };
     if request.method() != Method::POST {
         return empty(StatusCode::METHOD_NOT_ALLOWED);
     }
@@ -109,8 +111,13 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
     let auth = auth.to_owned();
     let startup = state.sessions.discovery.lookup(&auth);
     let live = state.sessions.caller(&auth).await;
+    let has_orchestration = state.sessions.caller_has_orchestration(&auth).await;
     if live.is_none() && startup.is_none() {
         return empty(StatusCode::UNAUTHORIZED);
+    }
+    // A Session without the orchestration Role must never access `/mcp`.
+    if !is_display && live.is_some() && has_orchestration != Some(true) {
+        return empty(StatusCode::FORBIDDEN);
     }
     let Ok(Ok(body)) = tokio::time::timeout(
         Duration::from_secs(5),
@@ -129,7 +136,11 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
     let id = &input["id"];
     let result = match input["method"].as_str() {
         Some("initialize") => {
-            json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"zaino","version":env!("CARGO_PKG_VERSION")}})
+            let server_name = if is_display { "zaino-display" } else { "zaino" };
+            json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":server_name,"version":env!("CARGO_PKG_VERSION")}})
+        }
+        Some("tools/list") if is_display => {
+            json!({"tools": super::display::tool_definitions()})
         }
         Some("tools/list") => json!({"tools": [
             tool("create_session","Start a Session with an active Lineup Role and prompt. Defaults to your Workspace.",&["role","prompt"],&["workspace_id"]),
@@ -139,6 +150,17 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             tool("run_check","Run check in a Workspace. Defaults to your own.",&[], &["workspace_id"]),
             tool("create_workspace","Create a worktree on a new branch from your Workspace and run setup.",&["branch"], &[]),
         ]}),
+        Some("tools/call") if is_display && (id.is_string() || id.is_number()) => {
+            let Some((caller, _calls, _session_cancel)) = live else {
+                return empty(StatusCode::UNAUTHORIZED);
+            };
+            match super::display::execute(state, &caller, &input["params"], &auth).await {
+                Ok(value) => {
+                    json!({"isError":false,"content":[{"type":"text","text":value.to_string()}]})
+                }
+                Err(message) => json!({"isError":true,"content":[{"type":"text","text":message}]}),
+            }
+        }
         Some("tools/call") if id.is_string() || id.is_number() => {
             let Some((caller, calls, session_cancel)) = live else {
                 return empty(StatusCode::UNAUTHORIZED);
@@ -168,7 +190,8 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
         }
     };
     let reply = rpc(&json!({"jsonrpc":"2.0","id":id,"result":result}));
-    if input["method"] == "tools/list"
+    if !is_display
+        && input["method"] == "tools/list"
         && let Some(ready) = startup
     {
         ready.notify_one();

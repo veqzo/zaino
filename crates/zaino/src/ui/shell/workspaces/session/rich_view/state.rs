@@ -43,7 +43,7 @@ impl ViewState {
         if let Some(handle) = focuses.get(&key) {
             return handle.clone();
         }
-        let handle = cx.focus_handle();
+        let handle = cx.focus_handle().tab_stop(true);
         focuses.insert(key, handle.clone());
         handle
     }

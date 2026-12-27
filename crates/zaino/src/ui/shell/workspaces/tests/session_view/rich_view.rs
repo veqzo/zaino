@@ -96,6 +96,36 @@ async fn rich_view_copy_preserves_message_order(app: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+async fn rich_view_keyboard_actions(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.emit(
+        1,
+        view_event(serde_json::json!([{"type":"tabs","tabs":[
+            {"label":"First","widgets":[{"type":"callout","text":"Start"}]},
+            {"label":"Second","widgets":[{"type":"table","columns":["Name"],"rows":[["b"],["a"]]}]}
+        ]}])),
+    );
+    fixture.click("session-view-tab-1-0-0");
+    fixture.view.simulate_keystrokes("tab enter");
+    fixture.wait("session-view-table-head-1-0-1-0-0");
+    fixture.view.simulate_keystrokes("tab enter");
+    fixture.view.run_until_parked_with_frame();
+    let a = fixture.wait("session-view-table-row-1-0-1-0-1");
+    let b = fixture.wait("session-view-table-row-1-0-1-0-0");
+    assert!(a.top() < b.top());
+    clear_clipboard(&mut fixture);
+    fixture.view.simulate_keystrokes("tab enter");
+    fixture.view.run_until_parked_with_frame();
+    assert!(read_clipboard(&mut fixture).starts_with("Report\n"));
+    fixture.click("session-view-tab-1-0-0");
+    fixture.view.simulate_keystrokes("shift-tab enter");
+    fixture.wait("view-tab-frame");
+}
+
 fn click_copy_message(fixture: &mut Fixture, seq: u64) {
     let selector: &'static str = Box::leak(format!("session-copy-message-{seq}").into_boxed_str());
     let bounds = fixture.wait(selector);

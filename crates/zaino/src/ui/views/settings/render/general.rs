@@ -107,6 +107,9 @@ impl SettingsPage {
                 )
                 .child(
                     crate::ui::components::switch("settings-reduce-motion".into(), on, window, cx)
+                        .role(gpui::Role::Switch)
+                        .aria_label("Reduce motion")
+                        .aria_toggled(on.into())
                         .flex_none()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_reduce_motion(cx);

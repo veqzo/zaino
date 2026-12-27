@@ -81,20 +81,25 @@ impl SettingsPage {
                 )
             };
             let show_use = selected_index.is_some_and(|selected| selected != index);
-            div()
+            let target_focus = page.focus.daemons.clone();
+            let open = div()
                 .id(gpui::ElementId::named_usize("daemon-row", index))
+                .flex_1()
+                .min_w(unit(0.))
+                .keyboard_control()
+                .role(gpui::Role::Button)
+                .aria_label(format!("Open {name}"))
                 .debug_selector(move || format!("settings-daemon-{index}"))
                 .flex()
                 .items_center()
                 .h(unit(62.))
                 .gap(unit(10.))
                 .cursor_pointer()
-                .border_b_1()
-                .border_color(colors::BORDER_FAINT.to_hsla())
                 .text_size(unit(13.))
                 .text_color(colors::TEXT_2.to_hsla())
-                .on_click(cx.listener(move |page, _, _, cx| {
+                .on_click(cx.listener(move |page, _, window, cx| {
                     page.section = Section::Daemon(index);
+                    window.focus(&page.focus.daemons, cx);
                     cx.notify();
                 }))
                 .child(div().size(unit(7.)).rounded_full().bg(color.to_hsla()))
@@ -114,25 +119,42 @@ impl SettingsPage {
                         ),
                 )
                 .child(count)
+                .child("›");
+            div()
+                .id(gpui::ElementId::named_usize("daemon-entry", index))
+                .flex()
+                .items_center()
+                .gap(unit(10.))
+                .border_b_1()
+                .border_color(colors::BORDER_FAINT.to_hsla())
+                .text_size(unit(13.))
+                .text_color(colors::TEXT_2.to_hsla())
+                .child(open)
                 .when(show_use, |row| {
                     row.when_some(self.connections.clone(), |row, group| {
                         row.child(
                             div()
                                 .id(gpui::ElementId::named_usize("daemon-select", index))
+                                .cursor_pointer()
+                                .keyboard_control()
+                                .role(gpui::Role::Button)
+                                .aria_label(format!("Use {name}"))
                                 .debug_selector(move || format!("daemon-select-{index}"))
                                 .px(unit(8.))
                                 .py(unit(6.))
                                 .rounded(unit(8.))
                                 .bg(colors::BG_SELECTED.to_hsla())
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
                                     group.update(cx, |group, cx| group.select(index, cx));
+                                    if group.read(cx).selected() == index {
+                                        window.focus(&target_focus, cx);
+                                    }
                                 })
                                 .child("Use"),
                         )
                     })
                 })
-                .child("›")
         })
     }
     pub(super) fn detail(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -182,6 +204,8 @@ impl SettingsPage {
             |g| g.read(cx).name(index).to_owned(),
         );
         button("settings-remove-daemon", Button::Bordered, true, window, cx)
+            .role(gpui::Role::Button)
+            .aria_label(format!("Remove {name}"))
             .debug_selector(|| "settings-remove-daemon".into())
             .text_color(colors::DANGER.to_hsla())
             .on_click(cx.listener(move |page, _, _, cx| {

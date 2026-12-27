@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::KeyboardControl as _;
 use crate::ui::components::{Button, button, chip};
 use crate::{theme::unit, ui::components::card};
 
@@ -35,6 +36,13 @@ impl Render for SettingsPage {
                             && matches!(self.section, Section::Daemon(_));
                     div()
                         .id(name)
+                        .keyboard_control()
+                        .when(section == Section::Daemons, |row| {
+                            row.track_focus(&self.focus.daemons)
+                        })
+                        .role(gpui::Role::Tab)
+                        .aria_label(name)
+                        .aria_selected(selected)
                         .debug_selector(move || name.into())
                         .flex()
                         .items_center()
@@ -177,10 +185,13 @@ impl SettingsPage {
                     .child(
                         div().flex().child(
                             button("settings-back", Button::Quiet, true, window, cx)
+                                .role(gpui::Role::Button)
+                                .aria_label("Back to Daemons")
                                 .debug_selector(|| "settings-back".into())
                                 .px(unit(0.))
-                                .on_click(cx.listener(|page, _, _, cx| {
+                                .on_click(cx.listener(|page, _, window, cx| {
                                     page.section = Section::Daemons;
+                                    window.focus(&page.focus.daemons, cx);
                                     cx.notify();
                                 }))
                                 .child("‹ Daemons"),

@@ -1018,6 +1018,41 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn settings_keyboard_navigation(app: &mut TestAppContext) {
+        let (_rt, root, mut view) = settings_window(app).await;
+        view.update(|window, cx| window.focus(&root.read(cx).root_focus.clone(), cx));
+        view.run_until_parked_with_frame();
+        for (id, result) in [
+            ("General", "ui-scale-100"),
+            ("Daemons", "settings-daemon-1"),
+            ("Workspaces", "settings-add-workspace"),
+            ("Approvals", "settings-approvals"),
+            ("Daemons", "settings-daemon-1"),
+            ("daemon-select-1", "daemon-select-0"),
+            ("settings-daemon-1", "settings-back"),
+        ] {
+            for step in 0..=80 {
+                assert!(step < 80, "Tab missed {id}");
+                view.simulate_keystrokes("tab");
+                view.run_until_parked_with_frame();
+                if let Some(bounds) = crate::ui::focus_scroll::any_bounds()
+                    && view
+                        .drawn_bounds(id)
+                        .is_some_and(|target| target.center() == bounds.center())
+                {
+                    break;
+                }
+            }
+            view.simulate_keystrokes("enter");
+            view.run_until_parked_with_frame();
+            assert!(view.drawn_bounds(result).is_some(), "{result}");
+        }
+        root.read_with(&view, |shell, cx| {
+            assert_eq!(connections_of(shell, cx).unwrap().read(cx).selected(), 1);
+        });
+    }
+
+    #[gpui::test]
     async fn daemon_page_shows_remove_only_for_remote(app: &mut TestAppContext) {
         let (_rt, _root, mut view) = settings_window(app).await;
         let view = &mut view;

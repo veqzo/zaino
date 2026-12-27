@@ -11,8 +11,9 @@ use std::{cell::Cell, collections::HashMap, rc::Rc};
 use zaino_protocol::rich_view::{Node, Widget};
 
 pub(in super::super) struct Graph {
-    cells: Rc<Vec<(usize, usize)>>,
-    edges: Rc<Vec<(usize, usize)>>,
+    cells: Vec<(usize, usize)>,
+    segments: Rc<Vec<graph_layout::Segment>>,
+    height: usize,
     selected: Rc<Cell<Option<usize>>>,
 }
 
@@ -26,11 +27,18 @@ pub(super) fn prepare(widgets: &[Widget]) -> HashMap<usize, Graph> {
             };
             let ids: HashMap<_, _> = nodes.iter().enumerate().map(|(i, n)| (&n.id, i)).collect();
             let edges: Vec<_> = edges.iter().map(|e| (ids[&e.from], ids[&e.to])).collect();
+            let cells = graph_layout::positions(nodes.len(), &edges);
+            let segments = graph_layout::routes(&cells, &edges);
+            let mut height = nodes.len().div_ceil(3) * 72 - 22;
+            if segments.iter().any(|&(_, (_, y))| y > grid_units(height)) {
+                height += 14;
+            }
             Some((
                 index,
                 Graph {
-                    cells: Rc::new(graph_layout::positions(nodes.len(), &edges)),
-                    edges: Rc::new(edges),
+                    cells,
+                    segments: Rc::new(segments),
+                    height,
                     selected: Rc::default(),
                 },
             ))
@@ -48,52 +56,23 @@ fn grid_units(value: usize) -> f32 {
 
 impl Graph {
     fn arrows(&self) -> impl gpui::IntoElement {
-        let cells = self.cells.clone();
-        let edges = self.edges.clone();
+        let segments = self.segments.clone();
         gpui::canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {
                 let scale = f32::from(unit(1.).to_pixels(window.rem_size()));
                 let width = f32::from(bounds.size.width) / scale;
-                let half = 66f32.min(width * 0.15);
-                let center = |i: usize| {
-                    let (col, row) = cells[i];
-                    (
-                        half + grid_units(col) * (width / 2. - half),
-                        25. + grid_units(row) * 72.,
-                    )
-                };
-                let at = |x, y| bounds.origin + point(gpui::px(x * scale), gpui::px(y * scale));
-                let mut path = PathBuilder::stroke(unit(1.).to_pixels(window.rem_size()));
-                for &(from, to) in edges.iter() {
-                    let (x, y) = center(from);
-                    let (end_x, end_y) = center(to);
-                    let dx = end_x - x;
-                    let dy = end_y - y;
-                    path.move_to(at(x, y));
-                    let (dir_x, dir_y, tip_x, tip_y) = if from == to {
-                        path.line_to(at(x + half + 7., y));
-                        path.line_to(at(x + half + 7., y + 33.));
-                        path.line_to(at(x, y + 33.));
-                        (0., -1., x, y + 25.)
-                    } else {
-                        let length = dx.hypot(dy);
-                        let offset = (half / dx.abs()).min(25. / dy.abs());
-                        (
-                            dx / length,
-                            dy / length,
-                            end_x - dx * offset,
-                            end_y - dy * offset,
+                let at = |(x, y): graph_layout::Point| {
+                    bounds.origin
+                        + point(
+                            gpui::px(graph_layout::project_x(x, width) * scale),
+                            gpui::px(y * scale),
                         )
-                    };
-                    path.line_to(at(tip_x, tip_y));
-                    for side in [-3., 3.] {
-                        path.move_to(at(tip_x, tip_y));
-                        path.line_to(at(
-                            tip_x - 5. * dir_x + side * dir_y,
-                            tip_y - 5. * dir_y - side * dir_x,
-                        ));
-                    }
+                };
+                let mut path = PathBuilder::stroke(unit(1.).to_pixels(window.rem_size()));
+                for &(start, end) in segments.iter() {
+                    path.move_to(at(start));
+                    path.line_to(at(end));
                 }
                 if let Ok(line) = path.build() {
                     window.paint_path(line, colors::TEXT_MUTED.to_hsla());
@@ -112,7 +91,7 @@ impl Graph {
         link: impl Fn(&str) -> Div,
     ) -> (Div, usize) {
         let rows = nodes.len().div_ceil(3);
-        let height = rows.min(5) * 72 - 22;
+        let height = self.height.min(5 * 72 - 8);
         let selected = self.selected.get();
         let mut diagram = div()
             .id(("graph", index))

@@ -2606,6 +2606,8 @@ async fn live_permission_can_be_answered_from_the_timeline(app: &mut TestAppCont
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
     fixture.permission(1);
+    fixture.wait("session-allow-1");
+    fixture.advance(500);
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
     assert!(fixture.view.drawn_bounds("session-allow-1").is_none());
@@ -2625,6 +2627,8 @@ async fn allowed_permission_title_shows_tool_progress_and_result(app: &mut TestA
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
     fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.wait("session-allow-1");
+    fixture.advance(500);
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
     fixture.wait("session-permission-title-1-Allowed cargo test");
@@ -2664,8 +2668,12 @@ async fn every_permission_for_one_tool_call_receives_tool_updates(app: &mut Test
     fixture.open_session();
     fixture.permission_for_tool(1, Some("tool-1"));
     fixture.permission_for_tool(2, Some("tool-1"));
+    fixture.wait("session-allow-1");
+    fixture.advance(500);
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
+    fixture.wait("session-allow-2");
+    fixture.advance(500);
     fixture.click("session-allow-2");
     fixture.wait("session-permission-answered-2");
     fixture.wait("session-permission-title-1-Allowed cargo test");
@@ -2705,6 +2713,8 @@ async fn failed_allowed_permission_title_says_it_failed(app: &mut TestAppContext
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
     fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.wait("session-allow-1");
+    fixture.advance(500);
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
     fixture.wait("session-permission-title-1-Allowed cargo test");
@@ -2743,6 +2753,8 @@ async fn allowed_permission_result_ignores_a_trailing_code_fence(app: &mut TestA
     fixture.activate();
     fixture.open_session();
     fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.wait("session-allow-1");
+    fixture.advance(500);
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
     fixture.emit(
@@ -2782,6 +2794,8 @@ async fn failed_permission_result_never_reads_like_a_success(app: &mut TestAppCo
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
     fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.wait("session-allow-1");
+    fixture.advance(500);
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
     fixture.emit(
@@ -2841,6 +2855,8 @@ async fn cancelled_permission_result_never_reads_like_a_success(app: &mut TestAp
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
     fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.wait("session-allow-1");
+    fixture.advance(500);
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
     fixture.emit(
@@ -4397,6 +4413,8 @@ async fn permission_title_hides_raw_json_and_result_opens_on_click(app: &mut Tes
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
     fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.wait("session-allow-1");
+    fixture.advance(500);
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
     fixture.emit(
@@ -4437,6 +4455,8 @@ async fn long_permission_result_truncates_title_and_opens_full_result(app: &mut 
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
     fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.wait("session-allow-1");
+    fixture.advance(500);
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
     let long = "result-".to_owned() + &"x".repeat(240);
@@ -4801,6 +4821,8 @@ async fn timeline_motion_rises_live_messages_and_honors_reduce_motion(app: &mut 
     assert!(!fixture.requests_frames());
 
     fixture.permission(9);
+    fixture.wait("session-allow-9");
+    fixture.advance(500);
     fixture.click("session-allow-9");
     fixture.wait("session-permission-answered-9");
     assert!(fixture.view.drawn_bounds("session-allow-9").is_none());
@@ -4882,6 +4904,7 @@ async fn tool_output_and_permission_buttons_animate_height(app: &mut TestAppCont
     fixture.permission(2);
     let actions = fixture.wait("session-permission-card-2");
     assert!(actions.size.height > px(42.0));
+    fixture.advance(500);
     fixture.click("session-allow-2");
     fixture.wait("session-permission-answered-2");
     assert!(
@@ -7408,6 +7431,7 @@ async fn multiple_open_permissions_show_oldest_first_with_counter(app: &mut Test
             .is_none(),
         "only one permission card shows at a time"
     );
+    fixture.advance(500);
     fixture.click("session-allow-1");
     fixture.wait("session-permission-answered-1");
     fixture.wait("session-permission-card-2");
@@ -7429,6 +7453,7 @@ async fn failed_permission_answer_keeps_card_open_and_shows_error(app: &mut Test
     fixture
         .client
         .fail_next_permission("Daemon refused decision");
+    fixture.advance(500);
     fixture.click("session-allow-1");
     fixture.wait("session-permission-error-1");
     assert!(
@@ -7454,6 +7479,7 @@ async fn double_click_and_held_key_do_not_answer_next_permission(app: &mut TestA
     fixture.permission(1);
     fixture.permission(2);
     let allow_1 = fixture.wait("session-allow-1");
+    fixture.advance(500);
     fixture
         .view
         .simulate_click(allow_1.center(), Modifiers::default());

@@ -238,40 +238,7 @@ impl Content {
         match self {
             Self::User(text) | Self::ChildResult(text) => vec![Part::new(text.clone())],
             Self::AgentBlock(block_row) => super::agent_markdown::block_parts(&block_row.block),
-            Self::Permission(permission) => {
-                if matches!(permission.status, PermissionStatus::Pending) {
-                    return vec![Part::new(permission.title.clone())];
-                }
-                let label = super::permission_card::permission_work_line(permission);
-                let expandable = matches!(
-                    permission.status,
-                    PermissionStatus::Answered(PermissionDecision::Allow)
-                ) && permission.result.is_some();
-                let marker = if expandable {
-                    if permission.result_expanded {
-                        "▾ "
-                    } else {
-                        "▸ "
-                    }
-                } else {
-                    ""
-                };
-                let result = permission
-                    .result
-                    .as_ref()
-                    .filter(|_| permission.result_expanded);
-                std::iter::once(Part {
-                    text: format!("{marker}{}", label.text).into(),
-                    skip: marker.len(),
-                })
-                .chain(
-                    result
-                        .into_iter()
-                        .flat_map(|text| text.lines())
-                        .map(|line| Part::new(line.to_owned())),
-                )
-                .collect()
-            }
+            Self::Permission(permission) => permission.parts(),
             Self::WorkGroup(group) => group.parts(opened_work),
         }
     }
@@ -290,6 +257,55 @@ pub(super) struct Permission {
     pub(super) command_scroll: ScrollHandle,
     pub(super) command_read: Cell<bool>,
     pub(super) command_overflows: Cell<bool>,
+}
+
+impl Permission {
+    pub(super) fn has_expandable_body(&self) -> bool {
+        (matches!(
+            self.status,
+            PermissionStatus::Answered(PermissionDecision::Allow)
+        ) && self.result.is_some())
+            || super::permission_card::permission_command_is_cut(&self.title)
+    }
+
+    pub(super) fn expanded_command_lines(&self) -> Vec<String> {
+        super::permission_card::permission_command_is_cut(&self.title)
+            .then(|| permission_text(&self.title))
+            .map_or_default(|s| s.lines().map(str::to_owned).collect())
+    }
+
+    /// The selectable texts, in the order and form that the row shows.
+    pub(super) fn parts(&self) -> Vec<Part> {
+        if matches!(self.status, PermissionStatus::Pending) {
+            return vec![Part::new(self.title.clone())];
+        }
+        let label = super::permission_card::permission_work_line(self);
+        let marker = match (self.has_expandable_body(), self.result_expanded) {
+            (false, _) => "",
+            (true, false) => "▸ ",
+            (true, true) => "▾ ",
+        };
+        let mut parts = vec![Part {
+            text: format!("{marker}{}", label.text).into(),
+            skip: marker.len(),
+        }];
+        if self.result_expanded {
+            parts.extend(self.expanded_command_lines().into_iter().map(Part::new));
+            let allowed = matches!(
+                self.status,
+                PermissionStatus::Answered(PermissionDecision::Allow)
+            );
+            parts.extend(
+                self.result
+                    .as_deref()
+                    .filter(|_| allowed)
+                    .into_iter()
+                    .flat_map(str::lines)
+                    .map(|l| Part::new(l.to_owned())),
+            );
+        }
+        parts
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -516,6 +532,10 @@ impl Timeline {
             .get(index)
             .filter(|row| row.seq == seq)
             .map(|_| index)
+    }
+
+    pub(super) fn is_permission_pending(&self, request_id: &str) -> bool {
+        self.permissions.contains_key(request_id)
     }
 
     pub(super) fn pending_permissions(&self) -> impl Iterator<Item = &Row> {
@@ -825,7 +845,7 @@ impl Timeline {
                 }
             }
             Content::Permission(permission) => {
-                if permission.result.is_some() {
+                if permission.has_expandable_body() {
                     permission.result_expanded = !permission.result_expanded;
                 }
             }

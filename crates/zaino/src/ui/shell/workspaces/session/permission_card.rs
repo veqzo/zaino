@@ -1,5 +1,7 @@
 //! Open permission card above the composer and timeline work lines for resolved permissions (`DESIGN.md` §4.4 no. 5).
 
+use std::time::Instant;
+
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, Div, InteractiveElement as _, ParentElement as _, Role,
@@ -86,18 +88,40 @@ pub(super) fn permission_work_line(row: &Permission) -> WorkLineLabel {
     }
 }
 
-fn permission_command_summary(raw: &str) -> String {
+fn summarize_permission_command(raw: &str) -> (String, bool) {
     let escaped = permission_text(raw);
-    let first = escaped
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    let first = first.strip_prefix("Run ").unwrap_or(first);
+    let mut non_empty = escaped.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(first_raw) = non_empty.next() else {
+        return (String::new(), false);
+    };
+    let has_more_lines = non_empty.next().is_some();
+    let first = first_raw.strip_prefix("Run ").unwrap_or(first_raw);
     if first.is_empty() || is_raw_json(first) {
-        return String::new();
+        return (String::new(), false);
     }
-    truncate_chars(first, SHORT_COMMAND_CHARS)
+    let chars_cut = first.chars().count() > SHORT_COMMAND_CHARS;
+    if !chars_cut && !has_more_lines {
+        return (first.to_owned(), false);
+    }
+    let kept = if chars_cut {
+        first
+            .chars()
+            .take(SHORT_COMMAND_CHARS.saturating_sub(2))
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    } else {
+        first.to_owned()
+    };
+    (format!("{kept} …"), true)
+}
+
+pub(super) fn permission_command_is_cut(raw: &str) -> bool {
+    summarize_permission_command(raw).1
+}
+
+fn permission_command_summary(raw: &str) -> String {
+    summarize_permission_command(raw).0
 }
 
 fn permission_result_right(result: &str, kind: ResultKind) -> (String, bool) {
@@ -267,6 +291,13 @@ impl ZainoShell {
             .is_some_and(|(_, _, perm)| perm.request_id == request_id && perm.command_read.get())
     }
 
+    fn is_permission_allow_ready(&self, session_id: &str, request_id: &str, now: Instant) -> bool {
+        self.workspace_shell
+            .sessions
+            .card_allow_guard
+            .is_ready(session_id, request_id, now)
+    }
+
     /// Renders the oldest open permission card docked above the composer context row.
     pub(in crate::ui::shell::workspaces) fn render_open_permission_card(
         &self,
@@ -274,25 +305,29 @@ impl ZainoShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        let sessions = &self.workspace_shell.sessions;
         if !self.connection.is_connected() {
+            sessions.card_allow_guard.clear();
             return None;
         }
-        let timeline = self.workspace_shell.sessions.timelines.get(&session.id)?;
+        let Some(timeline) = sessions.timelines.get(&session.id) else {
+            sessions.card_allow_guard.clear();
+            return None;
+        };
         let (count, Some((row_id, seq, row))) = timeline.pending_permission_queue() else {
+            sessions.card_allow_guard.clear();
             return None;
         };
         let id = session.id.clone();
         let request_id = row.request_id.clone();
-        let busy = self
-            .workspace_shell
-            .sessions
-            .answering
-            .contains(&(id.clone(), request_id.clone()));
-        let error = self
-            .workspace_shell
-            .sessions
-            .permission_errors
-            .get(&(id.clone(), request_id.clone()));
+        let now = cx.background_executor().now();
+        sessions
+            .card_allow_guard
+            .sync(Some((&id, &request_id)), now, cx, |_, cx| cx.notify());
+        let allow_guard_ready = sessions.card_allow_guard.is_ready(&id, &request_id, now);
+        let key = (id.clone(), request_id.clone());
+        let busy = sessions.answering.contains(&key);
+        let error = sessions.permission_errors.get(&key);
         let rem = window.rem_size();
         let viewport_height =
             f32::from(window.viewport_size().height) / f32::from(rem) * crate::theme::BASE_REM;
@@ -410,6 +445,7 @@ impl ZainoShell {
             row,
             busy,
             allow_enabled,
+            allow_guard_ready,
             &cx.weak_entity(),
         ));
 
@@ -498,7 +534,8 @@ impl ZainoShell {
         seq: u64,
         row: &Permission,
         busy: bool,
-        allow_enabled: bool,
+        allow_read: bool,
+        allow_guard_ready: bool,
         shell: &WeakEntity<Self>,
     ) -> Div {
         if busy {
@@ -519,7 +556,7 @@ impl ZainoShell {
                 let params = permission_params(id, &row.request_id, &row.options, button)?;
                 let key_params = params.clone();
                 let is_allow = button.decision == PermissionDecision::Allow;
-                let enabled = !is_allow || allow_enabled;
+                let enabled = !is_allow || (allow_read && allow_guard_ready);
                 let click_shell = shell.clone();
                 let key_shell = shell.clone();
                 Some(
@@ -535,13 +572,15 @@ impl ZainoShell {
                         .flex()
                         .items_center()
                         .rounded(unit(layout::BUTTON_RADIUS))
-                        .when(is_allow && enabled, |el| {
+                        .when(is_allow && allow_read, |el| {
                             el.bg(colors::PRIMARY_BG.to_hsla())
                                 .text_color(colors::PRIMARY_FG.to_hsla())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
+                                .when(enabled, |el| {
+                                    el.hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
+                                })
                         })
-                        .when(is_allow && !enabled, |el| {
+                        .when(is_allow && !allow_read, |el| {
                             el.bg(colors::BG_HOVER.to_hsla())
                                 .text_color(colors::TEXT_MUTED.to_hsla())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -557,10 +596,14 @@ impl ZainoShell {
                             }
                             drop(click_shell.update(cx, |shell, cx| {
                                 if is_allow
-                                    && !shell.is_permission_command_read(
+                                    && (!shell.is_permission_command_read(
                                         &params.session_id,
                                         &params.request_id,
-                                    )
+                                    ) || !shell.is_permission_allow_ready(
+                                        &params.session_id,
+                                        &params.request_id,
+                                        cx.background_executor().now(),
+                                    ))
                                 {
                                     return;
                                 }
@@ -577,10 +620,14 @@ impl ZainoShell {
                             }
                             drop(key_shell.update(cx, |shell, cx| {
                                 if is_allow
-                                    && !shell.is_permission_command_read(
+                                    && (!shell.is_permission_command_read(
                                         &key_params.session_id,
                                         &key_params.request_id,
-                                    )
+                                    ) || !shell.is_permission_allow_ready(
+                                        &key_params.session_id,
+                                        &key_params.request_id,
+                                        cx.background_executor().now(),
+                                    ))
                                 {
                                     return;
                                 }
@@ -602,10 +649,7 @@ impl ZainoShell {
         render: &RowRender<'_>,
     ) -> Div {
         let label = permission_work_line(row);
-        let expandable = matches!(
-            row.status,
-            PermissionStatus::Answered(PermissionDecision::Allow)
-        ) && row.result.is_some();
+        let expandable = row.has_expandable_body();
         let row_color = if label.danger {
             colors::DANGER
         } else {
@@ -616,10 +660,19 @@ impl ZainoShell {
         } else {
             colors::TEXT_MUTED
         };
-        let marker = if expandable {
-            if row.result_expanded { "▾ " } else { "▸ " }
+        let mut parts = row.parts().into_iter();
+        let title_part = parts
+            .next()
+            .unwrap_or_else(|| Part::new(label.text.clone()));
+        let command_count = if row.result_expanded {
+            row.expanded_command_lines().len()
         } else {
-            ""
+            0
+        };
+        let body_parts: Vec<Part> = if row.result_expanded {
+            parts.collect()
+        } else {
+            Vec::new()
         };
         let status_label = match row.status {
             PermissionStatus::Answered(_) => "permission-answered",
@@ -678,13 +731,7 @@ impl ZainoShell {
                                 format!("session-permission-title-{seq}-{title_selector}")
                             })
                             .truncate()
-                            .child(render.text(
-                                0,
-                                Part {
-                                    text: format!("{marker}{}", label.text).into(),
-                                    skip: marker.len(),
-                                },
-                            )),
+                            .child(render.text(0, title_part)),
                     ),
             )
             .when(!label.right.is_empty(), |el| {
@@ -704,9 +751,12 @@ impl ZainoShell {
             });
 
         let mut container = div().flex().flex_col().gap(unit(4.0)).child(line);
-        if row.result_expanded
-            && let Some(result) = &row.result
-        {
+        if row.result_expanded && !body_parts.is_empty() {
+            let result_color = if label.danger {
+                colors::DANGER.to_hsla()
+            } else {
+                colors::TEXT_2.to_hsla()
+            };
             container = container.child(
                 div()
                     .id(("permission-result-scroll", seq))
@@ -723,13 +773,13 @@ impl ZainoShell {
                     .font_features(crate::theme::mono_no_ligatures())
                     .text_size(unit(12.0))
                     .line_height(unit(17.0))
-                    .text_color(if label.danger {
-                        colors::DANGER.to_hsla()
-                    } else {
-                        colors::TEXT_2.to_hsla()
-                    })
-                    .children((1..).zip(result.lines()).map(|(part, line)| {
-                        div().child(render.text(part, Part::new(line.to_owned())))
+                    .text_color(result_color)
+                    .children(body_parts.into_iter().enumerate().map(|(index, part)| {
+                        div()
+                            .when(index < command_count, |el| {
+                                el.text_color(colors::TEXT.to_hsla())
+                            })
+                            .child(render.text(index + 1, part))
                     })),
             );
         }
@@ -822,5 +872,53 @@ mod tests {
         );
         let label = permission_work_line(&hostile);
         assert_eq!(label.text, "Allowed echo \\u{202e}hi\\u{200b}");
+    }
+
+    #[test]
+    fn work_lines_mark_cut_multiline_and_long_commands_and_expose_parts() {
+        let mut multiline = permission(
+            "cargo test\necho \u{202e}hidden",
+            PermissionStatus::Answered(PermissionDecision::Allow),
+        );
+        multiline.result = Some("1 passed".into());
+        assert_eq!(
+            permission_work_line(&multiline).text,
+            "Allowed cargo test …"
+        );
+
+        multiline.result_expanded = true;
+        let parts: Vec<String> = multiline
+            .parts()
+            .into_iter()
+            .map(|p| p.text.to_string())
+            .collect();
+        assert_eq!(
+            parts,
+            vec![
+                "▾ Allowed cargo test …",
+                "cargo test",
+                "echo \\u{202e}hidden",
+                "1 passed",
+            ]
+        );
+
+        let long_cmd = "x".repeat(60);
+        let long = permission(
+            &long_cmd,
+            PermissionStatus::Answered(PermissionDecision::Deny),
+        );
+        let long_label = permission_work_line(&long);
+        assert!(long_label.text.ends_with(" …"), "got: {}", long_label.text);
+        assert!(long.has_expandable_body());
+
+        let blank_padded = permission(
+            "\ncargo test\n",
+            PermissionStatus::Answered(PermissionDecision::Deny),
+        );
+        assert_eq!(
+            permission_work_line(&blank_padded).text,
+            "Denied cargo test"
+        );
+        assert!(!blank_padded.has_expandable_body());
     }
 }

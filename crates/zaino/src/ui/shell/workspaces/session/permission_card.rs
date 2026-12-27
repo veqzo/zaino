@@ -146,7 +146,8 @@ fn command_scroll_state(handle: &gpui::ScrollHandle) -> (bool, bool, bool) {
 
 fn scroll_command_by_key(handle: &gpui::ScrollHandle, key: &str, rem: gpui::Pixels) -> bool {
     let max_y = handle.max_offset().y;
-    if max_y <= gpui::px(0.5) {
+    let epsilon = gpui::px(0.5); // fixed-px: scroll boundary epsilon
+    if max_y <= epsilon {
         return false;
     }
     let line = unit(18.0).to_pixels(rem);
@@ -166,6 +167,94 @@ fn scroll_command_by_key(handle: &gpui::ScrollHandle, key: &str, rem: gpui::Pixe
         next_y.clamp(-max_y, gpui::Pixels::ZERO),
     ));
     true
+}
+
+fn permission_read_watcher(
+    scroll: gpui::ScrollHandle,
+    shell: WeakEntity<ZainoShell>,
+    session_id: String,
+    request_id: String,
+) -> gpui::Stateful<Div> {
+    let watcher = gpui::canvas(
+        |_, _, _| {},
+        move |_, (), _, cx| {
+            let (known, overflows, at_end) = command_scroll_state(&scroll);
+            if !known {
+                return;
+            }
+            let shell = shell.clone();
+            let session_id = session_id.clone();
+            let request_id = request_id.clone();
+            cx.defer(move |cx| {
+                let Some(shell) = shell.upgrade() else {
+                    return;
+                };
+                let changed = shell
+                    .read(cx)
+                    .workspace_shell
+                    .sessions
+                    .timelines
+                    .get(&session_id)
+                    .and_then(|timeline| timeline.pending_permission_queue().1)
+                    .is_some_and(|(_, _, perm)| {
+                        if perm.request_id != request_id {
+                            return false;
+                        }
+                        let prev_read = perm.command_read.get();
+                        let prev_overflow = perm.command_overflows.get();
+                        let next_read = prev_read || at_end;
+                        if next_read != prev_read || overflows != prev_overflow {
+                            perm.command_read.set(next_read);
+                            perm.command_overflows.set(overflows);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if changed {
+                    cx.notify(shell.entity_id());
+                }
+            });
+        },
+    );
+    div()
+        .id("session-permission-read-watcher")
+        .absolute()
+        .inset_0()
+        .size_full()
+        .child(watcher.size_full())
+}
+
+fn permission_command_box(
+    seq: u64,
+    max_cmd_h: f32,
+    scroll: gpui::ScrollHandle,
+    mono_font: gpui::SharedString,
+    command_text: crate::ui::selection::SelectableText,
+    key_shell: WeakEntity<ZainoShell>,
+) -> gpui::Stateful<Div> {
+    let key_scroll = scroll;
+    div()
+        .id(("session-permission-command-scroll", seq))
+        .debug_selector(move || format!("session-permission-command-{seq}"))
+        .keyboard_control()
+        .max_h(unit(max_cmd_h))
+        .overflow_y_scroll()
+        .rounded(unit(9.0))
+        .bg(colors::BG_WINDOW.to_hsla())
+        .font_family(mono_font)
+        .font_features(crate::theme::mono_no_ligatures())
+        .text_size(unit(12.0))
+        .text_color(colors::TEXT.to_hsla())
+        .on_key_down(move |event, window, cx| {
+            if scroll_command_by_key(&key_scroll, event.keystroke.key.as_str(), window.rem_size()) {
+                cx.stop_propagation();
+                if let Some(shell) = key_shell.upgrade() {
+                    cx.notify(shell.entity_id());
+                }
+            }
+        })
+        .child(div().px(unit(12.0)).py(unit(9.0)).child(command_text))
 }
 
 impl ZainoShell {
@@ -238,83 +327,21 @@ impl ZainoShell {
         let allow_enabled = row.command_read.get();
         let show_scroll_hint = !allow_enabled && row.command_overflows.get();
 
-        let key_scroll = row.command_scroll.clone();
-        let key_shell = cx.weak_entity();
-        let command_box = div()
-            .id(("session-permission-command-scroll", seq))
-            .debug_selector(move || format!("session-permission-command-{seq}"))
-            .keyboard_control()
-            .max_h(unit(max_cmd_h))
-            .overflow_y_scroll()
-            .rounded(unit(9.0))
-            .bg(colors::BG_WINDOW.to_hsla())
-            .font_family(self.fonts.mono.clone())
-            .font_features(crate::theme::mono_no_ligatures())
-            .text_size(unit(12.0))
-            .text_color(colors::TEXT.to_hsla())
-            .on_key_down(move |event, window, cx| {
-                if scroll_command_by_key(
-                    &key_scroll,
-                    event.keystroke.key.as_str(),
-                    window.rem_size(),
-                ) {
-                    cx.stop_propagation();
-                    if let Some(shell) = key_shell.upgrade() {
-                        cx.notify(shell.entity_id());
-                    }
-                }
-            })
-            .child(div().px(unit(12.0)).py(unit(9.0)).child(command_text));
+        let command_box = permission_command_box(
+            seq,
+            max_cmd_h,
+            row.command_scroll.clone(),
+            self.fonts.mono.clone(),
+            command_text,
+            cx.weak_entity(),
+        );
 
-        let watch_scroll = row.command_scroll.clone();
-        let watch_shell = cx.weak_entity();
-        let watch_session = id.clone();
-        let watch_request = request_id.clone();
-        let read_watcher = gpui::canvas(
-            |_, _, _| {},
-            move |_, (), _, cx| {
-                let (known, overflows, at_end) = command_scroll_state(&watch_scroll);
-                if !known {
-                    return;
-                }
-                let shell = watch_shell.clone();
-                let session_id = watch_session.clone();
-                let request_id = watch_request.clone();
-                cx.defer(move |cx| {
-                    let Some(shell) = shell.upgrade() else {
-                        return;
-                    };
-                    let changed = shell
-                        .read(cx)
-                        .workspace_shell
-                        .sessions
-                        .timelines
-                        .get(&session_id)
-                        .and_then(|timeline| timeline.pending_permission_queue().1)
-                        .is_some_and(|(_, _, perm)| {
-                            if perm.request_id != request_id {
-                                return false;
-                            }
-                            let prev_read = perm.command_read.get();
-                            let prev_overflow = perm.command_overflows.get();
-                            let next_read = prev_read || at_end;
-                            if next_read != prev_read || overflows != prev_overflow {
-                                perm.command_read.set(next_read);
-                                perm.command_overflows.set(overflows);
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    if changed {
-                        cx.notify(shell.entity_id());
-                    }
-                });
-            },
-        )
-        .absolute()
-        .inset_0()
-        .size_full();
+        let read_watcher = permission_read_watcher(
+            row.command_scroll.clone(),
+            cx.weak_entity(),
+            id.clone(),
+            request_id.clone(),
+        );
 
         let mut card = div()
             .debug_selector(move || format!("session-permission-card-{seq}"))

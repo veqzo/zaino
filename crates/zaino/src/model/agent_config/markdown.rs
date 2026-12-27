@@ -330,21 +330,19 @@ impl ParserState {
                 self.flush();
                 self.push_block(MarkdownBlock::Rule);
             }
-            Event::TaskListMarker(checked) => {
-                if !self.table_overflowed() {
-                    append_text(
-                        &mut self.open,
-                        &mut self.code,
-                        if checked {
-                            "[x] ".to_owned()
-                        } else {
-                            "[ ] ".to_owned()
-                        },
-                        self.strong > 0,
-                        self.emphasis > 0,
-                        self.link.clone(),
-                    );
-                }
+            Event::TaskListMarker(checked) if !self.table_overflowed() => {
+                append_text(
+                    &mut self.open,
+                    &mut self.code,
+                    if checked {
+                        "[x] ".to_owned()
+                    } else {
+                        "[ ] ".to_owned()
+                    },
+                    self.strong > 0,
+                    self.emphasis > 0,
+                    self.link.clone(),
+                );
             }
             _ => {}
         }

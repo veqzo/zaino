@@ -1,7 +1,6 @@
 //! Open permission card above the composer and timeline work lines for resolved permissions (`DESIGN.md` §4.4 no. 5).
 
-use std::cell::RefCell;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -25,96 +24,6 @@ const COMMAND_MIN_HEIGHT: f32 = 64.0;
 const COMMAND_MAX_HEIGHT: f32 = 260.0;
 const SHORT_COMMAND_CHARS: usize = 52;
 const SHORT_RESULT_CHARS: usize = 48;
-
-/// Delay after a shown permission request changes before "Allow once" accepts input.
-pub(super) const ALLOW_GUARD: Duration = Duration::from_millis(500);
-
-#[derive(Default)]
-pub(super) struct AllowGuard {
-    state: RefCell<AllowGuardState>,
-}
-
-#[derive(Default)]
-struct AllowGuardState {
-    shown: Option<(String, String)>,
-    ready_at: Option<Instant>,
-    timer: Option<gpui::Task<()>>,
-}
-
-impl AllowGuard {
-    pub(super) fn observe(&self, request: Option<(&str, &str)>, now: Instant) -> Option<Duration> {
-        let mut state = self.state.borrow_mut();
-        let Some((session_id, request_id)) = request else {
-            state.shown = None;
-            state.ready_at = None;
-            state.timer = None;
-            return None;
-        };
-        if state
-            .shown
-            .as_ref()
-            .is_some_and(|(s, r)| s == session_id && r == request_id)
-        {
-            return None;
-        }
-        state.shown = Some((session_id.to_owned(), request_id.to_owned()));
-        state.ready_at = Some(now + ALLOW_GUARD);
-        state.timer = None;
-        Some(ALLOW_GUARD)
-    }
-
-    pub(super) fn set_timer(&self, timer: gpui::Task<()>) {
-        self.state.borrow_mut().timer = Some(timer);
-    }
-
-    pub(super) fn clear(&self) {
-        let mut state = self.state.borrow_mut();
-        state.shown = None;
-        state.ready_at = None;
-        state.timer = None;
-    }
-
-    pub(super) fn clear_if_other_session(&self, session_id: &str) {
-        let other = self
-            .state
-            .borrow()
-            .shown
-            .as_ref()
-            .is_some_and(|(s, _)| s != session_id);
-        if other {
-            self.clear();
-        }
-    }
-
-    pub(super) fn is_ready(&self, session_id: &str, request_id: &str, now: Instant) -> bool {
-        let state = self.state.borrow();
-        state
-            .shown
-            .as_ref()
-            .is_some_and(|(s, r)| s == session_id && r == request_id)
-            && state.ready_at.is_some_and(|ready| now >= ready)
-    }
-
-    pub(super) fn sync(
-        &self,
-        request: Option<(&str, &str)>,
-        now: Instant,
-        cx: &mut Context<ZainoShell>,
-        notify: fn(&ZainoShell, &mut Context<ZainoShell>),
-    ) {
-        let Some(delay) = self.observe(request, now) else {
-            return;
-        };
-        let executor = cx.background_executor().clone();
-        let task = cx.spawn(async move |this, cx| {
-            executor.timer(delay).await;
-            drop(this.update(cx, |shell, cx| {
-                notify(shell, cx);
-            }));
-        });
-        self.set_timer(task);
-    }
-}
 
 /// Computes the maximum height of the scrolling command box inside the open permission card.
 ///
@@ -179,45 +88,20 @@ pub(super) fn permission_work_line(row: &Permission) -> WorkLineLabel {
     }
 }
 
-struct CommandSummary {
-    text: String,
-    cut: bool,
-}
-
-pub(super) fn permission_command_is_cut(raw: &str) -> bool {
-    summarize_permission_command(raw).cut
-}
-
-fn permission_command_summary(raw: &str) -> String {
-    summarize_permission_command(raw).text
-}
-
-fn summarize_permission_command(raw: &str) -> CommandSummary {
+fn summarize_permission_command(raw: &str) -> (String, bool) {
     let escaped = permission_text(raw);
-    let mut non_empty = escaped
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty());
+    let mut non_empty = escaped.lines().map(str::trim).filter(|l| !l.is_empty());
     let Some(first_raw) = non_empty.next() else {
-        return CommandSummary {
-            text: String::new(),
-            cut: false,
-        };
+        return (String::new(), false);
     };
     let has_more_lines = non_empty.next().is_some();
     let first = first_raw.strip_prefix("Run ").unwrap_or(first_raw);
     if first.is_empty() || is_raw_json(first) {
-        return CommandSummary {
-            text: String::new(),
-            cut: false,
-        };
+        return (String::new(), false);
     }
     let chars_cut = first.chars().count() > SHORT_COMMAND_CHARS;
     if !chars_cut && !has_more_lines {
-        return CommandSummary {
-            text: first.to_owned(),
-            cut: false,
-        };
+        return (first.to_owned(), false);
     }
     let kept = if chars_cut {
         first
@@ -229,10 +113,15 @@ fn summarize_permission_command(raw: &str) -> CommandSummary {
     } else {
         first.to_owned()
     };
-    CommandSummary {
-        text: format!("{kept} …"),
-        cut: true,
-    }
+    (format!("{kept} …"), true)
+}
+
+pub(super) fn permission_command_is_cut(raw: &str) -> bool {
+    summarize_permission_command(raw).1
+}
+
+fn permission_command_summary(raw: &str) -> String {
+    summarize_permission_command(raw).0
 }
 
 fn permission_result_right(result: &str, kind: ResultKind) -> (String, bool) {
@@ -402,12 +291,7 @@ impl ZainoShell {
             .is_some_and(|(_, _, perm)| perm.request_id == request_id && perm.command_read.get())
     }
 
-    fn is_permission_allow_ready(
-        &self,
-        session_id: &str,
-        request_id: &str,
-        now: Instant,
-    ) -> bool {
+    fn is_permission_allow_ready(&self, session_id: &str, request_id: &str, now: Instant) -> bool {
         self.workspace_shell
             .sessions
             .card_allow_guard
@@ -421,34 +305,29 @@ impl ZainoShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        let sessions = &self.workspace_shell.sessions;
         if !self.connection.is_connected() {
-            self.workspace_shell.sessions.card_allow_guard.clear();
+            sessions.card_allow_guard.clear();
             return None;
         }
-        let Some(timeline) = self.workspace_shell.sessions.timelines.get(&session.id) else {
-            self.workspace_shell.sessions.card_allow_guard.clear();
+        let Some(timeline) = sessions.timelines.get(&session.id) else {
+            sessions.card_allow_guard.clear();
             return None;
         };
         let (count, Some((row_id, seq, row))) = timeline.pending_permission_queue() else {
-            self.workspace_shell.sessions.card_allow_guard.clear();
+            sessions.card_allow_guard.clear();
             return None;
         };
         let id = session.id.clone();
         let request_id = row.request_id.clone();
         let now = cx.background_executor().now();
-        let guard = &self.workspace_shell.sessions.card_allow_guard;
-        guard.sync(Some((&id, &request_id)), now, cx, |_, cx| cx.notify());
-        let allow_guard_ready = guard.is_ready(&id, &request_id, now);
-        let busy = self
-            .workspace_shell
-            .sessions
-            .answering
-            .contains(&(id.clone(), request_id.clone()));
-        let error = self
-            .workspace_shell
-            .sessions
-            .permission_errors
-            .get(&(id.clone(), request_id.clone()));
+        sessions
+            .card_allow_guard
+            .sync(Some((&id, &request_id)), now, cx, |_, cx| cx.notify());
+        let allow_guard_ready = sessions.card_allow_guard.is_ready(&id, &request_id, now);
+        let key = (id.clone(), request_id.clone());
+        let busy = sessions.answering.contains(&key);
+        let error = sessions.permission_errors.get(&key);
         let rem = window.rem_size();
         let viewport_height =
             f32::from(window.viewport_size().height) / f32::from(rem) * crate::theme::BASE_REM;
@@ -782,7 +661,9 @@ impl ZainoShell {
             colors::TEXT_MUTED
         };
         let mut parts = row.parts().into_iter();
-        let title_part = parts.next().unwrap_or_else(|| Part::new(label.text.clone()));
+        let title_part = parts
+            .next()
+            .unwrap_or_else(|| Part::new(label.text.clone()));
         let command_count = if row.result_expanded {
             row.expanded_command_lines().len()
         } else {
@@ -1000,7 +881,10 @@ mod tests {
             PermissionStatus::Answered(PermissionDecision::Allow),
         );
         multiline.result = Some("1 passed".into());
-        assert_eq!(permission_work_line(&multiline).text, "Allowed cargo test …");
+        assert_eq!(
+            permission_work_line(&multiline).text,
+            "Allowed cargo test …"
+        );
 
         multiline.result_expanded = true;
         let parts: Vec<String> = multiline
@@ -1031,7 +915,10 @@ mod tests {
             "\ncargo test\n",
             PermissionStatus::Answered(PermissionDecision::Deny),
         );
-        assert_eq!(permission_work_line(&blank_padded).text, "Denied cargo test");
+        assert_eq!(
+            permission_work_line(&blank_padded).text,
+            "Denied cargo test"
+        );
         assert!(!blank_padded.has_expandable_body());
     }
 }

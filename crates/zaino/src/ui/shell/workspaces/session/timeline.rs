@@ -260,52 +260,18 @@ pub(super) struct Permission {
 }
 
 impl Permission {
-    pub(super) fn command_cut(&self) -> bool {
-        super::permission_card::permission_command_is_cut(&self.title)
-    }
-
     pub(super) fn has_expandable_body(&self) -> bool {
         (matches!(
             self.status,
             PermissionStatus::Answered(PermissionDecision::Allow)
         ) && self.result.is_some())
-            || self.command_cut()
-    }
-
-    pub(super) fn title_part(&self) -> Part {
-        let label = super::permission_card::permission_work_line(self);
-        let marker = if self.has_expandable_body() {
-            if self.result_expanded { "▾ " } else { "▸ " }
-        } else {
-            ""
-        };
-        Part {
-            text: format!("{marker}{}", label.text).into(),
-            skip: marker.len(),
-        }
+            || super::permission_card::permission_command_is_cut(&self.title)
     }
 
     pub(super) fn expanded_command_lines(&self) -> Vec<String> {
-        if !self.command_cut() {
-            return Vec::new();
-        }
-        permission_text(&self.title)
-            .lines()
-            .map(str::to_owned)
-            .collect()
-    }
-
-    pub(super) fn expanded_result_lines(&self) -> Vec<String> {
-        if !matches!(
-            self.status,
-            PermissionStatus::Answered(PermissionDecision::Allow)
-        ) {
-            return Vec::new();
-        }
-        self.result
-            .as_deref()
-            .map(|text| text.lines().map(str::to_owned).collect())
-            .unwrap_or_default()
+        super::permission_card::permission_command_is_cut(&self.title)
+            .then(|| permission_text(&self.title))
+            .map_or_default(|s| s.lines().map(str::to_owned).collect())
     }
 
     /// The selectable texts, in the order and form that the row shows.
@@ -313,10 +279,30 @@ impl Permission {
         if matches!(self.status, PermissionStatus::Pending) {
             return vec![Part::new(self.title.clone())];
         }
-        let mut parts = vec![self.title_part()];
+        let label = super::permission_card::permission_work_line(self);
+        let marker = match (self.has_expandable_body(), self.result_expanded) {
+            (false, _) => "",
+            (true, false) => "▸ ",
+            (true, true) => "▾ ",
+        };
+        let mut parts = vec![Part {
+            text: format!("{marker}{}", label.text).into(),
+            skip: marker.len(),
+        }];
         if self.result_expanded {
             parts.extend(self.expanded_command_lines().into_iter().map(Part::new));
-            parts.extend(self.expanded_result_lines().into_iter().map(Part::new));
+            let allowed = matches!(
+                self.status,
+                PermissionStatus::Answered(PermissionDecision::Allow)
+            );
+            parts.extend(
+                self.result
+                    .as_deref()
+                    .filter(|_| allowed)
+                    .into_iter()
+                    .flat_map(str::lines)
+                    .map(|l| Part::new(l.to_owned())),
+            );
         }
         parts
     }

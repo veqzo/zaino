@@ -677,9 +677,7 @@ async fn permission_card_allow_waits_500ms_after_open_and_after_request_changes(
 }
 
 #[gpui::test]
-async fn island_allow_waits_500ms_after_expand_and_after_request_changes(
-    app: &mut TestAppContext,
-) {
+async fn island_allow_waits_500ms_after_expand_and_after_request_changes(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
     fixture.wait("session-composer");

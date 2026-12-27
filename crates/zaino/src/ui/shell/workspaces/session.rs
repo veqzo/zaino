@@ -114,7 +114,7 @@ pub(in crate::ui::shell) struct Sessions {
     pub(in crate::ui::shell) timelines: HashMap<String, Timeline>,
     answering: HashSet<(String, String)>,
     permission_errors: HashMap<(String, String), String>,
-    card_allow_guard: permission_card::AllowGuard,
+    card_allow_guard: island::AllowGuard,
     pub(super) composer_height: std::rc::Rc<std::cell::Cell<Option<gpui::Pixels>>>,
     drafts: HashMap<String, composer::Draft>,
     pub(super) progress_pill: crate::ui::progress_pill::ProgressPillState,
@@ -162,11 +162,12 @@ impl Sessions {
             return;
         }
         let timelines = &self.timelines;
-        self.permission_errors.retain(|(session_id, request_id), _| {
-            timelines
-                .get(session_id)
-                .is_some_and(|timeline| timeline.is_permission_pending(request_id))
-        });
+        self.permission_errors
+            .retain(|(session_id, request_id), _| {
+                timelines
+                    .get(session_id)
+                    .is_some_and(|timeline| timeline.is_permission_pending(request_id))
+            });
     }
 }
 
@@ -612,6 +613,12 @@ impl ZainoShell {
         }
     }
 
+    fn prune_permission_errors(&mut self) {
+        self.workspace_shell
+            .sessions
+            .retain_pending_permission_errors();
+    }
+
     pub(in crate::ui::shell) fn replay_session(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -683,10 +690,7 @@ impl ZainoShell {
                         }
                         let parse_jobs = timeline.take_agent_parse_jobs();
                         Self::spawn_agent_parse_jobs(&id, parse_jobs, cx);
-                        shell
-                            .workspace_shell
-                            .sessions
-                            .retain_pending_permission_errors();
+                        shell.prune_permission_errors();
                         shell.notify_island(cx);
                         cx.notify();
                         true
@@ -763,10 +767,7 @@ impl ZainoShell {
                 if newly_subscribed {
                     shell.report_shown_sessions();
                 }
-                shell
-                    .workspace_shell
-                    .sessions
-                    .retain_pending_permission_errors();
+                shell.prune_permission_errors();
                 shell.notify_island(cx);
                 cx.notify();
             }));

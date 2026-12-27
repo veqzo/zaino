@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
@@ -136,31 +137,127 @@ fn island_details(
                                 }
                                 shell.answer_permission(params.clone(), cx);
                             }))
-                            .on_key_down(cx.listener(move |shell, event: &gpui::KeyDownEvent, _, cx| {
-                                if !matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                    return;
-                                }
-                                cx.stop_propagation();
-                                if busy || !enabled || event.is_held {
-                                    return;
-                                }
-                                if allow
-                                    && !shell.workspace_shell.sessions.island.allow_guard.is_ready(
-                                        &key_params.session_id,
-                                        &key_params.request_id,
-                                        cx.background_executor().now(),
-                                    )
-                                {
-                                    return;
-                                }
-                                shell.answer_permission(key_params.clone(), cx);
-                            })),
+                            .on_key_down(cx.listener(
+                                move |shell, event: &gpui::KeyDownEvent, _, cx| {
+                                    if !matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                        return;
+                                    }
+                                    cx.stop_propagation();
+                                    if busy || !enabled || event.is_held {
+                                        return;
+                                    }
+                                    if allow
+                                        && !shell
+                                            .workspace_shell
+                                            .sessions
+                                            .island
+                                            .allow_guard
+                                            .is_ready(
+                                                &key_params.session_id,
+                                                &key_params.request_id,
+                                                cx.background_executor().now(),
+                                            )
+                                    {
+                                        return;
+                                    }
+                                    shell.answer_permission(key_params.clone(), cx);
+                                },
+                            )),
                     )
                 })),
         )
 }
 
 const ISLAND_MORPH: Duration = Duration::from_millis(280);
+/// Delay after a shown permission request changes before "Allow once" accepts input.
+pub(super) const ALLOW_GUARD: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+pub(super) struct AllowGuard {
+    state: RefCell<AllowGuardState>,
+}
+
+#[derive(Default)]
+struct AllowGuardState {
+    shown: Option<(String, String)>,
+    ready_at: Option<Instant>,
+    timer: Option<gpui::Task<()>>,
+}
+
+impl AllowGuard {
+    pub(super) fn observe(&self, request: Option<(&str, &str)>, now: Instant) -> Option<Duration> {
+        let mut state = self.state.borrow_mut();
+        let Some((session_id, request_id)) = request else {
+            state.shown = None;
+            state.ready_at = None;
+            state.timer = None;
+            return None;
+        };
+        if state
+            .shown
+            .as_ref()
+            .is_some_and(|(s, r)| s == session_id && r == request_id)
+        {
+            return None;
+        }
+        state.shown = Some((session_id.to_owned(), request_id.to_owned()));
+        state.ready_at = Some(now + ALLOW_GUARD);
+        state.timer = None;
+        Some(ALLOW_GUARD)
+    }
+
+    pub(super) fn set_timer(&self, timer: gpui::Task<()>) {
+        self.state.borrow_mut().timer = Some(timer);
+    }
+
+    pub(super) fn clear(&self) {
+        let mut state = self.state.borrow_mut();
+        state.shown = None;
+        state.ready_at = None;
+        state.timer = None;
+    }
+
+    pub(super) fn clear_if_other_session(&self, session_id: &str) {
+        let other = self
+            .state
+            .borrow()
+            .shown
+            .as_ref()
+            .is_some_and(|(s, _)| s != session_id);
+        if other {
+            self.clear();
+        }
+    }
+
+    pub(super) fn is_ready(&self, session_id: &str, request_id: &str, now: Instant) -> bool {
+        let state = self.state.borrow();
+        state
+            .shown
+            .as_ref()
+            .is_some_and(|(s, r)| s == session_id && r == request_id)
+            && state.ready_at.is_some_and(|ready| now >= ready)
+    }
+
+    pub(super) fn sync(
+        &self,
+        request: Option<(&str, &str)>,
+        now: Instant,
+        cx: &mut Context<ZainoShell>,
+        notify: fn(&ZainoShell, &mut Context<ZainoShell>),
+    ) {
+        let Some(delay) = self.observe(request, now) else {
+            return;
+        };
+        let executor = cx.background_executor().clone();
+        let task = cx.spawn(async move |this, cx| {
+            executor.timer(delay).await;
+            drop(this.update(cx, |shell, cx| {
+                notify(shell, cx);
+            }));
+        });
+        self.set_timer(task);
+    }
+}
 /// Island content fade in and out (`DESIGN.md` §5.2).
 pub(super) const ISLAND_CONTENT_FADE: Duration = Duration::from_millis(160);
 /// The longest command that the island shows in full. A longer one is read in the Session.
@@ -202,7 +299,7 @@ pub(super) struct Island {
     location: Option<(NavRoute, Option<String>, Option<Tab>)>,
     connected: Option<bool>,
     expanded: Option<Request>,
-    allow_guard: super::permission_card::AllowGuard,
+    allow_guard: AllowGuard,
     size: Option<Tween>,
     content: Option<Tween>,
 }
@@ -286,6 +383,43 @@ impl ZainoShell {
         Some((panel_bottom - bar_top).max(gpui::Pixels::ZERO))
     }
 
+    fn pending_island_permission<'a>(
+        workspace: &'a crate::ui::shell::workspaces::WorkspaceShell,
+        viewed: Option<&str>,
+    ) -> Option<(&'a String, &'a str, &'a super::timeline::Permission)> {
+        workspace
+            .sessions
+            .timelines
+            .iter()
+            .filter_map(|(id, timeline)| {
+                if viewed == Some(id.as_str()) {
+                    return None;
+                }
+                let session = workspace.model.session(id)?;
+                if session.read_only || session.archived {
+                    return None;
+                }
+                let permission = timeline.pending()?;
+                Some((id, session.title.as_deref().unwrap_or(id), permission))
+            })
+            .min_by(|(left, _, _), (right, _, _)| left.cmp(right))
+    }
+
+    fn island_allow_guard_ready(
+        &self,
+        expanded_request: Option<&(String, String)>,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let guard = &self.workspace_shell.sessions.island.allow_guard;
+        let Some((req_session, req_id)) = expanded_request else {
+            guard.clear();
+            return false;
+        };
+        guard.sync(Some((req_session, req_id)), now, cx, Self::notify_island);
+        guard.is_ready(req_session, req_id, now)
+    }
+
     pub(in crate::ui::shell) fn render_session_island(
         &mut self,
         window: &mut Window,
@@ -306,17 +440,16 @@ impl ZainoShell {
             _ => None,
         };
         let viewed = viewed_id.as_deref();
-        let has_composer = self.connection.is_connected()
-            && viewed.is_some_and(|id| workspace.model.session(id).is_some());
+        let connected = self.connection.is_connected();
+        let has_composer =
+            connected && viewed.is_some_and(|id| workspace.model.session(id).is_some());
         let bottom = island_bottom_offset(
             has_composer,
             workspace.sessions.composer_height.get(),
             save_bar_height,
             window.rem_size(),
         );
-        let connected = self.connection.is_connected();
-        let sessions = &mut workspace.sessions;
-        let island = &mut sessions.island;
+        let island = &mut workspace.sessions.island;
         if island.location.as_ref() != Some(&location) || island.connected != Some(connected) {
             island.location = Some(location);
             island.connected = Some(connected);
@@ -324,40 +457,17 @@ impl ZainoShell {
             island.allow_guard.clear();
         }
         let viewed_has_open_permission = viewed.is_some_and(|id| {
-            sessions
+            workspace
+                .sessions
                 .timelines
                 .get(id)
                 .is_some_and(|timeline| timeline.pending().is_some())
         });
-        if viewed_has_open_permission {
-            island.expanded = None;
-            island.allow_guard.clear();
-            island.size = None;
-            island.content = None;
-            return None;
-        }
-        let pending = self
-            .connection
-            .is_connected()
-            .then(|| {
-                sessions
-                    .timelines
-                    .iter()
-                    .filter_map(|(id, timeline)| {
-                        if viewed_id.as_deref() == Some(id.as_str()) {
-                            return None;
-                        }
-                        let session = workspace.model.session(id)?;
-                        if session.read_only || session.archived {
-                            return None;
-                        }
-                        let permission = timeline.pending()?;
-                        Some((id, session, permission))
-                    })
-                    .min_by(|(left, _, _), (right, _, _)| left.cmp(right))
-            })
+        let pending = (connected && !viewed_has_open_permission)
+            .then(|| Self::pending_island_permission(workspace, viewed))
             .flatten();
-        let Some((id, session, permission)) = pending else {
+        let Some((id, session_title, permission)) = pending else {
+            let island = &mut workspace.sessions.island;
             island.expanded = None;
             island.allow_guard.clear();
             island.size = None;
@@ -366,6 +476,10 @@ impl ZainoShell {
         };
         crate::ui::count_render!(crate::ui::redraw_budget::View::Island);
         let request = (id.clone(), permission.request_id.clone());
+        let title = one_line(session_title);
+        let label = format!("{title} needs you");
+        let selector_label = label.clone();
+        let island = &mut workspace.sessions.island;
         let expanded = island.expanded.as_ref() == Some(&request);
         let (phase, size_active) = {
             let size = island
@@ -379,49 +493,10 @@ impl ZainoShell {
         if size_active || content_active {
             crate::ui::next_motion_frame(window);
         }
-        let title = one_line(session.title.as_deref().unwrap_or(id));
-        let label = format!("{title} needs you");
-        let selector_label = label.clone();
-        let expanded_request = expanded.then(|| (id.clone(), permission.request_id.clone()));
-        let allow_guard_ready = if let Some((ref req_session, ref req_id)) = expanded_request {
-            self.workspace_shell.sessions.island.allow_guard.sync(
-                Some((req_session, req_id)),
-                now,
-                cx,
-                |shell, cx| shell.notify_island(cx),
-            );
-            self.workspace_shell
-                .sessions
-                .island
-                .allow_guard
-                .is_ready(req_session, req_id, now)
-        } else {
-            self.workspace_shell.sessions.island.allow_guard.clear();
-            false
-        };
-        let (id, permission, answering) = {
-            let workspace = &self.workspace_shell;
-            let Some((id, _, permission)) = workspace
-                .sessions
-                .timelines
-                .iter()
-                .filter_map(|(id, timeline)| {
-                    if viewed_id.as_deref() == Some(id.as_str()) {
-                        return None;
-                    }
-                    let session = workspace.model.session(id)?;
-                    if session.read_only || session.archived {
-                        return None;
-                    }
-                    let permission = timeline.pending()?;
-                    Some((id, session, permission))
-                })
-                .min_by(|(left, _, _), (right, _, _)| left.cmp(right))
-            else {
-                return None;
-            };
-            (id, permission, &workspace.sessions.answering)
-        };
+        let expanded_request = expanded.then(|| request.clone());
+        let allow_guard_ready = self.island_allow_guard_ready(expanded_request.as_ref(), now, cx);
+        let (id, _, permission) = Self::pending_island_permission(&self.workspace_shell, viewed)?;
+        let answering = &self.workspace_shell.sessions.answering;
         let button = div()
             .id("session-island")
             .debug_selector(|| "session-island".into())

@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::time::Instant;
 
 use gpui::{
@@ -19,11 +18,6 @@ use crate::ui::components::{Button, button as shared_button, context_chip, icon}
 use crate::ui::{KeyboardControl as _, progress_pill, text_input::session_composer_field};
 
 mod dock;
-
-const ZAINO_COMMANDS: &[(&str, &str)] = &[
-    ("clear", "Clear the composer draft"),
-    ("help", "Show available commands"),
-];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CommandCompletion {
@@ -130,6 +124,15 @@ impl Drop for Draft {
 }
 
 impl ZainoShell {
+    pub(in crate::ui::shell) fn unsent_session_count(&self) -> usize {
+        self.workspace_shell
+            .sessions
+            .drafts
+            .values()
+            .filter(|draft| !draft.sending && !draft.text.trim().is_empty())
+            .count()
+    }
+
     pub(in crate::ui::shell) fn offline_draft(
         &mut self,
         window: &mut Window,
@@ -197,6 +200,14 @@ impl ZainoShell {
         let field = session_composer_field(
             div()
                 .id("session-composer")
+                .capture_key_down(|event, _, cx| {
+                    if event.is_held
+                        && event.keystroke.key == "enter"
+                        && !event.keystroke.modifiers.shift
+                    {
+                        cx.stop_propagation();
+                    }
+                })
                 .on_key_down(
                     cx.listener(move |shell, event: &gpui::KeyDownEvent, window, cx| {
                         if event.keystroke.key == "escape" {
@@ -435,7 +446,7 @@ impl ZainoShell {
                 &[]
             };
             let harness_label = harness_display_name(&session.harness);
-            let suggestions = merge_commands(query, harness_commands, harness_label)
+            let suggestions = matching_commands(query, harness_commands, harness_label)
                 .into_iter()
                 .map(CompletionItem::Command)
                 .collect();
@@ -650,12 +661,23 @@ impl ZainoShell {
         let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
             return;
         };
-        if session.archived
-            || session.read_only
-            || turn_active(session.state)
-            || draft.sending
-            || draft.text.trim().is_empty()
-        {
+        if session.archived || session.read_only || draft.sending || draft.text.trim().is_empty() {
+            return;
+        }
+        let permission = session.state == SessionStateKind::NeedsYou
+            || self
+                .workspace_shell
+                .sessions
+                .timelines
+                .get(id)
+                .is_some_and(|timeline| timeline.pending_permissions().next().is_some());
+        if permission || turn_active(session.state) {
+            let message = if permission {
+                "Answer the permission request first."
+            } else {
+                "The agent is working. Send the message when it is done, or stop it."
+            };
+            self.show_toast(message, false, cx);
             return;
         }
         draft.stop_completion();
@@ -792,38 +814,19 @@ fn turn_active(state: SessionStateKind) -> bool {
     )
 }
 
-fn merge_commands(
+fn matching_commands(
     query: &str,
     harness_commands: &[HarnessCommand],
     harness_label: &str,
 ) -> Vec<CommandCompletion> {
     let filter = query.to_lowercase();
-    let harness_names: HashSet<&str> = harness_commands
+    harness_commands
         .iter()
-        .map(|cmd| cmd.name.as_str())
-        .collect();
-    let mut merged: Vec<CommandCompletion> = harness_commands
-        .iter()
+        .filter(|cmd| cmd.name.to_lowercase().contains(&filter))
         .map(|cmd| CommandCompletion {
             name: cmd.name.clone(),
             source: harness_label.to_owned(),
             description: cmd.description.clone(),
         })
-        .collect();
-    for &(name, description) in ZAINO_COMMANDS {
-        let resolved = if harness_names.contains(name) {
-            format!("zaino:{name}")
-        } else {
-            name.to_owned()
-        };
-        merged.push(CommandCompletion {
-            name: resolved,
-            source: "Zaino".to_owned(),
-            description: Some(description.to_owned()),
-        });
-    }
-    if !filter.is_empty() {
-        merged.retain(|cmd| cmd.name.to_lowercase().contains(&filter));
-    }
-    merged
+        .collect()
 }

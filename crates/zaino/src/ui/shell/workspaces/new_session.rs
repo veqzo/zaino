@@ -163,6 +163,11 @@ fn lineup_subtitle(lineup: &LineupDto, role: &str) -> String {
 }
 
 impl ZainoShell {
+    pub(in crate::ui::shell) fn has_unsent_new_session(&self) -> bool {
+        let draft = &self.workspace_shell.new_session;
+        !draft.starting && !draft.prompt.trim().is_empty()
+    }
+
     pub(in crate::ui::shell) fn creating_session(&self) -> bool {
         self.workspace_shell.model.active() == Some(&Tab::NewSession)
     }

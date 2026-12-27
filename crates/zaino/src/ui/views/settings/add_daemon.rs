@@ -1,34 +1,27 @@
 //! "Add Daemon" and "Remove Daemon" dialogs (`DESIGN.md` §4.12, §15.4).
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::{
     Context, Div, FocusHandle, InteractiveElement as _, KeyDownEvent, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use tokio::sync::oneshot;
-use zaino_protocol::InitializeResult;
 
 use super::SettingsPage;
+pub(crate) use crate::daemon_client::ssh::SshProbeFn;
 use crate::daemon_client::ssh::{
-    SshProbeFailure, format_probe_success, probe_ssh_daemon, ssh_destination_host,
-    validate_ssh_destination,
+    default_ssh_probe, format_probe_success, ssh_destination_host, validate_ssh_destination,
 };
 use crate::model::settings::RemoteDaemon;
 use crate::theme::{colors, unit};
 use crate::ui::components::{Button, Dialog, button};
 use crate::ui::text_input::text_field;
 
-const PROBE_DEBOUNCE: Duration = Duration::from_millis(350);
+const ALREADY_ADDED_MESSAGE: &str =
+    "This Daemon is already added. Remove it first or use a different destination.";
 const ADD_DIALOG_WIDTH: f32 = 440.0;
 const REMOVE_DIALOG_WIDTH: f32 = 460.0;
-
-pub(crate) type SshProbeFuture =
-    Pin<Box<dyn Future<Output = Result<InitializeResult, SshProbeFailure>> + Send>>;
-pub(crate) type SshProbeFn = Arc<dyn Fn(String) -> SshProbeFuture + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ProbeStatus {
@@ -36,6 +29,20 @@ pub(super) enum ProbeStatus {
     Connecting,
     Found(String),
     Error(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeStart {
+    FocusLoss,
+    Enter,
+    Submit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeRun {
+    NotRun,
+    Running { for_submit: bool },
+    Tested,
 }
 
 pub(super) struct AddDaemonState {
@@ -46,8 +53,10 @@ pub(super) struct AddDaemonState {
     probe_seq: u64,
     probe_task: Option<gpui::Task<()>>,
     probe_abort: Option<tokio::task::AbortHandle>,
+    probe: ProbeRun,
     dest_focus: FocusHandle,
     name_focus: FocusHandle,
+    dest_was_focused: bool,
     focus_pending: bool,
     return_focus: Option<FocusHandle>,
 }
@@ -68,8 +77,10 @@ impl AddDaemonState {
             probe_seq: 0,
             probe_task: None,
             probe_abort: None,
+            probe: ProbeRun::NotRun,
             dest_focus: cx.focus_handle().tab_stop(true),
             name_focus: cx.focus_handle().tab_stop(true),
+            dest_was_focused: false,
             focus_pending: true,
             return_focus,
         }
@@ -84,7 +95,7 @@ impl AddDaemonState {
     }
 
     pub(super) fn can_submit(&self) -> bool {
-        matches!(self.status, ProbeStatus::Found(_))
+        !matches!(&self.status, ProbeStatus::Error(msg) if msg == ALREADY_ADDED_MESSAGE)
             && !self.name.trim().is_empty()
             && validate_ssh_destination(self.destination.trim()).is_ok()
     }
@@ -95,12 +106,6 @@ pub(super) struct RemoveDaemonConfirm {
     pub(super) name: String,
     focus: FocusHandle,
     focus_pending: bool,
-}
-
-fn default_ssh_probe(destination: String) -> SshProbeFuture {
-    Box::pin(
-        async move { probe_ssh_daemon(tokio::process::Command::new("ssh"), &destination).await },
-    )
 }
 
 impl SettingsPage {
@@ -178,6 +183,11 @@ impl SettingsPage {
         state.name = name.to_owned();
         state.name_edited = true;
         state.focus_pending = false;
+        state.probe = if found.is_some() || error.is_some() {
+            ProbeRun::Tested
+        } else {
+            ProbeRun::NotRun
+        };
         state.status = match (found, error) {
             (Some(msg), _) => ProbeStatus::Found(msg.to_owned()),
             (_, Some(msg)) => ProbeStatus::Error(msg.to_owned()),
@@ -235,11 +245,21 @@ impl SettingsPage {
         cx.notify();
     }
 
+    fn daemon_exists(&self, destination: &str) -> bool {
+        self.model
+            .client_settings()
+            .daemons
+            .iter()
+            .any(|entry| entry.destination == destination)
+    }
+
     pub(super) fn set_add_daemon_destination(&mut self, raw: String, cx: &mut Context<Self>) {
+        let already_added = self.daemon_exists(raw.trim());
         let Some(state) = &mut self.add_daemon else {
             return;
         };
         state.cancel_probe();
+        state.probe = ProbeRun::NotRun;
         state.destination = raw;
         if !state.name_edited {
             state.name = ssh_destination_host(&state.destination);
@@ -247,37 +267,81 @@ impl SettingsPage {
         let destination = state.destination.trim().to_owned();
         if destination.is_empty() {
             state.status = ProbeStatus::Idle;
-            cx.notify();
-            return;
-        }
-        if let Err(msg) = validate_ssh_destination(&destination) {
+        } else if let Err(msg) = validate_ssh_destination(&destination) {
             state.status = ProbeStatus::Error(msg.to_owned());
-            cx.notify();
+        } else if already_added {
+            state.status = ProbeStatus::Error(ALREADY_ADDED_MESSAGE.to_owned());
+        } else {
+            state.status = ProbeStatus::Idle;
+        }
+        cx.notify();
+    }
+
+    fn on_add_daemon_destination_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = &self.add_daemon else {
+            return;
+        };
+        if state.probe != ProbeRun::NotRun || !matches!(state.status, ProbeStatus::Idle) {
             return;
         }
-        let already_added = self
-            .model
-            .client_settings()
-            .daemons
-            .iter()
-            .any(|entry| entry.destination == destination);
-        if already_added {
-            state.status = ProbeStatus::Error(
-                "This Daemon is already added. Remove it first or use a different destination."
-                    .to_owned(),
-            );
-            cx.notify();
+        self.start_add_daemon_probe(ProbeStart::FocusLoss, window, cx);
+    }
+
+    pub(super) fn enter_add_daemon_destination(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = &self.add_daemon else {
+            return;
+        };
+        match state.status {
+            ProbeStatus::Found(_) => self.submit_add_daemon(window, cx),
+            ProbeStatus::Connecting => {}
+            ProbeStatus::Error(_) if state.probe != ProbeRun::Tested => {}
+            _ => self.start_add_daemon_probe(ProbeStart::Enter, window, cx),
+        }
+    }
+
+    fn start_add_daemon_probe(
+        &mut self,
+        start: ProbeStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = &self.add_daemon else {
+            return;
+        };
+        let destination = state.destination.trim().to_owned();
+        let ready = match state.status {
+            ProbeStatus::Idle => state.probe == ProbeRun::NotRun,
+            ProbeStatus::Error(_) => {
+                state.probe == ProbeRun::Tested && start != ProbeStart::FocusLoss
+            }
+            _ => false,
+        };
+        if !ready
+            || destination.is_empty()
+            || validate_ssh_destination(&destination).is_err()
+            || self.daemon_exists(&destination)
+        {
             return;
         }
-        let seq = state.probe_seq;
+        let Some(state) = &mut self.add_daemon else {
+            return;
+        };
+        state.cancel_probe();
+        state.probe = ProbeRun::Running {
+            for_submit: start == ProbeStart::Submit,
+        };
         state.status = ProbeStatus::Connecting;
+        let seq = state.probe_seq;
         let probe = self
             .ssh_probe
             .clone()
             .unwrap_or_else(|| Arc::new(default_ssh_probe));
         let rt = Arc::clone(&self.rt);
-        let task = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(PROBE_DEBOUNCE).await;
+        let task = cx.spawn_in(window, async move |this, cx| {
             let (tx, rx) = oneshot::channel();
             let dest = destination.clone();
             let abort = rt
@@ -307,19 +371,29 @@ impl SettingsPage {
             let Ok(outcome) = rx.await else {
                 return;
             };
-            drop(this.update(cx, |page, cx| {
-                let Some(state) = &mut page.add_daemon else {
-                    return;
+            drop(this.update_in(cx, |page, window, cx| {
+                let auto_submit = {
+                    let Some(state) = &mut page.add_daemon else {
+                        return;
+                    };
+                    if state.probe_seq != seq {
+                        return;
+                    }
+                    state.probe_abort = None;
+                    let succeeded = outcome.is_ok();
+                    let auto =
+                        succeeded && matches!(state.probe, ProbeRun::Running { for_submit: true });
+                    state.probe = ProbeRun::Tested;
+                    state.status = match outcome {
+                        Ok(init) => ProbeStatus::Found(format_probe_success(&init)),
+                        Err(err) => ProbeStatus::Error(err.message().to_owned()),
+                    };
+                    cx.notify();
+                    auto
                 };
-                if state.probe_seq != seq {
-                    return;
+                if auto_submit {
+                    page.submit_add_daemon(window, cx);
                 }
-                state.probe_abort = None;
-                state.status = match outcome {
-                    Ok(init) => ProbeStatus::Found(format_probe_success(&init)),
-                    Err(err) => ProbeStatus::Error(err.message().to_owned()),
-                };
-                cx.notify();
             }));
         });
         state.probe_task = Some(task);
@@ -342,16 +416,25 @@ impl SettingsPage {
         if !state.can_submit() {
             return;
         }
+        if matches!(state.status, ProbeStatus::Connecting) {
+            // A click that moves focus off the destination starts a blur test first.
+            if let Some(state) = &mut self.add_daemon {
+                state.probe = ProbeRun::Running { for_submit: true };
+            }
+            return;
+        }
+        if !matches!(state.status, ProbeStatus::Found(_)) {
+            self.start_add_daemon_probe(ProbeStart::Submit, window, cx);
+            return;
+        }
         let entry = RemoteDaemon {
             destination: state.destination.trim().to_owned(),
             label: state.name.trim().to_owned(),
         };
         if self.add_remote_daemon(entry, cx).is_err() {
             if let Some(state) = &mut self.add_daemon {
-                state.status = ProbeStatus::Error(
-                    "This Daemon is already added. Remove it first or use a different destination."
-                        .to_owned(),
-                );
+                state.probe = ProbeRun::NotRun;
+                state.status = ProbeStatus::Error(ALREADY_ADDED_MESSAGE.to_owned());
             }
             cx.notify();
             return;
@@ -401,10 +484,22 @@ impl SettingsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Dialog> {
-        let (destination, name, status, can_submit, dest_focus, name_focus, focus_pending) = {
+        let (
+            destination,
+            name,
+            status,
+            can_submit,
+            dest_focus,
+            name_focus,
+            focus_pending,
+            lost_focus,
+        ) = {
             let state = self.add_daemon.as_mut()?;
             let pending = state.focus_pending;
             state.focus_pending = false;
+            let focused = state.dest_focus.is_focused(window);
+            let lost_focus = state.dest_was_focused && !focused;
+            state.dest_was_focused = focused;
             (
                 state.destination.clone(),
                 state.name.clone(),
@@ -413,10 +508,19 @@ impl SettingsPage {
                 state.dest_focus.clone(),
                 state.name_focus.clone(),
                 pending,
+                lost_focus,
             )
         };
         if focus_pending {
             window.focus(&dest_focus, cx);
+            if let Some(state) = &mut self.add_daemon {
+                state.dest_was_focused = true;
+            }
+        }
+        if lost_focus {
+            cx.defer_in(window, |page, window, cx| {
+                page.on_add_daemon_destination_blur(window, cx);
+            });
         }
         let page_dest = cx.entity();
         let page_name = cx.entity();
@@ -435,7 +539,13 @@ impl SettingsPage {
                         cx.stop_propagation();
                     }
                     "enter" => {
-                        if page
+                        let dest_focused = page
+                            .add_daemon
+                            .as_ref()
+                            .is_some_and(|state| state.dest_focus.is_focused(window));
+                        if dest_focused {
+                            page.enter_add_daemon_destination(window, cx);
+                        } else if page
                             .add_daemon
                             .as_ref()
                             .is_some_and(AddDaemonState::can_submit)
@@ -480,7 +590,7 @@ impl SettingsPage {
                     });
                 },
             ))
-            .children(render_probe_status(&status))
+            .child(render_probe_status(&status))
             .child(
                 div()
                     .flex()
@@ -646,9 +756,15 @@ fn dialog_input_field(
         ))
 }
 
-fn render_probe_status(status: &ProbeStatus) -> Option<Div> {
+fn render_probe_status(status: &ProbeStatus) -> Div {
     let (dot, text_color, text, slug) = match status {
-        ProbeStatus::Idle => return None,
+        ProbeStatus::Idle => {
+            return div()
+                .debug_selector(|| "add-daemon-status-hint".into())
+                .text_size(unit(12.))
+                .text_color(colors::TEXT_MUTED.to_hsla())
+                .child("Zaino tests the connection when you leave this field.");
+        }
         ProbeStatus::Connecting => (
             colors::IDLE,
             colors::TEXT_MUTED,
@@ -659,21 +775,19 @@ fn render_probe_status(status: &ProbeStatus) -> Option<Div> {
         ProbeStatus::Error(msg) => (colors::DANGER, colors::DANGER, msg.as_str(), "error"),
     };
     let text = text.to_owned();
-    Some(
-        div()
-            .debug_selector(move || format!("add-daemon-status-{slug}"))
-            .flex()
-            .items_center()
-            .gap(unit(8.))
-            .text_size(unit(12.))
-            .text_color(text_color.to_hsla())
-            .child(
-                div()
-                    .flex_none()
-                    .size(unit(6.))
-                    .rounded_full()
-                    .bg(dot.to_hsla()),
-            )
-            .child(div().flex_1().min_w(unit(0.)).child(text)),
-    )
+    div()
+        .debug_selector(move || format!("add-daemon-status-{slug}"))
+        .flex()
+        .items_center()
+        .gap(unit(8.))
+        .text_size(unit(12.))
+        .text_color(text_color.to_hsla())
+        .child(
+            div()
+                .flex_none()
+                .size(unit(6.))
+                .rounded_full()
+                .bg(dot.to_hsla()),
+        )
+        .child(div().flex_1().min_w(unit(0.)).child(text))
 }

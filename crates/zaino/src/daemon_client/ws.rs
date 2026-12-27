@@ -567,6 +567,7 @@ impl DaemonClient for WsDaemonClient {
                 capabilities: ClientCapabilities {
                     session_progress: true,
                     agent_images: true,
+                    rich_views: true,
                     live_notifications: true,
                     list_notifications: true,
                 },

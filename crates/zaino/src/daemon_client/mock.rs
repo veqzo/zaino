@@ -1127,6 +1127,7 @@ impl DaemonClient for MockDaemonClient {
                     usage: false,
                     list_notifications: self.list_notifications.load(Ordering::SeqCst),
                     agent_images: true,
+                    rich_views: true,
                     supported_harnesses: Vec::new(),
                 },
             })

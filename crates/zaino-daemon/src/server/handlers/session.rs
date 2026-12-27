@@ -248,8 +248,7 @@ pub(super) async fn handle_session_subscribe(
     state: &ServerState,
     visibility: &crate::session::ticket_cache::Visibility,
     params: Option<Value>,
-    session_progress: bool,
-    agent_images: bool,
+    client: Option<&zaino_protocol::ClientCapabilities>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SessionSubscribeParams = parse_required_params(params)?;
     let result = state
@@ -262,16 +261,10 @@ pub(super) async fn handle_session_subscribe(
     });
     state.sessions.visibility_changed();
     let mut wire = to_json(&result)?;
-    if (!session_progress || !agent_images)
-        && let Some(events) = wire["events"].as_array_mut()
-    {
+
+    if let Some(events) = wire["events"].as_array_mut() {
         for event in events {
-            if !session_progress {
-                adapt_legacy_event(event);
-            }
-            if !agent_images {
-                adapt_legacy_image_event(event);
-            }
+            adapt_session_event(client, event);
         }
     }
     Ok(wire)
@@ -362,4 +355,31 @@ pub(super) async fn unpin(
         )
         .await?;
     to_json(&zaino_protocol::RefreshProgressResult { progress })
+}
+
+pub(in crate::server) fn adapt_session_event(
+    client: Option<&zaino_protocol::ClientCapabilities>,
+    envelope: &mut Value,
+) {
+    if !client.is_some_and(|c| c.session_progress) {
+        adapt_legacy_event(envelope);
+    }
+    if !client.is_some_and(|c| c.agent_images) {
+        adapt_legacy_image_event(envelope);
+    }
+    if !client.is_some_and(|c| c.rich_views) && envelope["event"]["kind"] == "agent_view" {
+        let text = zaino_protocol::rich_view::parse_view(&envelope["event"]["view"]).map_or_else(
+            |reason| format!("Invalid view: {reason}"),
+            |view| view.text(),
+        );
+        let fence = "~".repeat(
+            text.lines()
+                .map(|line| line.trim_start().chars().take_while(|c| *c == '~').count())
+                .max()
+                .unwrap_or_default()
+                .max(2)
+                + 1,
+        );
+        envelope["event"] = serde_json::json!({"kind":"agent_message_chunk","text":format!("\n\n{fence}text\n{text}\n{fence}\n\n")});
+    }
 }

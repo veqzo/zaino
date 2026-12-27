@@ -65,7 +65,7 @@ async fn initialize_with_images(
             "client_version": "0.1.0",
             "capabilities": {
                 "session_progress": true,
-                "agent_images": agent_images,
+                "agent_images": agent_images,"rich_views":agent_images,
                 "live_notifications": true,
                 "list_notifications": true,
             }
@@ -108,7 +108,7 @@ async fn default_session_gets_display_server_and_cannot_access_orchestration() -
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert_eq!(tool_names, vec!["attach_image"]);
+    assert_eq!(tool_names, vec!["attach_image", "render_view"]);
 
     let orch_url = display_url.replace("/display", "/mcp");
     let orch_list = post_url(&orch_url, auth, "tools/list", json!({})).await?;
@@ -340,7 +340,7 @@ async fn display_discovery_works_during_startup_and_mcp_stays_refused() -> anyho
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert_eq!(tool_names, vec!["attach_image"]);
+    assert_eq!(tool_names, vec!["attach_image", "render_view"]);
 
     let orch_url = display_url.replace("/display", "/mcp");
     let orch_init = post_url(
@@ -381,5 +381,70 @@ async fn display_discovery_works_during_startup_and_mcp_stays_refused() -> anyho
         "unexpected discovery warning for Default Session: {sub}"
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn render_view_history_and_fallback() -> anyhow::Result<()> {
+    let (daemon, mut ws, mut params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = daemon.tmp.path();
+    agy_test_login(home)?;
+    params["role"] = json!("Default");
+    let created = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert!(created["error"].is_null(), "{created}");
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .context("session id")?
+        .to_owned();
+
+    let servers = read_mcp_servers(home)?;
+    let display_url = servers["display"]["url"].as_str().context("display url")?;
+    let auth = servers["display"]["headers"]["Authorization"]
+        .as_str()
+        .context("display auth")?;
+
+    let view = json!({"version":1,"title":"Report","widgets":[{"type":"metric","label":"Build","value":"3s"}]});
+    for args in [
+        json!({"version":1,"title":"Report","widgets":[{"type":"file_link","path":"../private.txt"}]}),
+        view.clone(),
+    ] {
+        let reply: Value = serde_json::from_slice(
+            &post_url(
+                display_url,
+                auth,
+                "tools/call",
+                json!({"name":"render_view","arguments":args}),
+            )
+            .await?
+            .bytes()
+            .await?,
+        )?;
+        if args == view {
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+        } else {
+            assert_eq!(reply["result"]["isError"], true);
+            assert!(reply.to_string().contains("path"), "{reply}");
+        }
+    }
+    let daemon = daemon.restart().await?;
+    for supported in [true, false] {
+        let mut socket = daemon.connect().await?;
+        initialize_with_images(&mut socket, 1, supported).await?;
+        let sub = send_rpc(
+            &mut socket,
+            2,
+            METHOD_SESSION_SUBSCRIBE,
+            Some(json!({"session_id":session_id})),
+        )
+        .await?;
+        let events = sub["result"]["events"].as_array().context("events")?;
+        assert!(events.iter().any(|e| if supported {
+            e["event"]["view"] == view
+        } else {
+            e["event"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Report\nBuild: 3s"))
+        }));
+    }
     Ok(())
 }

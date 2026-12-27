@@ -115,6 +115,7 @@ mod tests {
                 usage: false,
                 list_notifications: false,
                 agent_images: false,
+                rich_views: false,
                 supported_harnesses: Vec::new(),
             },
         });

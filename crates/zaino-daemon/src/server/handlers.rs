@@ -181,14 +181,7 @@ pub(crate) async fn dispatch_request(
         Method::SessionProgressRefresh => session::refresh(state, req.params, cancellation).await,
         Method::SessionProgressShown => session::shown(state, visibility, req.params),
         Method::SessionSubscribe => {
-            handle_session_subscribe(
-                state,
-                visibility,
-                req.params,
-                client.as_ref().is_some_and(|c| c.session_progress),
-                client.as_ref().is_some_and(|c| c.agent_images),
-            )
-            .await
+            handle_session_subscribe(state, visibility, req.params, client.as_ref()).await
         }
         Method::SessionImageRead => handle_session_image_read(state, req.params).await,
         Method::RequestCancel => Err(JsonRpcError::method_not_found(&req.method)),

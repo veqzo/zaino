@@ -3,7 +3,7 @@ use crate::{
     theme::unit,
     ui::components::{Activation, Button, Dialog, DialogKind, button},
 };
-const LEAVE_MESSAGE: &str =
+const UNSAVED_SETTINGS: &str =
     "You have unsaved changes. Save them before you leave Settings, or discard them.";
 type Continue = Box<dyn FnOnce(&mut gpui::App)>;
 #[derive(Default, PartialEq, Eq)]
@@ -39,10 +39,11 @@ impl ZainoShell {
         action: impl FnOnce(&mut gpui::App) + 'static,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.leave.pending.is_some() || self.ask_leave_with_drafts(0, action, cx)
+        self.leave.pending.is_some() || self.ask_quit(0, action, cx)
     }
 
-    pub(super) fn ask_leave_with_drafts(
+    /// Asks before the app closes. Replaces an open question about leaving Settings.
+    pub(super) fn ask_quit(
         &mut self,
         drafts: usize,
         action: impl FnOnce(&mut gpui::App) + 'static,
@@ -163,7 +164,9 @@ impl ZainoShell {
                                 "Quit Zaino?"
                             }),
                     )
-                    .when(settings, |body| body.child(message(LEAVE_MESSAGE.into())))
+                    .when(settings, |body| {
+                        body.child(message(UNSAVED_SETTINGS.into()))
+                    })
                     .children(warning.map(message)),
             )
             .child(

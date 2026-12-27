@@ -171,7 +171,7 @@ impl gpui::RenderOnce for Dialog {
             .bg(colors::BG_POPOVER.to_hsla())
             .border_1()
             .border_color(colors::BORDER_POPOVER.to_hsla());
-        let scope = cx.focus_handle();
+        let scope = dialog_scope(id, window, cx);
         let previous = scope.clone();
         let single = matches!(self.kind, DialogKind::Hold | DialogKind::Pin);
         let activation = std::rc::Rc::new(self.activation);
@@ -180,12 +180,12 @@ impl gpui::RenderOnce for Dialog {
             .id(id)
             .track_focus(&scope)
             .on_action(move |_: &crate::ui::shell::FocusPrev, window, cx| {
-                if !single {
+                if !single || previous.is_focused(window) {
                     cycle_focus(&previous, Window::focus_prev, window, cx);
                 }
             })
             .on_action(move |_: &crate::ui::shell::FocusNext, window, cx| {
-                if !single {
+                if !single || scope.is_focused(window) {
                     cycle_focus(&scope, Window::focus_next, window, cx);
                 }
             })
@@ -236,6 +236,42 @@ impl gpui::RenderOnce for Dialog {
     }
 }
 
+fn dialog_scope(id: &str, window: &mut Window, cx: &mut App) -> gpui::FocusHandle {
+    let state = window.use_keyed_state(
+        gpui::ElementId::Name(format!("{id}-scope").into()),
+        cx,
+        |window, cx| {
+            let scope = cx.focus_handle();
+            let restore = scope.clone();
+            let subscription = window.on_focus_out(&scope, cx, move |_, window, cx| {
+                restore_dialog_focus(&restore, window, cx);
+            });
+            // A second blur can occur before GPUI records the restored focus path.
+            let fallback = scope.clone();
+            let lost = cx.on_focus_lost(window, move |_, window, cx| {
+                restore_dialog_focus(&fallback, window, cx);
+            });
+            (scope, subscription, lost)
+        },
+    );
+    state.read(cx).0.clone()
+}
+
+fn restore_dialog_focus(scope: &gpui::FocusHandle, window: &mut Window, cx: &mut App) {
+    // A closing dialog must not reclaim focus or interrupt a pending focus change.
+    if window.is_window_active()
+        && scope.is_rendered(window)
+        && window
+            .focused(cx)
+            .is_none_or(|focus| focus.is_rendered(window))
+    {
+        window.focus(scope, cx);
+    }
+}
+
+/// Stops the search when no control inside the dialog takes focus.
+const MAX_TAB_STOPS: usize = 1000;
+
 fn cycle_focus(
     scope: &gpui::FocusHandle,
     step: fn(&mut Window, &mut App),
@@ -243,7 +279,7 @@ fn cycle_focus(
     cx: &mut App,
 ) {
     let start = window.focused(cx);
-    for _ in 0..1000 {
+    for _ in 0..MAX_TAB_STOPS {
         step(window, cx);
         if scope.contains_focused(window, cx) {
             return;

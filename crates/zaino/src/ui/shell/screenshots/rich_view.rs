@@ -70,6 +70,14 @@ pub(super) async fn populate(client: &MockDaemonClient, mode: &str) -> anyhow::R
             ["zaino-docs","12","0"]
         ]}]});
     }
+    if mode == "graph" {
+        view = serde_json::json!({"version":1,"title":"Path of a prompt","widgets":[{"type":"graph","nodes":[
+ {"id":"client","title":"Client","detail":"zaino"},
+ {"id":"daemon","title":"Daemon","detail":"owns Sessions","path":"crates/zaino-daemon/src/session.rs:1240"},
+ {"id":"harness","title":"Harness","detail":HarnessKind::DEFAULT.display_name()},
+ {"id":"store","title":"Store","detail":"~/.zaino"}],
+ "edges":[{"from":"client","to":"daemon"},{"from":"daemon","to":"harness"},{"from":"daemon","to":"store"}]}]});
+    }
     if mode == "overflow" {
         view["widgets"][3]["rows"] = serde_json::json!(
             (1..=24)
@@ -92,8 +100,7 @@ pub(super) async fn populate(client: &MockDaemonClient, mode: &str) -> anyhow::R
         seq: 1,
         timestamp_ms: now,
         event: SessionEventKind::AgentMessageChunk {
-            text:
-                "All tests pass. Most of the time goes to the Client tests, so I would start there."
+            text: if mode=="graph"{"This is the path of a prompt. The Daemon owns the Session, so the work continues when you close the app."}else{"All tests pass. Most of the time goes to the Client tests, so I would start there."}
                     .into(),
         },
     });

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use gpui::{App, FocusHandle, WeakEntity};
 
+use super::graph::Graph;
 use super::table::TableState;
 use crate::ui::shell::ZainoShell;
 
@@ -12,6 +13,7 @@ pub(in crate::ui::shell::workspaces::session) struct ViewState {
     selected_tabs: RefCell<HashMap<Vec<usize>, usize>>,
     tables: RefCell<HashMap<Vec<usize>, TableState>>,
     focuses: RefCell<HashMap<String, FocusHandle>>,
+    pub(super) graphs: HashMap<Vec<usize>, Graph>,
 }
 
 impl ViewState {

@@ -54,7 +54,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
           "name": "render_view",
-          "description": "Show a Rich View. Widgets: metric(label,value), callout(text), file_link(path), table(columns,rows), chart(bars:[{label,value}],unit?), tabs(tabs:[{label,widgets}]). Strings except chart values are numbers. Optional metric/callout state: success, warning, danger.",
+          "description": "Show a Rich View when asked. Widgets: metric(label,value), callout(text), file_link(path), table(columns,rows), chart(bars:[{label,value}],unit?), tabs(tabs:[{label,widgets}]), graph(nodes,edges). Strings except chart values are numbers. Optional metric/callout state: success, warning, danger.",
           "inputSchema": {
             "type": "object",
             "properties": {
@@ -79,7 +79,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
                   "properties": {
                     "type": {
                       "enum": [
-                        "metric",
+                        "graph", "metric",
                         "callout",
                         "file_link",
                         "table",
@@ -106,6 +106,8 @@ pub(super) fn tool_definitions() -> Vec<Value> {
                     "path": {
                       "type": "string"
                     },
+                    "nodes":{"type":"array","minItems":1,"maxItems":100,"items":{"type":"object","required":["id","title"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"path":{"type":"string"}}}},
+                    "edges":{"type":"array","maxItems":400,"items":{"type":"object","required":["from","to"],"properties":{"from":{"type":"string"},"to":{"type":"string"}}}},
                     "columns": {
                       "type": "array",
                       "items": {

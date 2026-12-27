@@ -19,6 +19,8 @@ use gpui::{
 use zaino_protocol::rich_view::{State, View, Widget, parse_view};
 
 mod chart;
+mod graph;
+mod graph_layout;
 mod metrics;
 mod state;
 mod table;
@@ -33,7 +35,11 @@ pub(super) enum ViewRow {
 impl ViewRow {
     pub(super) fn new(data: &serde_json::Value) -> Self {
         match parse_view(data) {
-            Ok(view) => Self::Ready(view, Rc::new(ViewState::default())),
+            Ok(view) => {
+                let mut state = ViewState::default();
+                state.graphs = graph::prepare(&view.widgets);
+                Self::Ready(view, Rc::new(state))
+            }
             Err(reason) => Self::Invalid {
                 reason: zaino_protocol::progress_text(&reason),
                 code: zaino_protocol::escape_terminal_text(&data.to_string()),
@@ -113,6 +119,10 @@ fn widget_size(widget: &Widget, path: &[usize], ui: &ViewState) -> f32 {
         Widget::Metric { .. } => 44.0,
         Widget::Callout { .. } => 40.0,
         Widget::FileLink { .. } => 20.0,
+        Widget::Graph { nodes, .. } => ui
+            .graphs
+            .get(path)
+            .map_or(0.0, |graph| graph.block_height(nodes.len())),
         Widget::Table { columns, rows } => {
             let visible = ui.table(path).visible_rows(columns.len(), rows).len();
             metrics::table_height(rows.len(), visible)
@@ -148,7 +158,21 @@ fn total_height(view: &View, ui: &ViewState) -> f32 {
     metrics::base_height() + metrics::BLOCK_GAP + stack_height(&view.widgets, &[], ui)
 }
 
-fn fade(seq: u64) -> gpui::Stateful<Div> {
+fn fade() -> Div {
+    div()
+        .absolute()
+        .bottom(unit(0.))
+        .left(unit(0.))
+        .w_full()
+        .h(unit(45.))
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(colors::TRANSPARENT.to_hsla(), 0.),
+            linear_color_stop(colors::BG_SURFACE.to_hsla(), 1.),
+        ))
+}
+
+fn view_fade(seq: u64) -> gpui::Stateful<Div> {
     marked("view-fade", seq)
         .absolute()
         .bottom(unit(0.))
@@ -275,7 +299,7 @@ impl ZainoShell {
             .text_size(unit(13.))
             .child(content);
         if total_height(view, ui) > metrics::MAX_FRAME_HEIGHT || index < view.widgets.len() {
-            frame = frame.child(fade(seq));
+            frame = frame.child(view_fade(seq));
         }
         div().child(frame)
     }
@@ -304,6 +328,14 @@ impl ZainoShell {
         let size = widget_size(&widgets[index], &path, ui);
         let block = match &widgets[index] {
             Widget::Metric { .. } => unreachable!("metrics are grouped before block rendering"),
+            Widget::Graph { nodes, .. } => {
+                let graph = &ui.graphs[&path];
+                graph
+                    .render(nodes, index, shell, |path| {
+                        self.view_link(id, path, index, shell, cx)
+                    })
+                    .0
+            }
             Widget::Callout { text, state } => div()
                 .flex()
                 .items_center()

@@ -215,13 +215,12 @@ impl SettingsPage {
         cx.notify();
     }
 
-    /// Returns whether the Add Daemon dialog is open.
-    #[cfg(test)]
     #[cfg(test)]
     pub(crate) fn add_daemon_name_for_test(&self) -> String {
         self.add_daemon.as_ref().unwrap().name.clone()
     }
 
+    /// Returns whether the Add Daemon dialog is open.
     #[cfg(test)]
     pub(crate) fn add_daemon_open(&self) -> bool {
         self.add_daemon.is_some()

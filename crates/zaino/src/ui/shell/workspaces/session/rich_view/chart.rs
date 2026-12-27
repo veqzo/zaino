@@ -34,7 +34,9 @@ pub(super) fn bar_fraction(value: f64, max_magnitude: f64) -> f32 {
 }
 
 fn is_largest(value: f64, max_magnitude: f64) -> bool {
-    max_magnitude > 0.0 && value.is_finite() && value.abs() == max_magnitude
+    max_magnitude > 0.0
+        && value.is_finite()
+        && value.abs().total_cmp(&max_magnitude) == std::cmp::Ordering::Equal
 }
 
 struct BarTooltip {
@@ -57,10 +59,6 @@ impl gpui::Render for BarTooltip {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Chart drawing needs sequence, path, data, shared state and the window for focus"
-)]
 pub(super) fn render_chart(
     seq: u64,
     path: &[usize],
@@ -153,7 +151,7 @@ pub(super) fn render_chart(
                     ),
             );
         if focus.is_focused(window) {
-            let focus_selector = format!("rich-view-bar-focus-tooltip");
+            let focus_selector = String::from("rich-view-bar-focus-tooltip");
             row = row.child(
                 div()
                     .debug_selector(move || focus_selector.clone())

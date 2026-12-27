@@ -201,10 +201,6 @@ impl ZainoShell {
 }
 
 impl ZainoShell {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Rich View rendering receives the row identity, shared UI state and window"
-    )]
     pub(super) fn render_view(
         &self,
         id: &str,

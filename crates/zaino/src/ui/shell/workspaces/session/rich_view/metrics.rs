@@ -41,11 +41,19 @@ pub(super) fn stack_height(heights: impl IntoIterator<Item = f32>, gap: f32) -> 
 }
 
 /// Block height of a bar chart.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "bar and row counts are small enough for layout pixels"
+)]
 pub(super) fn chart_height(rows: usize) -> f32 {
     rows as f32 * CHART_ROW_HEIGHT
 }
 
 /// Block height of a table, including its filter field when shown.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "bar and row counts are small enough for layout pixels"
+)]
 pub(super) fn table_height(total_rows: usize, visible_rows: usize) -> f32 {
     let rows_shown = visible_rows.min(TABLE_ROW_LIMIT);
     let table = TABLE_ROW_HEIGHT * (rows_shown + 1) as f32;

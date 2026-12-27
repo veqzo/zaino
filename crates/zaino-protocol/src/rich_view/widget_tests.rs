@@ -1,6 +1,10 @@
 use super::*;
 use serde_json::json;
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "test helper takes ownership of the widgets JSON it wraps"
+)]
 fn view(widgets: serde_json::Value) -> serde_json::Value {
     json!({"version": 1, "title": "Report", "widgets": widgets})
 }

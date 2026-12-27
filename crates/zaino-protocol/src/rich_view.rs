@@ -145,24 +145,32 @@ fn precheck_widgets(value: &Value, tabs_depth: usize, total: &mut usize) -> Resu
         return Ok(());
     };
     for item in items {
-        *total += 1;
-        if *total > MAX_WIDGETS {
-            return Err(format!(
-                "view contains at most {MAX_WIDGETS} widgets in total"
-            ));
-        }
-        if item.get("type").and_then(Value::as_str) == Some("tabs") {
-            if tabs_depth >= MAX_TABS_DEPTH {
-                return Err(format!("tabs nest at most {MAX_TABS_DEPTH} levels deep"));
-            }
-            if let Some(tabs) = item.get("tabs").and_then(Value::as_array) {
-                for tab in tabs {
-                    if let Some(children) = tab.get("widgets") {
-                        precheck_widgets(children, tabs_depth + 1, total)?;
-                    }
-                }
-            }
-        }
+        precheck_widget(item, tabs_depth, total)?;
+    }
+    Ok(())
+}
+
+fn precheck_widget(item: &Value, tabs_depth: usize, total: &mut usize) -> Result<(), String> {
+    *total += 1;
+    if *total > MAX_WIDGETS {
+        return Err(format!(
+            "view contains at most {MAX_WIDGETS} widgets in total"
+        ));
+    }
+    if item.get("type").and_then(Value::as_str) != Some("tabs") {
+        return Ok(());
+    }
+    if tabs_depth >= MAX_TABS_DEPTH {
+        return Err(format!("tabs nest at most {MAX_TABS_DEPTH} levels deep"));
+    }
+    let Some(tabs) = item.get("tabs").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for tab in tabs {
+        let Some(children) = tab.get("widgets") else {
+            continue;
+        };
+        precheck_widgets(children, tabs_depth + 1, total)?;
     }
     Ok(())
 }

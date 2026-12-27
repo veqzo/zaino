@@ -19,12 +19,17 @@ fn clear_clipboard(fixture: &mut Fixture) {
     );
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "test helper takes ownership of the widgets JSON it wraps"
+)]
+#[expect(clippy::expect_used, reason = "the test fixture JSON must deserialize")]
 fn view_event(widgets: serde_json::Value) -> SessionEventKind {
     serde_json::from_value(serde_json::json!({
         "kind": "agent_view",
         "view": {"version": 1, "title": "Report", "widgets": widgets}
     }))
-    .unwrap()
+    .expect("valid AgentView event")
 }
 
 fn click_copy_message(fixture: &mut Fixture, seq: u64) {

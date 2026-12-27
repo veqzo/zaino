@@ -82,7 +82,7 @@ fn column_is_numeric(rows: &[Vec<String>], column: usize) -> bool {
     any
 }
 
-fn cell_text<'a>(rows: &'a [Vec<String>], row: usize, column: usize) -> &'a str {
+fn cell_text(rows: &[Vec<String>], row: usize, column: usize) -> &str {
     rows.get(row)
         .and_then(|cells| cells.get(column))
         .map_or("", String::as_str)
@@ -129,10 +129,6 @@ pub(super) fn filter_rows(rows: &[Vec<String>], query: &str) -> Vec<usize> {
         .collect()
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Table drawing needs sequence, path, data, shared state and shell handles"
-)]
 pub(super) fn render_table(
     seq: u64,
     path: &[usize],
@@ -268,14 +264,7 @@ mod tests {
         let data = rows(&[&["small", "2"], &["large", "10"], &["middle", "3.5"]]);
         let mut state = TableState::default();
         state.toggle_sort(1);
-        assert_eq!(
-            state
-                .visible_rows(2, &data)
-                .iter()
-                .map(|&index| index)
-                .collect::<Vec<_>>(),
-            vec![0, 2, 1]
-        );
+        assert_eq!(state.visible_rows(2, &data), vec![0, 2, 1]);
         state.toggle_sort(1);
         assert_eq!(state.visible_rows(2, &data), vec![1, 2, 0]);
     }
@@ -308,7 +297,7 @@ mod tests {
         state.toggle_sort(1);
         assert_eq!(state.visible_rows(2, &data), vec![1, 2, 3]);
         state.filter = "missing".into();
-        assert!(state.visible_rows(2, &data).is_empty());
+        assert_eq!(state.visible_rows(2, &data), Vec::<usize>::new());
     }
 
     #[test]

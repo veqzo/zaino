@@ -8,6 +8,7 @@ use crate::daemon_client::{DaemonClient as _, MockDaemonClient};
 pub(super) async fn populate_work_lines(
     client: &MockDaemonClient,
 ) -> anyhow::Result<(String, String)> {
+    let now = crate::model::progress::now_epoch_ms();
     let workspaces = client.workspace_list().await?.workspaces;
     let workspace_id = workspaces
         .first()
@@ -25,6 +26,7 @@ pub(super) async fn populate_work_lines(
         .await?
         .session
         .id;
+    client.set_session_updated_at_ms(&closed, now.saturating_sub(6 * 60 * 1000));
     let record = |id: &str, seq: u64, ts: u64, event: SessionEventKind| {
         client.record_session_event(SessionEventEnvelope {
             session_id: id.to_owned(),
@@ -48,6 +50,7 @@ pub(super) async fn populate_work_lines(
         .await?
         .session
         .id;
+    client.set_session_updated_at_ms(&folded, now.saturating_sub(11 * 60 * 1000));
     let long_prompt = (1..=26)
         .map(|i| format!("Line {i}: checking the timeline work line layout and wrapping."))
         .collect::<Vec<_>>()

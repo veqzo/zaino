@@ -189,6 +189,7 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.toast_view.update(cx, super::toast::ToastView::clear);
         s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
     })?;
+    design_pictures::capture(&mut shot, &session)?;
     for scale in [UiScale::Large, UiScale::Largest, UiScale::Normal] {
         shot(&format!("01-session-{}pct", scale as u8), &|s, _, cx| {
             s.settings_page
@@ -681,8 +682,15 @@ fn capture_client_views() -> anyhow::Result<()> {
     shot("257-title-bar-macos", &|_, _, cx| {
         cx.set_global(TitleBarOs::Macos);
     })?;
-    shot("257-title-bar-windows", &|_, _, cx| {
+    shot("257-title-bar-windows", &|_, w, cx| {
         cx.set_global(TitleBarOs::Windows);
+        w.dispatch_event(
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position: gpui::point(px(640.), px(400.)),
+                ..Default::default()
+            }),
+            cx,
+        );
     })?;
     shot("sidebar-remote", &|s, _, cx| {
         if let Some(peer) = s.remotes.first().cloned() {
@@ -722,6 +730,7 @@ fn capture_client_views() -> anyhow::Result<()> {
 
 mod agent_markdown;
 mod daemons;
+mod design_pictures;
 mod permission_card;
 mod plan_pill;
 mod work_lines;

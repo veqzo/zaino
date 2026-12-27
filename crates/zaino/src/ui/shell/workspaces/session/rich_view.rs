@@ -60,6 +60,26 @@ fn tone(state: Option<State>) -> gpui::Hsla {
     .to_hsla()
 }
 
+fn metric_value(value: String, state: Option<State>) -> Div {
+    div()
+        .truncate()
+        .text_size(unit(22.))
+        .line_height(unit(28.))
+        .font_weight(FontWeight::MEDIUM)
+        .font_features(crate::theme::tabular_figures())
+        .text_color(tone(state))
+        .child(value)
+}
+
+#[test]
+fn metric_values_use_tabular_figures() {
+    let mut value = metric_value("1,284".into(), None);
+    assert_eq!(
+        value.text_style().font_features,
+        Some(crate::theme::tabular_figures())
+    );
+}
+
 fn metric_row(widgets: &[Widget]) -> (Div, usize) {
     let mut count = 0;
     let mut metrics = div().flex().h(unit(44.));
@@ -76,15 +96,7 @@ fn metric_row(widgets: &[Widget]) -> (Div, usize) {
             div()
                 .flex_1()
                 .min_w(unit(0.))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(unit(22.))
-                        .line_height(unit(28.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tone(*state))
-                        .child(value.clone()),
-                )
+                .child(metric_value(value.clone(), *state))
                 .child(
                     div()
                         .truncate()

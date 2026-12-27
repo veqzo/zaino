@@ -120,9 +120,17 @@ A recurring, one-shot, or **Usage limit**-reset trigger on a **Daemon** that sta
 _Avoid_: automation, cron job, scheduled task
 
 **Peer**:
-A remote **Daemon** paired with another **Daemon** over the **Relay** or an SSH **Bridge** to run cross-Daemon **Sessions** and share opt-in **Setup telemetry**.
+A remote **Daemon** paired with another **Daemon** over the **Relay** or an SSH **Bridge** to run cross-Daemon **Sessions** and share opt-in **Session telemetry**.
 _Avoid_: remote host, node, worker daemon
 
-**Setup telemetry**:
-Machine-local, secret-free metadata about **Guard** decisions, **Session** errors, and **Usage limits** used to optimize **Agent config**.
-_Avoid_: analytics, tracking, logs
+**Session telemetry**:
+Machine-local, secret-free metadata emitted by **Sessions**—**Workspace** check failures, user corrections, **Guard** decisions, **Session** errors, and **Usage limits**—used to harden **Workspaces** and **Agent config**.
+_Avoid_: setup telemetry, analytics, tracking, logs
+
+**Hardening proposal**:
+A verified change to a **Workspace** check, test, **Guard**, or **Agent config** generated from recurring **Session telemetry** to stop a class of agent mistake.
+_Avoid_: lint suggestion, fix, rule recommendation
+
+**Workspace environment**:
+The deterministic checks, tests, and **Guards** that constrain **Sessions** in a **Workspace**, together with their **Session telemetry** health in the **Client**.
+_Avoid_: env vars, dotenv, trust score

@@ -601,6 +601,10 @@ impl ZainoShell {
                 .get_or_insert_with(|| cx.focus_handle().tab_stop(true));
             self.replay_session(&id, cx);
         }
+        if let Some(Tab::View { session, .. }) = self.workspace_shell.model.active() {
+            let id = session.clone();
+            self.replay_session(&id, cx);
+        }
         let model = &self.workspace_shell.model;
         let mut expired = false;
         for (id, timeline) in &mut self.workspace_shell.sessions.timelines {

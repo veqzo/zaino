@@ -1,5 +1,14 @@
 use super::*;
 
+fn tab_title(tab: &Tab, session: Option<&zaino_protocol::SessionDto>) -> String {
+    match tab {
+        Tab::Session(_) => session.map_or_else(|| "Session".into(), session_title),
+        Tab::Diff { path, .. } => path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned(),
+        Tab::View { title, .. } => title.clone(),
+        Tab::NewSession => "New session".into(),
+    }
+}
+
 impl ZainoShell {
     pub(super) fn refresh_session_focus(
         &mut self,
@@ -120,16 +129,7 @@ impl ZainoShell {
                     .then(|| model.workspace(&session.workspace_id))
                     .flatten()
             });
-            let title = match tab {
-                Tab::Session(_) => {
-                    session.map_or_else(|| "Session".into(), |session| session_title(session))
-                }
-                Tab::Diff { path, .. } => {
-                    path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned()
-                }
-                Tab::View { title, .. } => title.clone(),
-                Tab::NewSession => "New session".into(),
-            };
+            let title = tab_title(tab, session.map(|session| &**session));
             let mut label = div()
                 .id(("tab-label", index))
                 .debug_selector(|| format!("tab-label-{index}"))

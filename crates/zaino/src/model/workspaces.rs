@@ -85,7 +85,10 @@ mod tests;
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub(crate) enum Tab {
     Session(String),
-    Diff { session: String, path: String },
+    Diff {
+        session: String,
+        path: String,
+    },
     View {
         session: String,
         seq: u64,

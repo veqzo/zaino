@@ -1,13 +1,14 @@
 //! Native Rich View rows, shared by replay and live updates.
 mod graph;
 mod graph_layout;
+mod zoom;
 use super::{
     ZainoShell,
     agent_markdown::{is_inside_workspace, resolve_file_link},
     marked,
 };
 use crate::{
-    model::agent_config::markdown::parse_file_ref,
+    model::{agent_config::markdown::parse_file_ref, workspaces::Tab},
     theme::{colors, layout, unit},
     ui::KeyboardControl as _,
 };
@@ -18,7 +19,7 @@ use gpui::{
 };
 use zaino_protocol::rich_view::{State, View, Widget, parse_view};
 
-pub(super) enum ViewRow {
+pub(in crate::ui::shell::workspaces) enum ViewRow {
     Ready(View, std::collections::HashMap<usize, graph::Graph>),
     Invalid { reason: String, code: String },
 }
@@ -115,7 +116,88 @@ fn fade() -> Div {
         ))
 }
 
+fn invalid_view(reason: &str, code: &str) -> Div {
+    div().child(
+        div()
+            .text_color(colors::TEXT_MUTED.to_hsla())
+            .child(reason.to_owned())
+            .child(
+                div()
+                    .bg(colors::BG_CARD.to_hsla())
+                    .p(unit(12.))
+                    .font_family(layout::FONT_MONO)
+                    .child(code.to_owned()),
+            ),
+    )
+}
+
 impl ZainoShell {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shares the view and shell context while rendering one widget"
+    )]
+    fn view_widget(
+        &self,
+        id: &str,
+        view: &View,
+        graphs: &std::collections::HashMap<usize, graph::Graph>,
+        index: usize,
+        full: bool,
+        shell: &WeakEntity<Self>,
+        cx: &App,
+    ) -> (Div, usize, usize) {
+        match &view.widgets[index] {
+            Widget::Graph { nodes, .. } => {
+                let (block, size) = graphs[&index].render(
+                    nodes,
+                    index,
+                    shell,
+                    |path| self.view_link(id, path, index, shell, cx),
+                    full,
+                );
+                (block, 1, size)
+            }
+            Widget::Metric { .. } => {
+                let (metrics, count) = metric_row(&view.widgets[index..]);
+                (metrics, count, 44)
+            }
+            Widget::Callout { text, state } => (
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(unit(8.))
+                    .h(unit(40.))
+                    .px(unit(12.))
+                    .bg(colors::BG_CARD.to_hsla())
+                    .rounded(unit(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(unit(14.))
+                            .rounded(unit(7.))
+                            .border_1()
+                            .border_color(tone(*state))
+                            .text_color(tone(*state))
+                            .text_size(unit(11.))
+                            .child("i"),
+                    )
+                    .child(div().truncate().child(text.clone())),
+                1,
+                40,
+            ),
+            Widget::FileLink { path } => (self.view_link(id, path, index, shell, cx), 1, 20),
+            Widget::Table { columns, rows } => {
+                let limit = if full { rows.len() } else { 17 };
+                let table = div()
+                    .child(grid_line(columns).font_weight(FontWeight::SEMIBOLD))
+                    .children(rows.iter().take(limit).map(|cells| grid_line(cells)));
+                (table, 1, 28 * (rows.len() + 1))
+            }
+        }
+    }
+
     pub(super) fn render_view(
         &self,
         id: &str,
@@ -127,18 +209,7 @@ impl ZainoShell {
         let (view, graphs) = match row {
             ViewRow::Ready(view, graphs) => (view, graphs),
             ViewRow::Invalid { reason, code } => {
-                return div().child(
-                    marked("view-error", seq)
-                        .text_color(colors::TEXT_MUTED.to_hsla())
-                        .child(reason.clone())
-                        .child(
-                            div()
-                                .bg(colors::BG_CARD.to_hsla())
-                                .p(unit(12.))
-                                .font_family(layout::FONT_MONO)
-                                .child(code.clone()),
-                        ),
-                );
+                return div().child(marked("view-error", seq).child(invalid_view(reason, code)));
             }
         };
         let text = view.text();
@@ -154,10 +225,33 @@ impl ZainoShell {
                     ClipboardItem::new_string(text.clone()),
                 );
             });
+        let open = marked("open-tab", seq)
+            .keyboard_control()
+            .cursor_pointer()
+            .text_color(colors::TEXT_MUTED.to_hsla())
+            .text_size(unit(12.))
+            .child("Open in tab")
+            .on_click({
+                let shell = shell.clone();
+                let id = id.to_owned();
+                let title = view.title.clone();
+                move |_, _, cx| {
+                    drop(shell.update(cx, |shell, cx| {
+                        shell.change_workspace_tabs(cx, |model| {
+                            model.open(Tab::View {
+                                session: id.clone(),
+                                seq,
+                                title: title.clone(),
+                            })
+                        });
+                    }));
+                }
+            });
         let header = div()
             .flex()
             .h(unit(18.))
             .items_center()
+            .gap(unit(10.))
             .child(
                 div()
                     .flex_1()
@@ -165,56 +259,17 @@ impl ZainoShell {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(view.title.clone()),
             )
-            .child(copy);
+            .child(copy)
+            .child(open);
         let mut content = div().flex().flex_col().gap(unit(16.)).child(header);
         let mut height = 52;
         let mut index = 0;
         while index < view.widgets.len() && height < 480 {
-            let (block, size) = match &view.widgets[index] {
-                Widget::Graph { nodes, .. } => graphs[&index].render(nodes, index, shell, |path| {
-                    self.view_link(id, path, index, shell, cx)
-                }),
-                Widget::Metric { .. } => {
-                    let (metrics, count) = metric_row(&view.widgets[index..]);
-                    index += count - 1;
-                    (metrics, 44)
-                }
-                Widget::Callout { text, state } => (
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(unit(8.))
-                        .h(unit(40.))
-                        .px(unit(12.))
-                        .bg(colors::BG_CARD.to_hsla())
-                        .rounded(unit(10.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(unit(14.))
-                                .rounded(unit(7.))
-                                .border_1()
-                                .border_color(tone(*state))
-                                .text_color(tone(*state))
-                                .text_size(unit(11.))
-                                .child("i"),
-                        )
-                        .child(div().truncate().child(text.clone())),
-                    40,
-                ),
-                Widget::FileLink { path } => (self.view_link(id, path, index, shell, cx), 20),
-                Widget::Table { columns, rows } => {
-                    let table = div()
-                        .child(grid_line(columns).font_weight(FontWeight::SEMIBOLD))
-                        .children(rows.iter().take(17).map(|cells| grid_line(cells)));
-                    (table, 28 * (rows.len() + 1))
-                }
-            };
+            let (block, consumed, size) =
+                self.view_widget(id, view, graphs, index, false, shell, cx);
             height += 16 + size;
             content = content.child(block.flex_shrink_0());
-            index += 1;
+            index += consumed;
         }
         let mut frame = marked("view", seq)
             .relative()
@@ -232,6 +287,45 @@ impl ZainoShell {
             frame = frame.child(fade());
         }
         div().child(frame)
+    }
+
+    pub(in crate::ui::shell::workspaces) fn render_view_full(
+        &self,
+        id: &str,
+        seq: u64,
+        row: &ViewRow,
+        shell: &WeakEntity<Self>,
+        cx: &App,
+    ) -> Div {
+        let (view, graphs) = match row {
+            ViewRow::Ready(view, graphs) => (view, graphs),
+            ViewRow::Invalid { reason, code } => return invalid_view(reason, code),
+        };
+        let header = div().child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(view.title.clone()),
+        );
+        let mut content = div().flex().flex_col().gap(unit(16.)).child(header);
+        let mut index = 0;
+        while index < view.widgets.len() {
+            let (block, consumed, _) = self.view_widget(id, view, graphs, index, true, shell, cx);
+            content = content.child(block.flex_shrink_0());
+            index += consumed;
+        }
+        div().child(
+            div()
+                .id(("view-tab-frame", seq))
+                .debug_selector(|| "view-tab-frame".into())
+                .w_full()
+                .bg(colors::BG_SURFACE.to_hsla())
+                .border_1()
+                .border_color(colors::BORDER_CARD.to_hsla())
+                .rounded(unit(14.))
+                .p(unit(16.))
+                .text_size(unit(13.))
+                .child(content),
+        )
     }
 
     fn view_link(

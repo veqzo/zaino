@@ -7,7 +7,7 @@ mod diff;
 mod file_ref;
 mod harness_kind;
 mod image;
-pub use file_ref::parse_file_target;
+pub use file_ref::{is_bidi_or_zero_width_format, parse_file_target};
 mod jsonrpc;
 mod lineup;
 mod method_rules;

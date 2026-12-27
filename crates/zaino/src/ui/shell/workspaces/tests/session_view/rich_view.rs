@@ -477,3 +477,27 @@ async fn rich_view_tabs_fade_follows_the_active_tab_content(app: &mut TestAppCon
     fixture.click("session-view-tab-1-0-0");
     assert!(fixture.view.drawn_bounds("session-view-fade-1").is_none());
 }
+
+#[gpui::test]
+async fn rich_view_tabs_use_remaining_inline_height(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    let mut widgets = vec![serde_json::json!({"type":"callout","text":"Note"}); 4];
+    widgets.push(serde_json::json!({"type":"tabs","tabs":[
+        {"label":"Data","widgets":[
+            {"type":"table","columns":["Name"],"rows":[["a"],["b"],["c"],["d"],["e"]]},
+            {"type":"table","columns":["More"],"rows":[["f"]]}
+        ]},
+        {"label":"Other","widgets":[{"type":"callout","text":"Done"}]}
+    ]}));
+    fixture.emit(1, view_event(widgets.into()));
+    fixture.wait("session-view-table-head-1-4-0-0-0");
+    fixture.wait("session-view-fade-1");
+    let last = "session-view-table-head-1-4-0-1-0";
+    assert!(fixture.view.drawn_bounds(last).is_none());
+    fixture.click("session-open-tab-1");
+    fixture.wait("view-tab-frame");
+    fixture.wait(last);
+}

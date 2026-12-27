@@ -34,7 +34,9 @@ fn has_hidden_format_character(value: &str) -> bool {
     value.chars().any(is_bidi_or_zero_width_format)
 }
 
-fn is_bidi_or_zero_width_format(character: char) -> bool {
+/// Returns whether a format character can hide or reorder display text.
+#[must_use]
+pub fn is_bidi_or_zero_width_format(character: char) -> bool {
     matches!(
         character,
         '\u{00ad}'

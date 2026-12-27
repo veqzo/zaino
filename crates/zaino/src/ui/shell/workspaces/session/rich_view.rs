@@ -60,6 +60,26 @@ fn tone(state: Option<State>) -> gpui::Hsla {
     .to_hsla()
 }
 
+fn metric_value(value: String, state: Option<State>) -> Div {
+    div()
+        .truncate()
+        .text_size(unit(22.))
+        .line_height(unit(28.))
+        .font_weight(FontWeight::MEDIUM)
+        .font_features(crate::theme::tabular_figures())
+        .text_color(tone(state))
+        .child(value)
+}
+
+#[test]
+fn metric_values_use_tabular_figures() {
+    let mut value = metric_value("1,284".into(), None);
+    assert_eq!(
+        value.text_style().font_features,
+        Some(crate::theme::tabular_figures())
+    );
+}
+
 fn metric_row(widgets: &[Widget]) -> (Div, usize) {
     let mut count = 0;
     let mut metrics = div().flex().h(unit(44.));
@@ -76,15 +96,7 @@ fn metric_row(widgets: &[Widget]) -> (Div, usize) {
             div()
                 .flex_1()
                 .min_w(unit(0.))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(unit(22.))
-                        .line_height(unit(28.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tone(*state))
-                        .child(value.clone()),
-                )
+                .child(metric_value(value.clone(), *state))
                 .child(
                     div()
                         .truncate()
@@ -332,9 +344,10 @@ impl ZainoShell {
             )
             .child(open);
         let mut content = div().flex().flex_col().gap(unit(16.)).child(header);
-        let mut height = 52_f32;
+        let mut height = metrics::base_height();
         let mut index = 0;
-        while index < view.widgets.len() && height < metrics::MAX_FRAME_HEIGHT {
+        while index < view.widgets.len() && height + metrics::BLOCK_GAP < metrics::MAX_FRAME_HEIGHT
+        {
             let (block, size, consumed) = self.render_block_group(
                 id,
                 seq,
@@ -345,7 +358,7 @@ impl ZainoShell {
                 shell,
                 window,
                 cx,
-                false,
+                Some(metrics::MAX_FRAME_HEIGHT - height - metrics::BLOCK_GAP),
             );
             height += metrics::BLOCK_GAP + size;
             content = content.child(block.flex_shrink_0());
@@ -404,7 +417,7 @@ impl ZainoShell {
                 shell,
                 window,
                 cx,
-                true,
+                None,
             );
             content = content.child(block.flex_shrink_0());
             index += consumed;
@@ -439,7 +452,7 @@ impl ZainoShell {
         shell: &WeakEntity<Self>,
         window: &Window,
         cx: &App,
-        full: bool,
+        remaining: Option<f32>,
     ) -> (Div, f32, usize) {
         if matches!(widgets[index], Widget::Metric { .. }) {
             let (block, count) = metric_row(&widgets[index..]);
@@ -457,7 +470,7 @@ impl ZainoShell {
                         index,
                         shell,
                         |path| self.view_link(id, path, index, shell, cx),
-                        full,
+                        remaining.is_none(),
                     )
                     .0
             }
@@ -484,15 +497,22 @@ impl ZainoShell {
                 )
                 .child(div().truncate().child(text.clone())),
             Widget::FileLink { path } => self.view_link(id, path, index, shell, cx),
-            Widget::Table { columns, rows } => {
-                table::render_table(seq, &path, columns, rows, ui, shell, cx, full)
-            }
+            Widget::Table { columns, rows } => table::render_table(
+                seq,
+                &path,
+                columns,
+                rows,
+                ui,
+                shell,
+                cx,
+                remaining.is_none(),
+            ),
             Widget::Chart {
                 bars,
                 unit: unit_name,
             } => chart::render_chart(seq, &path, bars, unit_name.as_deref(), ui, window, cx),
             Widget::Tabs { tabs } => {
-                self.render_tabs_block(id, seq, &path, tabs, ui, shell, window, cx, full)
+                self.render_tabs_block(id, seq, &path, tabs, ui, shell, window, cx, remaining)
             }
         };
         let block = if matches!(
@@ -526,13 +546,16 @@ impl ZainoShell {
         shell: &WeakEntity<Self>,
         window: &Window,
         cx: &App,
-        full: bool,
+        remaining: Option<f32>,
     ) -> Div {
         let mut list = div().flex().flex_col().gap(unit(metrics::TABS_GAP));
         let mut index = 0;
-        while index < widgets.len() {
-            let (block, _, consumed) = self
-                .render_block_group(id, seq, widgets, index, prefix, ui, shell, window, cx, full);
+        let mut remaining = remaining;
+        while index < widgets.len() && remaining.is_none_or(|height| height > 0.) {
+            let (block, size, consumed) = self.render_block_group(
+                id, seq, widgets, index, prefix, ui, shell, window, cx, remaining,
+            );
+            remaining = remaining.map(|height| height - size - metrics::TABS_GAP);
             list = list.child(block.flex_shrink_0());
             index += consumed;
         }
@@ -553,7 +576,7 @@ impl ZainoShell {
         shell: &WeakEntity<Self>,
         window: &Window,
         cx: &App,
-        full: bool,
+        remaining: Option<f32>,
     ) -> Div {
         let selected = ui.selected_tab(path, tabs.len());
         let labels: Vec<String> = tabs.iter().map(|tab| tab.label.clone()).collect();
@@ -568,7 +591,7 @@ impl ZainoShell {
             shell,
             window,
             cx,
-            full,
+            remaining.map(|height| height - metrics::tabs_height(0.)),
         );
         div()
             .flex()

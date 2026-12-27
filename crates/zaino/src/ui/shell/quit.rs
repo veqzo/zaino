@@ -42,9 +42,16 @@ impl ZainoShell {
             .selected_remote
             .clone()
             .unwrap_or_else(|| owner.clone());
+        let drafts = std::iter::once(owner)
+            .chain(&owner.read(cx).remotes)
+            .map(|daemon| {
+                let shell = daemon.read(cx);
+                shell.unsent_session_count() + usize::from(shell.has_unsent_new_session())
+            })
+            .sum();
         let owner = owner.clone();
         active.update(cx, |shell, cx| {
-            shell.ask_leave(move |cx| Self::quit(&owner, cx), cx)
+            shell.ask_leave_with_drafts(drafts, move |cx| Self::quit(&owner, cx), cx)
         })
     }
     fn request_quit(owner: &Entity<Self>, cx: &mut App) {

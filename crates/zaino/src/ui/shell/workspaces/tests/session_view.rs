@@ -7751,3 +7751,54 @@ async fn work_lines_stay_open_cap_height_open_diff_and_fold_user_message(app: &m
     });
     assert!(is_diff_tab, "Open full diff should open the diff tab");
 }
+
+#[gpui::test]
+async fn composer_quit_preserves_a_cancelled_draft(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("   ");
+    let quit = |f: &mut Fixture| {
+        f.view
+            .update(|_, cx| ZainoShell::confirm_quit(&f.root_shell, cx))
+    };
+    assert!(!quit(&mut f));
+    f.view.simulate_input("draft");
+    assert!(quit(&mut f));
+    assert!(quit(&mut f));
+    f.wait("settings-stay");
+    f.view.simulate_keystrokes("escape");
+    f.root_shell.read_with(&f.view, |shell, _| {
+        assert_eq!(
+            shell.workspace_shell.sessions.draft_text(&f.session_id),
+            Some("   draft")
+        );
+        assert!(!shell.quitting);
+    });
+    assert!(quit(&mut f));
+    f.click("draft-quit");
+    assert!(f.root_shell.read_with(&f.view, |shell, _| shell.quitting));
+}
+
+#[gpui::test]
+async fn composer_quit_counts_remote_new_session_with_dirty_settings(app: &mut TestAppContext) {
+    let mut peer = new_session_fixture(app).await.unwrap();
+    peer.click("new-prompt");
+    peer.view.simulate_input("remote draft");
+    let mut f = Fixture::new(app).await.unwrap();
+    f.root_shell.update(&mut f.view, |shell, cx| {
+        shell.set_remotes(vec![("Build".into(), peer.root_shell.clone())], cx);
+        shell.state.navigate(crate::model::NavRoute::Settings);
+        cx.notify();
+    });
+    let quit = |f: &mut Fixture| {
+        f.view
+            .update(|_, cx| ZainoShell::confirm_quit(&f.root_shell, cx))
+    };
+    assert!(quit(&mut f));
+    f.click("settings-stay");
+    f.click("ui-scale-125");
+    assert!(quit(&mut f));
+    f.click("settings-leave-discard");
+    assert!(f.root_shell.read_with(&f.view, |shell, _| shell.quitting));
+}

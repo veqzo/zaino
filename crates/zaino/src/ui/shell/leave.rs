@@ -4,9 +4,18 @@ use crate::{
     ui::components::{Button, Dialog, button},
 };
 type Continue = Box<dyn FnOnce(&mut gpui::App)>;
+#[derive(Default, PartialEq, Eq)]
+enum LeaveReason {
+    #[default]
+    Settings,
+    DraftsOnly,
+}
+
 #[derive(Default)]
 pub(super) struct Leave {
     visible: bool,
+    reason: LeaveReason,
+    drafts: usize,
     pending: Option<Continue>,
     saving: bool,
     focus: Option<gpui::FocusHandle>,
@@ -28,9 +37,26 @@ impl ZainoShell {
         action: impl FnOnce(&mut gpui::App) + 'static,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.settings_page.update(cx, |page, cx| page.dirty(cx)) {
-            return false;
+        self.ask_leave_with_drafts(0, action, cx)
+    }
+
+    pub(super) fn ask_leave_with_drafts(
+        &mut self,
+        drafts: usize,
+        action: impl FnOnce(&mut gpui::App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.leave.pending.is_some() {
+            return true;
         }
+        self.leave.reason = if self.settings_page.update(cx, |page, cx| page.dirty(cx)) {
+            LeaveReason::Settings
+        } else if drafts > 0 {
+            LeaveReason::DraftsOnly
+        } else {
+            return false;
+        };
+        self.leave.drafts = drafts;
         if self.leave.focus.is_none() {
             self.leave.focus = Some(cx.focus_handle().tab_stop(true));
         }
@@ -98,17 +124,30 @@ impl ZainoShell {
         }
         let enabled = !self.settings_page.update(cx, |page, cx| page.saving(cx));
         let shell_for_scrim = cx.weak_entity();
+        let settings = self.leave.reason == LeaveReason::Settings;
+        let warning = match self.leave.drafts {
+            0 => None,
+            1 => Some("1 message is not sent. It will be lost.".to_owned()),
+            count => Some(format!("{count} messages are not sent. They will be lost.")),
+        };
+        let message = |text: String| {
+            div()
+                .text_size(unit(13.))
+                .text_color(colors::TEXT_3.to_hsla())
+                .child(text)
+        };
         let body = div()
             .debug_selector(|| "settings-leave-dialog".into())
             .flex()
             .flex_col()
             .gap(unit(16.))
-            .track_focus(&focus)
+            .when(settings, |body| body.track_focus(&focus))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
             .on_key_down(cx.listener(|shell, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key.as_str() == "escape" {
+                let key = event.keystroke.key.as_str();
+                if key == "escape" || (shell.leave.reason == LeaveReason::DraftsOnly && matches!(key, "enter" | "space")) {
                     shell.cancel_leave(cx);
                     cx.stop_propagation();
                 }
@@ -123,14 +162,12 @@ impl ZainoShell {
                             .text_size(unit(18.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(colors::TEXT.to_hsla())
-                            .child("Save settings before leaving?"),
+                            .child(if settings { "Save settings before leaving?" } else { "Quit Zaino?" }),
                     )
-                    .child(
-                        div()
-                            .text_size(unit(13.))
-                            .text_color(colors::TEXT_3.to_hsla())
-                            .child("You have unsaved changes. Save them before you leave Settings, or discard them."),
-                    ),
+                    .when(settings, |body| body.child(message(
+                        "You have unsaved changes. Save them before you leave Settings, or discard them.".into(),
+                    )))
+                    .children(warning.map(message)),
             )
             .child(
                 div()
@@ -144,9 +181,20 @@ impl ZainoShell {
                             .on_click(cx.listener(|shell, _, _, cx| {
                                 shell.cancel_leave(cx);
                             }))
-                            .child("Stay"),
+                            .when(!settings, |button| button.track_focus(&focus))
+                            .child(if settings { "Stay" } else { "Cancel" }),
                     )
-                    .child(
+                    .when(!settings, |row| row.child(
+                        button("draft-quit", Button::Primary, true, window, cx)
+                        .debug_selector(|| "draft-quit".into())
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            if let Some(action) = shell.leave.pending.take() {
+                                cx.defer(action);
+                            }
+                        }))
+                        .child("Quit")
+                    ))
+                    .when(settings, |row| row.child(
                         button(
                             "settings-leave-discard",
                             Button::Bordered,
@@ -177,7 +225,7 @@ impl ZainoShell {
                             shell.finish_leave(cx);
                         }))
                         .child("Save settings"),
-                    ),
+                    )),
             );
         Some(Dialog {
             id: "settings-leave-dialog",

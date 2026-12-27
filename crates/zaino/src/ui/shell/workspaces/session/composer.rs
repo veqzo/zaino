@@ -130,6 +130,15 @@ impl Drop for Draft {
 }
 
 impl ZainoShell {
+    pub(in crate::ui::shell) fn unsent_session_count(&self) -> usize {
+        self.workspace_shell
+            .sessions
+            .drafts
+            .values()
+            .filter(|draft| !draft.sending && !draft.text.trim().is_empty())
+            .count()
+    }
+
     pub(in crate::ui::shell) fn offline_draft(
         &mut self,
         window: &mut Window,

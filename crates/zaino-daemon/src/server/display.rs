@@ -7,6 +7,36 @@ use super::handlers::ServerState;
 ///
 /// Descriptions are kept short because they count toward Effective config tokens.
 pub(super) fn tool_definitions() -> Vec<Value> {
+    let bars = json!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 32,
+        "items": {
+            "type": "object",
+            "required": ["label", "value"],
+            "properties": {
+                "label": { "type": "string" },
+                "value": { "type": "number" }
+            }
+        }
+    });
+    let tabs = json!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 8,
+        "items": {
+            "type": "object",
+            "required": ["label", "widgets"],
+            "properties": {
+                "label": { "type": "string" },
+                "widgets": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "object" }
+                }
+            }
+        }
+    });
     vec![
         json!({
             "name": "attach_image",
@@ -24,7 +54,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
           "name": "render_view",
-          "description": "When asked, show a Rich View. Widgets use type metric(label,value), callout(text), file_link(path), table(columns,rows), graph(nodes,edges). Optional metric/callout state success, warning or danger.",
+          "description": "Show a Rich View when asked. Widgets: metric(label,value), callout(text), file_link(path), table(columns,rows), chart(bars:[{label,value}],unit?), tabs(tabs:[{label,widgets}]), graph(nodes,edges). Strings except chart values are numbers. Optional metric/callout state: success, warning, danger.",
           "inputSchema": {
             "type": "object",
             "properties": {
@@ -52,7 +82,9 @@ pub(super) fn tool_definitions() -> Vec<Value> {
                         "graph", "metric",
                         "callout",
                         "file_link",
-                        "table"
+                        "table",
+                        "chart",
+                        "tabs"
                       ]
                     },
                     "label": {
@@ -90,7 +122,12 @@ pub(super) fn tool_definitions() -> Vec<Value> {
                           "type": "string"
                         }
                       }
-                    }
+                    },
+                    "bars": bars,
+                    "unit": {
+                      "type": "string"
+                    },
+                    "tabs": tabs
                   }
                 }
               }

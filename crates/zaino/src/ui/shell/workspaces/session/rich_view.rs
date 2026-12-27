@@ -1,34 +1,46 @@
 //! Native Rich View rows, shared by replay and live updates.
-mod graph;
-mod graph_layout;
-mod zoom;
+use std::rc::Rc;
+
 use super::{
     ZainoShell,
     agent_markdown::{is_inside_workspace, resolve_file_link},
     marked,
 };
 use crate::{
-    model::{agent_config::markdown::parse_file_ref, workspaces::Tab},
+    model::agent_config::markdown::parse_file_ref,
+    model::workspaces::Tab,
     theme::{colors, layout, unit},
     ui::KeyboardControl as _,
 };
 use gpui::{
     App, ClipboardItem, ClipboardKind, Div, FontWeight, InteractiveElement as _,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, WeakEntity, div,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div,
     linear_color_stop, linear_gradient,
 };
 use zaino_protocol::rich_view::{State, View, Widget, parse_view};
 
+mod chart;
+mod graph;
+mod graph_layout;
+mod metrics;
+mod state;
+mod table;
+mod tabs;
+mod zoom;
+
+use self::state::ViewState;
+
 pub(in crate::ui::shell::workspaces) enum ViewRow {
-    Ready(View, std::collections::HashMap<usize, graph::Graph>),
+    Ready(View, Rc<ViewState>),
     Invalid { reason: String, code: String },
 }
 impl ViewRow {
     pub(super) fn new(data: &serde_json::Value) -> Self {
         match parse_view(data) {
             Ok(view) => {
-                let graphs = graph::prepare(&view.widgets);
-                Self::Ready(view, graphs)
+                let mut state = ViewState::default();
+                state.graphs = graph::prepare(&view.widgets);
+                Self::Ready(view, Rc::new(state))
             }
             Err(reason) => Self::Invalid {
                 reason: zaino_protocol::progress_text(&reason),
@@ -46,22 +58,6 @@ fn tone(state: Option<State>) -> gpui::Hsla {
         None => colors::TEXT,
     }
     .to_hsla()
-}
-
-fn grid_line(cells: &[String]) -> Div {
-    div()
-        .flex()
-        .h(unit(28.))
-        .items_center()
-        .border_b_1()
-        .border_color(colors::BORDER_CARD.to_hsla())
-        .children(cells.iter().map(|cell| {
-            div()
-                .flex_1()
-                .min_w(unit(0.))
-                .truncate()
-                .child(cell.clone())
-        }))
 }
 
 fn metric_row(widgets: &[Widget]) -> (Div, usize) {
@@ -102,8 +98,84 @@ fn metric_row(widgets: &[Widget]) -> (Div, usize) {
     }
     (metrics, count)
 }
+
+fn metric_group_len(widgets: &[Widget], start: usize) -> usize {
+    if !matches!(widgets[start], Widget::Metric { .. }) {
+        return 1;
+    }
+    widgets[start..]
+        .iter()
+        .take(4)
+        .take_while(|widget| matches!(widget, Widget::Metric { .. }))
+        .count()
+}
+
+fn widget_path(prefix: &[usize], index: usize) -> Vec<usize> {
+    let mut path = prefix.to_vec();
+    path.push(index);
+    path
+}
+
+fn widget_size(widget: &Widget, path: &[usize], ui: &ViewState) -> f32 {
+    match widget {
+        Widget::Metric { .. } => 44.0,
+        Widget::Callout { .. } => 40.0,
+        Widget::FileLink { .. } => 20.0,
+        Widget::Graph { nodes, .. } => ui
+            .graphs
+            .get(path)
+            .map_or(0.0, |graph| graph.block_height(nodes.len())),
+        Widget::Table { columns, rows } => {
+            let visible = ui.table(path).visible_rows(columns.len(), rows).len();
+            metrics::table_height(rows.len(), visible)
+        }
+        Widget::Chart { bars, .. } => metrics::chart_height(bars.len()),
+        Widget::Tabs { tabs } => {
+            let selected = ui.selected_tab(path, tabs.len());
+            let child_prefix = widget_path(path, selected);
+            let children = stack_height(&tabs[selected].widgets, &child_prefix, ui);
+            metrics::tabs_height(children)
+        }
+    }
+}
+
+fn stack_height(widgets: &[Widget], prefix: &[usize], ui: &ViewState) -> f32 {
+    let mut sizes = Vec::new();
+    let mut index = 0;
+    while index < widgets.len() {
+        let consumed = metric_group_len(widgets, index);
+        let size = if consumed > 1 || matches!(widgets[index], Widget::Metric { .. }) {
+            44.0
+        } else {
+            let path = widget_path(prefix, index);
+            widget_size(&widgets[index], &path, ui)
+        };
+        sizes.push(size);
+        index += consumed;
+    }
+    metrics::stack_height(sizes, metrics::TABS_GAP)
+}
+
+fn total_height(view: &View, ui: &ViewState) -> f32 {
+    metrics::base_height() + metrics::BLOCK_GAP + stack_height(&view.widgets, &[], ui)
+}
+
 fn fade() -> Div {
     div()
+        .absolute()
+        .bottom(unit(0.))
+        .left(unit(0.))
+        .w_full()
+        .h(unit(45.))
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(colors::TRANSPARENT.to_hsla(), 0.),
+            linear_color_stop(colors::BG_SURFACE.to_hsla(), 1.),
+        ))
+}
+
+fn view_fade(seq: u64) -> gpui::Stateful<Div> {
+    marked("view-fade", seq)
         .absolute()
         .bottom(unit(0.))
         .left(unit(0.))
@@ -131,83 +203,56 @@ fn invalid_view(reason: &str, code: &str) -> Div {
     )
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 impl ZainoShell {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shares the view and shell context while rendering one widget"
-    )]
-    fn view_widget(
-        &self,
-        id: &str,
-        view: &View,
-        graphs: &std::collections::HashMap<usize, graph::Graph>,
-        index: usize,
-        full: bool,
-        shell: &WeakEntity<Self>,
-        cx: &App,
-    ) -> (Div, usize, usize) {
-        match &view.widgets[index] {
-            Widget::Graph { nodes, .. } => {
-                let (block, size) = graphs[&index].render(
-                    nodes,
-                    index,
-                    shell,
-                    |path| self.view_link(id, path, index, shell, cx),
-                    full,
-                );
-                (block, 1, size)
+    pub(crate) fn screenshot_rich_view_table(
+        &mut self,
+        session_id: &str,
+        seq: u64,
+        path: &[usize],
+        sort: Option<(usize, bool)>,
+        filter: &str,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let Some(timeline) = self.workspace_shell.sessions.timelines.get_mut(session_id) else {
+            return;
+        };
+        for row in &timeline.rows {
+            if row.seq != seq {
+                continue;
             }
-            Widget::Metric { .. } => {
-                let (metrics, count) = metric_row(&view.widgets[index..]);
-                (metrics, count, 44)
-            }
-            Widget::Callout { text, state } => (
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(unit(8.))
-                    .h(unit(40.))
-                    .px(unit(12.))
-                    .bg(colors::BG_CARD.to_hsla())
-                    .rounded(unit(10.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(unit(14.))
-                            .rounded(unit(7.))
-                            .border_1()
-                            .border_color(tone(*state))
-                            .text_color(tone(*state))
-                            .text_size(unit(11.))
-                            .child("i"),
-                    )
-                    .child(div().truncate().child(text.clone())),
-                1,
-                40,
-            ),
-            Widget::FileLink { path } => (self.view_link(id, path, index, shell, cx), 1, 20),
-            Widget::Table { columns, rows } => {
-                let limit = if full { rows.len() } else { 17 };
-                let table = div()
-                    .child(grid_line(columns).font_weight(FontWeight::SEMIBOLD))
-                    .children(rows.iter().take(limit).map(|cells| grid_line(cells)));
-                (table, 1, 28 * (rows.len() + 1))
+            if let super::timeline::Content::View(ViewRow::Ready(_, ui)) = &row.content {
+                ui.mutate_table(path, |table| {
+                    table.sort = sort.map(|(column, descending)| table::SortState {
+                        column,
+                        direction: if descending {
+                            table::SortDirection::Descending
+                        } else {
+                            table::SortDirection::Ascending
+                        },
+                    });
+                    table.filter.clear();
+                    table.filter.push_str(filter);
+                });
+                cx.notify();
+                return;
             }
         }
     }
+}
 
+impl ZainoShell {
     pub(super) fn render_view(
         &self,
         id: &str,
         seq: u64,
         row: &ViewRow,
         shell: &WeakEntity<Self>,
+        window: &Window,
         cx: &App,
     ) -> Div {
-        let (view, graphs) = match row {
-            ViewRow::Ready(view, graphs) => (view, graphs),
+        let (view, ui) = match row {
+            ViewRow::Ready(view, ui) => (view, ui),
             ViewRow::Invalid { reason, code } => {
                 return div().child(marked("view-error", seq).child(invalid_view(reason, code)));
             }
@@ -262,19 +307,29 @@ impl ZainoShell {
             .child(copy)
             .child(open);
         let mut content = div().flex().flex_col().gap(unit(16.)).child(header);
-        let mut height = 52;
+        let mut height = 52_f32;
         let mut index = 0;
-        while index < view.widgets.len() && height < 480 {
-            let (block, consumed, size) =
-                self.view_widget(id, view, graphs, index, false, shell, cx);
-            height += 16 + size;
+        while index < view.widgets.len() && height < metrics::MAX_FRAME_HEIGHT {
+            let (block, size, consumed) = self.render_block_group(
+                id,
+                seq,
+                &view.widgets,
+                index,
+                &[],
+                ui,
+                shell,
+                window,
+                cx,
+                false,
+            );
+            height += metrics::BLOCK_GAP + size;
             content = content.child(block.flex_shrink_0());
             index += consumed;
         }
         let mut frame = marked("view", seq)
             .relative()
             .w_full()
-            .max_h(unit(480.))
+            .max_h(unit(metrics::MAX_FRAME_HEIGHT))
             .overflow_hidden()
             .bg(colors::BG_SURFACE.to_hsla())
             .border_1()
@@ -283,8 +338,8 @@ impl ZainoShell {
             .p(unit(16.))
             .text_size(unit(13.))
             .child(content);
-        if height > 480 || index < view.widgets.len() {
-            frame = frame.child(fade());
+        if total_height(view, ui) > metrics::MAX_FRAME_HEIGHT || index < view.widgets.len() {
+            frame = frame.child(view_fade(seq));
         }
         div().child(frame)
     }
@@ -295,10 +350,11 @@ impl ZainoShell {
         seq: u64,
         row: &ViewRow,
         shell: &WeakEntity<Self>,
+        window: &Window,
         cx: &App,
     ) -> Div {
-        let (view, graphs) = match row {
-            ViewRow::Ready(view, graphs) => (view, graphs),
+        let (view, ui) = match row {
+            ViewRow::Ready(view, ui) => (view, ui),
             ViewRow::Invalid { reason, code } => return invalid_view(reason, code),
         };
         let header = div().child(
@@ -306,10 +362,25 @@ impl ZainoShell {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(view.title.clone()),
         );
-        let mut content = div().flex().flex_col().gap(unit(16.)).child(header);
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap(unit(metrics::BLOCK_GAP))
+            .child(header);
         let mut index = 0;
         while index < view.widgets.len() {
-            let (block, consumed, _) = self.view_widget(id, view, graphs, index, true, shell, cx);
+            let (block, _, consumed) = self.render_block_group(
+                id,
+                seq,
+                &view.widgets,
+                index,
+                &[],
+                ui,
+                shell,
+                window,
+                cx,
+                true,
+            );
             content = content.child(block.flex_shrink_0());
             index += consumed;
         }
@@ -326,6 +397,146 @@ impl ZainoShell {
                 .text_size(unit(13.))
                 .child(content),
         )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "A block needs the Session, widget slice, path, shared state and views"
+    )]
+    fn render_block_group(
+        &self,
+        id: &str,
+        seq: u64,
+        widgets: &[Widget],
+        index: usize,
+        prefix: &[usize],
+        ui: &Rc<ViewState>,
+        shell: &WeakEntity<Self>,
+        window: &Window,
+        cx: &App,
+        full: bool,
+    ) -> (Div, f32, usize) {
+        if matches!(widgets[index], Widget::Metric { .. }) {
+            let (block, count) = metric_row(&widgets[index..]);
+            return (block, 44.0, count);
+        }
+        let path = widget_path(prefix, index);
+        let size = widget_size(&widgets[index], &path, ui);
+        let block = match &widgets[index] {
+            Widget::Metric { .. } => unreachable!("metrics are grouped before block rendering"),
+            Widget::Graph { nodes, .. } => {
+                let graph = &ui.graphs[&path];
+                graph
+                    .render(
+                        nodes,
+                        index,
+                        shell,
+                        |path| self.view_link(id, path, index, shell, cx),
+                        full,
+                    )
+                    .0
+            }
+            Widget::Callout { text, state } => div()
+                .flex()
+                .items_center()
+                .gap(unit(8.))
+                .h(unit(40.))
+                .px(unit(12.))
+                .bg(colors::BG_CARD.to_hsla())
+                .rounded(unit(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(unit(14.))
+                        .rounded(unit(7.))
+                        .border_1()
+                        .border_color(tone(*state))
+                        .text_color(tone(*state))
+                        .text_size(unit(11.))
+                        .child("i"),
+                )
+                .child(div().truncate().child(text.clone())),
+            Widget::FileLink { path } => self.view_link(id, path, index, shell, cx),
+            Widget::Table { columns, rows } => {
+                table::render_table(seq, &path, columns, rows, ui, shell, cx, full)
+            }
+            Widget::Chart {
+                bars,
+                unit: unit_name,
+            } => chart::render_chart(seq, &path, bars, unit_name.as_deref(), ui, window, cx),
+            Widget::Tabs { tabs } => {
+                self.render_tabs_block(id, seq, &path, tabs, ui, shell, window, cx, full)
+            }
+        };
+        (block, size, 1)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Nested lists reuse the Session, path, shared state and window"
+    )]
+    fn render_widget_list(
+        &self,
+        id: &str,
+        seq: u64,
+        widgets: &[Widget],
+        prefix: &[usize],
+        ui: &Rc<ViewState>,
+        shell: &WeakEntity<Self>,
+        window: &Window,
+        cx: &App,
+        full: bool,
+    ) -> Div {
+        let mut list = div().flex().flex_col().gap(unit(metrics::TABS_GAP));
+        let mut index = 0;
+        while index < widgets.len() {
+            let (block, _, consumed) = self
+                .render_block_group(id, seq, widgets, index, prefix, ui, shell, window, cx, full);
+            list = list.child(block.flex_shrink_0());
+            index += consumed;
+        }
+        list
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Tabs need the widget path, labels, state and window"
+    )]
+    fn render_tabs_block(
+        &self,
+        id: &str,
+        seq: u64,
+        path: &[usize],
+        tabs: &[zaino_protocol::rich_view::Tab],
+        ui: &Rc<ViewState>,
+        shell: &WeakEntity<Self>,
+        window: &Window,
+        cx: &App,
+        full: bool,
+    ) -> Div {
+        let selected = ui.selected_tab(path, tabs.len());
+        let labels: Vec<String> = tabs.iter().map(|tab| tab.label.clone()).collect();
+        let bar = tabs::render_tab_bar(seq, path, &labels, selected, ui, shell, cx);
+        let child_prefix = widget_path(path, selected);
+        let children = self.render_widget_list(
+            id,
+            seq,
+            &tabs[selected].widgets,
+            &child_prefix,
+            ui,
+            shell,
+            window,
+            cx,
+            full,
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap(unit(metrics::TABS_GAP))
+            .child(bar)
+            .child(children)
     }
 
     fn view_link(

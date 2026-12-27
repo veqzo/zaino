@@ -12,7 +12,7 @@ use gpui::{
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 use zaino_protocol::rich_view::{Node, Widget};
 
-pub(in crate::ui::shell::workspaces) struct Graph {
+pub(in super::super) struct Graph {
     cells: Vec<(usize, usize)>,
     segments: Rc<Vec<graph_layout::Segment>>,
     height: usize,
@@ -23,37 +23,55 @@ pub(in crate::ui::shell::workspaces) struct Graph {
     drag_moved: Rc<Cell<bool>>,
 }
 
-pub(super) fn prepare(widgets: &[Widget]) -> HashMap<usize, Graph> {
-    widgets
-        .iter()
-        .enumerate()
-        .filter_map(|(index, w)| {
-            let Widget::Graph { nodes, edges } = w else {
-                return None;
-            };
-            let ids: HashMap<_, _> = nodes.iter().enumerate().map(|(i, n)| (&n.id, i)).collect();
-            let edges: Vec<_> = edges.iter().map(|e| (ids[&e.from], ids[&e.to])).collect();
-            let cells = graph_layout::positions(nodes.len(), &edges);
-            let segments = graph_layout::routes(&cells, &edges);
-            let mut height = nodes.len().div_ceil(3) * 72 - 22;
-            if segments.iter().any(|&(_, (_, y))| y > grid_units(height)) {
-                height += 14;
+pub(super) fn prepare(widgets: &[Widget]) -> HashMap<Vec<usize>, Graph> {
+    let mut graphs = HashMap::new();
+    prepare_widgets(widgets, &mut Vec::new(), &mut graphs);
+    graphs
+}
+
+fn prepare_widgets(
+    widgets: &[Widget],
+    prefix: &mut Vec<usize>,
+    graphs: &mut HashMap<Vec<usize>, Graph>,
+) {
+    for (index, widget) in widgets.iter().enumerate() {
+        prefix.push(index);
+        match widget {
+            Widget::Graph { nodes, edges } => {
+                graphs.insert(prefix.clone(), build_graph(nodes, edges));
             }
-            Some((
-                index,
-                Graph {
-                    cells,
-                    segments: Rc::new(segments),
-                    height,
-                    selected: Rc::default(),
-                    zoom: Rc::default(),
-                    viewport_bounds: Rc::default(),
-                    drag_last: Rc::default(),
-                    drag_moved: Rc::default(),
-                },
-            ))
-        })
-        .collect()
+            Widget::Tabs { tabs } => {
+                for (tab_index, tab) in tabs.iter().enumerate() {
+                    prefix.push(tab_index);
+                    prepare_widgets(&tab.widgets, prefix, graphs);
+                    prefix.pop();
+                }
+            }
+            _ => {}
+        }
+        prefix.pop();
+    }
+}
+
+fn build_graph(nodes: &[Node], edges: &[zaino_protocol::rich_view::Edge]) -> Graph {
+    let ids: HashMap<_, _> = nodes.iter().enumerate().map(|(i, n)| (&n.id, i)).collect();
+    let edges: Vec<_> = edges.iter().map(|e| (ids[&e.from], ids[&e.to])).collect();
+    let cells = graph_layout::positions(nodes.len(), &edges);
+    let segments = graph_layout::routes(&cells, &edges);
+    let mut height = nodes.len().div_ceil(3) * 72 - 22;
+    if segments.iter().any(|&(_, (_, y))| y > grid_units(height)) {
+        height += 14;
+    }
+    Graph {
+        cells,
+        segments: Rc::new(segments),
+        height,
+        selected: Rc::default(),
+        zoom: Rc::default(),
+        viewport_bounds: Rc::default(),
+        drag_last: Rc::default(),
+        drag_moved: Rc::default(),
+    }
 }
 
 #[expect(
@@ -69,6 +87,16 @@ fn rem_scale(window: &Window) -> f32 {
 }
 
 impl Graph {
+    pub(super) fn block_height(&self, _node_count: usize) -> f32 {
+        let height = self.height.min(5 * 72 - 8);
+        let height = if self.selected.get().is_some() {
+            height + 45
+        } else {
+            height
+        };
+        grid_units(height)
+    }
+
     fn arrows(&self, zoom: f32) -> impl gpui::IntoElement {
         let segments = self.segments.clone();
         gpui::canvas(

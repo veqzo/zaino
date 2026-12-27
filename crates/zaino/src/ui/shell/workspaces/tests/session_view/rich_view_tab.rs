@@ -41,19 +41,29 @@ async fn view_tab_shows_full_content_and_focuses_the_open_tab(app: &mut TestAppC
     fixture.open_session();
     fixture.wait("session-composer");
     fixture.freeze_motion();
+    let rows: Vec<_> = (1..=20)
+        .map(|i| serde_json::json!([format!("Suite {i}"), format!("{i}s")]))
+        .collect();
     let widgets = serde_json::json!([
         graph_widget(16),
-        {"type": "table", "columns": ["A", "B"], "rows": [["1", "2"], ["3", "4"], ["5", "6"]]},
+        {"type": "table", "columns": ["A", "B"], "rows": rows},
     ]);
     fixture.emit(1, view_event("Big graph", widgets));
     fixture.wait("session-view-1");
     assert!(fixture.view.drawn_bounds("session-graph-node-15").is_none());
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("session-view-table-row-1-1-19")
+            .is_none()
+    );
     assert!(fixture.wait("session-view-1").size.height <= px(480.0));
     fixture.wait("session-open-tab-1");
 
     fixture.click("session-open-tab-1");
     fixture.wait("view-tab-frame");
     fixture.wait("session-graph-node-15");
+    fixture.wait("session-view-table-row-1-1-19");
     let frame = fixture.wait("view-tab-frame");
     assert!(frame.size.height > px(480.0));
     let tabs = fixture.root_shell.read_with(&fixture.view, |shell, _| {

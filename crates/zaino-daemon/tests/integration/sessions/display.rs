@@ -403,9 +403,51 @@ async fn render_view_history_and_fallback() -> anyhow::Result<()> {
         .as_str()
         .context("display auth")?;
 
-    let view = json!({"version":1,"title":"Report","widgets":[{"type":"metric","label":"Build","value":"3s"}]});
+    let listed: Value = serde_json::from_slice(
+        &post_url(display_url, auth, "tools/list", json!({}))
+            .await?
+            .bytes()
+            .await?,
+    )?;
+    let render_view = listed["result"]["tools"]
+        .as_array()
+        .context("tools")?
+        .iter()
+        .find(|tool| tool["name"] == "render_view")
+        .context("render_view tool")?;
+    let description = render_view["description"].as_str().context("description")?;
+    assert!(
+        description.contains("chart") && description.contains("tabs"),
+        "{description}"
+    );
+    let widget_types =
+        render_view["inputSchema"]["properties"]["widgets"]["items"]["properties"]["type"]["enum"]
+            .to_string();
+    assert!(
+        widget_types.contains("chart") && widget_types.contains("tabs"),
+        "{widget_types}"
+    );
+    let nested_tabs = json!({
+        "type": "tabs",
+        "tabs": [{"label": "L1", "widgets": [{
+            "type": "tabs",
+            "tabs": [{"label": "L2", "widgets": [{
+                "type": "tabs",
+                "tabs": [{"label": "L3", "widgets": [{
+                    "type": "tabs",
+                    "tabs": [{"label": "L4", "widgets": [{"type": "metric", "label": "a", "value": "1"}]}]
+                }]}]
+            }]}]
+        }]}]
+    });
+    let view = json!({"version":1,"title":"Report","widgets":[
+        {"type":"metric","label":"Build","value":"3s"},
+        {"type":"chart","unit":"s","bars":[{"label":"a","value":1},{"label":"b","value":-2}]},
+        {"type":"tabs","tabs":[{"label":"One","widgets":[{"type":"callout","text":"ok"}]}]}
+    ]});
     for args in [
         json!({"version":1,"title":"Report","widgets":[{"type":"file_link","path":"../private.txt"}]}),
+        json!({"version":1,"title":"Report","widgets":[nested_tabs]}),
         view.clone(),
     ] {
         let reply: Value = serde_json::from_slice(
@@ -423,7 +465,10 @@ async fn render_view_history_and_fallback() -> anyhow::Result<()> {
             assert_eq!(reply["result"]["isError"], false, "{reply}");
         } else {
             assert_eq!(reply["result"]["isError"], true);
-            assert!(reply.to_string().contains("path"), "{reply}");
+            assert!(
+                reply.to_string().contains("path") || reply.to_string().contains("tabs"),
+                "{reply}"
+            );
         }
     }
     let daemon = daemon.restart().await?;
@@ -443,7 +488,7 @@ async fn render_view_history_and_fallback() -> anyhow::Result<()> {
         } else {
             e["event"]["text"]
                 .as_str()
-                .is_some_and(|t| t.contains("Report\nBuild: 3s"))
+                .is_some_and(|t| t.contains("Report\nBuild: 3s\na: 1s\nb: -2s\nOne\nok"))
         }));
     }
     Ok(())

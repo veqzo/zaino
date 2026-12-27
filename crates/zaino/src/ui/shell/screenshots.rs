@@ -53,6 +53,8 @@ fn capture_client_views() -> anyhow::Result<()> {
     let numbers = runtime.block_on(rich_view::populate(&client, "numbers"))?;
     let overflow = runtime.block_on(rich_view::populate(&client, "overflow"))?;
     let unknown = runtime.block_on(rich_view::populate(&client, "unknown"))?;
+    let widgets = runtime.block_on(rich_view::populate(&client, "widgets"))?;
+    let table = runtime.block_on(rich_view::populate(&client, "table"))?;
     let agent_img_session = runtime.block_on(agent_image::populate_agent_image(&client))?;
     let perm_demo = runtime.block_on(permission_card::populate(&client))?;
     client.set_suggestions(zaino_protocol::DirectoriesSuggestResult {
@@ -673,6 +675,7 @@ fn capture_client_views() -> anyhow::Result<()> {
         ("449-numbers-150", &scaled, UiScale::Largest),
         ("449-overflow", &overflow, UiScale::Normal),
         ("449-unknown", &unknown, UiScale::Normal),
+        ("450-tabs-bars", &widgets, UiScale::Normal),
     ] {
         shot(name, &|s, _, cx| {
             s.close_image_lightbox(cx);
@@ -695,6 +698,16 @@ fn capture_client_views() -> anyhow::Result<()> {
                 title: "Path of a prompt".into(),
             })
         });
+    })?;
+    shot("450-table-sorted", &|s, _, cx| {
+        s.toast_view.update(cx, super::toast::ToastView::clear);
+        s.settings_page
+            .update(cx, |page, cx| page.set_ui_scale(UiScale::Normal, cx));
+        s.change_workspace_tabs(cx, |m| m.open_session(&table, false));
+        s.screenshot_rich_view_table(&table, 2, &[0], Some((2, true)), "", cx);
+    })?;
+    shot("450-table-filtered", &|s, _, cx| {
+        s.screenshot_rich_view_table(&table, 2, &[0], Some((2, true)), "harness", cx);
     })?;
     shot("05-island-collapsed", &|s, _, cx| {
         s.settings_page

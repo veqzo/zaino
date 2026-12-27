@@ -3,11 +3,11 @@ use crate::model::workspaces::Tab;
 use crate::theme::{colors, unit};
 use gpui::{
     Context, Div, ElementId, InteractiveElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
 impl ZainoShell {
-    pub(super) fn render_view_tab(&mut self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_view_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let Some(Tab::View {
             session,
             seq,
@@ -21,7 +21,7 @@ impl ZainoShell {
             view_tab_notice(title, "view-tab-missing")
         } else if let Some(timeline) = self.workspace_shell.sessions.timelines.get(&session) {
             match timeline.view_row(seq) {
-                Some(row) => self.render_view_full(&session, seq, row, &shell, cx),
+                Some(row) => self.render_view_full(&session, seq, row, &shell, window, cx),
                 None if timeline.is_replaying() => {
                     view_tab_notice("Loading…".into(), "view-tab-loading")
                 }

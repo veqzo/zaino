@@ -48,6 +48,9 @@ fn capture_client_views() -> anyhow::Result<()> {
     let (work_closed, work_folded) = runtime.block_on(work_lines::populate_work_lines(&client))?;
     let (md_full, md_streaming) =
         runtime.block_on(agent_markdown::populate_agent_markdown(&client))?;
+    let numbers = runtime.block_on(rich_view::populate(&client, "numbers"))?;
+    let overflow = runtime.block_on(rich_view::populate(&client, "overflow"))?;
+    let unknown = runtime.block_on(rich_view::populate(&client, "unknown"))?;
     let agent_img_session = runtime.block_on(agent_image::populate_agent_image(&client))?;
     let perm_demo = runtime.block_on(permission_card::populate(&client))?;
     client.set_suggestions(zaino_protocol::DirectoriesSuggestResult {
@@ -654,6 +657,18 @@ fn capture_client_views() -> anyhow::Result<()> {
     })?;
     agent_markdown::capture_agent_markdown_shots(&md_full, &md_streaming, &mut shot)?;
     agent_image::capture_agent_image_shots(&agent_img_session, &mut shot)?;
+    for (name, id, scale) in [
+        ("449-numbers", &numbers, UiScale::Normal),
+        ("449-numbers-150", &numbers, UiScale::Largest),
+        ("449-overflow", &overflow, UiScale::Normal),
+        ("449-unknown", &unknown, UiScale::Normal),
+    ] {
+        shot(name, &|s, _, cx| {
+            s.settings_page
+                .update(cx, |page, cx| page.set_ui_scale(scale, cx));
+            s.change_workspace_tabs(cx, |m| m.open_session(id, false));
+        })?;
+    }
     shot("05-island-collapsed", &|s, _, cx| {
         s.settings_page
             .update(cx, |page, cx| page.set_ui_scale(UiScale::Normal, cx));
@@ -736,4 +751,5 @@ mod daemons;
 mod design_pictures;
 mod permission_card;
 mod plan_pill;
+mod rich_view;
 mod work_lines;

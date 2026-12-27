@@ -137,6 +137,19 @@ impl ZainoShell {
         render: &mut RowRender<'_>,
     ) -> Div {
         let group_open = group.is_open(opened_work);
+        if let [tool] = group.tools.as_slice()
+            && tool.title.ends_with("render_view")
+            && matches!(
+                tool.status,
+                super::timeline::ToolStatus::InProgress | super::timeline::ToolStatus::Pending
+            )
+        {
+            return div().child(
+                marked("preparing-view", seq)
+                    .text_color(colors::TEXT_MUTED.to_hsla())
+                    .child("Preparing view…"),
+            );
+        }
         if group.tools.len() == 1 {
             return self.single_work_item(
                 ctx,

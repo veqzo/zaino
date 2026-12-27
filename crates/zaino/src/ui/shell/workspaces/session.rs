@@ -18,6 +18,7 @@ mod composer;
 pub(super) mod island;
 mod motion;
 mod permission_card;
+mod rich_view;
 mod selecting;
 mod timeline;
 mod tool_parsing;
@@ -42,6 +43,7 @@ fn waits_for_permission(state: SessionStateKind) -> bool {
 }
 
 struct RowRender<'a> {
+    cx: &'a gpui::App,
     window: &'a mut Window,
     now: Instant,
     reduce: bool,
@@ -903,6 +905,7 @@ impl ZainoShell {
                                     row,
                                     &weak,
                                     RowRender {
+                                        cx,
                                         window,
                                         now,
                                         reduce,
@@ -1041,6 +1044,7 @@ impl ZainoShell {
                 }
                 self.render_agent_block(id, seq, block_row, shell, &render)
             }
+            Content::View(view) => self.render_view(id, seq, view, shell, render.cx),
             Content::AgentImage(image_row) => {
                 let cached = self
                     .workspace_shell

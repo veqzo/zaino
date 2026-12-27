@@ -279,7 +279,9 @@ impl SettingsPage {
 
     pub(super) fn render_rtk_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut button = |label: &'static str, cx: &mut Context<Self>| {
-            button(label, Button::Bordered, true, window, cx).child(label)
+            button(label, Button::Bordered, true, window, cx)
+                .debug_selector(move || label.into())
+                .child(label)
         };
         let mut row = div()
             .flex()

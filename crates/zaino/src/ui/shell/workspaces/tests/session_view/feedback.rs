@@ -126,6 +126,29 @@ async fn settings_restart_confirmation(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn settings_island_clearance(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    f.wait("session-composer");
+    f.permission(1);
+    f.freeze_motion();
+    f.click("nav-settings");
+    f.wait("session-island-pill");
+    f.click("Daemons");
+    f.click("settings-daemon-0");
+    f.view.simulate_resize(gpui::size(px(1024.), px(500.)));
+    let top = f.wait("scrollbar-settings-scroll");
+    f.view.simulate_event(gpui::ScrollEvent {
+        position: top.origin + gpui::point(px(-20.), px(5.)),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-5000.))),
+        ..Default::default()
+    });
+    let last = f.wait("Install RTK");
+    let pill = f.wait("session-island-pill");
+    assert!(last.bottom() <= pill.top(), "{last:?} {pill:?}");
+}
+
+#[gpui::test]
 async fn scrollbar_appears_only_for_long_content_and_follows_the_wheel(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.wait("main-panel");

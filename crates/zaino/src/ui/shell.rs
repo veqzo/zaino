@@ -1224,6 +1224,9 @@ impl ZainoShell {
             .child(
                 div()
                     .debug_selector(|| "main-panel".into())
+                    .when(!self.shows_session(), |panel| {
+                        panel.pb(unit(self.island_view.read(cx).clearance()))
+                    })
                     .size_full()
                     .relative()
                     .rounded(unit(layout::PANEL_RADIUS))

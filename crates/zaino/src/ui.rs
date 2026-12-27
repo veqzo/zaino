@@ -10,6 +10,7 @@ pub(crate) mod progress_pill;
 #[cfg(all(test, debug_assertions))]
 pub(crate) mod redraw_budget;
 pub(crate) mod relative_clock;
+mod row_selection;
 mod scrollbar;
 pub(crate) mod segmented;
 pub(crate) mod selection;

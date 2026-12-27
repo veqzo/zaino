@@ -1,5 +1,6 @@
 //! Command palette overlay (`DESIGN.md` §4.11, §5.2).
 
+use crate::ui::row_selection::Selection;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,8 +38,7 @@ pub(super) struct PaletteView {
     observations: Vec<Subscription>,
     open: bool,
     query: String,
-    selected: usize,
-    selected_action: Option<PaletteAction>,
+    selection: Selection<PaletteAction>,
     pub(super) focus: FocusHandle,
     return_focus: Option<FocusHandle>,
     focus_pending: bool,
@@ -69,8 +69,7 @@ impl PaletteView {
             observations: Vec::new(),
             open: false,
             query: String::new(),
-            selected: 0,
-            selected_action: None,
+            selection: Selection::default(),
             focus: cx.focus_handle().tab_stop(true),
             return_focus: None,
             focus_pending: false,
@@ -108,8 +107,7 @@ impl PaletteView {
         let reduce_motion = cx.reduce_motion();
         self.open = true;
         self.query.clear();
-        self.selected = 0;
-        self.selected_action = None;
+        self.selection = Selection::default();
         self.scroll = ScrollHandle::new();
         self.return_focus = window.focused(cx);
         self.focus_pending = true;
@@ -128,8 +126,7 @@ impl PaletteView {
         self.open = false;
         self.focus_pending = false;
         self.query.clear();
-        self.selected = 0;
-        self.selected_action = None;
+        self.selection = Selection::default();
         self.scroll = ScrollHandle::new();
         if let Some(prev) = self.return_focus.take() {
             window.focus(&prev, cx);
@@ -143,18 +140,12 @@ impl PaletteView {
     }
 
     fn resolve_selected(&mut self, entries: &[PaletteEntry]) -> usize {
-        let index = self
-            .selected_action
-            .as_ref()
-            .and_then(|action| entries.iter().position(|entry| &entry.action == action))
-            .unwrap_or_else(|| self.selected.min(entries.len().saturating_sub(1)));
-        self.select(entries, index);
-        index
+        self.selection.resolve(entries, |entry| &entry.action)
     }
 
     fn select(&mut self, entries: &[PaletteEntry], index: usize) {
-        self.selected = index;
-        self.selected_action = entries.get(index).map(|entry| entry.action.clone());
+        self.selection
+            .select(index, entries.get(index).map(|entry| &entry.action));
     }
 
     fn key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> Key {
@@ -332,8 +323,7 @@ impl PaletteView {
                 let text = text.to_owned();
                 view.update(cx, |view, cx| {
                     text.clone_into(&mut view.query);
-                    view.selected = 0;
-                    view.selected_action = None;
+                    view.selection = Selection::default();
                     view.scroll = ScrollHandle::new();
                     cx.notify();
                 });

@@ -35,7 +35,7 @@ impl PinView {
     }
 
     fn open(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = cx.focus_handle();
+        let focus = cx.focus_handle().tab_stop(true);
         window.focus(&focus, cx);
         self.dialog = Some(Dialog {
             id: id.to_owned(),

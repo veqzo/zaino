@@ -119,7 +119,8 @@ fn press(f: &mut Fixture, key: &str) {
     f.view.run_until_parked_with_frame();
 }
 
-fn cycle(f: &mut Fixture, kind: DialogKind, count: usize) {
+fn cycle(f: &mut Fixture, kind: DialogKind, count: usize) -> Vec<Option<gpui::FocusHandle>> {
+    let mut controls = Vec::new();
     let focus = |f: &mut Fixture| {
         f.view.update(|w, cx| {
             let focused = w.focused(cx);
@@ -139,7 +140,124 @@ fn cycle(f: &mut Fixture, kind: DialogKind, count: usize) {
             );
             stops.push(current);
         }
+        controls = stops;
         press(f, key);
         assert_eq!(focus(f), start, "{kind:?} {key} did not wrap");
+    }
+    controls
+}
+
+#[gpui::test]
+async fn dialog_fields_accept_a_typed_space(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    open(&mut f, DialogKind::AddDaemon);
+    f.wait("add-daemon-cancel");
+    press(&mut f, "tab");
+    for key in ["a", "space", "b"] {
+        press(&mut f, key);
+    }
+    let page = f
+        .root_shell
+        .read_with(&f.view, |shell, _| shell.settings_page.clone());
+    assert_eq!(
+        page.read_with(&f.view, |page, _| page.add_daemon_name_for_test()),
+        "a b"
+    );
+}
+
+#[gpui::test]
+async fn dialog_escape_works_after_a_click_on_the_dialog(app: &mut TestAppContext) {
+    let mut stuck = Vec::new();
+    for &kind in DialogKind::ALL {
+        let mut f = Fixture::new(app).await.unwrap();
+        f.activate();
+        let (selector, count) = open(&mut f, kind);
+        f.wait(selector);
+        let controls = cycle(&mut f, kind, count);
+        let control = f.wait(selector);
+        let click_body = |f: &mut Fixture| {
+            for x in [8., 60.] {
+                f.view.simulate_click(
+                    gpui::point(control.origin.x + px(x), control.origin.y - px(14.)),
+                    gpui::Modifiers::default(),
+                );
+                f.view.run_until_parked_with_frame();
+                f.root_shell.update(&mut f.view, |_, cx| cx.notify());
+                f.view.run_until_parked_with_frame();
+            }
+        };
+        click_body(&mut f);
+        if f.view.drawn_bounds(selector).is_none() {
+            stuck.push(format!("{kind:?} closed on a click"));
+            continue;
+        }
+        press(&mut f, "tab");
+        let focused = f.view.update(|window, cx| window.focused(cx));
+        if !controls.contains(&focused) {
+            stuck.push(format!("{kind:?} Tab missed controls"));
+        }
+        match kind {
+            DialogKind::Pin => {
+                press(&mut f, "enter");
+                assert!(f.view.drawn_bounds("ticket-pin-error").is_some());
+            }
+            DialogKind::Hold => {
+                if let Ok(keystroke) = gpui::Keystroke::parse("space") {
+                    f.view.simulate_event(gpui::KeyDownEvent {
+                        keystroke,
+                        is_held: false,
+                        prefer_character_input: false,
+                    });
+                }
+                // During a hold the first Escape releases the button.
+                press(&mut f, "escape");
+                assert!(f.view.drawn_bounds(selector).is_some());
+            }
+            _ => {}
+        }
+        click_body(&mut f);
+        press(&mut f, "escape");
+        if f.view.drawn_bounds(selector).is_some() {
+            stuck.push(format!("{kind:?} ignores Escape"));
+        }
+    }
+    assert_eq!(stuck, Vec::<String>::new());
+}
+
+#[gpui::test]
+async fn dialog_recovers_after_blur(app: &mut TestAppContext) {
+    for &kind in DialogKind::ALL {
+        let mut f = Fixture::new(app).await.unwrap();
+        f.activate();
+        let (selector, count) = open(&mut f, kind);
+        f.wait(selector);
+        let controls = cycle(&mut f, kind, count);
+        let page = f
+            .root_shell
+            .read_with(&f.view, |shell, _| shell.root_focus.clone());
+        f.view.update(|window, cx| window.focus(&page, cx));
+        f.view.run_until_parked_with_frame();
+        f.view.update(|window, cx| {
+            assert!(
+                window.focused(cx).is_some() && !page.is_focused(window),
+                "{kind:?} did not recover focus from the page"
+            );
+        });
+        for key in ["tab", "shift-tab", "escape"] {
+            f.view.update(gpui::Window::blur);
+            f.view.run_until_parked_with_frame();
+            press(&mut f, key);
+            if key != "escape" {
+                let focused = f.view.update(|window, cx| window.focused(cx));
+                assert!(
+                    controls.contains(&focused),
+                    "{kind:?} {key} missed controls"
+                );
+            }
+        }
+        assert!(
+            f.view.drawn_bounds(selector).is_none(),
+            "{kind:?} ignores Escape after blur"
+        );
     }
 }

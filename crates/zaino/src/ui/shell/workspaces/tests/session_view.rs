@@ -6186,6 +6186,15 @@ async fn github_off_shows_title_and_step(app: &mut TestAppContext) {
             .is_none(),
         "the sidebar also hides the Ticket number when GitHub is off"
     );
+    fixture.click("session-progress-pill");
+    fixture.wait("ticket-details-plan");
+    assert!(
+        fixture.view.drawn_bounds("ticket-details-change").is_none(),
+        "the plan popover offers no Ticket action when GitHub is off"
+    );
+    fixture.view.simulate_keystrokes("escape");
+    fixture.view.run_until_parked_with_frame();
+    assert!(fixture.view.drawn_bounds("ticket-details").is_none());
 }
 
 #[gpui::test]

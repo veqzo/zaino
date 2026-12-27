@@ -921,6 +921,14 @@ mod tests {
             "-flag.rs:10",
             "javascript:alert(1)",
             "file:///etc/passwd",
+            r"\\host\share\x.rs",
+            "//host/share/x.rs",
+            r"\/host/share/x.rs",
+            r"/\host\share\x.rs",
+            r"\\host\share\x.rs:10",
+            "//host/share/x.rs:10",
+            r"\/host/share/x.rs:10",
+            r"/\host\share\x.rs:10",
             "../escape.rs:1",
             "src/../escape.rs",
             "src/a\nb.rs",
@@ -932,6 +940,62 @@ mod tests {
                 "should reject {rejected:?}"
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic,
+        reason = "test asserts the parsed paragraph block variant"
+    )]
+    fn message_markdown_ignores_prose_slashes_and_ports_but_links_backtick_file_refs() {
+        use super::{FileRef, parse_message_markdown};
+        let doc = parse_message_markdown(
+            "Use and/or, TCP/IP, 1/2, /verify, src/, localhost:8080, 12:30, \\\\host\\share\\x.rs, //host/share/x.rs, [unc](//host/share/x.rs), `tab_bar.rs:142`, and `src/main.rs`.",
+        );
+        let MarkdownBlock::Paragraph(spans) = &doc.blocks[0] else {
+            panic!("paragraph expected");
+        };
+        for prose in [
+            "and/or",
+            "TCP/IP",
+            "1/2",
+            "/verify",
+            "src/",
+            "localhost:8080",
+            "12:30",
+            r"\\host\share\x.rs",
+            "//host/share/x.rs",
+            "unc",
+        ] {
+            assert!(
+                spans
+                    .iter()
+                    .filter(|s| s
+                        .text
+                        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
+                        .any(|token| token.trim_end_matches('.') == prose))
+                    .all(|s| s.file_link.is_none()),
+                "{prose} must not become a file link"
+            );
+        }
+        assert!(spans.iter().any(|s| {
+            s.text == "tab_bar.rs:142"
+                && s.code
+                && s.file_link
+                    == Some(FileRef {
+                        path: "tab_bar.rs".into(),
+                        line: Some(142),
+                    })
+        }));
+        assert!(spans.iter().any(|s| {
+            s.text == "src/main.rs"
+                && s.code
+                && s.file_link
+                    == Some(FileRef {
+                        path: "src/main.rs".into(),
+                        line: None,
+                    })
+        }));
     }
 
     #[test]

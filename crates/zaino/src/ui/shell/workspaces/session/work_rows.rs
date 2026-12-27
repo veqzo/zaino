@@ -9,8 +9,7 @@ use gpui::{
 use super::motion::TOOL_OUTPUT_DURATION;
 use super::timeline::{Diff, Tool, WorkGroupRow};
 use super::work_lines::{
-    DiffLineKind, USER_WRAP_CHARS, WORK_BOX_MAX_HEIGHT, build_diff_preview, fold_user_message,
-    summarize_work_group,
+    DiffLineKind, USER_WRAP_CHARS, WORK_BOX_MAX_HEIGHT, fold_user_message, summarize_work_group,
 };
 use super::{RowRender, ZainoShell, marked};
 use crate::theme::{colors, unit};
@@ -260,11 +259,6 @@ impl ZainoShell {
         let header = div()
             .id(("tool", seq))
             .debug_selector(move || format!("session-tool-{seq}"))
-            .keyboard_control()
-            .role(Role::Button)
-            .aria_label(accessible)
-            .aria_expanded(expanded)
-            .cursor_pointer()
             .h(unit(26.0))
             .px(unit(4.0))
             .rounded(unit(7.0))
@@ -274,24 +268,33 @@ impl ZainoShell {
             .gap(unit(10.0))
             .text_size(unit(12.5))
             .text_color(row_color.to_hsla())
-            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+            .role(if expandable {
+                Role::Button
+            } else {
+                Role::Label
+            })
+            .aria_label(accessible)
             .when(expandable, |el| {
-                el.on_click(move |event, _, cx| {
-                    drop(shell_click.update(cx, |shell, cx| {
-                        if shell.click_selected_text(event) {
-                            return;
-                        }
-                        if let Some(timeline) = shell
-                            .workspace_shell
-                            .sessions
-                            .timelines
-                            .get_mut(&session_id)
-                        {
-                            timeline.toggle_work_key(ctx.row_id, key_owned.clone());
-                            shell.notify_messages(cx);
-                        }
-                    }));
-                })
+                el.keyboard_control()
+                    .aria_expanded(expanded)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                    .on_click(move |event, _, cx| {
+                        drop(shell_click.update(cx, |shell, cx| {
+                            if shell.click_selected_text(event) {
+                                return;
+                            }
+                            if let Some(timeline) = shell
+                                .workspace_shell
+                                .sessions
+                                .timelines
+                                .get_mut(&session_id)
+                            {
+                                timeline.toggle_work_key(ctx.row_id, key_owned.clone());
+                                shell.notify_messages(cx);
+                            }
+                        }));
+                    })
             })
             .child(
                 div()
@@ -341,17 +344,17 @@ impl ZainoShell {
         (box_anim, danger, mut next_part): (f32, bool, usize),
         render: &RowRender<'_>,
     ) -> gpui::Stateful<Div> {
-        let output_lines: Vec<String> = tool.output_lines().map(ToOwned::to_owned).collect();
-        let output_height = if output_lines.is_empty() {
-            0.0
-        } else {
-            BOX_CHROME_HEIGHT + OUTPUT_LINE_HEIGHT * output_lines.len().max(1) as f32
-        };
+        let blocks: Vec<_> = tool.body_blocks().collect();
+        let has_blocks = !blocks.is_empty();
+        let output_height: f32 = blocks
+            .iter()
+            .map(|block| BOX_CHROME_HEIGHT + OUTPUT_LINE_HEIGHT * block.len() as f32)
+            .sum();
         let diff_height: f32 = tool
             .diffs
             .iter()
             .map(|diff| {
-                let count = build_diff_preview(&diff.before, &diff.after).len().max(1);
+                let count = diff.preview.len().max(1);
                 DIFF_HEADER_HEIGHT + DIFF_LINE_HEIGHT * count as f32 + 12.0
             })
             .sum();
@@ -386,7 +389,7 @@ impl ZainoShell {
                 }
             });
 
-        if !output_lines.is_empty() {
+        for output_lines in blocks {
             let output_color = if danger {
                 colors::DANGER
             } else {
@@ -404,7 +407,7 @@ impl ZainoShell {
                     .children(output_lines.into_iter().map(|line| {
                         let part = next_part;
                         next_part += 1;
-                        div().child(render.text(part, Part::new(line)))
+                        div().child(render.text(part, line))
                     })),
             );
         }
@@ -413,7 +416,7 @@ impl ZainoShell {
             let (block, updated_part) = self.render_work_diff(
                 ctx,
                 seq,
-                (diff_ix, diff, diff_ix > 0 || !tool.output.is_empty()),
+                (diff_ix, diff, diff_ix > 0 || has_blocks),
                 next_part,
                 render,
             );
@@ -432,7 +435,6 @@ impl ZainoShell {
         mut next_part: usize,
         render: &RowRender<'_>,
     ) -> (gpui::Stateful<Div>, usize) {
-        let preview = build_diff_preview(&diff.before, &diff.after);
         let diff_path = diff.path.to_string();
         let session_id = ctx.id.to_owned();
         let shell_open = ctx.shell.clone();
@@ -495,7 +497,7 @@ impl ZainoShell {
                             }),
                     ),
             )
-            .children(preview.into_iter().map(|line| {
+            .children(diff.preview.iter().map(|line| {
                 let (bg, fg, sign) = match line.kind {
                     DiffLineKind::Context => (colors::BG_WINDOW, colors::DIFF_CONTEXT_TEXT, " "),
                     DiffLineKind::Removed => {
@@ -522,7 +524,7 @@ impl ZainoShell {
                         div()
                             .flex_1()
                             .min_w(unit(0.0))
-                            .child(render.text(part, Part::new(line.text))),
+                            .child(render.text(part, Part::new(line.text.clone()))),
                     )
             }));
 

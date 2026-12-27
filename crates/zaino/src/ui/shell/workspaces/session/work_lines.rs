@@ -2,7 +2,8 @@
 
 use zaino_protocol::permission_text;
 
-use super::timeline::ToolStatus;
+use super::timeline::{Tool, ToolStatus};
+use crate::ui::selection::Part;
 
 /// Maximum visual lines a user message may show before folding.
 pub(super) const USER_FOLD_THRESHOLD_LINES: usize = 20;
@@ -132,7 +133,86 @@ pub(super) struct WorkToolSummary {
     pub(super) added: usize,
     pub(super) removed: usize,
     pub(super) duration_ms: Option<u64>,
-    pub(super) diff_path: Option<String>,
+    pub(super) diff_paths: Vec<gpui::SharedString>,
+}
+
+impl Tool {
+    pub(super) fn summary(&self) -> WorkToolSummary {
+        WorkToolSummary {
+            id: self.id.clone(),
+            kind: self.kind,
+            title: self.command_text().unwrap_or(&self.title).to_owned(),
+            status: self.status.clone(),
+            output: self.output.iter().map(ToString::to_string).collect(),
+            added: self.diffs.iter().map(|d| d.added).sum(),
+            removed: self.diffs.iter().map(|d| d.removed).sum(),
+            duration_ms: self.duration,
+            diff_paths: self.diffs.iter().map(|d| d.path.clone()).collect(),
+        }
+    }
+
+    fn command_text(&self) -> Option<&str> {
+        if self.kind != WorkKind::Command {
+            return None;
+        }
+        let raw = self
+            .command
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.title);
+        (!raw.trim().is_empty() && !is_raw_json(raw)).then_some(raw)
+    }
+
+    pub(super) fn title_part(&self, expanded: bool) -> Part {
+        let marker = if !self.has_expandable_body() {
+            ""
+        } else if expanded {
+            "▾ "
+        } else {
+            "▸ "
+        };
+        let label = summarize_work_group(&[self.summary()]);
+        Part {
+            text: format!("{marker}{}", label.text).into(),
+            skip: marker.len(),
+        }
+    }
+
+    pub(super) fn body_blocks(&self) -> impl Iterator<Item = Vec<Part>> {
+        let lines = |text: &str| {
+            text.lines()
+                .map(|line| Part::new(line.to_owned()))
+                .collect::<Vec<_>>()
+        };
+        let command = self.command_text().map(|raw| lines(&permission_text(raw)));
+        let output = self
+            .output
+            .iter()
+            .flat_map(|text| lines(text))
+            .collect::<Vec<_>>();
+        command
+            .into_iter()
+            .chain((!output.is_empty()).then_some(output))
+    }
+
+    pub(super) fn has_expandable_body(&self) -> bool {
+        !self.diffs.is_empty()
+            || self.output.iter().any(|text| !text.is_empty())
+            || self
+                .command_text()
+                .is_some_and(|raw| command_summary(raw).1)
+    }
+
+    pub(super) fn parts(&self, expanded: bool) -> Vec<Part> {
+        let mut parts = vec![self.title_part(expanded)];
+        if expanded {
+            parts.extend(self.body_blocks().flatten());
+            for diff in &self.diffs {
+                parts.extend(diff.parts());
+            }
+        }
+        parts
+    }
 }
 
 /// Summary text and tone for a work line (closed group or single item).
@@ -322,7 +402,20 @@ pub(super) fn summarize_work_group(tools: &[WorkToolSummary]) -> WorkLineLabel {
     } else if all_commands {
         format!("Ran {count} commands")
     } else if all_edits {
-        format!("Edited {count} files")
+        let paths = tools
+            .iter()
+            .flat_map(|tool| &tool.diff_paths)
+            .collect::<std::collections::HashSet<_>>();
+        let files = paths.len()
+            + tools
+                .iter()
+                .filter(|tool| tool.diff_paths.is_empty())
+                .count();
+        if files == 1 {
+            "Edited 1 file".to_owned()
+        } else {
+            format!("Edited {files} files")
+        }
     } else if all_reads {
         format!("Read {count} files")
     } else if all_searches {
@@ -379,20 +472,16 @@ pub(super) fn summarize_work_group(tools: &[WorkToolSummary]) -> WorkLineLabel {
 pub(super) fn summarize_single_tool(tool: &WorkToolSummary) -> WorkLineLabel {
     let title = safe_inline(&tool.title, "Tool call");
     let text = match tool.kind {
-        WorkKind::Subagent => "1 sub-agent".to_owned(),
-        WorkKind::Command => {
-            if title.starts_with("Ran ") {
-                truncate_chars(&title, SHORT_SUMMARY_CHARS)
-            } else if let Some(rest) = title.strip_prefix("Run ") {
-                truncate_chars(&format!("Ran {rest}"), SHORT_SUMMARY_CHARS)
-            } else {
-                truncate_chars(&format!("Ran {title}"), SHORT_SUMMARY_CHARS)
-            }
-        }
+        WorkKind::Subagent => truncate_chars(
+            &safe_inline(&tool.title, "1 sub-agent"),
+            SHORT_SUMMARY_CHARS,
+        ),
+        WorkKind::Command => command_summary(&tool.title).0,
         WorkKind::Edit => {
             let target = tool
-                .diff_path
-                .as_deref()
+                .diff_paths
+                .first()
+                .map(AsRef::as_ref)
                 .map(basename)
                 .filter(|name| !name.is_empty())
                 .map_or_else(
@@ -479,6 +568,25 @@ pub(super) fn is_raw_json(text: &str) -> bool {
     let trimmed = text.trim();
     (trimmed.starts_with('{') && trimmed.ends_with('}'))
         || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+}
+
+fn command_summary(raw: &str) -> (String, bool) {
+    let title = safe_inline(raw, "Tool call");
+    let command = title
+        .strip_prefix("Run ")
+        .or_else(|| title.strip_prefix("Ran "))
+        .unwrap_or(&title);
+    let label = format!("Ran {command}");
+    let cut = raw.lines().nth(1).is_some() || label.chars().count() > SHORT_SUMMARY_CHARS;
+    if cut {
+        let start = label
+            .chars()
+            .take(SHORT_SUMMARY_CHARS - 2)
+            .collect::<String>();
+        (format!("{} …", start.trim_end()), true)
+    } else {
+        (label, false)
+    }
 }
 
 fn safe_inline(raw: &str, fallback: &str) -> String {
@@ -786,7 +894,7 @@ mod tests {
             added: 0,
             removed: 0,
             duration_ms: Some(1_000),
-            diff_path: None,
+            diff_paths: vec![],
         };
         let label = summarize_work_group(std::slice::from_ref(&cmd_fail));
         assert_eq!(label.text, "Ran cargo test -p zaino-ui");
@@ -802,7 +910,7 @@ mod tests {
             added: 0,
             removed: 0,
             duration_ms: Some(2_000),
-            diff_path: None,
+            diff_paths: vec![],
         };
         let group_fail = summarize_work_group(&[cmd_ok, cmd_fail]);
         assert_eq!(group_fail.text, "Ran 2 commands");
@@ -818,7 +926,7 @@ mod tests {
             added: 0,
             removed: 0,
             duration_ms: None,
-            diff_path: None,
+            diff_paths: vec![],
         };
         let cancel_label = summarize_work_group(&[cancelled]);
         assert_eq!(cancel_label.right, "cancelled");
@@ -833,7 +941,7 @@ mod tests {
             added: 0,
             removed: 0,
             duration_ms: None,
-            diff_path: None,
+            diff_paths: vec![],
         };
         let json_label = summarize_work_group(&[unknown_json]);
         assert!(!json_label.text.contains('{'));
@@ -848,7 +956,7 @@ mod tests {
             added: 0,
             removed: 0,
             duration_ms: None,
-            diff_path: None,
+            diff_paths: vec![],
         };
         assert_eq!(summarize_work_group(&[unknown_named]).text, "Custom lookup");
 
@@ -861,7 +969,7 @@ mod tests {
             added: 14,
             removed: 5,
             duration_ms: None,
-            diff_path: Some("crates/zaino-ui/src/tab_bar.rs".to_owned()),
+            diff_paths: vec!["crates/zaino-ui/src/tab_bar.rs".into()],
         };
         let edit_label = summarize_work_group(&[edit]);
         assert_eq!(edit_label.text, "Edited tab_bar.rs");
@@ -877,7 +985,7 @@ mod tests {
             added: 0,
             removed: 0,
             duration_ms: None,
-            diff_path: None,
+            diff_paths: vec![],
         };
         let sub2 = WorkToolSummary {
             id: "s2".to_owned(),
@@ -888,7 +996,7 @@ mod tests {
             added: 0,
             removed: 0,
             duration_ms: None,
-            diff_path: None,
+            diff_paths: vec![],
         };
         let sub_label = summarize_work_group(&[sub1, sub2]);
         assert_eq!(sub_label.text, "2 sub-agents");

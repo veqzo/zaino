@@ -100,7 +100,7 @@ impl Outgoing {
     /// The checked wire frame. `adapt` changes the event of a Session for an older Client.
     pub(crate) fn frame(
         &self,
-        adapt: Option<fn(&mut serde_json::Value)>,
+        adapt: Option<impl Fn(&mut serde_json::Value)>,
     ) -> Result<Frame, FrameTooLarge> {
         let encode =
             |notification: &JsonRpcNotification| Frame::encode(notification, &notification.method);

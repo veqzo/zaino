@@ -693,3 +693,49 @@ async fn selection_in_blockquote_after_table_and_nested_quote_copies_target_text
     fixture.view.simulate_keystrokes(COPY);
     assert_eq!(read_clipboard(&mut fixture), "After");
 }
+
+#[gpui::test]
+async fn rich_view_copy_and_unknown_widget(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    let event = |widgets| {
+        serde_json::from_value(serde_json::json!({"kind":"agent_view","view":{"version":1,"title":"Report","widgets":widgets}})).unwrap()
+    };
+    fixture.emit(
+        1,
+        event(serde_json::json!([
+        {"type":"metric","value":"3s","label":"Build"},
+        {"type":"callout","text":"Done"},
+        {"type":"table","columns":["File"],"rows":[["main.rs"]]},
+        {"type":"file_link","path":"src/main.rs"}
+        ])),
+    );
+    fixture.wait("session-view-1");
+    let copy_msg = fixture.wait("session-copy-message-1");
+    clear_clipboard(&mut fixture);
+    fixture
+        .view
+        .simulate_mouse_down(copy_msg.center(), MouseButton::Left, Modifiers::default());
+    fixture
+        .view
+        .simulate_mouse_up(copy_msg.center(), MouseButton::Left, Modifiers::default());
+    fixture.view.run_until_parked_with_frame();
+
+    assert_eq!(
+        read_clipboard(&mut fixture),
+        "Report\nBuild: 3s\nDone\nFile\nmain.rs\nsrc/main.rs"
+    );
+    fixture.emit(2, event(serde_json::json!([{"type":"unknown"}])));
+    fixture.wait("session-view-error-2");
+}
+
+#[gpui::test]
+async fn rich_view_preparing_work_line(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.emit(1,SessionEventKind::AgentUpdate{update:serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"display","title":"render_view","status":"in_progress"})});
+    fixture.wait("session-preparing-view-1");
+}

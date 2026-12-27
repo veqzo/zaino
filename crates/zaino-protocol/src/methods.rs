@@ -211,6 +211,9 @@ pub struct ClientCapabilities {
     /// Client understands `agent_image_attached` Session events and `session.image.read`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent_images: bool,
+    /// Supports native Rich View events.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rich_views: bool,
     /// Client supports receiving live `config.changed` / `sync.status_changed` / `packages.changed` pushes.
     #[serde(default)]
     pub live_notifications: bool,
@@ -250,6 +253,9 @@ pub struct DaemonCapabilities {
     /// Daemon offers the always-on `display` MCP server and `session.image.read`.
     #[serde(default)]
     pub agent_images: bool,
+    /// Supports native Rich View events.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rich_views: bool,
     /// Harnesses supported by this Daemon build.
     pub supported_harnesses: Vec<HarnessKind>,
 }
@@ -1179,6 +1185,11 @@ pub struct SessionEventEnvelope {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionEventKind {
+    /// A versioned view. Preserve unknown widgets for older Clients.
+    AgentView {
+        /// Raw view validated by the display server.
+        view: serde_json::Value,
+    },
     /// The main plan changed the Session Progress.
     ProgressChanged {
         /// New progress, including an absent Step when the plan clears.

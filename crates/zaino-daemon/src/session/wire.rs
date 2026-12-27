@@ -406,7 +406,7 @@ pub(super) fn truncate_event_for_wire(envelope: &mut SessionEventEnvelope, max_b
         | SessionEventKind::PermissionRequested { title: text, .. } => {
             truncate_string_to_json_budget(text, text_budget);
         }
-        SessionEventKind::PermissionResolved { .. } => {}
+        SessionEventKind::PermissionResolved { .. } | SessionEventKind::AgentView { .. } => {}
         SessionEventKind::AgentImageAttached { caption, name, .. } => {
             if let Some(caption) = caption {
                 truncate_string_to_json_budget(caption, text_budget / 2);

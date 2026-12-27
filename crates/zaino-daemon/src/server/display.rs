@@ -1,8 +1,4 @@
 //! Always-on `display` MCP server tools for every live Session.
-//!
-//! Kept separate from `orchestration.rs` so future Rich View tools (`render_view`)
-//! can be added here without granting orchestration access to any Session.
-
 use serde_json::{Value, json};
 
 use super::handlers::ServerState;
@@ -11,20 +7,101 @@ use super::handlers::ServerState;
 ///
 /// Descriptions are kept short because they count toward Effective config tokens.
 pub(super) fn tool_definitions() -> Vec<Value> {
-    vec![json!({
-        "name": "attach_image",
-        "description": "Attach a local PNG, JPEG, WebP, or GIF image (up to 10 MB) to your message.",
-        "inputSchema": {
+    vec![
+        json!({
+            "name": "attach_image",
+            "description": "Attach a local PNG, JPEG, WebP, or GIF image (up to 10 MB) to your message.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "minLength": 1, "description": "Image file path on this Machine." },
+                    "caption": { "type": "string", "description": "Optional short caption." },
+                    "name": { "type": "string", "description": "Optional display filename." }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+          "name": "render_view",
+          "description": "When asked, show a Rich View. Widgets use type metric(label,value), callout(text), file_link(path), table(columns,rows). Strings only. Optional metric/callout state success, warning or danger.",
+          "inputSchema": {
             "type": "object",
             "properties": {
-                "path": { "type": "string", "minLength": 1, "description": "Image file path on this Machine." },
-                "caption": { "type": "string", "description": "Optional short caption." },
-                "name": { "type": "string", "description": "Optional display filename." }
+              "version": {
+                "type": "integer",
+                "enum": [
+                  1
+                ]
+              },
+              "title": {
+                "type": "string"
+              },
+              "widgets": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 64,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "type"
+                  ],
+                  "properties": {
+                    "type": {
+                      "enum": [
+                        "metric",
+                        "callout",
+                        "file_link",
+                        "table"
+                      ]
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "enum": [
+                        "success",
+                        "warning",
+                        "danger"
+                      ]
+                    },
+                    "path": {
+                      "type": "string"
+                    },
+                    "columns": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "rows": {
+                      "type": "array",
+                      "items": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
             },
-            "required": ["path"],
+            "required": [
+              "version",
+              "title",
+              "widgets"
+            ],
             "additionalProperties": false
-        }
-    })]
+          }
+        }),
+    ]
 }
 
 /// Executes a tool call on the `display` MCP server for a live Session.
@@ -41,8 +118,13 @@ pub(super) async fn execute(
     let args = &params["arguments"];
     match name {
         "attach_image" => attach_image(state, caller, args).await,
+        "render_view" => {
+            zaino_protocol::rich_view::parse_view(args)?;
+            state.sessions.render_view(&caller.id, args.clone()).await?;
+            Ok(json!({"rendered":true}))
+        }
         other => Err(format!(
-            "Unknown display tool `{other}`. Available: attach_image."
+            "Unknown display tool `{other}`. Available: attach_image, render_view."
         )),
     }
 }

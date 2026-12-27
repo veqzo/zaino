@@ -4,14 +4,17 @@ mod auth;
 mod bind;
 mod completion;
 mod diff;
+mod file_ref;
 mod harness_kind;
 mod image;
+pub use file_ref::parse_file_target;
 mod jsonrpc;
 mod lineup;
 mod method_rules;
 mod methods;
 mod packages;
 mod progress;
+pub mod rich_view;
 pub use progress::{
     BindingSource, METHOD_SESSION_PROGRESS_PIN, METHOD_SESSION_PROGRESS_REFRESH,
     METHOD_SESSION_PROGRESS_SHOWN, METHOD_SESSION_PROGRESS_UNPIN, ParentSpec, PinProgressParams,

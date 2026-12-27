@@ -192,6 +192,7 @@ pub(super) enum Content {
     User(SharedString),
     ChildResult(SharedString),
     AgentBlock(AgentBlockRow),
+    View(super::rich_view::ViewRow),
     AgentImage(super::agent_images::AgentImageRow),
     Permission(Permission),
     WorkGroup(WorkGroupRow),
@@ -239,6 +240,7 @@ impl Content {
         match self {
             Self::User(text) | Self::ChildResult(text) => vec![Part::new(text.clone())],
             Self::AgentBlock(block_row) => super::agent_markdown::block_parts(&block_row.block),
+            Self::View(_) => Vec::new(),
             Self::AgentImage(image) => vec![Part::new(image.label())],
             Self::Permission(permission) => permission.parts(),
             Self::WorkGroup(group) => group.parts(opened_work),
@@ -668,6 +670,10 @@ impl Timeline {
             SessionEventKind::AgentMessageChunk { text } => {
                 self.thinking = false;
                 self.append_message(&text, live);
+            }
+            SessionEventKind::AgentView { view } => {
+                self.thinking = false;
+                self.push(Content::View(super::rich_view::ViewRow::new(&view)), live);
             }
             SessionEventKind::AgentImageAttached {
                 image_id,

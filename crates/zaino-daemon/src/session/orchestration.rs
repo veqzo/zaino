@@ -263,6 +263,16 @@ impl SessionManager {
         Ok(result)
     }
 
+    pub(crate) async fn render_view(&self, session_id: &str, view: Value) -> Result<(), String> {
+        let entry = self.lookup(session_id).await.map_err(|e| e.to_string())?;
+        let mut guard = entry.record.lock().await;
+        super::record_and_emit(
+            &mut guard,
+            &self.notifications,
+            SessionEventKind::AgentView { view },
+        );
+        Ok(())
+    }
     pub(crate) async fn attach_image(
         &self,
         session_id: &str,

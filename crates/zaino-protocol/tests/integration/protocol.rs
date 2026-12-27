@@ -165,6 +165,7 @@ fn jsonrpc_envelopes_and_phase1_schemas_round_trip() {
         capabilities: ClientCapabilities {
             session_progress: true,
             agent_images: true,
+            rich_views: true,
             live_notifications: true,
             list_notifications: true,
         },

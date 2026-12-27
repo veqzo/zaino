@@ -63,15 +63,18 @@ fn client_uses_current_protocol_version() {
     assert_eq!(zaino::protocol_version().as_u32(), PROTOCOL_VERSION);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn silent_daemon_becomes_offline() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(300), async {
-        let (addr, server) = silent_daemon().await?;
+        let (last_frame_tx, last_frame_rx) = tokio::sync::oneshot::channel();
+        let (addr, server) = silent_daemon(last_frame_tx).await?;
         let (client, init) = WsDaemonClient::connect_with_token(addr, "client-it-token").await?;
         let mut state = ConnectionState::default();
         state.mark_connected(init);
         let mut notifications = client.subscribe_notifications();
-        let started = tokio::time::Instant::now();
+        // A paused clock can skip past the handshake deadlines while loopback I/O is pending.
+        let started = last_frame_rx.await?;
+        tokio::time::pause();
         let error = client
             .workspace_archive(zaino_protocol::WorkspaceArchiveParams {
                 workspace_id: "ws-1".to_owned(),
@@ -106,8 +109,9 @@ async fn silent_daemon_becomes_offline() -> anyhow::Result<()> {
     clippy::disallowed_methods,
     reason = "Integration test WebSocket server accepts raw connections"
 )]
-async fn silent_daemon() -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<anyhow::Result<()>>)>
-{
+async fn silent_daemon(
+    last_frame: tokio::sync::oneshot::Sender<tokio::time::Instant>,
+) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<anyhow::Result<()>>)> {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
     let server = tokio::spawn(async move {
@@ -126,6 +130,7 @@ async fn silent_daemon() -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<
             },
             "daemon_proof": DaemonAuth::new("client-it-token").daemon_proof(&nonce),
         });
+        let sent_at = tokio::time::Instant::now();
         socket
             .send(Message::Text(
                 json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
@@ -133,6 +138,9 @@ async fn silent_daemon() -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<
                     .into(),
             ))
             .await?;
+        if last_frame.send(sent_at).is_err() {
+            return Ok(());
+        }
         std::future::pending::<()>().await;
         drop(socket);
         anyhow::Ok(())

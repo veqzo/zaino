@@ -339,7 +339,8 @@ impl ZainoShell {
             .map_or(DEFAULT_COMPOSER_HEIGHT, |height| {
                 f32::from(height) / f32::from(rem) * crate::theme::BASE_REM
             });
-        let max_cmd_h = command_max_height(viewport_height, composer_height);
+        let strip = crate::ui::title_bar::TitleBar::new(window, cx).strip_height();
+        let max_cmd_h = command_max_height(viewport_height - strip, composer_height);
 
         let title_row = self.permission_card_title_row(seq, count, row);
         let selection = self.workspace_shell.sessions.selecting.selection(&id);

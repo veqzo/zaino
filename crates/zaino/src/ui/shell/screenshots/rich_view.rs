@@ -33,6 +33,14 @@ pub(super) async fn populate(client: &MockDaemonClient, mode: &str) -> anyhow::R
 {"type":"table","columns":["Crate","Time"],"rows":[["zaino","94s"],["zaino-daemon","46s"],["zaino-harness","18s"]]},
 {"type":"callout","text":"All tests passed.","state":"success"},
 {"type":"file_link","path":"crates/zaino/src/main.rs"}]});
+    if mode == "graph" {
+        view = serde_json::json!({"version":1,"title":"Path of a prompt","widgets":[{"type":"graph","nodes":[
+ {"id":"client","title":"Client","detail":"zaino"},
+ {"id":"daemon","title":"Daemon","detail":"owns Sessions","path":"crates/zaino-daemon/src/session.rs:1240"},
+ {"id":"harness","title":"Harness","detail":"Claude Code"},
+ {"id":"store","title":"Store","detail":"~/.zaino"}],
+ "edges":[{"from":"client","to":"daemon"},{"from":"daemon","to":"harness"},{"from":"daemon","to":"store"}]}]});
+    }
     if mode == "overflow" {
         view["widgets"][3]["rows"] = serde_json::json!(
             (1..=24)
@@ -55,8 +63,7 @@ pub(super) async fn populate(client: &MockDaemonClient, mode: &str) -> anyhow::R
         seq: 1,
         timestamp_ms: now,
         event: SessionEventKind::AgentMessageChunk {
-            text:
-                "All tests pass. Most of the time goes to the Client tests, so I would start there."
+            text: if mode=="graph"{"This is the path of a prompt. The Daemon owns the Session, so the work continues when you close the app."}else{"All tests pass. Most of the time goes to the Client tests, so I would start there."}
                     .into(),
         },
     });

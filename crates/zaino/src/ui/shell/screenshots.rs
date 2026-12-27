@@ -49,6 +49,7 @@ fn capture_client_views() -> anyhow::Result<()> {
     let (md_full, md_streaming) =
         runtime.block_on(agent_markdown::populate_agent_markdown(&client))?;
     let scaled = runtime.block_on(rich_view::populate(&client, "scaled"))?;
+    let graph = runtime.block_on(rich_view::populate(&client, "graph"))?;
     let numbers = runtime.block_on(rich_view::populate(&client, "numbers"))?;
     let overflow = runtime.block_on(rich_view::populate(&client, "overflow"))?;
     let unknown = runtime.block_on(rich_view::populate(&client, "unknown"))?;
@@ -172,6 +173,14 @@ fn capture_client_views() -> anyhow::Result<()> {
             cx.notify();
         })?;
         app.run_until_parked_with_frame();
+        if name == "451-graph" {
+            let mut view = gpui::VisualTestContext::from_window(window.into(), &app);
+            let node = view
+                .debug_bounds("session-graph-node-1")
+                .context("missing daemon node")?;
+            view.simulate_click(node.center(), gpui::Modifiers::default());
+            view.run_until_parked_with_frame();
+        }
         let image = app
             .capture_screenshot(window.into())
             .context("cannot render Client")?;
@@ -659,6 +668,7 @@ fn capture_client_views() -> anyhow::Result<()> {
     agent_markdown::capture_agent_markdown_shots(&md_full, &md_streaming, &mut shot)?;
     agent_image::capture_agent_image_shots(&agent_img_session, &mut shot)?;
     for (name, id, scale) in [
+        ("451-graph", &graph, UiScale::Normal),
         ("449-numbers", &numbers, UiScale::Normal),
         ("449-numbers-150", &scaled, UiScale::Largest),
         ("449-overflow", &overflow, UiScale::Normal),

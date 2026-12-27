@@ -1,4 +1,6 @@
 //! Native Rich View rows, shared by replay and live updates.
+mod graph;
+mod graph_layout;
 use super::{
     ZainoShell,
     agent_markdown::{is_inside_workspace, resolve_file_link},
@@ -17,13 +19,16 @@ use gpui::{
 use zaino_protocol::rich_view::{State, View, Widget, parse_view};
 
 pub(super) enum ViewRow {
-    Ready(View),
+    Ready(View, std::collections::HashMap<usize, graph::Graph>),
     Invalid { reason: String, code: String },
 }
 impl ViewRow {
     pub(super) fn new(data: &serde_json::Value) -> Self {
         match parse_view(data) {
-            Ok(view) => Self::Ready(view),
+            Ok(view) => {
+                let graphs = graph::prepare(&view.widgets);
+                Self::Ready(view, graphs)
+            }
             Err(reason) => Self::Invalid {
                 reason: zaino_protocol::progress_text(&reason),
                 code: zaino_protocol::escape_terminal_text(&data.to_string()),
@@ -119,8 +124,8 @@ impl ZainoShell {
         shell: &WeakEntity<Self>,
         cx: &App,
     ) -> Div {
-        let view = match row {
-            ViewRow::Ready(view) => view,
+        let (view, graphs) = match row {
+            ViewRow::Ready(view, graphs) => (view, graphs),
             ViewRow::Invalid { reason, code } => {
                 return div().child(
                     marked("view-error", seq)
@@ -166,6 +171,9 @@ impl ZainoShell {
         let mut index = 0;
         while index < view.widgets.len() && height < 480 {
             let (block, size) = match &view.widgets[index] {
+                Widget::Graph { nodes, .. } => graphs[&index].render(nodes, index, shell, |path| {
+                    self.view_link(id, path, index, shell, cx)
+                }),
                 Widget::Metric { .. } => {
                     let (metrics, count) = metric_row(&view.widgets[index..]);
                     index += count - 1;

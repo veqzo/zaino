@@ -64,7 +64,7 @@ impl Graph {
                     )
                 };
                 let at = |x, y| bounds.origin + point(gpui::px(x * scale), gpui::px(y * scale));
-                let mut path = PathBuilder::stroke(gpui::px(1.));
+                let mut path = PathBuilder::stroke(unit(1.).to_pixels(window.rem_size()));
                 for &(from, to) in edges.iter() {
                     let (x, y) = center(from);
                     let (end_x, end_y) = center(to);

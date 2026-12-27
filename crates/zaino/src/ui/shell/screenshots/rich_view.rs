@@ -37,7 +37,7 @@ pub(super) async fn populate(client: &MockDaemonClient, mode: &str) -> anyhow::R
         view = serde_json::json!({"version":1,"title":"Path of a prompt","widgets":[{"type":"graph","nodes":[
  {"id":"client","title":"Client","detail":"zaino"},
  {"id":"daemon","title":"Daemon","detail":"owns Sessions","path":"crates/zaino-daemon/src/session.rs:1240"},
- {"id":"harness","title":"Harness","detail":"Claude Code"},
+ {"id":"harness","title":"Harness","detail":HarnessKind::DEFAULT.display_name()},
  {"id":"store","title":"Store","detail":"~/.zaino"}],
  "edges":[{"from":"client","to":"daemon"},{"from":"daemon","to":"harness"},{"from":"daemon","to":"store"}]}]});
     }

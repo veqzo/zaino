@@ -33,39 +33,12 @@ pub fn is_allowed_web_url(url: &str) -> bool {
 /// parent traversal, and paths starting with `-`.
 #[must_use]
 pub fn parse_file_ref(target: &str) -> Option<FileRef> {
-    if target.is_empty()
-        || target.chars().any(char::is_control)
-        || target.contains(char::is_whitespace)
-        || has_hidden_format_character(target)
-    {
-        return None;
-    }
-    if target.starts_with('-') || is_unc_path(target) {
-        return None;
-    }
-    let (raw_path, line) = split_line_suffix(target);
-    if raw_path.is_empty() || raw_path.starts_with('-') || is_unc_path(raw_path) {
-        return None;
-    }
-    let is_windows_drive = matches!(
-        raw_path.as_bytes(),
-        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()
-    );
-    if !is_windows_drive && raw_path.contains(':') {
-        return None;
-    }
-    if raw_path.split(['/', '\\']).any(|segment| segment == "..") {
-        return None;
-    }
-    if !looks_like_file_path(raw_path, is_windows_drive) {
-        return None;
-    }
+    let (path, line) = zaino_protocol::parse_file_target(target)?;
     Some(FileRef {
-        path: raw_path.to_owned(),
+        path: path.to_owned(),
         line,
     })
 }
-
 fn has_hidden_format_character(value: &str) -> bool {
     value.chars().any(is_bidi_or_zero_width_format)
 }
@@ -88,45 +61,9 @@ fn is_bidi_or_zero_width_format(character: char) -> bool {
     )
 }
 
-fn is_unc_path(path: &str) -> bool {
-    let mut chars = path.chars();
-    matches!(
-        (chars.next(), chars.next()),
-        (Some('/' | '\\'), Some('/' | '\\'))
-    )
-}
-
 fn has_file_extension(path: &str) -> bool {
     let last = path.rsplit(['/', '\\']).next().unwrap_or(path);
     if let Some((stem, ext)) = last.rsplit_once('.') {
-        return !stem.is_empty()
-            && !ext.is_empty()
-            && ext.len() <= 10
-            && ext.bytes().all(|b| b.is_ascii_alphanumeric());
-    }
-    false
-}
-
-fn split_line_suffix(target: &str) -> (&str, Option<u32>) {
-    let Some((prefix, suffix)) = target.rsplit_once(':') else {
-        return (target, None);
-    };
-    if !prefix.is_empty()
-        && !suffix.is_empty()
-        && suffix.bytes().all(|b| b.is_ascii_digit())
-        && let Ok(line) = suffix.parse::<u32>()
-        && line >= 1
-    {
-        return (prefix, Some(line));
-    }
-    (target, None)
-}
-
-fn looks_like_file_path(path: &str, is_windows_drive: bool) -> bool {
-    if is_windows_drive || path.contains('/') || path.contains('\\') {
-        return true;
-    }
-    if let Some((stem, ext)) = path.rsplit_once('.') {
         return !stem.is_empty()
             && !ext.is_empty()
             && ext.len() <= 10

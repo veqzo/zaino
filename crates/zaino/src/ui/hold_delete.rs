@@ -4,9 +4,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, Context, EventEmitter, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, KeyUpEvent, MouseButton, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div, fill, point,
-    px, relative, size,
+    MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, canvas, div, fill, point, px, relative, size,
 };
 
 use crate::assets::{FontFamilies, IconName};
@@ -15,7 +14,7 @@ use crate::motion::hold_delete::{
 };
 use crate::theme::{colors, unit};
 use crate::ui::KeyboardControl as _;
-use crate::ui::components::{Dialog, icon};
+use crate::ui::components::{Activation, Dialog, DialogKind, icon};
 
 const DIALOG_WIDTH: f32 = 460.0;
 const HEADER_GAP: f32 = 16.0;
@@ -350,26 +349,6 @@ impl HoldDeleteDialog {
                     dialog.release_input(HoldInput::Mouse, window, cx);
                 }
             }))
-            .on_key_down(cx.listener(|dialog, event: &KeyDownEvent, window, cx| {
-                match event.keystroke.key.as_str() {
-                    "space" | "enter" if !event.is_held => {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        dialog.press(HoldInput::Key, window, cx);
-                    }
-                    "escape" => {
-                        cx.stop_propagation();
-                        dialog.escape(window, cx);
-                    }
-                    _ => {}
-                }
-            }))
-            .on_key_up(cx.listener(|dialog, event: &KeyUpEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "space" | "enter") {
-                    cx.stop_propagation();
-                    dialog.release_input(HoldInput::Key, window, cx);
-                }
-            }))
             .child(
                 div()
                     .debug_selector(move || bar_selector.into())
@@ -529,7 +508,16 @@ impl Render for HoldDeleteDialog {
             .child(hint);
 
         Dialog {
-            id: "hold-delete",
+            kind: DialogKind::Hold,
+            cancel: Box::new(cx.listener(|dialog, (), window, cx| dialog.escape(window, cx))),
+            activation: Activation::Hold {
+                press: Box::new(
+                    cx.listener(|dialog, (), window, cx| dialog.press(HoldInput::Key, window, cx)),
+                ),
+                release: Box::new(cx.listener(|dialog, (), window, cx| {
+                    dialog.release_input(HoldInput::Key, window, cx);
+                })),
+            },
             width: DIALOG_WIDTH,
             body,
             on_scrim: Some(Box::new(cx.listener(|dialog, _, window, cx| {

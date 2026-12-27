@@ -1031,34 +1031,13 @@ impl ZainoShell {
         cx: &mut Context<Self>,
     ) {
         if self.pin_view.read(cx).is_open() {
-            self.pin_key(&event.keystroke.key, cx);
             return;
         }
         if self.usage.pins_open && self.handle_pins_key(&event.keystroke.key, window, cx) {
             cx.stop_propagation();
             return;
         }
-        // Focus can leave the hold button, so Escape also arrives here.
-        if event.keystroke.key == "escape"
-            && !self.palette_view.read(cx).is_open()
-            && let Some(dialog) = self.hold_delete_dialog.clone()
-        {
-            dialog.update(cx, |dialog, cx| dialog.escape(window, cx));
-            cx.stop_propagation();
-            return;
-        }
         if self.packages.read(cx).model.add_dialog.is_some() {
-            match event.keystroke.key.as_str() {
-                "escape" => {
-                    self.packages
-                        .update(cx, SkillPackagesPage::packages_close_dialog);
-                }
-                "enter" if self.packages.read(cx).focus.in_field(window) => {
-                    self.packages
-                        .update(cx, SkillPackagesPage::packages_dialog_enter);
-                }
-                _ => {}
-            }
             return;
         }
 
@@ -1589,29 +1568,17 @@ impl ZainoShell {
             .flex()
             .flex_row()
             .on_action(cx.listener(|shell, _: &FocusNext, window, cx| {
-                if shell.pin_view.read(cx).is_open() || shell.hold_delete_dialog.is_some() {
-                    return;
-                }
                 if shell.palette_view.read(cx).is_open() {
                     let focus = shell.palette_view.read(cx).focus.clone();
                     window.focus(&focus, cx);
-                } else if shell.packages.read(cx).focus.footer_last.is_focused(window) {
-                    let repo = shell.packages.read(cx).focus.dialog_repo.clone();
-                    window.focus(&repo, cx);
                 } else {
                     window.focus_next(cx);
                 }
             }))
             .on_action(cx.listener(|shell, _: &FocusPrev, window, cx| {
-                if shell.pin_view.read(cx).is_open() || shell.hold_delete_dialog.is_some() {
-                    return;
-                }
                 if shell.palette_view.read(cx).is_open() {
                     let focus = shell.palette_view.read(cx).focus.clone();
                     window.focus(&focus, cx);
-                } else if shell.packages.read(cx).focus.dialog_repo.is_focused(window) {
-                    let last = shell.packages.read(cx).focus.footer_last.clone();
-                    window.focus(&last, cx);
                 } else {
                     window.focus_prev(cx);
                 }
@@ -1771,12 +1738,6 @@ impl Render for ZainoShell {
                     .update(cx, |page, cx| page.set_ui_scale(scale, cx));
             }))
             .on_key_down(cx.listener(Self::handle_key_down))
-            .on_action(cx.listener(|shell, _: &FocusNext, window, cx| {
-                shell.focus_in_dialog(Window::focus_next, window, cx);
-            }))
-            .on_action(cx.listener(|shell, _: &FocusPrev, window, cx| {
-                shell.focus_in_dialog(Window::focus_prev, window, cx);
-            }))
             .child(self.shell_view.clone().cached(overlay_fill()))
             .child(self.wake.clone())
             .children(

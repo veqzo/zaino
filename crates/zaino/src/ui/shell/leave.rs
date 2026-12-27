@@ -1,12 +1,10 @@
 use super::*;
 use crate::{
     theme::unit,
-    ui::components::{Button, Dialog, button},
+    ui::components::{Activation, Button, Dialog, DialogKind, button},
 };
-const UNSAVED_SETTINGS: &str =
+const LEAVE_MESSAGE: &str =
     "You have unsaved changes. Save them before you leave Settings, or discard them.";
-/// Stops the search when no control outside the page takes the focus.
-const MAX_TAB_STOPS: usize = 1000;
 type Continue = Box<dyn FnOnce(&mut gpui::App)>;
 #[derive(Default, PartialEq, Eq)]
 enum LeaveReason {
@@ -41,11 +39,10 @@ impl ZainoShell {
         action: impl FnOnce(&mut gpui::App) + 'static,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.leave.pending.is_some() || self.ask_quit(0, action, cx)
+        self.leave.pending.is_some() || self.ask_leave_with_drafts(0, action, cx)
     }
 
-    /// Asks before the app closes. Replaces an open question about leaving Settings.
-    pub(super) fn ask_quit(
+    pub(super) fn ask_leave_with_drafts(
         &mut self,
         drafts: usize,
         action: impl FnOnce(&mut gpui::App) + 'static,
@@ -76,28 +73,6 @@ impl ZainoShell {
         self.leave.focus_pending = false;
         cx.notify();
     }
-    /// Moves the focus between the controls of a dialog above the shell, and skips the page behind it.
-    pub(super) fn focus_in_dialog(
-        &self,
-        step: fn(&mut Window, &mut gpui::App),
-        window: &mut Window,
-        cx: &mut gpui::App,
-    ) {
-        if self.hold_delete_dialog.is_some() {
-            return;
-        }
-        let start = window.focused(cx);
-        for _ in 0..MAX_TAB_STOPS {
-            step(window, cx);
-            if !self.root_focus.contains_focused(window, cx) {
-                return;
-            }
-        }
-        if let Some(start) = start {
-            window.focus(&start, cx);
-        }
-    }
-
     pub(super) fn guard_route(&mut self, cx: &mut Context<Self>) {
         let route = self.state.route;
         if self.leave.visible && route != NavRoute::Settings {
@@ -172,12 +147,6 @@ impl ZainoShell {
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .on_key_down(cx.listener(|shell, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    shell.cancel_leave(cx);
-                    cx.stop_propagation();
-                }
-            }))
             .child(
                 div()
                     .flex()
@@ -194,9 +163,7 @@ impl ZainoShell {
                                 "Quit Zaino?"
                             }),
                     )
-                    .when(settings, |body| {
-                        body.child(message(UNSAVED_SETTINGS.into()))
-                    })
+                    .when(settings, |body| body.child(message(LEAVE_MESSAGE.into())))
                     .children(warning.map(message)),
             )
             .child(
@@ -256,7 +223,13 @@ impl ZainoShell {
                     }),
             );
         Some(Dialog {
-            id: "settings-leave-dialog",
+            kind: if settings {
+                DialogKind::Leave
+            } else {
+                DialogKind::Quit
+            },
+            cancel: Box::new(cx.listener(|shell, (), _, cx| shell.cancel_leave(cx))),
+            activation: Activation::Buttons,
             width: 460.0,
             body,
             on_scrim: Some(Box::new(move |_, _, cx| {

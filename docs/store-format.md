@@ -268,6 +268,13 @@ shows the error and cannot be approved.
 
 ### Machine-local Session events
 
+The Daemon stores Rich Views as `agent_view` events in `events.jsonl`.
+It stores image metadata as `agent_image_attached` events and keeps the
+original bytes in `<session_dir>/images/<image_id>.<ext>`. Clients declare
+`rich_views` and `agent_images` independently. Without the matching capability,
+a Client receives a plain-text view or an image placeholder. The stored
+events stay unchanged.
+
 The Daemon appends `child_result_submitted` to the parent Session's
 `events.jsonl` when it submits a child result. The event carries the child
 `session_id`, completed turn sequence `turn` and the bounded, quoted

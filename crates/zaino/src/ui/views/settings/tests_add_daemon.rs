@@ -187,8 +187,7 @@ fn add_daemon_probe_success_and_error_states(app: &mut TestAppContext) {
     page.update(&mut view, |page, cx| {
         page.set_add_daemon_destination("me@missing".into(), cx);
     });
-    view.background_executor()
-        .advance_clock(Duration::from_millis(400));
+    view.simulate_keystrokes("enter");
     wait_until(&rt, &mut view, "missing probe error", |view| {
         page.read_with(view, |page, _| {
             page.add_daemon.as_ref().is_some_and(
@@ -198,14 +197,13 @@ fn add_daemon_probe_success_and_error_states(app: &mut TestAppContext) {
     });
     page.read_with(&view, |page, _| {
         let state = page.add_daemon.as_ref().unwrap();
-        assert!(!state.can_submit());
+        assert!(state.can_submit());
     });
 
     page.update(&mut view, |page, cx| {
         page.set_add_daemon_destination("me@good".into(), cx);
     });
-    view.background_executor()
-        .advance_clock(Duration::from_millis(400));
+    view.simulate_keystrokes("enter");
     wait_until(&rt, &mut view, "good probe success", |view| {
         page.read_with(view, |page, _| {
             page.add_daemon
@@ -223,18 +221,35 @@ fn add_daemon_probe_success_and_error_states(app: &mut TestAppContext) {
     });
 }
 
+struct DropFlag(Arc<AtomicBool>);
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn click_settings_add_daemon(view: &mut gpui::VisualTestContext) {
+    let add = view.drawn_bounds("settings-add-daemon").unwrap();
+    view.simulate_click(add.center(), Modifiers::default());
+    view.run_until_parked_with_frame();
+}
+
+fn settle(rt: &tokio::runtime::Runtime, view: &mut gpui::VisualTestContext) {
+    for _ in 0..5 {
+        rt.block_on(tokio::task::yield_now());
+        view.run_until_parked_with_frame();
+    }
+}
+
 #[gpui::test]
 fn add_daemon_cancel_stops_running_probe(app: &mut TestAppContext) {
-    struct DropFlag(Arc<AtomicBool>);
-    impl Drop for DropFlag {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
     let rt = rt();
+    let started = Arc::new(AtomicBool::new(false));
     let dropped = Arc::new(AtomicBool::new(false));
+    let started_probe = started.clone();
     let dropped_probe = dropped.clone();
     let probe: SshProbeFn = Arc::new(move |_| {
+        started_probe.store(true, Ordering::SeqCst);
         let flag = DropFlag(dropped_probe.clone());
         Box::pin(async move {
             let _flag = flag;
@@ -255,22 +270,330 @@ fn add_daemon_cancel_stops_running_probe(app: &mut TestAppContext) {
     page.update(&mut view, |page, cx| {
         page.set_add_daemon_destination("me@slow".into(), cx);
     });
-    view.background_executor()
-        .advance_clock(Duration::from_millis(400));
-    view.run_until_parked_with_frame();
-    rt.block_on(tokio::task::yield_now());
+    view.simulate_keystrokes("enter");
+    wait_until(&rt, &mut view, "slow probe running", |_| {
+        started.load(Ordering::SeqCst)
+    });
 
     assert!(!dropped.load(Ordering::SeqCst), "the probe must be running");
     let cancel = view.drawn_bounds("add-daemon-cancel").unwrap();
     view.simulate_click(cancel.center(), Modifiers::default());
-    view.run_until_parked_with_frame();
-    rt.block_on(tokio::task::yield_now());
+    wait_until(&rt, &mut view, "probe cancelled", |_| {
+        dropped.load(Ordering::SeqCst)
+    });
 
     page.read_with(&view, |page, _| assert!(!page.add_daemon_open()));
     assert!(
         dropped.load(Ordering::SeqCst),
         "running probe future must be dropped on close"
     );
+}
+
+#[gpui::test]
+fn add_daemon_typing_alone_starts_no_probe(app: &mut TestAppContext) {
+    let rt = rt();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_probe = calls.clone();
+    let probe: SshProbeFn = Arc::new(move |_| {
+        calls_probe.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(sample_init("0.1.0", Some("build"))) })
+    });
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::in_memory(rt.clone(), cx);
+        page.section = Section::Daemons;
+        page.set_ssh_probe_for_test(probe);
+        page
+    });
+    view.run_until_parked_with_frame();
+    click_settings_add_daemon(&mut view);
+
+    page.update(&mut view, |page, cx| {
+        page.set_add_daemon_destination("me@build-server".into(), cx);
+    });
+    view.background_executor()
+        .advance_clock(Duration::from_secs(2));
+    settle(&rt, &mut view);
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "typing must not start SSH");
+    page.read_with(&view, |page, _| {
+        assert_eq!(page.add_daemon.as_ref().unwrap().status, ProbeStatus::Idle);
+    });
+    assert!(view.drawn_bounds("add-daemon-status-hint").is_some());
+}
+
+#[gpui::test]
+fn add_daemon_enter_starts_probe_and_blur_does_not_repeat_it(app: &mut TestAppContext) {
+    let rt = rt();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_probe = calls.clone();
+    let probe: SshProbeFn = Arc::new(move |_| {
+        calls_probe.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(sample_init("0.1.0", Some("build"))) })
+    });
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::in_memory(rt.clone(), cx);
+        page.section = Section::Daemons;
+        page.set_ssh_probe_for_test(probe);
+        page
+    });
+    view.run_until_parked_with_frame();
+    click_settings_add_daemon(&mut view);
+
+    page.update(&mut view, |page, cx| {
+        page.set_add_daemon_destination("me@build-server".into(), cx);
+    });
+    view.simulate_keystrokes("enter");
+    wait_until(&rt, &mut view, "enter probe success", |view| {
+        page.read_with(view, |page, _| {
+            page.add_daemon
+                .as_ref()
+                .is_some_and(|s| matches!(s.status, ProbeStatus::Found(_)))
+        })
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let name = view.drawn_bounds("add-daemon-name").unwrap();
+    view.simulate_click(name.center(), Modifiers::default());
+    settle(&rt, &mut view);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "leaving the field with a result must not test the same destination again"
+    );
+}
+
+#[gpui::test]
+fn add_daemon_blur_starts_probe(app: &mut TestAppContext) {
+    let rt = rt();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_probe = calls.clone();
+    let probe: SshProbeFn = Arc::new(move |_| {
+        calls_probe.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(sample_init("0.1.0", Some("build"))) })
+    });
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::in_memory(rt.clone(), cx);
+        page.section = Section::Daemons;
+        page.set_ssh_probe_for_test(probe);
+        page
+    });
+    view.run_until_parked_with_frame();
+    click_settings_add_daemon(&mut view);
+
+    page.update(&mut view, |page, cx| {
+        page.set_add_daemon_destination("me@build-server".into(), cx);
+    });
+    let name = view.drawn_bounds("add-daemon-name").unwrap();
+    view.simulate_click(name.center(), Modifiers::default());
+    view.update(|window, cx| drop(window.draw(cx)));
+    wait_until(&rt, &mut view, "blur probe success", |view| {
+        page.read_with(view, |page, _| {
+            page.add_daemon
+                .as_ref()
+                .is_some_and(|s| matches!(s.status, ProbeStatus::Found(_)))
+        })
+    });
+}
+
+#[gpui::test]
+fn add_daemon_enter_after_failure_tests_again(app: &mut TestAppContext) {
+    let rt = rt();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_probe = calls.clone();
+    let probe: SshProbeFn = Arc::new(move |_| {
+        let attempt = calls_probe.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if attempt == 0 {
+                Err(SshProbeFailure::HostUnreachable(
+                    "Host is not reachable. Check the hostname, network, and SSH port, then try again."
+                        .into(),
+                ))
+            } else {
+                Ok(sample_init("0.1.0", Some("build")))
+            }
+        })
+    });
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::in_memory(rt.clone(), cx);
+        page.section = Section::Daemons;
+        page.set_ssh_probe_for_test(probe);
+        page
+    });
+    view.run_until_parked_with_frame();
+    click_settings_add_daemon(&mut view);
+
+    page.update(&mut view, |page, cx| {
+        page.set_add_daemon_destination("me@build-server".into(), cx);
+    });
+    view.simulate_keystrokes("enter");
+    wait_until(&rt, &mut view, "first probe fails", |view| {
+        page.read_with(view, |page, _| {
+            page.add_daemon
+                .as_ref()
+                .is_some_and(|s| matches!(s.status, ProbeStatus::Error(_)))
+        })
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    view.simulate_keystrokes("enter");
+    wait_until(&rt, &mut view, "second probe succeeds", |view| {
+        page.read_with(view, |page, _| {
+            page.add_daemon
+                .as_ref()
+                .is_some_and(|s| matches!(s.status, ProbeStatus::Found(_)))
+        })
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[gpui::test]
+fn add_daemon_submit_without_test_runs_probe_then_adds(app: &mut TestAppContext) {
+    let rt = rt();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_probe = calls.clone();
+    let probe: SshProbeFn = Arc::new(move |_| {
+        calls_probe.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(sample_init("0.1.0", Some("build"))) })
+    });
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::in_memory(rt.clone(), cx);
+        page.section = Section::Daemons;
+        page.set_ssh_probe_for_test(probe);
+        page
+    });
+    view.run_until_parked_with_frame();
+    click_settings_add_daemon(&mut view);
+
+    page.update(&mut view, |page, cx| {
+        page.set_add_daemon_destination("me@build-server".into(), cx);
+    });
+    view.run_until_parked_with_frame();
+    page.read_with(&view, |page, _| {
+        let state = page.add_daemon.as_ref().unwrap();
+        assert_eq!(state.status, ProbeStatus::Idle);
+        assert!(state.can_submit());
+    });
+    let submit = view.drawn_bounds("add-daemon-submit").unwrap();
+    view.simulate_click(submit.center(), Modifiers::default());
+    wait_until(&rt, &mut view, "daemon added after test", |view| {
+        page.read_with(view, |page, _| {
+            !page.add_daemon_open()
+                && page
+                    .model
+                    .client_settings()
+                    .daemons
+                    .iter()
+                    .any(|entry| entry.destination == "me@build-server")
+        })
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    page.read_with(&view, |page, _| {
+        let daemons = &page.model.client_settings().daemons;
+        assert_eq!(daemons.len(), 1);
+        assert_eq!(daemons[0].label, "build-server");
+    });
+}
+
+#[gpui::test]
+fn add_daemon_submit_failure_keeps_dialog_open(app: &mut TestAppContext) {
+    let rt = rt();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_probe = calls.clone();
+    let probe: SshProbeFn = Arc::new(move |_| {
+        calls_probe.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Err(SshProbeFailure::LoginRefused(
+                "SSH login was refused. Check your SSH key, user name, and host key, then try again."
+                    .into(),
+            ))
+        })
+    });
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::in_memory(rt.clone(), cx);
+        page.section = Section::Daemons;
+        page.set_ssh_probe_for_test(probe);
+        page
+    });
+    view.run_until_parked_with_frame();
+    click_settings_add_daemon(&mut view);
+
+    page.update(&mut view, |page, cx| {
+        page.set_add_daemon_destination("me@build-server".into(), cx);
+    });
+    view.run_until_parked_with_frame();
+    let submit = view.drawn_bounds("add-daemon-submit").unwrap();
+    view.simulate_click(submit.center(), Modifiers::default());
+    wait_until(&rt, &mut view, "submit failure shown", |view| {
+        page.read_with(view, |page, _| {
+            page.add_daemon.as_ref().is_some_and(
+                |s| matches!(&s.status, ProbeStatus::Error(msg) if msg.contains("SSH login was refused")),
+            )
+        })
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    page.read_with(&view, |page, _| {
+        assert!(page.add_daemon_open());
+        assert_eq!(page.model.client_settings().daemons, []);
+    });
+}
+
+#[gpui::test]
+fn add_daemon_close_while_submit_test_runs_adds_nothing(app: &mut TestAppContext) {
+    let rt = rt();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let probe: SshProbeFn = {
+        let calls = calls.clone();
+        let started = started.clone();
+        let dropped = dropped.clone();
+        Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            started.store(true, Ordering::SeqCst);
+            let flag = DropFlag(dropped.clone());
+            Box::pin(async move {
+                let _flag = flag;
+                std::future::pending::<Result<InitializeResult, SshProbeFailure>>().await
+            })
+        })
+    };
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::in_memory(rt.clone(), cx);
+        page.section = Section::Daemons;
+        page.set_ssh_probe_for_test(probe);
+        page
+    });
+    view.run_until_parked_with_frame();
+    click_settings_add_daemon(&mut view);
+
+    page.update(&mut view, |page, cx| {
+        page.set_add_daemon_destination("me@slow".into(), cx);
+    });
+    view.run_until_parked_with_frame();
+    let submit = view.drawn_bounds("add-daemon-submit").unwrap();
+    view.simulate_click(submit.center(), Modifiers::default());
+    wait_until(&rt, &mut view, "submit probe running", |_| {
+        started.load(Ordering::SeqCst)
+    });
+
+    let submit = view.drawn_bounds("add-daemon-submit").unwrap();
+    view.simulate_click(submit.center(), Modifiers::default());
+    settle(&rt, &mut view);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "a second click does nothing"
+    );
+
+    view.simulate_keystrokes("escape");
+    wait_until(&rt, &mut view, "submit probe cancelled", |_| {
+        dropped.load(Ordering::SeqCst)
+    });
+    settle(&rt, &mut view);
+    page.read_with(&view, |page, _| {
+        assert!(!page.add_daemon_open());
+        assert_eq!(page.model.client_settings().daemons, []);
+    });
 }
 
 #[gpui::test]

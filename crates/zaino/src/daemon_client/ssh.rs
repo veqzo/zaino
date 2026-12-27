@@ -1,5 +1,9 @@
 //! Shared SSH destination validation and probe classification for remote Daemons.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
 use zaino_protocol::{INCOMPATIBLE_VERSION, InitializeResult, escape_terminal_text};
 
 use super::DaemonClientError;
@@ -62,6 +66,19 @@ impl SshProbeFailure {
             | Self::Failed(msg) => msg,
         }
     }
+}
+
+/// Future that tests one SSH destination.
+pub(crate) type SshProbeFuture =
+    Pin<Box<dyn Future<Output = Result<InitializeResult, SshProbeFailure>> + Send>>;
+/// Function that starts an SSH probe for a destination.
+pub(crate) type SshProbeFn = Arc<dyn Fn(String) -> SshProbeFuture + Send + Sync>;
+
+/// Runs the SSH probe with the real `ssh` command.
+pub(crate) fn default_ssh_probe(destination: String) -> SshProbeFuture {
+    Box::pin(
+        async move { probe_ssh_daemon(tokio::process::Command::new("ssh"), &destination).await },
+    )
 }
 
 /// Formats a successful probe result for the Add Daemon dialog status line.
@@ -168,12 +185,14 @@ fn classify_ssh_transport_message(raw: &str) -> SshProbeFailure {
 /// Dropping the returned future stops and kills the SSH child (`kill_on_drop(true)` and
 /// [`SshProcess`]'s drop handler).
 pub(crate) async fn probe_ssh_daemon(
-    ssh: tokio::process::Command,
+    mut ssh: tokio::process::Command,
     destination: &str,
 ) -> Result<InitializeResult, SshProbeFailure> {
     if let Err(msg) = validate_ssh_destination(destination) {
         return Err(SshProbeFailure::InvalidDestination(msg.to_owned()));
     }
+    // The test connection must not forward the SSH agent or ports.
+    ssh.args(["-oForwardAgent=no", "-oClearAllForwardings=yes"]);
     match WsDaemonClient::connect_ssh(ssh, destination).await {
         Ok((mut client, init)) => {
             if let Some(ssh) = client.ssh.take() {
@@ -314,6 +333,47 @@ mod tests {
                 "fake ssh must not have started for {bad:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_passes_forwarding_safe_options_only_for_the_test_connection() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = dir.path().join("fake-ssh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGS_FILE\"\nexit 255\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let probe_args = dir.path().join("probe-args");
+        let mut probe_ssh = tokio::process::Command::new(&script);
+        probe_ssh.env("ARGS_FILE", &probe_args);
+        let err = probe_ssh_daemon(probe_ssh, "me@build-server")
+            .await
+            .expect_err("fake ssh exits with an error");
+        assert!(matches!(
+            err,
+            SshProbeFailure::LoginRefused(_) | SshProbeFailure::Failed(_)
+        ));
+        let args = std::fs::read_to_string(&probe_args).unwrap();
+        let lines: Vec<&str> = args.lines().collect();
+        assert!(lines.contains(&"-oForwardAgent=no"), "{args}");
+        assert!(lines.contains(&"-oClearAllForwardings=yes"), "{args}");
+        assert!(!args.contains("StrictHostKeyChecking"), "{args}");
+
+        let normal_args = dir.path().join("normal-args");
+        let mut normal_ssh = tokio::process::Command::new(&script);
+        normal_ssh.env("ARGS_FILE", &normal_args);
+        WsDaemonClient::connect_ssh(normal_ssh, "me@build-server")
+            .await
+            .expect_err("fake ssh exits with an error");
+        let normal = std::fs::read_to_string(&normal_args).unwrap();
+        assert!(!normal.contains("ForwardAgent"), "{normal}");
+        assert!(!normal.contains("ClearAllForwardings"), "{normal}");
     }
 
     #[cfg(unix)]

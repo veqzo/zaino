@@ -126,6 +126,29 @@ async fn rich_view_keyboard_actions(app: &mut TestAppContext) {
     fixture.wait("view-tab-frame");
 }
 
+#[gpui::test]
+async fn rich_view_outside_link_warns_on_hover(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.emit(
+        1,
+        view_event(serde_json::json!([{"type":"file_link","path":"/work/other/tab_bar.rs"}])),
+    );
+    let link = fixture.wait("view-file-link");
+    fixture
+        .view
+        .simulate_mouse_move(link.center(), None, Modifiers::default());
+    fixture.advance(800);
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("tooltip-Outside the Workspace: /work/other/tab_bar.rs")
+            .is_some()
+    );
+}
+
 fn click_copy_message(fixture: &mut Fixture, seq: u64) {
     let selector: &'static str = Box::leak(format!("session-copy-message-{seq}").into_boxed_str());
     let bounds = fixture.wait(selector);

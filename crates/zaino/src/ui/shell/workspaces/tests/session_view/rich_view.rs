@@ -49,6 +49,23 @@ async fn rich_view_fades_eight_top_level_callouts(app: &mut TestAppContext) {
     assert!(fixture.view.drawn_bounds("session-view-fade-1").is_some());
 }
 
+#[gpui::test]
+async fn rich_view_preparing_in_mixed_group(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    for (seq, title) in [(1, "other"), (2, "render_view")] {
+        fixture.emit(seq,SessionEventKind::AgentUpdate{update:serde_json::json!({"sessionUpdate":"tool_call","kind":"execute","toolCallId":title,"title":title,"status":"in_progress"})});
+    }
+    fixture.wait("session-work-group-1");
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("session-preparing-view-1")
+            .is_some()
+    );
+}
+
 fn click_copy_message(fixture: &mut Fixture, seq: u64) {
     let selector: &'static str = Box::leak(format!("session-copy-message-{seq}").into_boxed_str());
     let bounds = fixture.wait(selector);

@@ -130,6 +130,20 @@ fn rgba_to_bgra(mut frame: RgbaImage) -> RgbaImage {
     frame
 }
 
+fn limit_decoder(decoder: &mut impl image::ImageDecoder) -> Result<u64, String> {
+    let (width, height) = decoder.dimensions();
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > 40_000_000 {
+        return Err("Image exceeds 40 megapixels.".into());
+    }
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_image_width = Some(zaino_protocol::MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(zaino_protocol::MAX_IMAGE_DIMENSION);
+    decoder.set_limits(limits).map_err(|err| err.to_string())?;
+    Ok(pixels)
+}
+
 fn decode_image_bytes(bytes: Vec<u8>, media_type: ImageMediaType) -> Result<LoadedImage, String> {
     if bytes.is_empty() {
         return Err("Image file is empty.".to_owned());
@@ -138,17 +152,16 @@ fn decode_image_bytes(bytes: Vec<u8>, media_type: ImageMediaType) -> Result<Load
         return Err("Image exceeds the 10 MB limit.".to_owned());
     }
     let frames: Vec<ImageFrame> = if media_type == ImageMediaType::Gif {
-        let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes))
+        let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes))
             .map_err(|err| format!("Cannot decode GIF: {err}"))?;
-        let gif_frames = decoder
-            .into_frames()
-            .collect_frames()
-            .map_err(|err| format!("Cannot decode GIF frames: {err}"))?;
-        if gif_frames.is_empty() {
-            return Err("GIF has no frames.".to_owned());
-        }
-        let mut out = Vec::with_capacity(gif_frames.len());
-        for frame in gif_frames {
+        let pixels = limit_decoder(&mut decoder)?;
+        let mut out = Vec::new();
+        for (index, frame) in decoder.into_frames().enumerate() {
+            if index >= 120 || (index as u64 + 1) * pixels * 4 > 160_000_000 {
+                out.truncate(1);
+                break;
+            }
+            let frame = frame.map_err(|err| format!("Cannot decode GIF frame: {err}"))?;
             let (numer, denom) = frame.delay().numer_denom_ms();
             let delay_ms = if denom == 0 {
                 100
@@ -170,9 +183,13 @@ fn decode_image_bytes(bytes: Vec<u8>, media_type: ImageMediaType) -> Result<Load
             ImageMediaType::Webp => image::ImageFormat::WebP,
             ImageMediaType::Gif => image::ImageFormat::Gif,
         };
-        let decoded = image::load_from_memory_with_format(&bytes, format)
+        let mut decoder = image::ImageReader::with_format(Cursor::new(&bytes), format)
+            .into_decoder()
+            .map_err(|err| format!("Cannot read image header: {err}"))?;
+        limit_decoder(&mut decoder)?;
+        let decoded = image::DynamicImage::from_decoder(decoder)
             .map_err(|err| format!("Cannot decode image: {err}"))?;
-        let bgra = rgba_to_bgra(decoded.to_rgba8());
+        let bgra = rgba_to_bgra(decoded.into_rgba8());
         let (w, h) = bgra.dimensions();
         vec![
             ImageFrame::from_bgra(w, h, bgra.into_raw(), Duration::ZERO)
@@ -524,6 +541,34 @@ pub(super) fn copy_image_to_clipboard(loaded: &LoadedImage, cx: &mut Context<Zai
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_gif_keeps_only_the_first_frame() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            for _ in 0..121 {
+                encoder
+                    .encode_frame(image::Frame::new(RgbaImage::new(1, 1)))
+                    .expect("gif");
+            }
+        }
+        let loaded = decode_image_bytes(bytes, ImageMediaType::Gif).expect("decode");
+        assert!(Arc::ptr_eq(&loaded.animated, &loaded.first_frame));
+    }
+
+    #[test]
+    fn refuses_large_png_before_reading_pixels() {
+        let mut bytes = tiny_png();
+        bytes[16..24].copy_from_slice(&[0, 0, 31, 64, 0, 0, 19, 137]);
+        bytes[29..33].copy_from_slice(&[247, 182, 136, 252]);
+        assert_eq!(
+            decode_image_bytes(bytes, ImageMediaType::Png)
+                .err()
+                .as_deref(),
+            Some("Image exceeds 40 megapixels.")
+        );
+    }
 
     fn tiny_png() -> Vec<u8> {
         let img = RgbaImage::from_pixel(4, 4, image::Rgba([20, 120, 220, 255]));

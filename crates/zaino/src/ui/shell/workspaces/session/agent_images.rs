@@ -219,9 +219,9 @@ fn decode_image_bytes(bytes: Vec<u8>, media_type: ImageMediaType) -> Result<Load
             .into_decoder()
             .map_err(|err| format!("Cannot read image header: {err}"))?;
         pixels = limit_decoder(&mut decoder)?;
-        let decoded = image::DynamicImage::from_decoder(decoder)
+        let image = image::DynamicImage::from_decoder(decoder)
             .map_err(|err| format!("Cannot decode image: {err}"))?;
-        let bgra = rgba_to_bgra(decoded.into_rgba8());
+        let bgra = rgba_to_bgra(image.into_rgba8());
         let (w, h) = bgra.dimensions();
         vec![
             ImageFrame::from_bgra(w, h, bgra.into_raw(), Duration::ZERO)

@@ -100,7 +100,7 @@ impl Timeline {
         for row in self.rows[start..].iter().take_while(|row| !boundary(row)) {
             match &row.content {
                 Content::AgentBlock(block) if block.is_first => {
-                    parts.push(self.agent_message_raw(block.msg_id)?.to_owned())
+                    parts.push(self.agent_message_raw(block.msg_id)?.to_owned());
                 }
                 Content::View(super::rich_view::ViewRow::Ready(view, _)) => {
                     has_view = true;

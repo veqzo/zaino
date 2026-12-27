@@ -99,23 +99,7 @@ pub(super) fn evaluate_snapshot(
         prober,
         (&mut cache, &mut cache_dirty),
     );
-    let display_tokens = crate::server::display_tools()
-        .iter()
-        .filter_map(|tool| tool["description"].as_str())
-        .map(estimate_tokens)
-        .sum();
-    rows.push(EffectiveConfigRow {
-        name: "display".into(),
-        path: "Built-in Session server".into(),
-        category: ConfigCategory::Mcp,
-        timing: LoadTiming::AtStart,
-        source: ItemSource::Zaino {
-            store_path: String::new(),
-            drifted: false,
-            overridden_by_project: false,
-        },
-        tokens: TokenEstimate::Exact(display_tokens),
-    });
+    rows.push(display_server());
     // 6. Unmanaged native items
     if !private_session {
         rows.extend(discover_unmanaged_items(
@@ -515,6 +499,26 @@ fn append_hooks(
                 },
             },
         });
+    }
+}
+
+fn display_server() -> EffectiveConfigRow {
+    let display_tokens = crate::server::display_tools()
+        .iter()
+        .filter_map(|tool| tool["description"].as_str())
+        .map(estimate_tokens)
+        .sum();
+    EffectiveConfigRow {
+        name: "display".into(),
+        path: "Built-in Session server".into(),
+        category: ConfigCategory::Mcp,
+        timing: LoadTiming::AtStart,
+        source: ItemSource::Zaino {
+            store_path: String::new(),
+            drifted: false,
+            overridden_by_project: false,
+        },
+        tokens: TokenEstimate::Exact(display_tokens),
     }
 }
 

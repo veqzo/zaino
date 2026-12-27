@@ -14,41 +14,7 @@ use crate::theme::{colors, unit};
 use crate::ui::markdown::{
     MarkdownActions, MarkdownSelection, MarkdownStyle, markdown_block_top, render_standalone_block,
 };
-use crate::ui::selection::Part;
-
-/// Returns the selectable plain-text [`Part`]s for an agent Markdown block, in visual order.
-pub(super) fn block_parts(block: &MarkdownBlock) -> Vec<Part> {
-    match block {
-        MarkdownBlock::Heading { spans, .. }
-        | MarkdownBlock::Paragraph(spans)
-        | MarkdownBlock::ListItem { spans, .. } => {
-            let text: String = spans.iter().map(|s| s.text.as_str()).collect();
-            if text.is_empty() {
-                Vec::new()
-            } else {
-                vec![Part::new(text)]
-            }
-        }
-        MarkdownBlock::CodeBlock { code, .. } => vec![Part::new(code.clone())],
-        MarkdownBlock::Table { headers, rows } => {
-            let mut parts =
-                Vec::with_capacity(headers.len() + rows.iter().map(Vec::len).sum::<usize>());
-            for cell in headers {
-                let text: String = cell.iter().map(|s| s.text.as_str()).collect();
-                parts.push(Part::new(text));
-            }
-            for row in rows {
-                for cell in row {
-                    let text: String = cell.iter().map(|s| s.text.as_str()).collect();
-                    parts.push(Part::new(text));
-                }
-            }
-            parts
-        }
-        MarkdownBlock::BlockQuote(blocks) => blocks.iter().flat_map(block_parts).collect(),
-        MarkdownBlock::Rule => Vec::new(),
-    }
-}
+pub(super) use crate::ui::markdown::block_parts;
 
 /// Resolves a file link target through the shared [`crate::editor::Editor`] rules.
 ///

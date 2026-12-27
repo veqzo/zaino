@@ -66,6 +66,36 @@ async fn rich_view_preparing_in_mixed_group(app: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+async fn rich_view_copy_preserves_message_order(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.emit(
+        1,
+        SessionEventKind::AgentMessageChunk {
+            text: "**Before**".into(),
+        },
+    );
+    fixture.emit(
+        2,
+        view_event(serde_json::json!([{"type":"callout","text":"Done"}])),
+    );
+    fixture.emit(
+        3,
+        SessionEventKind::AgentMessageChunk {
+            text: "After".into(),
+        },
+    );
+    fixture.wait("session-agent-3");
+    click_copy_message(&mut fixture, 1);
+    assert_eq!(
+        read_clipboard(&mut fixture),
+        "**Before**\nReport\nDone\nAfter"
+    );
+}
+
 fn click_copy_message(fixture: &mut Fixture, seq: u64) {
     let selector: &'static str = Box::leak(format!("session-copy-message-{seq}").into_boxed_str());
     let bounds = fixture.wait(selector);

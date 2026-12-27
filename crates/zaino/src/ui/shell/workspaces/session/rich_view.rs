@@ -264,18 +264,37 @@ impl ZainoShell {
                 return div().child(marked("view-error", seq).child(invalid_view(reason, code)));
             }
         };
-        let text = view.text();
+        let copy_shell = shell.clone();
+        let copy_session = id.to_owned();
+        let group = gpui::SharedString::from(format!("view-{seq}"));
         let copy = marked("copy-message", seq)
+            .absolute()
+            .bottom(unit(2.))
+            .right(unit(8.))
+            .bg(colors::BG_SURFACE.to_hsla())
+            .opacity(0.)
+            .group_hover(group.clone(), |style| style.opacity(1.))
+            .focus(|style| style.opacity(1.))
             .keyboard_control()
             .cursor_pointer()
             .text_color(colors::TEXT_MUTED.to_hsla())
             .text_size(unit(12.))
             .child("Copy message")
             .on_click(move |_, _, cx| {
-                cx.write_clipboard(
-                    ClipboardKind::Standard,
-                    ClipboardItem::new_string(text.clone()),
-                );
+                drop(copy_shell.update(cx, |shell, cx| {
+                    if let Some(text) = shell
+                        .workspace_shell
+                        .sessions
+                        .timelines
+                        .get(&copy_session)
+                        .and_then(|timeline| timeline.message_text(seq))
+                    {
+                        cx.write_clipboard(
+                            ClipboardKind::Standard,
+                            ClipboardItem::new_string(text),
+                        );
+                    }
+                }));
             });
         let open = marked("open-tab", seq)
             .keyboard_control()
@@ -311,7 +330,6 @@ impl ZainoShell {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(view.title.clone()),
             )
-            .child(copy)
             .child(open);
         let mut content = div().flex().flex_col().gap(unit(16.)).child(header);
         let mut height = 52_f32;
@@ -348,7 +366,7 @@ impl ZainoShell {
         if total_height(view, ui) > metrics::MAX_FRAME_HEIGHT || index < view.widgets.len() {
             frame = frame.child(view_fade(seq));
         }
-        div().child(frame)
+        div().relative().group(group).child(frame).child(copy)
     }
 
     pub(in crate::ui::shell::workspaces) fn render_view_full(

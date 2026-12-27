@@ -1059,25 +1059,39 @@ impl ZainoShell {
                     .sessions
                     .images
                     .get(id, &image_row.image_id);
-                if cached.is_none() {
-                    let shell = shell.clone();
-                    let id = id.to_owned();
-                    let image = image_row.clone();
-                    render.window.on_next_frame(move |_, cx| {
-                        drop(shell.update(cx, |shell, cx| {
-                            if shell.workspace_shell.model.session(&id).is_some() {
-                                agent_images::request_image_load(shell, id, &image, cx);
-                            }
-                        }));
-                    });
-                }
-                div().child(agent_images::render_inline_image(
-                    id,
-                    image_row,
-                    cached,
-                    render.reduce,
-                    shell,
-                ))
+                let visible = self.workspace_shell.sessions.images.visible.clone();
+                let key = (id.to_owned(), image_row.image_id.clone());
+                let missing = cached.is_none().then(|| (shell.clone(), image_row.clone()));
+                // The list also measures off-screen rows. Only painted rows need a load.
+                let track = gpui::canvas(
+                    |_, _, _| {},
+                    move |_, (), window, _| {
+                        let id = key.0.clone();
+                        visible.borrow_mut().insert(key);
+                        let Some((shell, image)) = missing else {
+                            return;
+                        };
+                        window.on_next_frame(move |_, cx| {
+                            drop(shell.update(cx, |shell, cx| {
+                                if shell.workspace_shell.model.session(&id).is_some() {
+                                    agent_images::request_image_load(shell, id, &image, cx);
+                                }
+                            }));
+                        });
+                    },
+                )
+                .absolute()
+                .size_full();
+                div()
+                    .relative()
+                    .child(track)
+                    .child(agent_images::render_inline_image(
+                        id,
+                        image_row,
+                        cached,
+                        render.reduce,
+                        shell,
+                    ))
             }
             Content::Permission(permission) => {
                 if matches!(permission.status, PermissionStatus::Pending) {

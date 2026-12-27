@@ -238,40 +238,7 @@ impl Content {
         match self {
             Self::User(text) | Self::ChildResult(text) => vec![Part::new(text.clone())],
             Self::AgentBlock(block_row) => super::agent_markdown::block_parts(&block_row.block),
-            Self::Permission(permission) => {
-                if matches!(permission.status, PermissionStatus::Pending) {
-                    return vec![Part::new(permission.title.clone())];
-                }
-                let label = super::permission_card::permission_work_line(permission);
-                let expandable = matches!(
-                    permission.status,
-                    PermissionStatus::Answered(PermissionDecision::Allow)
-                ) && permission.result.is_some();
-                let marker = if expandable {
-                    if permission.result_expanded {
-                        "▾ "
-                    } else {
-                        "▸ "
-                    }
-                } else {
-                    ""
-                };
-                let result = permission
-                    .result
-                    .as_ref()
-                    .filter(|_| permission.result_expanded);
-                std::iter::once(Part {
-                    text: format!("{marker}{}", label.text).into(),
-                    skip: marker.len(),
-                })
-                .chain(
-                    result
-                        .into_iter()
-                        .flat_map(|text| text.lines())
-                        .map(|line| Part::new(line.to_owned())),
-                )
-                .collect()
-            }
+            Self::Permission(permission) => permission.parts(),
             Self::WorkGroup(group) => group.parts(opened_work),
         }
     }
@@ -290,6 +257,69 @@ pub(super) struct Permission {
     pub(super) command_scroll: ScrollHandle,
     pub(super) command_read: Cell<bool>,
     pub(super) command_overflows: Cell<bool>,
+}
+
+impl Permission {
+    pub(super) fn command_cut(&self) -> bool {
+        super::permission_card::permission_command_is_cut(&self.title)
+    }
+
+    pub(super) fn has_expandable_body(&self) -> bool {
+        (matches!(
+            self.status,
+            PermissionStatus::Answered(PermissionDecision::Allow)
+        ) && self.result.is_some())
+            || self.command_cut()
+    }
+
+    pub(super) fn title_part(&self) -> Part {
+        let label = super::permission_card::permission_work_line(self);
+        let marker = if self.has_expandable_body() {
+            if self.result_expanded { "▾ " } else { "▸ " }
+        } else {
+            ""
+        };
+        Part {
+            text: format!("{marker}{}", label.text).into(),
+            skip: marker.len(),
+        }
+    }
+
+    pub(super) fn expanded_command_lines(&self) -> Vec<String> {
+        if !self.command_cut() {
+            return Vec::new();
+        }
+        permission_text(&self.title)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub(super) fn expanded_result_lines(&self) -> Vec<String> {
+        if !matches!(
+            self.status,
+            PermissionStatus::Answered(PermissionDecision::Allow)
+        ) {
+            return Vec::new();
+        }
+        self.result
+            .as_deref()
+            .map(|text| text.lines().map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
+
+    /// The selectable texts, in the order and form that the row shows.
+    pub(super) fn parts(&self) -> Vec<Part> {
+        if matches!(self.status, PermissionStatus::Pending) {
+            return vec![Part::new(self.title.clone())];
+        }
+        let mut parts = vec![self.title_part()];
+        if self.result_expanded {
+            parts.extend(self.expanded_command_lines().into_iter().map(Part::new));
+            parts.extend(self.expanded_result_lines().into_iter().map(Part::new));
+        }
+        parts
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -825,7 +855,7 @@ impl Timeline {
                 }
             }
             Content::Permission(permission) => {
-                if permission.result.is_some() {
+                if permission.has_expandable_body() {
                     permission.result_expanded = !permission.result_expanded;
                 }
             }

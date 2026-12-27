@@ -8,7 +8,8 @@ This file is the source of truth for look, layout and motion. Where it differs f
 |---|---|---|
 | `DESIGN.md` (this file) | tokens, measurements, behaviour, motion | 1 |
 | `reference/App.dc.html` | exact values, markup, interaction logic | 2 |
-| `screenshots/26`–`37` | decided look of #339, from a prototype (§17.6) | 2 |
+| `screenshots/26`–`29`, `33`, `34`, `36`, `37` | decided look of #339, real Client captures (§17.6) | 2 |
+| `screenshots/30`–`32`, `35` | decided look of #339, from a prototype (§17.6) | 2 |
 | `screenshots/01`–`25` | first visual target (rendered with a fallback font); this file wins where #339 changed a part | 3 |
 
 `reference/*.dc.html` are design-tool mockups, not runnable web apps. Read them as code: the markup between `<x-dc>` tags holds the styles, `{{name}}` is filled by `renderVals()` in the script at the bottom. All data in them is fake demo data: the Client shows the real Harnesses, Roles and Lineups in the same look. Do not port the HTML/JS architecture.
@@ -857,4 +858,4 @@ A finished image or Rich View appears with the "New message" rise of §5.2. Tabs
 ### 17.6 Pictures
 `26` Sidebar · `27` Session · `28` opened work lines · `29` Markdown · `30` Rich View graph · `31` Rich View numbers · `32` image · `33` Search · `34` save bar · `35` restart bar · `36` Daemons · `37` Add Daemon.
 
-They come from a throwaway prototype, so some parts around the decided part are still old: the usage notice bar, the island at the top, the narrow composer, the "Default" and "implementer" buttons, the placeholder Harness icons, and the permission card inside the timeline. This file applies there.
+`26`–`29`, `33`, `34`, `36` and `37` are captures of the real Client. `30`–`32` and `35` come from a throwaway prototype, so some parts around the decided part are still old: the usage notice bar, the island at the top, the narrow composer, the "Default" and "implementer" buttons, and the placeholder Harness icons. This file applies there. `35` stays a prototype picture: no setting needs a Daemon restart, so the Client has no restart bar (§15.4).

@@ -11,6 +11,7 @@ use zaino_protocol::{
 pub(super) async fn populate_agent_markdown(
     client: &MockDaemonClient,
 ) -> anyhow::Result<(String, String)> {
+    let now = crate::model::progress::now_epoch_ms();
     let ws = client
         .workspace_add(WorkspaceAddParams {
             path: "/work/zaino".into(),
@@ -30,6 +31,7 @@ pub(super) async fn populate_agent_markdown(
         .await?
         .session
         .id;
+    client.set_session_updated_at_ms(&full, now.saturating_sub(8 * 60 * 1000));
     let full_md = concat!(
         "## Focus after closing a tab\n\n",
         "The bug is fixed. `close_tab` now moves the focus to the next tab. See [GPUI docs](https://gpui.rs) for details:\n\n",
@@ -68,6 +70,7 @@ pub(super) async fn populate_agent_markdown(
         .await?
         .session
         .id;
+    client.set_session_updated_at_ms(&streaming, now.saturating_sub(2 * 60 * 1000));
     let stream_md = concat!(
         "## Refactoring tab focus\n\n",
         "I finished updating the selector helper. Now writing the patch:\n\n",

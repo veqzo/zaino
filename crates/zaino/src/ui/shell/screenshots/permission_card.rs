@@ -40,6 +40,7 @@ fn record(client: &MockDaemonClient, session_id: &str, seq: u64, event: SessionE
 }
 
 pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<PermissionDemoSessions> {
+    let now = crate::model::progress::now_epoch_ms();
     let workspace_id = client
         .workspace_list()
         .await?
@@ -70,14 +71,17 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<Permis
     };
 
     let open = create("Fix focus ring").await?;
+    client.set_session_updated_at_ms(&open, now.saturating_sub(3 * 60 * 1000));
     record_open_permission(client, &open);
     client.set_session_state(&open, SessionStateKind::NeedsYou);
 
     let queue = create("Refactor parser").await?;
+    client.set_session_updated_at_ms(&queue, now.saturating_sub(7 * 60 * 1000));
     record_queue_permissions(client, &queue);
     client.set_session_state(&queue, SessionStateKind::NeedsYou);
 
     let work = create("Permission outcomes").await?;
+    client.set_session_updated_at_ms(&work, now.saturating_sub(14 * 60 * 1000));
     record_work_outcomes(client, &work);
     client.set_session_state(&work, SessionStateKind::Idle);
 

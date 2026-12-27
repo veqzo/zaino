@@ -50,6 +50,7 @@ impl AgentImageRow {
 }
 
 pub(in crate::ui::shell) struct LoadedImage {
+    decoded_bytes: u64,
     pub(super) bytes: Arc<Vec<u8>>,
     pub(super) clipboard_image: Arc<Image>,
     pub(super) animated: Arc<RenderImage>,
@@ -70,11 +71,24 @@ pub(in crate::ui::shell) struct ImageLightbox {
 
 #[derive(Default)]
 pub(in crate::ui::shell) struct AgentImageCache {
+    order: std::collections::VecDeque<ImageCacheKey>,
     pub(super) entries: HashMap<ImageCacheKey, CachedImage>,
     pub(in crate::ui::shell) lightbox: Option<ImageLightbox>,
 }
 
 impl AgentImageCache {
+    pub(super) fn retain_sessions(&mut self, keep: impl Fn(&str) -> bool) {
+        self.entries.retain(|(id, _), _| keep(id));
+        self.order.retain(|(id, _)| keep(id));
+        if self
+            .lightbox
+            .as_ref()
+            .is_some_and(|open| !keep(&open.session_id))
+        {
+            self.lightbox = None;
+        }
+    }
+
     pub(in crate::ui::shell) fn get(
         &self,
         session_id: &str,
@@ -90,8 +104,26 @@ impl AgentImageCache {
         image_id: String,
         loaded: LoadedImage,
     ) {
-        self.entries
-            .insert((session_id, image_id), CachedImage::Loaded(loaded));
+        let mut total = loaded.decoded_bytes
+            + self
+                .entries
+                .values()
+                .filter_map(|entry| match entry {
+                    CachedImage::Loaded(image) => Some(image.decoded_bytes),
+                    _ => None,
+                })
+                .sum::<u64>();
+        while total > 256 * 1024 * 1024 {
+            let Some(key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(CachedImage::Loaded(old)) = self.entries.remove(&key) {
+                total -= old.decoded_bytes;
+            }
+        }
+        let key = (session_id, image_id);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, CachedImage::Loaded(loaded));
     }
 
     pub(super) fn insert_failed(&mut self, session_id: String, image_id: String, reason: String) {
@@ -151,10 +183,11 @@ fn decode_image_bytes(bytes: Vec<u8>, media_type: ImageMediaType) -> Result<Load
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
         return Err("Image exceeds the 10 MB limit.".to_owned());
     }
+    let pixels;
     let frames: Vec<ImageFrame> = if media_type == ImageMediaType::Gif {
         let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes))
             .map_err(|err| format!("Cannot decode GIF: {err}"))?;
-        let pixels = limit_decoder(&mut decoder)?;
+        pixels = limit_decoder(&mut decoder)?;
         let mut out = Vec::new();
         for (index, frame) in decoder.into_frames().enumerate() {
             if index >= 120 || (index as u64 + 1) * pixels * 4 > 160_000_000 {
@@ -186,7 +219,7 @@ fn decode_image_bytes(bytes: Vec<u8>, media_type: ImageMediaType) -> Result<Load
         let mut decoder = image::ImageReader::with_format(Cursor::new(&bytes), format)
             .into_decoder()
             .map_err(|err| format!("Cannot read image header: {err}"))?;
-        limit_decoder(&mut decoder)?;
+        pixels = limit_decoder(&mut decoder)?;
         let decoded = image::DynamicImage::from_decoder(decoder)
             .map_err(|err| format!("Cannot decode image: {err}"))?;
         let bgra = rgba_to_bgra(decoded.into_rgba8());
@@ -196,6 +229,7 @@ fn decode_image_bytes(bytes: Vec<u8>, media_type: ImageMediaType) -> Result<Load
                 .map_err(|err| format!("Invalid image frame: {err}"))?,
         ]
     };
+    let decoded_bytes = pixels * 4 * frames.len() as u64;
     let first = frames
         .first()
         .cloned()
@@ -208,6 +242,7 @@ fn decode_image_bytes(bytes: Vec<u8>, media_type: ImageMediaType) -> Result<Load
     };
     let clipboard_image = Arc::new(Image::from_bytes(to_gpui_format(media_type), bytes.clone()));
     Ok(LoadedImage {
+        decoded_bytes,
         bytes: Arc::new(bytes),
         clipboard_image,
         animated,
@@ -285,6 +320,16 @@ pub(super) fn request_image_load(
     cx.spawn(async move |this, cx| {
         let result = task.await;
         drop(this.update(cx, |shell, cx| {
+            if !matches!(
+                shell
+                    .workspace_shell
+                    .sessions
+                    .images
+                    .get(&session_id, &image_id),
+                Some(CachedImage::Loading)
+            ) {
+                return;
+            }
             match result {
                 Ok(loaded) => {
                     shell
@@ -568,6 +613,33 @@ mod tests {
                 .as_deref(),
             Some("Image exceeds 40 megapixels.")
         );
+    }
+
+    #[test]
+    fn decoded_cache_releases_old_images_for_reload() {
+        let mut bytes = Cursor::new(Vec::new());
+        RgbaImage::new(2048, 2048)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .expect("encode");
+        let loaded = decode_image_bytes(bytes.into_inner(), ImageMediaType::Png).expect("decode");
+        let mut cache = AgentImageCache::default();
+        for index in 0..17 {
+            let id = index.to_string();
+            assert!(cache.mark_loading("session", &id));
+            cache.insert_loaded(
+                "session".into(),
+                id,
+                LoadedImage {
+                    decoded_bytes: loaded.decoded_bytes,
+                    bytes: Arc::clone(&loaded.bytes),
+                    clipboard_image: Arc::clone(&loaded.clipboard_image),
+                    animated: Arc::clone(&loaded.animated),
+                    first_frame: Arc::clone(&loaded.first_frame),
+                },
+            );
+        }
+        assert!(cache.get("session", "16").is_some());
+        assert!(cache.mark_loading("session", "0"));
     }
 
     fn tiny_png() -> Vec<u8> {

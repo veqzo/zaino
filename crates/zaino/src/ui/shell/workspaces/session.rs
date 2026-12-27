@@ -206,6 +206,7 @@ impl ZainoShell {
                 match result {
                     Ok(Ok(_)) => {
                         sessions.timelines.remove(&id);
+                        sessions.images.retain_sessions(|key| key != id);
                         sessions.drafts.remove(&id);
                         sessions.retain_pending_permission_errors();
                         shell.workspace_shell.model.remove_archived_session(&id);
@@ -556,6 +557,9 @@ impl ZainoShell {
             _ => None,
         };
         let sessions = &mut self.workspace_shell.sessions;
+        sessions
+            .images
+            .retain_sessions(|id| model.session(id).is_some_and(|session| !session.archived));
         sessions.timelines.retain(|id, timeline| {
             if model.has_session_tab(id) {
                 timeline.reopen();
@@ -1055,6 +1059,18 @@ impl ZainoShell {
                     .sessions
                     .images
                     .get(id, &image_row.image_id);
+                if cached.is_none() {
+                    let shell = shell.clone();
+                    let id = id.to_owned();
+                    let image = image_row.clone();
+                    render.window.on_next_frame(move |_, cx| {
+                        drop(shell.update(cx, |shell, cx| {
+                            if shell.workspace_shell.model.session(&id).is_some() {
+                                agent_images::request_image_load(shell, id, &image, cx);
+                            }
+                        }));
+                    });
+                }
                 div().child(agent_images::render_inline_image(
                     id,
                     image_row,

@@ -4204,6 +4204,61 @@ async fn composer_shows_stored_model_and_mode_until_the_harness_list_arrives(
 }
 
 #[gpui::test]
+async fn archiving_releases_session_images(app: &mut TestAppContext) {
+    use crate::ui::shell::workspaces::session::agent_images::AgentImageRow;
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    let id = fixture.session_id.clone();
+    let media_type = zaino_protocol::ImageMediaType::Png;
+    fixture.emit(
+        1,
+        SessionEventKind::AgentImageAttached {
+            image_id: "photo".into(),
+            name: "photo.png".into(),
+            caption: None,
+            media_type,
+            width: 10,
+            height: 10,
+            byte_len: 10,
+        },
+    );
+    fixture.wait_until("image requested", |f| {
+        f.root_shell.read_with(&f.view, |shell, _| {
+            shell
+                .workspace_shell
+                .sessions
+                .images
+                .get(&id, "photo")
+                .is_some()
+        })
+    });
+    fixture.view.update(|window, cx| {
+        fixture.root_shell.update(cx, |shell, cx| {
+            shell.open_image_lightbox(
+                id.clone(),
+                AgentImageRow {
+                    image_id: "photo".into(),
+                    name: "photo.png".into(),
+                    caption: None,
+                    media_type,
+                    width: 10,
+                    height: 10,
+                },
+                window,
+                cx,
+            );
+            shell.archive_session(&id, cx);
+        })
+    });
+    fixture.wait("workspace-no-tabs");
+    fixture.root_shell.update(&mut fixture.view, |shell, _| {
+        let images = &shell.workspace_shell.sessions.images;
+        assert!(images.lightbox.is_none() && images.get(&id, "photo").is_none());
+    });
+}
+
+#[gpui::test]
 async fn archiving_closes_the_session_tab_and_preserves_history(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.client.record_session_event(SessionEventEnvelope {

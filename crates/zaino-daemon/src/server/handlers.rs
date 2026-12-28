@@ -157,6 +157,7 @@ pub(crate) async fn dispatch_request(
         Method::WorkspaceList => handle_workspace_list(state, req.params).await,
         Method::LineupList => lineup::list(state, req.params).await,
         Method::LineupActivate => lineup::activate(state, req.params).await,
+        Method::LineupUpdate => lineup::update(state, req.params).await,
         Method::UsageGet => match reject_unexpected_params(req.params) {
             Ok(()) => to_json(&state.usage.get().await),
             Err(error) => Err(error),

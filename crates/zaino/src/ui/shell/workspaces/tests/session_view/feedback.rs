@@ -10,12 +10,12 @@ async fn attention_delivery(app: &mut TestAppContext) {
         AttentionKind::{Completed, Error, NeedsYou},
         SessionAttention,
     };
-    let mut f = Fixture::new(app).await.unwrap();
+    let title = format!("<A>\n&\t$(x){}", "界".repeat(90));
+    let mut f = Fixture::with_title(app, false, &title).await.unwrap();
     let messages = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     f.root_shell.update(&mut f.view, |shell, _| {
         let captured = messages.clone();
-        shell.notices.sink =
-            Box::new(move |message: &'static str| captured.borrow_mut().push(message));
+        shell.notices.sink = Box::new(move |message: String| captured.borrow_mut().push(message));
     });
     f.open_session();
     f.view.update(|window, _| window.activate_window());
@@ -42,7 +42,11 @@ async fn attention_delivery(app: &mut TestAppContext) {
     f.advance(10);
     assert_eq!(
         *messages.borrow(),
-        ["Session completed", "Session failed", "Session needs you"]
+        [
+            "Session completed",
+            "Session failed",
+            &format!("Session needs you — <A>&$(x){}", "界".repeat(72))
+        ]
     );
 }
 

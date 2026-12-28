@@ -4,7 +4,8 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 const NEXTEST_VERSION = "0.9.154";
-const FAST_FILTER = "kind(lib) | package(=zaino-protocol) | binary(tidy)";
+const FAST_FILTER = "kind(lib) | package(=zaino-protocol)";
+const TIDY_FILTER = "not binary(tidy)";
 const DOCTEST_FENCE_RE = /^[ \t]*\/\/[\/!][ \t]*```/m;
 
 const rawArgs = process.argv.slice(2);
@@ -113,13 +114,28 @@ function resolveTargetDir() {
 const targetDir = resolveTargetDir();
 const exeExt = process.platform === "win32" ? ".exe" : "";
 
-if (suite === undefined || suite === "lint") {
+const runsLint = suite === undefined || suite === "lint";
+const runsTests = suite === undefined || suite === "tests";
+
+if (runsLint) {
   cargo("fmt", "--all", "--check");
+}
+
+if (runsTests) {
+  ensureNextest();
+  // Tidy runs before Clippy so a size or baseline failure stops the check early.
+  const tidyArgs = ["nextest", "run", "--workspace", "--locked", "--test", "tidy"];
+  if (profile) {
+    tidyArgs.push("--profile", profile);
+  }
+  cargo(...tidyArgs);
+}
+
+if (runsLint) {
   cargo("lint");
 }
 
-if (suite === undefined || suite === "tests") {
-  ensureNextest();
+if (runsTests) {
   run({}, process.execPath, ["--test", "scripts/measure.test.mjs", "scripts/clean-target.test.mjs"]);
 
   // Pre-build workspace bins once so client integration tests reuse them
@@ -141,7 +157,7 @@ if (suite === undefined || suite === "tests") {
   if (mode === "--fast") {
     nextestArgs.push("--max-fail=5", "-E", FAST_FILTER);
   } else {
-    nextestArgs.push("--no-fail-fast");
+    nextestArgs.push("--no-fail-fast", "-E", TIDY_FILTER);
   }
   run(nextestEnv, "cargo", nextestArgs);
 

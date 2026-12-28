@@ -4423,6 +4423,25 @@ async fn archived_session_retains_cached_images_on_watch(app: &mut TestAppContex
             "archived session should keep its cached images when selected"
         );
     });
+    fixture.view.update(|_, cx| {
+        fixture.root_shell.update(cx, |shell, cx| {
+            assert!(
+                shell
+                    .workspace_shell
+                    .model
+                    .close(&crate::model::workspaces::Tab::Session(id.clone()))
+            );
+            shell.watch_selected_session(cx);
+            assert!(
+                shell
+                    .workspace_shell
+                    .sessions
+                    .images
+                    .get(&id, "photo")
+                    .is_none()
+            );
+        });
+    });
 }
 
 #[gpui::test]

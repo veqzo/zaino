@@ -306,6 +306,21 @@ impl ZainoShell {
         self.packages
             .update(cx, |page, _| page.client.clone_from(&client));
         self.client = client;
+        if self.notices.activation.is_some() {
+            self.report_focus();
+        }
+    }
+
+    fn report_focus(&self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let focused = self.notices.active;
+        self.tokio_rt.spawn(async move {
+            if let Err(error) = client.report_focus(focused).await {
+                tracing::debug!(%error, "failed to report window focus");
+            }
+        });
     }
 
     fn handle_packages_event(
@@ -1426,11 +1441,13 @@ impl ZainoShell {
                 }));
         }
         // Keep shell shortcuts reachable at startup and after the focused control disappears.
-        self.notices.active = window.is_window_active();
         if self.notices.activation.is_none() {
+            self.notices.active = window.is_window_active();
+            self.report_focus();
             self.notices.activation =
                 Some(cx.observe_window_activation(window, |shell, window, _| {
                     shell.notices.active = window.is_window_active();
+                    shell.report_focus();
                 }));
         }
         if self.focus_lost.is_none() {

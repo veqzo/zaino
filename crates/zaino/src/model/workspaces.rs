@@ -404,6 +404,10 @@ impl Workspaces {
             .map_or(&[], Vec::as_slice)
     }
 
+    pub(crate) fn model_catalogs(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.snapshot.model_catalogs
+    }
+
     pub(crate) fn session(&self, id: &str) -> Option<&OwnedByDaemon<SessionDto>> {
         self.snapshot.sessions.get(&SessionKey::new(id))
     }

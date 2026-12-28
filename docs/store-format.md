@@ -80,6 +80,8 @@ model = "agy-fast-2"
 
 The Daemon writes its active Lineup ID to `active-lineup.toml` in the Daemon config directory. `lineup.activate` checks each assigned Harness's local login prerequisites before it replaces that file. A refusal keeps the prior selection. `lineup.list` reports the selected ID and the definitions in the Store. New Sessions take a snapshot of the active Lineup's Role assignment. A missing definition or Role assignment produces an error before a Harness starts.
 
+`lineup.update` replaces one Role's `harness` and optional `model` in `lineups/<id>.toml`. It edits the existing TOML document so comments and other fields stay, refuses unknown Lineups or Roles and symlinks, enforces the Store file size limit, writes atomically with default Store permissions, and emits `config.changed` for the Lineup path. An absent or empty `model` removes the field and returns to the Harness default. A refusal or failed write leaves the file unchanged.
+
 An optional top-level `fallback` names another Lineup by filename stem in
 the same Store. Empty, missing and self-referencing targets fail validation.
 Optional `thresholds` map

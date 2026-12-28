@@ -41,7 +41,7 @@ pub enum RtkAction {
 }
 use zaino_protocol::{UsageGetResult, UsageRefreshParams};
 
-use zaino_protocol::{LineupActivateParams, LineupListResult};
+use zaino_protocol::{LineupActivateParams, LineupListResult, LineupUpdateParams};
 
 #[cfg(any(test, feature = "test-support"))]
 pub use mock::MockDaemonClient;
@@ -320,6 +320,9 @@ pub trait DaemonClient: Send + Sync {
 
     /// Activates a Lineup on this Daemon.
     fn lineup_activate(&self, params: LineupActivateParams) -> ClientFuture<'_, LineupListResult>;
+
+    /// Updates one Role assignment in a Store Lineup.
+    fn lineup_update(&self, params: LineupUpdateParams) -> ClientFuture<'_, LineupListResult>;
 
     /// Review Machine commands or approve the selected IDs.
     fn approve(&self, ids: Vec<String>) -> ClientFuture<'_, zaino_protocol::ConfigApproveResult>;

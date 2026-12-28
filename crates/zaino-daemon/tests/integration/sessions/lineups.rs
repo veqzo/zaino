@@ -237,6 +237,76 @@ async fn lineup_refusal_keeps_previous_selection() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn lineup_update_saves_a_role_harness_and_model() -> anyhow::Result<()> {
+    let (daemon, mut ws, _) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = daemon.tmp.path();
+    let definition = home.join(".zaino/lineups/mixed.toml");
+    let source = "# keep this comment\nname = 'Mixed'\ndescription = 'Two Roles'\n\n[roles.planner]\nharness = 'claude'\nmodel = 'old'\n\n[roles.reviewer]\nharness = 'codex'\n";
+    std::fs::write(&definition, source)?;
+
+    let updated = send_rpc(
+        &mut ws,
+        3,
+        "lineup.update",
+        Some(json!({
+            "id": "mixed",
+            "role": "planner",
+            "harness": "agy",
+            "model": "custom-7"
+        })),
+    )
+    .await?;
+    assert!(updated["error"].is_null(), "{updated}");
+    assert_eq!(
+        updated["result"]["lineups"][0]["roles"]["planner"],
+        json!({"harness": "agy", "model": "custom-7"})
+    );
+    assert_eq!(
+        updated["result"]["lineups"][0]["roles"]["reviewer"],
+        json!({"harness": "codex", "model": null})
+    );
+    let saved = std::fs::read_to_string(&definition)?;
+    assert!(saved.contains("# keep this comment"), "{saved}");
+    assert!(saved.contains("custom-7"), "{saved}");
+    assert!(saved.contains("[roles.reviewer]"), "{saved}");
+
+    let cleared = send_rpc(
+        &mut ws,
+        4,
+        "lineup.update",
+        Some(json!({
+            "id": "mixed",
+            "role": "reviewer",
+            "harness": "claude",
+            "model": null
+        })),
+    )
+    .await?;
+    assert!(cleared["error"].is_null(), "{cleared}");
+    assert_eq!(
+        cleared["result"]["lineups"][0]["roles"]["reviewer"],
+        json!({"harness": "claude", "model": null})
+    );
+
+    let before = std::fs::read(&definition)?;
+    let refused = send_rpc(
+        &mut ws,
+        5,
+        "lineup.update",
+        Some(json!({
+            "id": "mixed",
+            "role": "ghost",
+            "harness": "claude",
+            "model": "x"
+        })),
+    )
+    .await?;
+    assert_eq!(refused["error"]["code"], DOMAIN_ERROR);
+    assert_eq!(std::fs::read(&definition)?, before);
+    Ok(())
+}
+
+#[tokio::test]
 async fn lineup_reports_a_removed_definition_and_refuses_new_sessions() -> anyhow::Result<()> {
     let (daemon, mut ws, params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
     let home = daemon.tmp.path();

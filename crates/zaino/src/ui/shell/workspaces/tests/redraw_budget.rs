@@ -516,6 +516,7 @@ async fn offline_page_removes_the_thinking_overlay(app: &mut TestAppContext) {
     fixture.shell.update(&mut fixture.view, |shell, cx| {
         *shell.connection = crate::model::ConnectionState::Offline {
             reason: "gone".into(),
+            retry_pending: false,
         };
         cx.notify();
     });
@@ -1140,6 +1141,7 @@ async fn offline_bar_stays_cached_while_the_page_redraws(app: &mut TestAppContex
         shell.set_remotes(vec![("vps".into(), peer)], cx);
         *shell.connection = crate::model::ConnectionState::Offline {
             reason: "gone".into(),
+            retry_pending: false,
         };
         cx.notify();
     });
@@ -1307,6 +1309,7 @@ async fn offline_typing_leaves_the_draft_and_composer_unchanged(app: &mut TestAp
     fixture.shell.update(&mut fixture.view, |shell, cx| {
         *shell.connection = crate::model::ConnectionState::Offline {
             reason: "gone".into(),
+            retry_pending: false,
         };
         cx.notify();
     });
@@ -1830,6 +1833,8 @@ async fn offline_page_is_idle(app: &mut TestAppContext) {
     fixture.activate();
     fixture.open_session();
     fixture.wait("session-composer");
+    // Keep the Daemon down so the automatic reconnect cannot bring the screen back.
+    fixture.client.set_offline(Some("gone".into()));
     fixture
         .client
         .emit_notification(DaemonNotification::ConnectionClosed {
@@ -2041,6 +2046,7 @@ async fn offline_bar_height_follows_the_connections(app: &mut TestAppContext) {
     fixture.shell.update(&mut fixture.view, |shell, cx| {
         *shell.connection = ConnectionState::Offline {
             reason: "gone".into(),
+            retry_pending: false,
         };
         cx.notify();
     });
@@ -2051,6 +2057,7 @@ async fn offline_bar_height_follows_the_connections(app: &mut TestAppContext) {
     peer.update(&mut fixture.view, |shell, cx| {
         *shell.connection = ConnectionState::Offline {
             reason: "gone".into(),
+            retry_pending: false,
         };
         cx.notify();
     });

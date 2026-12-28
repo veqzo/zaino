@@ -58,6 +58,8 @@ impl ZainoShell {
             self.workspace_shell.watch = None;
             self.reset_session_streams();
             self.set_client(None, cx);
+            self.reconnect_timer = None;
+            self.auto_reconnect = true;
             self.start_daemon_connection(super::Launch::Fresh, cx);
             cx.notify();
         }
@@ -154,6 +156,9 @@ impl ZainoShell {
         });
         removed.update(cx, |peer, cx| {
             peer.quitting = true;
+            peer.auto_reconnect = false;
+            peer.reconnect_timer = None;
+            peer.notification_listener = None;
             peer.connecting = None;
             peer.workspace_shell.watch = None;
             peer.reset_session_streams();
@@ -317,7 +322,7 @@ impl Connections {
         let source = self.sources[index].as_ref()?;
         match &**source.read(cx) {
             ConnectionState::Connected { .. } => None,
-            ConnectionState::Offline { reason } => Some(reason.clone()),
+            ConnectionState::Offline { reason, .. } => Some(reason.clone()),
             _ => Some("Connecting…".into()),
         }
     }
@@ -480,9 +485,10 @@ impl Render for Connections {
             let status = match state {
                 ConnectionState::Connected { .. } => "Connected".to_owned(),
                 ConnectionState::Offline { .. } if selected => "Offline".to_owned(),
-                ConnectionState::Offline { reason } => format!("Offline · {reason}"),
+                ConnectionState::Offline { reason, .. } => format!("Offline · {reason}"),
                 _ => "Connecting…".to_owned(),
             };
+            let retry_pending = state.retry_pending();
             let color = if state.is_connected() {
                 colors::SUCCESS
             } else {
@@ -514,6 +520,17 @@ impl Render for Connections {
                             .on_click(cx.listener(move |this, _, _, cx| this.select(index, cx)))
                             .child(format!("{label} · {status}")),
                     )
+                    .when(retry_pending, |row| {
+                        row.child(
+                            div()
+                                .debug_selector(move || format!("daemon-retry-pending-{index}"))
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .text_size(unit(11.0))
+                                .text_color(colors::TEXT_3.to_hsla())
+                                .child(super::offline::RETRY_PENDING_LABEL),
+                        )
+                    })
                     .when(state.is_offline() && !selected, |row| {
                         row.child(
                             button(
@@ -657,6 +674,7 @@ mod tests {
         peer.update(&mut view, |shell, cx| {
             *shell.connection = ConnectionState::Offline {
                 reason: "Lost connection".into(),
+                retry_pending: false,
             };
             shell.set_client(None, cx);
             cx.notify();

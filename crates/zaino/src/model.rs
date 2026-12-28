@@ -11,7 +11,7 @@ pub mod routing;
 pub(crate) mod settings;
 pub(crate) mod sync;
 
-pub use connection::ConnectionState;
+pub use connection::{ConnectionState, ReconnectBackoff};
 pub(crate) use effective::RoleChoice;
 pub use packages::{
     AddDialogPhase, AddPackageDialog, AddSkillChoice, ConflictState, DiscoverRequest, PackageBusy,

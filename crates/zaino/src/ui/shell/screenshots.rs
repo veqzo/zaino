@@ -779,6 +779,7 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.toast_view.update(cx, super::toast::ToastView::clear);
         *s.connection = crate::model::ConnectionState::Offline {
             reason: "connection closed".into(),
+            retry_pending: false,
         };
     })?;
     daemons::capture(&mut shot, &runtime, &sync_client)?;

@@ -12,6 +12,7 @@ mod jsonrpc;
 mod lineup;
 mod method_rules;
 mod methods;
+pub mod noise;
 mod packages;
 mod progress;
 pub mod rich_view;

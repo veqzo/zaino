@@ -8096,3 +8096,56 @@ async fn composer_busy_permission_enter(app: &mut TestAppContext) {
     f.view.simulate_keystrokes("enter");
     assert!(toast_ends_with(&f, "Answer the permission request first."));
 }
+
+#[gpui::test]
+async fn composer_follow_up_modes(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("run");
+    f.view.simulate_keystrokes("enter");
+    f.wait("session-cancel");
+    for (selector, text) in [("session-queue", "later"), ("session-interrupt", "now")] {
+        f.click("session-composer");
+        f.view.simulate_input(text);
+        f.wait(selector);
+        f.click(selector);
+        f.wait("queued-prompt");
+        f.wait_until("follow-up accepted", |f| {
+            f.root_shell.read_with(&f.view, |shell, _| {
+                shell.workspace_shell.sessions.draft_text(&f.session_id) == Some("")
+            })
+        });
+    }
+    let calls = f.client.session_prompt_calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(serde_json::to_value(&calls[1]).unwrap()["mode"], "queue");
+    assert_eq!(
+        serde_json::to_value(&calls[2]).unwrap()["mode"],
+        "interrupt"
+    );
+}
+
+#[gpui::test]
+async fn queued_failure_moves_from_composer_to_timeline(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("run");
+    f.view.simulate_keystrokes("enter");
+    f.wait("session-cancel");
+    f.click("session-composer");
+    f.view.simulate_input("retry this");
+    f.click("session-queue");
+    f.wait("queued-prompt");
+    let prompt = f.client.session_prompt_calls().pop().unwrap();
+    f.emit(
+        2,
+        SessionEventKind::QueuedPromptFailed {
+            text: prompt.text,
+            prompt_id: prompt.prompt_id,
+        },
+    );
+    f.wait("session-queued-failure-2");
+    assert!(f.view.drawn_bounds("queued-prompt").is_none());
+}

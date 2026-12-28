@@ -224,6 +224,7 @@ impl ZainoShell {
                 .map_err(|e| e.to_string())?;
             client
                 .session_prompt(SessionPromptParams {
+                    mode: zaino_protocol::PromptMode::Immediate,
                     session_id: created.session.id,
                     text: text.clone(),
                     paths: Vec::new(),

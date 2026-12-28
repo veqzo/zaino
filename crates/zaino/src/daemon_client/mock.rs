@@ -1997,6 +1997,18 @@ impl DaemonClient for MockDaemonClient {
                     message: format!("session `{}` not found", params.session_id),
                     data: None,
                 })?;
+            if params.mode != zaino_protocol::PromptMode::Immediate
+                && matches!(
+                    session.state,
+                    SessionStateKind::Running
+                        | SessionStateKind::WaitingForReply
+                        | SessionStateKind::NeedsYou
+                )
+            {
+                return Ok(SessionPromptResult {
+                    session: session.clone(),
+                });
+            }
             session.state = SessionStateKind::WaitingForReply;
             session.latest_seq += 1;
             let event = zaino_protocol::SessionEventEnvelope {

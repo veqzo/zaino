@@ -382,7 +382,10 @@ impl ZainoShell {
             };
             agent_images::request_image_load(self, id.clone(), &row, cx);
         }
-        if let Some(SessionEventKind::PromptSubmitted { text, prompt_id }) = envelope.wire()
+        if let Some(
+            SessionEventKind::PromptSubmitted { text, prompt_id }
+            | SessionEventKind::QueuedPromptFailed { text, prompt_id },
+        ) = envelope.wire()
             && let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(&id)
         {
             draft.clear_if_confirmed(text, prompt_id.as_ref());
@@ -1036,6 +1039,17 @@ impl ZainoShell {
                     .is_some_and(|timeline| timeline.expanded_user.contains(&seq));
                 Self::render_user_message(id, row.id, seq, text, expanded, shell, &render)
             }
+            Content::QueuedFailure(text) => div().child(
+                marked("queued-failure", seq)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_color(colors::TEXT_MUTED.to_hsla())
+                            .child("Queued message could not be sent"),
+                    )
+                    .child(render.text(0, Part::new(text.clone()))),
+            ),
             Content::ChildResult(text) => div().child(
                 marked("child-result", seq)
                     .line_height(gpui::relative(1.6))

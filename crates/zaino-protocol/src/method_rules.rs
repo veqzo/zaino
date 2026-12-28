@@ -158,6 +158,7 @@ impl Method {
             | Self::SessionProgressPin
             | Self::SessionProgressUnpin
             | Self::LineupActivate
+            | Self::LineupUpdate
             | Self::RtkWire
             | Self::RequestCancel => MethodRule::quick(self.as_str(), RepeatRule::Idempotent),
             Self::DaemonStatus

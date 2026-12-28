@@ -52,8 +52,8 @@ pub use jsonrpc::{
     receiver_limits,
 };
 pub use lineup::{
-    LineupActivateParams, LineupAssignmentDto, LineupDto, LineupListResult, METHOD_LINEUP_ACTIVATE,
-    METHOD_LINEUP_LIST, NOTIFY_LINEUP_CHANGED,
+    LineupActivateParams, LineupAssignmentDto, LineupDto, LineupListResult, LineupUpdateParams,
+    METHOD_LINEUP_ACTIVATE, METHOD_LINEUP_LIST, METHOD_LINEUP_UPDATE, NOTIFY_LINEUP_CHANGED,
 };
 pub use method_rules::{
     HARNESS_CLIENT_HEADROOM, MethodRule, QUICK_CLIENT_TIMEOUT, RTK_INSTALL_TIMEOUT, RepeatRule,

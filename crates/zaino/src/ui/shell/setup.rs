@@ -1,5 +1,25 @@
 use super::*;
+use crate::model::keymap::{Action, Keymap};
+use crate::ui::shell::quit::Quit;
+use crate::ui::shell::window_actions::{Minimize, ToggleFullScreen};
 use crate::ui::text_input::{Redo, Undo};
+use crate::ui::title_bar::TitleBarOs;
+use gpui::{App, KeyBinding};
+
+fn bind_action<A: gpui::Action + Clone + 'static>(
+    keymap: &Keymap,
+    action: Action,
+    gpui_action: &A,
+    cx: &mut App,
+) {
+    for source in keymap.sources(action) {
+        if let Ok(binding) =
+            KeyBinding::load(source, Box::new(gpui_action.clone()), None, false, None, cx)
+        {
+            cx.bind_keys([binding]);
+        }
+    }
+}
 
 struct ShellViews {
     reduce_motion: bool,
@@ -44,20 +64,11 @@ impl ZainoShell {
         settings_page: gpui::Entity<SettingsPage>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (undo, redo) = if cfg!(target_os = "macos") {
-            ("cmd-z", "cmd-shift-z")
-        } else {
-            ("ctrl-z", "ctrl-shift-z")
-        };
-        cx.bind_keys([
-            gpui::KeyBinding::new("tab", FocusNext, None),
-            gpui::KeyBinding::new("shift-tab", FocusPrev, None),
-            gpui::KeyBinding::new(undo, Undo, None),
-            gpui::KeyBinding::new(redo, Redo, None),
-        ]);
-        if !cfg!(target_os = "macos") {
-            cx.bind_keys([gpui::KeyBinding::new("ctrl-y", Redo, None)]);
-        }
+        let keymap = Keymap::resolve(
+            settings_page.read(cx).shortcuts(),
+            cx.platform_info().os,
+            TitleBarOs::current(cx) == TitleBarOs::Macos,
+        );
         settings_page.update(cx, |page, _| page.set_shell_hosts_dialogs(true));
         let views = Self::create_views(&tokio_rt, &fonts, &settings_page, cx);
         let reduce_motion = views.reduce_motion;
@@ -149,9 +160,64 @@ impl ZainoShell {
             wave_bounds: views.wave_bounds,
             animation_generation: views.animation_generation,
             messages_generation: views.messages_generation,
+            keymap,
+            menus_installed: false,
         };
-        Self::subscribe_views(&mut shell, &views.usage_table, cx);
+        Self::install_key_bindings(&shell.keymap, cx);
+        let palette_keymap = shell.keymap.clone();
         shell
+            .palette_view
+            .update(cx, |palette, cx| palette.set_keymap(palette_keymap, cx));
+        Self::subscribe_views(&mut shell, &views.usage_table, cx);
+        shell.report_keymap_issues(cx);
+        shell
+    }
+
+    pub(crate) fn install_key_bindings(keymap: &Keymap, cx: &mut App) {
+        cx.clear_key_bindings();
+        cx.bind_keys([
+            KeyBinding::new("tab", FocusNext, None),
+            KeyBinding::new("shift-tab", FocusPrev, None),
+        ]);
+        bind_action(keymap, Action::Undo, &Undo, cx);
+        bind_action(keymap, Action::Redo, &Redo, cx);
+        bind_action(keymap, Action::Quit, &Quit, cx);
+        bind_action(keymap, Action::Minimize, &Minimize, cx);
+        bind_action(keymap, Action::ToggleFullScreen, &ToggleFullScreen, cx);
+    }
+
+    pub(super) fn report_keymap_issues(&self, cx: &mut Context<Self>) {
+        let issues = self.keymap.issues();
+        if issues.is_empty() {
+            return;
+        }
+        let message = format!("Shortcuts: {}", issues.join("; "));
+        tracing::warn!(%message, "ignored shortcut overrides");
+        self.toast_view
+            .update(cx, |toast, cx| toast.show(&message, true, cx));
+    }
+
+    pub(super) fn refresh_keymap(&mut self, cx: &mut Context<Self>) {
+        let overrides = self.settings_page.read(cx).shortcuts().clone();
+        let keymap = Keymap::resolve(
+            &overrides,
+            cx.platform_info().os,
+            TitleBarOs::current(cx) == TitleBarOs::Macos,
+        );
+        if keymap == self.keymap {
+            return;
+        }
+        self.keymap = keymap;
+        Self::install_key_bindings(&self.keymap, cx);
+        if self.menus_installed {
+            Self::install_menus(cx);
+        }
+        let palette_keymap = self.keymap.clone();
+        self.palette_view
+            .update(cx, |palette, cx| palette.set_keymap(palette_keymap, cx));
+        self.publish_sidebar_model(cx);
+        self.report_keymap_issues(cx);
+        cx.notify();
     }
 
     fn create_views(
@@ -391,6 +457,7 @@ impl ZainoShell {
                     shell.show_toast(text.clone(), *is_error, cx);
                 }
                 SettingsEvent::ClientSettingsChanged => {
+                    shell.refresh_keymap(cx);
                     if !shell.show_github_tickets(cx) {
                         shell.pin_view.update(cx, ticket_pin::PinView::close);
                         shell

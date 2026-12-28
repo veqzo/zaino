@@ -1,0 +1,17 @@
+name: zaino-relay
+services:
+  relay:
+    build:
+      context: .
+      dockerfile: crates/zaino-relay/Dockerfile
+    environment:
+      ZAINO_RELAY_BIND: ${ZAINO_RELAY_BIND:-0.0.0.0:8080}
+      ZAINO_RELAY_TOKEN: ${ZAINO_RELAY_TOKEN:-}
+    networks: [relay]
+    restart: unless-stopped
+    mem_limit: 512m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+networks:
+  relay: {}

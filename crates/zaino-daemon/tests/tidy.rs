@@ -20,8 +20,9 @@ const MESSAGE_TEXT_SITES: [(&str, &str); 2] = [
     ("zaino-daemon/src/server/connection.rs", "into_message"),
     ("zaino/src/daemon_client/ws.rs", "into_message"),
 ];
-const DEPENDENCY_DIRECTIONS: [(&str, &[&str]); 5] = [
+const DEPENDENCY_DIRECTIONS: [(&str, &[&str]); 6] = [
     ("zaino-protocol", &[]),
+    ("zaino-relay", &["zaino-protocol"]),
     ("zaino-config", &[]),
     ("zaino-harness", &["zaino-config", "zaino-protocol"]),
     ("zaino", &["zaino-protocol", "zaino-config"]),
@@ -187,7 +188,7 @@ fn external_dependency_allowed(name: &str, kind: &str, package: &str) -> bool {
     match package {
         "gpui" | "gpui_platform" | "gpui_renderer_wgpu" => name == "zaino",
         "tokio" | "tokio-util" | "tokio-tungstenite" if kind == "dependencies" => {
-            matches!(name, "zaino" | "zaino-daemon")
+            matches!(name, "zaino" | "zaino-daemon" | "zaino-relay")
         }
         _ => true,
     }
@@ -1423,12 +1424,13 @@ fn views_shell_guard_catches_paths_imports_reexports_and_stale_allowlist() -> an
     Ok(())
 }
 
-const SIZE_CEILINGS: [(&str, usize); 5] = [
+const SIZE_CEILINGS: [(&str, usize); 6] = [
     ("zaino-config", 800),
     ("zaino-harness", 800),
     ("zaino-daemon", 800),
     ("zaino", 800),
     ("zaino-protocol", 1000),
+    ("zaino-relay", 800),
 ];
 const SIZE_SPLIT_GUIDANCE: &str = "extract a cohesive submodule with a narrow pub(crate) API; do not create *_helpers.rs, *_part2.rs, or thin pass-through wrappers; prefer flat module files foo/bar.rs";
 
@@ -1979,6 +1981,7 @@ const LINE_CAPS: &[(&str, usize)] = &[
     ("zaino-config", 0),
     ("zaino-harness", 1),
     ("zaino-protocol", 0),
+    ("zaino-relay", 0),
 ];
 const SPLIT_ADVICE: &str = "extract a focused function or a GPUI RenderOnce component";
 

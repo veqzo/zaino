@@ -117,6 +117,7 @@ async fn killing_daemon_stops_session_background_grandchild() -> anyhow::Result<
     launched
         .client
         .session_prompt(SessionPromptParams {
+            attachments: Vec::new(),
             mode: zaino_protocol::PromptMode::Immediate,
             session_id: session.id,
             text: "start background child".to_owned(),

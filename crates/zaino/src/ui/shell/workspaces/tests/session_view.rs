@@ -8240,9 +8240,10 @@ async fn composer_upload_queued_file(app: &mut TestAppContext) {
     f.click("session-queue");
     f.wait("queued-prompt");
     let calls = f.client.session_prompt_calls();
+    assert_eq!(calls[1].text, "review");
     assert_eq!(
-        calls[1].text,
-        "review\n\nAttachment (notes.md): /mock/attachment"
+        serde_json::to_value(&calls[1]).unwrap()["attachments"],
+        serde_json::json!([{"name":"notes.md","path":"/mock/attachment"}])
     );
     assert_eq!(serde_json::to_value(&calls[1]).unwrap()["mode"], "queue");
 }
@@ -8490,6 +8491,24 @@ async fn steer_hidden_with_image_attachment_and_shown_with_text_attachment(
         .simulate_path_prompt_response(move |_| Some(vec![txt_path]));
     f.wait("session-attached");
     f.wait("session-steer");
+    let hold = f.client.hold_session_prompt();
+    f.click("session-steer");
+    hold.send(Err(crate::daemon_client::DaemonClientError::Rpc {
+        code: -32000,
+        message: "Invalid attachment".to_owned(),
+        data: None,
+    }))
+    .unwrap();
+    f.wait_until("attachment refusal", |f| {
+        toast_ends_with(f, "Invalid attachment")
+    });
+    f.wait("session-attached");
+    f.root_shell.read_with(&f.view, |shell, _| {
+        assert_eq!(
+            shell.workspace_shell.sessions.draft_text(&f.session_id),
+            Some("adjust")
+        );
+    });
 }
 
 #[gpui::test]
@@ -8527,10 +8546,12 @@ async fn event_before_response_with_attachment_clears_draft_without_queued_row(
         f.client.session_prompt_calls().len() == 2
     });
     let prompt = f.client.session_prompt_calls().pop().unwrap();
+    assert_eq!(prompt.text, "review");
+    assert_eq!(prompt.attachments[0].name, "notes.md");
     f.emit(
         2,
         SessionEventKind::PromptSubmitted {
-            text: prompt.text.clone(),
+            text: "review\n\nAttached file: notes.md".to_owned(),
             prompt_id: prompt.prompt_id.clone(),
         },
     );
@@ -8585,6 +8606,8 @@ async fn delivery_unknown_with_attachment_clears_on_late_prompt_submitted(
         !f.client.session_prompt_calls().is_empty()
     });
     let prompt = f.client.session_prompt_calls().pop().unwrap();
+    assert_eq!(prompt.text, "review");
+    assert_eq!(prompt.attachments[0].name, "notes.md");
     hold.send(Err(crate::daemon_client::DaemonClientError::Timeout {
         operation: "session.prompt".to_owned(),
     }))
@@ -8602,7 +8625,7 @@ async fn delivery_unknown_with_attachment_clears_on_late_prompt_submitted(
     f.emit(
         1,
         SessionEventKind::PromptSubmitted {
-            text: prompt.text,
+            text: "review\n\nAttached file: notes.md".to_owned(),
             prompt_id: None,
         },
     );

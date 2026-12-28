@@ -5,56 +5,72 @@ use std::io::Write as _;
 use tokio::sync::Mutex;
 use zaino_protocol::{
     JsonRpcError,
-    upload::{Chunk, Receipt},
+    upload::{Chunk, PromptAttachment, Receipt},
 };
 
 pub(super) struct Attachments {
     pub(super) root: tempfile::TempDir,
-    images: std::collections::HashMap<String, UploadedImage>,
+    files: std::collections::HashMap<String, UploadedFile>,
 }
 
 #[derive(Clone)]
-struct UploadedImage {
-    path: String,
+struct UploadedFile {
+    name: String,
     mime: &'static str,
     digest: [u8; 32],
 }
 
+pub(super) struct VerifiedAttachment {
+    pub(super) path: String,
+    pub(super) image: Option<Value>,
+}
+
 impl super::SessionEntry {
-    async fn uploaded_image(&self, text: &str) -> Option<UploadedImage> {
-        let (_, marker) = text.rsplit_once("\n\nAttachment (")?;
-        // Never open a path from prompt text. Only this Session's receipts can supply bytes.
-        self.attachments
+    pub(super) async fn verify_attachment(
+        &self,
+        attachments: &[PromptAttachment],
+        include_image: bool,
+    ) -> Result<Option<VerifiedAttachment>, super::SessionError> {
+        use super::SessionError::InvalidAttachment;
+        let attachment = match attachments {
+            [] => return Ok(None),
+            [file] => file,
+            _ => return Err(InvalidAttachment),
+        };
+        let file = self
+            .attachments
             .lock()
             .await
             .as_ref()
-            .and_then(|dir| dir.images.get(marker))
+            .and_then(|dir| dir.files.get(&attachment.path))
+            .filter(|file| file.name == attachment.name)
             .cloned()
-    }
-
-    pub(super) async fn has_uploaded_image(&self, text: &str) -> bool {
-        self.uploaded_image(text).await.is_some()
-    }
-
-    pub(super) async fn prompt_image(
-        &self,
-        text: &str,
-    ) -> Result<Option<Value>, super::SessionError> {
-        let Some(image) = self.uploaded_image(text).await else {
-            return Ok(None);
+            .ok_or(InvalidAttachment)?;
+        let path = attachment.path.clone();
+        let image = file.mime.starts_with("image/");
+        let unavailable = if image {
+            super::SessionError::ImageUnavailable
+        } else {
+            InvalidAttachment
         };
-        tokio::task::spawn_blocking(move || {
-            let path = std::path::Path::new(&image.path);
-            for item in [path.parent()?, path] {
+        let verified = tokio::task::spawn_blocking(move || {
+            let file_path = std::path::Path::new(&path);
+            for item in [file_path.parent()?, file_path] {
                 let meta = item.symlink_metadata().ok()?;
-                if crate::import::is_store_link(&meta) { return None; }
+                if crate::import::is_store_link(&meta) {
+                    return None;
+                }
             }
-            let bytes = super::images::read_bounded_regular_file(path).ok()?;
-            if <[u8;32]>::from(Sha256::digest(&bytes)) != image.digest {
+            let bytes = super::images::read_bounded_regular_file(file_path).ok()?;
+            if <[u8;32]>::from(Sha256::digest(&bytes)) != file.digest {
                 return None;
             }
-            Some(serde_json::json!({"type":"image","mimeType":image.mime,"data":STANDARD.encode(bytes)}))
-        }).await.ok().flatten().map(Some).ok_or(super::SessionError::ImageUnavailable)
+            let image = (image && include_image).then(|| {
+                serde_json::json!({"type":"image","mimeType":file.mime,"data":STANDARD.encode(bytes)})
+            });
+            Some(VerifiedAttachment {path,image})
+        }).await.ok().flatten();
+        verified.map(Some).ok_or(unavailable)
     }
 }
 
@@ -171,7 +187,7 @@ impl super::SessionManager {
                 }
                 *dir = Some(Attachments {
                     root: builder.tempdir().map_err(io_error)?,
-                    images: std::collections::HashMap::new(),
+                    files: std::collections::HashMap::new(),
                 });
             }
             let attachments = dir.as_mut().ok_or_else(invalid)?;
@@ -183,26 +199,21 @@ impl super::SessionManager {
                 }
                 let mut file = tempfile::NamedTempFile::new_in(root)?;
                 file.write_all(&transfer.bytes)?;
-                Ok::<_, std::io::Error>((
-                    file,
-                    image.map(|_| Sha256::digest(&transfer.bytes).into()),
-                ))
+                Ok::<_, std::io::Error>((file, Sha256::digest(&transfer.bytes).into()))
             })
             .await
             .map_err(|_| invalid())?
             .map_err(io_error)?;
             let path = file.path().to_str().ok_or_else(invalid)?.to_owned();
             file.keep().map_err(|e| io_error(e.error))?;
-            if let Some(digest) = digest {
-                attachments.images.insert(
-                    format!("{}): {path}", chunk.name),
-                    UploadedImage {
-                        path: path.clone(),
-                        mime,
-                        digest,
-                    },
-                );
-            }
+            attachments.files.insert(
+                path.clone(),
+                UploadedFile {
+                    name: chunk.name,
+                    mime,
+                    digest,
+                },
+            );
             Some(path)
         } else {
             uploads.push(transfer);

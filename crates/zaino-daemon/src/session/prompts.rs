@@ -11,9 +11,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 #[cfg(any(test, feature = "test-support"))]
 use std::time::Duration;
-use zaino_protocol::{SessionDto, SessionEventKind, SessionStateKind};
+use zaino_protocol::upload::{PromptAttachment, timeline_text};
+use zaino_protocol::{SessionDto, SessionEventKind, SessionPromptParams, SessionStateKind};
 
 pub(super) struct QueuedPrompt {
+    attachments: Vec<PromptAttachment>,
     text: String,
     paths: Vec<PromptResource>,
     prompt_id: Option<zaino_protocol::PromptId>,
@@ -21,6 +23,7 @@ pub(super) struct QueuedPrompt {
 
 pub(super) enum PromptSource {
     Client {
+        attachments: Vec<PromptAttachment>,
         paths: Vec<PromptResource>,
         prompt_id: Option<zaino_protocol::PromptId>,
         queued: Option<Arc<QueuedPrompt>>,
@@ -42,14 +45,10 @@ impl PromptSource {
         }
     }
 
-    async fn image(
-        &self,
-        entry: &SessionEntry,
-        text: &str,
-    ) -> Result<Option<serde_json::Value>, SessionError> {
+    fn attachments(&self) -> &[PromptAttachment] {
         match self {
-            Self::Client { .. } => entry.prompt_image(text).await,
-            Self::Child { .. } | Self::Parent => Ok(None),
+            Self::Client { attachments, .. } => attachments,
+            Self::Child { .. } | Self::Parent => &[],
         }
     }
 }
@@ -95,12 +94,13 @@ fn prompt_submitted_event(
         },
         PromptSource::Client {
             paths: selected,
+            attachments,
             prompt_id,
             ..
         } => {
             *paths = selected;
             SessionEventKind::PromptSubmitted {
-                text: text.to_owned(),
+                text: timeline_text(text, &attachments),
                 prompt_id,
             }
         }
@@ -254,13 +254,16 @@ fn check_queue(
     Ok(())
 }
 impl SessionManager {
-    async fn steer(
-        &self,
-        session_id: &str,
-        text: String,
-        paths: &[PromptResource],
-        prompt_id: Option<zaino_protocol::PromptId>,
-    ) -> Result<SessionDto, SessionError> {
+    async fn steer(&self, prompt: SessionPromptParams) -> Result<SessionDto, SessionError> {
+        let SessionPromptParams {
+            session_id,
+            text,
+            paths,
+            attachments,
+            prompt_id,
+            mode: _,
+        } = prompt;
+        let session_id = session_id.as_str();
         let entry = self.lookup(session_id).await?;
         let _lifecycle = entry.lifecycle.lock().await;
         let (acp, agent_id) = {
@@ -294,19 +297,27 @@ impl SessionManager {
                     id: session_id.to_owned(),
                 })?
         };
-        if entry.has_uploaded_image(&text).await {
+        let attachment = entry.verify_attachment(&attachments, false).await?;
+        if attachments
+            .iter()
+            .any(|a| zaino_protocol::upload::image_type(&a.name).is_some())
+        {
             return Err(SessionError::Acp(AcpError::InvalidResponse {
                 method: "_session/steering",
                 detail: "Steer does not support image attachments. Use Queue or Interrupt instead."
                     .into(),
             }));
         }
-        acp.steer(&agent_id, &text).await?;
+        acp.steer(&agent_id, &text, attachment.map(|file| file.path))
+            .await?;
         let mut record = entry.record.lock().await;
         record_and_emit(
             &mut record,
             &self.notifications,
-            SessionEventKind::PromptSubmitted { text, prompt_id },
+            SessionEventKind::PromptSubmitted {
+                text: timeline_text(&text, &attachments),
+                prompt_id,
+            },
         );
         Ok(record.dto.clone())
     }
@@ -314,17 +325,24 @@ impl SessionManager {
     /// Submits a prompt to the Session, resuming via ACP `session/load` if needed.
     pub(crate) async fn prompt(
         self: &Arc<Self>,
-        session_id: &str,
-        text: String,
+        prompt: SessionPromptParams,
         paths: Vec<PromptResource>,
-        prompt_id: Option<zaino_protocol::PromptId>,
-        mode: zaino_protocol::PromptMode,
     ) -> Result<SessionDto, SessionError> {
-        if mode == zaino_protocol::PromptMode::Steer {
-            return self.steer(session_id, text, &paths, prompt_id).await;
+        if prompt.mode == zaino_protocol::PromptMode::Steer {
+            return self.steer(prompt).await;
         }
+        let SessionPromptParams {
+            session_id,
+            text,
+            attachments,
+            prompt_id,
+            mode,
+            paths: _,
+        } = prompt;
+        let session_id = session_id.as_str();
         if mode != zaino_protocol::PromptMode::Immediate {
             let entry = self.lookup(session_id).await?;
+            entry.verify_attachment(&attachments, false).await?;
             let mut record = self.loaded(&entry).await?;
             if record.active_turn.is_some() || !record.queue.is_empty() {
                 if let Some(id) = &prompt_id
@@ -343,6 +361,7 @@ impl SessionManager {
                     });
                 }
                 let item = Arc::new(QueuedPrompt {
+                    attachments,
                     text,
                     paths,
                     prompt_id,
@@ -360,6 +379,7 @@ impl SessionManager {
             session_id,
             text,
             PromptSource::Client {
+                attachments,
                 paths,
                 prompt_id,
                 queued: None,
@@ -397,7 +417,7 @@ impl SessionManager {
         };
         self.require_folder(&workspace_id).await?;
         let forward = matches!(source, PromptSource::Parent);
-        let image = source.image(&entry, &text).await?;
+        let attachment = entry.verify_attachment(source.attachments(), true).await?;
         let mut paths = Vec::new();
         let mut retried = false;
         let (dto_snapshot, turn_id, acp, agent_session_id) = loop {
@@ -477,8 +497,9 @@ impl SessionManager {
         let manager = Arc::downgrade(self);
         let usage = self.usage.clone();
         tokio::spawn(async move {
-            let image = image.filter(|_| acp.prompt_images.load(Ordering::Relaxed));
-            let result = acp.prompt(&agent_session_id, &text, &paths, image).await;
+            let result = acp
+                .prompt(&agent_session_id, &text, &paths, attachment)
+                .await;
             PromptCompletion { turn_id, forward }
                 .publish(result, &entry_bg, &notifications, &usage, &result_ready)
                 .await;
@@ -496,7 +517,7 @@ impl SessionManager {
                 record,
                 &self.notifications,
                 SessionEventKind::QueuedPromptFailed {
-                    text: item.text.clone(),
+                    text: timeline_text(&item.text, &item.attachments),
                     prompt_id: item.prompt_id.clone(),
                 },
             );
@@ -522,6 +543,7 @@ impl SessionManager {
                 (record.dto.id.clone(), item.clone())
             };
             let source = PromptSource::Client {
+                attachments: item.attachments.clone(),
                 paths: item.paths.clone(),
                 prompt_id: item.prompt_id.clone(),
                 queued: Some(item.clone()),

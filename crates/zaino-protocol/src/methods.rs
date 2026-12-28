@@ -1530,7 +1530,10 @@ mod tests {
             serde_json::from_str(r#"{"session_id":"sess-1","text":"hi"}"#).expect("old params");
         assert_eq!(old_params.prompt_id, None);
         let encoded = serde_json::to_value(&old_params).expect("serialize");
-        assert!(encoded.get("prompt_id").is_none());
+        assert_eq!(
+            encoded,
+            serde_json::json!({"session_id":"sess-1","text":"hi"})
+        );
 
         let old_event: SessionEventKind =
             serde_json::from_str(r#"{"kind":"prompt_submitted","text":"hi"}"#).expect("old event");

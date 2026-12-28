@@ -336,20 +336,6 @@ impl ZainoShell {
             )
     }
 
-    fn attachment_button(
-        session: &SessionDto,
-        draft: &Draft,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        let target = session.id.clone();
-        let (selector, label) = draft.attachment.button_label();
-        shared_button(selector, Button::Quiet, true, window, cx)
-            .debug_selector(move || selector.into())
-            .child(label)
-            .on_click(cx.listener(move |shell, _, _, cx| shell.pick_attachment(&target, cx)))
-    }
-
     fn follow_up_choices(session: &SessionDto, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut row = div().flex().justify_end().gap(unit(6.0));
         for (selector, label, mode) in [
@@ -644,7 +630,9 @@ impl ZainoShell {
             mode,
             session_id: id.clone(),
             text: match &draft.attachment {
-                Attachment::Ready(name, path) => format!("{sent}\n\nAttachment ({name}): {path}"),
+                Attachment::Ready(name, path, _) => {
+                    format!("{sent}\n\nAttachment ({name}): {path}")
+                }
                 Attachment::Empty | Attachment::Uploading => sent.clone(),
             },
             paths: draft.paths.clone(),

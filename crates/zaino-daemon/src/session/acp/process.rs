@@ -518,6 +518,7 @@ impl AcpClient {
             Self {
                 steering: std::sync::OnceLock::new(),
                 next_id: AtomicI64::new(1),
+                prompt_images: std::sync::atomic::AtomicBool::new(false),
                 input_limit,
                 outbound: out_tx,
                 pending,

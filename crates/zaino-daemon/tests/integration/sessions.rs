@@ -4782,6 +4782,112 @@ async fn harness_death_reports_queued_prompts() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn upload_image() -> anyhow::Result<()> {
+    for scenario in ["images", "text_only"] {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("prompt");
+        let (harness, mut ws, session) = start_fake_with_args(
+            scenario,
+            vec!["--record-prompt".into(), output.display().to_string()],
+        )
+        .await?;
+        let image = json!({"session_id":session["id"],"name":"screen.png","mime":"image/png","offset":0,"total":68,"data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="});
+        let reply = send_rpc(&mut ws, 10, "session.upload", Some(image)).await?;
+        let path = reply["result"]["path"].as_str().expect("uploaded image");
+        let text = format!("review\n\nAttachment (screen.png): {path}");
+        let reply = send_rpc(
+            &mut ws,
+            11,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id":session["id"],"text":text})),
+        )
+        .await?;
+        assert!(reply["error"].is_null(), "{reply}");
+        wait_for_event(&mut ws, |ev| ev["event"]["kind"] == "agent_message_chunk").await?;
+        let params: Value = serde_json::from_slice(&std::fs::read(output)?)?;
+        if scenario == "images" {
+            assert_eq!(
+                params["prompt"][1],
+                json!({"type":"image","mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="})
+            );
+        } else {
+            assert_eq!(params["prompt"], json!([{"type":"text","text":text}]));
+            assert_eq!(std::fs::read(path)?.len(), 68);
+        }
+        harness.handle.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_refuses_invalid_images() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("slow_reply", vec![]).await?;
+    for (name, mime, data, total) in [
+        (
+            "screen.png",
+            "image/png",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB",
+            24,
+        ),
+        (
+            "screen.jpg",
+            "image/jpeg",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            68,
+        ),
+        (
+            "screen.png",
+            "image/jpeg",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            68,
+        ),
+        (
+            "screen.png",
+            "image/png",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            10_485_761,
+        ),
+    ] {
+        let reply = send_rpc(&mut ws, 10, "session.upload", Some(json!({
+            "session_id":session["id"],"name":name,"mime":mime,"offset":0,"total":total,"data":data
+        }))).await?;
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("image") || msg.contains("Image")),
+            "{reply}"
+        );
+    }
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_image_is_refused_before_the_turn() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("images", vec![]).await?;
+    let image = json!({"session_id":session["id"],"name":"screen.png","mime":"image/png","offset":0,"total":68,"data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="});
+    let reply = send_rpc(&mut ws, 10, "session.upload", Some(image)).await?;
+    let path = reply["result"]["path"].as_str().expect("uploaded image");
+    std::fs::write(path, "replacement")?;
+    let text = format!("review\n\nAttachment (screen.png): {path}");
+    let reply = send_rpc(
+        &mut ws,
+        11,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id":session["id"],"text":text})),
+    )
+    .await?;
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("Attach the image again")),
+        "{reply}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn steer_running_turn_once() -> anyhow::Result<()> {
     let (harness, mut ws, session) = start_fake_with_args("steering", vec![]).await?;
     assert_eq!(session["supports_steer"], true, "{session}");

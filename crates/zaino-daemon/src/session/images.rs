@@ -111,7 +111,7 @@ fn refuses_image_path(path: &Path, windows: bool) -> bool {
     }
 }
 
-fn read_bounded_regular_file(path: &Path) -> Result<Vec<u8>, ImageError> {
+pub(super) fn read_bounded_regular_file(path: &Path) -> Result<Vec<u8>, ImageError> {
     if refuses_image_path(path, cfg!(windows)) {
         return Err(ImageError::InvalidPath);
     }

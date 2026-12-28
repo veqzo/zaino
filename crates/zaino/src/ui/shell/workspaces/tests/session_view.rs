@@ -8148,30 +8148,39 @@ async fn composer_upload_queued_file(app: &mut TestAppContext) {
 async fn composer_upload_refusal_keeps_text(app: &mut TestAppContext) {
     let mut f = Fixture::new(app).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("run.exe");
-    let saved = path.clone();
-    f.runtime
-        .block_on(async {
-            tokio::task::spawn_blocking(move || std::fs::write(saved, "not text")).await
-        })
-        .unwrap()
-        .unwrap();
     f.open_session();
     f.click("session-composer");
     f.view.simulate_input("keep this draft");
-    f.click("session-attach");
-    f.view
-        .platform()
-        .simulate_path_prompt_response(move |_| Some(vec![path]));
-    f.wait_until("refusal toast", |f| {
-        toast_ends_with(f, "Select a .txt or .md file.")
-    });
-    f.root_shell.read_with(&f.view, |shell, _| {
-        assert_eq!(
-            shell.workspace_shell.sessions.draft_text(&f.session_id),
-            Some("keep this draft")
-        );
-    });
+    for (name, reason) in [
+        (
+            "screen.png",
+            "Invalid image. Check the file type and dimensions.",
+        ),
+        (
+            "run.exe",
+            "Select a .txt, .md, PNG, JPEG, GIF or WebP file.",
+        ),
+    ] {
+        let path = dir.path().join(name);
+        let saved = path.clone();
+        f.runtime
+            .block_on(async {
+                tokio::task::spawn_blocking(move || std::fs::write(saved, "not text")).await
+            })
+            .unwrap()
+            .unwrap();
+        f.click("session-attach");
+        f.view
+            .platform()
+            .simulate_path_prompt_response(move |_| Some(vec![path]));
+        f.wait_until("refusal toast", |f| toast_ends_with(f, reason));
+        f.root_shell.read_with(&f.view, |shell, _| {
+            assert_eq!(
+                shell.workspace_shell.sessions.draft_text(&f.session_id),
+                Some("keep this draft")
+            );
+        });
+    }
 }
 
 #[gpui::test]
@@ -8225,6 +8234,31 @@ async fn queued_failure_moves_from_composer_to_timeline(app: &mut TestAppContext
     );
     f.wait("session-queued-failure-2");
     assert!(f.view.drawn_bounds("queued-prompt").is_none());
+}
+
+#[gpui::test]
+async fn composer_image_preview_and_removal(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("screen.png");
+    let saved = path.clone();
+    f.runtime.block_on(async {
+        tokio::task::spawn_blocking(move || std::fs::write(saved, base64::Engine::decode(&base64::engine::general_purpose::STANDARD,"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap())).await
+    }).unwrap().unwrap();
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("review");
+    f.click("session-attach");
+    f.view
+        .platform()
+        .simulate_path_prompt_response(move |_| Some(vec![path]));
+    f.wait("session-image-preview");
+    f.click("session-attached");
+    f.wait("session-attach");
+    f.click("session-composer");
+    f.view.simulate_keystrokes("enter");
+    f.wait_until("text only", |f| !f.client.session_prompt_calls().is_empty());
+    assert_eq!(f.client.session_prompt_calls()[0].text, "review");
 }
 
 #[gpui::test]

@@ -7368,6 +7368,7 @@ dependencies = [
  "zaino",
  "zaino-config",
  "zaino-protocol",
+ "zaino-relay",
 ]
 
 [[package]]

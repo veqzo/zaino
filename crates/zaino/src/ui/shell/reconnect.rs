@@ -69,6 +69,7 @@ async fn connect_live(
 ) -> Result<LaunchedDaemon, String> {
     if let Some(target) = target {
         return match target {
+            RemoteTransport::Relay { target } => WsDaemonClient::connect_relay(target, None).await,
             RemoteTransport::SshBridge { destination } => {
                 WsDaemonClient::connect_ssh(tokio::process::Command::new("ssh"), &destination).await
             }

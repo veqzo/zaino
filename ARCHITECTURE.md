@@ -2,6 +2,8 @@
 
 Zaino is an agentic development environment (ADE) built around a headless **Daemon** (`zaino-daemon`) that owns the plain-text **Store** (`~/.zaino`) and native **Harness** integrations, and a native GPUI **Client** (`zaino`) that talks to local and remote Daemons over JSON-RPC 2.0.
 
+The Client and Daemon both depend on the zaino-relay library for the Relay wire format, invitation parsing and encrypted connection setup (ADR 0006). The library depends only on zaino-protocol within the workspace.
+
 Each Daemon has its own Client shell, RPC connection and tab layout.
 The local shell owns the remote shells. The SSH destination identifies
 a remote Daemon on this device. The display label can change.

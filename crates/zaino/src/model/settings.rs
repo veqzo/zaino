@@ -18,6 +18,7 @@ use zaino_protocol::{
 use crate::daemon_client::{DaemonClient, DaemonClientError};
 
 mod editor;
+pub(crate) mod relay;
 pub(crate) use editor::EditorPreset;
 
 /// Environment override for the Client settings directory (used by tests and portable builds).
@@ -35,13 +36,20 @@ pub(crate) struct RemoteDaemon {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "transport", rename_all = "snake_case")]
 pub(crate) enum RemoteTransport {
-    SshBridge { destination: String },
+    SshBridge {
+        destination: String,
+    },
+    Relay {
+        #[serde(flatten)]
+        target: relay::Target,
+    },
 }
 
 impl RemoteTransport {
     pub(crate) fn id(&self) -> &str {
         match self {
             Self::SshBridge { destination } => destination,
+            Self::Relay { target } => &target.id,
         }
     }
 }

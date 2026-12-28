@@ -78,7 +78,55 @@ async fn relay_pair_and_reconnect() -> Result<()> {
         let response = tokio::time::timeout(Duration::from_secs(5), client.receive()).await??;
         let reply: Value = serde_json::from_slice(&response)?;
         reply.get("result").context("initialize failed")?;
+        if secret.is_some() {
+            let stranger = noise::generate_keypair()?;
+            for (pin, reason) in [(pairing.daemon_pubkey, "expired"), ([42; 32], "key")] {
+                let result = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    zaino_relay::open(
+                        &url,
+                        Some(token),
+                        pairing.daemon_id,
+                        &pin,
+                        &stranger.private,
+                        Some(&pairing.one_time_secret),
+                    ),
+                )
+                .await?;
+                assert!(
+                    result
+                        .err()
+                        .is_some_and(|err| err.to_string().contains(reason))
+                );
+            }
+        } else {
+            list_sessions_repeatedly(&mut client).await?;
+        }
     }
     relay.abort();
+    Ok(())
+}
+
+async fn list_sessions_repeatedly(client: &mut zaino_relay::Client) -> Result<()> {
+    for id in 2..134 {
+        let frame = Frame::encode(
+            &json!({"jsonrpc":"2.0","id":id,"method":"session.list","params":{}}),
+            "session.list",
+        )?;
+        client.send(&frame).await?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let data = client.receive().await?;
+                let response = serde_json::from_slice::<Value>(&data)?;
+                if response.get("id").is_none() && response.get("method").is_some() {
+                    continue;
+                }
+                assert_eq!(response["id"], id);
+                response.get("result").context("session.list failed")?;
+                return Ok::<(), anyhow::Error>(());
+            }
+        })
+        .await??;
+    }
     Ok(())
 }

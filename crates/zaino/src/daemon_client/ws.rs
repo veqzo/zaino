@@ -1,6 +1,7 @@
 //! Authenticated localhost WebSocket [`DaemonClient`] implementation.
 
 mod connection;
+mod requests;
 use super::cancel_frame;
 use connection::run_ws_loop;
 
@@ -154,12 +155,17 @@ enum OutboundCommand {
 
 pub(crate) enum RemoteCleanup {
     SshBridge(SshProcess),
+    Relay(tokio::task::JoinHandle<()>),
 }
 
 impl RemoteCleanup {
     pub(crate) async fn stop(self) {
         match self {
             Self::SshBridge(process) => process.stop().await,
+            Self::Relay(worker) => {
+                worker.abort();
+                drop(worker.await);
+            }
         }
     }
 }
@@ -274,6 +280,7 @@ impl WsDaemonClient {
     pub fn ssh_child_pid(&self) -> Option<u32> {
         self.cleanup.as_ref().and_then(|cleanup| match cleanup {
             RemoteCleanup::SshBridge(ssh) => ssh.pid,
+            RemoteCleanup::Relay(_) => None,
         })
     }
 }
@@ -485,72 +492,6 @@ impl WsDaemonClient {
 
         let init = client.initialize().await?;
         Ok((client, init))
-    }
-
-    async fn call<P, R>(&self, method: &str, params: Option<&P>) -> Result<R, DaemonClientError>
-    where
-        P: Serialize + Sync,
-        R: DeserializeOwned,
-    {
-        let rule = zaino_protocol::method_rule(method).ok_or_else(|| {
-            DaemonClientError::UnknownMethod {
-                method: method.to_owned(),
-            }
-        })?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let params_val = params.map(serde_json::to_value).transpose()?;
-        let req = JsonRpcRequest {
-            jsonrpc: JSONRPC_VERSION.to_owned(),
-            id: Some(RequestId::Number(id)),
-            method: method.to_owned(),
-            params: params_val,
-        };
-        let frame =
-            Frame::encode(&req, method).map_err(|err| DaemonClientError::RequestTooLarge {
-                method: err.method,
-                size: err.bytes,
-                limit: err.limit,
-            })?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-
-        self.tx
-            .send(OutboundCommand::Request {
-                id,
-                frame,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| DaemonClientError::Transport {
-                detail: "WebSocket client loop is closed".to_owned(),
-            })?;
-
-        let limit = rule.client_timeout();
-        let value = if let Ok(reply) = tokio::time::timeout(limit, reply_rx).await {
-            reply.map_err(|_| DaemonClientError::Transport {
-                detail: "WebSocket connection closed before RPC response".to_owned(),
-            })??
-        } else {
-            // Only a start is stopped on the Daemon. Other work may still finish.
-            let stop = if method == METHOD_SESSION_CREATE {
-                match cancel_frame(id) {
-                    Ok(frame) => Some(frame),
-                    Err(err) => {
-                        tracing::warn!(error = %err, id, "failed to build request cancel frame");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            if let Err(err) = self.tx.try_send(OutboundCommand::Cancel { id, stop }) {
-                tracing::debug!(error = %err, id, "failed to cancel timed-out RPC");
-            }
-            return Err(DaemonClientError::Timeout {
-                operation: method.to_owned(),
-            });
-        };
-
-        Ok(serde_json::from_value(value)?)
     }
 }
 
@@ -1175,4 +1116,29 @@ mod start_limit_tests {
         drop(client);
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn relay_queue_refuses_new_request_and_keeps_first() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let client = WsDaemonClient {
+        endpoint: "relay:test".into(),
+        auth: None,
+        cleanup: None,
+        next_id: AtomicI64::new(1),
+        tx,
+        notifications: broadcast::channel(1).0,
+    };
+    let mut first = client.initialize();
+    assert!(futures_util::poll!(&mut first).is_pending());
+    let mut second = client.initialize();
+    assert!(matches!(
+        futures_util::poll!(&mut second),
+        Poll::Ready(Err(DaemonClientError::QueueFull))
+    ));
+    assert!(matches!(
+        rx.recv().await,
+        Some(OutboundCommand::Request { id: 1, .. })
+    ));
 }

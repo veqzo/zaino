@@ -94,6 +94,7 @@ methods! {
     RtkStatus => METHOD_RTK_STATUS,
     RtkInstall => METHOD_RTK_INSTALL,
     RtkWire => METHOD_RTK_WIRE,
+    ClientFocus => METHOD_CLIENT_FOCUS,
     RequestCancel => METHOD_REQUEST_CANCEL,
 }
 
@@ -1054,6 +1055,16 @@ pub struct WorkspaceAddResult {
 pub struct WorkspaceListResult {
     /// Registered Workspaces in insertion/sorted order.
     pub workspaces: Vec<WorkspaceDto>,
+}
+
+/// Method name for reporting whether this Client window is active.
+pub const METHOD_CLIENT_FOCUS: &str = "client.focus";
+
+/// Parameters for `client.focus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientFocusParams {
+    /// Whether this Client window is currently active.
+    pub focused: bool,
 }
 
 /// Live attention notice, separate from replayable history.

@@ -156,6 +156,7 @@ pub struct MockDaemonClient {
     session_images: Mutex<MockSessionImages>,
     session_subscribe_calls: Mutex<Vec<SessionSubscribeParams>>,
     progress_refresh_calls: Mutex<Vec<SessionGetParams>>,
+    focus_reports: Mutex<Vec<bool>>,
     progress_shown_calls: Mutex<Vec<Vec<String>>>,
     model_catalogs: Mutex<BTreeMap<String, Vec<String>>>,
     lineups: Mutex<LineupListResult>,
@@ -178,6 +179,13 @@ impl Default for MockDaemonClient {
 }
 
 impl MockDaemonClient {
+    /// Window activity reported by the Client.
+    pub fn focus_reports(&self) -> Vec<bool> {
+        self.focus_reports
+            .lock()
+            .map_or_else(|_| Vec::new(), |reports| reports.clone())
+    }
+
     /// Creates a healthy mock client with empty Store entries and unconfigured sync.
     #[expect(
         clippy::too_many_lines,
@@ -330,6 +338,7 @@ impl MockDaemonClient {
             session_images: Mutex::default(),
             session_subscribe_calls: Mutex::new(Vec::new()),
             progress_refresh_calls: Mutex::new(Vec::new()),
+            focus_reports: Mutex::new(Vec::new()),
             progress_shown_calls: Mutex::new(Vec::new()),
             model_catalogs: Mutex::new(BTreeMap::new()),
             lineups: Mutex::new(LineupListResult::default()),
@@ -1127,6 +1136,15 @@ impl MockDaemonClient {
 }
 
 impl DaemonClient for MockDaemonClient {
+    fn report_focus(&self, focused: bool) -> ClientFuture<'_, ()> {
+        Box::pin(async move {
+            if let Ok(mut reports) = self.focus_reports.lock() {
+                reports.push(focused);
+            }
+            Ok(())
+        })
+    }
+
     fn initialize(&self) -> ClientFuture<'_, InitializeResult> {
         Box::pin(async move {
             self.initialize_calls.fetch_add(1, Ordering::SeqCst);

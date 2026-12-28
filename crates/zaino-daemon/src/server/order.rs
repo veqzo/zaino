@@ -105,6 +105,7 @@ fn rule(method: Method, params: Option<&Value>) -> Rule {
         },
         // `workspace.cancel_operation` must pass the operations it stops.
         Method::Initialize
+        | Method::ClientFocus
         | Method::DaemonStatus
         | Method::SessionList
         | Method::UsageGet

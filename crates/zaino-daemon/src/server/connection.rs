@@ -166,7 +166,12 @@ async fn forward_notification<S: Sink<Message> + Unpin>(
     held: &mut VecDeque<Outgoing>,
 ) -> bool {
     match notif_res {
-        Ok(notif) if requests.client.is_some() => {
+        Ok(notif)
+            if requests
+                .attention
+                .as_ref()
+                .is_some_and(|client| client.accepts(&notif)) =>
+        {
             held.push_back(notif);
             if (held.len() >= MAX_HELD_NOTIFICATIONS || !requests.holds_notifications())
                 && !send_notifications(socket, held, requests.client.as_ref()).await
@@ -268,6 +273,7 @@ struct OpenRequest {
 /// The open requests of one connection. They run at the same time, in the [`Order`]
 /// of the things they change.
 struct Requests {
+    attention: Option<crate::notify::AttentionClient>,
     state: ServerState,
     visibility: crate::session::ticket_cache::Visibility,
     client: Option<zaino_protocol::ClientCapabilities>,
@@ -289,6 +295,7 @@ impl Requests {
         Self {
             state: state.clone(),
             visibility,
+            attention: None,
             client: None,
             connection,
             tasks: JoinSet::new(),
@@ -315,8 +322,8 @@ impl Requests {
             return Received::Started;
         }
         let cancel = self.connection.child_token();
-        // Later requests need the capabilities, so `initialize` runs in place.
-        if method == Some(Method::Initialize) {
+        // Apply connection state in wire order before starting any later request.
+        if matches!(method, Some(Method::Initialize | Method::ClientFocus)) {
             let name = request.method.clone();
             let outcome = dispatch_request(
                 &self.state,
@@ -328,9 +335,19 @@ impl Requests {
                 &CancellationToken::new(),
             )
             .await;
-            return outcome.map_or(Received::Started, |(resp, _)| {
-                Received::Answer(Some(name), Box::new(resp))
-            });
+            let Some((resp, _)) = outcome else {
+                return Received::Started;
+            };
+            if method == Some(Method::Initialize) && resp.error.is_none() {
+                self.attention
+                    .get_or_insert_with(|| self.state.notifications.initialized_client());
+            } else if method == Some(Method::ClientFocus)
+                && resp.result == Some(serde_json::Value::Bool(true))
+                && let Some(client) = &self.attention
+            {
+                client.focus();
+            }
+            return Received::Answer(Some(name), Box::new(resp));
         }
         // The oldest open request does not count against the byte limit.
         let queued = self.open.values().map(|open| open.bytes).sum::<usize>()

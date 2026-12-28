@@ -160,6 +160,7 @@ impl Method {
             | Self::LineupActivate
             | Self::LineupUpdate
             | Self::RtkWire
+            | Self::ClientFocus
             | Self::RequestCancel => MethodRule::quick(self.as_str(), RepeatRule::Idempotent),
             Self::DaemonStatus
             | Self::ConfigList

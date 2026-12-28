@@ -556,6 +556,16 @@ impl WsDaemonClient {
 }
 
 impl DaemonClient for WsDaemonClient {
+    fn report_focus(&self, focused: bool) -> ClientFuture<'_, ()> {
+        Box::pin(async move {
+            let params = zaino_protocol::ClientFocusParams { focused };
+            let _: bool = self
+                .call(zaino_protocol::METHOD_CLIENT_FOCUS, Some(&params))
+                .await?;
+            Ok(())
+        })
+    }
+
     fn initialize(&self) -> ClientFuture<'_, InitializeResult> {
         Box::pin(async move {
             let mut nonce = [0; 32];

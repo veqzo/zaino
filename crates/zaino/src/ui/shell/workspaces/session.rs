@@ -575,7 +575,7 @@ impl ZainoShell {
         let sessions = &mut self.workspace_shell.sessions;
         sessions
             .images
-            .retain_sessions(|id| model.session(id).is_some());
+            .retain_sessions(|id| model.session_record(id).is_some());
         sessions.timelines.retain(|id, timeline| {
             if model.has_session_tab(id) {
                 timeline.reopen();

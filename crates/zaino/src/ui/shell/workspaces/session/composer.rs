@@ -73,13 +73,22 @@ impl Draft {
         self.sending = false;
     }
 
+    fn prompt_text(&self) -> String {
+        match &self.attachment {
+            Attachment::Ready(name, path, _) => {
+                format!("{}\n\nAttachment ({name}): {path}", self.text)
+            }
+            Attachment::Empty | Attachment::Uploading => self.text.clone(),
+        }
+    }
+
     pub(super) fn clear_if_confirmed(&mut self, text: &str, prompt_id: Option<&PromptId>) {
         self.queued.retain(|item| {
             item.prompt_id.as_ref() != prompt_id || (prompt_id.is_none() && item.text != text)
         });
         let same_id = prompt_id.is_some() && self.prompt_id.as_ref() == prompt_id;
         let legacy_match = prompt_id.is_none() && self.delivery_unknown;
-        if (same_id || legacy_match) && self.text == text {
+        if (same_id || legacy_match) && self.prompt_text() == text {
             self.clear_sent();
         }
     }
@@ -317,7 +326,7 @@ impl ZainoShell {
             button
         };
         let attach = Self::attachment_button(session, draft, window, cx);
-        let choices = (active && enabled).then(|| Self::follow_up_choices(session, window, cx));
+        let choices = Self::follow_up_choices(active && enabled, session, draft, window, cx);
         dock.children(draft.queued.iter().map(queued_row))
             .child(context_row)
             .children(choices)
@@ -336,14 +345,24 @@ impl ZainoShell {
             )
     }
 
-    fn follow_up_choices(session: &SessionDto, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn follow_up_choices(
+        show: bool,
+        session: &SessionDto,
+        draft: &Draft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if !show {
+            return None;
+        }
+        let has_image = draft.attachment.is_image();
         let mut row = div().flex().justify_end().gap(unit(6.0));
         for (selector, label, mode) in [
             ("session-steer", "Steer", PromptMode::Steer),
             ("session-queue", "Queue", PromptMode::Queue),
             ("session-interrupt", "Interrupt", PromptMode::Interrupt),
         ] {
-            if mode == PromptMode::Steer && !session.supports_steer {
+            if mode == PromptMode::Steer && (!session.supports_steer || has_image) {
                 continue;
             }
             let target = session.id.clone();
@@ -356,7 +375,7 @@ impl ZainoShell {
                     })),
             );
         }
-        row
+        Some(row)
     }
 
     fn composer_context_row(
@@ -629,12 +648,7 @@ impl ZainoShell {
         let params = SessionPromptParams {
             mode,
             session_id: id.clone(),
-            text: match &draft.attachment {
-                Attachment::Ready(name, path, _) => {
-                    format!("{sent}\n\nAttachment ({name}): {path}")
-                }
-                Attachment::Empty | Attachment::Uploading => sent.clone(),
-            },
+            text: draft.prompt_text(),
             paths: draft.paths.clone(),
             prompt_id,
         };

@@ -148,9 +148,9 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             tool("create_session","Start a Session with an active Lineup Role and prompt. Defaults to your Workspace.",&["role","prompt"],&["workspace_id"]),
             tool("get_session","Read Session state and last completed result.",&["session_id"],&[]),
             tool("send_prompt","Send another prompt to a child Session.",&["session_id","prompt"],&[]),
-            tool("archive_session","Archive a child Session, keeping its history. Set archive_workspace to also remove its managed worktree.",&["session_id"],&["archive_workspace","force"]),
+            tool("archive_session","Archive a child Session, keeping its history. Set archive_workspace to also remove its managed worktree. Archiving the worktree permanently deletes ignored files (for example .env, local databases, build output), also without force.",&["session_id"],&["archive_workspace","force"]),
             tool("run_check","Run check in a Workspace. Defaults to your own.",&[], &["workspace_id"]),
-            tool("archive_workspace","Remove your managed child worktree. Force allows dirty or unpushed work.",&["workspace_id"],&["force"]),
+            tool("archive_workspace","Remove your managed child worktree. Force allows dirty or unpushed work. Archiving the worktree permanently deletes ignored files (for example .env, local databases, build output), also without force.",&["workspace_id"],&["force"]),
             tool("create_workspace","Create a worktree on a new branch from your Workspace and run setup.",&["branch"], &[]),
         ]}),
         Some("tools/call") if is_display && (id.is_string() || id.is_number()) => {

@@ -1228,10 +1228,16 @@ impl Agent<'_> {
                 message["params"]["_meta"]["steering"]["idleBehavior"],
                 "promptRequired"
             );
-            let outcome = if message["params"]["prompt"][0]["text"] == "reject" {
+            let text = message["params"]["prompt"][0]["text"]
+                .as_str()
+                .unwrap_or("");
+            let outcome = if text == "reject" {
                 "promptRequired"
             } else {
-                assert_eq!(message["params"]["prompt"][0]["text"], "adjust");
+                assert!(
+                    text == "adjust" || text.starts_with("adjust\n\nAttachment (notes.txt): "),
+                    "unexpected steer text: {text}"
+                );
                 "injected"
             };
             send_json(

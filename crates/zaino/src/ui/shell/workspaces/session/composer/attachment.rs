@@ -169,6 +169,10 @@ pub(super) enum Attachment {
 }
 
 impl Attachment {
+    pub(super) fn is_image(&self) -> bool {
+        matches!(self, Self::Ready(_, _, Some(_)))
+    }
+
     fn button_label(&self) -> (&'static str, String) {
         match self {
             Attachment::Empty => ("session-attach", "+".to_owned()),

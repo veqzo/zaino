@@ -1214,6 +1214,14 @@ pub enum SessionEventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt_id: Option<PromptId>,
     },
+    /// A queued prompt could not start a turn.
+    QueuedPromptFailed {
+        /// Original text for retry.
+        text: String,
+        /// Identifies the pending composer row.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<PromptId>,
+    },
     /// Untrusted child output submitted to the parent Harness.
     ChildResultSubmitted {
         /// Child Session ID.

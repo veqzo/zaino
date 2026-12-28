@@ -69,8 +69,9 @@ impl Draft {
     }
 
     pub(super) fn clear_if_confirmed(&mut self, text: &str, prompt_id: Option<&PromptId>) {
-        self.queued
-            .retain(|item| item.prompt_id.as_ref() != prompt_id || item.text != text);
+        self.queued.retain(|item| {
+            item.prompt_id.as_ref() != prompt_id || (prompt_id.is_none() && item.text != text)
+        });
         let same_id = prompt_id.is_some() && self.prompt_id.as_ref() == prompt_id;
         let legacy_match = prompt_id.is_none() && self.delivery_unknown;
         if (same_id || legacy_match) && self.text == text {

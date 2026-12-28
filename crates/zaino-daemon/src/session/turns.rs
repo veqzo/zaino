@@ -406,6 +406,9 @@ impl SessionManager {
             Some("agent_exited".to_owned()),
             Some(exit_detail),
         );
+        while !guard.queue.is_empty() {
+            self.fail_queued_prompt(&mut guard);
+        }
         drop(guard);
         if let Some(relay) = relay {
             relay.stop().await;

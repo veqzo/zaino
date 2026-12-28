@@ -190,6 +190,7 @@ pub(super) struct Row {
 
 pub(super) enum Content {
     User(SharedString),
+    QueuedFailure(SharedString),
     ChildResult(SharedString),
     AgentBlock(AgentBlockRow),
     View(super::rich_view::ViewRow),
@@ -238,7 +239,9 @@ impl Content {
     /// The selectable texts, in the order and form that the row shows.
     pub(super) fn parts(&self, opened_work: &HashSet<String>) -> Vec<Part> {
         match self {
-            Self::User(text) | Self::ChildResult(text) => vec![Part::new(text.clone())],
+            Self::User(text) | Self::QueuedFailure(text) | Self::ChildResult(text) => {
+                vec![Part::new(text.clone())]
+            }
             Self::AgentBlock(block_row) => super::agent_markdown::block_parts(&block_row.block),
             Self::View(_) => Vec::new(),
             Self::AgentImage(image) => vec![Part::new(image.label())],
@@ -671,6 +674,9 @@ impl Timeline {
                 if starts {
                     return self.note_start(live);
                 }
+            }
+            SessionEventKind::QueuedPromptFailed { text, .. } => {
+                self.push(Content::QueuedFailure(text.into()), live);
             }
             SessionEventKind::PromptSubmitted { text, .. } => {
                 self.push(Content::User(text.into()), live);

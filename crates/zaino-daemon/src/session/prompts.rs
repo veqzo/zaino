@@ -412,6 +412,19 @@ impl SessionManager {
         Ok(dto_snapshot)
     }
 
+    pub(super) fn fail_queued_prompt(&self, record: &mut super::SessionRecord) {
+        if let Some(item) = record.queue.pop_front() {
+            record_and_emit(
+                record,
+                &self.notifications,
+                SessionEventKind::QueuedPromptFailed {
+                    text: item.text.clone(),
+                    prompt_id: item.prompt_id.clone(),
+                },
+            );
+        }
+    }
+
     pub(super) fn drain_queue(self: &Arc<Self>, entry: Arc<SessionEntry>) {
         let manager = self.clone();
         tokio::spawn(async move { manager.run_queue(entry).await });
@@ -444,8 +457,7 @@ impl SessionManager {
                 .front()
                 .is_some_and(|head| Arc::ptr_eq(head, &item))
             {
-                record.queue.pop_front();
-                tracing::warn!("queued prompt admission failed");
+                self.fail_queued_prompt(&mut record);
             }
         }
     }

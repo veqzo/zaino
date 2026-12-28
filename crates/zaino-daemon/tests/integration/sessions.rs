@@ -4458,3 +4458,65 @@ async fn prompt_interrupt_cancels_then_submits() -> anyhow::Result<()> {
     harness.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn queued_admission_failure_preserves_unsent_text() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("slow_reply", vec![]).await?;
+    let id = &session["id"];
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    for (number, text) in [(4, "first"), (5, "retry this")] {
+        let reply = send_rpc(
+            &mut ws,
+            number,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id":id,"text":text,"mode":"queue","prompt_id":text})),
+        )
+        .await?;
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+    let repo = harness.tmp.path().join("repo");
+    std::fs::rename(repo.join(".git"), repo.join("moved-git"))?;
+    let (failure, _) =
+        wait_for_event(&mut observer, |ev| ev["event"]["prompt_id"] == "retry this").await?;
+    assert_eq!(failure["event"]["kind"], "queued_prompt_failed");
+    assert_eq!(failure["event"]["text"], "retry this");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn harness_death_reports_queued_prompts() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let pid_path = tmp.path().join("agent.pid");
+    let (harness, mut ws, session) = start_fake_with_args(
+        "hold_open",
+        vec!["--pid-file".to_owned(), pid_path.display().to_string()],
+    )
+    .await?;
+    let pid = wait_agent_pid(&pid_path).await?;
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    for (number, text) in [(4, "first"), (5, "second"), (6, "third")] {
+        let reply = send_rpc(
+            &mut ws,
+            number,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id":session["id"],"text":text,"mode":"queue","prompt_id":text})),
+        )
+        .await?;
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+    kill_process(pid)?;
+    for text in ["second", "third"] {
+        let (failure, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wait_for_event(&mut observer, |ev| ev["event"]["prompt_id"] == text),
+        )
+        .await??;
+        assert_eq!(failure["event"]["kind"], "queued_prompt_failed");
+        assert_eq!(failure["event"]["text"], text);
+    }
+    harness.handle.shutdown().await;
+    Ok(())
+}

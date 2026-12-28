@@ -8125,3 +8125,27 @@ async fn composer_follow_up_modes(app: &mut TestAppContext) {
         "interrupt"
     );
 }
+
+#[gpui::test]
+async fn queued_failure_moves_from_composer_to_timeline(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("run");
+    f.view.simulate_keystrokes("enter");
+    f.wait("session-cancel");
+    f.click("session-composer");
+    f.view.simulate_input("retry this");
+    f.click("session-queue");
+    f.wait("queued-prompt");
+    let prompt = f.client.session_prompt_calls().pop().unwrap();
+    f.emit(
+        2,
+        SessionEventKind::QueuedPromptFailed {
+            text: prompt.text,
+            prompt_id: prompt.prompt_id,
+        },
+    );
+    f.wait("session-queued-failure-2");
+    assert!(f.view.drawn_bounds("queued-prompt").is_none());
+}

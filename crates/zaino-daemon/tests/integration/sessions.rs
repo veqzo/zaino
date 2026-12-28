@@ -496,15 +496,14 @@ async fn attention_tracks_turn_transitions() -> anyhow::Result<()> {
             let frame = tokio::time::timeout(WATCHDOG, observer.next())
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("closed"))??;
-            if let Message::Text(text) = frame {
-                let msg: Value = serde_json::from_str(&text)?;
-                if msg["method"] == "session.attention" {
-                    assert_eq!(msg["params"]["session_id"], *id);
-                    notices.push(msg["params"]["kind"].clone());
-                }
-                if msg["params"]["event"]["state"] == terminal {
-                    break;
-                }
+            let Message::Text(text) = frame else { continue };
+            let msg: Value = serde_json::from_str(&text)?;
+            if msg["method"] == "session.attention" {
+                assert_eq!(msg["params"]["session_id"], *id);
+                notices.push(msg["params"]["kind"].clone());
+            }
+            if msg["params"]["event"]["state"] == terminal {
+                break;
             }
         }
         assert_eq!(notices, expected);

@@ -46,7 +46,8 @@ use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use wire::wire_session_event_notification;
 pub(crate) use wire::{SESSION_WIRE_BUDGET, bound_session_for_wire, bound_sessions_for_wire};
 use zaino_protocol::{
-    PermissionDecision, SessionDto, SessionEventEnvelope, SessionEventKind, SessionListParams,
+    AttentionKind, JsonRpcNotification, NOTIFY_SESSION_ATTENTION, PermissionDecision,
+    SessionAttention, SessionDto, SessionEventEnvelope, SessionEventKind, SessionListParams,
     SessionStateKind,
 };
 
@@ -659,9 +660,6 @@ fn set_state(
     if matches!(state, SessionStateKind::Idle | SessionStateKind::Error) {
         record.cancel_pending_permissions();
     }
-    use zaino_protocol::{
-        AttentionKind, JsonRpcNotification, NOTIFY_SESSION_ATTENTION, SessionAttention,
-    };
     let attention = match state {
         SessionStateKind::NeedsYou => Some(AttentionKind::NeedsYou),
         SessionStateKind::Error => Some(AttentionKind::Error),

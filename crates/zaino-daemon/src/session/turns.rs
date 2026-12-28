@@ -1,6 +1,6 @@
 use super::acp::{AcpClient, AcpIncoming, AcpReply, SelectionKind, SelectionUpdate};
 use super::permissions::{parse_acp_update, request_permission};
-use super::selections::{apply_advertisement, clear_live_selections, update_selection};
+use super::selections::{clear_live_selections, update_selection};
 use super::{
     PermissionRequest, SessionEntry, SessionError, SessionManager, SessionRecord, progress,
     record_and_emit, set_state,
@@ -116,9 +116,9 @@ impl SessionManager {
         record: &mut SessionRecord,
         notice: &mut Option<zaino_harness::TurnFailure>,
         params: &Value,
-    ) {
+    ) -> bool {
         if record.dto.archived {
-            return;
+            return false;
         }
         let update = &params["update"];
         if params["sessionId"].as_str() == record.agent_session_id.as_deref()
@@ -126,23 +126,22 @@ impl SessionManager {
             && let Some(signal) = harness.limit_signal(0, update)
         {
             self.usage.observe_limit(harness, signal).await;
-            return;
+            return false;
         }
         if update["sessionUpdate"] == "config_option_update" {
             if params["sessionId"].as_str() == record.agent_session_id.as_deref()
                 && update["configOptions"].is_array()
-                && apply_advertisement(record, update)
             {
-                self.publish_advertisement(record).await;
+                return self.apply_and_publish_advertisement(record, update).await;
             }
-            return;
+            return false;
         }
         if let Some((kind, id)) = SelectionKind::from_update(params) {
             if params.get("sessionId").and_then(Value::as_str) == record.agent_session_id.as_deref()
             {
                 update_selection(record, &self.notifications, kind, id);
             }
-            return;
+            return false;
         }
         if record.dto.state == SessionStateKind::WaitingForReply {
             set_state(
@@ -179,6 +178,7 @@ impl SessionManager {
                 SessionEventKind::ProgressChanged { progress },
             );
         }
+        false
     }
 
     async fn observe_writes(&self, record: &mut SessionRecord, update: &Value) -> bool {
@@ -320,8 +320,9 @@ impl SessionManager {
         }
         // Updates that are already here go into one append.
         guard.writes.holding = true;
+        let mut catalog_changed = false;
         for count in 1.. {
-            self.apply_update(&mut guard, notice, &params).await;
+            catalog_changed |= self.apply_update(&mut guard, notice, &params).await;
             if count == MAX_BATCH {
                 break;
             }
@@ -336,6 +337,8 @@ impl SessionManager {
         }
         guard.writes.holding = false;
         guard.commit(&self.notifications);
+        drop(guard);
+        self.save_catalogs_if_changed(catalog_changed).await;
         next
     }
 
@@ -353,6 +356,7 @@ impl SessionManager {
         {
             return;
         }
+        let mut catalog_changed = false;
         if !guard.dto.archived {
             match change.update {
                 SelectionUpdate::Current {
@@ -366,16 +370,18 @@ impl SessionManager {
                     }
                 }
                 SelectionUpdate::ConfigOptions(options) => {
-                    if apply_advertisement(
-                        &mut guard,
-                        &serde_json::json!({"configOptions": options}),
-                    ) {
-                        self.publish_advertisement(&mut guard).await;
-                    }
+                    catalog_changed = self
+                        .apply_and_publish_advertisement(
+                            &mut guard,
+                            &serde_json::json!({"configOptions": options}),
+                        )
+                        .await;
                 }
             }
             drop(change.applied.send(guard.dto.clone()));
         }
+        drop(guard);
+        self.save_catalogs_if_changed(catalog_changed).await;
     }
 
     async fn handle_exit(&self, entry: &SessionEntry, acp: &Arc<AcpClient>) {

@@ -71,16 +71,26 @@ pub(crate) struct Transfer {
 impl super::SessionManager {
     pub(crate) async fn upload(
         &self,
-        slot: &Mutex<Option<Transfer>>,
+        uploads: &Mutex<Vec<Transfer>>,
         params: Option<Value>,
     ) -> Result<Value, JsonRpcError> {
-        let mut slot = slot.lock().await;
-        let prior = slot.take();
-        if params == Some(serde_json::json!({"cancel":true})) {
+        let mut uploads = uploads.lock().await;
+        let params = params.unwrap_or_default();
+        if params == serde_json::json!({"cancel":true}) {
+            // Legacy Clients only know about the most recent unfinished upload.
+            uploads.pop();
             return Ok(serde_json::json!({"path":null}));
         }
-        let chunk: Chunk =
-            serde_json::from_value(params.unwrap_or_default()).map_err(|_| invalid())?;
+        if params["cancel"] == true {
+            let id = params["session_id"].as_str().ok_or_else(invalid)?;
+            uploads.retain(|transfer| transfer.session_id != id);
+            return Ok(serde_json::json!({"path":null}));
+        }
+        let chunk: Chunk = serde_json::from_value(params).map_err(|_| invalid())?;
+        let prior = uploads
+            .iter()
+            .position(|t| t.session_id == chunk.session_id)
+            .map(|index| uploads.remove(index));
         let image = zaino_protocol::upload::image_type(&chunk.name);
         let mime = match chunk.name.rsplit_once('.') {
             Some((_, "md")) => "text/markdown",
@@ -111,6 +121,7 @@ impl super::SessionManager {
             return Err(invalid());
         }
         let mut transfer = if chunk.offset == 0 {
+            drop(prior);
             Transfer {
                 _permit: ACTIVE
                     .try_acquire()
@@ -126,7 +137,6 @@ impl super::SessionManager {
         if transfer.total != chunk.total
             || transfer.name != chunk.name
             || transfer.bytes.len() != chunk.offset
-            || transfer.session_id != chunk.session_id
         {
             return Err(invalid());
         }
@@ -195,7 +205,7 @@ impl super::SessionManager {
             }
             Some(path)
         } else {
-            *slot = Some(transfer);
+            uploads.push(transfer);
             None
         };
         serde_json::to_value(Receipt { path }).map_err(|_| invalid())

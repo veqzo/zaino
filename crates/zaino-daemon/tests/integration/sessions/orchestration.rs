@@ -381,6 +381,34 @@ async fn create_workspace_checks_out_a_new_branch_and_runs_setup() -> anyhow::Re
 }
 
 #[tokio::test]
+async fn archive_tools_warn_about_ignored_files() -> anyhow::Result<()> {
+    let (_daemon, _, _, server) = lead().await?;
+    let list: Value = serde_json::from_slice(
+        &post(&server, "tools/list", json!({}))
+            .await?
+            .bytes()
+            .await?,
+    )?;
+    let tools = list["result"]["tools"]
+        .as_array()
+        .context("missing tools")?;
+    for name in ["archive_session", "archive_workspace"] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .context(name)?;
+        assert!(
+            tool["description"]
+                .as_str()
+                .context("description")?
+                .contains("permanently deletes ignored files"),
+            "{name} lacks the ignored file warning"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn agents_can_discover_workspace_tools() -> anyhow::Result<()> {
     let (_daemon, _, _, server) = lead().await?;
     let list: Value = serde_json::from_slice(

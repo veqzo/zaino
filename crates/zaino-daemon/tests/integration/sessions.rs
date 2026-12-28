@@ -4517,6 +4517,48 @@ async fn prompt_id_must_fit_history_limit() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn uploads_on_one_connection_are_independent() -> anyhow::Result<()> {
+    let (_harness, mut ws, first) = start_fake_with_args("slow_reply", vec![]).await?;
+    let created = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_CREATE,
+        Some(json!({"workspace_id":first["workspace_id"], "harness":"fake"})),
+    )
+    .await?;
+    let second = &created["result"]["session"];
+    assert!(second["id"].is_string(), "{created}");
+    let chunk = |session: &Value, offset: usize| {
+        json!({
+            "session_id":session["id"], "name":"notes.txt", "mime":"text/plain",
+            "offset":offset, "total":2, "data": if session == &first {"YQ=="} else {"Yg=="}
+        })
+    };
+    for (id, params) in [(5, chunk(&first, 0)), (6, chunk(second, 0))] {
+        let reply = send_rpc(&mut ws, id, "session.upload", Some(params)).await?;
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+    for (id, session, expected) in [(10, &first, "aa"), (11, second, "bb")] {
+        let reply = send_rpc(&mut ws, id, "session.upload", Some(chunk(session, 1))).await?;
+        assert!(reply["error"].is_null(), "{reply}");
+        assert_eq!(
+            std::fs::read_to_string(reply["result"]["path"].as_str().unwrap())?,
+            expected
+        );
+    }
+    send_rpc(&mut ws, 12, "session.upload", Some(chunk(&first, 0))).await?;
+    send_rpc(&mut ws, 13, "session.upload", Some(chunk(second, 0))).await?;
+    let cancel = json!({"cancel":true,"session_id":first["id"]});
+    let reply = send_rpc(&mut ws, 14, "session.upload", Some(cancel)).await?;
+    assert!(reply["error"].is_null(), "{reply}");
+    let refused = send_rpc(&mut ws, 15, "session.upload", Some(chunk(&first, 1))).await?;
+    assert!(refused["error"].is_object());
+    let saved = send_rpc(&mut ws, 16, "session.upload", Some(chunk(second, 1))).await?;
+    assert!(saved["result"]["path"].is_string(), "{saved}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn upload_security_contract() -> anyhow::Result<()> {
     let (harness, mut ws, session) = start_fake_with_args("slow_reply", vec![]).await?;
     let valid = json!({"session_id":session["id"],"name":"notes.txt","mime":"text/plain","offset":0,"total":1,"data":"YQ=="});

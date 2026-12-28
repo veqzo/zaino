@@ -39,17 +39,29 @@ impl SessionManager {
         self.model_catalogs.lock().await.clone()
     }
 
-    pub(super) async fn cache_models(&self, harness: &str, models: Vec<String>) {
-        let mut catalogs = self.model_catalogs.clone().lock_owned().await;
+    pub(super) async fn cache_models(&self, harness: &str, models: Vec<String>) -> bool {
+        let mut catalogs = self.model_catalogs.lock().await;
         if catalogs.get(harness) == Some(&models) {
-            return;
+            return false;
         }
         catalogs.insert(harness.to_owned(), models);
+        self.notifications.lists_changed();
+        true
+    }
+
+    pub(super) async fn save_catalogs_if_changed(&self, changed: bool) {
+        if !changed {
+            return;
+        }
+        // Snapshot after acquiring the writer so delayed saves cannot restore stale models.
+        let writer = self.catalog_writer.clone().lock_owned().await;
+        let catalogs = self.model_catalogs().await;
         let path = self.paths.data_dir().join(FILE);
         // Keep the lock in the writer so cancellation cannot reorder disk updates.
         let saved = tokio::task::spawn_blocking(move || {
+            let _writer = writer;
             let mut file = read(&path)?;
-            file.catalogs.clone_from(&catalogs);
+            file.catalogs = catalogs;
             let bytes = serde_json::to_vec(&file)?;
             if bytes.len() > MAX_BYTES {
                 return Err(std::io::ErrorKind::InvalidData.into());
@@ -60,6 +72,5 @@ impl SessionManager {
         if !matches!(saved, Ok(Ok(()))) {
             tracing::warn!("Could not save model catalog");
         }
-        self.notifications.lists_changed();
     }
 }

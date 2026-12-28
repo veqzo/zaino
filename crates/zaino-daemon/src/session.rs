@@ -327,6 +327,7 @@ enum LoadState {
 
 /// Manages active and persisted Sessions across Workspaces.
 pub(crate) struct SessionManager {
+    catalog_writer: Arc<Mutex<()>>,
     model_catalogs: Arc<Mutex<model_catalog::Catalogs>>,
     // Acquire after Workspace lifecycle and before any Session lifecycle.
     pub(crate) tree: Mutex<()>,
@@ -370,6 +371,7 @@ impl SessionManager {
         let perm_epoch = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(epoch_bytes);
         Ok(Self {
             endpoint,
+            catalog_writer: Arc::default(),
             model_catalogs: Arc::default(),
             sessions: RwLock::new(BTreeMap::new()),
             tree: Mutex::new(()),

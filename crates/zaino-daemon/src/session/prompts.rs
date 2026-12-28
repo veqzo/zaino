@@ -1,7 +1,6 @@
 use super::acp::{AcpClient, AcpError, SelectionKind};
 use super::permissions::request_permission;
 
-use super::selections::apply_advertisement;
 use super::{
     ActiveTurn, PromptResource, SessionEntry, SessionError, SessionManager, StartedAgent,
     discovery, progress, record_and_emit, set_state, warn_missing_tools, warn_session,
@@ -636,6 +635,7 @@ impl SessionManager {
         };
         launch.keep_config();
         let in_rx = agent.in_rx;
+        let catalog_changed;
         {
             let mut guard = entry.record.lock().await;
             guard.authorization = launch.authorization.take();
@@ -652,15 +652,16 @@ impl SessionManager {
                     guard.dto.policy_rules_unenforced = unenforced;
                 }
             }
-            if apply_advertisement(&mut guard, &advertised) {
-                self.publish_advertisement(&mut guard).await;
-            }
+            catalog_changed = self
+                .apply_and_publish_advertisement(&mut guard, &advertised)
+                .await;
             for warning in &restore_warnings {
                 warn_session(&mut guard, &self.notifications, warning);
             }
             guard.save_meta("failed to save resumed session metadata");
             guard.announce(&self.notifications);
         }
+        self.save_catalogs_if_changed(catalog_changed).await;
 
         self.spawn_incoming_pump(
             session_id.to_owned(),

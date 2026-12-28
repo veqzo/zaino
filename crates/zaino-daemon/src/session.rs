@@ -656,6 +656,30 @@ fn set_state(
     if matches!(state, SessionStateKind::Idle | SessionStateKind::Error) {
         record.cancel_pending_permissions();
     }
+    use zaino_protocol::{
+        AttentionKind, JsonRpcNotification, NOTIFY_SESSION_ATTENTION, SessionAttention,
+    };
+    let attention = match state {
+        SessionStateKind::NeedsYou => Some(AttentionKind::NeedsYou),
+        SessionStateKind::Error => Some(AttentionKind::Error),
+        SessionStateKind::Idle if reason.as_deref() == Some("turn_completed") => {
+            Some(AttentionKind::Completed)
+        }
+        _ => None,
+    };
+    if record.dto.state != state
+        && let Some(kind) = attention
+    {
+        let notice = SessionAttention {
+            session_id: record.dto.id.clone(),
+            seq: record.dto.latest_seq + 1,
+            kind,
+        };
+        record.writes.outbox.push(JsonRpcNotification::new(
+            NOTIFY_SESSION_ATTENTION,
+            serde_json::json!(notice),
+        ));
+    }
     record.dto.state = state;
     record.dto.error.clone_from(&error);
     record_and_emit(

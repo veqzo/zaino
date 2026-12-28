@@ -4,6 +4,48 @@ use crate::daemon_client::{DaemonClientError, DaemonNotification};
 use crate::model::ConnectionState;
 use crate::model::settings::UiScale;
 
+#[gpui::test]
+async fn attention_delivery(app: &mut TestAppContext) {
+    use zaino_protocol::{
+        AttentionKind::{Completed, Error, NeedsYou},
+        SessionAttention,
+    };
+    let mut f = Fixture::new(app).await.unwrap();
+    let messages = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    f.root_shell.update(&mut f.view, |shell, _| {
+        let captured = messages.clone();
+        shell.notices.sink =
+            Box::new(move |message: &'static str| captured.borrow_mut().push(message));
+    });
+    f.open_session();
+    f.view.update(|window, _| window.activate_window());
+    f.wait("session-composer");
+    let notice = |id: &str, kind, seq| {
+        DaemonNotification::Attention(SessionAttention {
+            session_id: id.to_owned(),
+            kind,
+            seq,
+        })
+    };
+    let current = notice(&f.session_id, NeedsYou, 1);
+    f.client.emit_notification(current.clone());
+    f.advance(10);
+    assert!(messages.borrow().is_empty());
+    let other = "<b>synthetic-secret</b>";
+    for (seq, kind) in [(1, Completed), (2, Completed), (3, Error)] {
+        f.client.emit_notification(notice(other, kind, seq));
+    }
+    f.advance(10);
+    assert_eq!(*messages.borrow(), ["Session completed", "Session failed"]);
+    f.click("nav-settings");
+    f.client.emit_notification(current);
+    f.advance(10);
+    assert_eq!(
+        *messages.borrow(),
+        ["Session completed", "Session failed", "Session needs you"]
+    );
+}
+
 /// Settles motion without the Reduce motion setting.
 fn settle(fixture: &mut Fixture) {
     fixture.advance(1000);

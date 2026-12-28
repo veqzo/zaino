@@ -1055,6 +1055,32 @@ pub struct WorkspaceListResult {
     pub workspaces: Vec<WorkspaceDto>,
 }
 
+/// Live attention notice, separate from replayable history.
+pub const NOTIFY_SESSION_ATTENTION: &str = "session.attention";
+
+/// Session transition that needs user attention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionKind {
+    /// A permission decision is pending.
+    NeedsYou,
+    /// The turn finished.
+    Completed,
+    /// The Session failed.
+    Error,
+}
+
+/// Identity and cause of a live Session notice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAttention {
+    /// Session on the sending Daemon.
+    pub session_id: String,
+    /// Sequence of the associated state change.
+    pub seq: u64,
+    /// Reason to notify.
+    pub kind: AttentionKind,
+}
+
 /// Daemon-reported Session state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

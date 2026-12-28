@@ -73,6 +73,7 @@ impl ZainoShell {
         let views = Self::create_views(&tokio_rt, &fonts, &settings_page, cx);
         let reduce_motion = views.reduce_motion;
         let mut shell = Self {
+            notices: notices::Notices::new(tokio_rt.handle().clone()),
             tokio_rt,
             fonts,
             daemon: crate::model::workspaces::DaemonId::default(),

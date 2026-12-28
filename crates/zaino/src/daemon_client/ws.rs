@@ -927,34 +927,11 @@ impl DaemonClient for WsDaemonClient {
     }
 }
 
-async fn send_with_timeout<S>(sink: &mut S, message: Message) -> Result<(), String>
-where
-    S: futures_util::Sink<Message> + Unpin,
-    S::Error: std::fmt::Display,
-{
-    match tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err(err.to_string()),
-        Err(_) => Err(format!(
-            "WebSocket write did not finish within {} seconds",
-            WRITE_TIMEOUT.as_secs()
-        )),
-    }
-}
-
 /// Converts a size-checked protocol frame into a WebSocket text message.
 ///
 /// This is the only place in the Client that constructs [`Message::Text`].
 fn into_message(frame: Frame) -> Message {
     Message::Text(frame.into_string().into())
-}
-
-async fn send_frame<S>(sink: &mut S, frame: Frame) -> Result<(), String>
-where
-    S: futures_util::Sink<Message> + Unpin,
-    S::Error: std::fmt::Display,
-{
-    send_with_timeout(sink, into_message(frame)).await
 }
 
 #[cfg(test)]

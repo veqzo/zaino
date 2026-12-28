@@ -24,13 +24,7 @@ mod attachment;
 mod completion;
 mod dock;
 
-#[derive(Default)]
-enum Attachment {
-    #[default]
-    Empty,
-    Uploading,
-    Ready(String, String),
-}
+use attachment::Attachment;
 
 #[derive(Default)]
 pub(super) struct Draft {

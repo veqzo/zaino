@@ -8114,7 +8114,13 @@ async fn composer_upload_queued_file(app: &mut TestAppContext) {
     let mut f = Fixture::new(app).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("notes.md");
-    std::fs::write(&path, "a".repeat(1_250_000)).unwrap();
+    let saved = path.clone();
+    f.runtime
+        .block_on(async {
+            tokio::task::spawn_blocking(move || std::fs::write(saved, "a".repeat(1_250_000))).await
+        })
+        .unwrap()
+        .unwrap();
     f.open_session();
     f.click("session-composer");
     f.view.simulate_input("run");
@@ -8143,7 +8149,13 @@ async fn composer_upload_refusal_keeps_text(app: &mut TestAppContext) {
     let mut f = Fixture::new(app).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("run.exe");
-    std::fs::write(&path, "not text").unwrap();
+    let saved = path.clone();
+    f.runtime
+        .block_on(async {
+            tokio::task::spawn_blocking(move || std::fs::write(saved, "not text")).await
+        })
+        .unwrap()
+        .unwrap();
     f.open_session();
     f.click("session-composer");
     f.view.simulate_input("keep this draft");

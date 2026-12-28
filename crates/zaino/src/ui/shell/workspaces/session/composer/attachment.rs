@@ -1,4 +1,4 @@
-use super::{Attachment, ZainoShell};
+use super::ZainoShell;
 use crate::daemon_client::DaemonClient;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{Context, PathPromptOptions};
@@ -110,4 +110,11 @@ async fn upload(
         }
     }
     Err("Upload incomplete".to_owned())
+}
+#[derive(Default)]
+pub(super) enum Attachment {
+    #[default]
+    Empty,
+    Uploading,
+    Ready(String, String),
 }

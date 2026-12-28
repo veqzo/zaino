@@ -10,11 +10,12 @@ use zaino_protocol::InitializeResult;
 
 use super::{Launch, ZainoShell};
 use crate::daemon_client::DaemonClient;
-use crate::daemon_client::ws::{SshProcess, WsDaemonClient};
+use crate::daemon_client::ws::{RemoteCleanup, WsDaemonClient};
 use crate::daemon_launcher::{
     DaemonLaunchConfig, LaunchedDaemon, ManagedDaemonProcess, RESTART_STOP_TIMEOUT,
     connect_after_restart, connect_or_launch,
 };
+use crate::model::settings::RemoteTransport;
 
 pub(super) type ConnectFuture =
     Pin<Box<dyn Future<Output = Result<ConnectedDaemon, String>> + Send + 'static>>;
@@ -23,16 +24,16 @@ pub(super) struct ConnectedDaemon {
     client: Arc<dyn DaemonClient>,
     init: InitializeResult,
     process: Option<ManagedDaemonProcess>,
-    ssh: Option<SshProcess>,
+    cleanup: Option<RemoteCleanup>,
 }
 
 /// Opens one Daemon connection and completes the `initialize` handshake.
 pub(super) trait Connector: Send + Sync {
     fn connect(
         &self,
-        destination: Option<String>,
+        target: Option<RemoteTransport>,
         launch: Launch,
-        previous_ssh: Option<SshProcess>,
+        previous_cleanup: Option<RemoteCleanup>,
     ) -> ConnectFuture;
 }
 
@@ -41,40 +42,43 @@ struct LiveConnector;
 impl Connector for LiveConnector {
     fn connect(
         &self,
-        destination: Option<String>,
+        target: Option<RemoteTransport>,
         launch: Launch,
-        previous_ssh: Option<SshProcess>,
+        previous_cleanup: Option<RemoteCleanup>,
     ) -> ConnectFuture {
         Box::pin(async move {
-            if let Some(previous) = previous_ssh {
+            if let Some(previous) = previous_cleanup {
                 previous.stop().await;
             }
-            let launched = connect_live(destination, launch).await?;
+            let launched = connect_live(target, launch).await?;
             let mut client = launched.client;
-            let ssh = client.ssh.take();
+            let cleanup = client.cleanup.take();
             Ok(ConnectedDaemon {
                 client: Arc::new(client),
                 init: launched.init,
                 process: launched.process,
-                ssh,
+                cleanup,
             })
         })
     }
 }
 
 async fn connect_live(
-    destination: Option<String>,
+    target: Option<RemoteTransport>,
     launch: Launch,
 ) -> Result<LaunchedDaemon, String> {
-    if let Some(destination) = destination {
-        return WsDaemonClient::connect_ssh(tokio::process::Command::new("ssh"), &destination)
-            .await
-            .map(|(client, init)| LaunchedDaemon {
-                client,
-                init,
-                process: None,
-            })
-            .map_err(|err| err.to_string());
+    if let Some(target) = target {
+        return match target {
+            RemoteTransport::SshBridge { destination } => {
+                WsDaemonClient::connect_ssh(tokio::process::Command::new("ssh"), &destination).await
+            }
+        }
+        .map(|(client, init)| LaunchedDaemon {
+            client,
+            init,
+            process: None,
+        })
+        .map_err(|err| err.to_string());
     }
     let config = DaemonLaunchConfig::from_env().map_err(|err| err.to_string())?;
     match launch {
@@ -97,13 +101,13 @@ struct MockConnector(Arc<dyn DaemonClient>);
 impl Connector for MockConnector {
     fn connect(
         &self,
-        _destination: Option<String>,
+        _target: Option<RemoteTransport>,
         _launch: Launch,
-        previous_ssh: Option<SshProcess>,
+        previous_cleanup: Option<RemoteCleanup>,
     ) -> ConnectFuture {
         let client = Arc::clone(&self.0);
         Box::pin(async move {
-            if let Some(previous) = previous_ssh {
+            if let Some(previous) = previous_cleanup {
                 previous.stop().await;
             }
             let init = client.initialize().await.map_err(|err| err.to_string())?;
@@ -111,7 +115,7 @@ impl Connector for MockConnector {
                 client,
                 init,
                 process: None,
-                ssh: None,
+                cleanup: None,
             })
         })
     }
@@ -126,9 +130,9 @@ impl ZainoShell {
     pub(super) fn start_daemon_connection(&mut self, launch: Launch, cx: &mut Context<Self>) {
         self.reconnect_timer = None;
         let rt = Arc::clone(&self.tokio_rt);
-        let previous = self.ssh.take();
-        let destination = self.daemon.0.clone();
-        let connect = self.connector.connect(destination, launch, previous);
+        let previous = self.cleanup.take();
+        let target = self.remote.clone();
+        let connect = self.connector.connect(target, launch, previous);
         let (tx, rx) = oneshot::channel();
         rt.spawn(async move {
             let outcome = connect.await;
@@ -152,7 +156,7 @@ impl ZainoShell {
     ) {
         match outcome {
             Ok(connected) => {
-                self.ssh = connected.ssh;
+                self.cleanup = connected.cleanup;
                 self.attach_daemon(connected.client, connected.init, connected.process, cx);
                 cx.notify();
             }
@@ -346,7 +350,7 @@ mod tests {
         }
 
         fn attach_ssh_child(&mut self, shell: &Entity<ZainoShell>) -> u32 {
-            use crate::daemon_client::ws::SshProcess;
+            use crate::daemon_client::ssh::SshProcess;
 
             let mut command = sleeper_command();
             let (ssh, pid) = self.rt.block_on(async {
@@ -371,7 +375,9 @@ mod tests {
                     pid,
                 )
             });
-            shell.update(&mut self.view, |shell, _| shell.ssh = Some(ssh));
+            shell.update(&mut self.view, |shell, _| {
+                shell.cleanup = Some(crate::daemon_client::ws::RemoteCleanup::SshBridge(ssh));
+            });
             pid
         }
 

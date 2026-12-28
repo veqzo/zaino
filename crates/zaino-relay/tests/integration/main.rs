@@ -120,3 +120,71 @@ async fn secure_connection_refuses_plaintext_endpoint() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn daemon_delays_record_513_without_disconnect() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let mut first = connect_client(&url, None, daemon.id()).await?;
+    let mut second = connect_client(&url, None, daemon.id()).await?;
+    let start = tokio::time::Instant::now();
+    for n in 1_u16..=513 {
+        let peer = if n % 2 == 0 { &mut first } else { &mut second };
+        daemon.send(peer.client_id(), &n.to_be_bytes()).await?;
+        assert_eq!(peer.recv().await?.1, n.to_be_bytes());
+        if n == 512 {
+            assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        }
+    }
+    assert!(start.elapsed() >= std::time::Duration::from_millis(900));
+    Ok(())
+}
+
+#[tokio::test]
+async fn slow_client_does_not_close_other_routes() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let slow = connect_client(&url, None, daemon.id()).await?;
+    let mut fast = connect_client(&url, None, daemon.id()).await?;
+    let record = vec![42; 65536];
+    for _ in 0..256 {
+        daemon.send(slow.client_id(), &record).await?;
+    }
+    daemon.send(fast.client_id(), b"alive").await?;
+    assert_eq!(fast.recv().await?.1, b"alive");
+    Ok(())
+}
+
+#[tokio::test]
+async fn relay_orders_lifecycle_and_rejects_forged_control() -> anyhow::Result<()> {
+    use zaino_protocol::relay::Event;
+    let (mut daemon, mut client) = pair().await?;
+    let id = client.client_id();
+    client.send(id, b"hello").await?;
+    assert_eq!(daemon.recv_event().await?, Event::Attached(id));
+    assert_eq!(
+        daemon.recv_event().await?,
+        Event::Record(id, b"hello".to_vec())
+    );
+    client.send(0, &[1; 9]).await?;
+    assert_eq!(daemon.recv_event().await?, Event::Detached(id));
+    assert!(client.recv().await.is_err());
+    Ok(())
+}
+
+#[test]
+fn compose_publishes_the_listener_on_loopback() -> anyhow::Result<()> {
+    let compose: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(include_str!("../../../../compose.relay.yaml"))?;
+    let relay = &compose["services"]["relay"];
+    let port = "${ZAINO_RELAY_PORT:-8080}";
+    assert_eq!(
+        relay["ports"][0].as_str(),
+        Some(format!("127.0.0.1:{port}:{port}").as_str())
+    );
+    assert_eq!(
+        relay["environment"]["ZAINO_RELAY_BIND"].as_str(),
+        Some(format!("0.0.0.0:{port}").as_str())
+    );
+    Ok(())
+}

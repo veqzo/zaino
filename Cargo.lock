@@ -7143,6 +7143,7 @@ dependencies = [
  "getrandom 0.4.4",
  "ring",
  "rustls",
+ "serde_yaml_ng",
  "subtle",
  "tokio",
  "tokio-tungstenite",

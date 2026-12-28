@@ -85,11 +85,11 @@ The Client accesses the Store through the Daemon's wire API. The synchronous cor
 
 ### Relay connections
 
-Run `docker compose -f compose.relay.yaml up --build` behind a TLS proxy on the Relay network. Set `ZAINO_RELAY_BIND` to the listening socket address. An empty or absent `ZAINO_RELAY_TOKEN` permits public access. Use WSS outside loopback because the registration message carries the token.
+Run `docker compose -f compose.relay.yaml up --build` to publish the Relay on loopback. Set `ZAINO_RELAY_PORT` to change the default port (8080). Forward WebSocket upgrades from a host TLS proxy to that loopback port. For the standalone binary set `ZAINO_RELAY_BIND` to the listening socket address. An empty or absent `ZAINO_RELAY_TOKEN` permits public access. Use WSS outside loopback because the registration message carries the token.
 
 The Daemon passes its 32-byte persistent Noise private key to `zaino_relay::identity`. HMAC-SHA256 with a fixed domain label derives an independent Ed25519 seed. The registration public key is the 32-byte `daemon_id`. Keep the Noise public key separate for end-to-end authentication. The Relay keeps no key file. It checks a signature over a fresh random challenge before reserving the address.
 
-The WebSocket binds the Daemon address. The Relay assigns each attached Client a random nonzero connection ID. Each binary message carries that ID in eight big-endian bytes and up to 65,536 opaque bytes. The Relay allows 128 messages per connection per one-second window after registration. A disconnect removes the route. A Daemon disconnect also closes its Client routes.
+The WebSocket binds the Daemon address. The Relay assigns each attached Client a random nonzero connection ID. Each binary message carries that ID in eight big-endian bytes and up to 65,536 opaque bytes. The Relay closes a Client on message 129 in a one-second window. After 512 messages in a one-second window it pauses Daemon reads until the window ends. Outbound delivery continues. A full 32-record Client queue drops only that Client. The Daemon reads `Connection::recv_event()` for ordered `Attached`, `Record` and `Detached` events. Only the Relay can send control frames with address zero. A Daemon disconnect closes its Client routes.
 
 ### GPUI source
 

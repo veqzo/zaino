@@ -13,7 +13,7 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, accept_async_with_config, connect_async, tungstenite::Message,
     tungstenite::protocol::WebSocketConfig,
 };
-use zaino_protocol::relay::{ClientId, decode, encode};
+use zaino_protocol::relay::{ClientId, Event, decode, encode};
 
 const DEADLINE: Duration = Duration::from_secs(10);
 /// Public registration key, encoded as raw bytes in pairing metadata.
@@ -66,11 +66,17 @@ impl Connection {
             .await?;
         Ok(())
     }
-    /// Receive the Client address and opaque record.
+    /// Receive the next record, skipping lifecycle events.
     pub async fn recv(&mut self) -> Result<(ClientId, Vec<u8>)> {
-        let data = binary(&mut self.socket).await?;
-        let (client, record) = decode(&data).context("invalid envelope")?;
-        Ok((client, record.to_vec()))
+        loop {
+            if let Event::Record(id, data) = self.recv_event().await? {
+                return Ok((id, data));
+            }
+        }
+    }
+    /// Receive the next lifecycle event or opaque record in route order.
+    pub async fn recv_event(&mut self) -> Result<Event> {
+        Event::from_frame(&binary(&mut self.socket).await?).context("invalid envelope")
     }
 }
 
@@ -121,7 +127,21 @@ async fn connect(
     Ok(Connection { socket, id, client })
 }
 
-type Routes = Arc<Mutex<HashMap<(DaemonId, ClientId), mpsc::Sender<Message>>>>;
+struct Route {
+    tx: mpsc::Sender<Message>,
+    detach: Option<(ClientId, mpsc::OwnedPermit<Message>)>,
+    _lifetime: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Drop for Route {
+    fn drop(&mut self) {
+        if let Some((id, permit)) = self.detach.take() {
+            permit.send(Message::binary(Event::Detached(id).frame()));
+        }
+    }
+}
+
+type Routes = Arc<Mutex<HashMap<(DaemonId, ClientId), Route>>>;
 
 /// Serve connections until the listener fails.
 pub async fn serve(listener: TcpListener, token: Option<String>) -> Result<()> {
@@ -170,14 +190,40 @@ async fn handle(stream: TcpStream, routes: Routes, token: Option<Arc<str>>) -> R
         Ok::<_, anyhow::Error>((socket, id, client))
     })
     .await??;
-    let (tx, rx) = mpsc::channel(32);
+    let (tx, rx) = mpsc::channel(if client == 0 { 512 } else { 32 });
+    let (lifetime, removed) = tokio::sync::oneshot::channel();
     {
         let mut map = routes.lock().await;
-        ensure!(client == 0 || map.contains_key(&(id, 0)));
+
         ensure!(!map.contains_key(&(id, client)));
-        map.insert((id, client), tx);
+        let detach = if client == 0 {
+            None
+        } else {
+            let daemon = &map.get(&(id, 0)).context("unknown daemon")?.tx;
+            // Keep space for detach even if incoming records fill the queue.
+            let permit = daemon
+                .clone()
+                .try_reserve_owned()
+                .map_err(|_| anyhow::anyhow!("daemon busy"))?;
+            daemon
+                .try_send(Message::binary(Event::Attached(client).frame()))
+                .map_err(|_| anyhow::anyhow!("daemon busy"))?;
+            Some((client, permit))
+        };
+        map.insert(
+            (id, client),
+            Route {
+                tx,
+                detach,
+                _lifetime: lifetime,
+            },
+        );
     }
-    let result = forward(&mut socket, &routes, id, client, rx).await;
+    let result = tokio::select! {
+        biased;
+        _ = removed => return Ok(()),
+        result = forward(&mut socket, &routes, id, client, rx) => result,
+    };
     let mut map = routes.lock().await;
     map.remove(&(id, client));
     if client == 0 {
@@ -201,14 +247,18 @@ async fn forward(
     loop {
         tokio::select! {
             out = rx.recv() => timeout(DEADLINE, socket.send(out.context("detached")?)).await??,
-            incoming = socket.next() => {
+            () = tokio::time::sleep_until(window + Duration::from_secs(1)), if client == 0 && count >= 512 => {
+                window = tokio::time::Instant::now();
+                count = 0;
+            }
+            incoming = socket.next(), if client != 0 || count < 512 => {
                 let msg = incoming.context("closed")??;
                 if window.elapsed() >= Duration::from_secs(1) {
                     window = tokio::time::Instant::now();
                     count = 0;
                 }
                 count += 1;
-                ensure!(count <= 128, "rate exceeded");
+                ensure!(client == 0 || count <= 128, "rate exceeded");
                 route(routes, id, client, msg).await?;
             }
         }
@@ -225,11 +275,13 @@ async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) ->
     let (address, _) = decode(data).context("invalid envelope")?;
     ensure!(address != 0 && (client == 0 || client == address));
     let target = if client == 0 { address } else { 0 };
-    let map = routes.lock().await;
+    let mut map = routes.lock().await;
     ensure!(map.contains_key(&(id, client)));
-    if let Some(peer) = map.get(&(id, target)) {
-        peer.try_send(msg)
-            .map_err(|_| anyhow::anyhow!("route busy"))?;
+    if let Some(peer) = map.get(&(id, target))
+        && peer.tx.try_send(msg).is_err()
+    {
+        ensure!(target != 0, "daemon queue full");
+        map.remove(&(id, target));
     }
     Ok(())
 }

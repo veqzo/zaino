@@ -4932,8 +4932,16 @@ async fn harness_death_reports_queued_prompts() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn upload_image() -> anyhow::Result<()> {
-    for scenario in ["images", "text_only"] {
+async fn attachment_delivery_modes_and_image_fallback() -> anyhow::Result<()> {
+    for (scenario, mode, image_file) in [
+        ("images", "immediate", true),
+        ("text_only", "immediate", true),
+        ("reject_image", "immediate", true),
+        ("images", "queue", true),
+        ("images", "interrupt", true),
+        ("images", "interrupt", false),
+        ("images", "immediate", false),
+    ] {
         let dir = tempfile::tempdir()?;
         let output = dir.path().join("prompt");
         let (harness, mut ws, session) = start_fake_with_args(
@@ -4942,20 +4950,41 @@ async fn upload_image() -> anyhow::Result<()> {
         )
         .await?;
         let image = json!({"session_id":session["id"],"name":"screen.png","mime":"image/png","offset":0,"total":68,"data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="});
-        let reply = send_rpc(&mut ws, 10, "session.upload", Some(image)).await?;
-        let path = reply["result"]["path"].as_str().expect("uploaded image");
+        let (name, upload) = if image_file {
+            ("screen.png", image)
+        } else {
+            (
+                "notes.txt",
+                json!({"session_id":session["id"],"name":"notes.txt","mime":"text/plain","offset":0,"total":5,"data":"bm90ZXM="}),
+            )
+        };
+        let reply = send_rpc(&mut ws, 10, "session.upload", Some(upload)).await?;
+        let path = reply["result"]["path"].as_str().expect("uploaded file");
+        if mode != "immediate" {
+            let first = send_rpc(
+                &mut ws,
+                11,
+                METHOD_SESSION_PROMPT,
+                Some(json!({"session_id":session["id"],"text":"hold"})),
+            )
+            .await?;
+            assert!(first["error"].is_null(), "{first}");
+        }
         let text = "review";
         let reply = send_rpc(
             &mut ws,
-            11,
+            12,
             METHOD_SESSION_PROMPT,
-            Some(json!({"session_id":session["id"],"text":text,"attachments":[{"name":"screen.png","path":path}]})),
+            Some(json!({"session_id":session["id"],"text":text,"mode":mode,"attachments":[{"name":name,"path":path}]})),
         )
         .await?;
         assert!(reply["error"].is_null(), "{reply}");
-        wait_for_event(&mut ws, |ev| ev["event"]["kind"] == "agent_message_chunk").await?;
-        let params: Value = serde_json::from_slice(&std::fs::read(output)?)?;
-        if scenario == "images" {
+        wait_for_event(&mut ws, |ev| ev["event"]["text"] == "echo:review").await?;
+        let params: Value = serde_json::from_slice(&std::fs::read(&output)?)?;
+        if scenario == "reject_image" {
+            assert_eq!(std::fs::read(output.with_extension("rejected"))?, b"image");
+        }
+        if scenario == "images" && image_file {
             assert_eq!(
                 params["prompt"][1],
                 json!({"type":"image","mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="})
@@ -4963,9 +4992,9 @@ async fn upload_image() -> anyhow::Result<()> {
         } else {
             assert_eq!(
                 params["prompt"],
-                json!([{"type":"text","text":text},{"type":"text","text":format!("\n\nAttachment (screen.png): {path}")}])
+                json!([{"type":"text","text":text},{"type":"text","text":format!("\n\nAttachment ({name}): {path}")}])
             );
-            assert_eq!(std::fs::read(path)?.len(), 68);
+            assert_eq!(std::fs::read(path)?.len(), if image_file { 68 } else { 5 });
         }
         harness.handle.shutdown().await;
     }
@@ -5258,6 +5287,51 @@ async fn steer_refused_with_image_attachment_and_allows_text_attachment() -> any
             .count(),
         2
     );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_queued_attachment_fails_before_submission() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let output = dir.path().join("prompt");
+    let (harness, mut ws, session) = start_fake_with_args(
+        "slow_reply",
+        vec!["--record-prompt".into(), output.display().to_string()],
+    )
+    .await?;
+    let id = &session["id"];
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let upload = send_rpc(&mut ws,4,"session.upload",Some(json!({"session_id":id,"name":"notes.txt","mime":"text/plain","offset":0,"total":5,"data":"bm90ZXM="}))).await?;
+    let path = upload["result"]["path"].as_str().expect("uploaded note");
+    let first = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id":id,"text":"first"})),
+    )
+    .await?;
+    assert!(first["error"].is_null(), "{first}");
+    let queued=send_rpc(&mut ws,6,METHOD_SESSION_PROMPT,Some(json!({"session_id":id,"text":"review","mode":"queue","prompt_id":"queued","attachments":[{"name":"notes.txt","path":path}]}))).await?;
+    assert!(queued["error"].is_null(), "{queued}");
+    std::fs::write(path, b"other")?;
+    let (failure, events) =
+        wait_for_event(&mut observer, |ev| ev["event"]["prompt_id"] == "queued").await?;
+    assert_eq!(failure["event"]["kind"], "queued_prompt_failed");
+    assert_eq!(
+        failure["event"]["text"],
+        "review\n\nAttached file: notes.txt"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| ev["event"]["kind"] == "prompt_submitted")
+            .count(),
+        1
+    );
+    let params: Value = serde_json::from_slice(&std::fs::read(output)?)?;
+    assert_eq!(params["prompt"][0]["text"], "first");
     harness.handle.shutdown().await;
     Ok(())
 }

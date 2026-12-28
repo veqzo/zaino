@@ -597,7 +597,7 @@ impl Agent<'_> {
                         "_meta": {"steering": {"supported": self.scenario == "steering"}},
                         "agentCapabilities": {
                             "loadSession": supports_load,
-                            "promptCapabilities":{"image":self.scenario == "images"}
+                            "promptCapabilities":{"image":matches!(self.scenario.as_str(),"images"|"reject_image")}
                         }
                     }
                 }),
@@ -831,6 +831,24 @@ impl Agent<'_> {
     }
 
     fn prompt(&mut self, id: Option<Value>, params: Option<&Value>) -> AgentResult {
+        if self.scenario == "reject_image"
+            && params.is_some_and(|p| p["prompt"][1]["type"] == "image")
+        {
+            let record = self
+                .args
+                .windows(2)
+                .find(|pair| pair[0] == "--record-prompt")
+                .ok_or("missing output")?;
+            std::fs::write(
+                std::path::Path::new(&record[1]).with_extension("rejected"),
+                "image",
+            )?;
+            send_json(
+                &mut self.stdout,
+                &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"unsupported image"}}),
+            )?;
+            return Ok(None);
+        }
         if self.scenario == "text_only"
             && params
                 .and_then(|p| p["prompt"].as_array())
@@ -987,6 +1005,7 @@ impl Agent<'_> {
                 return Ok(Some(ExitCode::from(42)));
             }
             "steering" => self.steering_turn()?,
+            "images" if prompt_text == "hold" => self.slow_reply(None)?,
             "slow_reply" => self.slow_reply(attachment.filter(|_| prompt_text == "review"))?,
             "hold_open" | "orchestration"
                 if (self.scenario == "hold_open" && !(self.ignore_cancel && self.loaded))

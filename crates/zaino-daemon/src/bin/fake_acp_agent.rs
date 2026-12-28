@@ -1244,9 +1244,7 @@ impl Agent<'_> {
                 "promptRequired"
             } else {
                 if text == "adjust with note" {
-                    let path = message["params"]["prompt"][1]["text"]
-                        .as_str()
-                        .ok_or("missing note path")?;
+                    let path = self.note_path(message["params"]["prompt"][1]["text"].as_str())?;
                     assert_eq!(std::fs::read(path)?, b"notes");
                 } else {
                     assert_eq!(text, "adjust");
@@ -1260,12 +1258,25 @@ impl Agent<'_> {
         }
         Ok("cancelled")
     }
+    fn note_path(&self, block: Option<&str>) -> Result<String, Box<dyn std::error::Error>> {
+        let receipt = self
+            .args
+            .windows(2)
+            .find(|pair| pair[0] == "--receipt")
+            .ok_or("missing receipt")?;
+        let path = std::fs::read_to_string(&receipt[1])?;
+        assert_eq!(
+            block.ok_or("missing attachment")?,
+            format!("\n\nAttachment (notes.txt): {path}")
+        );
+        Ok(path)
+    }
     fn slow_reply(
         &mut self,
         attachment: Option<&str>,
     ) -> Result<&'static str, Box<dyn std::error::Error>> {
-        if let Some(path) = attachment {
-            let bytes = std::fs::read(path)?;
+        if let Some(block) = attachment {
+            let bytes = std::fs::read(self.note_path(Some(block))?)?;
             send_update(
                 &mut self.stdout,
                 &self.session_id,

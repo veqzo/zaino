@@ -21,7 +21,7 @@ struct UploadedFile {
 }
 
 pub(super) struct VerifiedAttachment {
-    pub(super) path: String,
+    pub(super) text: String,
     pub(super) image: Option<Value>,
 }
 
@@ -68,7 +68,7 @@ impl super::SessionEntry {
             let image = (image && include_image).then(|| {
                 serde_json::json!({"type":"image","mimeType":file.mime,"data":STANDARD.encode(bytes)})
             });
-            Some(VerifiedAttachment {path,image})
+            Some(VerifiedAttachment {text:format!("\n\nAttachment ({}): {path}",file.name),image})
         }).await.ok().flatten();
         verified.map(Some).ok_or(unavailable)
     }

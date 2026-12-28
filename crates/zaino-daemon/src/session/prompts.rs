@@ -308,7 +308,7 @@ impl SessionManager {
                     .into(),
             }));
         }
-        acp.steer(&agent_id, &text, attachment.map(|file| file.path))
+        acp.steer(&agent_id, &text, attachment.map(|file| file.text))
             .await?;
         let mut record = entry.record.lock().await;
         record_and_emit(

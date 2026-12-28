@@ -4646,7 +4646,13 @@ async fn upload_security_contract() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn upload_large_text_attachment() -> anyhow::Result<()> {
-    let (harness, mut ws, session) = start_fake_with_args("slow_reply", vec![]).await?;
+    let dir = tempfile::tempdir()?;
+    let receipt = dir.path().join("receipt");
+    let (harness, mut ws, session) = start_fake_with_args(
+        "slow_reply",
+        vec!["--receipt".into(), receipt.display().to_string()],
+    )
+    .await?;
     let mut path = String::new();
     for index in 0..5 {
         let reply = send_rpc(&mut ws, 10 + index, "session.upload", Some(json!({
@@ -4718,6 +4724,7 @@ async fn upload_large_text_attachment() -> anyhow::Result<()> {
         std::fs::remove_file(&path)?;
         std::fs::copy(copy, &path)?;
     }
+    std::fs::write(receipt, &path)?;
     for (number, text, attachments) in [
         (15, "first", json!([])),
         (16, "review", json!([{"name":"notes.txt","path":path}])),
@@ -4956,7 +4963,7 @@ async fn upload_image() -> anyhow::Result<()> {
         } else {
             assert_eq!(
                 params["prompt"],
-                json!([{"type":"text","text":text},{"type":"text","text":path}])
+                json!([{"type":"text","text":text},{"type":"text","text":format!("\n\nAttachment (screen.png): {path}")}])
             );
             assert_eq!(std::fs::read(path)?.len(), 68);
         }
@@ -5172,7 +5179,13 @@ async fn steer_requires_running_turn() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn steer_refused_with_image_attachment_and_allows_text_attachment() -> anyhow::Result<()> {
-    let (harness, mut ws, session) = start_fake_with_args("steering", vec![]).await?;
+    let dir = tempfile::tempdir()?;
+    let receipt = dir.path().join("receipt");
+    let (harness, mut ws, session) = start_fake_with_args(
+        "steering",
+        vec!["--receipt".into(), receipt.display().to_string()],
+    )
+    .await?;
     assert_eq!(session["supports_steer"], true, "{session}");
     let id = &session["id"];
     let first = send_rpc(
@@ -5220,6 +5233,7 @@ async fn steer_refused_with_image_attachment_and_allows_text_attachment() -> any
     let note_path = uploaded_note["result"]["path"]
         .as_str()
         .expect("uploaded note");
+    std::fs::write(receipt, note_path)?;
     let accepted = send_rpc(
         &mut ws,
         8,

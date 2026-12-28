@@ -516,6 +516,7 @@ impl AcpClient {
 
         Ok((
             Self {
+                steering: std::sync::OnceLock::new(),
                 next_id: AtomicI64::new(1),
                 input_limit,
                 outbound: out_tx,

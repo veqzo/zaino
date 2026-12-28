@@ -118,3 +118,16 @@ pub(super) enum Attachment {
     Uploading,
     Ready(String, String),
 }
+
+impl Attachment {
+    pub(super) fn button_label(&self) -> (&'static str, String) {
+        match self {
+            Attachment::Empty => ("session-attach", "+".to_owned()),
+            Attachment::Uploading => ("session-attach", "Uploading…".to_owned()),
+            Attachment::Ready(name, _) => (
+                "session-attached",
+                format!("{} ×", name.chars().take(18).collect::<String>()),
+            ),
+        }
+    }
+}

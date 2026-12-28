@@ -8226,3 +8226,73 @@ async fn queued_failure_moves_from_composer_to_timeline(app: &mut TestAppContext
     f.wait("session-queued-failure-2");
     assert!(f.view.drawn_bounds("queued-prompt").is_none());
 }
+
+#[gpui::test]
+async fn steer_composer_sends_without_queueing(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.client.set_steering(&f.session_id);
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("run");
+    f.press_enter();
+    f.wait("session-cancel");
+    f.click("session-composer");
+    f.view.simulate_input("adjust");
+    f.click("session-steer");
+    f.wait_until("steer accepted", |f| {
+        f.root_shell.read_with(&f.view, |shell, _| {
+            shell.workspace_shell.sessions.draft_text(&f.session_id) == Some("")
+        })
+    });
+    let calls = f.client.session_prompt_calls();
+    assert_eq!(calls[1].mode, zaino_protocol::PromptMode::Steer);
+    assert_eq!(calls[1].text, "adjust");
+    assert!(f.view.drawn_bounds("queued-prompt").is_none());
+}
+
+#[gpui::test]
+async fn steer_hidden_when_unsupported(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("run");
+    f.press_enter();
+    f.wait("session-cancel");
+    f.click("session-composer");
+    f.view.simulate_input("adjust");
+    f.wait("session-queue");
+    assert!(f.view.drawn_bounds("session-steer").is_none());
+}
+
+#[gpui::test]
+async fn steer_refusal_keeps_draft(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.client.set_steering(&f.session_id);
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("run");
+    f.press_enter();
+    f.wait("session-cancel");
+    let hold = f.client.hold_session_prompt();
+    f.click("session-composer");
+    f.view.simulate_input("adjust");
+    f.click("session-steer");
+    hold.send(Err(crate::daemon_client::DaemonClientError::Rpc {
+        code: -32000,
+        message: "Harness did not confirm steering the running turn".to_owned(),
+        data: None,
+    }))
+    .unwrap();
+    f.wait_until("steer refusal settled", |f| {
+        toast_ends_with(f, "Harness did not confirm steering the running turn")
+    });
+    let draft = f.root_shell.read_with(&f.view, |shell, _| {
+        shell
+            .workspace_shell
+            .sessions
+            .draft_text(&f.session_id)
+            .map(str::to_owned)
+    });
+    assert_eq!(draft.as_deref(), Some("adjust"));
+    assert!(f.view.drawn_bounds("queued-prompt").is_none());
+}

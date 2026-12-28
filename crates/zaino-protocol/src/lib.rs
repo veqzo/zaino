@@ -15,6 +15,7 @@ mod methods;
 mod packages;
 mod progress;
 pub mod rich_view;
+pub mod upload;
 pub use progress::{
     BindingSource, METHOD_SESSION_PROGRESS_PIN, METHOD_SESSION_PROGRESS_REFRESH,
     METHOD_SESSION_PROGRESS_SHOWN, METHOD_SESSION_PROGRESS_UNPIN, ParentSpec, PinProgressParams,
@@ -22,6 +23,7 @@ pub use progress::{
     StepEntry, StepStatus, TicketBinding, TicketData, TicketError, TicketSnapshot, TicketState,
     UNKNOWN_TICKET, main_plan_entries, parse_ticket_reference,
 };
+pub use upload::METHOD_SESSION_UPLOAD;
 mod rtk;
 mod text;
 mod usage;

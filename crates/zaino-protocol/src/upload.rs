@@ -1,0 +1,29 @@
+//! Connection-local file transfer. Send chunks sequentially.
+use serde::{Deserialize, Serialize};
+
+/// Append a chunk to the current upload.
+pub const METHOD_SESSION_UPLOAD: &str = "session.upload";
+
+/// Metadata must match across chunks. Offset zero starts a new transfer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Chunk {
+    /// Destination Session.
+    pub session_id: String,
+    /// Display name only.
+    pub name: String,
+    /// Declared media type.
+    pub mime: String,
+    /// Decoded byte position.
+    pub offset: usize,
+    /// Expected decoded file length.
+    pub total: usize,
+    /// Standard base64.
+    pub data: String,
+}
+
+/// Acknowledgement of one chunk.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Receipt {
+    /// Absolute Daemon path after the final chunk.
+    pub path: Option<String>,
+}

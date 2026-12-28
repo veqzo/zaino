@@ -4491,6 +4491,134 @@ async fn prompt_id_must_fit_history_limit() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn upload_security_contract() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("slow_reply", vec![]).await?;
+    let valid = json!({"session_id":session["id"],"name":"notes.txt","mime":"text/plain","offset":0,"total":1,"data":"YQ=="});
+    let mut accepted = Vec::new();
+    for (i, (key, value)) in [
+        ("name", json!("../notes.txt")),
+        ("name", json!("C:\\notes.txt")),
+        ("name", json!("run.exe")),
+        ("mime", json!("application/octet-stream")),
+        ("data", json!("AA==")),
+        ("total", json!(10_485_761)),
+        ("total", json!(0)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut bad = valid.clone();
+        bad[key] = value.clone();
+        let reply = send_rpc(&mut ws, 10 + i64::try_from(i)?, "session.upload", Some(bad)).await?;
+        if reply["error"]["code"] != -32602 {
+            accepted.push(value);
+        }
+    }
+    assert!(accepted.is_empty(), "{accepted:?}");
+    let mut partial = valid.clone();
+    partial["total"] = json!(2);
+    let mut next = partial.clone();
+    next["offset"] = json!(1);
+    send_rpc(&mut ws, 17, "session.upload", Some(partial.clone())).await?;
+    let cancelled = send_rpc(&mut ws, 18, "session.upload", Some(json!({"cancel":true}))).await?;
+    assert!(cancelled["error"].is_null());
+    assert!(
+        send_rpc(&mut ws, 19, "session.upload", Some(next.clone())).await?["error"].is_object()
+    );
+    let reply = send_rpc(&mut ws, 20, "session.upload", Some(valid.clone())).await?;
+    let path = std::path::Path::new(reply["result"]["path"].as_str().unwrap());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            path.parent().unwrap().metadata()?.permissions().mode() & 0o077,
+            0
+        );
+    }
+    send_rpc(&mut ws, 22, "session.upload", Some(partial)).await?;
+    drop(ws);
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    assert!(send_rpc(&mut ws, 23, "session.upload", Some(next)).await?["error"].is_object());
+    let root = path.parent().unwrap();
+    assert_eq!(root.read_dir()?.count(), 1);
+    #[cfg(unix)]
+    {
+        let foreign = tempfile::tempdir()?;
+        let moved = root.with_extension("moved");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Move the attachment directory aside for symlink substitution"
+        )]
+        std::fs::rename(root, &moved)?;
+        std::os::unix::fs::symlink(foreign.path(), root)?;
+        let refused = send_rpc(&mut ws, 24, "session.upload", Some(valid)).await?;
+        std::fs::remove_file(root)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Restore the original directory before archive"
+        )]
+        std::fs::rename(moved, root)?;
+        assert!(refused["error"].is_object());
+        assert_eq!(foreign.path().read_dir()?.count(), 0);
+    }
+    send_rpc(
+        &mut ws,
+        21,
+        METHOD_SESSION_ARCHIVE,
+        Some(json!({"session_id":session["id"]})),
+    )
+    .await?;
+    assert!(!path.exists());
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_large_text_attachment() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("slow_reply", vec![]).await?;
+    let mut path = String::new();
+    for index in 0..5 {
+        let reply = send_rpc(&mut ws, 10 + index, "session.upload", Some(json!({
+            "session_id":session["id"], "name":"notes.txt", "mime":"text/plain",
+            "offset":index * 250_000, "total":1_250_000, "data":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "a".repeat(250_000))
+        }))).await?;
+        assert!(reply["error"].is_null(), "{reply}");
+        if index == 4 {
+            path = reply["result"]["path"].as_str().unwrap().to_owned();
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&path)?, "a".repeat(1_250_000));
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    for (number, text) in [
+        (15, "first".to_owned()),
+        (16, format!("review\n\nAttachment (notes.txt): {path}")),
+    ] {
+        let reply = send_rpc(
+            &mut ws,
+            number,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id":session["id"],"text":text,"mode":"queue"})),
+        )
+        .await?;
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+    drop(ws);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        wait_for_event(&mut observer, |ev| {
+            ev["event"]["text"] == "read 1250000 bytes"
+        }),
+    )
+    .await??;
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn prompt_queue_survives_disconnect_in_order() -> anyhow::Result<()> {
     let (harness, mut ws, session) = start_fake_with_args("slow_reply", vec![]).await?;
     let id = &session["id"];

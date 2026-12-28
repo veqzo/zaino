@@ -82,6 +82,7 @@ methods! {
     SessionArchive => METHOD_SESSION_ARCHIVE,
     SessionSubscribe => METHOD_SESSION_SUBSCRIBE,
     SessionImageRead => METHOD_SESSION_IMAGE_READ,
+    SessionUpload => METHOD_SESSION_UPLOAD,
     SessionProgressRefresh => METHOD_SESSION_PROGRESS_REFRESH,
     SessionProgressShown => METHOD_SESSION_PROGRESS_SHOWN,
     SessionProgressPin => METHOD_SESSION_PROGRESS_PIN,

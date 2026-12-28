@@ -84,6 +84,7 @@ fn rule(method: Method, params: Option<&Value>) -> Rule {
         Method::RtkStatus => follows(vec![Lane::Rtk, Lane::Store]),
         Method::SessionPrompt
         | Method::SessionCancel
+        | Method::SessionUpload
         | Method::SessionSetModel
         | Method::SessionSetMode
         | Method::SessionPermission

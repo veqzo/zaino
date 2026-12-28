@@ -1,11 +1,11 @@
 ---
 name: rich-views
-description: Use Rich Views when a picture explains structure, numbers or comparisons better than text; keep short answers as text.
+description: Load this before you answer whenever the answer compares numbers or explains how parts connect or how something flows, even if nobody asked for a picture. It tells you to draw it with render_view. Skip it for short factual answers.
 ---
 
 # Rich Views
 
-Call `render_view` when a picture explains more than text, even if the user did not ask for a view.
+With this skill, do not wait to be asked: call `render_view` when a picture explains more than text.
 Use text instead for short answers, a single fact or a simple explanation.
 Good cases: structure or flow (`graph`), key numbers (`metric`), comparisons (`chart` or `table`), side-by-side details (`tabs`), a short note (`callout`), or a file to open (`file_link`).
 Use only widgets that fit the content. Prefer one focused view over a long pile of widgets.

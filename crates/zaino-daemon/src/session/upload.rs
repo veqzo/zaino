@@ -179,12 +179,14 @@ impl super::SessionManager {
             }
             let mut dir = entry.attachments.lock().await;
             if dir.is_none() {
-                let mut builder = tempfile::Builder::new();
+                let builder = tempfile::Builder::new();
                 #[cfg(unix)]
-                {
+                let builder = {
                     use std::os::unix::fs::PermissionsExt as _;
+                    let mut builder = builder;
                     builder.permissions(std::fs::Permissions::from_mode(0o700));
-                }
+                    builder
+                };
                 *dir = Some(Attachments {
                     root: builder.tempdir().map_err(io_error)?,
                     files: std::collections::HashMap::new(),

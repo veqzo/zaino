@@ -482,7 +482,7 @@ impl ZainoShell {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(in crate::ui::shell) fn edit_prompt(
         &mut self,
         id: &str,

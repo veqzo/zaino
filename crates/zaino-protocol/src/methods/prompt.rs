@@ -39,6 +39,8 @@ pub enum PromptMode {
     Immediate,
     /// Wait for preceding turns.
     Queue,
+    /// Inject text into the running turn.
+    Steer,
     /// Cancel the active turn and run this prompt next.
     Interrupt,
 }

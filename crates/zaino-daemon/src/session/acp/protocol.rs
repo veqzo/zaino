@@ -138,7 +138,37 @@ impl AcpClient {
             .and_then(|caps| caps.get("loadSession"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        self.steering.get_or_init(|| {
+            result
+                .pointer("/_meta/steering/supported")
+                .and_then(Value::as_bool)
+                == Some(true)
+        });
         Ok(supports_load)
+    }
+
+    pub(crate) fn supports_steer(&self, harness: Option<zaino_harness::Harness>) -> bool {
+        self.steering.get() == Some(&true)
+            && harness.is_none_or(zaino_harness::Harness::supports_steer)
+    }
+
+    pub(crate) async fn steer(&self, id: &str, text: &str) -> Result<(), AcpError> {
+        let method = "_session/steering";
+        let params = json!({
+            "sessionId": id,
+            "prompt": [{"type":"text","text":text}],
+            "_meta": {"steering":{"idleBehavior":"promptRequired"}}
+        });
+        let result = self
+            .request(method, params, Some(ACP_HANDSHAKE_TIMEOUT))
+            .await?;
+        if result["outcome"] != "injected" {
+            return Err(AcpError::InvalidResponse {
+                method,
+                detail: "Harness did not confirm steering the running turn".into(),
+            });
+        }
+        Ok(())
     }
 
     /// Creates an ACP Session and returns its ID and advertised selections.

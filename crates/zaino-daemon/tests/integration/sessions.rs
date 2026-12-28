@@ -4886,3 +4886,140 @@ async fn changed_image_is_refused_before_the_turn() -> anyhow::Result<()> {
     harness.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn steer_running_turn_once() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("steering", vec![]).await?;
+    assert_eq!(session["supports_steer"], true, "{session}");
+    let id = &session["id"];
+    for (number, text, mode) in [
+        (4, "first", "immediate"),
+        (5, "adjust", "steer"),
+        (6, "adjust", "steer"),
+    ] {
+        let reply = send_rpc(
+            &mut ws,
+            number,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id":id,"text":text,"mode":mode,"prompt_id":text})),
+        )
+        .await?;
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+    let history = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id":id,"after_seq":0})),
+    )
+    .await?;
+    let events = history["result"]["events"].as_array().expect("events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| ev["event"]["kind"] == "prompt_submitted")
+            .count(),
+        2
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn steer_refused_without_capability() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("hold_open", vec![]).await?;
+    assert_eq!(session["supports_steer"], false, "{session}");
+    let id = &session["id"];
+    let first = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "first", "mode": "immediate", "prompt_id": "first"})),
+    )
+    .await?;
+    assert!(first["error"].is_null(), "{first}");
+    let refused = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "adjust", "mode": "steer", "prompt_id": "adjust"})),
+    )
+    .await?;
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("steering"),
+        "expected steering refusal error, got: {refused}"
+    );
+    let history = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id":id,"after_seq":0})),
+    )
+    .await?;
+    let events = history["result"]["events"].as_array().expect("events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| ev["event"]["kind"] == "prompt_submitted")
+            .count(),
+        1
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn steer_rejected_by_harness_is_not_recorded() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("steering", vec![]).await?;
+    let id = &session["id"];
+    let first = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "first", "mode": "immediate", "prompt_id": "first"})),
+    )
+    .await?;
+    assert!(first["error"].is_null(), "{first}");
+    let rejected = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "reject", "mode": "steer", "prompt_id": "reject"})),
+    )
+    .await?;
+    assert!(!rejected["error"].is_null(), "expected error: {rejected}");
+    let history = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id":id,"after_seq":0})),
+    )
+    .await?;
+    let events = history["result"]["events"].as_array().expect("events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| ev["event"]["kind"] == "prompt_submitted")
+            .count(),
+        1
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn steer_requires_running_turn() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("steering", vec![]).await?;
+    let id = &session["id"];
+    let reply = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "adjust", "mode": "steer", "prompt_id": "adjust"})),
+    )
+    .await?;
+    assert!(!reply["error"].is_null(), "expected error: {reply}");
+    harness.handle.shutdown().await;
+    Ok(())
+}

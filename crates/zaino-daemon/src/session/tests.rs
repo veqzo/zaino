@@ -394,6 +394,7 @@ fn test_session_record() -> (SessionRecord, Notifier, tempfile::TempDir) {
     let dir = tmp.path().to_path_buf();
     let store = SessionDiskStore::new(&dir);
     let dto = SessionDto {
+        supports_steer: false,
         progress: None,
         id: "sess-1".into(),
         workspace_id: "ws-1".into(),
@@ -507,6 +508,7 @@ fn request_permission_cancels_oversized_and_all_oversized_options() {
 
 fn test_session_dto(id: &str) -> SessionDto {
     SessionDto {
+        supports_steer: false,
         progress: None,
         id: id.into(),
         workspace_id: "ws-1".into(),

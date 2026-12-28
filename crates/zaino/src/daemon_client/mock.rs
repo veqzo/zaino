@@ -729,6 +729,20 @@ impl MockDaemonClient {
         }
     }
 
+    /// Advertises steering for a live test Session.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_steering(&self, id: &str) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .expect("mock lock")
+            .iter_mut()
+            .find(|session| session.id == id)
+        {
+            session.supports_steer = true;
+        }
+    }
+
     /// Replaces a Session's Daemon-reported state.
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn set_session_state(&self, id: &str, state: SessionStateKind) {
@@ -1940,6 +1954,7 @@ impl DaemonClient for MockDaemonClient {
                 })?;
             let id = format!("sess-{}", guard.len() + 1);
             let session = SessionDto {
+                supports_steer: false,
                 progress: None,
                 mode: None,
                 id,

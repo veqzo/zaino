@@ -11,6 +11,7 @@ mod offline;
 pub(crate) mod packages;
 mod palette;
 pub(crate) mod quit;
+mod reconnect;
 mod restart;
 #[cfg(all(test, debug_assertions))]
 mod scale_layout;
@@ -46,14 +47,11 @@ use zaino_protocol::{InitializeResult, SessionDto, SessionGetParams, ShownSessio
 
 use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
-use crate::daemon_launcher::{
-    DaemonLaunchConfig, ManagedDaemonProcess, RESTART_STOP_TIMEOUT, connect_after_restart,
-    connect_or_launch,
-};
+use crate::daemon_launcher::ManagedDaemonProcess;
 use crate::model::workspaces::Tab;
 use crate::model::{
-    AgentConfigMode, ConnectionState, NavRoute, ShellState, SidebarItem, SyncAction, SyncBadge,
-    SyncViewModel,
+    AgentConfigMode, ConnectionState, NavRoute, ReconnectBackoff, ShellState, SidebarItem,
+    SyncAction, SyncBadge, SyncViewModel,
 };
 use crate::theme::{colors, layout, unit};
 use crate::ui::agent_config::AgentConfigFiles;
@@ -192,6 +190,11 @@ pub struct ZainoShell {
     managed_daemon: Option<ManagedDaemonProcess>,
     ssh: Option<crate::daemon_client::ws::SshProcess>,
     connecting: Option<gpui::Task<()>>,
+    connector: Arc<dyn reconnect::Connector>,
+    reconnect_backoff: ReconnectBackoff,
+    reconnect_timer: Option<gpui::Task<()>>,
+    auto_reconnect: bool,
+    notification_listener: Option<gpui::Task<()>>,
     pub(crate) quitting: bool,
     leave: leave::Leave,
     files_view: gpui::Entity<AgentConfigFiles>,
@@ -291,6 +294,7 @@ impl ZainoShell {
     ) -> Self {
         let settings_page = cx.new(|cx| SettingsPage::in_memory(Arc::clone(&tokio_rt), cx));
         let mut shell = Self::build(tokio_rt, fonts, settings_page, cx);
+        shell.connector = reconnect::mock_connector(client.clone());
         shell.attach_daemon(client, init, None, cx);
         shell
     }
@@ -320,64 +324,6 @@ impl ZainoShell {
         cx.notify();
     }
 
-    fn start_daemon_connection(&mut self, launch: Launch, cx: &mut Context<Self>) {
-        let rt = Arc::clone(&self.tokio_rt);
-        let previous = self.ssh.take();
-        let destination = self.daemon.0.clone();
-        let (tx, rx) = oneshot::channel();
-        rt.spawn(async move {
-            if let Some(previous) = previous {
-                previous.stop().await;
-            }
-            let outcome = if let Some(destination) = destination {
-                crate::daemon_client::WsDaemonClient::connect_ssh(
-                    tokio::process::Command::new("ssh"),
-                    &destination,
-                )
-                .await
-                .map(|(client, init)| crate::daemon_launcher::LaunchedDaemon {
-                    client,
-                    init,
-                    process: None,
-                })
-                .map_err(|err| err.to_string())
-            } else {
-                match DaemonLaunchConfig::from_env() {
-                    Ok(config) => match launch {
-                        Launch::Fresh => connect_or_launch(&config).await,
-                        Launch::AfterRestart(previous) => {
-                            connect_after_restart(&config, previous, RESTART_STOP_TIMEOUT).await
-                        }
-                    }
-                    .map_err(|err| err.to_string()),
-                    Err(err) => Err(err.to_string()),
-                }
-            };
-            drop(tx.send(outcome));
-        });
-
-        self.connecting = Some(cx.spawn(async move |this, cx| {
-            let outcome = rx
-                .await
-                .unwrap_or_else(|_| Err("daemon connection task stopped unexpectedly".to_owned()));
-            drop(this.update(cx, |shell, cx| {
-                match outcome {
-                    Ok(mut launched) => {
-                        shell.ssh = launched.client.ssh.take();
-                        let client: Arc<dyn DaemonClient> = Arc::new(launched.client);
-                        shell.attach_daemon(client, launched.init, launched.process, cx);
-                    }
-                    Err(reason) => {
-                        tracing::warn!("zaino-daemon unavailable; entering offline state");
-                        shell.connection.mark_offline(reason);
-                        shell.retry_focus_pending = true;
-                    }
-                }
-                cx.notify();
-            }));
-        }));
-    }
-
     /// Wires a connected client into the shell and every child view.
     fn attach_daemon(
         &mut self,
@@ -386,6 +332,9 @@ impl ZainoShell {
         process: Option<ManagedDaemonProcess>,
         cx: &mut Context<Self>,
     ) {
+        self.reconnect_timer = None;
+        self.auto_reconnect = false;
+        self.reconnect_backoff.reset();
         let sessions_supported = init.capabilities.sessions;
         self.usage.set_supported(init.capabilities.usage);
         let lineup_daemons = if init.capabilities.lineups {
@@ -440,7 +389,8 @@ impl ZainoShell {
         self.publish_models(cx);
     }
 
-    fn listen_for_daemon_notifications(&self, cx: &mut Context<Self>) {
+    fn listen_for_daemon_notifications(&mut self, cx: &mut Context<Self>) {
+        self.notification_listener = None;
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -448,57 +398,55 @@ impl ZainoShell {
         let client = Arc::downgrade(&client);
         let executor = cx.background_executor().clone();
 
-        cx.spawn(async move |this, cx| {
-            loop {
-                match notifications.recv().await {
-                    Ok(DaemonNotification::SessionEvent(event)) => {
-                        let event = Self::prepare_session_event(event, &executor).await;
-                        let updated = this.update(cx, |shell, cx| {
-                            if shell
-                                .client
-                                .as_ref()
-                                .is_some_and(|current| client.ptr_eq(&Arc::downgrade(current)))
-                            {
-                                shell.queue_session_event(event, cx);
+        self.notification_listener =
+            Some(cx.spawn(async move |this, cx| {
+                loop {
+                    match notifications.recv().await {
+                        Ok(DaemonNotification::SessionEvent(event)) => {
+                            let event = Self::prepare_session_event(event, &executor).await;
+                            let updated =
+                                this.update(cx, |shell, cx| {
+                                    if shell.client.as_ref().is_some_and(|current| {
+                                        client.ptr_eq(&Arc::downgrade(current))
+                                    }) {
+                                        shell.queue_session_event(event, cx);
+                                    }
+                                });
+                            if updated.is_err() {
+                                break;
                             }
-                        });
-                        if updated.is_err() {
-                            break;
                         }
-                    }
-                    // `ListFeed` reads these. They change nothing on screen by themselves.
-                    Ok(DaemonNotification::ListsChanged) => {}
-                    Ok(notification) => {
-                        let updated = this.update(cx, |shell, cx| {
-                            if !shell
-                                .client
-                                .as_ref()
-                                .is_some_and(|current| client.ptr_eq(&Arc::downgrade(current)))
-                            {
-                                return;
+                        // `ListFeed` reads these. They change nothing on screen by themselves.
+                        Ok(DaemonNotification::ListsChanged) => {}
+                        Ok(notification) => {
+                            let updated =
+                                this.update(cx, |shell, cx| {
+                                    if !shell.client.as_ref().is_some_and(|current| {
+                                        client.ptr_eq(&Arc::downgrade(current))
+                                    }) {
+                                        return;
+                                    }
+                                    shell.apply_daemon_notification(&notification, cx);
+                                });
+                            if updated.is_err() {
+                                break;
                             }
-                            shell.apply_daemon_notification(&notification, cx);
-                        });
-                        if updated.is_err() {
-                            break;
                         }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(skipped, "daemon notification receiver lagged");
-                        let updated = this.update(cx, |shell, cx| {
-                            shell.reset_session_streams();
-                            shell.watch_selected_session(cx);
-                            shell.load_usage(None, cx);
-                        });
-                        if updated.is_err() {
-                            break;
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "daemon notification receiver lagged");
+                            let updated = this.update(cx, |shell, cx| {
+                                shell.reset_session_streams();
+                                shell.watch_selected_session(cx);
+                                shell.load_usage(None, cx);
+                            });
+                            if updated.is_err() {
+                                break;
+                            }
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
-            }
-        })
-        .detach();
+            }));
     }
 
     fn apply_daemon_notification(
@@ -568,11 +516,13 @@ impl ZainoShell {
             self.usage.set_supported(false);
             self.workspace_shell.watch = None;
             self.reset_session_streams();
+            self.auto_reconnect = true;
             if self.restart_pending {
                 self.restart_pending = false;
                 self.reconnect_after_restart(cx);
             } else {
                 self.retry_focus_pending = true;
+                self.schedule_reconnect(cx);
             }
         }
         if self.connection.is_connected()
@@ -880,6 +830,8 @@ impl ZainoShell {
         if self.quitting || !self.connection.begin_retry() {
             return;
         }
+        self.reconnect_timer = None;
+        self.auto_reconnect = true;
         self.managed_daemon = None;
         self.restart_connection(Launch::Fresh, cx);
     }
@@ -888,6 +840,8 @@ impl ZainoShell {
         if self.quitting || !self.connection.begin_retry() {
             return;
         }
+        self.reconnect_timer = None;
+        self.auto_reconnect = true;
         // Keep the old child alive: it must finish its shutdown before a new one starts.
         let previous = self.managed_daemon.take();
         self.restart_connection(Launch::AfterRestart(previous), cx);
@@ -895,6 +849,7 @@ impl ZainoShell {
 
     fn restart_connection(&mut self, launch: Launch, cx: &mut Context<Self>) {
         self.retry_focus_pending = false;
+        self.reconnect_timer = None;
         self.set_client(None, cx);
         self.start_daemon_connection(launch, cx);
         cx.notify();
@@ -1198,9 +1153,10 @@ impl ZainoShell {
                         .text_color(colors::TEXT_3.to_hsla())
                         .child("Connecting to zaino-daemon…"),
                 ),
-            ConnectionState::Offline { reason } => {
-                self.render_offline_page(reason, window, cx, now)
-            }
+            ConnectionState::Offline {
+                reason,
+                retry_pending,
+            } => self.render_offline_page(reason, retry_pending, window, cx, now),
             ConnectionState::Connected { .. } => match self.state.route {
                 NavRoute::AgentConfig(_) => self.render_agent_config_page(cx, now),
                 NavRoute::Settings => self.render_settings(window, cx),

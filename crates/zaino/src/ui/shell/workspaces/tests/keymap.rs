@@ -46,11 +46,9 @@ impl Fixture {
         if let Some(raw) = config {
             let raw = raw.to_owned();
             let write_path = settings_path.clone();
-            runtime
-                .block_on(async move {
-                    tokio::task::spawn_blocking(move || std::fs::write(write_path, raw)).await
-                })
-                .expect("config writer")?;
+            runtime.block_on(async move {
+                tokio::task::spawn_blocking(move || std::fs::write(write_path, raw)).await
+            })??;
         }
         let runtime_for_view = Arc::clone(&runtime);
         let client_for_view = Arc::clone(&client);

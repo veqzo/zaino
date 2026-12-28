@@ -80,11 +80,13 @@ async fn offline_bar_stays_inside_the_rounded_panel(app: &mut TestAppContext) {
         peer.update(cx, |peer, _| {
             *peer.connection = ConnectionState::Offline {
                 reason: "gone".into(),
+                retry_pending: false,
             };
         });
         shell.set_remotes(vec![("vps".into(), peer)], cx);
         *shell.connection = ConnectionState::Offline {
             reason: "gone".into(),
+            retry_pending: false,
         };
         cx.notify();
     });
@@ -367,6 +369,7 @@ async fn offline_composer_is_disabled_and_editable_after_reconnect(app: &mut Tes
     fixture.root_shell.update(&mut fixture.view, |shell, cx| {
         *shell.connection = ConnectionState::Offline {
             reason: "connection closed".into(),
+            retry_pending: false,
         };
         cx.notify();
     });

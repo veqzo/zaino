@@ -1,8 +1,51 @@
 //! Daemon connection and offline/Retry state machine (`DESIGN.md` §10.5, §15.4).
 
+use std::time::Duration;
+
 use zaino_protocol::{DaemonCapabilities, InitializeResult};
 
 use crate::daemon_client::DaemonNotification;
+
+/// First delay before an automatic reconnect attempt after a dropped connection.
+pub const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
+/// Longest delay between two automatic reconnect attempts.
+pub const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
+
+/// Capped exponential backoff for automatic Daemon reconnect attempts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconnectBackoff {
+    next: Duration,
+}
+
+impl Default for ReconnectBackoff {
+    fn default() -> Self {
+        Self {
+            next: INITIAL_RECONNECT_DELAY,
+        }
+    }
+}
+
+impl ReconnectBackoff {
+    /// Returns the delay for the next attempt and advances the backoff.
+    pub fn next_delay(&mut self) -> Duration {
+        let delay = self.next;
+        self.next = self
+            .next
+            .checked_mul(2)
+            .map_or(MAX_RECONNECT_DELAY, |next| next.min(MAX_RECONNECT_DELAY));
+        delay
+    }
+
+    /// Returns the delay the next call to [`Self::next_delay`] will return.
+    pub const fn delay(&self) -> Duration {
+        self.next
+    }
+
+    /// Restores the initial delay after a successful connection.
+    pub fn reset(&mut self) {
+        self.next = INITIAL_RECONNECT_DELAY;
+    }
+}
 
 /// Lifecycle state of the Client's connection to the local `zaino-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -23,6 +66,8 @@ pub enum ConnectionState {
     Offline {
         /// Human-readable failure reason (never contains auth tokens).
         reason: String,
+        /// Whether the automatic reconnect loop has a retry scheduled.
+        retry_pending: bool,
     },
     /// User triggered Retry from the offline state.
     Retrying,
@@ -42,7 +87,33 @@ impl ConnectionState {
     pub fn mark_offline(&mut self, reason: impl Into<String>) {
         *self = Self::Offline {
             reason: reason.into(),
+            retry_pending: false,
         };
+    }
+
+    /// Marks whether an automatic reconnect attempt is scheduled.
+    ///
+    /// Returns `true` when the stored value changed.
+    pub fn set_retry_pending(&mut self, pending: bool) -> bool {
+        match self {
+            Self::Offline { retry_pending, .. } => {
+                let changed = *retry_pending != pending;
+                *retry_pending = pending;
+                changed
+            }
+            Self::Connecting | Self::Connected { .. } | Self::Retrying => false,
+        }
+    }
+
+    /// Returns `true` when an automatic reconnect attempt is scheduled.
+    pub const fn retry_pending(&self) -> bool {
+        matches!(
+            self,
+            Self::Offline {
+                retry_pending: true,
+                ..
+            }
+        )
     }
 
     /// Transitions from [`Self::Offline`] to [`Self::Retrying`] when the user clicks Retry.

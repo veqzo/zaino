@@ -109,6 +109,7 @@ pub struct MockDaemonClient {
     settings: Mutex<SettingsGetResult>,
     last_settings_update: Mutex<Option<SettingsUpdateParams>>,
     fail_initialize: Mutex<Option<String>>,
+    initialize_calls: AtomicUsize,
     packages: Mutex<PackagesListResult>,
     package_responses: ControlledResponses<PackagesListResult>,
     discover_result: Mutex<Result<PackagesDiscoverResult, String>>,
@@ -260,6 +261,7 @@ impl MockDaemonClient {
             }),
             last_settings_update: Mutex::new(None),
             fail_initialize: Mutex::new(None),
+            initialize_calls: AtomicUsize::new(0),
             packages: Mutex::new(PackagesListResult {
                 packages: Vec::new(),
             }),
@@ -338,6 +340,11 @@ impl MockDaemonClient {
             usage_after_refresh: Mutex::new(UsageGetResult::default()),
             shutdown_calls: AtomicUsize::new(0),
         }
+    }
+
+    /// Number of `initialize` handshake attempts so far.
+    pub fn initialize_calls(&self) -> usize {
+        self.initialize_calls.load(Ordering::SeqCst)
     }
 
     /// Configures `initialize` to fail with `reason` (useful for testing Offline / Retry).
@@ -1111,6 +1118,7 @@ impl MockDaemonClient {
 impl DaemonClient for MockDaemonClient {
     fn initialize(&self) -> ClientFuture<'_, InitializeResult> {
         Box::pin(async move {
+            self.initialize_calls.fetch_add(1, Ordering::SeqCst);
             if let Ok(guard) = self.fail_initialize.lock()
                 && let Some(reason) = guard.as_ref()
             {

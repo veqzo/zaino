@@ -52,6 +52,7 @@ use workspace::{handle_workspace_add, handle_workspace_list};
 
 #[derive(Clone)]
 pub(crate) struct ServerState {
+    pub(super) connections: super::Connections,
     pub(super) uploads: Arc<Mutex<Vec<crate::session::upload::Transfer>>>,
     pub(super) completions: completion::Completions,
     pub(super) orchestration: Arc<super::orchestration::Tools>,

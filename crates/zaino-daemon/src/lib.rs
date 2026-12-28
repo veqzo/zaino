@@ -56,7 +56,7 @@ pub use paths::{
     PathOverrides,
 };
 pub use server::{
-    ServeConfig, ServeHandle, ServerError, resolve_bind_addr, run_serve, start_server,
+    ConnectionId, ServeConfig, ServeHandle, ServerError, resolve_bind_addr, run_serve, start_server,
 };
 #[cfg(feature = "test-support")]
 pub use server::{

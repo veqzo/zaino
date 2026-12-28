@@ -148,6 +148,7 @@ pub struct MockDaemonClient {
     session_events: Mutex<Vec<zaino_protocol::SessionEventEnvelope>>,
     session_permission_error: Mutex<Option<String>>,
     session_permission_calls: Mutex<Vec<SessionPermissionParams>>,
+    session_prompt_calls: Mutex<Vec<SessionPromptParams>>,
     session_subscribe_pages: Mutex<VecDeque<SessionSubscribeResult>>,
     session_images: Mutex<MockSessionImages>,
     session_subscribe_calls: Mutex<Vec<SessionSubscribeParams>>,
@@ -320,6 +321,7 @@ impl MockDaemonClient {
             session_events: Mutex::new(Vec::new()),
             session_permission_error: Mutex::new(None),
             session_permission_calls: Mutex::new(Vec::new()),
+            session_prompt_calls: Mutex::new(Vec::new()),
             session_subscribe_pages: Mutex::default(),
             session_images: Mutex::default(),
             session_subscribe_calls: Mutex::new(Vec::new()),
@@ -493,6 +495,13 @@ impl MockDaemonClient {
     /// Returns all `session.permission` calls recorded by this mock.
     pub fn session_permission_calls(&self) -> Vec<SessionPermissionParams> {
         self.session_permission_calls
+            .lock()
+            .map_or_default(|guard| guard.clone())
+    }
+
+    /// Returns all `session.prompt` calls recorded by this mock.
+    pub fn session_prompt_calls(&self) -> Vec<SessionPromptParams> {
+        self.session_prompt_calls
             .lock()
             .map_or_default(|guard| guard.clone())
     }
@@ -1965,6 +1974,9 @@ impl DaemonClient for MockDaemonClient {
 
     fn session_prompt(&self, params: SessionPromptParams) -> ClientFuture<'_, SessionPromptResult> {
         Box::pin(async move {
+            if let Ok(mut calls) = self.session_prompt_calls.lock() {
+                calls.push(params.clone());
+            }
             if let Some(response) = self.session_prompt_responses.next().await {
                 return response;
             }

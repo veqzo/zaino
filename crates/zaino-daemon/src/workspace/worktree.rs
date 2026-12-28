@@ -133,6 +133,25 @@ impl WorkspaceManager {
         new_branch: bool,
         cancellation: &CancellationToken,
     ) -> Result<WorkspaceDto> {
+        self.create_for_session(
+            root,
+            programs,
+            (source, None),
+            branch,
+            new_branch,
+            cancellation,
+        )
+    }
+
+    pub(crate) fn create_for_session(
+        &self,
+        root: &Path,
+        programs: &ProgramTable,
+        (source, creator): (&str, Option<&str>),
+        branch: &str,
+        new_branch: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<WorkspaceDto> {
         let source = self.get(source)?;
         let cwd = Path::new(&source.path);
         // Use the source Workspace's pinned common dir, never a fresh rev-parse.
@@ -221,6 +240,11 @@ impl WorkspaceManager {
                 missing: false,
             };
             updated.by_path.insert(path.clone(), id.clone());
+            if let Some(owner) = creator {
+                updated
+                    .created_by_session_id
+                    .insert(id.clone(), owner.to_owned());
+            }
             updated.managed_worktrees.insert(id.clone(), common.clone());
             updated.common_dirs.insert(id.clone(), common.clone());
             if let Some(remote) = github_remote {
@@ -274,52 +298,6 @@ impl WorkspaceManager {
                 Err(error)
             }
         }
-    }
-
-    pub(crate) fn check_archive(
-        &self,
-        programs: &ProgramTable,
-        id: &str,
-        force: bool,
-    ) -> Result<()> {
-        let (path, common) = self.managed_worktree(id)?;
-        self.restore_interrupted_removal(programs, id, &path, &common)?;
-        if !path.try_exists()? {
-            ensure!(is_missing(&path), "managed worktree path has changed");
-            return Ok(());
-        }
-        // Equal only when no part of the path is a link or a junction.
-        ensure!(
-            dunce::canonicalize(&path)? == path,
-            "managed worktree path has changed"
-        );
-        match fs::symlink_metadata(path.join(".git")) {
-            Ok(metadata) if metadata.is_file() => {
-                let top = git(programs, &path, &["rev-parse", "--show-toplevel"])?;
-                ensure!(
-                    dunce::canonicalize(top.stdout_lossy().trim_end_matches(['\r', '\n']))? == path
-                        && common_dir(programs, &path)? == common,
-                    "managed worktree path has changed"
-                );
-                ensure_no_nested_worktree(programs, &common, &path, false)?;
-                if !force {
-                    with_isolated_checkout(programs, &path, &common, |repo| {
-                        check_clean_checkout(programs, repo)
-                    })?;
-                }
-            }
-            // `git worktree remove` stopped part way, for example on an open file.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                ensure!(in_daemon_slot(&path), "managed worktree path has changed");
-                ensure_no_nested_worktree(programs, &common, &path, true)?;
-                ensure!(
-                    force,
-                    "worktree Git data is missing and Zaino cannot check for uncommitted changes; confirmation required"
-                );
-            }
-            _ => bail!("managed worktree path has changed"),
-        }
-        Ok(())
     }
 
     /// Removes the checkout in steps that a later call can continue: record the
@@ -424,6 +402,7 @@ impl WorkspaceManager {
         let mut updated = registry.clone();
         updated.by_path.remove(&path);
         updated.managed_worktrees.remove(id);
+        updated.created_by_session_id.remove(id);
         updated.common_dirs.remove(id);
         updated.github_remotes.remove(id);
         updated.removing_worktrees.remove(id);
@@ -790,7 +769,7 @@ fn inside_checkout(admin: &Path, checkout: &Path) -> Result<bool> {
 }
 
 mod archive;
-use archive::check_clean_checkout;
+
 // A config scan followed by overrides misses conditional includes and
 // concurrent edits. Never give the converting process the real common dir.
 fn with_isolated_checkout(

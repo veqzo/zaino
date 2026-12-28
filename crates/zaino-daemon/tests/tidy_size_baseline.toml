@@ -6,7 +6,6 @@
 "zaino-daemon/src/package/cache.rs" = 1113
 "zaino-daemon/src/server/handlers/completion.rs" = 822
 "zaino-daemon/src/status/discovery.rs" = 865
-"zaino-daemon/src/workspace.rs" = 860
 "zaino-daemon/src/workspace/worktree.rs" = 1115
 "zaino-harness/src/agy.rs" = 1125
 "zaino-protocol/src/methods.rs" = 1535
@@ -20,5 +19,4 @@
 "zaino/src/ui/shell/usage.rs" = 986
 "zaino/src/ui/shell/workspaces/diff.rs" = 1605
 "zaino/src/ui/shell/workspaces/session.rs" = 1474
-"zaino/src/ui/shell/workspaces/session/composer.rs" = 832
 "zaino/src/ui/shell/workspaces/session/timeline.rs" = 1279

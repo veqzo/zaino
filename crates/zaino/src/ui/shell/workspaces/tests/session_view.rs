@@ -45,6 +45,7 @@ mod markdown;
 mod rich_view;
 mod rich_view_tab;
 mod selection;
+mod undo;
 mod window_keys;
 
 #[gpui::test]

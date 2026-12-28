@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::text_input::{Redo, Undo};
 
 struct ShellViews {
     reduce_motion: bool,
@@ -43,10 +44,20 @@ impl ZainoShell {
         settings_page: gpui::Entity<SettingsPage>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (undo, redo) = if cfg!(target_os = "macos") {
+            ("cmd-z", "cmd-shift-z")
+        } else {
+            ("ctrl-z", "ctrl-shift-z")
+        };
         cx.bind_keys([
             gpui::KeyBinding::new("tab", FocusNext, None),
             gpui::KeyBinding::new("shift-tab", FocusPrev, None),
+            gpui::KeyBinding::new(undo, Undo, None),
+            gpui::KeyBinding::new(redo, Redo, None),
         ]);
+        if !cfg!(target_os = "macos") {
+            cx.bind_keys([gpui::KeyBinding::new("ctrl-y", Redo, None)]);
+        }
         settings_page.update(cx, |page, _| page.set_shell_hosts_dialogs(true));
         let views = Self::create_views(&tokio_rt, &fonts, &settings_page, cx);
         let reduce_motion = views.reduce_motion;

@@ -275,7 +275,6 @@ pub(in crate::server) async fn archive_workspace(
             let sessions = owned
                 .sessions
                 .list(SessionListParams {
-                    metadata_only: false,
                     workspace_id: Some(parsed.workspace_id.clone()),
                     include_archived: true,
                 })

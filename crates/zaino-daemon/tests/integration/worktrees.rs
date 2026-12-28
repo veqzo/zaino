@@ -2717,7 +2717,7 @@ async fn legacy_worktree_search_uses_the_main_repository_without_rewriting_metad
         &mut ws,
         2,
         "session.list",
-        Some(json!({"metadata_only": true})),
+        Some(json!(zaino_protocol::SessionListParams::all())),
     )
     .await?;
     assert_eq!(list["result"]["sessions"][0]["project"], "repo");

@@ -183,11 +183,7 @@ impl WorkspaceSnapshot {
     ) -> Result<Self, DaemonClientError> {
         let (workspaces, sessions) = tokio::try_join!(
             client.workspace_list(),
-            client.session_list(SessionListParams {
-                include_archived: true,
-                metadata_only: true,
-                workspace_id: None,
-            }),
+            client.session_list(SessionListParams::all()),
         )?;
         let model_catalogs = sessions.model_catalogs;
         let sessions = sessions

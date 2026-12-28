@@ -447,11 +447,7 @@ impl SessionManager {
             self.sessions.read().await.values().cloned().collect();
         let mut out = Vec::new();
         for entry in entries {
-            let guard = if params.metadata_only {
-                entry.record.lock().await
-            } else {
-                self.listed(&entry).await
-            };
+            let guard = self.listed(&entry).await;
             if !params.include_archived && guard.dto.archived {
                 continue;
             }

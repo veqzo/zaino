@@ -83,8 +83,19 @@ async fn restarted(tmp: TempDir) -> anyhow::Result<(SessionTestHarness, WsClient
 }
 
 #[tokio::test]
-async fn search_metadata_skips_history_until_open() -> anyhow::Result<()> {
+async fn archived_search_metadata_skips_history_until_open() -> anyhow::Result<()> {
     let (daemon, ids) = finished_sessions(1).await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let archived = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_ARCHIVE,
+        Some(json!({"session_id": ids[0]})),
+    )
+    .await?;
+    assert_eq!(archived["result"]["session"]["archived"], true);
+    drop(ws);
     let path = dir(&daemon, &ids[0]).join("events.jsonl");
     daemon.handle.shutdown().await;
     fs::write(&path, "broken event\n")?;
@@ -93,11 +104,12 @@ async fn search_metadata_skips_history_until_open() -> anyhow::Result<()> {
         &mut ws,
         2,
         METHOD_SESSION_LIST,
-        Some(json!({"metadata_only": true, "include_archived": true})),
+        Some(json!(zaino_protocol::SessionListParams::all())),
     )
     .await?;
     let row = &listed["result"]["sessions"][0];
-    assert_eq!(row["state"], "idle");
+    assert_eq!(row["archived"], true);
+    assert_ne!(row["state"], "error");
     assert_eq!(row["project"], "history-repo");
     assert_eq!(
         subscribe(&mut ws, &ids[0]).await?["session"]["state"],

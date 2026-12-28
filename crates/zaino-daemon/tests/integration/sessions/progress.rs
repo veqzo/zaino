@@ -587,6 +587,14 @@ async fn main_plan_changes_live_and_replays_once_in_order() -> anyhow::Result<()
     let restarted = daemon.restart().await?;
     let mut ws = restarted.connect().await?;
     initialize_v3(&mut ws, 1).await?;
+    let client_list = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_LIST,
+        Some(json!(zaino_protocol::SessionListParams::all())),
+    )
+    .await?;
+    assert_eq!(client_list["result"]["sessions"][0]["progress"], progress);
     let params = json!({"session_id":id});
     let get = send_rpc(&mut ws, 2, METHOD_SESSION_GET, Some(params.clone())).await?;
     assert_eq!(get["result"]["session"]["progress"], progress);

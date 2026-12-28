@@ -559,7 +559,6 @@ async fn start_session_and_compare_policy(
     let sessions = fixture
         .client
         .session_list(zaino_protocol::SessionListParams {
-            metadata_only: false,
             workspace_id: None,
             include_archived: false,
         })

@@ -176,8 +176,6 @@ The first read of a log brings the metadata up to date: the latest sequence,
 the Step and a selection that a crash left out. Startup reads a log at once
 only when the metadata says that a turn was open. `session.list` and
 `session.get` read the log of an open Session once, to show its Step.
-The Client requests `session.list` with `metadata_only` so search uses cached
-metadata. Opening a result loads its history through `session.subscribe`.
 
 A damaged log affects only its Session. The Session shows the state `error`
 with the line number, sends no events and refuses a prompt. The Daemon does

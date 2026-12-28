@@ -1378,15 +1378,22 @@ pub struct SessionCreateResult {
 /// Parameters for `session.list`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionListParams {
-    /// Return cached metadata without reading Session event logs.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub metadata_only: bool,
     /// Optional Workspace filter.
     #[serde(default)]
     pub workspace_id: Option<String>,
     /// Whether to include archived Sessions.
     #[serde(default)]
     pub include_archived: bool,
+}
+
+impl SessionListParams {
+    /// All Sessions for the Client's Workspace model and palette.
+    pub fn all() -> Self {
+        Self {
+            workspace_id: None,
+            include_archived: true,
+        }
+    }
 }
 
 /// Result returned by `session.list`.

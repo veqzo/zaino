@@ -218,6 +218,24 @@ them. If the Daemon stops before an append succeeds, they are lost.
 Each notification is serialized once for all Clients
 ([notify.rs](crates/zaino-daemon/src/notify.rs)).
 
+## Model choices
+
+The Daemon keeps the last nonempty model IDs per Harness in memory. It reads
+[ACP Session config options](https://agentclientprotocol.com/protocol/session-config-options)
+on create, resume and config updates. Older agents can advertise
+`models.availableModels`. The adapter slot receives IDs from the same parser
+as the live Session switcher. The sources are
+[Claude Code](https://github.com/agentclientprotocol/claude-agent-acp/blob/79e1bc38ed4b7552bcf69ea5ad5fc36848da48e3/src/session-config-options.ts),
+[agy](https://github.com/google-antigravity/antigravity-cli/issues/2851),
+[Codex](https://github.com/zed-industries/codex-acp/blob/296069e841634cd4bb9bc4515602d836e49231ec/src/codex_agent.rs)
+and [OpenCode](https://github.com/anomalyco/opencode/blob/730406d683bfbdaba14f32047fb4b9a8aa019650/packages/cli-rs/crates/acp/src/config_option.rs).
+
+The optional `session.list` field `model_catalogs` is independent of Session
+filters. Opening the model menu requests a list refresh. The Client also
+receives list change notifications. Before the first advertisement after
+Daemon startup, users can type an ID or keep the Lineup default. Opening
+the menu never creates a Session.
+
 ## Usage limits
 
 The Daemon keeps each Harness's latest Usage observation in memory.

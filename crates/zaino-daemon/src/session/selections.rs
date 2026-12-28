@@ -142,6 +142,38 @@ pub(super) fn emit_selections(record: &mut SessionRecord, notifications: &Notifi
 }
 
 impl SessionManager {
+    pub(crate) fn model_catalogs(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        self.model_catalogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn publish_advertisement(&self, record: &mut SessionRecord) {
+        if let Some(model) = &record.dto.model {
+            let ids: Vec<_> = model
+                .available
+                .iter()
+                .map(|option| option.id.as_str())
+                .collect();
+            if let Some(models) = record.harness.map_or_else(
+                || zaino_harness::acp_models(&ids),
+                |harness| harness.model_catalog(&ids),
+            ) && super::wire::encoded_len(&models).is_some_and(|size| size <= 32 * 1024)
+            {
+                let mut catalogs = self
+                    .model_catalogs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if catalogs.get(&record.dto.harness) != Some(&models) {
+                    catalogs.insert(record.dto.harness.clone(), models);
+                    self.notifications.lists_changed();
+                }
+            }
+        }
+        emit_selections(record, &self.notifications);
+    }
+
     /// Switches an advertised choice on a live ACP Session.
     pub(crate) async fn switch_selection(
         &self,

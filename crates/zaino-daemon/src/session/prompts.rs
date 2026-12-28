@@ -1,7 +1,7 @@
 use super::acp::{AcpClient, AcpError, SelectionKind};
 use super::permissions::request_permission;
 
-use super::selections::{apply_advertisement, emit_selections};
+use super::selections::apply_advertisement;
 use super::{
     ActiveTurn, PromptResource, SessionEntry, SessionError, SessionManager, StartedAgent,
     discovery, progress, record_and_emit, set_state, warn_missing_tools, warn_session,
@@ -440,7 +440,7 @@ impl SessionManager {
                 }
             }
             if apply_advertisement(&mut guard, &advertised) {
-                emit_selections(&mut guard, &self.notifications);
+                self.publish_advertisement(&mut guard);
             }
             for warning in &restore_warnings {
                 warn_session(&mut guard, &self.notifications, warning);

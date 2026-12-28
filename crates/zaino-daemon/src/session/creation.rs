@@ -1,6 +1,6 @@
 use super::acp::AcpError;
 use super::permissions::PendingPermissions;
-use super::selections::{apply_advertisement, emit_selections};
+use super::selections::apply_advertisement;
 use super::{
     ChildSlotGuard, MAX_CALLS, SessionEntry, SessionError, SessionManager, SessionRecord,
     StartSignals, StartedAgent, discovery, gh_write, history, now_epoch_ms, progress,
@@ -229,7 +229,7 @@ impl SessionManager {
             warn_missing_tools(&mut record, &self.notifications);
         }
         if record.dto.model.is_some() || record.dto.mode.is_some() {
-            emit_selections(&mut record, &self.notifications);
+            self.publish_advertisement(&mut record);
         }
         let final_dto = record.dto.clone();
 

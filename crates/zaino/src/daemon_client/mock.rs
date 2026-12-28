@@ -1903,7 +1903,10 @@ impl DaemonClient for MockDaemonClient {
                 })
                 .cloned()
                 .collect();
-            Ok(SessionListResult { sessions })
+            Ok(SessionListResult {
+                sessions,
+                model_catalogs: Default::default(),
+            })
         })
     }
 

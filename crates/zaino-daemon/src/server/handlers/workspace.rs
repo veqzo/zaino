@@ -230,6 +230,15 @@ pub(super) async fn archive(
     cancellation: CancellationToken,
 ) -> Result<Value, JsonRpcError> {
     let parsed: WorkspaceArchiveParams = parse_required_params(params)?;
+    archive_workspace(state, parsed, cancellation, None).await
+}
+
+pub(in crate::server) async fn archive_workspace(
+    state: &ServerState,
+    parsed: WorkspaceArchiveParams,
+    cancellation: CancellationToken,
+    scope: Option<(zaino_protocol::SessionDto, Option<String>)>,
+) -> Result<Value, JsonRpcError> {
     let lifecycle = tokio::select! {
         () = cancellation.cancelled() => return Err(JsonRpcError::domain_error("archive cancelled")),
         guard = state.workspaces.lifecycle.clone().write_owned() => guard,
@@ -241,10 +250,15 @@ pub(super) async fn archive(
     let workspaces = state.workspaces.clone();
     let programs = state.paths.programs().clone();
     let id = parsed.workspace_id.clone();
+    let (caller, target) = scope.map_or((None, None), |(caller, target)| (Some(caller), target));
+    let child = caller.is_some();
+    let preflight = caller.clone();
     run_git_blocking(cancellation.clone(), move || {
-        workspaces
-            .check_archive(&programs, &id, parsed.force)
-            .map_err(domain_error)
+        match preflight {
+            Some(caller) => workspaces.check_child(&programs, &caller, &id, parsed.force),
+            None => workspaces.check_archive(&programs, &id, parsed.force),
+        }
+        .map_err(domain_error)
     })
     .await?;
     if cancellation.is_cancelled() {
@@ -266,7 +280,21 @@ pub(super) async fn archive(
                 })
                 .await
                 .map_err(domain_error)?;
-            for session in sessions {
+            if child
+                && sessions
+                    .iter()
+                    .any(|session| !session.archived && Some(&session.id) != target.as_ref())
+            {
+                return Err(JsonRpcError::domain_error(
+                    "Workspace has an active Session",
+                ));
+            }
+            let mut result = Value::Null;
+            if let Some(id) = target {
+                result =
+                    serde_json::json!(owned.sessions.archive(&id).await.map_err(domain_error)?);
+            }
+            for session in sessions.into_iter().filter(|_| !child) {
                 owned
                     .sessions
                     .archive(&session.id)
@@ -278,6 +306,16 @@ pub(super) async fn archive(
             let paths = owned.paths.clone();
             let archived_path = workspace.path.clone();
             run_blocking(move || {
+                // A Harness can change HEAD or the checkout during shutdown.
+                if let Some(caller) = caller {
+                    workspaces
+                        .check_child(&programs, &caller, &parsed.workspace_id, parsed.force)
+                        .map_err(|error| {
+                            JsonRpcError::domain_error(format!(
+                                "Workspace archive incomplete after Session checks: {error:#}"
+                            ))
+                        })?;
+                }
                 workspaces
                     .remove_worktree(&programs, &parsed.workspace_id, parsed.force)
                     .map_err(|error| {
@@ -307,7 +345,7 @@ pub(super) async fn archive(
                     error: None,
                 },
             );
-            Ok(Value::Null)
+            Ok(result)
         })
         .await
         .map_err(domain_error)?

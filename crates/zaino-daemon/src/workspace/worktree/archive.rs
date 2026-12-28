@@ -7,27 +7,31 @@ use anyhow::{Context, ensure};
 use std::fs;
 use std::path::Path;
 fn check_checkout(programs: &ProgramTable, repo: &IsolatedCheckout, force: bool) -> Result<()> {
-    let entries = repo.run(
-        programs,
-        &["ls-files", "--stage", "-z"],
-        WorkspaceGitAccess::ReadOnly,
-    )?;
+    let entries = repo
+        .run(
+            programs,
+            &["ls-files", "--stage", "-z"],
+            WorkspaceGitAccess::ReadOnly,
+        )
+        .context("Cannot verify Git checkout state")?;
     let submodules = entries
         .stdout
         .split(|byte| *byte == 0)
         .any(|entry| entry.starts_with(b"160000 "));
     // Recursive status loads each submodule's own config, so
     // `--ignore-submodules=dirty` keeps it out of the submodules.
-    let status = repo.run(
-        programs,
-        &[
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--ignore-submodules=dirty",
-        ],
-        WorkspaceGitAccess::ReadOnly,
-    )?;
+    let status = repo
+        .run(
+            programs,
+            &[
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "--ignore-submodules=dirty",
+            ],
+            WorkspaceGitAccess::ReadOnly,
+        )
+        .context("Cannot verify Git checkout state")?;
     if force {
         return Ok(());
     }

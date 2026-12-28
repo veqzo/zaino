@@ -16,92 +16,19 @@ use gpui::{
     ShapedLine, SharedString, Stateful, Styled as _, Subscription, TextAlign, TextRun,
     TruncateFrom, WeakFocusHandle, Window, canvas, div, fill, point, px,
 };
-use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::{theme::colors, ui::KeyboardControl as _};
 use caret::Caret;
 pub(crate) use caret::caret_layer;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Selection {
-    anchor: usize,
-    head: usize,
-}
+gpui::actions!(zaino, [Undo, Redo]);
 
-impl Selection {
-    fn caret(head: usize) -> Self {
-        Self { anchor: head, head }
-    }
+mod editor;
 
-    fn range(self) -> Range<usize> {
-        self.anchor.min(self.head)..self.anchor.max(self.head)
-    }
-}
+pub(crate) use editor::ChangeOrigin;
+use editor::{Composition, Editor, Selection};
 
-struct Editor {
-    committed: String,
-    text: String,
-    selection: Selection,
-    composition: Option<Composition>,
-    dragging: bool,
-    scroll: Pixels,
-    scroll_y: Pixels,
-}
-
-struct Composition {
-    range: Range<usize>,
-    previous_selection: Selection,
-}
-
-impl Editor {
-    fn new(text: &str) -> Self {
-        Self {
-            committed: text.to_owned(),
-            text: text.to_owned(),
-            selection: Selection::caret(text.len()),
-            composition: None,
-            dragging: false,
-            scroll: px(0.0),
-            scroll_y: px(0.0),
-        }
-    }
-
-    fn previous(&self, index: usize) -> usize {
-        self.text
-            .grapheme_indices(true)
-            .rev()
-            .find(|&(boundary, _)| boundary < index)
-            .map_or(0, |(boundary, _)| boundary)
-    }
-
-    fn next(&self, index: usize) -> usize {
-        self.text
-            .grapheme_indices(true)
-            .find(|&(boundary, _)| boundary > index)
-            .map_or(self.text.len(), |(boundary, _)| boundary)
-    }
-
-    fn replace(&mut self, range: Range<usize>, text: &str) {
-        self.selection = Selection::caret(range.start + text.len());
-        self.text.replace_range(range, text);
-    }
-
-    fn replacement_range(&self) -> Range<usize> {
-        self.composition.as_ref().map_or_else(
-            || self.selection.range(),
-            |composition| composition.range.clone(),
-        )
-    }
-
-    fn cancel_composition(&mut self) {
-        if let Some(composition) = self.composition.take() {
-            self.text.clone_from(&self.committed);
-            self.selection = composition.previous_selection;
-        }
-    }
-}
-
-type Change = dyn Fn(&str, usize, &mut Window, &mut App);
+type Change = dyn Fn(&str, usize, ChangeOrigin, &mut Window, &mut App);
 type Submit = dyn Fn(&mut Window, &mut App);
 
 #[derive(Clone)]
@@ -133,24 +60,62 @@ impl Field {
         self.redraw(window, cx);
     }
 
-    fn commit(&self, window: &mut Window, cx: &mut App) {
+    fn commit(&self, origin: ChangeOrigin, window: &mut Window, cx: &mut App) {
         let change = {
             let mut editor = self.editor.borrow_mut();
             editor.composition = None;
-            let Editor {
-                text, committed, ..
-            } = &mut *editor;
-            (text != committed).then(|| {
-                committed.clone_from(text);
-                text.clone()
+            let before = editor.before_edit.take();
+            let text = editor.text.clone();
+            (text != editor.committed).then(|| {
+                if let Some(before) = before {
+                    editor.history.record(before);
+                }
+                editor.committed.clone_from(&text);
+                text
             })
         };
         if let Some(text) = change {
             let caret = self.editor.borrow().selection.head;
             crate::ui::focus_scroll::request_scroll();
-            (self.behavior.change)(&text, caret, window, cx);
+            (self.behavior.change)(&text, caret, origin, window, cx);
         }
         window.notify_text_input_changed(&self.focus);
+        self.redraw(window, cx);
+    }
+
+    fn undo(&self, window: &mut Window, cx: &mut App) {
+        let applied = self.editor.borrow_mut().undo();
+        if applied {
+            self.commit(ChangeOrigin::Undo, window, cx);
+            window.notify_text_selection_changed(&self.focus);
+        }
+    }
+
+    fn redo(&self, window: &mut Window, cx: &mut App) {
+        let applied = self.editor.borrow_mut().redo();
+        if applied {
+            self.commit(ChangeOrigin::Redo, window, cx);
+            window.notify_text_selection_changed(&self.focus);
+        }
+    }
+
+    /// Applies an edit that the owner already made to its model, so undo can revert it
+    /// without calling the change callback again.
+    fn apply_owner_edit(&self, range: Range<usize>, text: &str, window: &mut Window, cx: &mut App) {
+        let mut editor = self.editor.borrow_mut();
+        let before = editor.state();
+        let text = self.clean_text(text);
+        editor.replace(range, &text);
+        editor.composition = None;
+        editor.before_edit = None;
+        if editor.text != before.text {
+            editor.history.record(before);
+            let text = editor.text.clone();
+            editor.committed.clone_from(&text);
+        }
+        drop(editor);
+        window.notify_text_input_changed(&self.focus);
+        window.notify_text_selection_changed(&self.focus);
         self.redraw(window, cx);
     }
 
@@ -180,7 +145,7 @@ impl Field {
         let range = range.unwrap_or_else(|| editor.replacement_range());
         editor.replace(range, &text);
         drop(editor);
-        self.commit(window, cx);
+        self.commit(ChangeOrigin::Edit, window, cx);
     }
 
     fn insert(&self, text: &str, window: &mut Window, cx: &mut App) {
@@ -239,7 +204,7 @@ impl Field {
             );
             editor.replace(range, "");
             drop(editor);
-            self.commit(window, cx);
+            self.commit(ChangeOrigin::Edit, window, cx);
             cx.stop_propagation();
             return;
         } else if key.key == "v" && (modifiers.control || modifiers.platform) && !modifiers.alt {
@@ -308,7 +273,7 @@ impl Field {
                     if !range.is_empty() {
                         editor.replace(range, "");
                         drop(editor);
-                        self.commit(window, cx);
+                        self.commit(ChangeOrigin::Edit, window, cx);
                     }
                     cx.stop_propagation();
                     return;
@@ -386,7 +351,7 @@ pub(crate) fn text_field(
         placeholder,
         focus,
         FieldBehavior {
-            change: Rc::new(move |text, _, window, cx| change(text, window, cx)),
+            change: Rc::new(move |text, _, _, window, cx| change(text, window, cx)),
             submit: None,
             disabled: false,
         },
@@ -400,7 +365,7 @@ pub(crate) fn composer_field_with_placeholder(
     value: &str,
     placeholder: &str,
     focus: &FocusHandle,
-    change: impl Fn(&str, usize, &mut Window, &mut App) + 'static,
+    change: impl Fn(&str, usize, ChangeOrigin, &mut Window, &mut App) + 'static,
     submit: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     render_field(
@@ -420,7 +385,7 @@ pub(crate) fn session_composer_field(
     element: Stateful<Div>,
     value: &str,
     focus: &FocusHandle,
-    change: impl Fn(&str, usize, &mut Window, &mut App) + 'static,
+    change: impl Fn(&str, usize, ChangeOrigin, &mut Window, &mut App) + 'static,
     submit: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     composer_field_with_placeholder(
@@ -444,12 +409,27 @@ pub(crate) fn disabled_session_composer_field(
         SESSION_COMPOSER_PLACEHOLDER,
         focus,
         FieldBehavior {
-            change: Rc::new(|_, _, _, _| {}),
+            change: Rc::new(|_, _, _, _, _| {}),
             // Keep the multiline height of the composer.
             submit: Some(Rc::new(|_, _| {})),
             disabled: true,
         },
     )
+}
+
+/// Applies an edit that the owner already made to its model, recording it for undo.
+pub(crate) fn apply_owner_edit(
+    focus: &FocusHandle,
+    range: Range<usize>,
+    text: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let Some((field, _)) = mounted(focus, cx) else {
+        return false;
+    };
+    field.apply_owner_edit(range, text, window, cx);
+    true
 }
 
 fn render_field(
@@ -469,6 +449,8 @@ fn render_field(
     }
     let click_focus = focus.clone();
     let key_focus = focus.clone();
+    let undo_focus = focus.clone();
+    let redo_focus = focus.clone();
     element
         .keyboard_control()
         .on_mouse_down(MouseButton::Left, move |event, window, cx| {
@@ -488,6 +470,18 @@ fn render_field(
             editor.dragging = event.click_count == 1;
             drop(editor);
             field.selection_changed(window, cx);
+        })
+        .on_action(move |_: &Undo, window, cx| {
+            if let Some((field, _)) = mounted(&undo_focus, cx) {
+                field.undo(window, cx);
+            }
+            cx.stop_propagation();
+        })
+        .on_action(move |_: &Redo, window, cx| {
+            if let Some((field, _)) = mounted(&redo_focus, cx) {
+                field.redo(window, cx);
+            }
+            cx.stop_propagation();
         })
         .on_key_down(move |event, window, cx| {
             if let Some((field, layout)) = mounted(&key_focus, cx) {
@@ -563,10 +557,12 @@ impl RenderOnce for Mount {
         });
         let focused = self.focus.is_focused(window);
         view.update(cx, |view, _| {
-            // A field without the focus keeps no selection, composition or scroll.
             let mut editor = view.editor.borrow_mut();
-            if !focused || editor.committed != self.value {
+            if editor.committed != self.value {
                 *editor = Editor::new(&self.value);
+            } else if !focused {
+                // A field without the focus keeps no selection, composition or scroll.
+                editor.unfocus();
             }
             drop(editor);
             view.value = self.value;

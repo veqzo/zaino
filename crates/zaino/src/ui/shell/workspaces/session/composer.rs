@@ -15,21 +15,13 @@ use crate::assets::IconName;
 use crate::model::progress::SessionProgressView;
 use crate::theme::{colors, unit};
 use crate::ui::components::{Button, button as shared_button, context_chip, icon};
-use crate::ui::{KeyboardControl as _, progress_pill, text_input::session_composer_field};
+use crate::ui::{
+    KeyboardControl as _, progress_pill,
+    text_input::{ChangeOrigin, session_composer_field},
+};
 
+mod completion;
 mod dock;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CommandCompletion {
-    name: String,
-    source: String,
-    description: Option<String>,
-}
-
-enum CompletionItem {
-    Path(zaino_protocol::PathCompletion),
-    Command(CommandCompletion),
-}
 
 #[derive(Default)]
 pub(super) struct Draft {
@@ -44,7 +36,9 @@ pub(super) struct Draft {
     /// `PromptSubmitted` event without a `prompt_id` can still clear the draft.
     delivery_unknown: bool,
     paths: Vec<zaino_protocol::PromptPath>,
-    suggestions: Vec<CompletionItem>,
+    path_undo: Vec<Vec<zaino_protocol::PromptPath>>,
+    path_redo: Vec<Vec<zaino_protocol::PromptPath>>,
+    suggestions: Vec<completion::CompletionItem>,
     fragment: std::ops::Range<usize>,
     query: Option<tokio::task::AbortHandle>,
 }
@@ -65,6 +59,8 @@ impl Draft {
     pub(super) fn clear_sent(&mut self) {
         self.stop_completion();
         self.paths.clear();
+        self.path_undo.clear();
+        self.path_redo.clear();
         self.text.clear();
         self.prompt_id = None;
         self.delivery_unknown = false;
@@ -79,13 +75,37 @@ impl Draft {
         }
     }
 
-    fn edit(&mut self, text: &str, caret: usize) {
+    fn edit(&mut self, text: &str, caret: usize, origin: ChangeOrigin) {
         self.stop_completion();
         if text != self.text {
             self.prompt_id = None;
             self.delivery_unknown = false;
         }
-        // Keep links outside the edit, adjusting byte offsets after insertions.
+        match origin {
+            ChangeOrigin::Edit => {
+                self.path_undo.push(self.paths.clone());
+                self.path_redo.clear();
+                self.adjust_paths(text);
+            }
+            ChangeOrigin::Undo => {
+                let restored = self.path_undo.pop().unwrap_or_default();
+                self.path_redo
+                    .push(std::mem::replace(&mut self.paths, restored));
+            }
+            ChangeOrigin::Redo => {
+                let restored = self.path_redo.pop().unwrap_or_default();
+                self.path_undo
+                    .push(std::mem::replace(&mut self.paths, restored));
+            }
+        }
+        text.clone_into(&mut self.text);
+        let before = &text[..caret];
+        let start = before.trim_end_matches(|c: char| !c.is_whitespace()).len();
+        self.fragment = start..caret;
+    }
+
+    // Keep links outside the edit, adjusting byte offsets after insertions.
+    fn adjust_paths(&mut self, text: &str) {
         let prefix = self
             .text
             .bytes()
@@ -110,10 +130,6 @@ impl Draft {
             p.start = text.len() - (self.text.len() - p.start);
             true
         });
-        text.clone_into(&mut self.text);
-        let before = &text[..caret];
-        let start = before.trim_end_matches(|c: char| !c.is_whitespace()).len();
-        self.fragment = start..caret;
     }
 }
 
@@ -223,9 +239,9 @@ impl ZainoShell {
                 .text_size(unit(13.0)),
             &draft.text,
             focus,
-            move |text, caret, _, cx| {
+            move |text, caret, origin, _, cx| {
                 drop(change_shell.update(cx, |shell, cx| {
-                    shell.edit_prompt(&change_id, text, caret, cx);
+                    shell.edit_prompt_with_origin(&change_id, text, caret, origin, cx);
                 }));
             },
             move |_, cx| {
@@ -415,11 +431,23 @@ impl ZainoShell {
         )
     }
 
+    #[cfg(test)]
     pub(in crate::ui::shell) fn edit_prompt(
         &mut self,
         id: &str,
         text: &str,
         caret: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_prompt_with_origin(id, text, caret, ChangeOrigin::Edit, cx);
+    }
+
+    pub(in crate::ui::shell) fn edit_prompt_with_origin(
+        &mut self,
+        id: &str,
+        text: &str,
+        caret: usize,
+        origin: ChangeOrigin,
         cx: &mut Context<Self>,
     ) {
         let (fragment, resize) = {
@@ -428,7 +456,7 @@ impl ZainoShell {
             };
             let resize = !draft.suggestions.is_empty()
                 || draft.text.split('\n').take(5).count() != text.split('\n').take(5).count();
-            draft.edit(text, caret);
+            draft.edit(text, caret, origin);
             (draft.fragment.clone(), resize)
         };
         self.notify_composer(resize, cx);
@@ -446,9 +474,9 @@ impl ZainoShell {
                 &[]
             };
             let harness_label = harness_display_name(&session.harness);
-            let suggestions = matching_commands(query, harness_commands, harness_label)
+            let suggestions = completion::matching_commands(query, harness_commands, harness_label)
                 .into_iter()
-                .map(CompletionItem::Command)
+                .map(completion::CompletionItem::Command)
                 .collect();
             if let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) {
                 draft.suggestions = suggestions;
@@ -489,7 +517,11 @@ impl ZainoShell {
                         .as_ref()
                         .is_some_and(|handle| handle.id() == task_id)
                 {
-                    draft.suggestions = reply.paths.into_iter().map(CompletionItem::Path).collect();
+                    draft.suggestions = reply
+                        .paths
+                        .into_iter()
+                        .map(completion::CompletionItem::Path)
+                        .collect();
                     shell.notify_composer(true, cx);
                 }
             }));
@@ -510,147 +542,6 @@ impl ZainoShell {
             cx.notify();
         }
     }
-    fn completion_menu(
-        &self,
-        session: &SessionDto,
-        draft: &Draft,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Deferred> {
-        if draft.suggestions.is_empty() {
-            return None;
-        }
-        let is_path_menu = matches!(draft.suggestions.first(), Some(CompletionItem::Path(_)));
-        if is_path_menu && !self.connection.is_connected() {
-            return None;
-        }
-        let dismiss_id = session.id.clone();
-        let mut menu = div()
-            .id("path-menu")
-            .on_mouse_down_out(cx.listener(move |shell, _, window, cx| {
-                shell.dismiss_completion(&dismiss_id, window, cx);
-            }))
-            .overflow_y_scroll()
-            .max_h(unit(180.))
-            .p(crate::theme::unit(5.));
-        if is_path_menu
-            && self
-                .workspace_shell
-                .sessions
-                .is_completion_degraded(&session.workspace_id)
-        {
-            menu = menu.child(
-                div()
-                    .debug_selector(|| "completion-degraded-notice".into())
-                    .px(unit(8.))
-                    .py(unit(4.))
-                    .text_size(unit(11.))
-                    .text_color(colors::TEXT_MUTED.to_hsla())
-                    .child("File watch degraded; results refresh every 2 s."),
-            );
-        }
-        for (i, item) in draft.suggestions.iter().enumerate() {
-            let id = session.id.clone();
-            match item {
-                CompletionItem::Path(item) => {
-                    let path = item.path.clone();
-                    let label = match item.kind {
-                        zaino_protocol::PathKind::File => path.clone(),
-                        zaino_protocol::PathKind::Directory => format!("{path}/"),
-                    };
-                    menu = menu.child(
-                        div()
-                            .id(("path", i))
-                            .debug_selector(|| format!("completion-{path}"))
-                            .keyboard_control()
-                            .cursor_pointer()
-                            .rounded(unit(8.))
-                            .px(unit(8.))
-                            .py(unit(5.))
-                            .text_size(unit(12.))
-                            .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
-                            .child(label)
-                            .on_click(cx.listener(move |shell, _, window, cx| {
-                                if let Some(draft) =
-                                    shell.workspace_shell.sessions.drafts.get_mut(&id)
-                                {
-                                    let start = draft.fragment.start;
-                                    let mut text = draft.text.clone();
-                                    text.replace_range(draft.fragment.clone(), &path);
-                                    draft.edit(&text, start + path.len());
-                                    draft.paths.push(zaino_protocol::PromptPath {
-                                        start,
-                                        path: path.clone(),
-                                    });
-                                    draft.paths.sort_by_key(|p| p.start);
-                                    if let Some(focus) = &draft.focus {
-                                        window.focus(focus, cx);
-                                    }
-                                    cx.notify();
-                                }
-                            })),
-                    );
-                }
-                CompletionItem::Command(cmd) => {
-                    let name = cmd.name.clone();
-                    let source = cmd.source.clone();
-                    let insert = format!("/{name}");
-                    let selector_name = insert.clone();
-                    let selector_source = format!("completion-source-/{name}-{source}");
-                    menu = menu.child(
-                        div()
-                            .id(("command", i))
-                            .debug_selector(move || format!("completion-{selector_name}"))
-                            .keyboard_control()
-                            .cursor_pointer()
-                            .rounded(unit(8.))
-                            .px(unit(8.))
-                            .py(unit(5.))
-                            .text_size(unit(12.))
-                            .flex()
-                            .justify_between()
-                            .items_center()
-                            .gap(unit(12.))
-                            .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
-                            .child(insert.clone())
-                            .child(
-                                div()
-                                    .debug_selector(move || selector_source.clone())
-                                    .text_size(unit(11.))
-                                    .text_color(colors::TEXT_MUTED.to_hsla())
-                                    .child(source),
-                            )
-                            .on_click(cx.listener(move |shell, _, window, cx| {
-                                if let Some(draft) =
-                                    shell.workspace_shell.sessions.drafts.get_mut(&id)
-                                {
-                                    let start = draft.fragment.start;
-                                    let mut text = draft.text.clone();
-                                    text.replace_range(draft.fragment.clone(), &insert);
-                                    draft.edit(&text, start + insert.len());
-                                    if let Some(focus) = &draft.focus {
-                                        window.focus(focus, cx);
-                                    }
-                                    cx.notify();
-                                }
-                            })),
-                    );
-                }
-            }
-        }
-        let scroll = window
-            .use_keyed_state("path-menu-scroll", cx, |_, _| gpui::ScrollHandle::new())
-            .read(cx)
-            .clone();
-        Some(
-            crate::ui::layers::Layer::Popover.raise(crate::ui::scrollbar::scrollbars_for(
-                "path-menu",
-                crate::ui::scrollbar::ScrollSource::Handle(scroll.clone()),
-                crate::ui::components::Popover("completion-entry", menu.track_scroll(&scroll)),
-            )),
-        )
-    }
-
     fn send_prompt(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -812,21 +703,4 @@ fn turn_active(state: SessionStateKind) -> bool {
         state,
         SessionStateKind::Running | SessionStateKind::WaitingForReply | SessionStateKind::NeedsYou
     )
-}
-
-fn matching_commands(
-    query: &str,
-    harness_commands: &[HarnessCommand],
-    harness_label: &str,
-) -> Vec<CommandCompletion> {
-    let filter = query.to_lowercase();
-    harness_commands
-        .iter()
-        .filter(|cmd| cmd.name.to_lowercase().contains(&filter))
-        .map(|cmd| CommandCompletion {
-            name: cmd.name.clone(),
-            source: harness_label.to_owned(),
-            description: cmd.description.clone(),
-        })
-        .collect()
 }

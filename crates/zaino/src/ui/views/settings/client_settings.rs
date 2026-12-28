@@ -337,7 +337,7 @@ impl SettingsPage {
         if settings
             .daemons
             .iter()
-            .any(|existing| existing.destination == entry.destination)
+            .any(|existing| existing.transport.id() == entry.transport.id())
         {
             return Err("Daemon is already added");
         }
@@ -364,7 +364,7 @@ impl SettingsPage {
         let before = settings.daemons.len();
         settings
             .daemons
-            .retain(|existing| existing.destination != destination);
+            .retain(|existing| existing.transport.id() != destination);
         if settings.daemons.len() == before {
             return false;
         }

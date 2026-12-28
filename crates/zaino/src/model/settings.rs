@@ -27,8 +27,34 @@ pub(crate) const CLIENT_SETTINGS_FILE: &str = "client-settings.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RemoteDaemon {
-    pub(crate) destination: String,
+    #[serde(flatten, deserialize_with = "load_transport")]
+    pub(crate) transport: RemoteTransport,
     pub(crate) label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "transport", rename_all = "snake_case")]
+pub(crate) enum RemoteTransport {
+    SshBridge { destination: String },
+}
+
+impl RemoteTransport {
+    pub(crate) fn id(&self) -> &str {
+        match self {
+            Self::SshBridge { destination } => destination,
+        }
+    }
+}
+
+fn load_transport<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<RemoteTransport, D::Error> {
+    let mut fields = serde_json::Map::deserialize(deserializer)?;
+    // Before transport selection, all saved remote entries used the SSH Bridge.
+    fields
+        .entry("transport")
+        .or_insert_with(|| "ssh_bridge".into());
+    serde_json::from_value(fields.into()).map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -962,8 +988,12 @@ mod tests {
         settings.reduce_motion = true;
         settings.save_to_path(&path).unwrap();
         let loaded = ClientSettings::load_from_path(&path).unwrap();
+        assert_eq!(
+            serde_json::to_value(&loaded.daemons[0]).unwrap()["transport"],
+            "ssh_bridge"
+        );
         assert_eq!(loaded.daemons[0].label, "Build");
-        assert_eq!(loaded.daemons[0].destination, "a@host");
+        assert_eq!(loaded.daemons[0].transport.id(), "a@host");
     }
 
     #[tokio::test]

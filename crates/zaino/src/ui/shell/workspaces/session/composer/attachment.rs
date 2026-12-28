@@ -1,11 +1,46 @@
-use super::ZainoShell;
+use super::{Draft, ZainoShell};
 use crate::daemon_client::DaemonClient;
+use crate::theme::unit;
+use crate::ui::components::{Button, button as shared_button};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{Context, PathPromptOptions};
+use gpui::{
+    Div, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    Window, div,
+};
 use std::{io::Read as _, path::PathBuf, sync::Arc};
+use zaino_protocol::SessionDto;
 
 impl ZainoShell {
-    pub(super) fn pick_attachment(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn attachment_button(
+        session: &SessionDto,
+        draft: &Draft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let target = session.id.clone();
+        let (selector, label) = draft.attachment.button_label();
+        let mut button = shared_button(selector, Button::Quiet, true, window, cx);
+        if let Attachment::Ready(_, _, Some(preview)) = &draft.attachment {
+            use gpui::StyledImage as _;
+            button = button.child(
+                div()
+                    .debug_selector(|| "session-image-preview".into())
+                    .size(unit(24.0))
+                    .child(
+                        gpui::img(preview.clone())
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Contain),
+                    ),
+            );
+        }
+        button
+            .debug_selector(move || selector.into())
+            .child(label)
+            .on_click(cx.listener(move |shell, _, _, cx| shell.pick_attachment(&target, cx)))
+    }
+
+    fn pick_attachment(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -134,7 +169,7 @@ pub(super) enum Attachment {
 }
 
 impl Attachment {
-    pub(super) fn button_label(&self) -> (&'static str, String) {
+    fn button_label(&self) -> (&'static str, String) {
         match self {
             Attachment::Empty => ("session-attach", "+".to_owned()),
             Attachment::Uploading => ("session-attach", "Uploading…".to_owned()),

@@ -336,34 +336,6 @@ impl ZainoShell {
             )
     }
 
-    fn attachment_button(
-        session: &SessionDto,
-        draft: &Draft,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        let target = session.id.clone();
-        let (selector, label) = draft.attachment.button_label();
-        let mut button = shared_button(selector, Button::Quiet, true, window, cx);
-        if let Attachment::Ready(_, _, Some(preview)) = &draft.attachment {
-            use gpui::StyledImage as _;
-            button = button.child(
-                div()
-                    .debug_selector(|| "session-image-preview".into())
-                    .size(unit(24.0))
-                    .child(
-                        gpui::img(preview.clone())
-                            .size_full()
-                            .object_fit(gpui::ObjectFit::Contain),
-                    ),
-            );
-        }
-        button
-            .debug_selector(move || selector.into())
-            .child(label)
-            .on_click(cx.listener(move |shell, _, _, cx| shell.pick_attachment(&target, cx)))
-    }
-
     fn follow_up_choices(session: &SessionDto, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut row = div().flex().justify_end().gap(unit(6.0));
         for (selector, label, mode) in [

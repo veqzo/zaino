@@ -287,3 +287,16 @@ where
 {
     send_with_timeout(sink, into_message(frame)).await
 }
+
+#[test]
+fn null_response_completes_unit_call() -> anyhow::Result<()> {
+    let (sender, receiver) = oneshot::channel();
+    let mut pending = Pending::from([(1, sender)]);
+    handle_response(
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": null}),
+        &mut pending,
+    );
+    let value = receiver.blocking_recv()??;
+    assert!(serde_json::from_value::<String>(value.clone()).is_err());
+    Ok(serde_json::from_value::<()>(value)?)
+}

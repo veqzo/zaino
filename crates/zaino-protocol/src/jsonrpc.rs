@@ -261,11 +261,21 @@ pub struct JsonRpcResponse {
     /// Matching request identifier, or `None` when parsing the request failed.
     pub id: Option<RequestId>,
     /// Successful result payload.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present_result",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub result: Option<Value>,
     /// Error payload on failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<JsonRpcError>,
+}
+
+fn present_result<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 impl JsonRpcResponse {

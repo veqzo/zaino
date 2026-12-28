@@ -346,12 +346,26 @@ impl ZainoShell {
         let (selector, label) = match &draft.attachment {
             Attachment::Empty => ("session-attach", "+".to_owned()),
             Attachment::Uploading => ("session-attach", "Uploading…".to_owned()),
-            Attachment::Ready(name, _) => (
+            Attachment::Ready(name, ..) => (
                 "session-attached",
                 format!("{} ×", name.chars().take(18).collect::<String>()),
             ),
         };
-        shared_button(selector, Button::Quiet, true, window, cx)
+        let mut button = shared_button(selector, Button::Quiet, true, window, cx);
+        if let Attachment::Ready(_, _, Some(preview)) = &draft.attachment {
+            use gpui::StyledImage as _;
+            button = button.child(
+                div()
+                    .debug_selector(|| "session-image-preview".into())
+                    .size(unit(24.0))
+                    .child(
+                        gpui::img(preview.clone())
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Contain),
+                    ),
+            );
+        }
+        button
             .debug_selector(move || selector.into())
             .child(label)
             .on_click(cx.listener(move |shell, _, _, cx| shell.pick_attachment(&target, cx)))
@@ -647,7 +661,9 @@ impl ZainoShell {
             mode,
             session_id: id.clone(),
             text: match &draft.attachment {
-                Attachment::Ready(name, path) => format!("{sent}\n\nAttachment ({name}): {path}"),
+                Attachment::Ready(name, path, _) => {
+                    format!("{sent}\n\nAttachment ({name}): {path}")
+                }
                 Attachment::Empty | Attachment::Uploading => sent.clone(),
             },
             paths: draft.paths.clone(),

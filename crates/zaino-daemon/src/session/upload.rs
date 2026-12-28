@@ -1,11 +1,58 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use std::io::Write as _;
 use tokio::sync::Mutex;
 use zaino_protocol::{
     JsonRpcError,
     upload::{Chunk, Receipt},
 };
+
+pub(super) struct Attachments {
+    pub(super) root: tempfile::TempDir,
+    images: std::collections::HashMap<String, UploadedImage>,
+}
+
+#[derive(Clone)]
+struct UploadedImage {
+    path: String,
+    mime: &'static str,
+    digest: [u8; 32],
+}
+
+impl super::SessionEntry {
+    pub(super) async fn prompt_image(
+        &self,
+        text: &str,
+    ) -> Result<Option<Value>, super::SessionError> {
+        let Some((_, marker)) = text.rsplit_once("\n\nAttachment (") else {
+            return Ok(None);
+        };
+        // Never open a path from prompt text. Only this Session's receipts can supply bytes.
+        let Some(image) = self
+            .attachments
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|dir| dir.images.get(marker))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || {
+            let path = std::path::Path::new(&image.path);
+            for item in [path.parent()?, path] {
+                let meta = item.symlink_metadata().ok()?;
+                if crate::import::is_store_link(&meta) { return None; }
+            }
+            let bytes = super::images::read_bounded_regular_file(path).ok()?;
+            if <[u8;32]>::from(Sha256::digest(&bytes)) != image.digest {
+                return None;
+            }
+            Some(serde_json::json!({"type":"image","mimeType":image.mime,"data":STANDARD.encode(bytes)}))
+        }).await.ok().flatten().map(Some).ok_or(super::SessionError::ImageUnavailable)
+    }
+}
 
 static ACTIVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
@@ -30,17 +77,23 @@ impl super::SessionManager {
         }
         let chunk: Chunk =
             serde_json::from_value(params.unwrap_or_default()).map_err(|_| invalid())?;
+        let image = zaino_protocol::upload::image_type(&chunk.name);
         let mime = match chunk.name.rsplit_once('.') {
             Some((_, "md")) => "text/markdown",
             Some((_, "txt")) => "text/plain",
-            _ => return Err(invalid()),
+            _ => image.ok_or_else(invalid)?.mime_type(),
         };
-        if chunk.mime != mime
-            || chunk.name.len() > 255
+        if chunk.mime != mime || !(1..=10 * 1024 * 1024).contains(&chunk.total) {
+            return Err(if image.is_some() {
+                JsonRpcError::invalid_params("Check the image type and size (up to 10 MiB)")
+            } else {
+                invalid()
+            });
+        }
+        if chunk.name.len() > 255
             || chunk.name.starts_with('.')
             || chunk.name.contains(['/', '\\', ':'])
             || chunk.name.chars().any(char::is_control)
-            || !(1..=10 * 1024 * 1024).contains(&chunk.total)
             || chunk.data.is_empty()
         {
             return Err(invalid());
@@ -80,7 +133,14 @@ impl super::SessionManager {
             return Err(invalid());
         }
         let path = if transfer.bytes.len() == chunk.total {
-            if std::str::from_utf8(&transfer.bytes)
+            if let Some(expected) = image {
+                transfer = tokio::task::spawn_blocking(move || {
+                    validate_image(&transfer.bytes, expected)?;
+                    Ok::<_, JsonRpcError>(transfer)
+                })
+                .await
+                .map_err(|_| invalid())??;
+            } else if std::str::from_utf8(&transfer.bytes)
                 .map_err(|_| invalid())?
                 .chars()
                 .any(|c| c.is_control() && !c.is_ascii_whitespace())
@@ -95,23 +155,40 @@ impl super::SessionManager {
                     use std::os::unix::fs::PermissionsExt as _;
                     builder.permissions(std::fs::Permissions::from_mode(0o700));
                 }
-                *dir = Some(builder.tempdir().map_err(io_error)?);
+                *dir = Some(Attachments {
+                    root: builder.tempdir().map_err(io_error)?,
+                    images: Default::default(),
+                });
             }
-            let root = dir.as_ref().ok_or_else(invalid)?.path().to_owned();
-            let file = tokio::task::spawn_blocking(move || {
+            let attachments = dir.as_mut().ok_or_else(invalid)?;
+            let root = attachments.root.path().to_owned();
+            let (file, digest) = tokio::task::spawn_blocking(move || {
                 let metadata = root.symlink_metadata()?;
                 if !metadata.is_dir() || crate::import::is_store_link(&metadata) {
                     return Err(std::io::Error::other("Invalid attachment directory"));
                 }
                 let mut file = tempfile::NamedTempFile::new_in(root)?;
                 file.write_all(&transfer.bytes)?;
-                Ok::<_, std::io::Error>(file)
+                Ok::<_, std::io::Error>((
+                    file,
+                    image.map(|_| Sha256::digest(&transfer.bytes).into()),
+                ))
             })
             .await
             .map_err(|_| invalid())?
             .map_err(io_error)?;
             let path = file.path().to_str().ok_or_else(invalid)?.to_owned();
             file.keep().map_err(|e| io_error(e.error))?;
+            if let Some(digest) = digest {
+                attachments.images.insert(
+                    format!("{}): {path}", chunk.name),
+                    UploadedImage {
+                        path: path.clone(),
+                        mime,
+                        digest,
+                    },
+                );
+            }
             Some(path)
         } else {
             *slot = Some(transfer);
@@ -119,6 +196,31 @@ impl super::SessionManager {
         };
         serde_json::to_value(Receipt { path }).map_err(|_| invalid())
     }
+}
+
+fn validate_image(
+    bytes: &[u8],
+    expected: zaino_protocol::ImageMediaType,
+) -> Result<(), JsonRpcError> {
+    let refused = || {
+        JsonRpcError::invalid_params(
+            "Invalid image. Check the file type and dimensions (up to 40 megapixels).",
+        )
+    };
+    let (actual, _, _) = super::images::detect_and_measure(bytes).map_err(|_| refused())?;
+    if actual != expected {
+        return Err(refused());
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| refused())?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_image_width = Some(zaino_protocol::MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(zaino_protocol::MAX_IMAGE_DIMENSION);
+    reader.limits(limits);
+    reader.decode().map_err(|_| refused())?;
+    Ok(())
 }
 
 fn invalid() -> JsonRpcError {

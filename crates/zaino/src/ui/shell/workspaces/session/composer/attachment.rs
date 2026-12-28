@@ -46,7 +46,7 @@ impl ZainoShell {
                 if let Some(draft) = shell.workspace_shell.sessions.drafts.get_mut(&id) {
                     draft.attachment = Attachment::Empty;
                     match result {
-                        Ok(Some((name, path))) => draft.attachment = Attachment::Ready(name, path),
+                        Ok(Some(attachment)) => draft.attachment = attachment,
                         Ok(None) => {}
                         Err(message) => shell.show_toast(message, true, cx),
                     }
@@ -62,16 +62,19 @@ async fn upload(
     client: Arc<dyn DaemonClient>,
     session_id: String,
     path: PathBuf,
-) -> Result<(String, String), String> {
+) -> Result<Attachment, String> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or("Invalid file name")?
         .to_owned();
+    let image = zaino_protocol::upload::image_type(&name);
     let mime = match path.extension().and_then(|e| e.to_str()) {
         Some("txt") => "text/plain",
         Some("md") => "text/markdown",
-        _ => return Err("Select a .txt or .md file.".to_owned()),
+        _ => image
+            .ok_or("Select a .txt, .md, PNG, JPEG, GIF or WebP file.")?
+            .mime_type(),
     };
     let bytes = tokio::task::spawn_blocking(move || {
         if !path.symlink_metadata()?.is_file() {
@@ -89,6 +92,17 @@ async fn upload(
     if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
         return Err("Select a nonempty file up to 10 MiB.".to_owned());
     }
+    let (bytes, preview) = if let Some(media) = image {
+        let loaded = tokio::task::spawn_blocking(move || {
+            super::super::agent_images::decode_image_bytes(bytes, media)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|_| "Invalid image. Check the file type and dimensions.")?;
+        (loaded.bytes, Some(loaded.first_frame))
+    } else {
+        (Arc::new(bytes), None)
+    };
     let mut offset = 0;
     for data in bytes.chunks(256 * 1024) {
         let reply = client
@@ -106,7 +120,7 @@ async fn upload(
         if let Some(path) = reply.path
             && offset == bytes.len()
         {
-            return Ok((name, path));
+            return Ok(Attachment::Ready(name, path, preview));
         }
     }
     Err("Upload incomplete".to_owned())
@@ -116,5 +130,5 @@ pub(super) enum Attachment {
     #[default]
     Empty,
     Uploading,
-    Ready(String, String),
+    Ready(String, String, Option<Arc<gpui::RenderImage>>),
 }

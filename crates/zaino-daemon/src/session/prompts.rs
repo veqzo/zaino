@@ -321,6 +321,11 @@ impl SessionManager {
         };
         self.require_folder(&workspace_id).await?;
         let forward = matches!(source, PromptSource::Parent);
+        let image = if matches!(source, PromptSource::Client { .. }) {
+            entry.prompt_image(&text).await?
+        } else {
+            None
+        };
         let mut paths = Vec::new();
         let mut retried = false;
         let (dto_snapshot, turn_id, acp, agent_session_id) = loop {
@@ -400,7 +405,8 @@ impl SessionManager {
         let manager = Arc::downgrade(self);
         let usage = self.usage.clone();
         tokio::spawn(async move {
-            let result = acp.prompt(&agent_session_id, &text, &paths).await;
+            let image = image.filter(|_| acp.prompt_images.load(Ordering::Relaxed));
+            let result = acp.prompt(&agent_session_id, &text, &paths, image).await;
             PromptCompletion { turn_id, forward }
                 .publish(result, &entry_bg, &notifications, &usage, &result_ready)
                 .await;

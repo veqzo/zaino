@@ -595,7 +595,8 @@ impl Agent<'_> {
                     "result": {
                         "protocolVersion": 1,
                         "agentCapabilities": {
-                            "loadSession": supports_load
+                            "loadSession": supports_load,
+                            "promptCapabilities":{"image":self.scenario == "images"}
                         }
                     }
                 }),

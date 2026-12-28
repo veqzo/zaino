@@ -517,6 +517,7 @@ impl AcpClient {
         Ok((
             Self {
                 next_id: AtomicI64::new(1),
+                prompt_images: Default::default(),
                 input_limit,
                 outbound: out_tx,
                 pending,

@@ -129,6 +129,10 @@ impl AcpClient {
                 Some(ACP_HANDSHAKE_TIMEOUT),
             )
             .await?;
+        self.prompt_images.store(
+            result["agentCapabilities"]["promptCapabilities"]["image"].as_bool() == Some(true),
+            Ordering::Relaxed,
+        );
         let supports_load = result
             .get("agentCapabilities")
             .and_then(|caps| caps.get("loadSession"))
@@ -381,6 +385,7 @@ impl AcpClient {
         agent_session_id: &str,
         text: &str,
         paths: &[super::super::PromptResource],
+        image: Option<Value>,
     ) -> Result<String, AcpError> {
         let send = |blocks: Vec<Value>| {
             self.request(
@@ -403,10 +408,12 @@ impl AcpClient {
         if offset < text.len() || blocks.is_empty() {
             blocks.push(json!({"type":"text","text":&text[offset..]}));
         }
+        let has_image = image.is_some();
+        blocks.extend(image);
         // Retry only on explicit invalid params. Transport errors leave the
         // outcome of a turn unknown.
         let result = match send(blocks).await {
-            Err(AcpError::Rpc { code: -32602, .. }) if offset > 0 => {
+            Err(AcpError::Rpc { code: -32602, .. }) if offset > 0 || has_image => {
                 send(vec![json!({"type":"text","text":text})]).await
             }
             other => other,

@@ -55,6 +55,8 @@ use zaino_protocol::{
 /// Errors produced by Session lifecycle operations.
 #[derive(Debug, Error)]
 pub(crate) enum SessionError {
+    #[error("The uploaded image changed or is unavailable. Attach the image again.")]
+    ImageUnavailable,
     /// The Client cancelled the start or disconnected.
     #[error("Session start cancelled")]
     StartCancelled,
@@ -278,7 +280,7 @@ pub(crate) struct PromptResource {
 pub(crate) const MAX_CALLS: usize = 2;
 
 pub(crate) struct SessionEntry {
-    attachments: Mutex<Option<tempfile::TempDir>>,
+    attachments: Mutex<Option<upload::Attachments>>,
     calls: Arc<tokio::sync::Semaphore>,
     cancel: tokio_util::sync::CancellationToken,
     record: Mutex<SessionRecord>,
@@ -552,7 +554,7 @@ impl SessionManager {
         let removed = tokio::task::spawn_blocking(move || {
             let config = config::archive(&paths, &config_dir);
             if let Some(dir) = attachments {
-                dir.close()?;
+                dir.root.close()?;
             }
             config
         })

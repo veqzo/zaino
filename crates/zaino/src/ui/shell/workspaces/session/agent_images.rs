@@ -203,7 +203,10 @@ fn limit_decoder(decoder: &mut impl image::ImageDecoder) -> Result<u64, String> 
     Ok(pixels)
 }
 
-fn decode_image_bytes(bytes: Vec<u8>, media_type: ImageMediaType) -> Result<LoadedImage, String> {
+pub(super) fn decode_image_bytes(
+    bytes: Vec<u8>,
+    media_type: ImageMediaType,
+) -> Result<LoadedImage, String> {
     if bytes.is_empty() {
         return Err("Image file is empty.".to_owned());
     }

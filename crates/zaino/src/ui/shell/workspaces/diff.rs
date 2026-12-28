@@ -548,7 +548,11 @@ impl ZainoShell {
                     .debug_selector(|| "panel-shortcut".into())
                     .text_size(unit(11.0))
                     .text_color(colors::TEXT_MUTED.to_hsla())
-                    .child(panel_shortcut()),
+                    .child(
+                        self.keymap
+                            .label(crate::model::keymap::Action::TogglePanel)
+                            .unwrap_or_default(),
+                    ),
             );
         if enabled {
             control = control.on_click(cx.listener(|shell, _, _, cx| shell.toggle_panel(cx)));
@@ -1207,10 +1211,6 @@ impl RightPanel {
     }
 }
 
-fn panel_shortcut() -> String {
-    crate::ui::sidebar::shortcut_label("B", cfg!(target_os = "macos"))
-}
-
 fn panel_message(message: String) -> Div {
     div()
         .text_size(unit(12.0))
@@ -1575,11 +1575,15 @@ impl ZainoShell {
             }))
     }
 
-    pub(in crate::ui::shell) fn diff_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
-        if key == "b" && self.panel_target_session().is_some() {
+    pub(in crate::ui::shell) fn toggle_panel_key(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.panel_target_session().is_some() {
             self.toggle_panel(cx);
             return true;
         }
+        false
+    }
+
+    pub(in crate::ui::shell) fn diff_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         if self.state.route != NavRoute::Workspace {
             return false;
         }

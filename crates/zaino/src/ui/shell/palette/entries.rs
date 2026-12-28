@@ -3,8 +3,8 @@ use zaino_protocol::SessionStateKind;
 
 use super::super::workspaces::session_title;
 use super::PaletteView;
+use crate::model::keymap::Action;
 use crate::model::workspaces::Workspaces;
-use crate::ui::sidebar::shortcut_label;
 
 const MAX_RESULTS: usize = 7;
 const RECENT_LIMIT: usize = 5;
@@ -111,16 +111,15 @@ pub(super) fn child_index(entries: &[PaletteEntry], selected: usize) -> usize {
 }
 
 impl PaletteView {
-    fn action_entries() -> Vec<PaletteEntry> {
-        let shortcut = |key: &str| shortcut_label(key, cfg!(target_os = "macos"));
+    fn action_entries(&self) -> Vec<PaletteEntry> {
         let action =
-            |title: &str, action: PaletteAction, shortcut: Option<String>| -> PaletteEntry {
+            |title: &str, action: PaletteAction, shortcut: Option<Action>| -> PaletteEntry {
                 PaletteEntry {
                     title: title.into(),
                     category: "Action".into(),
                     action,
                     group: None,
-                    shortcut,
+                    shortcut: shortcut.and_then(|action| self.keymap.label(action)),
                     session: None,
                 }
             };
@@ -128,7 +127,7 @@ impl PaletteView {
             action(
                 "New session",
                 PaletteAction::NewSession,
-                Some(shortcut("N")),
+                Some(Action::NewSession),
             ),
             action("Agent config", PaletteAction::AgentConfig, None),
             action("Effective config", PaletteAction::EffectiveConfig, None),
@@ -138,7 +137,7 @@ impl PaletteView {
             action(
                 "Toggle panel",
                 PaletteAction::TogglePanel,
-                Some(shortcut("B")),
+                Some(Action::TogglePanel),
             ),
             action("Add Daemon", PaletteAction::AddDaemon, None),
         ]
@@ -152,7 +151,7 @@ impl PaletteView {
         sessions
     }
 
-    fn grouped_entries(sessions: Vec<PaletteSession>) -> Vec<PaletteEntry> {
+    fn grouped_entries(&self, sessions: Vec<PaletteSession>) -> Vec<PaletteEntry> {
         let (mut needs_you, mut recent): (Vec<_>, Vec<_>) = sessions
             .into_iter()
             .partition(|session| session.state == SessionStateKind::NeedsYou);
@@ -166,7 +165,7 @@ impl PaletteView {
         for session in recent {
             entries.push(Self::session_entry(session, Some(PaletteGroup::Recent)));
         }
-        for mut entry in Self::action_entries() {
+        for mut entry in self.action_entries() {
             entry.group = Some(PaletteGroup::Actions);
             entries.push(entry);
         }
@@ -194,9 +193,9 @@ impl PaletteView {
         let sessions = self.collect_sessions(cx);
         let needle = self.query.trim().to_lowercase();
         if needle.is_empty() {
-            return Self::grouped_entries(sessions);
+            return self.grouped_entries(sessions);
         }
-        let mut all = Self::action_entries();
+        let mut all = self.action_entries();
         all.extend(
             sessions
                 .into_iter()

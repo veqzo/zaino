@@ -245,6 +245,8 @@ pub struct ZainoShell {
     // A cached region that GPUI reuses does not measure its slots again. Each
     // region therefore ages its own slots, only when it renders.
     messages_generation: Rc<Cell<u64>>,
+    keymap: crate::model::keymap::Keymap,
+    menus_installed: bool,
 }
 
 #[derive(Default)]
@@ -707,6 +709,8 @@ impl ZainoShell {
             show_github_tickets,
             sync: (*self.state.sync).clone(),
             context_menu_target: self.context_menu_view.read(cx).target().map(str::to_owned),
+            new_session_shortcut: self.keymap.label(crate::model::keymap::Action::NewSession),
+            search_shortcut: self.keymap.label(crate::model::keymap::Action::Search),
             usage_height,
         };
         self.sidebar_model.replace(model);
@@ -1055,7 +1059,10 @@ impl ZainoShell {
         } else {
             modifiers.control
         };
-        if event.keystroke.key == "k" && primary_modifier && !modifiers.shift && !modifiers.alt {
+        if self
+            .keymap
+            .matches(crate::model::keymap::Action::Search, &event.keystroke)
+        {
             self.toggle_palette(window, cx);
             cx.stop_propagation();
             return;
@@ -1078,6 +1085,14 @@ impl ZainoShell {
             cx.stop_propagation();
             return;
         }
+        if self
+            .keymap
+            .matches(crate::model::keymap::Action::TogglePanel, &event.keystroke)
+            && self.toggle_panel_key(cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         if primary_modifier
             && !modifiers.shift
             && !modifiers.alt
@@ -1086,7 +1101,10 @@ impl ZainoShell {
             cx.stop_propagation();
             return;
         }
-        if event.keystroke.key == "n" && primary_modifier && !modifiers.shift && !modifiers.alt {
+        if self
+            .keymap
+            .matches(crate::model::keymap::Action::NewSession, &event.keystroke)
+        {
             self.open_new_session_tab(cx);
             cx.stop_propagation();
             return;
@@ -1745,17 +1763,24 @@ impl Render for ZainoShell {
             .text_color(colors::TEXT.to_hsla())
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
-                let modifiers = key.modifiers;
-                if !(modifiers.control || modifiers.platform) || modifiers.alt || modifiers.function
-                {
-                    return;
-                }
                 let current = this.settings_page.read(cx).ui_scale();
-                let scale = match key.key_char.as_deref().unwrap_or(&key.key) {
-                    "+" | "=" => current.step(true),
-                    "-" => current.step(false),
-                    "0" => crate::model::settings::UiScale::default(),
-                    _ => return,
+                let scale = if this
+                    .keymap
+                    .matches(crate::model::keymap::Action::ZoomIn, key)
+                {
+                    current.step(true)
+                } else if this
+                    .keymap
+                    .matches(crate::model::keymap::Action::ZoomOut, key)
+                {
+                    current.step(false)
+                } else if this
+                    .keymap
+                    .matches(crate::model::keymap::Action::ZoomReset, key)
+                {
+                    crate::model::settings::UiScale::default()
+                } else {
+                    return;
                 };
                 window.prevent_default();
                 cx.stop_propagation();

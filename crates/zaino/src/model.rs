@@ -5,6 +5,7 @@ pub(crate) mod workspaces;
 pub mod agent_config;
 pub mod connection;
 pub(crate) mod effective;
+pub(crate) mod keymap;
 pub(crate) mod packages;
 pub(crate) mod progress;
 pub mod routing;

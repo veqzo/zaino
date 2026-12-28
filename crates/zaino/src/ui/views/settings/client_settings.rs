@@ -40,6 +40,11 @@ impl SettingsPage {
         self.model.reduce_motion()
     }
 
+    /// Returns the shortcut overrides loaded from local Client settings.
+    pub(crate) fn shortcuts(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.model.client_settings().shortcuts
+    }
+
     /// Returns whether a notice is currently displayed.
     pub(crate) fn has_notice(&self) -> bool {
         self.model.notice().is_some()

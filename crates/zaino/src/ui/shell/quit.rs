@@ -7,19 +7,15 @@ actions!(zaino, [Quit]);
 
 impl ZainoShell {
     /// Routes application Quit and last-window close through owned Daemon cleanup.
-    /// On macOS it also sets the menu bar and the window keys.
+    /// On macOS it also sets the menu bar and registers the window action handlers.
     pub fn register_quit(shell: &Entity<Self>, cx: &mut App) {
         cx.set_quit_mode(QuitMode::Explicit);
-        if TitleBarOs::current(cx) == TitleBarOs::Macos {
-            cx.bind_keys([gpui::KeyBinding::new("cmd-q", Quit, None)]);
-            let window_menu = window_actions::register(cx);
-            cx.set_menus([
-                gpui::Menu::new("Zaino").items([gpui::MenuItem::action("Quit Zaino", Quit)]),
-                window_menu,
-            ]);
-        } else {
-            cx.bind_keys([gpui::KeyBinding::new("ctrl-q", Quit, None)]);
+        let macos = TitleBarOs::current(cx) == TitleBarOs::Macos;
+        if macos {
+            window_actions::register_handlers(cx);
+            Self::install_menus(cx);
         }
+        shell.update(cx, |shell, _| shell.menus_installed = macos);
         let owner = shell.clone();
         cx.on_action(move |_: &Quit, cx| Self::request_quit(&owner, cx));
         let owner = shell.clone();
@@ -29,6 +25,13 @@ impl ZainoShell {
             }
         })
         .detach();
+    }
+
+    pub(super) fn install_menus(cx: &App) {
+        cx.set_menus([
+            gpui::Menu::new("Zaino").items([gpui::MenuItem::action("Quit Zaino", Quit)]),
+            window_actions::menu(),
+        ]);
     }
 
     /// Registers the system close request before the first frame.

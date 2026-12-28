@@ -35,6 +35,7 @@ const SCRIM_DURATION: Duration = Duration::from_millis(120);
 pub(super) struct PaletteView {
     shell: WeakEntity<ZainoShell>,
     models: Vec<Entity<Arc<Workspaces>>>,
+    keymap: crate::model::keymap::Keymap,
     observations: Vec<Subscription>,
     open: bool,
     query: String,
@@ -68,6 +69,7 @@ impl PaletteView {
         Self {
             shell,
             models: Vec::new(),
+            keymap: crate::model::keymap::Keymap::default(),
             observations: Vec::new(),
             open: false,
             query: String::new(),
@@ -102,6 +104,17 @@ impl PaletteView {
 
     pub(super) fn is_open(&self) -> bool {
         self.open
+    }
+
+    pub(super) fn set_keymap(
+        &mut self,
+        keymap: crate::model::keymap::Keymap,
+        cx: &mut Context<Self>,
+    ) {
+        if self.keymap != keymap {
+            self.keymap = keymap;
+            cx.notify();
+        }
     }
 
     fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {

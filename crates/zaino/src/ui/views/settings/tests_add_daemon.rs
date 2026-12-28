@@ -694,3 +694,62 @@ fn add_daemon_enter_acts_on_the_focused_control(app: &mut TestAppContext) {
     assert_eq!(enter_after("me@build-server", 2), 0, "Cancel");
     assert_eq!(enter_after("me@build-server", 1), 1, "name field");
 }
+
+#[gpui::test]
+fn relay_add_accepts_uri_and_manual_fields(app: &mut TestAppContext) {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let (page, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::in_memory(rt(), cx);
+        page.section = Section::Daemons;
+        page
+    });
+    view.run_until_parked_with_frame();
+    click_settings_add_daemon(&mut view);
+    let switch = view.drawn_bounds("add-daemon-relay").unwrap();
+    view.simulate_click(switch.center(), Modifiers::default());
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds("relay-token").is_some());
+    view.simulate_keystrokes("f6");
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds("add-daemon-destination").is_some());
+    view.simulate_keystrokes("f6");
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds("relay-token").is_some());
+    let pairing = zaino_relay::Pairing {
+        relay_url: "ws://localhost".into(),
+        daemon_id: zaino_relay::DaemonId::from_public_key([1; 32]),
+        daemon_pubkey: [2; 32],
+        one_time_secret: [3; 32],
+    };
+    page.update(&mut view, |page, cx| {
+        page.set_relay_field(0, pairing.uri().unwrap(), cx);
+        page.set_relay_field(4, "synthetic-token".into(), cx);
+        let state = page.add_daemon.as_ref().unwrap();
+        assert!(state.can_submit());
+        let target = state.transport();
+        let saved = serde_json::to_string(&target).unwrap();
+        assert!(!saved.contains("synthetic-token"));
+        assert!(!saved.contains("secret"));
+        assert_eq!(target, serde_json::from_str(&saved).unwrap());
+        page.set_relay_field(0, pairing.relay_url, cx);
+        assert!(!page.add_daemon.as_ref().unwrap().can_submit());
+        for i in 1_u8..=3 {
+            page.set_relay_field(usize::from(i), URL_SAFE_NO_PAD.encode([i; 32]), cx);
+        }
+        let state = page.add_daemon.as_ref().unwrap();
+        assert!(state.can_submit());
+        assert_eq!(target, state.transport());
+        page.add_remote_daemon(
+            RemoteDaemon {
+                transport: target,
+                label: "Test".into(),
+            },
+            cx,
+        )
+        .unwrap();
+        page.set_relay_field(2, URL_SAFE_NO_PAD.encode([9; 32]), cx);
+        let state = page.add_daemon.as_ref().unwrap();
+        assert!(matches!(&state.status,ProbeStatus::Error(message) if message.contains("key")));
+        assert!(!state.can_submit());
+    });
+}

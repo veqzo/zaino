@@ -59,6 +59,7 @@ pub fn validate_url(url: &str) -> Result<()> {
 pub struct Client {
     connection: Connection,
     channel: noise::Channel,
+    next_record: tokio::time::Instant,
 }
 
 /// Start XK with a secret for pairing or without one for reconnect.
@@ -73,28 +74,42 @@ pub async fn open(
 ) -> Result<Client> {
     validate_url(url)?;
     timeout(DEADLINE, async {
-        let mut connection = connect_client(url, token, id).await?;
+        let mut connection = connect_client(url, token, id).await.map_err(|_| {
+            anyhow::anyhow!("Cannot reach the Daemon. Check the Relay address and token.")
+        })?;
         let client = connection.client_id();
         let (state, hello) = noise::Client::start(private, pin)?;
         connection.send(client, &hello).await?;
         let (_, reply) = connection.recv().await?;
-        let (channel, finish) = state.finish(&reply, secret.map(<[u8; 32]>::as_slice))?;
+        let (mut channel, finish) = state
+            .finish(&reply, secret.map(<[u8; 32]>::as_slice))
+            .context("Daemon key changed or handshake refused. Verify the key before pairing again.")?;
         connection.send(client, &finish).await?;
+        let (_, confirmation) = connection.recv().await?;
+        channel.verify_confirmation(&confirmation).context(if secret.is_some() {
+            "Pairing refused. The secret may be expired or already used. Request a new pairing link."
+        } else {
+            "Daemon refused this Client. Pair again."
+        })?;
         Ok(Client {
             connection,
             channel,
+            next_record: tokio::time::Instant::now(),
         })
     })
-    .await?
+    .await.context("Relay handshake timed out. Check the Daemon and its key.")?
 }
 
 impl Client {
     /// Send one JSON-RPC frame.
     pub async fn send(&mut self, frame: &Frame) -> Result<()> {
         for record in self.channel.send(frame)? {
+            // Leave room under the Relay's 128 records/s limit for setup and jitter.
+            tokio::time::sleep_until(self.next_record).await;
             self.connection
                 .send(self.connection.client_id(), &record)
                 .await?;
+            self.next_record = tokio::time::Instant::now() + std::time::Duration::from_millis(9);
         }
         Ok(())
     }

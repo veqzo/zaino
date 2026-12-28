@@ -69,7 +69,18 @@ impl SettingsPage {
                     "Offline".to_owned(),
                 )
             } else {
-                let transport = if index == 0 { "This computer" } else { "SSH" };
+                let transport = if index == 0 {
+                    "This computer"
+                } else if page
+                    .daemon
+                    .0
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("relay:"))
+                {
+                    "Relay"
+                } else {
+                    "SSH"
+                };
                 let version = page.model.daemon_status().map_or_else(
                     || "Connecting…".into(),
                     |status| format!("{transport} · v{}", status.version),

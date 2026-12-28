@@ -143,6 +143,28 @@ impl Channel {
 }
 
 impl Channel {
+    /// Confirm authorization before the Client can issue any RPC.
+    pub fn confirmation(&mut self) -> Result<Vec<u8>, Rejected> {
+        let mut record = vec![0; 16];
+        self.transport
+            .as_mut()
+            .ok_or(Rejected)?
+            .write_message(&[], &mut record)?;
+        Ok(record)
+    }
+
+    /// Require a fresh authenticated empty record from the pinned Daemon.
+    pub fn verify_confirmation(&mut self, record: &[u8]) -> Result<(), Rejected> {
+        if record.len() != 16 {
+            return Err(Rejected);
+        }
+        self.transport
+            .as_mut()
+            .ok_or(Rejected)?
+            .read_message(record, &mut [])?;
+        Ok(())
+    }
+
     /// Replay the cached Daemon reply only for the original hello.
     pub fn hello(&mut self, hello: &[u8]) -> Result<Vec<u8>, Rejected> {
         let transport = self.transport.take().ok_or(Rejected)?;

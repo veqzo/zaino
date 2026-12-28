@@ -123,11 +123,19 @@ struct Peer {
 }
 impl Peer {
     async fn run(mut self, private: [u8; 32], keys: Shared, state: ServerState) {
-        let Ok(Ok(channel)) =
+        let Ok(Ok(mut channel)) =
             timeout(super::HANDSHAKE_TIMEOUT, self.handshake(private, keys)).await
         else {
+            // A refusal is advisory. Only an authenticated confirmation enables RPC.
+            drop(self.out.send((self.id, vec![0])).await);
             return;
         };
+        let Ok(confirmation) = channel.confirmation() else {
+            return;
+        };
+        if self.out.send((self.id, confirmation)).await.is_err() {
+            return;
+        }
         let shutdown = state.shutdown.child_token();
         Box::pin(connection::serve(
             Encrypted {

@@ -110,6 +110,9 @@ pub enum DaemonNotification {
 /// Errors returned by [`DaemonClient`] implementations.
 #[derive(Debug, Error)]
 pub enum DaemonClientError {
+    /// The bounded outbound queue cannot accept another request.
+    #[error("Daemon request queue is full")]
+    QueueFull,
     /// Failed to read the Daemon auth token file.
     #[error("failed to read Daemon auth token `{path}`: {source}")]
     ReadToken {

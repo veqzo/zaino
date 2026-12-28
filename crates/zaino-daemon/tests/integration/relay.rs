@@ -34,12 +34,21 @@ async fn relay_pair_and_reconnect() -> Result<()> {
             .env("ZAINO_RELAY_TOKEN", token);
         cmd
     };
+    let request = dir.path().join("data/relay-pair.request");
+    std::fs::create_dir_all(dir.path().join("data"))?;
+    std::fs::write(&request, b"bad")?;
     let _daemon = Child(
         command()
             .args(["serve", "--bind", "127.0.0.1:0"])
             .stdin(Stdio::piped())
             .spawn()?,
     );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while request.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
     let output = command().args(["relay", "pair"]).output()?;
     assert!(
         output.status.success(),

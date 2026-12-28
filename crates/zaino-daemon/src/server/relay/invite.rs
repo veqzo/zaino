@@ -30,7 +30,13 @@ pub(crate) fn pair(dir: &Path, out: &mut dyn Write) -> Result<()> {
     bail!("no response from Relay-enabled Daemon")
 }
 
-pub(super) async fn respond(
+pub(super) async fn respond(dir: &Path, keys: Arc<Mutex<Keys>>, url: &str, id: DaemonId) {
+    if process_request(dir, keys, url, id).await.is_err() {
+        tracing::warn!("Relay pairing request failed");
+    }
+}
+
+async fn process_request(
     dir: &Path,
     keys: Arc<Mutex<Keys>>,
     url: &str,

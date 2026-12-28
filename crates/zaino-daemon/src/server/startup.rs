@@ -100,9 +100,6 @@ pub(super) async fn start_with_github(
     let (mcp, endpoint) = bind_listener(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
     let bind_done = started.elapsed();
     let (auth, token_lock) = publish_token(&config.paths).await?;
-    let relay = Box::pin(super::relay::start(config.paths.data_dir()))
-        .await
-        .map_err(ServerError::Relay)?;
     let token_done = started.elapsed();
     let token_path = config.paths.auth_token_path();
     let cleanup_path = token_path.clone();
@@ -179,7 +176,7 @@ pub(super) async fn start_with_github(
         });
         let delivery = tokio::spawn(sessions.clone().forward_results());
         let mut conn_tasks = tokio::task::JoinSet::new();
-        super::relay::spawn(relay, &state, &mut conn_tasks);
+        super::relay::spawn(&state, &mut conn_tasks);
         accept_connections(
             &listener,
             local_addr,

@@ -22,17 +22,19 @@ use keys::Keys;
 #[cfg(test)]
 mod tests;
 
-const LIMIT: usize = 16;
+// A 1 MiB frame takes 17 Noise records. The Client can pipeline it behind
+// the XK finish while the Daemon is still persisting the new key.
+const LIMIT: usize = 32;
 type Outbound = mpsc::Sender<(ClientId, Vec<u8>)>;
 type Shared = Arc<Mutex<Keys>>;
 
-pub(super) struct Transport {
+struct Transport {
     socket: Box<Connection>,
     url: String,
     keys: Shared,
     private: [u8; 32],
 }
-pub(super) async fn start(dir: &Path) -> Result<Option<Transport>> {
+async fn start(dir: &Path) -> Result<Option<Transport>> {
     let Some(url) = std::env::var_os("ZAINO_RELAY_URL") else {
         return Ok(None);
     };
@@ -56,8 +58,27 @@ fn enqueue<T>(tx: &mpsc::Sender<T>, data: T) -> Result<(), mpsc::error::TrySendE
     tx.try_send(data)
 }
 
+type Routes = HashMap<ClientId, mpsc::Sender<Vec<u8>>>;
+
+fn route(
+    routes: &mut Routes,
+    id: ClientId,
+    data: Vec<u8>,
+) -> Result<(), mpsc::error::TrySendError<Vec<u8>>> {
+    let Some(tx) = routes.get(&id) else {
+        return Err(mpsc::error::TrySendError::Closed(data));
+    };
+    let result = enqueue(tx, data);
+    if result.is_err() {
+        // Dropping the sole sender preserves the FIFO backlog and prevents
+        // decryption across a gap in the Noise nonce sequence.
+        routes.remove(&id);
+    }
+    result
+}
+
 impl Transport {
-    pub(super) async fn run(mut self, state: ServerState) -> Result<()> {
+    async fn run(mut self, state: ServerState) -> Result<()> {
         let mut routes = HashMap::new();
         let mut jobs = tokio::task::JoinSet::new();
         let (out, mut writes) = mpsc::channel::<(ClientId, Vec<u8>)>(64);
@@ -67,7 +88,7 @@ impl Transport {
                 () = state.shutdown.cancelled() => return Ok(()),
                 Some(result) = jobs.join_next() => { result?; },
                 _ = tick.tick() => {
-                    invite::respond(state.paths.data_dir(), self.keys.clone(), &self.url, self.socket.id()).await?;
+                    invite::respond(state.paths.data_dir(), self.keys.clone(), &self.url, self.socket.id()).await;
                 }
                 Some((id, data)) = writes.recv() => {
                     timeout(super::WRITE_TIMEOUT, self.socket.send(id, &data)).await??;
@@ -84,10 +105,9 @@ impl Transport {
                     }
                     Event::Detached(id) => { routes.remove(&id); }
                     Event::Record(id, data) => {
-                        if let Some(tx) = routes.get(&id)
-                            && let Err(mpsc::error::TrySendError::Full(_)) = enqueue(tx, data)
+                        if let Err(mpsc::error::TrySendError::Full(_)) = route(&mut routes,id,data)
                         {
-                            tracing::warn!("Relay queue full");
+                            tracing::warn!(client_id = id, "Relay queue full, refusing record and closing Client route");
                         }
                     }
                 }
@@ -193,17 +213,21 @@ impl Channel for Encrypted {
     async fn close(&mut self) {}
 }
 
-pub(super) fn spawn(
-    relay: Option<Transport>,
-    state: &ServerState,
-    conn_tasks: &mut tokio::task::JoinSet<()>,
-) {
-    if let Some(relay) = relay {
-        let state = state.clone();
-        conn_tasks.spawn(async move {
-            if relay.run(state).await.is_err() {
-                tracing::warn!("Relay disconnected");
+pub(super) fn spawn(state: &ServerState, conn_tasks: &mut tokio::task::JoinSet<()>) {
+    let state = state.clone();
+    conn_tasks.spawn(async move {
+        let started = tokio::select! {
+            () = state.shutdown.cancelled() => return,
+            result = Box::pin(start(state.paths.data_dir())) => result,
+        };
+        match started {
+            Ok(Some(relay)) => {
+                if relay.run(state).await.is_err() {
+                    tracing::warn!("Relay disconnected");
+                }
             }
-        });
-    }
+            Ok(None) => {}
+            Err(_) => tracing::error!("Relay startup failed"),
+        }
+    });
 }

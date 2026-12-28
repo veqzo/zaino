@@ -36,6 +36,27 @@ use zaino_protocol::{
 type WsClient = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[tokio::test]
+async fn close_one_connection_keeps_the_other_client_attached() -> anyhow::Result<()> {
+    let harness = TestHarness::start().await?;
+    let mut first = harness.connect().await?;
+    initialize_client(&mut first, 1).await?;
+    let id = harness
+        .handle
+        .connection_ids()
+        .pop()
+        .context("first connection")?;
+    let mut second = harness.connect().await?;
+    initialize_client(&mut second, 1).await?;
+    assert_eq!(harness.handle.connection_ids().len(), 2);
+    harness.handle.close_connection(id);
+    let close = tokio::time::timeout(Duration::from_secs(5), first.next()).await?;
+    assert!(matches!(close, Some(Ok(Message::Close(_)))));
+    let status = send_rpc(&mut second, 2, METHOD_DAEMON_STATUS, None).await?;
+    assert_eq!(status["result"]["machine"], "ws-test");
+    Ok(())
+}
+
+#[tokio::test]
 async fn bridge_authenticates_on_the_daemon_machine() -> anyhow::Result<()> {
     use std::process::Stdio;
     use tokio_tungstenite::tungstenite::protocol::Role;

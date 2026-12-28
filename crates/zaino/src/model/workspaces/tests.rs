@@ -358,6 +358,8 @@ fn workspace_notifications(app: &mut gpui::TestAppContext) {
 
 fn test_session(id: &str, latest_seq: u64, state: SessionStateKind) -> SessionDto {
     SessionDto {
+        branch: None,
+        project: None,
         supports_steer: false,
         progress: None,
         id: id.into(),

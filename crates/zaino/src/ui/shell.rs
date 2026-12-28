@@ -1375,7 +1375,8 @@ impl ZainoShell {
                 ids.insert(session.id.clone());
             }
         }
-        ids.extend(self.workspace_shell.sessions.subscribed_ids());
+        let workspace = &self.workspace_shell;
+        ids.extend(workspace.sessions.subscribed_ids(&workspace.model));
         ids.into_iter().collect()
     }
 

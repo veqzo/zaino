@@ -25,6 +25,13 @@ impl Notices {
 
 impl ZainoShell {
     pub(super) fn notify_session(&mut self, notice: &SessionAttention, cx: &Context<Self>) {
+        let session = self
+            .workspace_shell
+            .model
+            .session_record(&notice.session_id);
+        if session.is_some_and(|session| session.archived) {
+            return;
+        }
         if self.notices.active
             && self.state.route == NavRoute::Workspace
             && self
@@ -53,10 +60,7 @@ impl ZainoShell {
             AttentionKind::Completed => "Session completed",
             AttentionKind::Error => "Session failed",
         };
-        let title = self
-            .workspace_shell
-            .model
-            .session(&notice.session_id)
+        let title = session
             .and_then(|session| session.title.as_deref())
             .map_or_default(clean_title);
         (self.notices.sink)(if title.is_empty() {

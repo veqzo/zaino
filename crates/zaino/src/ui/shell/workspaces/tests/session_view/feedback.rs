@@ -21,6 +21,31 @@ async fn reports_window_focus(app: &mut TestAppContext) {
     });
 }
 #[gpui::test]
+async fn archived_session_ignores_late_attention(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    open_session_context_menu(&mut f);
+    f.click("context-menu-archive");
+    f.wait("workspace-no-tabs");
+    let messages = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    f.root_shell.update(&mut f.view, |shell, _| {
+        let captured = messages.clone();
+        shell.notices.sink = Box::new(move |message| captured.borrow_mut().push(message));
+    });
+    for id in [f.session_id.as_str(), "new-session"] {
+        f.client.emit_notification(DaemonNotification::Attention(
+            zaino_protocol::SessionAttention {
+                session_id: id.into(),
+                kind: zaino_protocol::AttentionKind::NeedsYou,
+                seq: 10,
+            },
+        ));
+    }
+    f.advance(10);
+    assert_eq!(*messages.borrow(), ["Session needs you"]);
+}
+
+#[gpui::test]
 async fn attention_delivery(app: &mut TestAppContext) {
     use zaino_protocol::{
         AttentionKind::{Completed, Error, NeedsYou},

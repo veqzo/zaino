@@ -98,6 +98,7 @@ pub(super) fn load_persisted_sessions(
     store: &SessionDiskStore,
     paths: &DaemonPaths,
     harnesses: &HarnessRegistry,
+    workspaces: &super::WorkspaceManager,
 ) -> std::io::Result<LoadedSessions> {
     let read_start = tokio::time::Instant::now();
     let loaded = store.load_all()?;
@@ -108,7 +109,12 @@ pub(super) fn load_persisted_sessions(
     let mut max_seq_num = 0_u64;
 
     for loaded in loaded {
-        let (meta, damaged_detail) = unpack_loaded_meta(loaded);
+        let (mut meta, damaged_detail) = unpack_loaded_meta(loaded);
+        if meta.dto.project.is_none() {
+            meta.dto.project = workspaces
+                .project_name(&meta.dto.workspace_id)
+                .map_err(std::io::Error::other)?;
+        }
         if let Some(num) = meta
             .dto
             .id
@@ -197,8 +203,9 @@ impl SessionManager {
         let store = self.store.clone();
         let paths = self.paths.clone();
         let harnesses = Arc::clone(&self.harnesses);
+        let workspaces = Arc::clone(&self.workspaces);
         let loaded = match tokio::task::spawn_blocking(move || {
-            load_persisted_sessions(&store, &paths, &harnesses)
+            load_persisted_sessions(&store, &paths, &harnesses, &workspaces)
                 .map(|sessions| (sessions, super::model_catalog::load(paths.data_dir())))
         })
         .await

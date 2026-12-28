@@ -1954,6 +1954,8 @@ impl DaemonClient for MockDaemonClient {
                 })?;
             let id = format!("sess-{}", guard.len() + 1);
             let session = SessionDto {
+                branch: None,
+                project: None,
                 supports_steer: false,
                 progress: None,
                 mode: None,

@@ -67,7 +67,7 @@ impl Render for Region {
                     Area::Messages | Area::Composer => {
                         let Some(session) = shell
                             .visible_session_id()
-                            .and_then(|id| shell.workspace_shell.model.session(id))
+                            .and_then(|id| shell.workspace_shell.model.session_record(id))
                             .cloned()
                         else {
                             return div();

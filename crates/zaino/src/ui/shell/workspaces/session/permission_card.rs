@@ -306,7 +306,7 @@ impl ZainoShell {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let sessions = &self.workspace_shell.sessions;
-        if !self.connection.is_connected() {
+        if session.archived || !self.connection.is_connected() {
             sessions.card_allow_guard.clear();
             return None;
         }

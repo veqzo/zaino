@@ -2684,6 +2684,48 @@ async fn archive_refusal_names_submodules_and_uncommitted_changes() -> anyhow::R
     Ok(())
 }
 
+#[tokio::test]
+async fn legacy_worktree_search_uses_the_main_repository_without_rewriting_metadata()
+-> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    register_fake_harness(&managed.harness.handle, "echo", None, vec![]);
+    let created = send_rpc(
+        &mut managed.ws,
+        4,
+        "session.create",
+        Some(json!({"workspace_id": managed.id, "harness": "fake"})),
+    )
+    .await?;
+    let session = &created["result"]["session"];
+    assert_eq!(session["branch"], "feature/kept");
+    assert_eq!(session["project"], "repo");
+    let id = session["id"].as_str().context("Session ID")?;
+    let tmp = managed.harness.tmp;
+    managed.harness.handle.shutdown().await;
+    let path = tmp.path().join("data/sessions").join(id).join("meta.json");
+    let mut meta: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let dto = meta["dto"].as_object_mut().context("Session metadata")?;
+    dto.remove("branch");
+    dto.remove("project");
+    let legacy = serde_json::to_vec(&meta)?;
+    std::fs::write(&path, &legacy)?;
+
+    let daemon = SessionTestHarness::start_in(tmp, false).await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let list = send_rpc(
+        &mut ws,
+        2,
+        "session.list",
+        Some(json!(zaino_protocol::SessionListParams::all())),
+    )
+    .await?;
+    assert_eq!(list["result"]["sessions"][0]["project"], "repo");
+    assert_eq!(std::fs::read(path)?, legacy);
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
 /// A managed worktree with one tracked file, made through the Daemon.
 struct Managed {
     harness: SessionTestHarness,

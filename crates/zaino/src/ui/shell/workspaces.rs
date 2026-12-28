@@ -557,7 +557,7 @@ impl ZainoShell {
             return self.render_view_tab(window, cx);
         }
         if let Some(Tab::Session(id)) = active.as_ref()
-            && let Some(session) = self.workspace_shell.model.session(id).cloned()
+            && let Some(session) = self.workspace_shell.model.session_record(id).cloned()
         {
             return div()
                 .size_full()
@@ -594,7 +594,7 @@ impl ZainoShell {
             Some(Tab::Session(id)) => self
                 .workspace_shell
                 .model
-                .session(&id)
+                .session_record(&id)
                 .map_or_else(|| "Session".into(), |session| session_title(session)),
             Some(Tab::Diff { path, .. }) => path,
             Some(Tab::View { title, .. }) => title,

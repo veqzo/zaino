@@ -274,8 +274,13 @@ async fn unknown_persisted_harness_keeps_its_name_without_an_adapter() {
         ..Default::default()
     })
     .expect("paths");
-    let loaded = load_persisted_sessions(&record.store, &paths, &HarnessRegistry::with_builtins())
-        .expect("load");
+    let loaded = load_persisted_sessions(
+        &record.store,
+        &paths,
+        &HarnessRegistry::with_builtins(),
+        &super::WorkspaceManager::default(),
+    )
+    .expect("load");
     let restored = loaded.sessions["sess-1"].record.lock().await;
     assert_eq!(restored.dto.harness, "unknown-agent");
     assert_eq!(restored.dto.state, SessionStateKind::Idle);
@@ -394,6 +399,8 @@ fn test_session_record() -> (SessionRecord, Notifier, tempfile::TempDir) {
     let dir = tmp.path().to_path_buf();
     let store = SessionDiskStore::new(&dir);
     let dto = SessionDto {
+        branch: None,
+        project: None,
         supports_steer: false,
         progress: None,
         id: "sess-1".into(),
@@ -508,6 +515,8 @@ fn request_permission_cancels_oversized_and_all_oversized_options() {
 
 fn test_session_dto(id: &str) -> SessionDto {
     SessionDto {
+        branch: None,
+        project: None,
         supports_steer: false,
         progress: None,
         id: id.into(),

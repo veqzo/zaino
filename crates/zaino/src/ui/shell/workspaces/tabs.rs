@@ -123,7 +123,7 @@ impl ZainoShell {
             let is_active = Some(tab) == active;
             let focus_tab = tab.clone();
             let close_tab = tab.clone();
-            let session = tab.session_id().and_then(|id| model.session(id));
+            let session = tab.session_id().and_then(|id| model.session_record(id));
             let foreign = session.and_then(|session| {
                 (Some(session.workspace_id.as_str()) != model.current())
                     .then(|| model.workspace(&session.workspace_id))

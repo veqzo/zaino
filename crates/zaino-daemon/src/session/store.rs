@@ -60,6 +60,8 @@ impl DamagedSession {
             effective_config: None,
             observed: None,
             dto: SessionDto {
+                branch: None,
+                project: None,
                 supports_steer: false,
                 progress: None,
                 id: self.id.clone(),
@@ -484,6 +486,8 @@ mod tests {
     fn session_dto_omits_false_policy_rules_unenforced_and_meta_parses_without_it()
     -> std::io::Result<()> {
         let dto = SessionDto {
+            branch: None,
+            project: None,
             supports_steer: false,
             progress: None,
             id: "sess-1".to_owned(),

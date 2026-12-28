@@ -2134,7 +2134,7 @@ impl DaemonClient for MockDaemonClient {
                 seq: session.latest_seq,
                 timestamp_ms: 0,
                 event: zaino_protocol::SessionEventKind::PromptSubmitted {
-                    text: params.text,
+                    text: zaino_protocol::upload::timeline_text(&params.text, &params.attachments),
                     prompt_id: params.prompt_id,
                 },
             };

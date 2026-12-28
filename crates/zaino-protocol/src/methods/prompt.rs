@@ -64,6 +64,9 @@ pub struct SessionPromptParams {
     pub session_id: String,
     /// Prompt text to send to the agent.
     pub text: String,
+    /// Completed uploads for this Session. The composer accepts one file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::upload::PromptAttachment>,
     /// Selected Workspace references. Plain prompts omit this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<crate::PromptPath>,

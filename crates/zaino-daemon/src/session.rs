@@ -55,6 +55,8 @@ use zaino_protocol::{
 /// Errors produced by Session lifecycle operations.
 #[derive(Debug, Error)]
 pub(crate) enum SessionError {
+    #[error("Invalid attachment. Attach one file uploaded to this Session again.")]
+    InvalidAttachment,
     #[error("The uploaded image changed or is unavailable. Attach the image again.")]
     ImageUnavailable,
     /// The Client cancelled the start or disconnected.

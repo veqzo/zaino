@@ -152,11 +152,18 @@ impl AcpClient {
             && harness.is_none_or(zaino_harness::Harness::supports_steer)
     }
 
-    pub(crate) async fn steer(&self, id: &str, text: &str) -> Result<(), AcpError> {
+    pub(crate) async fn steer(
+        &self,
+        id: &str,
+        text: &str,
+        attachment: Option<String>,
+    ) -> Result<(), AcpError> {
         let method = "_session/steering";
+        let mut blocks = vec![json!({"type":"text","text":text})];
+        blocks.extend(attachment.map(|path| json!({"type":"text","text":path})));
         let params = json!({
             "sessionId": id,
-            "prompt": [{"type":"text","text":text}],
+            "prompt": blocks,
             "_meta": {"steering":{"idleBehavior":"promptRequired"}}
         });
         let result = self
@@ -410,12 +417,12 @@ impl AcpClient {
     }
 
     /// Sends `session/prompt` and returns the ACP `stopReason`.
-    pub(crate) async fn prompt(
+    pub(in crate::session) async fn prompt(
         &self,
         agent_session_id: &str,
         text: &str,
         paths: &[super::super::PromptResource],
-        image: Option<Value>,
+        attachment: Option<super::super::upload::VerifiedAttachment>,
     ) -> Result<String, AcpError> {
         let send = |blocks: Vec<Value>| {
             self.request(
@@ -438,13 +445,21 @@ impl AcpClient {
         if offset < text.len() || blocks.is_empty() {
             blocks.push(json!({"type":"text","text":&text[offset..]}));
         }
+        let fallback = attachment
+            .as_ref()
+            .map(|file| json!({"type":"text","text":file.path}));
+        let image = attachment
+            .and_then(|file| file.image)
+            .filter(|_| self.prompt_images.load(Ordering::Relaxed));
         let has_image = image.is_some();
-        blocks.extend(image);
+        blocks.extend(image.or_else(|| fallback.clone()));
         // Retry only on explicit invalid params. Transport errors leave the
         // outcome of a turn unknown.
         let result = match send(blocks).await {
             Err(AcpError::Rpc { code: -32602, .. }) if offset > 0 || has_image => {
-                send(vec![json!({"type":"text","text":text})]).await
+                let mut plain = vec![json!({"type":"text","text":text})];
+                plain.extend(fallback);
+                send(plain).await
             }
             other => other,
         };

@@ -943,10 +943,19 @@ impl Agent<'_> {
                 )?;
             }
         }
-        self.play_turn(&req_id, &prompt_text)
+        self.play_turn(
+            &req_id,
+            &prompt_text,
+            params.and_then(|p| p["prompt"][1]["text"].as_str()),
+        )
     }
 
-    fn play_turn(&mut self, req_id: &Value, prompt_text: &str) -> AgentResult {
+    fn play_turn(
+        &mut self,
+        req_id: &Value,
+        prompt_text: &str,
+        attachment: Option<&str>,
+    ) -> AgentResult {
         let stop_reason = match self.scenario.as_str() {
             _ if prompt_text == "replace_login" => {
                 replace_login()?;
@@ -978,7 +987,7 @@ impl Agent<'_> {
                 return Ok(Some(ExitCode::from(42)));
             }
             "steering" => self.steering_turn()?,
-            "slow_reply" => self.slow_reply(prompt_text)?,
+            "slow_reply" => self.slow_reply(attachment.filter(|_| prompt_text == "review"))?,
             "hold_open" | "orchestration"
                 if (self.scenario == "hold_open" && !(self.ignore_cancel && self.loaded))
                     || matches!(prompt_text, "wait for child" | "fail after child") =>
@@ -1234,10 +1243,14 @@ impl Agent<'_> {
             let outcome = if text == "reject" {
                 "promptRequired"
             } else {
-                assert!(
-                    text == "adjust" || text.starts_with("adjust\n\nAttachment (notes.txt): "),
-                    "unexpected steer text: {text}"
-                );
+                if text == "adjust with note" {
+                    let path = message["params"]["prompt"][1]["text"]
+                        .as_str()
+                        .ok_or("missing note path")?;
+                    assert_eq!(std::fs::read(path)?, b"notes");
+                } else {
+                    assert_eq!(text, "adjust");
+                }
                 "injected"
             };
             send_json(
@@ -1249,9 +1262,9 @@ impl Agent<'_> {
     }
     fn slow_reply(
         &mut self,
-        prompt_text: &str,
+        attachment: Option<&str>,
     ) -> Result<&'static str, Box<dyn std::error::Error>> {
-        if let Some(path) = prompt_text.strip_prefix("review\n\nAttachment (notes.txt): ") {
+        if let Some(path) = attachment {
             let bytes = std::fs::read(path)?;
             send_update(
                 &mut self.stdout,

@@ -1,6 +1,24 @@
 //! Connection-local file transfer. Send chunks sequentially.
 use serde::{Deserialize, Serialize};
 
+/// A completed upload in the target Session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptAttachment {
+    /// Original file name supplied to session.upload.
+    pub name: String,
+    /// Exact path returned in the upload receipt.
+    pub path: String,
+}
+
+/// Display text stored in prompt events, independent of temporary upload paths.
+#[must_use]
+pub fn timeline_text(text: &str, attachments: &[PromptAttachment]) -> String {
+    match attachments.first() {
+        Some(file) => format!("{text}\n\nAttached file: {}", file.name),
+        None => text.to_owned(),
+    }
+}
+
 /// Image type declared by an attachment's file extension.
 #[must_use]
 pub fn image_type(name: &str) -> Option<crate::ImageMediaType> {

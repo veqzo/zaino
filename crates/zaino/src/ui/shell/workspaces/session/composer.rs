@@ -73,22 +73,15 @@ impl Draft {
         self.sending = false;
     }
 
-    fn prompt_text(&self) -> String {
-        match &self.attachment {
-            Attachment::Ready(name, path, _) => {
-                format!("{}\n\nAttachment ({name}): {path}", self.text)
-            }
-            Attachment::Empty | Attachment::Uploading => self.text.clone(),
-        }
-    }
-
     pub(super) fn clear_if_confirmed(&mut self, text: &str, prompt_id: Option<&PromptId>) {
         self.queued.retain(|item| {
             item.prompt_id.as_ref() != prompt_id || (prompt_id.is_none() && item.text != text)
         });
         let same_id = prompt_id.is_some() && self.prompt_id.as_ref() == prompt_id;
         let legacy_match = prompt_id.is_none() && self.delivery_unknown;
-        if (same_id || legacy_match) && self.prompt_text() == text {
+        if (same_id || legacy_match)
+            && zaino_protocol::upload::timeline_text(&self.text, &self.attachment.files()) == text
+        {
             self.clear_sent();
         }
     }
@@ -648,7 +641,8 @@ impl ZainoShell {
         let params = SessionPromptParams {
             mode,
             session_id: id.clone(),
-            text: draft.prompt_text(),
+            text: sent.clone(),
+            attachments: draft.attachment.files(),
             paths: draft.paths.clone(),
             prompt_id,
         };
@@ -794,5 +788,8 @@ fn queued_row(item: &SessionPromptParams) -> Div {
         .truncate()
         .text_size(unit(12.0))
         .text_color(colors::TEXT_MUTED.to_hsla())
-        .child(format!("Queued · {}", item.text))
+        .child(format!(
+            "Queued · {}",
+            zaino_protocol::upload::timeline_text(&item.text, &item.attachments)
+        ))
 }

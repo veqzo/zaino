@@ -4661,15 +4661,72 @@ async fn upload_large_text_attachment() -> anyhow::Result<()> {
     assert_eq!(std::fs::read_to_string(&path)?, "a".repeat(1_250_000));
     let mut observer = harness.connect().await?;
     initialize_v3(&mut observer, 1).await?;
-    for (number, text) in [
-        (15, "first".to_owned()),
-        (16, format!("review\n\nAttachment (notes.txt): {path}")),
+    let other = send_rpc(
+        &mut ws,
+        17,
+        METHOD_SESSION_CREATE,
+        Some(json!({
+            "workspace_id":session["workspace_id"], "harness":"fake"
+        })),
+    )
+    .await?;
+    let other_id = other["result"]["session"]["id"].as_str().unwrap();
+    let uploaded = Path::new(&path);
+    let root = uploaded.parent().unwrap();
+    let alias = root
+        .join("..")
+        .join(root.file_name().unwrap())
+        .join(uploaded.file_name().unwrap());
+    for (target, invalid) in [
+        (session["id"].as_str().unwrap(), alias.to_str().unwrap()),
+        (other_id, path.as_str()),
+    ] {
+        let reply = send_rpc(
+            &mut ws,
+            9,
+            METHOD_SESSION_PROMPT,
+            Some(json!({
+                "session_id":target, "text":"review","mode":"queue",
+                "attachments":[{"name":"notes.txt","path":invalid}]
+            })),
+        )
+        .await?;
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("attachment")),
+            "{reply}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let copy = harness.tmp.path().join("same-bytes");
+        std::fs::copy(&path, &copy)?;
+        std::fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(&copy, &path)?;
+        let reply = send_rpc(
+            &mut ws,
+            18,
+            METHOD_SESSION_PROMPT,
+            Some(json!({
+                "session_id":session["id"], "text":"review","mode":"interrupt",
+                "attachments":[{"name":"notes.txt","path":path}]
+            })),
+        )
+        .await?;
+        assert!(reply["error"].is_object(), "{reply}");
+        std::fs::remove_file(&path)?;
+        std::fs::copy(copy, &path)?;
+    }
+    for (number, text, attachments) in [
+        (15, "first", json!([])),
+        (16, "review", json!([{"name":"notes.txt","path":path}])),
     ] {
         let reply = send_rpc(
             &mut ws,
             number,
             METHOD_SESSION_PROMPT,
-            Some(json!({"session_id":session["id"],"text":text,"mode":"queue"})),
+            Some(json!({"session_id":session["id"],"text":text,"mode":"queue","attachments":attachments})),
         )
         .await?;
         assert!(reply["error"].is_null(), "{reply}");
@@ -4682,6 +4739,24 @@ async fn upload_large_text_attachment() -> anyhow::Result<()> {
         }),
     )
     .await??;
+    drop(observer);
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let history = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id":session["id"],"after_seq":0})),
+    )
+    .await?;
+    assert!(
+        history["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["event"]["text"] == "review\n\nAttached file: notes.txt")
+    );
     harness.handle.shutdown().await;
     Ok(())
 }
@@ -4862,12 +4937,12 @@ async fn upload_image() -> anyhow::Result<()> {
         let image = json!({"session_id":session["id"],"name":"screen.png","mime":"image/png","offset":0,"total":68,"data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="});
         let reply = send_rpc(&mut ws, 10, "session.upload", Some(image)).await?;
         let path = reply["result"]["path"].as_str().expect("uploaded image");
-        let text = format!("review\n\nAttachment (screen.png): {path}");
+        let text = "review";
         let reply = send_rpc(
             &mut ws,
             11,
             METHOD_SESSION_PROMPT,
-            Some(json!({"session_id":session["id"],"text":text})),
+            Some(json!({"session_id":session["id"],"text":text,"attachments":[{"name":"screen.png","path":path}]})),
         )
         .await?;
         assert!(reply["error"].is_null(), "{reply}");
@@ -4879,7 +4954,10 @@ async fn upload_image() -> anyhow::Result<()> {
                 json!({"type":"image","mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="})
             );
         } else {
-            assert_eq!(params["prompt"], json!([{"type":"text","text":text}]));
+            assert_eq!(
+                params["prompt"],
+                json!([{"type":"text","text":text},{"type":"text","text":path}])
+            );
             assert_eq!(std::fs::read(path)?.len(), 68);
         }
         harness.handle.shutdown().await;
@@ -4937,12 +5015,12 @@ async fn changed_image_is_refused_before_the_turn() -> anyhow::Result<()> {
     let reply = send_rpc(&mut ws, 10, "session.upload", Some(image)).await?;
     let path = reply["result"]["path"].as_str().expect("uploaded image");
     std::fs::write(path, "replacement")?;
-    let text = format!("review\n\nAttachment (screen.png): {path}");
+    let text = "review";
     let reply = send_rpc(
         &mut ws,
         11,
         METHOD_SESSION_PROMPT,
-        Some(json!({"session_id":session["id"],"text":text})),
+        Some(json!({"session_id":session["id"],"text":text,"attachments":[{"name":"screen.png","path":path}]})),
     )
     .await?;
     assert!(
@@ -5116,12 +5194,11 @@ async fn steer_refused_with_image_attachment_and_allows_text_attachment() -> any
     });
     let uploaded = send_rpc(&mut ws, 5, "session.upload", Some(image)).await?;
     let image_path = uploaded["result"]["path"].as_str().expect("uploaded image");
-    let image_text = format!("adjust\n\nAttachment (screen.png): {image_path}");
     let refused = send_rpc(
         &mut ws,
         6,
         METHOD_SESSION_PROMPT,
-        Some(json!({"session_id": id, "text": image_text, "mode": "steer", "prompt_id": "img"})),
+        Some(json!({"session_id": id, "text":"adjust","attachments":[{"name":"screen.png","path":image_path}], "mode": "steer", "prompt_id": "img"})),
     )
     .await?;
     let message = refused["error"]["message"].as_str().unwrap_or_default();
@@ -5143,12 +5220,11 @@ async fn steer_refused_with_image_attachment_and_allows_text_attachment() -> any
     let note_path = uploaded_note["result"]["path"]
         .as_str()
         .expect("uploaded note");
-    let note_text = format!("adjust\n\nAttachment (notes.txt): {note_path}");
     let accepted = send_rpc(
         &mut ws,
         8,
         METHOD_SESSION_PROMPT,
-        Some(json!({"session_id": id, "text": note_text, "mode": "steer", "prompt_id": "note"})),
+        Some(json!({"session_id": id, "text":"adjust with note","attachments":[{"name":"notes.txt","path":note_path}], "mode": "steer", "prompt_id": "note"})),
     )
     .await?;
     assert!(accepted["error"].is_null(), "{accepted}");

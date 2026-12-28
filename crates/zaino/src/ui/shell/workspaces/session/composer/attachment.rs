@@ -169,6 +169,16 @@ pub(super) enum Attachment {
 }
 
 impl Attachment {
+    pub(super) fn files(&self) -> Vec<zaino_protocol::upload::PromptAttachment> {
+        match self {
+            Self::Ready(name, path, _) => vec![zaino_protocol::upload::PromptAttachment {
+                name: name.clone(),
+                path: path.clone(),
+            }],
+            Self::Empty | Self::Uploading => Vec::new(),
+        }
+    }
+
     pub(super) fn is_image(&self) -> bool {
         matches!(self, Self::Ready(_, _, Some(_)))
     }

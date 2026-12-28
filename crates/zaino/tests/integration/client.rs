@@ -159,6 +159,7 @@ fn prompt_request(params: &SessionPromptParams, id: i64) -> anyhow::Result<Strin
 
 fn prompt_text_with_encoded_request_size(id: i64, size: usize) -> anyhow::Result<String> {
     let mut params = SessionPromptParams {
+        attachments: Vec::new(),
         mode: zaino_protocol::PromptMode::Immediate,
         session_id: "sess-1".to_owned(),
         text: String::new(),
@@ -312,6 +313,7 @@ async fn request_above_the_frame_limit_is_refused_and_keeps_the_connection() -> 
     let too_large_text = prompt_text_with_encoded_request_size(3, MAX_FRAME_SIZE_BYTES + 1)?;
     let error = client
         .session_prompt(SessionPromptParams {
+            attachments: Vec::new(),
             mode: zaino_protocol::PromptMode::Immediate,
             session_id: "sess-1".to_owned(),
             text: too_large_text,
@@ -342,6 +344,7 @@ async fn request_above_the_frame_limit_is_refused_and_keeps_the_connection() -> 
     let at_limit_text = prompt_text_with_encoded_request_size(4, MAX_FRAME_SIZE_BYTES)?;
     client
         .session_prompt(SessionPromptParams {
+            attachments: Vec::new(),
             mode: zaino_protocol::PromptMode::Immediate,
             session_id: "sess-1".to_owned(),
             text: at_limit_text.clone(),

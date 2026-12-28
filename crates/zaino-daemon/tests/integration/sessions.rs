@@ -5049,3 +5049,83 @@ async fn steer_requires_running_turn() -> anyhow::Result<()> {
     harness.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn steer_refused_with_image_attachment_and_allows_text_attachment() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("steering", vec![]).await?;
+    assert_eq!(session["supports_steer"], true, "{session}");
+    let id = &session["id"];
+    let first = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "first", "mode": "immediate", "prompt_id": "first"})),
+    )
+    .await?;
+    assert!(first["error"].is_null(), "{first}");
+
+    let image = json!({
+        "session_id": id,
+        "name": "screen.png",
+        "mime": "image/png",
+        "offset": 0,
+        "total": 68,
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    });
+    let uploaded = send_rpc(&mut ws, 5, "session.upload", Some(image)).await?;
+    let image_path = uploaded["result"]["path"].as_str().expect("uploaded image");
+    let image_text = format!("adjust\n\nAttachment (screen.png): {image_path}");
+    let refused = send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": image_text, "mode": "steer", "prompt_id": "img"})),
+    )
+    .await?;
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.to_lowercase().contains("image"),
+        "expected image refusal error, got: {refused}"
+    );
+
+    let note_data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"notes");
+    let note = json!({
+        "session_id": id,
+        "name": "notes.txt",
+        "mime": "text/plain",
+        "offset": 0,
+        "total": 5,
+        "data": note_data
+    });
+    let uploaded_note = send_rpc(&mut ws, 7, "session.upload", Some(note)).await?;
+    let note_path = uploaded_note["result"]["path"]
+        .as_str()
+        .expect("uploaded note");
+    let note_text = format!("adjust\n\nAttachment (notes.txt): {note_path}");
+    let accepted = send_rpc(
+        &mut ws,
+        8,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": note_text, "mode": "steer", "prompt_id": "note"})),
+    )
+    .await?;
+    assert!(accepted["error"].is_null(), "{accepted}");
+
+    let history = send_rpc(
+        &mut ws,
+        9,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": id, "after_seq": 0})),
+    )
+    .await?;
+    let events = history["result"]["events"].as_array().expect("events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| ev["event"]["kind"] == "prompt_submitted")
+            .count(),
+        2
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}

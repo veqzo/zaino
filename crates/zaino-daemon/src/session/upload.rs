@@ -21,22 +21,26 @@ struct UploadedImage {
 }
 
 impl super::SessionEntry {
-    pub(super) async fn prompt_image(
-        &self,
-        text: &str,
-    ) -> Result<Option<Value>, super::SessionError> {
-        let Some((_, marker)) = text.rsplit_once("\n\nAttachment (") else {
-            return Ok(None);
-        };
+    async fn uploaded_image(&self, text: &str) -> Option<UploadedImage> {
+        let (_, marker) = text.rsplit_once("\n\nAttachment (")?;
         // Never open a path from prompt text. Only this Session's receipts can supply bytes.
-        let Some(image) = self
-            .attachments
+        self.attachments
             .lock()
             .await
             .as_ref()
             .and_then(|dir| dir.images.get(marker))
             .cloned()
-        else {
+    }
+
+    pub(super) async fn has_uploaded_image(&self, text: &str) -> bool {
+        self.uploaded_image(text).await.is_some()
+    }
+
+    pub(super) async fn prompt_image(
+        &self,
+        text: &str,
+    ) -> Result<Option<Value>, super::SessionError> {
+        let Some(image) = self.uploaded_image(text).await else {
             return Ok(None);
         };
         tokio::task::spawn_blocking(move || {

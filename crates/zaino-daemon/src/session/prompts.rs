@@ -295,6 +295,13 @@ impl SessionManager {
                     id: session_id.to_owned(),
                 })?
         };
+        if entry.has_uploaded_image(&text).await {
+            return Err(SessionError::Acp(AcpError::InvalidResponse {
+                method: "_session/steering",
+                detail: "Steer does not support image attachments. Use Queue or Interrupt instead."
+                    .into(),
+            }));
+        }
         acp.steer(&agent_id, &text).await?;
         let mut record = entry.record.lock().await;
         record_and_emit(

@@ -89,8 +89,12 @@ fn path_parts_equal(left: &str, right: &str) -> bool {
 impl Timeline {
     pub(super) fn message_text(&self, seq: u64) -> Option<String> {
         let index = self.rows.iter().position(|row| row.seq == seq)?;
-        let boundary =
-            |row: &Row| matches!(row.content, Content::User(_) | Content::ChildResult(_));
+        let boundary = |row: &Row| {
+            matches!(
+                row.content,
+                Content::User(_) | Content::QueuedFailure(_) | Content::ChildResult(_)
+            )
+        };
         let start = self.rows[..index]
             .iter()
             .rposition(boundary)

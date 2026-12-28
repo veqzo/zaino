@@ -31,15 +31,29 @@ impl SessionManager {
     /// The first cancel of a turn starts the [`CANCEL_GRACE_TIME`] timer. If the
     /// turn still runs when it expires, the Harness is stopped and the turn ends
     /// as cancelled.
-    pub(crate) async fn cancel(&self, session_id: &str) -> Result<SessionDto, SessionError> {
+    pub(crate) async fn cancel(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
+        let mut guard = entry.record.lock().await;
+        guard.queue.clear();
+        self.cancel_active(&entry, &mut guard, session_id)
+    }
+
+    pub(super) fn cancel_active(
+        self: &Arc<Self>,
+        entry: &Arc<SessionEntry>,
+        guard: &mut SessionRecord,
+        session_id: &str,
+    ) -> Result<SessionDto, SessionError> {
         let (dto, cancel_result, grace_turn) = {
-            let mut guard = entry.record.lock().await;
             if guard.dto.archived {
                 return Err(SessionError::Archived {
                     id: session_id.to_owned(),
                 });
             }
+
             if !matches!(
                 guard.dto.state,
                 SessionStateKind::Running
@@ -78,14 +92,19 @@ impl SessionManager {
 
         cancel_result?;
         if let Some(turn_id) = grace_turn {
-            let entry = Arc::clone(&entry);
+            let entry = Arc::clone(entry);
+            let manager = Arc::downgrade(self);
             let notifications = self.notifications.clone();
             let result_ready = Arc::clone(&self.result_ready);
             let deadline = tokio::time::Instant::now() + CANCEL_GRACE_TIME;
             tokio::spawn(async move {
                 tokio::time::sleep_until(deadline).await;
-                if stop_harness_after_cancel_grace(&entry, turn_id, &notifications).await {
-                    result_ready.notify_one();
+                if !stop_harness_after_cancel_grace(&entry, turn_id, &notifications).await {
+                    return;
+                }
+                result_ready.notify_one();
+                if let Some(manager) = manager.upgrade() {
+                    manager.drain_queue(entry);
                 }
             });
         }
@@ -387,6 +406,9 @@ impl SessionManager {
             Some("agent_exited".to_owned()),
             Some(exit_detail),
         );
+        while !guard.queue.is_empty() {
+            self.fail_queued_prompt(&mut guard);
+        }
         drop(guard);
         if let Some(relay) = relay {
             relay.stop().await;

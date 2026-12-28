@@ -1797,3 +1797,192 @@ async fn lead_without_tool_discovery_records_warning() -> anyhow::Result<()> {
 }
 
 mod real_agy;
+
+#[tokio::test]
+async fn mcp_cleanup_owned_workspace() -> anyhow::Result<()> {
+    let (daemon, mut ws, parent, server) = lead().await?;
+    commit_readme(&daemon.tmp.path().join("repo"))?;
+    let created = call(&server, "create_workspace", json!({"branch":"cleanup"})).await?;
+    let workspace = &created["workspace"];
+    let path = Path::new(workspace["path"].as_str().context("path")?);
+    let own = refused(
+        &server,
+        "archive_workspace",
+        json!({"workspace_id":parent["workspace_id"],"force":true}),
+    )
+    .await?;
+    assert!(own.contains("own Workspace"), "{own}");
+    let other = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_CREATE,
+        Some(json!({"workspace_id":parent["workspace_id"],"role":"lead","harness":"agy"})),
+    )
+    .await?;
+    assert!(other["error"].is_null());
+    let stranger = server_config(daemon.tmp.path())?;
+    let denied = refused(
+        &stranger,
+        "archive_workspace",
+        json!({"workspace_id":workspace["id"],"force":true}),
+    )
+    .await?;
+    assert!(denied.contains("creator"), "{denied}");
+    assert!(path.join("README.md").exists());
+    call(
+        &server,
+        "archive_workspace",
+        json!({"workspace_id":workspace["id"],"force":true}),
+    )
+    .await?;
+    assert!(!path.exists());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_cleanup_git_state() -> anyhow::Result<()> {
+    let (daemon, _ws, _parent, server) = lead().await?;
+    commit_readme(&daemon.tmp.path().join("repo"))?;
+    let created = call(&server, "create_workspace", json!({"branch":"cleanup"})).await?;
+    let workspace = &created["workspace"];
+    let path = Path::new(workspace["path"].as_str().context("path")?);
+    let args = json!({"workspace_id":workspace["id"]});
+    let file = path.join("draft");
+    std::fs::write(&file, "keep")?;
+    let dirty = refused(&server, "archive_workspace", args.clone()).await?;
+    assert!(dirty.contains("uncommitted"), "{dirty}");
+    assert_eq!(std::fs::read_to_string(&file)?, "keep");
+    std::fs::remove_file(file)?;
+    let unpublished = refused(&server, "archive_workspace", args.clone()).await?;
+    assert!(unpublished.contains("unpushed"), "{unpublished}");
+    let remote = daemon.tmp.path().join("remote.git");
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&remote)
+            .output()?
+            .status
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(path)
+            .args(["remote", "add", "origin"])
+            .arg(remote)
+            .output()?
+            .status
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(path)
+            .args(["push", "origin", "HEAD"])
+            .output()?
+            .status
+            .success()
+    );
+    call(&server, "archive_workspace", args).await?;
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_cleanup_session() -> anyhow::Result<()> {
+    let (daemon, mut ws, parent, server) = lead().await?;
+    commit_readme(&daemon.tmp.path().join("repo"))?;
+    let created = call(&server, "create_workspace", json!({"branch":"cleanup"})).await?;
+    let workspace = &created["workspace"];
+    let path = Path::new(workspace["path"].as_str().context("path")?);
+    let sibling = child(&daemon, &mut ws, &server).await?;
+    let own = refused(
+        &server,
+        "archive_session",
+        json!({"session_id":parent["id"],"archive_workspace":true,"force":true}),
+    )
+    .await?;
+    assert!(own.contains("child"), "{own}");
+    let same = refused(
+        &server,
+        "archive_session",
+        json!({"session_id":sibling["id"],"archive_workspace":true,"force":true}),
+    )
+    .await?;
+    assert!(same.contains("own Workspace"), "{same}");
+    let args = json!({"workspace_id":workspace["id"],"role":"build","prompt":"first"});
+    let first = call(&server, "create_session", args.clone()).await?;
+    idle(&server, &first["id"]).await?;
+    let second = call(&server, "create_session", args).await?;
+    idle(&server, &second["id"]).await?;
+    let cleanup = json!({"session_id":first["id"],"archive_workspace":true,"force":true});
+    let busy = refused(&server, "archive_session", cleanup.clone()).await?;
+    assert!(busy.contains("active Session"), "{busy}");
+    assert!(path.exists());
+    call(
+        &server,
+        "archive_session",
+        json!({"session_id":second["id"]}),
+    )
+    .await?;
+    let file = path.join("draft");
+    std::fs::write(&file, "keep")?;
+    let dirty = refused(
+        &server,
+        "archive_session",
+        json!({"session_id":first["id"],"archive_workspace":true}),
+    )
+    .await?;
+    assert!(dirty.contains("uncommitted"), "{dirty}");
+    assert_eq!(
+        call(&server, "get_session", json!({"session_id":first["id"]})).await?["archived"],
+        false
+    );
+    assert_eq!(std::fs::read_to_string(file)?, "keep");
+    assert_eq!(
+        call(&server, "archive_session", cleanup).await?["archived"],
+        true
+    );
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_cleanup_unsafe_checkout() -> anyhow::Result<()> {
+    let (daemon, _ws, _parent, server) = lead().await?;
+    commit_readme(&daemon.tmp.path().join("repo"))?;
+    let created = call(&server, "create_workspace", json!({"branch":"cleanup"})).await?;
+    let workspace = &created["workspace"];
+    let path = Path::new(workspace["path"].as_str().context("path")?);
+    let args = json!({"workspace_id":workspace["id"],"force":true});
+    #[cfg(unix)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The symlink fixture moves a checkout directory intact"
+    )]
+    {
+        let moved = path.with_file_name("moved");
+        std::fs::rename(path, &moved)?;
+        std::os::unix::fs::symlink(&moved, path)?;
+        let reason = refused(&server, "archive_workspace", args.clone()).await?;
+        assert!(reason.contains("path"), "{reason}");
+        assert!(moved.join("README.md").exists());
+        std::fs::remove_file(path)?;
+        std::fs::rename(moved, path)?;
+    }
+    let gitdir = std::fs::read_to_string(path.join(".git"))?;
+    let admin = Path::new(gitdir.trim().strip_prefix("gitdir: ").context("gitdir")?);
+    std::fs::write(admin.join("locked"), "test")?;
+    let reason = refused(&server, "archive_workspace", args.clone()).await?;
+    assert!(reason.contains("locked"), "{reason}");
+    assert!(path.join("README.md").exists());
+    std::fs::remove_file(admin.join("locked"))?;
+    std::fs::remove_file(admin.join("index"))?;
+    let missing = refused(&server, "archive_workspace", args.clone()).await?;
+    assert!(missing.contains("index"), "{missing}");
+    assert!(path.join("README.md").exists());
+    std::fs::write(admin.join("index"), "invalid")?;
+    let reason = refused(&server, "archive_workspace", args).await?;
+    assert!(reason.contains("Git"), "{reason}");
+    assert!(path.join("README.md").exists());
+    Ok(())
+}

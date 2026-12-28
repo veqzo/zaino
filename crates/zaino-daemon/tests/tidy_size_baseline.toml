@@ -6,7 +6,6 @@
 "zaino-daemon/src/package/cache.rs" = 1113
 "zaino-daemon/src/server/handlers/completion.rs" = 822
 "zaino-daemon/src/status/discovery.rs" = 865
-"zaino-daemon/src/workspace.rs" = 860
 "zaino-daemon/src/workspace/worktree.rs" = 1115
 "zaino-harness/src/agy.rs" = 1125
 "zaino-protocol/src/methods.rs" = 1535

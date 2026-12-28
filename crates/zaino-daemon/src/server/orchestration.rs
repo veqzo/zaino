@@ -148,8 +148,9 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             tool("create_session","Start a Session with an active Lineup Role and prompt. Defaults to your Workspace.",&["role","prompt"],&["workspace_id"]),
             tool("get_session","Read Session state and last completed result.",&["session_id"],&[]),
             tool("send_prompt","Send another prompt to a child Session.",&["session_id","prompt"],&[]),
-            tool("archive_session","Archive a child Session, keeping its history.",&["session_id"],&[]),
+            tool("archive_session","Archive a child Session, keeping its history. Set archive_workspace to also remove its managed worktree.",&["session_id"],&["archive_workspace","force"]),
             tool("run_check","Run check in a Workspace. Defaults to your own.",&[], &["workspace_id"]),
+            tool("archive_workspace","Remove your managed child worktree. Force allows dirty or unpushed work.",&["workspace_id"],&["force"]),
             tool("create_workspace","Create a worktree on a new branch from your Workspace and run setup.",&["branch"], &[]),
         ]}),
         Some("tools/call") if is_display && (id.is_string() || id.is_number()) => {
@@ -214,7 +215,16 @@ fn tool(name: &str, description: &str, required: &[&str], optional: &[&str]) -> 
     let properties: serde_json::Map<String, Value> = required
         .iter()
         .chain(optional)
-        .map(|key| ((*key).to_owned(), json!({"type":"string","minLength":1})))
+        .map(|key| {
+            (
+                (*key).to_owned(),
+                if matches!(*key, "force" | "archive_workspace") {
+                    json!({"type":"boolean"})
+                } else {
+                    json!({"type":"string","minLength":1})
+                },
+            )
+        })
         .collect();
     json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
 }
@@ -345,7 +355,7 @@ async fn execute(
     auth: &str,
     calls: &tokio::sync::Semaphore,
     session_cancel: &tokio_util::sync::CancellationToken,
-) -> Result<Value, &'static str> {
+) -> Result<Value, String> {
     let _permits = state.orchestration.admit(calls, params["name"].as_str())?;
     let live = async || {
         state
@@ -360,9 +370,21 @@ async fn execute(
     if let Some(id) = args["session_id"].as_str()
         && !state.sessions.owns_child(&caller.id, id).await
     {
-        return Err("Unknown child Session");
+        return Err("Unknown child Session".into());
     }
-    match params["name"].as_str() {
+    Ok(match params["name"].as_str() {
+        Some("archive_workspace") => {
+            let parsed = serde_json::from_value(args.clone())
+                .map_err(|_| "Invalid Workspace archive arguments")?;
+            return super::handlers::workspace::archive_workspace(
+                state,
+                parsed,
+                session_cancel.clone(),
+                Some((caller.clone(), None)),
+            )
+            .await
+            .map_err(|error| error.message);
+        }
         Some("create_session") => {
             let text = args["prompt"]
                 .as_str()
@@ -425,6 +447,33 @@ async fn execute(
         }
         Some("archive_session") => {
             let id = args["session_id"].as_str().ok_or("Missing Session ID")?;
+            let cleanup = args
+                .get("archive_workspace")
+                .map_or(Some(false), Value::as_bool)
+                .ok_or("Expected boolean archive_workspace")?;
+            if cleanup {
+                let target = state
+                    .sessions
+                    .get(id)
+                    .await
+                    .map_err(|_| "Unknown child Session")?;
+                let force = args
+                    .get("force")
+                    .map_or(Some(false), Value::as_bool)
+                    .ok_or("Expected boolean force")?;
+                let parsed = zaino_protocol::WorkspaceArchiveParams {
+                    workspace_id: target.workspace_id,
+                    force,
+                };
+                return super::handlers::workspace::archive_workspace(
+                    state,
+                    parsed,
+                    session_cancel.clone(),
+                    Some((caller.clone(), Some(id.to_owned()))),
+                )
+                .await
+                .map_err(|error| error.message);
+            }
             state
                 .sessions
                 .archive(id)
@@ -448,7 +497,7 @@ async fn execute(
             .await
         }
         _ => Err("Unknown tool"),
-    }
+    }?)
 }
 
 async fn create_workspace(
@@ -469,6 +518,7 @@ async fn create_workspace(
             .ok_or("Session is no longer live")
             .map(drop)
     };
+    let creator = caller.id.clone();
     let source = caller.workspace_id.clone();
     let branch = args["branch"].as_str().ok_or("Missing branch")?.to_owned();
     let paths = state.paths.clone();
@@ -501,10 +551,10 @@ async fn create_workspace(
         };
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            workspaces.create_worktree(
+            workspaces.create_for_session(
                 paths.workspace_root()?,
                 paths.programs(),
-                &source,
+                (&source, Some(&creator)),
                 &branch,
                 true,
                 &cancel,

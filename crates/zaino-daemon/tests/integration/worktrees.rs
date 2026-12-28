@@ -3353,3 +3353,23 @@ async fn a_replaced_git_directory_is_watched_again() -> anyhow::Result<()> {
     })
     .await?
 }
+
+#[tokio::test]
+#[cfg(unix)]
+async fn archive_requires_confirmation_for_git_warnings() -> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    std::os::unix::fs::symlink("missing", managed.checkout.join(".gitignore"))?;
+    let tracked = managed.checkout.join("tracked");
+    std::fs::write(&tracked, "draft")?;
+
+    let refused = managed.archive(false).await?;
+    assert!(error_text(&refused).contains(".gitignore"), "{refused}");
+    assert!(
+        error_text(&refused).contains("confirmation required"),
+        "{refused}"
+    );
+    assert_eq!(std::fs::read_to_string(tracked)?, "draft");
+    let archived = managed.archive(true).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}

@@ -28,26 +28,31 @@ fn check_checkout(programs: &ProgramTable, repo: &IsolatedCheckout, force: bool)
         ],
         WorkspaceGitAccess::ReadOnly,
     )?;
-    if !entries.stderr.is_empty() || !status.stderr.is_empty() {
-        bail!("Cannot verify Git checkout state");
-    }
     if force {
         return Ok(());
     }
-    let dirty = !status.stdout.is_empty();
-    // One refusal names every reason: a confirmed archive skips both checks.
-    match (submodules, dirty) {
-        (false, false) => Ok(()),
-        (false, true) => {
-            bail!("worktree has uncommitted changes; confirmation required")
-        }
-        (true, false) => {
-            bail!("worktree contains submodules; confirmation required")
-        }
-        (true, true) => {
-            bail!("worktree contains submodules and has uncommitted changes; confirmation required")
+    let mut reasons = Vec::new();
+    if submodules {
+        reasons.push("contains submodules".to_owned());
+    }
+    if !status.stdout.is_empty() {
+        reasons.push("has uncommitted changes".to_owned());
+    }
+    for output in [entries, status] {
+        if !output.stderr.is_empty() {
+            let warning = crate::git::redact_git_text(output.stderr_lossy().trim());
+            reasons.push(format!(
+                "Git warning: {}",
+                warning.chars().take(512).collect::<String>()
+            ));
         }
     }
+    ensure!(
+        reasons.is_empty(),
+        "worktree {}; confirmation required",
+        reasons.join(" and ")
+    );
+    Ok(())
 }
 
 impl WorkspaceManager {
@@ -92,12 +97,6 @@ impl WorkspaceManager {
         );
         ensure_no_nested_worktree(programs, &common, &path, true)?;
         self.check_archive(programs, id, force)?;
-        if force {
-            with_isolated_checkout(programs, &path, &common, |repo| {
-                check_checkout(programs, repo, true)
-            })
-            .context("Cannot verify Git checkout state")?;
-        }
         let local = git(
             programs,
             &path,
@@ -137,11 +136,9 @@ impl WorkspaceManager {
                     "managed worktree path has changed"
                 );
                 ensure_no_nested_worktree(programs, &common, &path, false)?;
-                if !force {
-                    with_isolated_checkout(programs, &path, &common, |repo| {
-                        check_checkout(programs, repo, false)
-                    })?;
-                }
+                with_isolated_checkout(programs, &path, &common, |repo| {
+                    check_checkout(programs, repo, force)
+                })?;
             }
             // `git worktree remove` stopped part way, for example on an open file.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

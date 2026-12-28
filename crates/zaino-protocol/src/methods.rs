@@ -1145,9 +1145,13 @@ pub struct SessionSelection {
 
 /// Wire representation of a Daemon Session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "The wire format carries independent Session flags"
+)]
 pub struct SessionDto {
     /// The live adapter accepts ACP steering requests.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub supports_steer: bool,
     /// Progress derived from the Session event log.
     #[serde(default, skip_serializing_if = "Option::is_none")]

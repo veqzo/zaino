@@ -257,10 +257,10 @@ impl SessionManager {
             }
             if !paths.is_empty()
                 || record.dto.archived
-                || !record
+                || record
                     .active_turn
                     .as_ref()
-                    .is_some_and(|turn| !turn.cancel_requested)
+                    .is_none_or(|turn| turn.cancel_requested)
             {
                 return Err(SessionError::Acp(AcpError::InvalidResponse {
                     method: "_session/steering",

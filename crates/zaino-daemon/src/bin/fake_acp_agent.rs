@@ -976,31 +976,7 @@ impl Agent<'_> {
                 send_update(&mut self.stdout, &self.session_id, "about to crash")?;
                 return Ok(Some(ExitCode::from(42)));
             }
-            "steering" => {
-                send_update(&mut self.stdout, &self.session_id, "holding open")?;
-                while let Ok(Some(message)) = self.rx.recv() {
-                    if message["method"] == "session/cancel" {
-                        break;
-                    }
-                    assert_eq!(message["method"], "_session/steering");
-                    assert_eq!(message["params"]["sessionId"], self.session_id);
-                    assert_eq!(
-                        message["params"]["_meta"]["steering"]["idleBehavior"],
-                        "promptRequired"
-                    );
-                    let outcome = if message["params"]["prompt"][0]["text"] == "reject" {
-                        "promptRequired"
-                    } else {
-                        assert_eq!(message["params"]["prompt"][0]["text"], "adjust");
-                        "injected"
-                    };
-                    send_json(
-                        &mut self.stdout,
-                        &json!({"jsonrpc": "2.0", "id": message["id"], "result": {"outcome": outcome}}),
-                    )?;
-                }
-                "cancelled"
-            }
+            "steering" => self.steering_turn()?,
             "slow_reply" => self.slow_reply()?,
             "hold_open" | "orchestration"
                 if (self.scenario == "hold_open" && !(self.ignore_cancel && self.loaded))
@@ -1239,6 +1215,31 @@ impl Agent<'_> {
         Ok(None)
     }
 
+    fn steering_turn(&mut self) -> Result<&'static str, Box<dyn std::error::Error>> {
+        send_update(&mut self.stdout, &self.session_id, "holding open")?;
+        while let Ok(Some(message)) = self.rx.recv() {
+            if message["method"] == "session/cancel" {
+                break;
+            }
+            assert_eq!(message["method"], "_session/steering");
+            assert_eq!(message["params"]["sessionId"], self.session_id);
+            assert_eq!(
+                message["params"]["_meta"]["steering"]["idleBehavior"],
+                "promptRequired"
+            );
+            let outcome = if message["params"]["prompt"][0]["text"] == "reject" {
+                "promptRequired"
+            } else {
+                assert_eq!(message["params"]["prompt"][0]["text"], "adjust");
+                "injected"
+            };
+            send_json(
+                &mut self.stdout,
+                &json!({"jsonrpc": "2.0", "id": message["id"], "result": {"outcome": outcome}}),
+            )?;
+        }
+        Ok("cancelled")
+    }
     fn slow_reply(&mut self) -> Result<&'static str, Box<dyn std::error::Error>> {
         Ok({
             let cancelled_early = wait_or_cancel(&self.rx, Duration::from_millis(250));

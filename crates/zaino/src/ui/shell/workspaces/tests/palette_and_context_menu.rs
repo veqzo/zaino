@@ -290,7 +290,10 @@ async fn palette_opens_archived_history(app: &mut TestAppContext) {
         view.drawn_bounds("palette-meta-0-Archived · checkout")
             .is_some()
     );
-    assert!(client.session_subscribe_calls().is_empty());
+    assert_eq!(
+        client.session_subscribe_calls(),
+        Vec::<zaino_protocol::SessionSubscribeParams>::new()
+    );
     view.simulate_keystrokes("enter");
     wait_for(&runtime, &mut view, "session-user-1");
     assert!(view.drawn_bounds("session-composer").is_none());
@@ -339,7 +342,10 @@ async fn palette_matches_search_metadata(app: &mut TestAppContext) {
         view.simulate_keystrokes("escape");
         view.run_until_parked_with_frame();
     }
-    assert!(client.session_subscribe_calls().is_empty());
+    assert_eq!(
+        client.session_subscribe_calls(),
+        Vec::<zaino_protocol::SessionSubscribeParams>::new()
+    );
 }
 
 #[gpui::test]

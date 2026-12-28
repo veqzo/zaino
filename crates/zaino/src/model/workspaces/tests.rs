@@ -110,6 +110,7 @@ async fn workspace_tabs_remember_selection_and_archive_removes_foreign_tabs() {
     assert_eq!(shell.tabs(), []);
     daemon
         .session_prompt(SessionPromptParams {
+            mode: zaino_protocol::PromptMode::Immediate,
             session_id: first.clone(),
             text: "Review changes".into(),
             paths: Vec::new(),

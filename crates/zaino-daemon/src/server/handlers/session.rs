@@ -158,7 +158,13 @@ pub(super) async fn handle_session_prompt(
     };
     let mut session = state
         .sessions
-        .prompt(&parsed.session_id, parsed.text, resources, parsed.prompt_id)
+        .prompt(
+            &parsed.session_id,
+            parsed.text,
+            resources,
+            parsed.prompt_id,
+            parsed.mode,
+        )
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
     bound_session_for_wire(&mut session, SESSION_WIRE_BUDGET);

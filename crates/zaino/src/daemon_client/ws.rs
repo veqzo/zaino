@@ -1114,6 +1114,7 @@ mod start_limit_tests {
             let started = tokio::time::Instant::now();
             let error = client
                 .session_prompt(SessionPromptParams {
+                    mode: zaino_protocol::PromptMode::Immediate,
                     session_id: "sess-1".to_owned(),
                     text: "x".repeat(1024),
                     paths: Vec::new(),

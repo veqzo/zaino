@@ -206,6 +206,9 @@ async fn accept_with_retry_accepts_an_open_listener_and_stops_on_shutdown() {
 /// Errors produced when starting or running the Daemon WebSocket server.
 #[derive(Debug, Error)]
 pub enum ServerError {
+    /// Relay registration or local identity failed.
+    #[error("Relay startup failed: {0}")]
+    Relay(anyhow::Error),
     /// The container path map cannot identify a host directory.
     #[error("invalid ZAINO_HOST_PATHS: expected comma-separated /container=/host pairs")]
     InvalidHostPaths,
@@ -788,3 +791,4 @@ async fn send_response_refuses_oversized_frame_with_method_and_size() -> anyhow:
     assert!(message.contains(&expected_size.to_string()), "{message}");
     Ok(())
 }
+pub(crate) mod relay;

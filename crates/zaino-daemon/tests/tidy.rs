@@ -28,7 +28,12 @@ const DEPENDENCY_DIRECTIONS: [(&str, &[&str]); 6] = [
     ("zaino", &["zaino-protocol", "zaino-config"]),
     (
         "zaino-daemon",
-        &["zaino-protocol", "zaino-config", "zaino-harness"],
+        &[
+            "zaino-protocol",
+            "zaino-config",
+            "zaino-harness",
+            "zaino-relay",
+        ],
     ),
 ];
 

@@ -10,6 +10,7 @@ mod machine_role;
 mod packages;
 mod paths;
 mod programs;
+mod relay;
 mod sessions;
 #[cfg(unix)]
 mod signals;

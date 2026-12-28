@@ -7428,6 +7428,7 @@ dependencies = [
  "zaino-daemon",
  "zaino-harness",
  "zaino-protocol",
+ "zaino-relay",
 ]
 
 [[package]]
@@ -7465,10 +7466,13 @@ name = "zaino-relay"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "futures-util",
  "getrandom 0.4.4",
  "ring",
  "rustls",
+ "serde",
+ "serde_json",
  "serde_yaml_ng",
  "subtle",
  "tokio",

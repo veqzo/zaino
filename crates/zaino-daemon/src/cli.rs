@@ -46,7 +46,16 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+enum RelayCommand {
+    Pair,
+}
+
+#[derive(Debug, Subcommand)]
 enum Command {
+    Relay {
+        #[command(subcommand)]
+        command: RelayCommand,
+    },
     /// Forward WebSocket frames over SSH stdio to the loopback Daemon.
     Bridge,
     /// Initialize the Store and Machine-local Daemon configuration.
@@ -326,6 +335,13 @@ where
             role,
             probe_project_mcp,
         } => run_status_command(&dir, harness.0, role.as_deref(), probe_project_mcp, out),
+        Command::Relay {
+            command: RelayCommand::Pair,
+        } => {
+            let paths = DaemonPaths::resolve_from_env()?;
+            crate::server::relay::pair(paths.data_dir(), out).map_err(ServerError::Relay)?;
+            Ok(())
+        }
         Command::Bridge => {
             let paths = DaemonPaths::resolve_from_env()?;
             crate::bridge::run(resolve_bind_addr(None, false)?, &paths.auth_token_path())

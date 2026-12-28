@@ -1,5 +1,7 @@
 //! Relay server and connection API for opaque Noise records.
+mod client;
 use anyhow::{Context, Result, ensure};
+pub use client::{Client, Pairing, open, validate_url};
 use futures_util::{SinkExt, StreamExt};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use rustls as _; // Enable the ring provider for standalone WSS connections.
@@ -17,7 +19,7 @@ use zaino_protocol::relay::{ClientId, Event, decode, encode};
 
 const DEADLINE: Duration = Duration::from_secs(10);
 /// Public registration key, encoded as raw bytes in pairing metadata.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct DaemonId([u8; 32]);
 
 impl DaemonId {

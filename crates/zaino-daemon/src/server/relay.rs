@@ -1,0 +1,186 @@
+use super::{
+    ServerState,
+    connection::{self, Channel, FrameWriter, Incoming},
+};
+use anyhow::{Context, Result};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{sync::mpsc, time::timeout};
+use zaino_protocol::{
+    Frame, noise,
+    relay::{ClientId, Event},
+};
+use zaino_relay::{Connection, connect_daemon, identity};
+mod invite;
+mod keys;
+pub(crate) use invite::pair;
+use keys::Keys;
+#[cfg(test)]
+mod tests;
+
+const LIMIT: usize = 16;
+type Outbound = mpsc::Sender<(ClientId, Vec<u8>)>;
+type Shared = Arc<Mutex<Keys>>;
+
+pub(super) struct Transport {
+    socket: Connection,
+    url: String,
+    keys: Shared,
+    private: [u8; 32],
+}
+pub(super) async fn start(dir: &Path) -> Result<Option<Transport>> {
+    let Some(url) = std::env::var_os("ZAINO_RELAY_URL") else {
+        return Ok(None);
+    };
+    let url = url.into_string().ok().context("invalid Relay URL")?;
+    zaino_relay::validate_url(&url)?;
+    let token = std::env::var_os("ZAINO_RELAY_TOKEN")
+        .map(|v| v.into_string().ok().context("invalid Relay token"))
+        .transpose()?;
+    let dir = dir.to_owned();
+    let keys = tokio::task::spawn_blocking(move || Keys::load(&dir)).await??;
+    let socket = connect_daemon(&url, token.as_deref(), &identity(&keys.registration())?).await?;
+    Ok(Some(Transport {
+        socket,
+        url,
+        private: keys.private(),
+        keys: Arc::new(Mutex::new(keys)),
+    }))
+}
+
+fn enqueue<T>(tx: &mpsc::Sender<T>, data: T) -> Result<(), mpsc::error::TrySendError<T>> {
+    tx.try_send(data)
+}
+
+impl Transport {
+    pub(super) async fn run(mut self, state: ServerState) -> Result<()> {
+        let mut routes = HashMap::new();
+        let mut jobs = tokio::task::JoinSet::new();
+        let (out, mut writes) = mpsc::channel::<(ClientId, Vec<u8>)>(64);
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tokio::select! {
+            ()=state.shutdown.cancelled()=>return Ok(()),
+            Some(result)=jobs.join_next()=>{result?;},
+            _=tick.tick()=>invite::respond(state.paths.data_dir(),self.keys.clone(),&self.url,self.socket.id()).await?,
+            Some((id,data))=writes.recv()=>timeout(super::WRITE_TIMEOUT,self.socket.send(id,&data)).await??,
+            event=self.socket.recv_event()=>match event?{
+            Event::Attached(id)=>{
+            if routes.len()>=super::MAX_CONCURRENT_CONNECTIONS||routes.contains_key(&id){continue}
+            let (tx,rx)=mpsc::channel(LIMIT);
+            routes.insert(id,tx);
+            let peer=Peer{id,rx,out:out.clone()};
+            jobs.spawn(peer.run(self.private,self.keys.clone(),state.clone()));
+            }
+            Event::Detached(id)=>{routes.remove(&id);}
+            Event::Record(id,data)=>{
+            if let Some(tx)=routes.get(&id)&&let Err(mpsc::error::TrySendError::Full(_))=enqueue(tx,data){
+            tracing::warn!("Relay queue full");
+            }
+            }
+            }
+            }
+        }
+    }
+}
+
+struct Peer {
+    id: ClientId,
+    rx: mpsc::Receiver<Vec<u8>>,
+    out: Outbound,
+}
+impl Peer {
+    async fn run(mut self, private: [u8; 32], keys: Shared, state: ServerState) {
+        let Ok(Ok(channel)) =
+            timeout(super::HANDSHAKE_TIMEOUT, self.handshake(private, keys)).await
+        else {
+            return;
+        };
+        let shutdown = state.shutdown.child_token();
+        Box::pin(connection::serve(
+            Encrypted {
+                peer: self,
+                channel,
+            },
+            state,
+            shutdown,
+        ))
+        .await;
+    }
+    async fn handshake(&mut self, private: [u8; 32], keys: Shared) -> Result<noise::Channel> {
+        let mut daemon = noise::Daemon::new(&private)?;
+        let hello = self.rx.recv().await.context("detached")?;
+        let reply = daemon.hello(&hello)?;
+        self.out.send((self.id, reply)).await?;
+        loop {
+            let finish = self.rx.recv().await.context("detached")?;
+            if finish == hello {
+                self.out.send((self.id, daemon.hello(&hello)?)).await?;
+                continue;
+            }
+            return tokio::task::spawn_blocking(move || {
+                let mut keys = keys
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("pairing unavailable"))?;
+                let mut failure = None;
+                let result =
+                    daemon.accept(&finish, |key, secret| match keys.authorize(key, secret) {
+                        Ok(ok) => ok,
+                        Err(err) => {
+                            failure = Some(err);
+                            false
+                        }
+                    });
+                if let Some(err) = failure {
+                    return Err(err);
+                }
+                Ok(result?)
+            })
+            .await?;
+        }
+    }
+}
+
+struct Encrypted {
+    peer: Peer,
+    channel: noise::Channel,
+}
+impl FrameWriter for Encrypted {
+    async fn write_frame(&mut self, frame: Frame) -> bool {
+        let Ok(records) = self.channel.send(&frame) else {
+            return false;
+        };
+        for record in records {
+            if !matches!(
+                timeout(
+                    super::WRITE_TIMEOUT,
+                    self.peer.out.send((self.peer.id, record))
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+}
+impl Channel for Encrypted {
+    type Control = std::convert::Infallible;
+    async fn next_frame(&mut self) -> Option<Incoming<Self::Control>> {
+        loop {
+            let data = self.peer.rx.recv().await?;
+            if let Some(frame) = self.channel.receive(&data).ok()? {
+                return Some(Incoming::Text(String::from_utf8(frame).ok()?));
+            }
+        }
+    }
+    async fn control(&mut self, event: Self::Control) -> bool {
+        match event {}
+    }
+    async fn close(&mut self) {}
+}

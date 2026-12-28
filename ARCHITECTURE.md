@@ -431,3 +431,7 @@ remain part of the trust model.
 - Exercise generation and import at the CLI and RPC boundaries. For
   Session support, test process arguments, cancellation, and native
   files on the supported operating systems. Run the pre-review checks.
+
+The Daemon depends on zaino-relay for outbound registration and routing.
+The shared Relay library also owns the pairing URI and Client connection API.
+Noise and JSON-RPC framing stay in zaino-protocol.

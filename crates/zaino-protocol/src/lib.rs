@@ -65,10 +65,10 @@ pub use method_rules::{
     timeout_message,
 };
 pub use methods::{
-    ApprovalKind, AttentionKind, ClientCapabilities, ClientFocusParams, ConfigAdoptParams,
-    ConfigAdoptResult, ConfigApproveParams, ConfigApproveResult, ConfigCategoryKind,
-    ConfigChangedNotification, ConfigImportFileParams, ConfigImportFileResult, ConfigListParams,
-    ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
+    ApprovalKind, AttentionKind, ClientCapabilities, ClientFocusParams, ClientName,
+    ConfigAdoptParams, ConfigAdoptResult, ConfigApproveParams, ConfigApproveResult,
+    ConfigCategoryKind, ConfigChangedNotification, ConfigImportFileParams, ConfigImportFileResult,
+    ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
     ConfigRegenerateResult, DaemonCapabilities, DaemonRestartResult, DaemonShutdownResult,
     DaemonStatusResult, DirectoriesSuggestParams, DirectoriesSuggestResult, DirectoryOrigin,
     DiscoveredSkillDto, EffectiveComputeParams, EffectiveComputeResult, EffectiveConfigRowDto,

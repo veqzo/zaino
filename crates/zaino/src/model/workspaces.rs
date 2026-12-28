@@ -117,18 +117,12 @@ struct TabSet {
 }
 
 impl TabSet {
-    fn remove_missing_sessions(
-        &mut self,
-        sessions: &BTreeMap<SessionKey, OwnedByDaemon<SessionDto>>,
-    ) {
+    fn close_sessions(&mut self, should_close: impl Fn(&str) -> bool) {
         // Drop the active tab last so fallback only considers tabs that will survive.
         let mut closed: Vec<_> = self
             .tabs
             .iter()
-            .filter(|tab| {
-                tab.session_id()
-                    .is_some_and(|id| !sessions.contains_key(&SessionKey::new(id)))
-            })
+            .filter(|tab| tab.session_id().is_some_and(&should_close))
             .cloned()
             .collect();
         closed.sort_by_key(|tab| Some(tab) == self.active.as_ref());
@@ -189,18 +183,21 @@ impl WorkspaceSnapshot {
     ) -> Result<Self, DaemonClientError> {
         let (workspaces, sessions) = tokio::try_join!(
             client.workspace_list(),
-            client.session_list(SessionListParams::default()),
+            client.session_list(SessionListParams {
+                include_archived: true,
+                metadata_only: true,
+                workspace_id: None,
+            }),
         )?;
         let model_catalogs = sessions.model_catalogs;
         let sessions = sessions
             .sessions
             .into_iter()
             .filter(|session| {
-                !session.archived
-                    && workspaces
-                        .workspaces
-                        .iter()
-                        .any(|ws| ws.id == session.workspace_id)
+                workspaces
+                    .workspaces
+                    .iter()
+                    .any(|ws| ws.id == session.workspace_id)
             })
             .map(|session| {
                 let key = SessionKey::new(&session.id);
@@ -323,6 +320,16 @@ impl Workspaces {
             return false;
         }
         self.loaded = true;
+        for set in self.layout.sets.values_mut() {
+            set.close_sessions(|id| {
+                let key = SessionKey::new(id);
+                self.snapshot
+                    .sessions
+                    .get(&key)
+                    .is_some_and(|old| !old.archived)
+                    && snapshot.sessions.get(&key).is_some_and(|new| new.archived)
+            });
+        }
         self.snapshot = snapshot.into();
         self.reconcile_layout();
         true
@@ -335,7 +342,7 @@ impl Workspaces {
             if !workspaces.iter().any(|ws| &ws.id == id) {
                 return false;
             }
-            set.remove_missing_sessions(sessions);
+            set.close_sessions(|id| !sessions.contains_key(&SessionKey::new(id)));
             if !set
                 .active
                 .as_ref()
@@ -383,11 +390,21 @@ impl Workspaces {
         self.snapshot
             .sessions
             .values()
-            .filter(|session| matches!(session.state, Running | WaitingForReply | NeedsYou))
+            .filter(|session| {
+                !session.archived && matches!(session.state, Running | WaitingForReply | NeedsYou)
+            })
             .count()
     }
 
     pub(crate) fn sessions_in<'a>(
+        &'a self,
+        workspace: &'a str,
+    ) -> impl Iterator<Item = &'a OwnedByDaemon<SessionDto>> {
+        self.all_sessions_in(workspace)
+            .filter(|session| !session.archived)
+    }
+
+    pub(crate) fn all_sessions_in<'a>(
         &'a self,
         workspace: &'a str,
     ) -> impl Iterator<Item = &'a OwnedByDaemon<SessionDto>> {
@@ -423,13 +440,11 @@ impl Workspaces {
         }
     }
 
-    pub(crate) fn remove_archived_session(&mut self, id: &str) {
-        std::sync::Arc::make_mut(&mut self.snapshot)
-            .sessions
-            .remove(&SessionKey::new(id));
+    pub(crate) fn archive_session(&mut self, session: SessionDto) {
         for set in self.layout.sets.values_mut() {
-            set.remove_missing_sessions(&self.snapshot.sessions);
+            set.close_sessions(|id| id == session.id);
         }
+        self.refresh_session(session);
     }
 
     pub(crate) fn current(&self) -> Option<&str> {

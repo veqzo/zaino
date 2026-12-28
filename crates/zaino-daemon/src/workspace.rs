@@ -625,6 +625,19 @@ impl WorkspaceManager {
             .collect())
     }
 
+    pub(crate) fn project_name(&self, id: &str) -> Result<Option<String>, WorkspaceError> {
+        let registry = self
+            .inner
+            .lock()
+            .map_err(|_| WorkspaceError::LockPoisoned)?;
+        Ok(registry
+            .pin(id)
+            .filter(|dir| dir.ends_with(".git"))
+            .and_then(|dir| dir.parent())
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned()))
+    }
+
     /// Looks up a registered Workspace by ID.
     pub(crate) fn get(&self, id: &str) -> Result<WorkspaceDto, WorkspaceError> {
         let guard = self

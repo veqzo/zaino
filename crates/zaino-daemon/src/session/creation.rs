@@ -123,6 +123,7 @@ impl SessionManager {
         }
         let workspace = self.workspaces.get(&params.workspace_id)?;
         self.require_folder(&workspace.id).await?;
+        let project = self.workspaces.project_name(&workspace.id)?;
         let remote = self.workspaces.github_remote(&workspace.id)?;
         let binding = branch_binding(
             workspace.branch.as_deref(),
@@ -161,6 +162,8 @@ impl SessionManager {
 
         let now = now_epoch_ms();
         let dto = SessionDto {
+            branch: workspace.branch,
+            project,
             progress: binding.map(|binding| zaino_protocol::SessionProgress {
                 binding: Some(binding),
                 ..zaino_protocol::SessionProgress::default()

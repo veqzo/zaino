@@ -1147,6 +1147,12 @@ pub struct SessionSelection {
 /// Wire representation of a Daemon Session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDto {
+    /// Git branch when the Session started, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Main repository folder shared by linked worktrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// Progress derived from the Session event log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<crate::SessionProgress>,
@@ -1354,6 +1360,9 @@ pub struct SessionCreateResult {
 /// Parameters for `session.list`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionListParams {
+    /// Return cached metadata without reading Session event logs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub metadata_only: bool,
     /// Optional Workspace filter.
     #[serde(default)]
     pub workspace_id: Option<String>,

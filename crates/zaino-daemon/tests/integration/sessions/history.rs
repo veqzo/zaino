@@ -83,6 +83,32 @@ async fn restarted(tmp: TempDir) -> anyhow::Result<(SessionTestHarness, WsClient
 }
 
 #[tokio::test]
+async fn search_metadata_skips_history_until_open() -> anyhow::Result<()> {
+    let (daemon, ids) = finished_sessions(1).await?;
+    let path = dir(&daemon, &ids[0]).join("events.jsonl");
+    daemon.handle.shutdown().await;
+    fs::write(&path, "broken event\n")?;
+    let (daemon, mut ws) = restarted(daemon.tmp).await?;
+    let listed = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_LIST,
+        Some(json!({"metadata_only": true, "include_archived": true})),
+    )
+    .await?;
+    let row = &listed["result"]["sessions"][0];
+    assert_eq!(row["state"], "idle");
+    assert_eq!(row["project"], "history-repo");
+    assert_eq!(
+        subscribe(&mut ws, &ids[0]).await?["session"]["state"],
+        "error"
+    );
+    assert_eq!(fs::read_to_string(path)?, "broken event\n");
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn damaged_log_affects_only_its_session_and_stays_unchanged() -> anyhow::Result<()> {
     let (daemon, ids) = finished_sessions(2).await?;
     let (damaged, whole) = (ids[0].as_str(), ids[1].as_str());

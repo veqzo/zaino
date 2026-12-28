@@ -221,6 +221,128 @@ async fn palette_opens_filters_navigates_and_runs_or_closes(app: &mut TestAppCon
 }
 
 #[gpui::test]
+async fn palette_keeps_newly_archived_session_before_list_refresh(app: &mut TestAppContext) {
+    let (runtime, _, _, mut view, id, _) = two_workspace_fixture(app).await.unwrap();
+    let row = wait_for(&runtime, &mut view, format!("session-{id}").leak());
+    view.simulate_mouse_down(row.center(), MouseButton::Right, Modifiers::default());
+    view.simulate_mouse_up(row.center(), MouseButton::Right, Modifiers::default());
+    let archive = wait_for(&runtime, &mut view, "context-menu-archive");
+    view.simulate_click(archive.center(), Modifiers::default());
+    wait_for(&runtime, &mut view, "ui-toast");
+    open_palette(&runtime, &mut view);
+    view.simulate_input("Alpha");
+    view.run_until_parked_with_frame();
+    assert!(
+        view.drawn_bounds("palette-meta-0-Archived · project-one")
+            .is_some()
+    );
+}
+
+#[gpui::test]
+async fn palette_opens_archived_history(app: &mut TestAppContext) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let client = Arc::new(MockDaemonClient::new());
+    let ids = add_workspace_sessions(
+        &client,
+        "/work/checkout",
+        &[("Review", SessionStateKind::Idle, 1)],
+    )
+    .await
+    .unwrap();
+    client.record_session_event(zaino_protocol::SessionEventEnvelope {
+        session_id: ids[0].clone(),
+        seq: 1,
+        timestamp_ms: 0,
+        event: zaino_protocol::SessionEventKind::PromptSubmitted {
+            text: "Invisible body".into(),
+            prompt_id: None,
+        },
+    });
+    client
+        .session_archive(SessionArchiveParams {
+            session_id: ids[0].clone(),
+        })
+        .await
+        .unwrap();
+    let (_, _, mut view) = launch_two_daemons(
+        app,
+        runtime.clone(),
+        client.clone(),
+        Arc::new(MockDaemonClient::new()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        view.drawn_bounds(format!("session-{}", ids[0]).leak())
+            .is_none()
+    );
+    open_palette(&runtime, &mut view);
+    assert!(view.drawn_bounds("palette-title-0-Review").is_none());
+    view.simulate_input("main");
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds("palette-title-0-Review").is_some());
+    assert!(
+        view.drawn_bounds("palette-meta-0-Archived · checkout")
+            .is_some()
+    );
+    assert!(client.session_subscribe_calls().is_empty());
+    view.simulate_keystrokes("enter");
+    wait_for(&runtime, &mut view, "session-user-1");
+    assert!(view.drawn_bounds("session-composer").is_none());
+}
+
+#[gpui::test]
+async fn palette_matches_search_metadata(app: &mut TestAppContext) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let client = Arc::new(MockDaemonClient::new());
+    client.announce_list_changes();
+    add_workspace_sessions(
+        &client,
+        "/work/checkout",
+        &[("Review", SessionStateKind::Idle, 1)],
+    )
+    .await
+    .unwrap();
+    let mut list = client
+        .session_list(zaino_protocol::SessionListParams::default())
+        .await
+        .unwrap();
+    list.sessions[0].branch = Some("fix/Navigation".into());
+    list.sessions[0].project = Some("Atlas".into());
+    client.hold_session_list().send(Ok(list)).unwrap();
+    let (_, _, mut view) = launch_two_daemons(
+        app,
+        runtime.clone(),
+        client.clone(),
+        Arc::new(MockDaemonClient::new()),
+    )
+    .await
+    .unwrap();
+    for query in ["FIX/nav", "atlAS"] {
+        open_palette(&runtime, &mut view);
+        view.simulate_input(query);
+        view.run_until_parked_with_frame();
+        assert!(
+            view.drawn_bounds("palette-title-0-Review").is_some(),
+            "{query}"
+        );
+        view.simulate_keystrokes("escape");
+        view.run_until_parked_with_frame();
+    }
+    assert!(client.session_subscribe_calls().is_empty());
+}
+
+#[gpui::test]
 async fn palette_workspace_name_follows_short_session_title(app: &mut TestAppContext) {
     let (runtime, _client, _shell, mut view, _s1, _s2) = two_workspace_fixture(app).await.unwrap();
     let view = &mut view;

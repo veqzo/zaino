@@ -3258,6 +3258,32 @@ async fn session_after_restart_uses_session_load_or_marks_read_only() -> anyhow:
 }
 
 #[tokio::test]
+async fn archived_session_list_keeps_search_metadata() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("config_options").await?;
+    let archived = send_rpc(
+        &mut ws,
+        4,
+        "session.archive",
+        Some(json!({"session_id": session["id"]})),
+    )
+    .await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    let list = send_rpc(
+        &mut ws,
+        5,
+        "session.list",
+        Some(json!({"include_archived": true})),
+    )
+    .await?;
+    let row = &list["result"]["sessions"][0];
+    assert_eq!(row["archived"], true);
+    assert_eq!(row["branch"], "main");
+    assert_eq!(row["project"], "repo");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn session_list_retains_model_catalog_after_archive() -> anyhow::Result<()> {
     let (harness, mut ws, session) = start_switch_session("config_options").await?;
     let archived = send_rpc(

@@ -204,12 +204,12 @@ impl ZainoShell {
                 let sessions = &mut shell.workspace_shell.sessions;
                 sessions.archiving.remove(&id);
                 match result {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(result)) => {
                         sessions.timelines.remove(&id);
                         sessions.images.retain_sessions(|key| key != id);
                         sessions.drafts.remove(&id);
                         sessions.retain_pending_permission_errors();
-                        shell.workspace_shell.model.remove_archived_session(&id);
+                        shell.workspace_shell.model.archive_session(result.session);
                         shell.save_workspace_tabs();
                         shell.watch_selected_session(cx);
                         shell.report_shown_sessions();

@@ -1589,6 +1589,7 @@ fn only_managed_worktrees_offer_archive_and_refusal_needs_a_second_hold(app: &mu
     );
     let sessions = rt
         .block_on(client.session_list(zaino_protocol::SessionListParams {
+            metadata_only: false,
             workspace_id: Some(managed.id.clone()),
             include_archived: true,
         }))

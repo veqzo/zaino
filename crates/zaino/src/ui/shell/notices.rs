@@ -25,7 +25,10 @@ impl Notices {
 
 impl ZainoShell {
     pub(super) fn notify_session(&mut self, notice: &SessionAttention, cx: &Context<Self>) {
-        let session = self.workspace_shell.model.session(&notice.session_id);
+        let session = self
+            .workspace_shell
+            .model
+            .session_record(&notice.session_id);
         if session.is_some_and(|session| session.archived) {
             return;
         }

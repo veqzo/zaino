@@ -108,6 +108,47 @@ async fn view_tab_shows_full_content_and_focuses_the_open_tab(app: &mut TestAppC
 }
 
 #[gpui::test]
+async fn archived_session_tabs_are_not_restored(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.wait(format!("session-{}", f.session_id).leak());
+    let workspace = f.root_shell.read_with(&f.view, |shell, _| {
+        shell.workspace_shell.model.current().unwrap().to_owned()
+    });
+    f.client
+        .session_archive(zaino_protocol::SessionArchiveParams {
+            session_id: f.session_id.clone(),
+        })
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace-tabs.json");
+    write_layout(&f.runtime, &path, &workspace, &f.session_id, 2);
+    f.view.background_executor().allow_parking();
+    let init = f.client.initialize().await.unwrap();
+    let client = f.client.clone();
+    f.root_shell.update(&mut f.view, |shell, cx| {
+        shell
+            .workspace_shell
+            .model
+            .replace(crate::model::workspaces::Workspaces::default());
+        shell.workspace_shell.path = Some(path);
+        shell.workspace_shell.loaded = false;
+        shell.attach_daemon(client, init, None, cx);
+    });
+    f.wait_until("restored Session list", |f| {
+        f.root_shell.read_with(&f.view, |shell, _| {
+            shell.workspace_shell.model.lists_loaded()
+        })
+    });
+    assert!(f.view.drawn_bounds("tab-label-0").is_none());
+    assert!(f.view.drawn_bounds("tab-label-1").is_none());
+    assert_eq!(
+        f.client.session_subscribe_calls(),
+        Vec::<zaino_protocol::SessionSubscribeParams>::new()
+    );
+}
+
+#[gpui::test]
 async fn restored_view_tab_reads_second_history_page(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.wait(format!("session-{}", fixture.session_id).leak());

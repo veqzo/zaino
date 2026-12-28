@@ -17,7 +17,12 @@ impl ZainoShell {
             return div();
         };
         let shell = cx.weak_entity();
-        let body = if self.workspace_shell.model.session(&session).is_none() {
+        let body = if self
+            .workspace_shell
+            .model
+            .session_record(&session)
+            .is_none()
+        {
             view_tab_notice(title, "view-tab-missing")
         } else if let Some(timeline) = self.workspace_shell.sessions.timelines.get(&session) {
             match timeline.view_row(seq) {

@@ -269,6 +269,24 @@ async fn palette_opens_archived_history(app: &mut TestAppContext) {
         })
         .await
         .unwrap();
+    let permission = |seq| zaino_protocol::SessionEventEnvelope {
+        session_id: ids[0].clone(),
+        seq,
+        timestamp_ms: 0,
+        event: zaino_protocol::SessionEventKind::PermissionRequested {
+            request_id: format!("stale-{seq}"),
+            tool_call_id: None,
+            title: "Run cargo test".into(),
+            policy_files: Vec::new(),
+            options: vec![zaino_protocol::PermissionOptionDto {
+                option_id: "once".into(),
+                name: "Allow once".into(),
+                kind: "allow_once".into(),
+            }],
+        },
+    };
+    client.record_session_event(permission(2));
+    client.set_session_state(&ids[0], SessionStateKind::NeedsYou);
     let (_, _, mut view) = launch_two_daemons(
         app,
         runtime.clone(),
@@ -297,6 +315,16 @@ async fn palette_opens_archived_history(app: &mut TestAppContext) {
     view.simulate_keystrokes("enter");
     wait_for(&runtime, &mut view, "session-user-1");
     assert!(view.drawn_bounds("session-composer").is_none());
+    runtime.block_on(tokio::task::yield_now());
+    let reported = client
+        .progress_shown_calls()
+        .iter()
+        .any(|ids| !ids.is_empty());
+    let actionable = view.drawn_bounds("session-permission-card-2").is_some();
+    assert_eq!((reported, actionable), (false, false));
+    client.emit_notification(DaemonNotification::SessionEvent(permission(3)));
+    view.run_until_parked_with_frame();
+    assert!(view.drawn_bounds("session-permission-card-3").is_none());
 }
 
 #[gpui::test]

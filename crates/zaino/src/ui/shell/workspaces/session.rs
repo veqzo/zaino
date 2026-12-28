@@ -248,7 +248,12 @@ impl ZainoShell {
             self.workspace_shell.sessions.deferred.push(event);
             return;
         }
-        let visible = self.visible_session_id() == Some(&event.session_id);
+        let visible = self.visible_session_id() == Some(&event.session_id)
+            && self
+                .workspace_shell
+                .model
+                .session(&event.session_id)
+                .is_some();
         let sessions = &mut self.workspace_shell.sessions;
         if visible
             // The root draws the Thinking overlay before a batched chunk reaches the
@@ -361,6 +366,14 @@ impl ZainoShell {
     }
 
     fn session_event(&mut self, envelope: PreparedEvent, cx: &mut Context<Self>) {
+        if self
+            .workspace_shell
+            .model
+            .session_record(&envelope.session_id)
+            .is_some_and(|session| session.archived)
+        {
+            return;
+        }
         let id = envelope.session_id.clone();
         if let Some(SessionEventKind::AgentImageAttached {
             image_id,
@@ -562,7 +575,7 @@ impl ZainoShell {
         let sessions = &mut self.workspace_shell.sessions;
         sessions
             .images
-            .retain_sessions(|id| model.session(id).is_some_and(|session| !session.archived));
+            .retain_sessions(|id| model.session(id).is_some());
         sessions.timelines.retain(|id, timeline| {
             if model.has_session_tab(id) {
                 timeline.reopen();
@@ -661,7 +674,7 @@ impl ZainoShell {
         let latest_seq = self
             .workspace_shell
             .model
-            .session(id)
+            .session_record(id)
             .map_or(0, |session| session.latest_seq);
         let timeline = self
             .workspace_shell
@@ -678,7 +691,7 @@ impl ZainoShell {
         let previous_progress = self
             .workspace_shell
             .model
-            .session(id)
+            .session_record(id)
             .and_then(|session| session.progress.clone());
         let generation = Arc::new(());
         timeline.replay = Some(generation.clone());
@@ -754,7 +767,7 @@ impl ZainoShell {
                 let mut newly_subscribed = false;
                 match result {
                     Ok((session, config)) => {
-                        if !waits_for_permission(session.state) {
+                        if session.archived || !waits_for_permission(session.state) {
                             timeline.expire_permissions_through(session.latest_seq);
                         }
                         if timeline.config != config {
@@ -772,7 +785,7 @@ impl ZainoShell {
                         timeline.subscribed = true;
                         let model = &mut shell.workspace_shell.model;
                         // Ticket progress can change while the same event sequence replays.
-                        if model.session(&id).is_some_and(|current| {
+                        if model.session_record(&id).is_some_and(|current| {
                             current.latest_seq < session.latest_seq
                                 || current.progress == previous_progress
                         }) {
@@ -1087,7 +1100,7 @@ impl ZainoShell {
                         };
                         window.on_next_frame(move |_, cx| {
                             drop(shell.update(cx, |shell, cx| {
-                                if shell.workspace_shell.model.session(&id).is_some() {
+                                if shell.workspace_shell.model.session_record(&id).is_some() {
                                     agent_images::request_image_load(shell, id, &image, cx);
                                 }
                             }));

@@ -614,7 +614,7 @@ impl ZainoShell {
         let editor = self.settings_page.read(cx).editor();
         let model = &self.workspace_shell.model;
         let root = model
-            .session(id)
+            .session_record(id)
             .and_then(|session| model.workspace(&session.workspace_id))
             .map(|ws| ws.path.as_str());
         let Ok((full, _)) = resolve_file_link(&editor, root, &file) else {

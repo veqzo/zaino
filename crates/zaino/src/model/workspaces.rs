@@ -273,6 +273,14 @@ pub(crate) struct Workspaces {
     replace_on_next_apply: bool,
 }
 
+// Archive is terminal on one Daemon connection and need not advance the event sequence.
+fn supersedes(next: &SessionDto, current: &SessionDto) -> bool {
+    if next.archived != current.archived {
+        return next.archived;
+    }
+    next.latest_seq >= current.latest_seq
+}
+
 impl Workspaces {
     pub(crate) fn with_layout(layout: TabLayout) -> Self {
         let opened = layout
@@ -305,7 +313,7 @@ impl Workspaces {
             for (key, next) in &mut snapshot.sessions {
                 if let Some(current) = self.snapshot.sessions.get(key)
                     && current.daemon == next.daemon
-                    && current.latest_seq > next.latest_seq
+                    && !supersedes(next, current)
                 {
                     *next = current.clone();
                 }
@@ -322,7 +330,7 @@ impl Workspaces {
                 self.snapshot
                     .sessions
                     .get(&key)
-                    .is_some_and(|old| !old.archived)
+                    .is_none_or(|old| !old.archived)
                     && snapshot.sessions.get(&key).is_some_and(|new| new.archived)
             });
         }
@@ -422,6 +430,11 @@ impl Workspaces {
     }
 
     pub(crate) fn session(&self, id: &str) -> Option<&OwnedByDaemon<SessionDto>> {
+        self.session_record(id).filter(|session| !session.archived)
+    }
+
+    /// Includes archived Sessions for search and history display.
+    pub(crate) fn session_record(&self, id: &str) -> Option<&OwnedByDaemon<SessionDto>> {
         self.snapshot.sessions.get(&SessionKey::new(id))
     }
 
@@ -430,7 +443,7 @@ impl Workspaces {
         if let Some(current) = std::sync::Arc::make_mut(&mut self.snapshot)
             .sessions
             .get_mut(&key)
-            && current.latest_seq <= session.latest_seq
+            && supersedes(&session, current)
         {
             current.value = session;
         }
@@ -480,7 +493,7 @@ impl Workspaces {
     }
 
     pub(crate) fn open_session(&mut self, id: &str, in_current_set: bool) -> bool {
-        let Some(session) = self.session(id) else {
+        let Some(session) = self.session_record(id) else {
             return false;
         };
         if !in_current_set {
@@ -498,7 +511,7 @@ impl Workspaces {
         if !restored
             && tab
                 .session_id()
-                .is_some_and(|id| self.session(id).is_none())
+                .is_some_and(|id| self.session_record(id).is_none())
         {
             return false;
         }

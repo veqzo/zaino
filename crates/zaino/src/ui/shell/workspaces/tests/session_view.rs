@@ -3481,6 +3481,33 @@ async fn live_request_after_idle_state_stays_active_and_toasts(app: &mut TestApp
 }
 
 #[gpui::test]
+async fn old_list_cannot_reopen_archived_session(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    let old = f
+        .runtime
+        .block_on(crate::model::workspaces::WorkspaceSnapshot::fetch(
+            f.client.as_ref(),
+            &crate::model::workspaces::DaemonId(None),
+        ))
+        .unwrap();
+    open_session_context_menu(&mut f);
+    f.click("context-menu-archive");
+    f.wait("workspace-no-tabs");
+    f.root_shell.update(&mut f.view, |shell, cx| {
+        shell.workspace_shell.model.apply(old);
+        shell.watch_selected_session(cx);
+        cx.notify();
+    });
+    f.view.run_until_parked_with_frame();
+    assert!(
+        f.view
+            .drawn_bounds(format!("session-{}", f.session_id).leak())
+            .is_none()
+    );
+}
+
+#[gpui::test]
 async fn old_list_snapshot_keeps_a_live_request_active(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.wait(format!("session-{}", fixture.session_id).leak());

@@ -654,13 +654,12 @@ impl ZainoShell {
             let entries = usage::line::line_entries(Some(observed), pins.as_deref()).len();
             usage::sidebar_height_design(entries)
         });
-        let waiting_on_other_daemons = daemons::connections_of(self, cx)
-            .map(|connections| {
+        let waiting_on_other_daemons =
+            daemons::connections_of(self, cx).map_or_default(|connections| {
                 connections
                     .read(cx)
                     .waiting_on_other_daemons(cx.entity_id(), cx)
-            })
-            .unwrap_or_default();
+            });
         let model = SidebarModel {
             route: self.state.route,
             drift_hint: self.state.drift_hint(),

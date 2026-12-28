@@ -1160,6 +1160,7 @@ async fn sidebar_counts_waiting_sessions_of_other_daemons(app: &mut TestAppConte
 }
 
 #[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 async fn waiting_count_click_opens_the_oldest_session(app: &mut TestAppContext) {
     let now = crate::model::progress::now_epoch_ms();
     let mut fixture = waiting_fixture(

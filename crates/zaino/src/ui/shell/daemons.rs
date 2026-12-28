@@ -240,10 +240,6 @@ impl ZainoShell {
                     p.daemon.clone(),
                 )
             };
-            peer.update(cx, |peer, cx| {
-                peer.daemon_count = daemon_count;
-                peer.publish_models(cx);
-            });
             rows.push((label, peer.downgrade()));
             pages.push(page);
             sources.push(source);
@@ -297,7 +293,11 @@ impl ZainoShell {
         let peers = self.remotes.clone();
         cx.defer(move |cx| {
             for peer in peers {
-                peer.update(cx, ZainoShell::sync_palette_models);
+                peer.update(cx, |peer, cx| {
+                    peer.daemon_count = daemon_count;
+                    peer.publish_models(cx);
+                    peer.sync_palette_models(cx);
+                });
             }
         });
         cx.notify();

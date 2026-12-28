@@ -9,9 +9,11 @@ mod harness_kind;
 mod image;
 pub mod relay;
 pub use file_ref::{is_bidi_or_zero_width_format, parse_file_target};
+mod client_name;
 mod jsonrpc;
 mod lineup;
 mod method_rules;
+pub use client_name::ClientName;
 mod methods;
 pub mod noise;
 mod packages;
@@ -65,10 +67,10 @@ pub use method_rules::{
     timeout_message,
 };
 pub use methods::{
-    ApprovalKind, AttentionKind, ClientCapabilities, ClientFocusParams, ClientName,
-    ConfigAdoptParams, ConfigAdoptResult, ConfigApproveParams, ConfigApproveResult,
-    ConfigCategoryKind, ConfigChangedNotification, ConfigImportFileParams, ConfigImportFileResult,
-    ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
+    ApprovalKind, AttentionKind, ClientCapabilities, ClientFocusParams, ConfigAdoptParams,
+    ConfigAdoptResult, ConfigApproveParams, ConfigApproveResult, ConfigCategoryKind,
+    ConfigChangedNotification, ConfigImportFileParams, ConfigImportFileResult, ConfigListParams,
+    ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
     ConfigRegenerateResult, DaemonCapabilities, DaemonRestartResult, DaemonShutdownResult,
     DaemonStatusResult, DirectoriesSuggestParams, DirectoriesSuggestResult, DirectoryOrigin,
     DiscoveredSkillDto, EffectiveComputeParams, EffectiveComputeResult, EffectiveConfigRowDto,

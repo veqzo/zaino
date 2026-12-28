@@ -1,7 +1,6 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::Write,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -25,13 +24,11 @@ pub(super) struct Keys {
 }
 
 pub(super) fn save(file: &Path, bytes: &[u8]) -> Result<()> {
-    let mut temp = tempfile::NamedTempFile::new_in(
-        file.parent()
-            .ok_or_else(|| anyhow::anyhow!("missing directory"))?,
+    crate::generate::atomic_write::write_bytes_atomic_nofollow(
+        file,
+        bytes,
+        zaino_config::FilePermissions::UserOnly,
     )?;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    temp.persist(file)?;
     Ok(())
 }
 

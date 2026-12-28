@@ -27,7 +27,7 @@ type Outbound = mpsc::Sender<(ClientId, Vec<u8>)>;
 type Shared = Arc<Mutex<Keys>>;
 
 pub(super) struct Transport {
-    socket: Connection,
+    socket: Box<Connection>,
     url: String,
     keys: Shared,
     private: [u8; 32],
@@ -45,7 +45,7 @@ pub(super) async fn start(dir: &Path) -> Result<Option<Transport>> {
     let keys = tokio::task::spawn_blocking(move || Keys::load(&dir)).await??;
     let socket = connect_daemon(&url, token.as_deref(), &identity(&keys.registration())?).await?;
     Ok(Some(Transport {
-        socket,
+        socket: Box::new(socket),
         url,
         private: keys.private(),
         keys: Arc::new(Mutex::new(keys)),
@@ -64,25 +64,33 @@ impl Transport {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
             tokio::select! {
-            ()=state.shutdown.cancelled()=>return Ok(()),
-            Some(result)=jobs.join_next()=>{result?;},
-            _=tick.tick()=>invite::respond(state.paths.data_dir(),self.keys.clone(),&self.url,self.socket.id()).await?,
-            Some((id,data))=writes.recv()=>timeout(super::WRITE_TIMEOUT,self.socket.send(id,&data)).await??,
-            event=self.socket.recv_event()=>match event?{
-            Event::Attached(id)=>{
-            if routes.len()>=super::MAX_CONCURRENT_CONNECTIONS||routes.contains_key(&id){continue}
-            let (tx,rx)=mpsc::channel(LIMIT);
-            routes.insert(id,tx);
-            let peer=Peer{id,rx,out:out.clone()};
-            jobs.spawn(peer.run(self.private,self.keys.clone(),state.clone()));
-            }
-            Event::Detached(id)=>{routes.remove(&id);}
-            Event::Record(id,data)=>{
-            if let Some(tx)=routes.get(&id)&&let Err(mpsc::error::TrySendError::Full(_))=enqueue(tx,data){
-            tracing::warn!("Relay queue full");
-            }
-            }
-            }
+                () = state.shutdown.cancelled() => return Ok(()),
+                Some(result) = jobs.join_next() => { result?; },
+                _ = tick.tick() => {
+                    invite::respond(state.paths.data_dir(), self.keys.clone(), &self.url, self.socket.id()).await?;
+                }
+                Some((id, data)) = writes.recv() => {
+                    timeout(super::WRITE_TIMEOUT, self.socket.send(id, &data)).await??;
+                }
+                event = self.socket.recv_event() => match event? {
+                    Event::Attached(id) => {
+                        if routes.len() >= super::MAX_CONCURRENT_CONNECTIONS || routes.contains_key(&id) {
+                            continue;
+                        }
+                        let (tx, rx) = mpsc::channel(LIMIT);
+                        routes.insert(id, tx);
+                        let peer = Peer { id, rx, out: out.clone() };
+                        jobs.spawn(peer.run(self.private, self.keys.clone(), state.clone()));
+                    }
+                    Event::Detached(id) => { routes.remove(&id); }
+                    Event::Record(id, data) => {
+                        if let Some(tx) = routes.get(&id)
+                            && let Err(mpsc::error::TrySendError::Full(_)) = enqueue(tx, data)
+                        {
+                            tracing::warn!("Relay queue full");
+                        }
+                    }
+                }
             }
         }
     }
@@ -183,4 +191,19 @@ impl Channel for Encrypted {
         match event {}
     }
     async fn close(&mut self) {}
+}
+
+pub(super) fn spawn(
+    relay: Option<Transport>,
+    state: &ServerState,
+    conn_tasks: &mut tokio::task::JoinSet<()>,
+) {
+    if let Some(relay) = relay {
+        let state = state.clone();
+        conn_tasks.spawn(async move {
+            if relay.run(state).await.is_err() {
+                tracing::warn!("Relay disconnected");
+            }
+        });
+    }
 }

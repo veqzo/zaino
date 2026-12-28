@@ -13,6 +13,13 @@ async fn bearer_expires_and_burns() -> anyhow::Result<()> {
     assert!(!keys.authorize(&[2; 32], Some(&s))?);
     let unused = keys.issue()?;
     let mut restarted = Keys::load(dir.path())?;
+    assert_eq!(keys.public(), restarted.public());
+    #[cfg(unix)]
+    for name in ["relay_identity.json", "paired_clients.json"] {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = std::fs::metadata(dir.path().join(name))?.permissions();
+        assert_eq!(permissions.mode() & 0o777, 0o600);
+    }
     assert!(restarted.authorize(&[1; 32], None)?);
     assert!(!restarted.authorize(&[2; 32], Some(&unused))?);
     Ok(())

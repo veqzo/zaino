@@ -23,7 +23,7 @@ async fn relay_pair_and_reconnect() -> Result<()> {
     let relay = tokio::spawn(zaino_relay::serve(listener, Some(token.to_owned())));
     let dir = tempfile::tempdir()?;
     let store = dir.path().join("store");
-    zaino_config::init_store(&store)?;
+    zaino_config::init_store(&zaino_config::StoreRoot::new(store.clone()))?;
     let command = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
         cmd.env("ZAINO_HOME", dir.path())

@@ -16,7 +16,7 @@ pub(crate) fn pair(dir: &Path, out: &mut dyn Write) -> Result<()> {
     let response = dir.join(format!("relay-pair-{nonce}"));
     let request = dir.join(REQUEST);
     super::keys::save(&request, &nonce.to_be_bytes())?;
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     while started.elapsed() < Duration::from_secs(10) {
         if response.try_exists()? {
             let uri = std::fs::read_to_string(&response)?;

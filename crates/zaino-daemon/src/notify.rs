@@ -1,4 +1,4 @@
-//! Notifications to all Clients. Each one is serialized once, not once per Client.
+//! Notifications to connected Clients. Each one is serialized once, not once per Client.
 
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
@@ -15,6 +15,7 @@ const CAPACITY: usize = 4096;
 pub(crate) struct Notifier {
     channel: broadcast::Sender<Outgoing>,
     clients: watch::Sender<usize>,
+    attention: watch::Sender<Vec<Recipient>>,
 }
 
 impl Default for Notifier {
@@ -22,6 +23,7 @@ impl Default for Notifier {
         Self {
             channel: broadcast::channel(CAPACITY).0,
             clients: watch::Sender::new(0),
+            attention: watch::Sender::new(Vec::new()),
         }
     }
 }
@@ -35,12 +37,78 @@ impl Drop for ConnectedClient {
     }
 }
 
+#[derive(Clone)]
+struct Recipient {
+    id: Arc<()>,
+    has_focused: bool,
+}
+
+pub(crate) struct AttentionClient {
+    id: Arc<()>,
+    recipients: watch::Sender<Vec<Recipient>>,
+}
+
+impl AttentionClient {
+    pub(crate) fn focus(&self) {
+        self.recipients.send_modify(|clients| {
+            clients.retain(|client| !Arc::ptr_eq(&client.id, &self.id));
+            clients.push(Recipient {
+                id: self.id.clone(),
+                has_focused: true,
+            });
+        });
+    }
+
+    pub(crate) fn accepts(&self, outgoing: &Outgoing) -> bool {
+        outgoing.method != zaino_protocol::NOTIFY_SESSION_ATTENTION
+            || outgoing
+                .0
+                .recipient
+                .as_ref()
+                .is_some_and(|id| Arc::ptr_eq(id, &self.id))
+    }
+}
+
+impl Drop for AttentionClient {
+    fn drop(&mut self) {
+        self.recipients
+            .send_modify(|clients| clients.retain(|client| !Arc::ptr_eq(&client.id, &self.id)));
+    }
+}
+
 impl Notifier {
+    pub(crate) fn initialized_client(&self) -> AttentionClient {
+        let id = Arc::new(());
+        self.attention.send_modify(|clients| {
+            let index = clients.partition_point(|client| !client.has_focused);
+            clients.insert(
+                index,
+                Recipient {
+                    id: id.clone(),
+                    has_focused: false,
+                },
+            );
+        });
+        AttentionClient {
+            id,
+            recipients: self.attention.clone(),
+        }
+    }
+
     pub(crate) fn send(
         &self,
         notification: JsonRpcNotification,
     ) -> Result<usize, broadcast::error::SendError<Outgoing>> {
-        self.channel.send(Outgoing::new(notification))
+        let recipient = if notification.method == zaino_protocol::NOTIFY_SESSION_ATTENTION {
+            self.attention
+                .borrow()
+                .last()
+                .map(|client| client.id.clone())
+        } else {
+            None
+        };
+        self.channel
+            .send(Outgoing::targeted(notification, recipient))
     }
 
     /// Tells the Clients to read the Workspace and Session lists again.
@@ -69,6 +137,7 @@ pub(crate) struct Outgoing(Arc<Frames>);
 
 #[derive(Debug)]
 pub(crate) struct Frames {
+    recipient: Option<Arc<()>>,
     notification: JsonRpcNotification,
     current: OnceLock<Result<Frame, FrameTooLarge>>,
 }
@@ -83,7 +152,11 @@ impl Deref for Outgoing {
 
 impl Outgoing {
     fn new(notification: JsonRpcNotification) -> Self {
+        Self::targeted(notification, None)
+    }
+    fn targeted(notification: JsonRpcNotification, recipient: Option<Arc<()>>) -> Self {
         Self(Arc::new(Frames {
+            recipient,
             notification,
             current: OnceLock::new(),
         }))

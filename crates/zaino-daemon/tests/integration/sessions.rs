@@ -511,6 +511,92 @@ async fn attention_tracks_turn_transitions() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Collects notifications on `ws` until a `session.event` with `state == terminal` arrives.
+async fn collect_until_state(ws: &mut WsClient, terminal: &str) -> anyhow::Result<Vec<Value>> {
+    let mut notices = Vec::new();
+    loop {
+        let frame = tokio::time::timeout(WATCHDOG, ws.next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("closed"))??;
+        let Message::Text(text) = frame else { continue };
+        let msg: Value = serde_json::from_str(&text)?;
+        if msg["method"] == "session.attention" {
+            notices.push(msg["params"]["kind"].clone());
+        }
+        if msg["params"]["event"]["state"] == terminal {
+            break;
+        }
+    }
+    Ok(notices)
+}
+
+#[tokio::test]
+async fn attention_goes_only_to_last_active_client() -> anyhow::Result<()> {
+    let (harness, mut a, session) = start_switch_session("permission_after_turn").await?;
+    let ws_id = session["workspace_id"].clone();
+    let id = session["id"].clone();
+    let mut b = harness.connect().await?;
+    initialize_v3(&mut b, 1).await?;
+
+    prompt_fake_session(&mut a, id.as_str().unwrap()).await?;
+    let (a_notices, b_notices) = tokio::try_join!(
+        collect_until_state(&mut a, "needs_you"),
+        collect_until_state(&mut b, "needs_you"),
+    )?;
+    let expected = ["completed", "needs_you"];
+    assert!(
+        (a_notices == expected && b_notices.is_empty())
+            || (b_notices == expected && a_notices.is_empty())
+    );
+
+    report_focus(&mut b, true).await?;
+    report_focus(&mut a, true).await?;
+    report_focus(&mut b, false).await?;
+    prompt_new_session(&mut b, &ws_id).await?;
+    let (a_notices, b_notices) = tokio::try_join!(
+        collect_until_state(&mut a, "needs_you"),
+        collect_until_state(&mut b, "needs_you"),
+    )?;
+    assert_eq!(b_notices, Vec::<Value>::new());
+    assert_eq!(a_notices, expected);
+
+    a.close(None).await?;
+    drop(a);
+    prompt_new_session(&mut b, &ws_id).await?;
+    assert_eq!(collect_until_state(&mut b, "needs_you").await?, expected);
+    Ok(())
+}
+
+async fn report_focus(ws: &mut WsClient, focused: bool) -> anyhow::Result<()> {
+    let reply = send_rpc(
+        ws,
+        11,
+        zaino_protocol::METHOD_CLIENT_FOCUS,
+        Some(json!({"focused": focused})),
+    )
+    .await?;
+    assert!(reply["error"].is_null(), "{reply}");
+    Ok(())
+}
+
+async fn prompt_new_session(ws: &mut WsClient, workspace: &Value) -> anyhow::Result<()> {
+    let created = send_rpc(
+        ws,
+        14,
+        METHOD_SESSION_CREATE,
+        Some(json!({"workspace_id": workspace, "harness": "fake"})),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "{created}");
+    prompt_fake_session(
+        ws,
+        created["result"]["session"]["id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing Session ID"))?,
+    )
+    .await
+}
+
 async fn next_session_event(ws: &mut WsClient) -> anyhow::Result<Value> {
     loop {
         let msg = tokio::time::timeout(WATCHDOG, ws.next())

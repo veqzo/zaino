@@ -222,6 +222,9 @@ fn timeout_message(operation: &str) -> String {
 
 /// Async transport boundary between Zaino Client view models and `zaino-daemon`.
 pub trait DaemonClient: Send + Sync {
+    /// Reports whether the Client window has focus.
+    fn report_focus(&self, focused: bool) -> ClientFuture<'_, ()>;
+
     /// Performs the `initialize` handshake and capability negotiation.
     fn initialize(&self) -> ClientFuture<'_, InitializeResult>;
 

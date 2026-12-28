@@ -34,11 +34,7 @@ async fn accept_connections(
             drop(permit);
             break;
         };
-        let conn_state = ServerState {
-            completions: state.completions.connection(),
-            uploads: Arc::default(),
-            ..state.clone()
-        };
+        let conn_state = state.clone();
         let conn_shutdown = shutdown.child_token();
         conn_tasks.spawn(async move {
             let _permit = permit;
@@ -84,6 +80,12 @@ async fn bind_listener(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), Se
     Ok((mcp, endpoint))
 }
 
+fn load_workspaces(config: &ServeConfig) -> Result<Arc<WorkspaceManager>, ServerError> {
+    WorkspaceManager::load_or_new(config.paths.data_dir())
+        .map(Arc::new)
+        .map_err(|err| ServerError::StateLoad(err.to_string()))
+}
+
 pub(super) async fn start_with_github(
     config: ServeConfig,
     ping_interval: Duration,
@@ -106,10 +108,7 @@ pub(super) async fn start_with_github(
     #[cfg(test)]
     let agent_notifications = notif_tx.clone();
     let harnesses = Arc::new(HarnessRegistry::with_builtins());
-    let workspaces = Arc::new(
-        WorkspaceManager::load_or_new(config.paths.data_dir())
-            .map_err(|err| ServerError::StateLoad(err.to_string()))?,
-    );
+    let workspaces = load_workspaces(&config)?;
     let workspaces_done = started.elapsed();
     let usage = Arc::new(crate::usage::UsageManager::new(
         config.paths.clone(),
@@ -138,7 +137,9 @@ pub(super) async fn start_with_github(
     };
     let workspace_jobs = Arc::new(handlers::workspace::WorkspaceJobs::default());
     let mut usage_tasks = usage.start_pollers(&run_shutdown);
+    let connections = super::Connections::default();
     let state = ServerState {
+        connections: connections.clone(),
         completions: handlers::completion::Completions::default(),
         uploads: Arc::default(),
         orchestration: Arc::default(),
@@ -235,6 +236,7 @@ pub(super) async fn start_with_github(
     );
 
     Ok(ServeHandle {
+        connections,
         local_addr,
         token_path,
         shutdown: config.shutdown,

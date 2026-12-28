@@ -95,6 +95,7 @@ methods! {
     RtkStatus => METHOD_RTK_STATUS,
     RtkInstall => METHOD_RTK_INSTALL,
     RtkWire => METHOD_RTK_WIRE,
+    ClientFocus => METHOD_CLIENT_FOCUS,
     RequestCancel => METHOD_REQUEST_CANCEL,
 }
 
@@ -1057,6 +1058,16 @@ pub struct WorkspaceListResult {
     pub workspaces: Vec<WorkspaceDto>,
 }
 
+/// Method name for reporting whether this Client window is active.
+pub const METHOD_CLIENT_FOCUS: &str = "client.focus";
+
+/// Parameters for `client.focus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientFocusParams {
+    /// Whether this Client window is currently active.
+    pub focused: bool,
+}
+
 /// Live attention notice, separate from replayable history.
 pub const NOTIFY_SESSION_ATTENTION: &str = "session.attention";
 
@@ -1146,6 +1157,10 @@ pub struct SessionSelection {
 
 /// Wire representation of a Daemon Session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "The wire format carries independent Session flags"
+)]
 pub struct SessionDto {
     /// Git branch when the Session started, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1153,6 +1168,9 @@ pub struct SessionDto {
     /// Main repository folder shared by linked worktrees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// The live adapter accepts ACP steering requests.
+    #[serde(default)]
+    pub supports_steer: bool,
     /// Progress derived from the Session event log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<crate::SessionProgress>,

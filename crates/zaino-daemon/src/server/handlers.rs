@@ -186,6 +186,10 @@ pub(crate) async fn dispatch_request(
             handle_session_subscribe(state, visibility, req.params, client.as_ref()).await
         }
         Method::SessionImageRead => handle_session_image_read(state, req.params).await,
+        Method::ClientFocus => {
+            parse_required_params::<zaino_protocol::ClientFocusParams>(req.params)
+                .map(|params| Value::Bool(params.focused))
+        }
         Method::SessionUpload => state.sessions.upload(&state.upload, req.params).await,
         Method::RequestCancel => Err(JsonRpcError::method_not_found(&req.method)),
     };

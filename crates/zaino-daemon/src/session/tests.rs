@@ -401,6 +401,7 @@ fn test_session_record() -> (SessionRecord, Notifier, tempfile::TempDir) {
     let dto = SessionDto {
         branch: None,
         project: None,
+        supports_steer: false,
         progress: None,
         id: "sess-1".into(),
         workspace_id: "ws-1".into(),
@@ -516,6 +517,7 @@ fn test_session_dto(id: &str) -> SessionDto {
     SessionDto {
         branch: None,
         project: None,
+        supports_steer: false,
         progress: None,
         id: id.into(),
         workspace_id: "ws-1".into(),

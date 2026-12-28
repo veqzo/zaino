@@ -5,6 +5,22 @@ use crate::model::ConnectionState;
 use crate::model::settings::UiScale;
 
 #[gpui::test]
+async fn reports_window_focus(app: &mut TestAppContext) {
+    let mut f = Fixture::with_title(app, false, "Focus").await.unwrap();
+    f.view.update(|window, _| window.activate_window());
+    f.wait_until("active window", |f| {
+        f.client.focus_reports().last() == Some(&true)
+    });
+    f.view.deactivate_window();
+    f.wait_until("inactive window", |f| {
+        f.client.focus_reports().ends_with(&[true, false])
+    });
+    f.view.update(|window, _| window.activate_window());
+    f.wait_until("reactivated window", |f| {
+        f.client.focus_reports().ends_with(&[true, false, true])
+    });
+}
+#[gpui::test]
 async fn attention_delivery(app: &mut TestAppContext) {
     use zaino_protocol::{
         AttentionKind::{Completed, Error, NeedsYou},

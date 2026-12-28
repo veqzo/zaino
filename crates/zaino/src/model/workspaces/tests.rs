@@ -360,6 +360,7 @@ fn test_session(id: &str, latest_seq: u64, state: SessionStateKind) -> SessionDt
     SessionDto {
         branch: None,
         project: None,
+        supports_steer: false,
         progress: None,
         id: id.into(),
         workspace_id: "a".into(),

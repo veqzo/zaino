@@ -343,14 +343,7 @@ impl ZainoShell {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let target = session.id.clone();
-        let (selector, label) = match &draft.attachment {
-            Attachment::Empty => ("session-attach", "+".to_owned()),
-            Attachment::Uploading => ("session-attach", "Uploading…".to_owned()),
-            Attachment::Ready(name, _) => (
-                "session-attached",
-                format!("{} ×", name.chars().take(18).collect::<String>()),
-            ),
-        };
+        let (selector, label) = draft.attachment.button_label();
         shared_button(selector, Button::Quiet, true, window, cx)
             .debug_selector(move || selector.into())
             .child(label)
@@ -360,9 +353,13 @@ impl ZainoShell {
     fn follow_up_choices(session: &SessionDto, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut row = div().flex().justify_end().gap(unit(6.0));
         for (selector, label, mode) in [
+            ("session-steer", "Steer", PromptMode::Steer),
             ("session-queue", "Queue", PromptMode::Queue),
             ("session-interrupt", "Interrupt", PromptMode::Interrupt),
         ] {
+            if mode == PromptMode::Steer && !session.supports_steer {
+                continue;
+            }
             let target = session.id.clone();
             row = row.child(
                 shared_button(selector, Button::Quiet, true, window, cx)
@@ -653,7 +650,8 @@ impl ZainoShell {
             paths: draft.paths.clone(),
             prompt_id,
         };
-        let pending = (mode != PromptMode::Immediate).then(|| params.clone());
+        let pending =
+            matches!(mode, PromptMode::Queue | PromptMode::Interrupt).then(|| params.clone());
         let request = self
             .tokio_rt
             .spawn(async move { client.session_prompt(params).await });

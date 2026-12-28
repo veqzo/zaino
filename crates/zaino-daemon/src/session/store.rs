@@ -62,6 +62,7 @@ impl DamagedSession {
             dto: SessionDto {
                 branch: None,
                 project: None,
+                supports_steer: false,
                 progress: None,
                 id: self.id.clone(),
                 workspace_id: String::new(),
@@ -487,6 +488,7 @@ mod tests {
         let dto = SessionDto {
             branch: None,
             project: None,
+            supports_steer: false,
             progress: None,
             id: "sess-1".to_owned(),
             workspace_id: "ws-1".to_owned(),

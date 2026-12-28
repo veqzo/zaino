@@ -164,6 +164,7 @@ impl SessionManager {
         let dto = SessionDto {
             branch: workspace.branch,
             project,
+            supports_steer: acp.supports_steer(harness),
             progress: binding.map(|binding| zaino_protocol::SessionProgress {
                 binding: Some(binding),
                 ..zaino_protocol::SessionProgress::default()

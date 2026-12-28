@@ -52,7 +52,7 @@ use workspace::{handle_workspace_add, handle_workspace_list};
 
 #[derive(Clone)]
 pub(crate) struct ServerState {
-    pub(super) upload: Arc<Mutex<Option<crate::session::upload::Transfer>>>,
+    pub(super) uploads: Arc<Mutex<Vec<crate::session::upload::Transfer>>>,
     pub(super) completions: completion::Completions,
     pub(super) orchestration: Arc<super::orchestration::Tools>,
     pub(crate) container_paths: Option<Arc<std::collections::BTreeMap<String, String>>>,
@@ -190,7 +190,7 @@ pub(crate) async fn dispatch_request(
             parse_required_params::<zaino_protocol::ClientFocusParams>(req.params)
                 .map(|params| Value::Bool(params.focused))
         }
-        Method::SessionUpload => state.sessions.upload(&state.upload, req.params).await,
+        Method::SessionUpload => state.sessions.upload(&state.uploads, req.params).await,
         Method::RequestCancel => Err(JsonRpcError::method_not_found(&req.method)),
     };
 

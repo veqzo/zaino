@@ -5,6 +5,39 @@ use std::time::Duration;
 use zaino_protocol::{DaemonCapabilities, InitializeResult};
 
 use crate::daemon_client::DaemonNotification;
+use crate::model::workspaces::DaemonId;
+
+/// A Session on a non-selected Daemon that waits for the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WaitingSession {
+    pub(crate) daemon: DaemonId,
+    pub(crate) session_id: String,
+    pub(crate) waiting_since_ms: u64,
+}
+
+/// Summary of waiting Sessions across the Daemons other than the selected one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OtherDaemonWaiting {
+    pub(crate) count: usize,
+    pub(crate) oldest: Option<WaitingSession>,
+}
+
+impl OtherDaemonWaiting {
+    pub(crate) fn from_sessions(sessions: impl IntoIterator<Item = WaitingSession>) -> Self {
+        let mut sessions: Vec<_> = sessions.into_iter().collect();
+        let count = sessions.len();
+        sessions.sort_by(|left, right| {
+            left.waiting_since_ms
+                .cmp(&right.waiting_since_ms)
+                .then_with(|| left.daemon.0.cmp(&right.daemon.0))
+                .then_with(|| left.session_id.cmp(&right.session_id))
+        });
+        Self {
+            count,
+            oldest: sessions.into_iter().next(),
+        }
+    }
+}
 
 /// First delay before an automatic reconnect attempt after a dropped connection.
 pub const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);

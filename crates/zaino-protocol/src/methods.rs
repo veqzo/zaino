@@ -1329,6 +1329,9 @@ pub struct SessionListParams {
 /// Result returned by `session.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionListResult {
+    /// Last nonempty ACP model choices per Harness, independent of list filters.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_catalogs: std::collections::BTreeMap<String, Vec<String>>,
     /// Matching Sessions.
     pub sessions: Vec<SessionDto>,
 }

@@ -142,6 +142,28 @@ pub(super) fn emit_selections(record: &mut SessionRecord, notifications: &Notifi
 }
 
 impl SessionManager {
+    pub(super) async fn publish_advertisement(&self, record: &mut SessionRecord) {
+        self.cache_advertisement(record).await;
+        emit_selections(record, &self.notifications);
+    }
+
+    pub(super) async fn cache_advertisement(&self, record: &SessionRecord) {
+        if let Some(model) = &record.dto.model {
+            let ids: Vec<_> = model
+                .available
+                .iter()
+                .map(|option| option.id.as_str())
+                .collect();
+            if let Some(models) = record.harness.map_or_else(
+                || zaino_harness::acp_models(&ids),
+                |harness| harness.model_catalog(&ids),
+            ) && super::wire::encoded_len(&models).is_some_and(|size| size <= 32 * 1024)
+            {
+                self.cache_models(&record.dto.harness, models).await;
+            }
+        }
+    }
+
     /// Switches an advertised choice on a live ACP Session.
     pub(crate) async fn switch_selection(
         &self,

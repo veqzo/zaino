@@ -2,7 +2,6 @@
 
 mod failures;
 mod hooks;
-use hooks::native_hooks;
 mod usage;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -990,10 +989,11 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     hook_section: None,
     parse_guards: crate::import::parse_json_guards,
     visit_guards: visit_native_guards,
-    native_hooks,
+    native_hooks: hooks::native_hooks,
     passthrough_targets: |_| Vec::new(),
     rule_frontmatter: native_rule_frontmatter,
     hook_matcher,
+    model_catalog: crate::harness::acp_models,
     usage_source: |_| crate::UsageSource::Command(usage::READER),
     usage_program: Some(usage::READER.program),
     default_login_mode: crate::LoginMode::Private,

@@ -300,6 +300,7 @@ impl ZainoShell {
         self.workspace_shell.new_session.menu = opening.then_some(menu);
         if opening {
             if menu == Menu::Model {
+                self.workspace_shell.refresh_lists.notify_one();
                 if let Some(focus) = self.workspace_shell.new_session.model_focus.clone() {
                     window.focus(&focus, cx);
                 }

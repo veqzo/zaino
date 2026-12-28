@@ -81,6 +81,35 @@ async fn new_session_role_pills_show_design_icons_and_neutral_fallback(app: &mut
 }
 
 #[gpui::test]
+async fn new_session_picks_only_the_selected_harness_models(app: &mut TestAppContext) {
+    let mut fixture = new_session_fixture(app).await.unwrap();
+    let mut list = fixture
+        .client
+        .session_list(zaino_protocol::SessionListParams::default())
+        .await
+        .unwrap();
+    list.model_catalogs
+        .insert(PRIMARY.as_str().to_owned(), vec!["deep".into()]);
+    list.model_catalogs
+        .insert(ALTERNATE.as_str().to_owned(), vec!["other".into()]);
+    fixture
+        .client
+        .hold_session_list()
+        .send(Ok(list.clone()))
+        .unwrap();
+    fixture.client.hold_session_list().send(Ok(list)).unwrap();
+    fixture.click(model_selector(PRIMARY, "large"));
+    fixture.wait("model-choice-deep");
+    assert_not_drawn(&mut fixture, &["model-choice-other".into()]);
+    fixture.click("model-choice-deep");
+    fixture.wait(model_selector(PRIMARY, "deep"));
+    fixture.click("role-reviewer");
+    fixture.click(model_selector(ALTERNATE, "fast"));
+    fixture.click("model-choice-other");
+    fixture.wait(model_selector(ALTERNATE, "other"));
+}
+
+#[gpui::test]
 async fn new_session_resets_model_on_role_and_lineup_changes(app: &mut TestAppContext) {
     let mut fixture = new_session_fixture(app).await.unwrap();
     fixture.click(model_selector(PRIMARY, "large"));

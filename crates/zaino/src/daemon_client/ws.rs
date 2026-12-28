@@ -64,9 +64,10 @@ use zaino_protocol::{
 };
 
 use zaino_protocol::{
-    LineupActivateParams, LineupListResult, METHOD_LINEUP_ACTIVATE, METHOD_LINEUP_LIST,
-    METHOD_USAGE_GET, METHOD_USAGE_REFRESH, NOTIFY_LINEUP_CHANGED, NOTIFY_LISTS_CHANGED,
-    NOTIFY_USAGE_CHANGED, UsageGetResult, UsageRefreshParams,
+    LineupActivateParams, LineupListResult, LineupUpdateParams, METHOD_LINEUP_ACTIVATE,
+    METHOD_LINEUP_LIST, METHOD_LINEUP_UPDATE, METHOD_USAGE_GET, METHOD_USAGE_REFRESH,
+    NOTIFY_LINEUP_CHANGED, NOTIFY_LISTS_CHANGED, NOTIFY_USAGE_CHANGED, UsageGetResult,
+    UsageRefreshParams,
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
@@ -755,6 +756,10 @@ impl DaemonClient for WsDaemonClient {
 
     fn lineup_activate(&self, params: LineupActivateParams) -> ClientFuture<'_, LineupListResult> {
         Box::pin(async move { self.call(METHOD_LINEUP_ACTIVATE, Some(&params)).await })
+    }
+
+    fn lineup_update(&self, params: LineupUpdateParams) -> ClientFuture<'_, LineupListResult> {
+        Box::pin(async move { self.call(METHOD_LINEUP_UPDATE, Some(&params)).await })
     }
 
     fn workspace_diff(

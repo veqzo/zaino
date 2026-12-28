@@ -121,6 +121,23 @@ fn wait_for(
     }
 }
 
+fn click_selector(
+    runtime: &Arc<tokio::runtime::Runtime>,
+    view: &mut VisualTestContext,
+    selector: &'static str,
+) {
+    let bounds = wait_for(runtime, view, selector);
+    view.simulate_click(bounds.center(), Modifiers::default());
+    view.run_until_parked_with_frame();
+}
+
+fn model_catalogs() -> BTreeMap<String, Vec<String>> {
+    BTreeMap::from([
+        (PRIMARY.as_str().to_owned(), vec!["deep".into()]),
+        (ALTERNATE.as_str().to_owned(), vec!["other".into()]),
+    ])
+}
+
 async fn open_lineups(
     app: &mut TestAppContext,
     fixture: LineupListResult,
@@ -133,15 +150,42 @@ async fn open_lineups(
     open_lineups_with_usage(app, fixture, usage_fixture()).await
 }
 
+async fn open_lineups_with_usage(
+    app: &mut TestAppContext,
+    fixture: LineupListResult,
+    usage: UsageGetResult,
+) -> (
+    Arc<tokio::runtime::Runtime>,
+    Arc<MockDaemonClient>,
+    Entity<ZainoShell>,
+    VisualTestContext,
+) {
+    open_lineups_full(app, fixture, usage, BTreeMap::new()).await
+}
+
+async fn open_lineups_with_catalogs(
+    app: &mut TestAppContext,
+    fixture: LineupListResult,
+    catalogs: BTreeMap<String, Vec<String>>,
+) -> (
+    Arc<tokio::runtime::Runtime>,
+    Arc<MockDaemonClient>,
+    Entity<ZainoShell>,
+    VisualTestContext,
+) {
+    open_lineups_full(app, fixture, usage_fixture(), catalogs).await
+}
+
 #[expect(
     clippy::expect_used,
     reason = "a missing runtime, mock response or UI element fails the test"
 )]
 #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
-async fn open_lineups_with_usage(
+async fn open_lineups_full(
     app: &mut TestAppContext,
     fixture: LineupListResult,
     usage: UsageGetResult,
+    catalogs: BTreeMap<String, Vec<String>>,
 ) -> (
     Arc<tokio::runtime::Runtime>,
     Arc<MockDaemonClient>,
@@ -157,6 +201,7 @@ async fn open_lineups_with_usage(
     let client = Arc::new(MockDaemonClient::new());
     client.set_lineups(fixture, None);
     client.set_usage(usage);
+    client.set_model_catalogs(catalogs);
     let mut init = client.initialize().await.expect("mock initialize");
     init.capabilities.usage = true;
     let (shell, mut view) = app.add_window_view(|_, cx| {
@@ -184,6 +229,69 @@ async fn open_lineups_with_usage(
         runtime.block_on(tokio::task::yield_now());
     }
     (runtime, client, shell, view.clone())
+}
+
+#[gpui::test]
+async fn lineup_role_lists_models_of_its_harness(app: &mut TestAppContext) {
+    let (runtime, _client, _shell, mut view) =
+        open_lineups_with_catalogs(app, orb_fixture(), model_catalogs()).await;
+    let view = &mut view;
+    click_selector(&runtime, view, "lineup-role-model-planner");
+    let _ = wait_for(&runtime, view, "model-choice-deep");
+    assert!(view.drawn_bounds("model-choice-other").is_none());
+    click_selector(&runtime, view, "lineup-role-cancel-planner");
+    assert!(view.drawn_bounds("lineup-editor-planner").is_none());
+    click_selector(&runtime, view, "lineup-role-model-explorer");
+    let _ = wait_for(&runtime, view, "model-choice-other");
+    assert!(view.drawn_bounds("model-choice-deep").is_none());
+}
+
+#[gpui::test]
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+async fn lineup_role_accepts_a_custom_model(app: &mut TestAppContext) {
+    let (runtime, client, _shell, mut view) =
+        open_lineups_with_catalogs(app, orb_fixture(), model_catalogs()).await;
+    let view = &mut view;
+    click_selector(&runtime, view, "lineup-role-model-planner");
+    click_selector(&runtime, view, "lineup-model-input-planner");
+    view.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    });
+    view.simulate_input("custom-7");
+    view.run_until_parked_with_frame();
+    click_selector(&runtime, view, "lineup-role-save-planner");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        view.run_until_parked_with_frame();
+        let lineups = runtime.block_on(client.lineup_list()).expect("lineup list");
+        if lineups
+            .lineups
+            .first()
+            .and_then(|lineup| lineup.roles.get("planner"))
+            .and_then(|assignment| assignment.model.as_deref())
+            == Some("custom-7")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "custom model was not saved");
+        runtime.block_on(tokio::task::yield_now());
+    }
+    assert!(view.drawn_bounds("lineup-editor-planner").is_none());
+}
+
+#[gpui::test]
+async fn lineup_model_list_follows_the_harness(app: &mut TestAppContext) {
+    let (runtime, _client, _shell, mut view) =
+        open_lineups_with_catalogs(app, orb_fixture(), model_catalogs()).await;
+    let view = &mut view;
+    click_selector(&runtime, view, "lineup-role-model-planner");
+    let _ = wait_for(&runtime, view, "model-choice-deep");
+    let alternate: &'static str = format!("lineup-harness-choice-{}", ALTERNATE.as_str()).leak();
+    click_selector(&runtime, view, alternate);
+    let _ = wait_for(&runtime, view, "model-choice-other");
+    assert!(view.drawn_bounds("model-choice-deep").is_none());
 }
 
 #[test]

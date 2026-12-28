@@ -1,6 +1,6 @@
 //! In-memory mock [`DaemonClient`] for headless Client tests.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -25,7 +25,10 @@ use zaino_protocol::{
     WorkspaceOperation,
 };
 
-use zaino_protocol::{LineupActivateParams, LineupListResult, UsageGetResult, UsageRefreshParams};
+use zaino_protocol::{
+    LineupActivateParams, LineupAssignmentDto, LineupListResult, LineupUpdateParams,
+    UsageGetResult, UsageRefreshParams,
+};
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
 
@@ -154,6 +157,7 @@ pub struct MockDaemonClient {
     session_subscribe_calls: Mutex<Vec<SessionSubscribeParams>>,
     progress_refresh_calls: Mutex<Vec<SessionGetParams>>,
     progress_shown_calls: Mutex<Vec<Vec<String>>>,
+    model_catalogs: Mutex<BTreeMap<String, Vec<String>>>,
     lineups: Mutex<LineupListResult>,
     lineup_refusal: Mutex<Option<String>>,
     pub(crate) unknown_ticket: AtomicBool,
@@ -327,6 +331,7 @@ impl MockDaemonClient {
             session_subscribe_calls: Mutex::new(Vec::new()),
             progress_refresh_calls: Mutex::new(Vec::new()),
             progress_shown_calls: Mutex::new(Vec::new()),
+            model_catalogs: Mutex::new(BTreeMap::new()),
             lineups: Mutex::new(LineupListResult::default()),
             lineup_refusal: Mutex::new(None),
             unknown_ticket: AtomicBool::new(false),
@@ -614,6 +619,12 @@ impl MockDaemonClient {
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn clear_session_create_error(&self) {
         *self.session_create_error.lock().expect("mock lock") = None;
+    }
+
+    /// Supplies the Session list model catalogs for a headless test.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_model_catalogs(&self, catalogs: BTreeMap<String, Vec<String>>) {
+        *self.model_catalogs.lock().expect("mock lock") = catalogs;
     }
 
     /// Supplies Store Lineups and optional login refusal for a headless test.
@@ -1697,6 +1708,50 @@ impl DaemonClient for MockDaemonClient {
         })
     }
 
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    fn lineup_update(&self, params: LineupUpdateParams) -> ClientFuture<'_, LineupListResult> {
+        Box::pin(async move {
+            let result = {
+                let mut lineups = self.lineups.lock().expect("mock lock");
+                let Some(lineup) = lineups
+                    .lineups
+                    .iter_mut()
+                    .find(|lineup| lineup.id == params.id)
+                else {
+                    return Err(DaemonClientError::Rpc {
+                        code: DOMAIN_ERROR,
+                        message: format!("unknown Lineup `{}`", params.id),
+                        data: None,
+                    });
+                };
+                let Some(assignment) = lineup.roles.get_mut(&params.role) else {
+                    return Err(DaemonClientError::Rpc {
+                        code: DOMAIN_ERROR,
+                        message: format!("Lineup `{}` has no Role `{}`", params.id, params.role),
+                        data: None,
+                    });
+                };
+                *assignment = LineupAssignmentDto {
+                    harness: params.harness.clone(),
+                    model: params
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|model| !model.is_empty())
+                        .map(str::to_owned),
+                };
+                lineups.clone()
+            };
+            self.emit_notification(DaemonNotification::ConfigChanged(
+                zaino_protocol::ConfigChangedNotification {
+                    paths: vec![format!("lineups/{}.toml", params.id)],
+                    reason: "lineup.update".to_owned(),
+                },
+            ));
+            Ok(result)
+        })
+    }
+
     fn workspace_diff(
         &self,
         _params: zaino_protocol::WorkspaceDiffParams,
@@ -1920,9 +1975,16 @@ impl DaemonClient for MockDaemonClient {
                 })
                 .cloned()
                 .collect();
+            let model_catalogs = self
+                .model_catalogs
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .clone();
             Ok(SessionListResult {
                 sessions,
-                model_catalogs: std::collections::BTreeMap::new(),
+                model_catalogs,
             })
         })
     }

@@ -89,6 +89,7 @@ methods! {
     SessionProgressUnpin => METHOD_SESSION_PROGRESS_UNPIN,
     LineupList => METHOD_LINEUP_LIST,
     LineupActivate => METHOD_LINEUP_ACTIVATE,
+    LineupUpdate => METHOD_LINEUP_UPDATE,
     UsageGet => METHOD_USAGE_GET,
     UsageRefresh => METHOD_USAGE_REFRESH,
     RtkStatus => METHOD_RTK_STATUS,
@@ -991,7 +992,7 @@ mod double_option {
 pub struct ConfigChangedNotification {
     /// Affected relative or native paths.
     pub paths: Vec<String>,
-    /// Reason for the notification (`"filesystem"`, `"adopt"`, `"import_file"`, `"regenerate"`, `"sync"`).
+    /// Reason for the notification (`"filesystem"`, `"adopt"`, `"import_file"`, `"regenerate"`, `"sync"`, `"lineup.update"`).
     pub reason: String,
 }
 

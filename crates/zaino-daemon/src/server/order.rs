@@ -49,6 +49,7 @@ fn rule(method: Method, params: Option<&Value>) -> Rule {
         | Method::ConfigImportFile
         | Method::SettingsUpdate
         | Method::LineupActivate
+        | Method::LineupUpdate
         | Method::PackagesAdd
         | Method::PackagesDiscover
         | Method::PackagesCheckUpdates

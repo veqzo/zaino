@@ -7,6 +7,7 @@ pub(crate) mod daemons;
 pub(super) mod demo;
 mod leave;
 mod lineups;
+mod notices;
 mod offline;
 pub(crate) mod packages;
 mod palette;
@@ -194,6 +195,7 @@ pub struct ZainoShell {
     reconnect_backoff: ReconnectBackoff,
     reconnect_timer: Option<gpui::Task<()>>,
     auto_reconnect: bool,
+    notices: notices::Notices,
     notification_listener: Option<gpui::Task<()>>,
     pub(crate) quitting: bool,
     leave: leave::Leave,
@@ -454,6 +456,10 @@ impl ZainoShell {
         notification: &DaemonNotification,
         cx: &mut Context<Self>,
     ) {
+        if let DaemonNotification::Attention(notice) = notification {
+            self.notify_session(notice, cx);
+            return;
+        }
         let was_connected = self.connection.is_connected();
         if matches!(notification, DaemonNotification::ConnectionClosed { .. }) {
             self.connection.apply_notification(notification);
@@ -1420,6 +1426,13 @@ impl ZainoShell {
                 }));
         }
         // Keep shell shortcuts reachable at startup and after the focused control disappears.
+        self.notices.active = window.is_window_active();
+        if self.notices.activation.is_none() {
+            self.notices.activation =
+                Some(cx.observe_window_activation(window, |shell, window, _| {
+                    shell.notices.active = window.is_window_active();
+                }));
+        }
         if self.focus_lost.is_none() {
             self.focus_lost = Some(cx.on_focus_lost(window, |shell, window, cx| {
                 window.focus(&shell.root_focus, cx);

@@ -517,7 +517,28 @@ impl ZainoShell {
                 .top(unit(34.))
                 .w(unit(240.))
                 .p(unit(5.))
-                .child(field);
+                .flex()
+                .flex_col()
+                .child(field)
+                .children(crate::ui::components::model_choices(
+                    "new-model-options",
+                    self.workspace_shell.model.models_for(harness),
+                    {
+                        let shell = cx.weak_entity();
+                        move |id, window, cx| {
+                            drop(shell.update(cx, |shell, cx| {
+                                let draft = &mut shell.workspace_shell.new_session;
+                                id.clone_into(&mut draft.model);
+                                draft.clear_status();
+                                draft.menu = None;
+                                if let Some(focus) = &draft.model_trigger_focus {
+                                    window.focus(focus, cx);
+                                }
+                                cx.notify();
+                            }));
+                        }
+                    },
+                ));
             crate::ui::layers::Layer::Popover
                 .raise(crate::ui::components::Popover("new-model-entry", popover))
         });

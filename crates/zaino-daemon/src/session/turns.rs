@@ -1,8 +1,6 @@
 use super::acp::{AcpClient, AcpIncoming, AcpReply, SelectionKind, SelectionUpdate};
 use super::permissions::{parse_acp_update, request_permission};
-use super::selections::{
-    apply_advertisement, clear_live_selections, emit_selections, update_selection,
-};
+use super::selections::{apply_advertisement, clear_live_selections, update_selection};
 use super::{
     PermissionRequest, SessionEntry, SessionError, SessionManager, SessionRecord, progress,
     record_and_emit, set_state,
@@ -135,7 +133,7 @@ impl SessionManager {
                 && update["configOptions"].is_array()
                 && apply_advertisement(record, update)
             {
-                emit_selections(record, &self.notifications);
+                self.publish_advertisement(record).await;
             }
             return;
         }
@@ -372,7 +370,7 @@ impl SessionManager {
                         &mut guard,
                         &serde_json::json!({"configOptions": options}),
                     ) {
-                        emit_selections(&mut guard, &self.notifications);
+                        self.publish_advertisement(&mut guard).await;
                     }
                 }
             }

@@ -79,7 +79,12 @@ impl SessionManager {
         }
     }
 
-    fn emit_created(&self, record: &mut SessionRecord) {
+    async fn initialize_choices(&self, record: &mut SessionRecord, advertised: &serde_json::Value) {
+        apply_advertisement(record, advertised);
+        self.cache_advertisement(record).await;
+    }
+
+    fn emit_created(&self, record: &mut SessionRecord, missing_tools: bool) {
         record_and_emit(
             record,
             &self.notifications,
@@ -95,6 +100,12 @@ impl SessionManager {
                 &self.notifications,
                 SessionEventKind::ProgressChanged { progress },
             );
+        }
+        if missing_tools {
+            warn_missing_tools(record, &self.notifications);
+        }
+        if record.dto.model.is_some() || record.dto.mode.is_some() {
+            emit_selections(record, &self.notifications);
         }
     }
 
@@ -200,7 +211,7 @@ impl SessionManager {
             archiving: false,
             store: self.store.clone(),
         };
-        apply_advertisement(&mut record, &advertised);
+        self.initialize_choices(&mut record, &advertised).await;
         let tree = if record.parent_id.is_some() {
             Some(self.tree.lock().await)
         } else {
@@ -225,13 +236,7 @@ impl SessionManager {
         record.relay = agent.relay;
         let in_rx = agent.in_rx;
         signals.publishing.cancel();
-        self.emit_created(&mut record);
-        if missing {
-            warn_missing_tools(&mut record, &self.notifications);
-        }
-        if record.dto.model.is_some() || record.dto.mode.is_some() {
-            emit_selections(&mut record, &self.notifications);
-        }
+        self.emit_created(&mut record, missing);
         let final_dto = record.dto.clone();
 
         let entry = Arc::new(SessionEntry {

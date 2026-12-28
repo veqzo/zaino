@@ -3,6 +3,17 @@ use std::path::Path;
 use zaino_harness::Harness;
 
 #[test]
+fn catalog_keeps_distinct_acp_model_ids_and_rejects_empty_refreshes() {
+    for harness in Harness::ALL {
+        assert_eq!(
+            harness.model_catalog(&["fast", "", "fast", "provider/deep"]),
+            Some(vec!["fast".to_owned(), "provider/deep".to_owned()])
+        );
+        assert_eq!(harness.model_catalog(&[" "]), None);
+    }
+}
+
+#[test]
 fn harness_identifiers_and_serde_round_trip() {
     assert_eq!(
         Harness::ALL,

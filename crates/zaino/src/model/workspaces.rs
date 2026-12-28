@@ -177,6 +177,7 @@ impl TabLayout {
 
 #[derive(Clone, Default, Eq, PartialEq)]
 pub(crate) struct WorkspaceSnapshot {
+    model_catalogs: BTreeMap<String, Vec<String>>,
     workspaces: Vec<OwnedByDaemon<WorkspaceDto>>,
     sessions: BTreeMap<SessionKey, OwnedByDaemon<SessionDto>>,
 }
@@ -190,6 +191,7 @@ impl WorkspaceSnapshot {
             client.workspace_list(),
             client.session_list(SessionListParams::default()),
         )?;
+        let model_catalogs = sessions.model_catalogs;
         let sessions = sessions
             .sessions
             .into_iter()
@@ -212,6 +214,7 @@ impl WorkspaceSnapshot {
             })
             .collect();
         Ok(Self {
+            model_catalogs,
             workspaces: workspaces
                 .workspaces
                 .into_iter()
@@ -392,6 +395,13 @@ impl Workspaces {
             .sessions
             .values()
             .filter(move |session| session.workspace_id == workspace)
+    }
+
+    pub(crate) fn models_for(&self, harness: zaino_protocol::HarnessKind) -> &[String] {
+        self.snapshot
+            .model_catalogs
+            .get(harness.as_str())
+            .map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn session(&self, id: &str) -> Option<&OwnedByDaemon<SessionDto>> {

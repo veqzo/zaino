@@ -129,6 +129,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     passthrough_targets: |paths| vec![paths.mcp_config_path.clone()],
     rule_frontmatter: native_rule_frontmatter,
     hook_matcher: |tool| Some(hook_matcher(tool)),
+    model_catalog: crate::harness::acp_models,
     usage_source: |_| crate::UsageSource::Http(usage::READER),
     usage_program: None,
     default_login_mode: crate::LoginMode::Private,

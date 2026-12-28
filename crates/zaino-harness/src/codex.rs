@@ -223,6 +223,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     passthrough_targets: |_| Vec::new(),
     rule_frontmatter: native_rule_frontmatter,
     hook_matcher,
+    model_catalog: crate::harness::acp_models,
     usage_source: usage::source,
     usage_program: Some(usage::READER.program),
     default_login_mode: crate::LoginMode::Shared,

@@ -11,6 +11,7 @@ pub(crate) mod github;
 mod history;
 pub(crate) mod images;
 mod load;
+mod model_catalog;
 mod orchestration;
 mod permissions;
 pub(crate) mod program;
@@ -321,6 +322,7 @@ enum LoadState {
 
 /// Manages active and persisted Sessions across Workspaces.
 pub(crate) struct SessionManager {
+    model_catalogs: Arc<Mutex<model_catalog::Catalogs>>,
     // Acquire after Workspace lifecycle and before any Session lifecycle.
     pub(crate) tree: Mutex<()>,
     pub(crate) discovery: discovery::Registry,
@@ -363,6 +365,7 @@ impl SessionManager {
         let perm_epoch = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(epoch_bytes);
         Ok(Self {
             endpoint,
+            model_catalogs: Arc::default(),
             sessions: RwLock::new(BTreeMap::new()),
             tree: Mutex::new(()),
             discovery: discovery::Registry::default(),

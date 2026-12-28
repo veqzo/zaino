@@ -198,13 +198,14 @@ impl SessionManager {
         let harnesses = Arc::clone(&self.harnesses);
         let loaded = match tokio::task::spawn_blocking(move || {
             load_persisted_sessions(&store, &paths, &harnesses)
+                .map(|sessions| (sessions, super::model_catalog::load(paths.data_dir())))
         })
         .await
         {
             Ok(result) => result,
             Err(error) => Err(std::io::Error::other(error)),
         };
-        let loaded = match loaded {
+        let (loaded, catalogs) = match loaded {
             Ok(loaded) => loaded,
             Err(error) => {
                 self.load_state
@@ -212,6 +213,7 @@ impl SessionManager {
                 return Err(error);
             }
         };
+        *self.model_catalogs.lock().await = catalogs;
         *self.sessions.write().await = loaded.sessions;
         self.next_session_seq
             .store(loaded.max_seq_num + 1, Ordering::Relaxed);

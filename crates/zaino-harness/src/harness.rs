@@ -43,7 +43,24 @@ pub enum ProgramPurpose {
     Usage,
 }
 
+/// Normalizes choices for ACP servers without native configuration.
+pub fn acp_models(ids: &[&str]) -> Option<Vec<String>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let models: Vec<_> = ids
+        .iter()
+        .copied()
+        .filter(|id| !id.trim().is_empty() && seen.insert(*id))
+        .map(str::to_owned)
+        .collect();
+    (!models.is_empty()).then_some(models)
+}
+
 impl Harness {
+    /// Returns distinct advertised ACP model IDs, or None to keep the last catalog.
+    pub fn model_catalog(self, ids: &[&str]) -> Option<Vec<String>> {
+        (self.adapter().model_catalog)(ids)
+    }
+
     /// Returns the executable name used for settings and PATH lookup.
     pub fn program(self, purpose: ProgramPurpose) -> Option<PathBuf> {
         match purpose {
@@ -400,6 +417,7 @@ pub(crate) struct Adapter {
     pub(crate) rtk_processor: Option<&'static str>,
     pub(crate) hook_matcher: fn(HookTool) -> Option<&'static str>,
     pub(crate) carry_over_hooks: Option<crate::json_merge::CarryOverHooks>,
+    pub(crate) model_catalog: fn(&[&str]) -> Option<Vec<String>>,
     pub(crate) usage_source: fn(&crate::ResolvedLogin<'_>) -> crate::UsageSource,
     pub(crate) usage_program: Option<&'static str>,
     pub(crate) default_login_mode: crate::LoginMode,

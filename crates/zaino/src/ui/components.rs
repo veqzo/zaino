@@ -6,6 +6,46 @@ use gpui::{App, BoxShadow, Pixels, Stateful, StatefulInteractiveElement as _, Wi
 use gpui::{Div, InteractiveElement as _, ParentElement as _, Styled as _, div};
 use std::time::Duration;
 
+pub(crate) fn model_choices(
+    id: &'static str,
+    models: &[String],
+    choose: impl Fn(&str, &mut Window, &mut App) + Clone + 'static,
+) -> Option<impl gpui::IntoElement> {
+    if models.is_empty() {
+        return None;
+    }
+    let rows = models.iter().map(|model| {
+        let choose = choose.clone();
+        let model = model.clone();
+        let selector = format!("model-choice-{model}");
+        div()
+            .id(format!("{id}-{model}"))
+            .debug_selector(move || selector.clone())
+            .keyboard_control()
+            .cursor_pointer()
+            .flex_none()
+            .px(unit(8.))
+            .py(unit(5.))
+            .rounded(unit(7.))
+            .text_size(unit(12.))
+            .text_color(colors::TEXT_2.to_hsla())
+            .truncate()
+            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+            .child(model.clone())
+            .on_click(move |_, window, cx| choose(&model, window, cx))
+    });
+    Some(crate::ui::scrollbar::scrolled(
+        id,
+        div()
+            .id(id)
+            .flex()
+            .flex_col()
+            .max_h(unit(140.))
+            .overflow_y_scroll()
+            .children(rows),
+    ))
+}
+
 /// Paints a registered icon asset with an explicit colour token.
 /// GPUI paints an SVG only when the element has its own colour.
 #[expect(

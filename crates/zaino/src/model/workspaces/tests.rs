@@ -405,6 +405,7 @@ fn test_snapshot(daemon: &DaemonId, sessions: Vec<SessionDto>) -> WorkspaceSnaps
         })
         .collect();
     WorkspaceSnapshot {
+        model_catalogs: BTreeMap::new(),
         workspaces,
         sessions,
     }

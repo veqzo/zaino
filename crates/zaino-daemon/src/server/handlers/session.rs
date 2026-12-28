@@ -63,8 +63,13 @@ pub(super) async fn handle_session_list(
         .list(parsed)
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
-    bound_sessions_for_wire(&mut sessions, SESSION_WIRE_BUDGET);
-    to_json(&SessionListResult { sessions })
+    let model_catalogs = state.sessions.model_catalogs().await;
+    let bytes = serde_json::to_vec(&model_catalogs).map_or(0, |json| json.len());
+    bound_sessions_for_wire(&mut sessions, SESSION_WIRE_BUDGET.saturating_sub(bytes));
+    to_json(&SessionListResult {
+        sessions,
+        model_catalogs,
+    })
 }
 
 pub(super) async fn handle_session_get(

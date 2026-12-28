@@ -4476,6 +4476,10 @@ async fn queued_admission_failure_preserves_unsent_text() -> anyhow::Result<()> 
         assert!(reply["error"].is_null(), "{reply}");
     }
     let repo = harness.tmp.path().join("repo");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Move the fixture Git directory to simulate loss of Workspace identity during a turn"
+    )]
     std::fs::rename(repo.join(".git"), repo.join("moved-git"))?;
     let (failure, _) =
         wait_for_event(&mut observer, |ev| ev["event"]["prompt_id"] == "retry this").await?;

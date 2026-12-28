@@ -3373,3 +3373,22 @@ async fn archive_requires_confirmation_for_git_warnings() -> anyhow::Result<()> 
     assert!(archived["error"].is_null(), "{archived}");
     managed.assert_archived().await
 }
+
+#[tokio::test]
+async fn client_archive_with_corrupt_index_requires_force() -> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    let gitdir = std::fs::read_to_string(managed.checkout.join(".git"))?;
+    let admin = Path::new(gitdir.trim().strip_prefix("gitdir: ").context("gitdir")?);
+    std::fs::write(admin.join("index"), "invalid")?;
+    let tracked = managed.checkout.join("tracked");
+    std::fs::write(&tracked, "draft")?;
+
+    let refused = managed.archive(false).await?;
+    assert!(error_text(&refused).contains("Git"), "{refused}");
+    assert_eq!(std::fs::read_to_string(tracked)?, "draft");
+    assert_eq!(std::fs::read_to_string(admin.join("index"))?, "invalid");
+
+    let archived = managed.archive(true).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}

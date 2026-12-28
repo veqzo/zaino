@@ -101,6 +101,12 @@ impl WorkspaceManager {
         );
         ensure_no_nested_worktree(programs, &common, &path, true)?;
         self.check_archive(programs, id, force)?;
+        if force {
+            // A child archive must still verify the checkout after confirmation.
+            with_isolated_checkout(programs, &path, &common, |repo| {
+                check_checkout(programs, repo, true)
+            })?;
+        }
         let local = git(
             programs,
             &path,
@@ -140,9 +146,11 @@ impl WorkspaceManager {
                     "managed worktree path has changed"
                 );
                 ensure_no_nested_worktree(programs, &common, &path, false)?;
-                with_isolated_checkout(programs, &path, &common, |repo| {
-                    check_checkout(programs, repo, force)
-                })?;
+                if !force {
+                    with_isolated_checkout(programs, &path, &common, |repo| {
+                        check_checkout(programs, repo, false)
+                    })?;
+                }
             }
             // `git worktree remove` stopped part way, for example on an open file.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

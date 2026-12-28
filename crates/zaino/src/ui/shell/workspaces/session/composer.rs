@@ -817,6 +817,6 @@ mod tests {
         draft.clear_if_confirmed("review", None);
         assert_eq!(draft.queued.len(), 1);
         draft.clear_if_confirmed("review\n\nAttached file: notes.txt", None);
-        assert!(draft.queued.is_empty());
+        assert_eq!(draft.queued, Vec::<SessionPromptParams>::new());
     }
 }

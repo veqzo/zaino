@@ -75,7 +75,7 @@ impl ZainoShell {
             &draft.prompt,
             "Describe the job for this session, or reference @files…",
             focus,
-            move |text, _, _, cx| {
+            move |text, _, _, _, cx| {
                 drop(change.update(cx, |shell, cx| {
                     let draft = &mut shell.workspace_shell.new_session;
                     text.clone_into(&mut draft.prompt);

@@ -138,10 +138,10 @@ impl Sessions {
         self.degraded_completion_workspaces.contains(workspace_id)
     }
 
-    pub(in crate::ui::shell) fn subscribed_ids(&self) -> Vec<String> {
+    pub(in crate::ui::shell) fn subscribed_ids(&self, model: &super::Workspaces) -> Vec<String> {
         self.timelines
             .iter()
-            .filter(|(_, timeline)| timeline.subscribed)
+            .filter(|(id, timeline)| timeline.subscribed && model.session(id).is_some())
             .map(|(id, _)| id.clone())
             .collect()
     }

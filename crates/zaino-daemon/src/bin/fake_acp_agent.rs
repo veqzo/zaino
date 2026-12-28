@@ -975,7 +975,7 @@ impl Agent<'_> {
                 send_update(&mut self.stdout, &self.session_id, "about to crash")?;
                 return Ok(Some(ExitCode::from(42)));
             }
-            "slow_reply" => self.slow_reply()?,
+            "slow_reply" => self.slow_reply(prompt_text)?,
             "hold_open" | "orchestration"
                 if (self.scenario == "hold_open" && !(self.ignore_cancel && self.loaded))
                     || matches!(prompt_text, "wait for child" | "fail after child") =>
@@ -1213,7 +1213,19 @@ impl Agent<'_> {
         Ok(None)
     }
 
-    fn slow_reply(&mut self) -> Result<&'static str, Box<dyn std::error::Error>> {
+    fn slow_reply(
+        &mut self,
+        prompt_text: &str,
+    ) -> Result<&'static str, Box<dyn std::error::Error>> {
+        if let Some(path) = prompt_text.strip_prefix("review\n\nAttachment (notes.txt): ") {
+            let bytes = std::fs::read(path)?;
+            send_update(
+                &mut self.stdout,
+                &self.session_id,
+                &format!("read {} bytes", bytes.len()),
+            )?;
+            return Ok("end_turn");
+        }
         Ok({
             let cancelled_early = wait_or_cancel(&self.rx, Duration::from_millis(250));
             if cancelled_early {

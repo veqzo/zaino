@@ -36,6 +36,7 @@ async fn accept_connections(
         };
         let conn_state = ServerState {
             completions: state.completions.connection(),
+            upload: Arc::default(),
             ..state.clone()
         };
         let conn_shutdown = shutdown.child_token();
@@ -139,6 +140,7 @@ pub(super) async fn start_with_github(
     let mut usage_tasks = usage.start_pollers(&run_shutdown);
     let state = ServerState {
         completions: handlers::completion::Completions::default(),
+        upload: Arc::default(),
         orchestration: Arc::default(),
         container_paths,
         workspace_jobs: Arc::clone(&workspace_jobs),

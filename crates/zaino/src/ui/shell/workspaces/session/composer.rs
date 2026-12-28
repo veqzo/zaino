@@ -20,14 +20,18 @@ use crate::ui::{
     text_input::{ChangeOrigin, session_composer_field},
 };
 
+mod attachment;
 mod completion;
 mod dock;
+
+use attachment::Attachment;
 
 #[derive(Default)]
 pub(super) struct Draft {
     pub(super) focus: Option<gpui::FocusHandle>,
     text: String,
     sending: bool,
+    attachment: Attachment,
     queued: Vec<SessionPromptParams>,
     cancelling: bool,
     /// Client-generated ID for the current draft. Kept across retries of the
@@ -63,6 +67,7 @@ impl Draft {
         self.path_undo.clear();
         self.path_redo.clear();
         self.text.clear();
+        self.attachment = Attachment::Empty;
         self.prompt_id = None;
         self.delivery_unknown = false;
         self.sending = false;
@@ -311,6 +316,7 @@ impl ZainoShell {
             }
             button
         };
+        let attach = Self::attachment_button(session, draft, window, cx);
         let choices = (active && enabled).then(|| Self::follow_up_choices(session, window, cx));
         dock.children(draft.queued.iter().map(queued_row))
             .child(context_row)
@@ -322,11 +328,33 @@ impl ZainoShell {
                         .flex()
                         .items_center()
                         .gap(unit(6.0))
+                        .child(attach)
                         .child(self.render_session_selections(session, window, cx))
                         .child(div().flex_1())
                         .child(action),
                 ),
             )
+    }
+
+    fn attachment_button(
+        session: &SessionDto,
+        draft: &Draft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let target = session.id.clone();
+        let (selector, label) = match &draft.attachment {
+            Attachment::Empty => ("session-attach", "+".to_owned()),
+            Attachment::Uploading => ("session-attach", "Uploading…".to_owned()),
+            Attachment::Ready(name, _) => (
+                "session-attached",
+                format!("{} ×", name.chars().take(18).collect::<String>()),
+            ),
+        };
+        shared_button(selector, Button::Quiet, true, window, cx)
+            .debug_selector(move || selector.into())
+            .child(label)
+            .on_click(cx.listener(move |shell, _, _, cx| shell.pick_attachment(&target, cx)))
     }
 
     fn follow_up_choices(session: &SessionDto, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -582,7 +610,12 @@ impl ZainoShell {
         let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
             return;
         };
-        if session.archived || session.read_only || draft.sending || draft.text.trim().is_empty() {
+        if session.archived
+            || session.read_only
+            || draft.sending
+            || matches!(draft.attachment, Attachment::Uploading)
+            || draft.text.trim().is_empty()
+        {
             return;
         }
         let permission = session.state == SessionStateKind::NeedsYou
@@ -613,7 +646,10 @@ impl ZainoShell {
         let params = SessionPromptParams {
             mode,
             session_id: id.clone(),
-            text: sent.clone(),
+            text: match &draft.attachment {
+                Attachment::Ready(name, path) => format!("{sent}\n\nAttachment ({name}): {path}"),
+                Attachment::Empty | Attachment::Uploading => sent.clone(),
+            },
             paths: draft.paths.clone(),
             prompt_id,
         };

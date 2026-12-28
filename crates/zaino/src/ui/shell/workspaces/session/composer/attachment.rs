@@ -1,0 +1,120 @@
+use super::ZainoShell;
+use crate::daemon_client::DaemonClient;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use gpui::{Context, PathPromptOptions};
+use std::{io::Read as _, path::PathBuf, sync::Arc};
+
+impl ZainoShell {
+    pub(super) fn pick_attachment(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
+            return;
+        };
+        if matches!(draft.attachment, Attachment::Uploading) || draft.sending {
+            return;
+        }
+        draft.prompt_id = None;
+        if matches!(draft.attachment, Attachment::Ready(..)) {
+            draft.attachment = Attachment::Empty;
+            cx.notify();
+            return;
+        }
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        let rt = self.tokio_rt.clone();
+        let id = id.to_owned();
+        draft.attachment = Attachment::Uploading;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = match picker.await {
+                Ok(Ok(Some(mut paths))) if !paths.is_empty() => rt
+                    .spawn(upload(client, id.clone(), paths.remove(0)))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(std::convert::identity)
+                    .map(Some),
+                Ok(Err(e)) => Err(e.to_string()),
+                _ => Ok(None),
+            };
+            drop(this.update(cx, |shell, cx| {
+                if let Some(draft) = shell.workspace_shell.sessions.drafts.get_mut(&id) {
+                    draft.attachment = Attachment::Empty;
+                    match result {
+                        Ok(Some((name, path))) => draft.attachment = Attachment::Ready(name, path),
+                        Ok(None) => {}
+                        Err(message) => shell.show_toast(message, true, cx),
+                    }
+                    cx.notify();
+                }
+            }));
+        })
+        .detach();
+    }
+}
+
+async fn upload(
+    client: Arc<dyn DaemonClient>,
+    session_id: String,
+    path: PathBuf,
+) -> Result<(String, String), String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("Invalid file name")?
+        .to_owned();
+    let mime = match path.extension().and_then(|e| e.to_str()) {
+        Some("txt") => "text/plain",
+        Some("md") => "text/markdown",
+        _ => return Err("Select a .txt or .md file.".to_owned()),
+    };
+    let bytes = tokio::task::spawn_blocking(move || {
+        if !path.symlink_metadata()?.is_file() {
+            return Err(std::io::Error::other("Select a regular file"));
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(10 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
+        return Err("Select a nonempty file up to 10 MiB.".to_owned());
+    }
+    let mut offset = 0;
+    for data in bytes.chunks(256 * 1024) {
+        let reply = client
+            .session_upload(zaino_protocol::upload::Chunk {
+                name: name.clone(),
+                session_id: session_id.clone(),
+                mime: mime.to_owned(),
+                offset,
+                total: bytes.len(),
+                data: STANDARD.encode(data),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        offset += data.len();
+        if let Some(path) = reply.path
+            && offset == bytes.len()
+        {
+            return Ok((name, path));
+        }
+    }
+    Err("Upload incomplete".to_owned())
+}
+#[derive(Default)]
+pub(super) enum Attachment {
+    #[default]
+    Empty,
+    Uploading,
+    Ready(String, String),
+}

@@ -235,6 +235,56 @@ fn check_queue(
     Ok(())
 }
 impl SessionManager {
+    async fn steer(
+        &self,
+        session_id: &str,
+        text: String,
+        paths: &[PromptResource],
+        prompt_id: Option<zaino_protocol::PromptId>,
+    ) -> Result<SessionDto, SessionError> {
+        let entry = self.lookup(session_id).await?;
+        let _lifecycle = entry.lifecycle.lock().await;
+        let (acp, agent_id) = {
+            let record = self.loaded(&entry).await?;
+            if !record.dto.supports_steer {
+                return Err(SessionError::SelectionNotAdvertised("steering capability"));
+            }
+            if prompt_id
+                .as_ref()
+                .is_some_and(|id| record.history.seen_prompt_id(id))
+            {
+                return Ok(record.dto.clone());
+            }
+            if !paths.is_empty()
+                || record.dto.archived
+                || !record
+                    .active_turn
+                    .as_ref()
+                    .is_some_and(|turn| !turn.cancel_requested)
+            {
+                return Err(SessionError::Acp(AcpError::InvalidResponse {
+                    method: "_session/steering",
+                    detail: "Steer requires a running turn and plain text".into(),
+                }));
+            }
+            record
+                .acp
+                .clone()
+                .zip(record.agent_session_id.clone())
+                .ok_or_else(|| SessionError::NotRunning {
+                    id: session_id.to_owned(),
+                })?
+        };
+        acp.steer(&agent_id, &text).await?;
+        let mut record = entry.record.lock().await;
+        record_and_emit(
+            &mut record,
+            &self.notifications,
+            SessionEventKind::PromptSubmitted { text, prompt_id },
+        );
+        Ok(record.dto.clone())
+    }
+
     /// Submits a prompt to the Session, resuming via ACP `session/load` if needed.
     pub(crate) async fn prompt(
         self: &Arc<Self>,
@@ -244,6 +294,9 @@ impl SessionManager {
         prompt_id: Option<zaino_protocol::PromptId>,
         mode: zaino_protocol::PromptMode,
     ) -> Result<SessionDto, SessionError> {
+        if mode == zaino_protocol::PromptMode::Steer {
+            return self.steer(session_id, text, &paths, prompt_id).await;
+        }
         if mode != zaino_protocol::PromptMode::Immediate {
             let entry = self.lookup(session_id).await?;
             let mut record = self.loaded(&entry).await?;
@@ -560,6 +613,7 @@ impl SessionManager {
         {
             let mut guard = entry.record.lock().await;
             guard.authorization = launch.authorization.take();
+            guard.dto.supports_steer = acp.supports_steer(guard.harness);
             guard.acp = Some(Arc::clone(&acp));
             guard.relay = agent.relay;
             guard.supports_load_session = true;

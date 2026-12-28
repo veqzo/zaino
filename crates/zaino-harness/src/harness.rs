@@ -187,6 +187,11 @@ impl Harness {
         self.adapter().default_login_mode
     }
 
+    /// Whether this adapter implements the ACP steering extension.
+    pub const fn supports_steer(self) -> bool {
+        self.adapter().steering
+    }
+
     /// Mode id where this Harness asks before each action, when it has one.
     pub const fn asking_mode(self) -> Option<&'static str> {
         self.adapter().asking_mode
@@ -421,6 +426,7 @@ pub(crate) struct Adapter {
     pub(crate) usage_source: fn(&crate::ResolvedLogin<'_>) -> crate::UsageSource,
     pub(crate) usage_program: Option<&'static str>,
     pub(crate) default_login_mode: crate::LoginMode,
+    pub(crate) steering: bool,
     pub(crate) asking_mode: Option<&'static str>,
     pub(crate) secret_env_vars: &'static [&'static str],
     pub(crate) account_reader: Option<crate::AccountReader>,
@@ -433,6 +439,18 @@ pub(crate) struct Adapter {
     pub(crate) acp_launch_spec: fn() -> AcpLaunchSpec,
     pub(crate) session_login_requires_program: bool,
     pub(crate) session_config: Option<SessionConfigSlot>,
+}
+
+#[test]
+fn each_adapter_declares_steering_support() {
+    for (harness, expected) in [
+        (Harness::Claude, true),
+        (Harness::Codex, true),
+        (Harness::Agy, false),
+        (Harness::OpenCode, false),
+    ] {
+        assert_eq!(harness.supports_steer(), expected, "{harness:?}");
+    }
 }
 
 #[test]

@@ -331,6 +331,17 @@ impl ZainoShell {
 
     fn follow_up_choices(session: &SessionDto, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut row = div().flex().justify_end().gap(unit(6.0));
+        if session.supports_steer {
+            let target = session.id.clone();
+            row = row.child(
+                shared_button("session-steer", Button::Quiet, true, window, cx)
+                    .debug_selector(|| "session-steer".into())
+                    .child("Steer")
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        shell.send_with_mode(&target, PromptMode::Steer, cx);
+                    })),
+            );
+        }
         for (selector, label, mode) in [
             ("session-queue", "Queue", PromptMode::Queue),
             ("session-interrupt", "Interrupt", PromptMode::Interrupt),
@@ -617,7 +628,8 @@ impl ZainoShell {
             paths: draft.paths.clone(),
             prompt_id,
         };
-        let pending = (mode != PromptMode::Immediate).then(|| params.clone());
+        let pending =
+            matches!(mode, PromptMode::Queue | PromptMode::Interrupt).then(|| params.clone());
         let request = self
             .tokio_rt
             .spawn(async move { client.session_prompt(params).await });

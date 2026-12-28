@@ -133,6 +133,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     usage_source: |_| crate::UsageSource::Http(usage::READER),
     usage_program: None,
     default_login_mode: crate::LoginMode::Private,
+    steering: true,
     asking_mode: Some("default"),
     secret_env_vars: &[session::LOGIN_VAR],
     account_reader: Some(usage::ACCOUNT_READER),

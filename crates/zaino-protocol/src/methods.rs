@@ -1120,6 +1120,9 @@ pub struct SessionSelection {
 /// Wire representation of a Daemon Session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDto {
+    /// The live adapter accepts ACP steering requests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_steer: bool,
     /// Progress derived from the Session event log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<crate::SessionProgress>,

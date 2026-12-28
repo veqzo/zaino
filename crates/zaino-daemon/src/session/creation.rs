@@ -161,6 +161,7 @@ impl SessionManager {
 
         let now = now_epoch_ms();
         let dto = SessionDto {
+            supports_steer: acp.supports_steer(harness),
             progress: binding.map(|binding| zaino_protocol::SessionProgress {
                 binding: Some(binding),
                 ..zaino_protocol::SessionProgress::default()

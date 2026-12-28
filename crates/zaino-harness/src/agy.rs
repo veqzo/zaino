@@ -997,6 +997,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     usage_source: |_| crate::UsageSource::Command(usage::READER),
     usage_program: Some(usage::READER.program),
     default_login_mode: crate::LoginMode::Private,
+    steering: false,
     asking_mode: Some("default"),
     secret_env_vars: &[],
     account_reader: None,

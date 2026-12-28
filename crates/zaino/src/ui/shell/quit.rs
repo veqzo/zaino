@@ -7,12 +7,12 @@ actions!(zaino, [Quit]);
 
 impl ZainoShell {
     /// Routes application Quit and last-window close through owned Daemon cleanup.
-    /// On macOS it also sets the menu bar and registers the window action handlers.
+    /// Registers window shortcuts on all platforms and installs menus on macOS.
     pub fn register_quit(shell: &Entity<Self>, cx: &mut App) {
         cx.set_quit_mode(QuitMode::Explicit);
         let macos = TitleBarOs::current(cx) == TitleBarOs::Macos;
+        window_actions::register_handlers(cx, macos);
         if macos {
-            window_actions::register_handlers(cx);
             Self::install_menus(cx);
         }
         shell.update(cx, |shell, _| shell.menus_installed = macos);

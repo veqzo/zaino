@@ -1,17 +1,16 @@
-//! The macOS window keys and the Window menu.
-//!
-//! macOS sends these keys to the application, not to the window, so the Client
-//! binds them. Windows and Linux handle their window keys themselves.
+//! Window shortcuts on all platforms and the macOS Window menu.
 
 use gpui::{App, Menu, MenuItem, Window, actions};
 
 actions!(zaino, [Minimize, Zoom, ToggleFullScreen]);
 
-/// Registers the macOS window action handlers.
-pub(super) fn register_handlers(cx: &mut App) {
+/// Registers handlers for configurable window shortcuts.
+pub(super) fn register_handlers(cx: &mut App, macos: bool) {
     cx.on_action(|_: &Minimize, cx| on_active_window(cx, Window::minimize_window));
-    cx.on_action(|_: &Zoom, cx| on_active_window(cx, Window::zoom_window));
     cx.on_action(|_: &ToggleFullScreen, cx| on_active_window(cx, Window::toggle_fullscreen));
+    if macos {
+        cx.on_action(|_: &Zoom, cx| on_active_window(cx, Window::zoom_window));
+    }
 }
 
 /// Returns the Window menu. Set the menu after the key bindings: it takes the keys

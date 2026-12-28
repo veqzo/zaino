@@ -1,4 +1,8 @@
 use base64::Engine as _;
+use zaino_config::estimate_tokens;
+use zaino_protocol::{
+    EffectiveComputeResult, LoadTimingKind, METHOD_EFFECTIVE_COMPUTE, TokenEstimateDto,
+};
 
 use super::*;
 
@@ -76,6 +80,49 @@ async fn initialize_with_images(
     Ok(reply)
 }
 
+async fn assert_display_tokens(
+    ws: &mut WsClient,
+    home: &Path,
+    tools: &[Value],
+) -> anyhow::Result<()> {
+    let mut tokens = 0;
+    for tool in tools {
+        let description = tool["description"]
+            .as_str()
+            .context("display tool description")?;
+        tokens += estimate_tokens(description);
+    }
+
+    std::fs::write(
+        home.join(".zaino/roles/reviewer.toml"),
+        "name = 'Reviewer'\ninstructions = 'Review the change.'\n",
+    )?;
+    for (id, role) in [(4, None), (5, Some("reviewer"))] {
+        let reply = send_rpc(
+            ws,
+            id,
+            METHOD_EFFECTIVE_COMPUTE,
+            Some(json!({"dir": home.join("repo"), "harness": "agy", "role": role})),
+        )
+        .await?;
+        assert!(reply["error"].is_null(), "{}", reply["error"]);
+        let config: EffectiveComputeResult = serde_json::from_value(reply["result"].clone())?;
+        assert_eq!(config.role_id.as_deref(), role);
+        let display = config
+            .rows
+            .iter()
+            .find(|row| row.name == "display")
+            .context("display row")?;
+        assert_eq!(display.timing, LoadTimingKind::AtStart);
+        assert_eq!(
+            display.tokens,
+            TokenEstimateDto::Exact { tokens },
+            "role {role:?}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn default_session_gets_display_server_and_cannot_access_orchestration() -> anyhow::Result<()>
 {
@@ -102,13 +149,13 @@ async fn default_session_gets_display_server_and_cannot_access_orchestration() -
             .bytes()
             .await?,
     )?;
-    let tool_names: Vec<&str> = listed["result"]["tools"]
-        .as_array()
-        .context("tools")?
+    let tools = listed["result"]["tools"].as_array().context("tools")?;
+    let tool_names: Vec<&str> = tools
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
     assert_eq!(tool_names, vec!["attach_image", "render_view"]);
+    assert_display_tokens(&mut ws, home, tools).await?;
 
     let orch_url = display_url.replace("/display", "/mcp");
     let orch_list = post_url(&orch_url, auth, "tools/list", json!({})).await?;

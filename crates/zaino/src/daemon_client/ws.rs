@@ -814,6 +814,16 @@ impl DaemonClient for WsDaemonClient {
         })
     }
 
+    fn session_upload(
+        &self,
+        chunk: zaino_protocol::upload::Chunk,
+    ) -> ClientFuture<'_, zaino_protocol::upload::Receipt> {
+        Box::pin(async move {
+            self.call(zaino_protocol::METHOD_SESSION_UPLOAD, Some(&chunk))
+                .await
+        })
+    }
+
     fn session_prompt(&self, params: SessionPromptParams) -> ClientFuture<'_, SessionPromptResult> {
         Box::pin(async move { self.call(METHOD_SESSION_PROMPT, Some(&params)).await })
     }

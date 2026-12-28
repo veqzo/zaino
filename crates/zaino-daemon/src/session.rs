@@ -23,6 +23,7 @@ pub(crate) mod store;
 mod tests;
 pub(crate) mod ticket_cache;
 mod turns;
+pub(crate) mod upload;
 mod wire;
 
 use crate::notify::Notifier;
@@ -276,6 +277,7 @@ pub(crate) struct PromptResource {
 pub(crate) const MAX_CALLS: usize = 2;
 
 pub(crate) struct SessionEntry {
+    attachments: Mutex<Option<tempfile::TempDir>>,
     calls: Arc<tokio::sync::Semaphore>,
     cancel: tokio_util::sync::CancellationToken,
     record: Mutex<SessionRecord>,
@@ -545,8 +547,15 @@ impl SessionManager {
         }
 
         let paths = self.paths.clone();
-        let removed =
-            tokio::task::spawn_blocking(move || config::archive(&paths, &config_dir)).await;
+        let attachments = entry.attachments.lock().await.take();
+        let removed = tokio::task::spawn_blocking(move || {
+            let config = config::archive(&paths, &config_dir);
+            if let Some(dir) = attachments {
+                dir.close()?;
+            }
+            config
+        })
+        .await;
         // A damaged log must not stop an archive. Only the metadata changes then.
         let mut guard = self.load(&entry).await;
         set_state(

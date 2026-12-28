@@ -369,6 +369,12 @@ pub trait DaemonClient: Send + Sync {
         params: zaino_protocol::CompletePathsParams,
     ) -> ClientFuture<'_, zaino_protocol::CompletePathsResult>;
 
+    /// Sends one attachment chunk.
+    fn session_upload(
+        &self,
+        chunk: zaino_protocol::upload::Chunk,
+    ) -> ClientFuture<'_, zaino_protocol::upload::Receipt>;
+
     /// Submits a prompt to a Session via `session.prompt`.
     fn session_prompt(&self, params: SessionPromptParams) -> ClientFuture<'_, SessionPromptResult>;
 

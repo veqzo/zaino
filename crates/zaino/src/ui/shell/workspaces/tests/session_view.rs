@@ -8098,6 +8098,35 @@ async fn composer_busy_permission_enter(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn composer_upload_queued_file(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.md");
+    std::fs::write(&path, "a".repeat(1_250_000)).unwrap();
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("run");
+    f.view.simulate_keystrokes("enter");
+    f.wait("session-cancel");
+    f.click("session-attach");
+    f.view
+        .platform()
+        .simulate_path_prompt_response(move |_| Some(vec![path]));
+    f.wait("session-attached");
+    f.click("session-composer");
+    f.view.simulate_input("review");
+    f.wait("session-queue");
+    f.click("session-queue");
+    f.wait("queued-prompt");
+    let calls = f.client.session_prompt_calls();
+    assert_eq!(
+        calls[1].text,
+        "review\n\nAttachment (notes.md): /mock/attachment"
+    );
+    assert_eq!(serde_json::to_value(&calls[1]).unwrap()["mode"], "queue");
+}
+
+#[gpui::test]
 async fn composer_follow_up_modes(app: &mut TestAppContext) {
     let mut f = Fixture::new(app).await.unwrap();
     f.open_session();

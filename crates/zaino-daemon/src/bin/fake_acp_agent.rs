@@ -975,6 +975,18 @@ impl Agent<'_> {
                 send_update(&mut self.stdout, &self.session_id, "about to crash")?;
                 return Ok(Some(ExitCode::from(42)));
             }
+            "slow_reply" if prompt_text.starts_with("review\n\nAttachment (notes.txt): ") => {
+                let (_, path) = prompt_text
+                    .split_once("Attachment (notes.txt): ")
+                    .ok_or("missing attachment")?;
+                let bytes = std::fs::read(path)?;
+                send_update(
+                    &mut self.stdout,
+                    &self.session_id,
+                    &format!("read {} bytes", bytes.len()),
+                )?;
+                "end_turn"
+            }
             "slow_reply" => self.slow_reply()?,
             "hold_open" | "orchestration"
                 if (self.scenario == "hold_open" && !(self.ignore_cancel && self.loaded))

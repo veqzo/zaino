@@ -1975,6 +1975,23 @@ impl DaemonClient for MockDaemonClient {
         })
     }
 
+    fn session_upload(
+        &self,
+        chunk: zaino_protocol::upload::Chunk,
+    ) -> ClientFuture<'_, zaino_protocol::upload::Receipt> {
+        Box::pin(async move {
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(chunk.data)
+                .unwrap();
+            assert!(bytes.len() <= 256 * 1024);
+            Ok(zaino_protocol::upload::Receipt {
+                path: (chunk.offset + bytes.len() == chunk.total)
+                    .then(|| "/mock/attachment".to_owned()),
+            })
+        })
+    }
+
     fn session_prompt(&self, params: SessionPromptParams) -> ClientFuture<'_, SessionPromptResult> {
         Box::pin(async move {
             if let Ok(mut calls) = self.session_prompt_calls.lock() {

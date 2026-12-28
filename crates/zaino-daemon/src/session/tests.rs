@@ -428,7 +428,7 @@ fn test_session_record() -> (SessionRecord, Notifier, tempfile::TempDir) {
         applied_policies: Vec::new(),
         history: history::History::default(),
         writes: history::Writes::default(),
-        queue: Default::default(),
+        queue: std::collections::VecDeque::new(),
         active_turn: None,
         pending_permissions: PendingPermissions::default(),
         acp: None,

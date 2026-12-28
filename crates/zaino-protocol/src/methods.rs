@@ -1390,6 +1390,10 @@ pub enum PromptMode {
     Interrupt,
 }
 impl PromptMode {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde passes a reference to skip_serializing_if"
+    )]
     fn immediate(&self) -> bool {
         *self == Self::Immediate
     }

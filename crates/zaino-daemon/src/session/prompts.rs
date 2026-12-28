@@ -207,6 +207,33 @@ impl PromptCompletion {
     }
 }
 
+fn check_queue(
+    guard: &super::SessionRecord,
+    source: &PromptSource,
+    session_id: &str,
+) -> Result<(), SessionError> {
+    if let PromptSource::Client {
+        queued: Some(item), ..
+    } = source
+    {
+        if !guard
+            .queue
+            .front()
+            .is_some_and(|head| Arc::ptr_eq(head, item))
+        {
+            return Err(SessionError::NoActiveTurn {
+                id: session_id.to_owned(),
+            });
+        }
+    } else if !guard.queue.is_empty() {
+        return Err(SessionError::Busy {
+            id: session_id.to_owned(),
+            state: guard.dto.state,
+        });
+    }
+
+    Ok(())
+}
 impl SessionManager {
     /// Submits a prompt to the Session, resuming via ACP `session/load` if needed.
     pub(crate) async fn prompt(
@@ -309,25 +336,7 @@ impl SessionManager {
                 return Ok(guard.dto.clone());
             }
             check_admission(&guard.dto, session_id)?;
-            if let PromptSource::Client {
-                queued: Some(item), ..
-            } = &source
-            {
-                if !guard
-                    .queue
-                    .front()
-                    .is_some_and(|head| Arc::ptr_eq(head, item))
-                {
-                    return Err(SessionError::NoActiveTurn {
-                        id: session_id.to_owned(),
-                    });
-                }
-            } else if !guard.queue.is_empty() {
-                return Err(SessionError::Busy {
-                    id: session_id.to_owned(),
-                    state: guard.dto.state,
-                });
-            }
+            check_queue(&guard, &source, session_id)?;
             if !guard
                 .acp
                 .as_ref()
@@ -405,37 +414,40 @@ impl SessionManager {
 
     pub(super) fn drain_queue(self: &Arc<Self>, entry: Arc<SessionEntry>) {
         let manager = self.clone();
-        tokio::spawn(async move {
-            loop {
-                let (id, item) = {
-                    let record = entry.record.lock().await;
-                    if record.active_turn.is_some() || record.dto.archived {
-                        return;
-                    }
-                    let Some(item) = record.queue.front() else {
-                        return;
-                    };
-                    (record.dto.id.clone(), item.clone())
-                };
-                let source = PromptSource::Client {
-                    paths: item.paths.clone(),
-                    prompt_id: item.prompt_id.clone(),
-                    queued: Some(item.clone()),
-                };
-                if manager.submit(&id, item.text.clone(), source).await.is_ok() {
+        tokio::spawn(async move { manager.run_queue(entry).await });
+    }
+
+    async fn run_queue(self: &Arc<Self>, entry: Arc<SessionEntry>) {
+        let manager = self;
+        loop {
+            let (id, item) = {
+                let record = entry.record.lock().await;
+                if record.active_turn.is_some() || record.dto.archived {
                     return;
                 }
-                let mut record = entry.record.lock().await;
-                if record
-                    .queue
-                    .front()
-                    .is_some_and(|head| Arc::ptr_eq(head, &item))
-                {
-                    record.queue.pop_front();
-                    tracing::warn!("queued prompt admission failed");
-                }
+                let Some(item) = record.queue.front() else {
+                    return;
+                };
+                (record.dto.id.clone(), item.clone())
+            };
+            let source = PromptSource::Client {
+                paths: item.paths.clone(),
+                prompt_id: item.prompt_id.clone(),
+                queued: Some(item.clone()),
+            };
+            if manager.submit(&id, item.text.clone(), source).await.is_ok() {
+                return;
             }
-        });
+            let mut record = entry.record.lock().await;
+            if record
+                .queue
+                .front()
+                .is_some_and(|head| Arc::ptr_eq(head, &item))
+            {
+                record.queue.pop_front();
+                tracing::warn!("queued prompt admission failed");
+            }
+        }
     }
 
     async fn ensure_live_agent(

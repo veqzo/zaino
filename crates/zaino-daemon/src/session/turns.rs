@@ -101,11 +101,12 @@ impl SessionManager {
             let deadline = tokio::time::Instant::now() + CANCEL_GRACE_TIME;
             tokio::spawn(async move {
                 tokio::time::sleep_until(deadline).await;
-                if stop_harness_after_cancel_grace(&entry, turn_id, &notifications).await {
-                    result_ready.notify_one();
-                    if let Some(manager) = manager.upgrade() {
-                        manager.drain_queue(entry);
-                    }
+                if !stop_harness_after_cancel_grace(&entry, turn_id, &notifications).await {
+                    return;
+                }
+                result_ready.notify_one();
+                if let Some(manager) = manager.upgrade() {
+                    manager.drain_queue(entry);
                 }
             });
         }

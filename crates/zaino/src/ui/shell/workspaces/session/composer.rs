@@ -310,46 +310,41 @@ impl ZainoShell {
             }
             button
         };
-        let choices = (active && enabled).then(|| {
-            let mut row = div().flex().justify_end().gap(unit(6.0));
-            for (selector, label, mode) in [
-                ("session-queue", "Queue", PromptMode::Queue),
-                ("session-interrupt", "Interrupt", PromptMode::Interrupt),
-            ] {
-                let target = session.id.clone();
-                row = row.child(
-                    shared_button(selector, Button::Quiet, true, window, cx)
-                        .debug_selector(move || selector.into())
-                        .child(label)
-                        .on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.send_with_mode(&target, mode, cx)
-                        })),
-                );
-            }
-            row
-        });
-        dock.children(draft.queued.iter().map(|item| {
-            div()
-                .debug_selector(|| "queued-prompt".into())
-                .truncate()
-                .text_size(unit(12.0))
-                .text_color(colors::TEXT_MUTED.to_hsla())
-                .child(format!("Queued · {}", item.text))
-        }))
-        .child(context_row)
-        .children(choices)
-        .children(self.completion_menu(session, draft, window, cx))
-        .child(
-            dock::composer_surface(window).child(field).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(unit(6.0))
-                    .child(self.render_session_selections(session, window, cx))
-                    .child(div().flex_1())
-                    .child(action),
-            ),
-        )
+        let choices = (active && enabled).then(|| Self::follow_up_choices(session, window, cx));
+        dock.children(draft.queued.iter().map(queued_row))
+            .child(context_row)
+            .children(choices)
+            .children(self.completion_menu(session, draft, window, cx))
+            .child(
+                dock::composer_surface(window).child(field).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(unit(6.0))
+                        .child(self.render_session_selections(session, window, cx))
+                        .child(div().flex_1())
+                        .child(action),
+                ),
+            )
+    }
+
+    fn follow_up_choices(session: &SessionDto, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let mut row = div().flex().justify_end().gap(unit(6.0));
+        for (selector, label, mode) in [
+            ("session-queue", "Queue", PromptMode::Queue),
+            ("session-interrupt", "Interrupt", PromptMode::Interrupt),
+        ] {
+            let target = session.id.clone();
+            row = row.child(
+                shared_button(selector, Button::Quiet, true, window, cx)
+                    .debug_selector(move || selector.into())
+                    .child(label)
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        shell.send_with_mode(&target, mode, cx);
+                    })),
+            );
+        }
+        row
     }
 
     fn composer_context_row(
@@ -754,4 +749,13 @@ fn turn_active(state: SessionStateKind) -> bool {
         state,
         SessionStateKind::Running | SessionStateKind::WaitingForReply | SessionStateKind::NeedsYou
     )
+}
+
+fn queued_row(item: &SessionPromptParams) -> Div {
+    div()
+        .debug_selector(|| "queued-prompt".into())
+        .truncate()
+        .text_size(unit(12.0))
+        .text_color(colors::TEXT_MUTED.to_hsla())
+        .child(format!("Queued · {}", item.text))
 }

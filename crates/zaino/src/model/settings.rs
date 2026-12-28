@@ -17,56 +17,13 @@ use zaino_protocol::{
 
 use crate::daemon_client::{DaemonClient, DaemonClientError};
 
+mod editor;
+pub(crate) use editor::EditorPreset;
+
 /// Environment override for the Client settings directory (used by tests and portable builds).
 pub(crate) const ENV_CLIENT_CONFIG_DIR: &str = "ZAINO_CLIENT_CONFIG_DIR";
 /// File name for per-device Client settings.
 pub(crate) const CLIENT_SETTINGS_FILE: &str = "client-settings.json";
-
-/// External editor presets from `DESIGN.md` §10.6 and §15.4.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum EditorPreset {
-    /// Visual Studio Code.
-    #[default]
-    VsCode,
-    /// Cursor.
-    Cursor,
-    /// Zed.
-    Zed,
-    /// User-provided command template.
-    Custom,
-}
-
-impl EditorPreset {
-    /// All presets in display order.
-    pub const ALL: [Self; 4] = [Self::VsCode, Self::Cursor, Self::Zed, Self::Custom];
-
-    /// Short label used by the settings segmented control.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::VsCode => "VS Code",
-            Self::Cursor => "Cursor",
-            Self::Zed => "Zed",
-            Self::Custom => "Custom",
-        }
-    }
-
-    /// Built-in local command template, if the preset has one.
-    pub const fn local_template(self) -> Option<&'static str> {
-        match self {
-            #[cfg(windows)]
-            Self::VsCode => Some("code.cmd --goto {path}:{line}"),
-            #[cfg(not(windows))]
-            Self::VsCode => Some("code --goto {path}:{line}"),
-            #[cfg(windows)]
-            Self::Cursor => Some("cursor.cmd --goto {path}:{line}"),
-            #[cfg(not(windows))]
-            Self::Cursor => Some("cursor --goto {path}:{line}"),
-            Self::Zed => Some("zed {path}:{line}"),
-            Self::Custom => None,
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RemoteDaemon {
@@ -118,6 +75,9 @@ pub(crate) struct ClientSettings {
     /// Harnesses whose Usage values show in the Sidebar; `None` means no saved choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) usage_pins: Option<Vec<String>>,
+    /// User overrides for default shortcuts, keyed by action id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) shortcuts: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for ClientSettings {
@@ -130,6 +90,7 @@ impl Default for ClientSettings {
             reduce_motion: false,
             ui_scale: UiScale::Normal,
             usage_pins: None,
+            shortcuts: std::collections::BTreeMap::new(),
         }
     }
 }

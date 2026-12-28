@@ -1,5 +1,6 @@
 //! A shell per Daemon keeps every asynchronous reply in its original view.
 use super::*;
+use crate::model::connection::OtherDaemonWaiting;
 use crate::model::{settings::RemoteDaemon, workspaces::DaemonId};
 use crate::{
     theme::{layout, unit},
@@ -12,6 +13,8 @@ pub(crate) struct Connections {
     rows: Vec<(String, WeakEntity<ZainoShell>)>,
     sources: Vec<Option<Entity<Arc<ConnectionState>>>>,
     selected: usize,
+    observed_models: Vec<gpui::EntityId>,
+    workspace_observations: Vec<Subscription>,
 }
 
 pub(crate) struct OfflineBar {
@@ -58,6 +61,8 @@ impl ZainoShell {
             self.workspace_shell.watch = None;
             self.reset_session_streams();
             self.set_client(None, cx);
+            self.reconnect_timer = None;
+            self.auto_reconnect = true;
             self.start_daemon_connection(super::Launch::Fresh, cx);
             cx.notify();
         }
@@ -154,6 +159,9 @@ impl ZainoShell {
         });
         removed.update(cx, |peer, cx| {
             peer.quitting = true;
+            peer.auto_reconnect = false;
+            peer.reconnect_timer = None;
+            peer.notification_listener = None;
             peer.connecting = None;
             peer.workspace_shell.watch = None;
             peer.reset_session_streams();
@@ -232,10 +240,6 @@ impl ZainoShell {
                     p.daemon.clone(),
                 )
             };
-            peer.update(cx, |peer, cx| {
-                peer.daemon_count = daemon_count;
-                peer.publish_models(cx);
-            });
             rows.push((label, peer.downgrade()));
             pages.push(page);
             sources.push(source);
@@ -258,6 +262,8 @@ impl ZainoShell {
                 rows,
                 sources,
                 selected,
+                observed_models: Vec::new(),
+                workspace_observations: Vec::new(),
             }
         });
         for page in &pages {
@@ -287,7 +293,11 @@ impl ZainoShell {
         let peers = self.remotes.clone();
         cx.defer(move |cx| {
             for peer in peers {
-                peer.update(cx, ZainoShell::sync_palette_models);
+                peer.update(cx, |peer, cx| {
+                    peer.daemon_count = daemon_count;
+                    peer.publish_models(cx);
+                    peer.sync_palette_models(cx);
+                });
             }
         });
         cx.notify();
@@ -317,7 +327,7 @@ impl Connections {
         let source = self.sources[index].as_ref()?;
         match &**source.read(cx) {
             ConnectionState::Connected { .. } => None,
-            ConnectionState::Offline { reason } => Some(reason.clone()),
+            ConnectionState::Offline { reason, .. } => Some(reason.clone()),
             _ => Some("Connecting…".into()),
         }
     }
@@ -362,6 +372,65 @@ impl Connections {
     }
     pub(crate) fn selected(&self) -> usize {
         self.selected
+    }
+
+    /// Redraws the Sidebar of every Daemon when one Daemon's list changes.
+    pub(super) fn sync_workspace_models(
+        &mut self,
+        current: &Entity<ZainoShell>,
+        own: Option<Entity<Arc<crate::model::workspaces::Workspaces>>>,
+        cx: &mut Context<Self>,
+    ) {
+        let models = self.palette_models(current, own, cx);
+        let ids: Vec<_> = models.iter().map(Entity::entity_id).collect();
+        if ids == self.observed_models {
+            return;
+        }
+        self.observed_models = ids;
+        self.workspace_observations = models
+            .iter()
+            .map(|model| cx.observe(model, |_, _, cx| cx.notify()))
+            .collect();
+    }
+
+    /// Waiting Sessions on the Daemons other than `current`.
+    pub(super) fn waiting_on_other_daemons(
+        &self,
+        current: gpui::EntityId,
+        cx: &gpui::App,
+    ) -> OtherDaemonWaiting {
+        use crate::model::connection::WaitingSession;
+        use zaino_protocol::SessionStateKind;
+
+        let mut sessions = Vec::new();
+        for (_, weak) in &self.rows {
+            if weak.entity_id() == current {
+                continue;
+            }
+            let Some(shell) = weak.upgrade() else {
+                continue;
+            };
+            let shell = shell.read(cx);
+            if !shell.connection.is_connected() {
+                continue;
+            }
+            let Some(model) = shell.workspace_shell.model.entity.as_ref() else {
+                continue;
+            };
+            let model = model.read(cx);
+            for workspace in model.workspaces() {
+                for session in model.sessions_in(&workspace.id) {
+                    if session.state == SessionStateKind::NeedsYou {
+                        sessions.push(WaitingSession {
+                            daemon: session.daemon.clone(),
+                            session_id: session.id.clone(),
+                            waiting_since_ms: session.updated_at_ms,
+                        });
+                    }
+                }
+            }
+        }
+        OtherDaemonWaiting::from_sessions(sessions)
     }
 
     pub(super) fn palette_models(
@@ -467,6 +536,25 @@ impl Connections {
     }
 }
 
+impl ZainoShell {
+    pub(crate) fn open_waiting_session(
+        &mut self,
+        daemon: Option<String>,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(connections) = connections_of(self, cx) else {
+            self.change_workspace_tabs(cx, |model| model.open_session(&session_id, false));
+            return;
+        };
+        cx.defer(move |cx| {
+            connections.update(cx, |connections, cx| {
+                drop(connections.open_session(daemon.as_deref(), &session_id, cx));
+            });
+        });
+    }
+}
+
 impl Render for Connections {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = div().flex().flex_col().gap(unit(4.0)).text_size(unit(13.0));
@@ -480,9 +568,10 @@ impl Render for Connections {
             let status = match state {
                 ConnectionState::Connected { .. } => "Connected".to_owned(),
                 ConnectionState::Offline { .. } if selected => "Offline".to_owned(),
-                ConnectionState::Offline { reason } => format!("Offline · {reason}"),
+                ConnectionState::Offline { reason, .. } => format!("Offline · {reason}"),
                 _ => "Connecting…".to_owned(),
             };
+            let retry_pending = state.retry_pending();
             let color = if state.is_connected() {
                 colors::SUCCESS
             } else {
@@ -514,6 +603,17 @@ impl Render for Connections {
                             .on_click(cx.listener(move |this, _, _, cx| this.select(index, cx)))
                             .child(format!("{label} · {status}")),
                     )
+                    .when(retry_pending, |row| {
+                        row.child(
+                            div()
+                                .debug_selector(move || format!("daemon-retry-pending-{index}"))
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .text_size(unit(11.0))
+                                .text_color(colors::TEXT_3.to_hsla())
+                                .child(super::offline::RETRY_PENDING_LABEL),
+                        )
+                    })
                     .when(state.is_offline() && !selected, |row| {
                         row.child(
                             button(
@@ -657,6 +757,7 @@ mod tests {
         peer.update(&mut view, |shell, cx| {
             *shell.connection = ConnectionState::Offline {
                 reason: "Lost connection".into(),
+                retry_pending: false,
             };
             shell.set_client(None, cx);
             cx.notify();

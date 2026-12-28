@@ -142,6 +142,38 @@ pub(super) fn emit_selections(record: &mut SessionRecord, notifications: &Notifi
 }
 
 impl SessionManager {
+    pub(super) async fn apply_and_publish_advertisement(
+        &self,
+        record: &mut SessionRecord,
+        advertised: &serde_json::Value,
+    ) -> bool {
+        apply_advertisement(record, advertised) && self.publish_advertisement(record).await
+    }
+
+    pub(super) async fn publish_advertisement(&self, record: &mut SessionRecord) -> bool {
+        let changed = self.cache_advertisement(record).await;
+        emit_selections(record, &self.notifications);
+        changed
+    }
+
+    pub(super) async fn cache_advertisement(&self, record: &SessionRecord) -> bool {
+        if let Some(model) = &record.dto.model {
+            let ids: Vec<_> = model
+                .available
+                .iter()
+                .map(|option| option.id.as_str())
+                .collect();
+            if let Some(models) = record.harness.map_or_else(
+                || zaino_harness::acp_models(&ids),
+                |harness| harness.model_catalog(&ids),
+            ) && super::wire::encoded_len(&models).is_some_and(|size| size <= 32 * 1024)
+            {
+                return self.cache_models(&record.dto.harness, models).await;
+            }
+        }
+        false
+    }
+
     /// Switches an advertised choice on a live ACP Session.
     pub(crate) async fn switch_selection(
         &self,

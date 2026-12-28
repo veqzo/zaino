@@ -1,6 +1,6 @@
 //! In-memory mock [`DaemonClient`] for headless Client tests.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -25,7 +25,10 @@ use zaino_protocol::{
     WorkspaceOperation,
 };
 
-use zaino_protocol::{LineupActivateParams, LineupListResult, UsageGetResult, UsageRefreshParams};
+use zaino_protocol::{
+    LineupActivateParams, LineupAssignmentDto, LineupListResult, LineupUpdateParams,
+    UsageGetResult, UsageRefreshParams,
+};
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
 
@@ -109,6 +112,7 @@ pub struct MockDaemonClient {
     settings: Mutex<SettingsGetResult>,
     last_settings_update: Mutex<Option<SettingsUpdateParams>>,
     fail_initialize: Mutex<Option<String>>,
+    initialize_calls: AtomicUsize,
     packages: Mutex<PackagesListResult>,
     package_responses: ControlledResponses<PackagesListResult>,
     discover_result: Mutex<Result<PackagesDiscoverResult, String>>,
@@ -147,11 +151,14 @@ pub struct MockDaemonClient {
     session_events: Mutex<Vec<zaino_protocol::SessionEventEnvelope>>,
     session_permission_error: Mutex<Option<String>>,
     session_permission_calls: Mutex<Vec<SessionPermissionParams>>,
+    session_prompt_calls: Mutex<Vec<SessionPromptParams>>,
     session_subscribe_pages: Mutex<VecDeque<SessionSubscribeResult>>,
     session_images: Mutex<MockSessionImages>,
     session_subscribe_calls: Mutex<Vec<SessionSubscribeParams>>,
     progress_refresh_calls: Mutex<Vec<SessionGetParams>>,
+    focus_reports: Mutex<Vec<bool>>,
     progress_shown_calls: Mutex<Vec<Vec<String>>>,
+    model_catalogs: Mutex<BTreeMap<String, Vec<String>>>,
     lineups: Mutex<LineupListResult>,
     lineup_refusal: Mutex<Option<String>>,
     pub(crate) unknown_ticket: AtomicBool,
@@ -172,6 +179,13 @@ impl Default for MockDaemonClient {
 }
 
 impl MockDaemonClient {
+    /// Window activity reported by the Client.
+    pub fn focus_reports(&self) -> Vec<bool> {
+        self.focus_reports
+            .lock()
+            .map_or_else(|_| Vec::new(), |reports| reports.clone())
+    }
+
     /// Creates a healthy mock client with empty Store entries and unconfigured sync.
     #[expect(
         clippy::too_many_lines,
@@ -259,6 +273,7 @@ impl MockDaemonClient {
             }),
             last_settings_update: Mutex::new(None),
             fail_initialize: Mutex::new(None),
+            initialize_calls: AtomicUsize::new(0),
             packages: Mutex::new(PackagesListResult {
                 packages: Vec::new(),
             }),
@@ -318,11 +333,14 @@ impl MockDaemonClient {
             session_events: Mutex::new(Vec::new()),
             session_permission_error: Mutex::new(None),
             session_permission_calls: Mutex::new(Vec::new()),
+            session_prompt_calls: Mutex::new(Vec::new()),
             session_subscribe_pages: Mutex::default(),
             session_images: Mutex::default(),
             session_subscribe_calls: Mutex::new(Vec::new()),
             progress_refresh_calls: Mutex::new(Vec::new()),
+            focus_reports: Mutex::new(Vec::new()),
             progress_shown_calls: Mutex::new(Vec::new()),
+            model_catalogs: Mutex::new(BTreeMap::new()),
             lineups: Mutex::new(LineupListResult::default()),
             lineup_refusal: Mutex::new(None),
             unknown_ticket: AtomicBool::new(false),
@@ -336,6 +354,11 @@ impl MockDaemonClient {
             usage_after_refresh: Mutex::new(UsageGetResult::default()),
             shutdown_calls: AtomicUsize::new(0),
         }
+    }
+
+    /// Number of `initialize` handshake attempts so far.
+    pub fn initialize_calls(&self) -> usize {
+        self.initialize_calls.load(Ordering::SeqCst)
     }
 
     /// Configures `initialize` to fail with `reason` (useful for testing Offline / Retry).
@@ -490,6 +513,13 @@ impl MockDaemonClient {
             .map_or_default(|guard| guard.clone())
     }
 
+    /// Returns all `session.prompt` calls recorded by this mock.
+    pub fn session_prompt_calls(&self) -> Vec<SessionPromptParams> {
+        self.session_prompt_calls
+            .lock()
+            .map_or_default(|guard| guard.clone())
+    }
+
     /// Makes `sync.run` return a JSON-RPC error with `code` and `message`.
     pub fn fail_sync_run(&self, code: i32, message: impl Into<String>) {
         if let Ok(mut guard) = self.sync_run.lock() {
@@ -600,6 +630,12 @@ impl MockDaemonClient {
         *self.session_create_error.lock().expect("mock lock") = None;
     }
 
+    /// Supplies the Session list model catalogs for a headless test.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_model_catalogs(&self, catalogs: BTreeMap<String, Vec<String>>) {
+        *self.model_catalogs.lock().expect("mock lock") = catalogs;
+    }
+
     /// Supplies Store Lineups and optional login refusal for a headless test.
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn set_lineups(&self, result: LineupListResult, refusal: Option<String>) {
@@ -690,6 +726,20 @@ impl MockDaemonClient {
             .find(|session| session.id == id)
         {
             session.progress = progress;
+        }
+    }
+
+    /// Advertises steering for a live test Session.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_steering(&self, id: &str) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .expect("mock lock")
+            .iter_mut()
+            .find(|session| session.id == id)
+        {
+            session.supports_steer = true;
         }
     }
 
@@ -1100,8 +1150,18 @@ impl MockDaemonClient {
 }
 
 impl DaemonClient for MockDaemonClient {
+    fn report_focus(&self, focused: bool) -> ClientFuture<'_, ()> {
+        Box::pin(async move {
+            if let Ok(mut reports) = self.focus_reports.lock() {
+                reports.push(focused);
+            }
+            Ok(())
+        })
+    }
+
     fn initialize(&self) -> ClientFuture<'_, InitializeResult> {
         Box::pin(async move {
+            self.initialize_calls.fetch_add(1, Ordering::SeqCst);
             if let Ok(guard) = self.fail_initialize.lock()
                 && let Some(reason) = guard.as_ref()
             {
@@ -1680,6 +1740,50 @@ impl DaemonClient for MockDaemonClient {
         })
     }
 
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    fn lineup_update(&self, params: LineupUpdateParams) -> ClientFuture<'_, LineupListResult> {
+        Box::pin(async move {
+            let result = {
+                let mut lineups = self.lineups.lock().expect("mock lock");
+                let Some(lineup) = lineups
+                    .lineups
+                    .iter_mut()
+                    .find(|lineup| lineup.id == params.id)
+                else {
+                    return Err(DaemonClientError::Rpc {
+                        code: DOMAIN_ERROR,
+                        message: format!("unknown Lineup `{}`", params.id),
+                        data: None,
+                    });
+                };
+                let Some(assignment) = lineup.roles.get_mut(&params.role) else {
+                    return Err(DaemonClientError::Rpc {
+                        code: DOMAIN_ERROR,
+                        message: format!("Lineup `{}` has no Role `{}`", params.id, params.role),
+                        data: None,
+                    });
+                };
+                *assignment = LineupAssignmentDto {
+                    harness: params.harness.clone(),
+                    model: params
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|model| !model.is_empty())
+                        .map(str::to_owned),
+                };
+                lineups.clone()
+            };
+            self.emit_notification(DaemonNotification::ConfigChanged(
+                zaino_protocol::ConfigChangedNotification {
+                    paths: vec![format!("lineups/{}.toml", params.id)],
+                    reason: "lineup.update".to_owned(),
+                },
+            ));
+            Ok(result)
+        })
+    }
+
     fn workspace_diff(
         &self,
         _params: zaino_protocol::WorkspaceDiffParams,
@@ -1850,6 +1954,9 @@ impl DaemonClient for MockDaemonClient {
                 })?;
             let id = format!("sess-{}", guard.len() + 1);
             let session = SessionDto {
+                branch: None,
+                project: None,
+                supports_steer: false,
                 progress: None,
                 mode: None,
                 id,
@@ -1903,7 +2010,17 @@ impl DaemonClient for MockDaemonClient {
                 })
                 .cloned()
                 .collect();
-            Ok(SessionListResult { sessions })
+            let model_catalogs = self
+                .model_catalogs
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .clone();
+            Ok(SessionListResult {
+                sessions,
+                model_catalogs,
+            })
         })
     }
 
@@ -1955,8 +2072,32 @@ impl DaemonClient for MockDaemonClient {
         })
     }
 
+    fn session_upload(
+        &self,
+        chunk: zaino_protocol::upload::Chunk,
+    ) -> ClientFuture<'_, zaino_protocol::upload::Receipt> {
+        Box::pin(async move {
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(chunk.data)
+                .map_err(|e| DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: e.to_string(),
+                    data: None,
+                })?;
+            assert!(bytes.len() <= 256 * 1024);
+            Ok(zaino_protocol::upload::Receipt {
+                path: (chunk.offset + bytes.len() == chunk.total)
+                    .then(|| "/mock/attachment".to_owned()),
+            })
+        })
+    }
+
     fn session_prompt(&self, params: SessionPromptParams) -> ClientFuture<'_, SessionPromptResult> {
         Box::pin(async move {
+            if let Ok(mut calls) = self.session_prompt_calls.lock() {
+                calls.push(params.clone());
+            }
             if let Some(response) = self.session_prompt_responses.next().await {
                 return response;
             }
@@ -1974,6 +2115,18 @@ impl DaemonClient for MockDaemonClient {
                     message: format!("session `{}` not found", params.session_id),
                     data: None,
                 })?;
+            if params.mode != zaino_protocol::PromptMode::Immediate
+                && matches!(
+                    session.state,
+                    SessionStateKind::Running
+                        | SessionStateKind::WaitingForReply
+                        | SessionStateKind::NeedsYou
+                )
+            {
+                return Ok(SessionPromptResult {
+                    session: session.clone(),
+                });
+            }
             session.state = SessionStateKind::WaitingForReply;
             session.latest_seq += 1;
             let event = zaino_protocol::SessionEventEnvelope {
@@ -1981,7 +2134,7 @@ impl DaemonClient for MockDaemonClient {
                 seq: session.latest_seq,
                 timestamp_ms: 0,
                 event: zaino_protocol::SessionEventKind::PromptSubmitted {
-                    text: params.text,
+                    text: zaino_protocol::upload::timeline_text(&params.text, &params.attachments),
                     prompt_id: params.prompt_id,
                 },
             };

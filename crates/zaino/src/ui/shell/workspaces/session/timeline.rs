@@ -16,6 +16,8 @@ use super::work_lines::{
     summarize_work_group,
 };
 use crate::ui::selection::Part;
+mod content;
+pub(super) use content::Content;
 
 pub(in crate::ui::shell) struct PreparedEvent {
     pub(super) session_id: String,
@@ -188,16 +190,6 @@ pub(super) struct Row {
     pub(super) rise: RefCell<RiseState>,
 }
 
-pub(super) enum Content {
-    User(SharedString),
-    ChildResult(SharedString),
-    AgentBlock(AgentBlockRow),
-    View(super::rich_view::ViewRow),
-    AgentImage(super::agent_images::AgentImageRow),
-    Permission(Permission),
-    WorkGroup(WorkGroupRow),
-}
-
 pub(super) struct AgentBlockRow {
     pub(super) msg_id: u64,
     pub(super) block: std::sync::Arc<crate::model::agent_config::markdown::MarkdownBlock>,
@@ -232,20 +224,6 @@ pub(super) struct AgentParseJob {
     pub(super) generation: std::sync::Arc<()>,
     pub(super) msg_id: u64,
     pub(super) request: crate::model::agent_config::markdown_streaming::MarkdownParseRequest,
-}
-
-impl Content {
-    /// The selectable texts, in the order and form that the row shows.
-    pub(super) fn parts(&self, opened_work: &HashSet<String>) -> Vec<Part> {
-        match self {
-            Self::User(text) | Self::ChildResult(text) => vec![Part::new(text.clone())],
-            Self::AgentBlock(block_row) => super::agent_markdown::block_parts(&block_row.block),
-            Self::View(_) => Vec::new(),
-            Self::AgentImage(image) => vec![Part::new(image.label())],
-            Self::Permission(permission) => permission.parts(),
-            Self::WorkGroup(group) => group.parts(opened_work),
-        }
-    }
 }
 
 pub(super) struct Permission {
@@ -671,6 +649,9 @@ impl Timeline {
                 if starts {
                     return self.note_start(live);
                 }
+            }
+            SessionEventKind::QueuedPromptFailed { text, .. } => {
+                self.push(Content::QueuedFailure(text.into()), live);
             }
             SessionEventKind::PromptSubmitted { text, .. } => {
                 self.push(Content::User(text.into()), live);

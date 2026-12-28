@@ -43,7 +43,24 @@ pub enum ProgramPurpose {
     Usage,
 }
 
+/// Normalizes choices for ACP servers without native configuration.
+pub fn acp_models(ids: &[&str]) -> Option<Vec<String>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let models: Vec<_> = ids
+        .iter()
+        .copied()
+        .filter(|id| !id.trim().is_empty() && seen.insert(*id))
+        .map(str::to_owned)
+        .collect();
+    (!models.is_empty()).then_some(models)
+}
+
 impl Harness {
+    /// Returns distinct advertised ACP model IDs, or None to keep the last catalog.
+    pub fn model_catalog(self, ids: &[&str]) -> Option<Vec<String>> {
+        (self.adapter().model_catalog)(ids)
+    }
+
     /// Returns the executable name used for settings and PATH lookup.
     pub fn program(self, purpose: ProgramPurpose) -> Option<PathBuf> {
         match purpose {
@@ -168,6 +185,11 @@ impl Harness {
     /// Returns the default Machine login mode for sessionless Usage resolution.
     pub const fn default_login_mode(self) -> crate::LoginMode {
         self.adapter().default_login_mode
+    }
+
+    /// Whether this adapter implements the ACP steering extension.
+    pub const fn supports_steer(self) -> bool {
+        self.adapter().steering
     }
 
     /// Mode id where this Harness asks before each action, when it has one.
@@ -400,9 +422,11 @@ pub(crate) struct Adapter {
     pub(crate) rtk_processor: Option<&'static str>,
     pub(crate) hook_matcher: fn(HookTool) -> Option<&'static str>,
     pub(crate) carry_over_hooks: Option<crate::json_merge::CarryOverHooks>,
+    pub(crate) model_catalog: fn(&[&str]) -> Option<Vec<String>>,
     pub(crate) usage_source: fn(&crate::ResolvedLogin<'_>) -> crate::UsageSource,
     pub(crate) usage_program: Option<&'static str>,
     pub(crate) default_login_mode: crate::LoginMode,
+    pub(crate) steering: bool,
     pub(crate) asking_mode: Option<&'static str>,
     pub(crate) secret_env_vars: &'static [&'static str],
     pub(crate) account_reader: Option<crate::AccountReader>,
@@ -415,6 +439,18 @@ pub(crate) struct Adapter {
     pub(crate) acp_launch_spec: fn() -> AcpLaunchSpec,
     pub(crate) session_login_requires_program: bool,
     pub(crate) session_config: Option<SessionConfigSlot>,
+}
+
+#[test]
+fn each_adapter_declares_steering_support() {
+    for (harness, expected) in [
+        (Harness::Claude, true),
+        (Harness::Codex, true),
+        (Harness::Agy, false),
+        (Harness::OpenCode, false),
+    ] {
+        assert_eq!(harness.supports_steer(), expected, "{harness:?}");
+    }
 }
 
 #[test]

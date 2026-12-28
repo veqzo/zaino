@@ -117,18 +117,12 @@ struct TabSet {
 }
 
 impl TabSet {
-    fn remove_missing_sessions(
-        &mut self,
-        sessions: &BTreeMap<SessionKey, OwnedByDaemon<SessionDto>>,
-    ) {
+    fn close_sessions(&mut self, should_close: impl Fn(&str) -> bool) {
         // Drop the active tab last so fallback only considers tabs that will survive.
         let mut closed: Vec<_> = self
             .tabs
             .iter()
-            .filter(|tab| {
-                tab.session_id()
-                    .is_some_and(|id| !sessions.contains_key(&SessionKey::new(id)))
-            })
+            .filter(|tab| tab.session_id().is_some_and(&should_close))
             .cloned()
             .collect();
         closed.sort_by_key(|tab| Some(tab) == self.active.as_ref());
@@ -177,6 +171,7 @@ impl TabLayout {
 
 #[derive(Clone, Default, Eq, PartialEq)]
 pub(crate) struct WorkspaceSnapshot {
+    model_catalogs: BTreeMap<String, Vec<String>>,
     workspaces: Vec<OwnedByDaemon<WorkspaceDto>>,
     sessions: BTreeMap<SessionKey, OwnedByDaemon<SessionDto>>,
 }
@@ -188,17 +183,17 @@ impl WorkspaceSnapshot {
     ) -> Result<Self, DaemonClientError> {
         let (workspaces, sessions) = tokio::try_join!(
             client.workspace_list(),
-            client.session_list(SessionListParams::default()),
+            client.session_list(SessionListParams::all()),
         )?;
+        let model_catalogs = sessions.model_catalogs;
         let sessions = sessions
             .sessions
             .into_iter()
             .filter(|session| {
-                !session.archived
-                    && workspaces
-                        .workspaces
-                        .iter()
-                        .any(|ws| ws.id == session.workspace_id)
+                workspaces
+                    .workspaces
+                    .iter()
+                    .any(|ws| ws.id == session.workspace_id)
             })
             .map(|session| {
                 let key = SessionKey::new(&session.id);
@@ -212,6 +207,7 @@ impl WorkspaceSnapshot {
             })
             .collect();
         Ok(Self {
+            model_catalogs,
             workspaces: workspaces
                 .workspaces
                 .into_iter()
@@ -277,6 +273,14 @@ pub(crate) struct Workspaces {
     replace_on_next_apply: bool,
 }
 
+// Archive is terminal on one Daemon connection and need not advance the event sequence.
+fn supersedes(next: &SessionDto, current: &SessionDto) -> bool {
+    if next.archived != current.archived {
+        return next.archived;
+    }
+    next.latest_seq >= current.latest_seq
+}
+
 impl Workspaces {
     pub(crate) fn with_layout(layout: TabLayout) -> Self {
         let opened = layout
@@ -309,7 +313,7 @@ impl Workspaces {
             for (key, next) in &mut snapshot.sessions {
                 if let Some(current) = self.snapshot.sessions.get(key)
                     && current.daemon == next.daemon
-                    && current.latest_seq > next.latest_seq
+                    && !supersedes(next, current)
                 {
                     *next = current.clone();
                 }
@@ -320,6 +324,16 @@ impl Workspaces {
             return false;
         }
         self.loaded = true;
+        for set in self.layout.sets.values_mut() {
+            set.close_sessions(|id| {
+                let key = SessionKey::new(id);
+                self.snapshot
+                    .sessions
+                    .get(&key)
+                    .is_none_or(|old| !old.archived)
+                    && snapshot.sessions.get(&key).is_some_and(|new| new.archived)
+            });
+        }
         self.snapshot = snapshot.into();
         self.reconcile_layout();
         true
@@ -332,7 +346,7 @@ impl Workspaces {
             if !workspaces.iter().any(|ws| &ws.id == id) {
                 return false;
             }
-            set.remove_missing_sessions(sessions);
+            set.close_sessions(|id| !sessions.contains_key(&SessionKey::new(id)));
             if !set
                 .active
                 .as_ref()
@@ -380,11 +394,21 @@ impl Workspaces {
         self.snapshot
             .sessions
             .values()
-            .filter(|session| matches!(session.state, Running | WaitingForReply | NeedsYou))
+            .filter(|session| {
+                !session.archived && matches!(session.state, Running | WaitingForReply | NeedsYou)
+            })
             .count()
     }
 
     pub(crate) fn sessions_in<'a>(
+        &'a self,
+        workspace: &'a str,
+    ) -> impl Iterator<Item = &'a OwnedByDaemon<SessionDto>> {
+        self.all_sessions_in(workspace)
+            .filter(|session| !session.archived)
+    }
+
+    pub(crate) fn all_sessions_in<'a>(
         &'a self,
         workspace: &'a str,
     ) -> impl Iterator<Item = &'a OwnedByDaemon<SessionDto>> {
@@ -394,7 +418,23 @@ impl Workspaces {
             .filter(move |session| session.workspace_id == workspace)
     }
 
+    pub(crate) fn models_for(&self, harness: zaino_protocol::HarnessKind) -> &[String] {
+        self.snapshot
+            .model_catalogs
+            .get(harness.as_str())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn model_catalogs(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.snapshot.model_catalogs
+    }
+
     pub(crate) fn session(&self, id: &str) -> Option<&OwnedByDaemon<SessionDto>> {
+        self.session_record(id).filter(|session| !session.archived)
+    }
+
+    /// Includes archived Sessions for search and history display.
+    pub(crate) fn session_record(&self, id: &str) -> Option<&OwnedByDaemon<SessionDto>> {
         self.snapshot.sessions.get(&SessionKey::new(id))
     }
 
@@ -403,19 +443,17 @@ impl Workspaces {
         if let Some(current) = std::sync::Arc::make_mut(&mut self.snapshot)
             .sessions
             .get_mut(&key)
-            && current.latest_seq <= session.latest_seq
+            && supersedes(&session, current)
         {
             current.value = session;
         }
     }
 
-    pub(crate) fn remove_archived_session(&mut self, id: &str) {
-        std::sync::Arc::make_mut(&mut self.snapshot)
-            .sessions
-            .remove(&SessionKey::new(id));
+    pub(crate) fn archive_session(&mut self, session: SessionDto) {
         for set in self.layout.sets.values_mut() {
-            set.remove_missing_sessions(&self.snapshot.sessions);
+            set.close_sessions(|id| id == session.id);
         }
+        self.refresh_session(session);
     }
 
     pub(crate) fn current(&self) -> Option<&str> {
@@ -455,7 +493,7 @@ impl Workspaces {
     }
 
     pub(crate) fn open_session(&mut self, id: &str, in_current_set: bool) -> bool {
-        let Some(session) = self.session(id) else {
+        let Some(session) = self.session_record(id) else {
             return false;
         };
         if !in_current_set {
@@ -468,9 +506,12 @@ impl Workspaces {
         let Some(workspace) = self.current() else {
             return false;
         };
-        if tab
-            .session_id()
-            .is_some_and(|id| self.session(id).is_none())
+        // Saved tabs are clickable before the first Session list arrives.
+        let restored = !self.loaded && self.tabs().contains(&tab);
+        if !restored
+            && tab
+                .session_id()
+                .is_some_and(|id| self.session_record(id).is_none())
         {
             return false;
         }

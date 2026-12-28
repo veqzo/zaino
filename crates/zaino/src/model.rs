@@ -5,13 +5,14 @@ pub(crate) mod workspaces;
 pub mod agent_config;
 pub mod connection;
 pub(crate) mod effective;
+pub(crate) mod keymap;
 pub(crate) mod packages;
 pub(crate) mod progress;
 pub mod routing;
 pub(crate) mod settings;
 pub(crate) mod sync;
 
-pub use connection::ConnectionState;
+pub use connection::{ConnectionState, ReconnectBackoff};
 pub(crate) use effective::RoleChoice;
 pub use packages::{
     AddDialogPhase, AddPackageDialog, AddSkillChoice, ConflictState, DiscoverRequest, PackageBusy,

@@ -82,17 +82,20 @@ methods! {
     SessionArchive => METHOD_SESSION_ARCHIVE,
     SessionSubscribe => METHOD_SESSION_SUBSCRIBE,
     SessionImageRead => METHOD_SESSION_IMAGE_READ,
+    SessionUpload => METHOD_SESSION_UPLOAD,
     SessionProgressRefresh => METHOD_SESSION_PROGRESS_REFRESH,
     SessionProgressShown => METHOD_SESSION_PROGRESS_SHOWN,
     SessionProgressPin => METHOD_SESSION_PROGRESS_PIN,
     SessionProgressUnpin => METHOD_SESSION_PROGRESS_UNPIN,
     LineupList => METHOD_LINEUP_LIST,
     LineupActivate => METHOD_LINEUP_ACTIVATE,
+    LineupUpdate => METHOD_LINEUP_UPDATE,
     UsageGet => METHOD_USAGE_GET,
     UsageRefresh => METHOD_USAGE_REFRESH,
     RtkStatus => METHOD_RTK_STATUS,
     RtkInstall => METHOD_RTK_INSTALL,
     RtkWire => METHOD_RTK_WIRE,
+    ClientFocus => METHOD_CLIENT_FOCUS,
     RequestCancel => METHOD_REQUEST_CANCEL,
 }
 
@@ -990,7 +993,7 @@ mod double_option {
 pub struct ConfigChangedNotification {
     /// Affected relative or native paths.
     pub paths: Vec<String>,
-    /// Reason for the notification (`"filesystem"`, `"adopt"`, `"import_file"`, `"regenerate"`, `"sync"`).
+    /// Reason for the notification (`"filesystem"`, `"adopt"`, `"import_file"`, `"regenerate"`, `"sync"`, `"lineup.update"`).
     pub reason: String,
 }
 
@@ -1053,6 +1056,42 @@ pub struct WorkspaceAddResult {
 pub struct WorkspaceListResult {
     /// Registered Workspaces in insertion/sorted order.
     pub workspaces: Vec<WorkspaceDto>,
+}
+
+/// Method name for reporting whether this Client window is active.
+pub const METHOD_CLIENT_FOCUS: &str = "client.focus";
+
+/// Parameters for `client.focus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientFocusParams {
+    /// Whether this Client window is currently active.
+    pub focused: bool,
+}
+
+/// Live attention notice, separate from replayable history.
+pub const NOTIFY_SESSION_ATTENTION: &str = "session.attention";
+
+/// Session transition that needs user attention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionKind {
+    /// A permission decision is pending.
+    NeedsYou,
+    /// The turn finished.
+    Completed,
+    /// The Session failed.
+    Error,
+}
+
+/// Identity and cause of a live Session notice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAttention {
+    /// Session on the sending Daemon.
+    pub session_id: String,
+    /// Sequence of the associated state change.
+    pub seq: u64,
+    /// Reason to notify.
+    pub kind: AttentionKind,
 }
 
 /// Daemon-reported Session state.
@@ -1118,7 +1157,20 @@ pub struct SessionSelection {
 
 /// Wire representation of a Daemon Session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "The wire format carries independent Session flags"
+)]
 pub struct SessionDto {
+    /// Git branch when the Session started, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Main repository folder shared by linked worktrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// The live adapter accepts ACP steering requests.
+    #[serde(default)]
+    pub supports_steer: bool,
     /// Progress derived from the Session event log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<crate::SessionProgress>,
@@ -1211,6 +1263,14 @@ pub enum SessionEventKind {
         /// Prompt text.
         text: String,
         /// Optional Client-generated ID that produced this prompt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<PromptId>,
+    },
+    /// A queued prompt could not start a turn.
+    QueuedPromptFailed {
+        /// Original text for retry.
+        text: String,
+        /// Identifies the pending composer row.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt_id: Option<PromptId>,
     },
@@ -1315,23 +1375,8 @@ pub struct SessionCreateResult {
     pub session: SessionDto,
 }
 
-/// Parameters for `session.list`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionListParams {
-    /// Optional Workspace filter.
-    #[serde(default)]
-    pub workspace_id: Option<String>,
-    /// Whether to include archived Sessions.
-    #[serde(default)]
-    pub include_archived: bool,
-}
-
-/// Result returned by `session.list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionListResult {
-    /// Matching Sessions.
-    pub sessions: Vec<SessionDto>,
-}
+mod session_list;
+pub use session_list::{SessionListParams, SessionListResult};
 
 /// Parameters for `session.get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1347,57 +1392,8 @@ pub struct SessionGetResult {
     pub session: SessionDto,
 }
 
-/// Client-generated identifier that makes `session.prompt` idempotent for one Session.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct PromptId(String);
-
-impl PromptId {
-    /// Creates a [`PromptId`] when `raw` is non-empty.
-    #[must_use]
-    pub fn new(raw: impl Into<String>) -> Option<Self> {
-        let raw = raw.into();
-        if raw.trim().is_empty() {
-            None
-        } else {
-            Some(Self(raw))
-        }
-    }
-
-    /// Returns the identifier string.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for PromptId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// Parameters for `session.prompt`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionPromptParams {
-    /// Target Session identifier.
-    pub session_id: String,
-    /// Prompt text to send to the agent.
-    pub text: String,
-    /// Selected Workspace references. Plain prompts omit this field.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub paths: Vec<crate::PromptPath>,
-    /// Optional Client-generated ID so a repeat submits only once.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_id: Option<PromptId>,
-}
-
-/// Result returned by `session.prompt`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionPromptResult {
-    /// Updated Session metadata.
-    pub session: SessionDto,
-}
+mod prompt;
+pub use prompt::{PromptId, PromptMode, SessionPromptParams, SessionPromptResult};
 
 /// Parameters for `session.cancel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1534,7 +1530,10 @@ mod tests {
             serde_json::from_str(r#"{"session_id":"sess-1","text":"hi"}"#).expect("old params");
         assert_eq!(old_params.prompt_id, None);
         let encoded = serde_json::to_value(&old_params).expect("serialize");
-        assert!(encoded.get("prompt_id").is_none());
+        assert_eq!(
+            encoded,
+            serde_json::json!({"session_id":"sess-1","text":"hi"})
+        );
 
         let old_event: SessionEventKind =
             serde_json::from_str(r#"{"kind":"prompt_submitted","text":"hi"}"#).expect("old event");

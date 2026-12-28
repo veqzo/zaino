@@ -274,8 +274,13 @@ async fn unknown_persisted_harness_keeps_its_name_without_an_adapter() {
         ..Default::default()
     })
     .expect("paths");
-    let loaded = load_persisted_sessions(&record.store, &paths, &HarnessRegistry::with_builtins())
-        .expect("load");
+    let loaded = load_persisted_sessions(
+        &record.store,
+        &paths,
+        &HarnessRegistry::with_builtins(),
+        &super::WorkspaceManager::default(),
+    )
+    .expect("load");
     let restored = loaded.sessions["sess-1"].record.lock().await;
     assert_eq!(restored.dto.harness, "unknown-agent");
     assert_eq!(restored.dto.state, SessionStateKind::Idle);
@@ -346,8 +351,8 @@ fn mode_labels_name_the_asking_mode_ask_first_for_each_harness() {
     }
 }
 
-#[tokio::test]
-async fn display_refuses_archiving_and_archived_sessions() -> anyhow::Result<()> {
+async fn persisted_fixture()
+-> anyhow::Result<(super::SessionManager, tempfile::TempDir, SessionRecord)> {
     use std::sync::Arc;
     let (mut record, notifications, tmp) = test_session_record();
     let paths = DaemonPaths::resolve(&crate::PathOverrides {
@@ -368,6 +373,44 @@ async fn display_refuses_archiving_and_archived_sessions() -> anyhow::Result<()>
         Arc::new(crate::usage::UsageManager::new(paths, notifications)),
     )?;
     manager.load_persisted().await?;
+    Ok((manager, tmp, record))
+}
+
+#[test]
+fn advertisement_publication_does_not_wait_for_disk() -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let (manager, _tmp, _) = persisted_fixture().await?;
+            let entry = manager.lookup("sess-1").await?;
+            let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+            let worker = tokio::task::spawn_blocking(move || blocked.blocking_recv());
+            let mut changed = false;
+            for id in ["first", "latest"] {
+                let mut guard = entry.record.lock().await;
+                guard.dto.model = Some(test_selection(id, 1, 0));
+                changed |= tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    manager.publish_advertisement(&mut guard),
+                )
+                .await?;
+            }
+            drop(release);
+            assert!(worker.await?.is_err());
+            manager.save_catalogs_if_changed(changed).await;
+            assert_eq!(
+                super::model_catalog::load(manager.paths.data_dir())["fake"],
+                ["latest"]
+            );
+            Ok(())
+        })
+}
+
+#[tokio::test]
+async fn display_refuses_archiving_and_archived_sessions() -> anyhow::Result<()> {
+    let (manager, tmp, record) = persisted_fixture().await?;
     let entry = manager.lookup("sess-1").await?;
     let path = tmp.path().join("source.gif");
     std::fs::write(&path, b"GIF89a\x01\x00\x01\x00")?;
@@ -394,6 +437,9 @@ fn test_session_record() -> (SessionRecord, Notifier, tempfile::TempDir) {
     let dir = tmp.path().to_path_buf();
     let store = SessionDiskStore::new(&dir);
     let dto = SessionDto {
+        branch: None,
+        project: None,
+        supports_steer: false,
         progress: None,
         id: "sess-1".into(),
         workspace_id: "ws-1".into(),
@@ -428,6 +474,7 @@ fn test_session_record() -> (SessionRecord, Notifier, tempfile::TempDir) {
         applied_policies: Vec::new(),
         history: history::History::default(),
         writes: history::Writes::default(),
+        queue: std::collections::VecDeque::new(),
         active_turn: None,
         pending_permissions: PendingPermissions::default(),
         acp: None,
@@ -506,6 +553,9 @@ fn request_permission_cancels_oversized_and_all_oversized_options() {
 
 fn test_session_dto(id: &str) -> SessionDto {
     SessionDto {
+        branch: None,
+        project: None,
+        supports_steer: false,
         progress: None,
         id: id.into(),
         workspace_id: "ws-1".into(),

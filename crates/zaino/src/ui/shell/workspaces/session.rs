@@ -138,10 +138,10 @@ impl Sessions {
         self.degraded_completion_workspaces.contains(workspace_id)
     }
 
-    pub(in crate::ui::shell) fn subscribed_ids(&self) -> Vec<String> {
+    pub(in crate::ui::shell) fn subscribed_ids(&self, model: &super::Workspaces) -> Vec<String> {
         self.timelines
             .iter()
-            .filter(|(_, timeline)| timeline.subscribed)
+            .filter(|(id, timeline)| timeline.subscribed && model.session(id).is_some())
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -204,12 +204,12 @@ impl ZainoShell {
                 let sessions = &mut shell.workspace_shell.sessions;
                 sessions.archiving.remove(&id);
                 match result {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(result)) => {
                         sessions.timelines.remove(&id);
                         sessions.images.retain_sessions(|key| key != id);
                         sessions.drafts.remove(&id);
                         sessions.retain_pending_permission_errors();
-                        shell.workspace_shell.model.remove_archived_session(&id);
+                        shell.workspace_shell.model.archive_session(result.session);
                         shell.save_workspace_tabs();
                         shell.watch_selected_session(cx);
                         shell.report_shown_sessions();
@@ -248,7 +248,12 @@ impl ZainoShell {
             self.workspace_shell.sessions.deferred.push(event);
             return;
         }
-        let visible = self.visible_session_id() == Some(&event.session_id);
+        let visible = self.visible_session_id() == Some(&event.session_id)
+            && self
+                .workspace_shell
+                .model
+                .session(&event.session_id)
+                .is_some();
         let sessions = &mut self.workspace_shell.sessions;
         if visible
             // The root draws the Thinking overlay before a batched chunk reaches the
@@ -361,6 +366,14 @@ impl ZainoShell {
     }
 
     fn session_event(&mut self, envelope: PreparedEvent, cx: &mut Context<Self>) {
+        if self
+            .workspace_shell
+            .model
+            .session_record(&envelope.session_id)
+            .is_some_and(|session| session.archived)
+        {
+            return;
+        }
         let id = envelope.session_id.clone();
         if let Some(SessionEventKind::AgentImageAttached {
             image_id,
@@ -382,7 +395,10 @@ impl ZainoShell {
             };
             agent_images::request_image_load(self, id.clone(), &row, cx);
         }
-        if let Some(SessionEventKind::PromptSubmitted { text, prompt_id }) = envelope.wire()
+        if let Some(
+            SessionEventKind::PromptSubmitted { text, prompt_id }
+            | SessionEventKind::QueuedPromptFailed { text, prompt_id },
+        ) = envelope.wire()
             && let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(&id)
         {
             draft.clear_if_confirmed(text, prompt_id.as_ref());
@@ -559,7 +575,7 @@ impl ZainoShell {
         let sessions = &mut self.workspace_shell.sessions;
         sessions
             .images
-            .retain_sessions(|id| model.session(id).is_some_and(|session| !session.archived));
+            .retain_sessions(|id| model.session(id).is_some() || model.has_session_tab(id));
         sessions.timelines.retain(|id, timeline| {
             if model.has_session_tab(id) {
                 timeline.reopen();
@@ -658,7 +674,7 @@ impl ZainoShell {
         let latest_seq = self
             .workspace_shell
             .model
-            .session(id)
+            .session_record(id)
             .map_or(0, |session| session.latest_seq);
         let timeline = self
             .workspace_shell
@@ -675,7 +691,7 @@ impl ZainoShell {
         let previous_progress = self
             .workspace_shell
             .model
-            .session(id)
+            .session_record(id)
             .and_then(|session| session.progress.clone());
         let generation = Arc::new(());
         timeline.replay = Some(generation.clone());
@@ -751,7 +767,7 @@ impl ZainoShell {
                 let mut newly_subscribed = false;
                 match result {
                     Ok((session, config)) => {
-                        if !waits_for_permission(session.state) {
+                        if session.archived || !waits_for_permission(session.state) {
                             timeline.expire_permissions_through(session.latest_seq);
                         }
                         if timeline.config != config {
@@ -769,7 +785,7 @@ impl ZainoShell {
                         timeline.subscribed = true;
                         let model = &mut shell.workspace_shell.model;
                         // Ticket progress can change while the same event sequence replays.
-                        if model.session(&id).is_some_and(|current| {
+                        if model.session_record(&id).is_some_and(|current| {
                             current.latest_seq < session.latest_seq
                                 || current.progress == previous_progress
                         }) {
@@ -1036,6 +1052,17 @@ impl ZainoShell {
                     .is_some_and(|timeline| timeline.expanded_user.contains(&seq));
                 Self::render_user_message(id, row.id, seq, text, expanded, shell, &render)
             }
+            Content::QueuedFailure(text) => div().child(
+                marked("queued-failure", seq)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_color(colors::TEXT_MUTED.to_hsla())
+                            .child("Queued message could not be sent"),
+                    )
+                    .child(render.text(0, Part::new(text.clone()))),
+            ),
             Content::ChildResult(text) => div().child(
                 marked("child-result", seq)
                     .line_height(gpui::relative(1.6))
@@ -1073,7 +1100,7 @@ impl ZainoShell {
                         };
                         window.on_next_frame(move |_, cx| {
                             drop(shell.update(cx, |shell, cx| {
-                                if shell.workspace_shell.model.session(&id).is_some() {
+                                if shell.workspace_shell.model.session_record(&id).is_some() {
                                     agent_images::request_image_load(shell, id, &image, cx);
                                 }
                             }));

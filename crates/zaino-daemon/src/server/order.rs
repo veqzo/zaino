@@ -49,6 +49,7 @@ fn rule(method: Method, params: Option<&Value>) -> Rule {
         | Method::ConfigImportFile
         | Method::SettingsUpdate
         | Method::LineupActivate
+        | Method::LineupUpdate
         | Method::PackagesAdd
         | Method::PackagesDiscover
         | Method::PackagesCheckUpdates
@@ -83,6 +84,7 @@ fn rule(method: Method, params: Option<&Value>) -> Rule {
         Method::RtkStatus => follows(vec![Lane::Rtk, Lane::Store]),
         Method::SessionPrompt
         | Method::SessionCancel
+        | Method::SessionUpload
         | Method::SessionSetModel
         | Method::SessionSetMode
         | Method::SessionPermission
@@ -104,6 +106,7 @@ fn rule(method: Method, params: Option<&Value>) -> Rule {
         },
         // `workspace.cancel_operation` must pass the operations it stops.
         Method::Initialize
+        | Method::ClientFocus
         | Method::DaemonStatus
         | Method::SessionList
         | Method::UsageGet

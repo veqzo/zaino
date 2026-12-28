@@ -52,6 +52,7 @@ use workspace::{handle_workspace_add, handle_workspace_list};
 
 #[derive(Clone)]
 pub(crate) struct ServerState {
+    pub(super) uploads: Arc<Mutex<Vec<crate::session::upload::Transfer>>>,
     pub(super) completions: completion::Completions,
     pub(super) orchestration: Arc<super::orchestration::Tools>,
     pub(crate) container_paths: Option<Arc<std::collections::BTreeMap<String, String>>>,
@@ -157,6 +158,7 @@ pub(crate) async fn dispatch_request(
         Method::WorkspaceList => handle_workspace_list(state, req.params).await,
         Method::LineupList => lineup::list(state, req.params).await,
         Method::LineupActivate => lineup::activate(state, req.params).await,
+        Method::LineupUpdate => lineup::update(state, req.params).await,
         Method::UsageGet => match reject_unexpected_params(req.params) {
             Ok(()) => to_json(&state.usage.get().await),
             Err(error) => Err(error),
@@ -184,6 +186,11 @@ pub(crate) async fn dispatch_request(
             handle_session_subscribe(state, visibility, req.params, client.as_ref()).await
         }
         Method::SessionImageRead => handle_session_image_read(state, req.params).await,
+        Method::ClientFocus => {
+            parse_required_params::<zaino_protocol::ClientFocusParams>(req.params)
+                .map(|params| Value::Bool(params.focused))
+        }
+        Method::SessionUpload => state.sessions.upload(&state.uploads, req.params).await,
         Method::RequestCancel => Err(JsonRpcError::method_not_found(&req.method)),
     };
 

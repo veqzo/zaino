@@ -1,8 +1,6 @@
 use super::acp::{AcpClient, AcpIncoming, AcpReply, SelectionKind, SelectionUpdate};
 use super::permissions::{parse_acp_update, request_permission};
-use super::selections::{
-    apply_advertisement, clear_live_selections, emit_selections, update_selection,
-};
+use super::selections::{clear_live_selections, update_selection};
 use super::{
     PermissionRequest, SessionEntry, SessionError, SessionManager, SessionRecord, progress,
     record_and_emit, set_state,
@@ -33,15 +31,29 @@ impl SessionManager {
     /// The first cancel of a turn starts the [`CANCEL_GRACE_TIME`] timer. If the
     /// turn still runs when it expires, the Harness is stopped and the turn ends
     /// as cancelled.
-    pub(crate) async fn cancel(&self, session_id: &str) -> Result<SessionDto, SessionError> {
+    pub(crate) async fn cancel(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
+        let mut guard = entry.record.lock().await;
+        guard.queue.clear();
+        self.cancel_active(&entry, &mut guard, session_id)
+    }
+
+    pub(super) fn cancel_active(
+        self: &Arc<Self>,
+        entry: &Arc<SessionEntry>,
+        guard: &mut SessionRecord,
+        session_id: &str,
+    ) -> Result<SessionDto, SessionError> {
         let (dto, cancel_result, grace_turn) = {
-            let mut guard = entry.record.lock().await;
             if guard.dto.archived {
                 return Err(SessionError::Archived {
                     id: session_id.to_owned(),
                 });
             }
+
             if !matches!(
                 guard.dto.state,
                 SessionStateKind::Running
@@ -80,14 +92,19 @@ impl SessionManager {
 
         cancel_result?;
         if let Some(turn_id) = grace_turn {
-            let entry = Arc::clone(&entry);
+            let entry = Arc::clone(entry);
+            let manager = Arc::downgrade(self);
             let notifications = self.notifications.clone();
             let result_ready = Arc::clone(&self.result_ready);
             let deadline = tokio::time::Instant::now() + CANCEL_GRACE_TIME;
             tokio::spawn(async move {
                 tokio::time::sleep_until(deadline).await;
-                if stop_harness_after_cancel_grace(&entry, turn_id, &notifications).await {
-                    result_ready.notify_one();
+                if !stop_harness_after_cancel_grace(&entry, turn_id, &notifications).await {
+                    return;
+                }
+                result_ready.notify_one();
+                if let Some(manager) = manager.upgrade() {
+                    manager.drain_queue(entry);
                 }
             });
         }
@@ -99,9 +116,9 @@ impl SessionManager {
         record: &mut SessionRecord,
         notice: &mut Option<zaino_harness::TurnFailure>,
         params: &Value,
-    ) {
+    ) -> bool {
         if record.dto.archived {
-            return;
+            return false;
         }
         let update = &params["update"];
         if params["sessionId"].as_str() == record.agent_session_id.as_deref()
@@ -109,23 +126,22 @@ impl SessionManager {
             && let Some(signal) = harness.limit_signal(0, update)
         {
             self.usage.observe_limit(harness, signal).await;
-            return;
+            return false;
         }
         if update["sessionUpdate"] == "config_option_update" {
             if params["sessionId"].as_str() == record.agent_session_id.as_deref()
                 && update["configOptions"].is_array()
-                && apply_advertisement(record, update)
             {
-                emit_selections(record, &self.notifications);
+                return self.apply_and_publish_advertisement(record, update).await;
             }
-            return;
+            return false;
         }
         if let Some((kind, id)) = SelectionKind::from_update(params) {
             if params.get("sessionId").and_then(Value::as_str) == record.agent_session_id.as_deref()
             {
                 update_selection(record, &self.notifications, kind, id);
             }
-            return;
+            return false;
         }
         if record.dto.state == SessionStateKind::WaitingForReply {
             set_state(
@@ -162,6 +178,7 @@ impl SessionManager {
                 SessionEventKind::ProgressChanged { progress },
             );
         }
+        false
     }
 
     async fn observe_writes(&self, record: &mut SessionRecord, update: &Value) -> bool {
@@ -303,8 +320,9 @@ impl SessionManager {
         }
         // Updates that are already here go into one append.
         guard.writes.holding = true;
+        let mut catalog_changed = false;
         for count in 1.. {
-            self.apply_update(&mut guard, notice, &params).await;
+            catalog_changed |= self.apply_update(&mut guard, notice, &params).await;
             if count == MAX_BATCH {
                 break;
             }
@@ -319,6 +337,8 @@ impl SessionManager {
         }
         guard.writes.holding = false;
         guard.commit(&self.notifications);
+        drop(guard);
+        self.save_catalogs_if_changed(catalog_changed).await;
         next
     }
 
@@ -336,6 +356,7 @@ impl SessionManager {
         {
             return;
         }
+        let mut catalog_changed = false;
         if !guard.dto.archived {
             match change.update {
                 SelectionUpdate::Current {
@@ -349,16 +370,18 @@ impl SessionManager {
                     }
                 }
                 SelectionUpdate::ConfigOptions(options) => {
-                    if apply_advertisement(
-                        &mut guard,
-                        &serde_json::json!({"configOptions": options}),
-                    ) {
-                        emit_selections(&mut guard, &self.notifications);
-                    }
+                    catalog_changed = self
+                        .apply_and_publish_advertisement(
+                            &mut guard,
+                            &serde_json::json!({"configOptions": options}),
+                        )
+                        .await;
                 }
             }
             drop(change.applied.send(guard.dto.clone()));
         }
+        drop(guard);
+        self.save_catalogs_if_changed(catalog_changed).await;
     }
 
     async fn handle_exit(&self, entry: &SessionEntry, acp: &Arc<AcpClient>) {
@@ -389,6 +412,9 @@ impl SessionManager {
             Some("agent_exited".to_owned()),
             Some(exit_detail),
         );
+        while !guard.queue.is_empty() {
+            self.fail_queued_prompt(&mut guard);
+        }
         drop(guard);
         if let Some(relay) = relay {
             relay.stop().await;

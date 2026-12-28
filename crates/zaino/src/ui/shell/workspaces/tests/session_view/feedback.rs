@@ -4,6 +4,93 @@ use crate::daemon_client::{DaemonClientError, DaemonNotification};
 use crate::model::ConnectionState;
 use crate::model::settings::UiScale;
 
+#[gpui::test]
+async fn reports_window_focus(app: &mut TestAppContext) {
+    let mut f = Fixture::with_title(app, false, "Focus").await.unwrap();
+    f.view.update(|window, _| window.activate_window());
+    f.wait_until("active window", |f| {
+        f.client.focus_reports().last() == Some(&true)
+    });
+    f.view.deactivate_window();
+    f.wait_until("inactive window", |f| {
+        f.client.focus_reports().ends_with(&[true, false])
+    });
+    f.view.update(|window, _| window.activate_window());
+    f.wait_until("reactivated window", |f| {
+        f.client.focus_reports().ends_with(&[true, false, true])
+    });
+}
+#[gpui::test]
+async fn archived_session_ignores_late_attention(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    open_session_context_menu(&mut f);
+    f.click("context-menu-archive");
+    f.wait("workspace-no-tabs");
+    let messages = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    f.root_shell.update(&mut f.view, |shell, _| {
+        let captured = messages.clone();
+        shell.notices.sink = Box::new(move |message| captured.borrow_mut().push(message));
+    });
+    for id in [f.session_id.as_str(), "new-session"] {
+        f.client.emit_notification(DaemonNotification::Attention(
+            zaino_protocol::SessionAttention {
+                session_id: id.into(),
+                kind: zaino_protocol::AttentionKind::NeedsYou,
+                seq: 10,
+            },
+        ));
+    }
+    f.advance(10);
+    assert_eq!(*messages.borrow(), ["Session needs you"]);
+}
+
+#[gpui::test]
+async fn attention_delivery(app: &mut TestAppContext) {
+    use zaino_protocol::{
+        AttentionKind::{Completed, Error, NeedsYou},
+        SessionAttention,
+    };
+    let title = format!("<A>\n&\t$(x){}", "界".repeat(90));
+    let mut f = Fixture::with_title(app, false, &title).await.unwrap();
+    let messages = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    f.root_shell.update(&mut f.view, |shell, _| {
+        let captured = messages.clone();
+        shell.notices.sink = Box::new(move |message: String| captured.borrow_mut().push(message));
+    });
+    f.open_session();
+    f.view.update(|window, _| window.activate_window());
+    f.wait("session-composer");
+    let notice = |id: &str, kind, seq| {
+        DaemonNotification::Attention(SessionAttention {
+            session_id: id.to_owned(),
+            kind,
+            seq,
+        })
+    };
+    let current = notice(&f.session_id, NeedsYou, 1);
+    f.client.emit_notification(current.clone());
+    f.advance(10);
+    assert!(messages.borrow().is_empty());
+    let other = "<b>synthetic-secret</b>";
+    for (seq, kind) in [(1, Completed), (2, Completed), (3, Error)] {
+        f.client.emit_notification(notice(other, kind, seq));
+    }
+    f.advance(10);
+    assert_eq!(*messages.borrow(), ["Session completed", "Session failed"]);
+    f.click("nav-settings");
+    f.client.emit_notification(current);
+    f.advance(10);
+    assert_eq!(
+        *messages.borrow(),
+        [
+            "Session completed",
+            "Session failed",
+            &format!("Session needs you — <A>&$(x){}", "界".repeat(72))
+        ]
+    );
+}
+
 /// Settles motion without the Reduce motion setting.
 fn settle(fixture: &mut Fixture) {
     fixture.advance(1000);
@@ -80,11 +167,13 @@ async fn offline_bar_stays_inside_the_rounded_panel(app: &mut TestAppContext) {
         peer.update(cx, |peer, _| {
             *peer.connection = ConnectionState::Offline {
                 reason: "gone".into(),
+                retry_pending: false,
             };
         });
         shell.set_remotes(vec![("vps".into(), peer)], cx);
         *shell.connection = ConnectionState::Offline {
             reason: "gone".into(),
+            retry_pending: false,
         };
         cx.notify();
     });
@@ -367,6 +456,7 @@ async fn offline_composer_is_disabled_and_editable_after_reconnect(app: &mut Tes
     fixture.root_shell.update(&mut fixture.view, |shell, cx| {
         *shell.connection = ConnectionState::Offline {
             reason: "connection closed".into(),
+            retry_pending: false,
         };
         cx.notify();
     });

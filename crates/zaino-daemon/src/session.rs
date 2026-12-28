@@ -11,6 +11,7 @@ pub(crate) mod github;
 mod history;
 pub(crate) mod images;
 mod load;
+mod model_catalog;
 mod orchestration;
 mod permissions;
 pub(crate) mod program;
@@ -22,6 +23,7 @@ pub(crate) mod store;
 mod tests;
 pub(crate) mod ticket_cache;
 mod turns;
+pub(crate) mod upload;
 mod wire;
 
 use crate::notify::Notifier;
@@ -45,13 +47,18 @@ use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use wire::wire_session_event_notification;
 pub(crate) use wire::{SESSION_WIRE_BUDGET, bound_session_for_wire, bound_sessions_for_wire};
 use zaino_protocol::{
-    PermissionDecision, SessionDto, SessionEventEnvelope, SessionEventKind, SessionListParams,
+    AttentionKind, JsonRpcNotification, NOTIFY_SESSION_ATTENTION, PermissionDecision,
+    SessionAttention, SessionDto, SessionEventEnvelope, SessionEventKind, SessionListParams,
     SessionStateKind,
 };
 
 /// Errors produced by Session lifecycle operations.
 #[derive(Debug, Error)]
 pub(crate) enum SessionError {
+    #[error("Invalid attachment. Attach one file uploaded to this Session again.")]
+    InvalidAttachment,
+    #[error("The uploaded image changed or is unavailable. Attach the image again.")]
+    ImageUnavailable,
     /// The Client cancelled the start or disconnected.
     #[error("Session start cancelled")]
     StartCancelled,
@@ -213,6 +220,7 @@ struct SessionRecord {
     applied_policies: Vec<String>,
     history: history::History,
     writes: history::Writes,
+    queue: std::collections::VecDeque<Arc<prompts::QueuedPrompt>>,
     active_turn: Option<ActiveTurn>,
     pending_permissions: PendingPermissions,
     acp: Option<Arc<AcpClient>>,
@@ -265,6 +273,7 @@ impl SessionRecord {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct PromptResource {
     pub(crate) selected: zaino_protocol::PromptPath,
     pub(crate) uri: reqwest::Url,
@@ -273,6 +282,7 @@ pub(crate) struct PromptResource {
 pub(crate) const MAX_CALLS: usize = 2;
 
 pub(crate) struct SessionEntry {
+    attachments: Mutex<Option<upload::Attachments>>,
     calls: Arc<tokio::sync::Semaphore>,
     cancel: tokio_util::sync::CancellationToken,
     record: Mutex<SessionRecord>,
@@ -319,6 +329,8 @@ enum LoadState {
 
 /// Manages active and persisted Sessions across Workspaces.
 pub(crate) struct SessionManager {
+    catalog_writer: Arc<Mutex<()>>,
+    model_catalogs: Arc<Mutex<model_catalog::Catalogs>>,
     // Acquire after Workspace lifecycle and before any Session lifecycle.
     pub(crate) tree: Mutex<()>,
     pub(crate) discovery: discovery::Registry,
@@ -361,6 +373,8 @@ impl SessionManager {
         let perm_epoch = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(epoch_bytes);
         Ok(Self {
             endpoint,
+            catalog_writer: Arc::default(),
+            model_catalogs: Arc::default(),
             sessions: RwLock::new(BTreeMap::new()),
             tree: Mutex::new(()),
             discovery: discovery::Registry::default(),
@@ -523,6 +537,7 @@ impl SessionManager {
             let mut guard = entry.record.lock().await;
             guard.archiving = true;
             guard.dto.archived = true;
+            guard.queue.clear();
             self.ticket_bindings_changed.notify_one();
             guard.cancel_open_permissions();
             guard.active_turn = None;
@@ -539,8 +554,15 @@ impl SessionManager {
         }
 
         let paths = self.paths.clone();
-        let removed =
-            tokio::task::spawn_blocking(move || config::archive(&paths, &config_dir)).await;
+        let attachments = entry.attachments.lock().await.take();
+        let removed = tokio::task::spawn_blocking(move || {
+            let config = config::archive(&paths, &config_dir);
+            if let Some(dir) = attachments {
+                dir.root.close()?;
+            }
+            config
+        })
+        .await;
         // A damaged log must not stop an archive. Only the metadata changes then.
         let mut guard = self.load(&entry).await;
         set_state(
@@ -652,6 +674,27 @@ fn set_state(
     // Each Session has one active turn. Its permission IDs expire with that turn.
     if matches!(state, SessionStateKind::Idle | SessionStateKind::Error) {
         record.cancel_pending_permissions();
+    }
+    let attention = match state {
+        SessionStateKind::NeedsYou => Some(AttentionKind::NeedsYou),
+        SessionStateKind::Error => Some(AttentionKind::Error),
+        SessionStateKind::Idle if reason.as_deref() == Some("turn_completed") => {
+            Some(AttentionKind::Completed)
+        }
+        _ => None,
+    };
+    if record.dto.state != state
+        && let Some(kind) = attention
+    {
+        let notice = SessionAttention {
+            session_id: record.dto.id.clone(),
+            seq: record.dto.latest_seq + 1,
+            kind,
+        };
+        record.writes.outbox.push(JsonRpcNotification::new(
+            NOTIFY_SESSION_ATTENTION,
+            serde_json::json!(notice),
+        ));
     }
     record.dto.state = state;
     record.dto.error.clone_from(&error);

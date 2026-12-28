@@ -41,7 +41,7 @@ pub enum RtkAction {
 }
 use zaino_protocol::{UsageGetResult, UsageRefreshParams};
 
-use zaino_protocol::{LineupActivateParams, LineupListResult};
+use zaino_protocol::{LineupActivateParams, LineupListResult, LineupUpdateParams};
 
 #[cfg(any(test, feature = "test-support"))]
 pub use mock::MockDaemonClient;
@@ -90,6 +90,8 @@ pub enum DaemonNotification {
     UsageChanged,
     /// A Session produced a live sequenced event (`session.event`).
     SessionEvent(SessionEventEnvelope),
+    /// Live Session transition, never replayed from history.
+    Attention(zaino_protocol::SessionAttention),
     /// The Workspace list or the Session list changed (`lists.changed`).
     ListsChanged,
     /// A Workspace was created or archived, or creation failed (`workspace.changed`).
@@ -220,6 +222,9 @@ fn timeout_message(operation: &str) -> String {
 
 /// Async transport boundary between Zaino Client view models and `zaino-daemon`.
 pub trait DaemonClient: Send + Sync {
+    /// Reports whether the Client window has focus.
+    fn report_focus(&self, focused: bool) -> ClientFuture<'_, ()>;
+
     /// Performs the `initialize` handshake and capability negotiation.
     fn initialize(&self) -> ClientFuture<'_, InitializeResult>;
 
@@ -319,6 +324,9 @@ pub trait DaemonClient: Send + Sync {
     /// Activates a Lineup on this Daemon.
     fn lineup_activate(&self, params: LineupActivateParams) -> ClientFuture<'_, LineupListResult>;
 
+    /// Updates one Role assignment in a Store Lineup.
+    fn lineup_update(&self, params: LineupUpdateParams) -> ClientFuture<'_, LineupListResult>;
+
     /// Review Machine commands or approve the selected IDs.
     fn approve(&self, ids: Vec<String>) -> ClientFuture<'_, zaino_protocol::ConfigApproveResult>;
 
@@ -368,6 +376,12 @@ pub trait DaemonClient: Send + Sync {
         &self,
         params: zaino_protocol::CompletePathsParams,
     ) -> ClientFuture<'_, zaino_protocol::CompletePathsResult>;
+
+    /// Sends one attachment chunk.
+    fn session_upload(
+        &self,
+        chunk: zaino_protocol::upload::Chunk,
+    ) -> ClientFuture<'_, zaino_protocol::upload::Receipt>;
 
     /// Submits a prompt to a Session via `session.prompt`.
     fn session_prompt(&self, params: SessionPromptParams) -> ClientFuture<'_, SessionPromptResult>;

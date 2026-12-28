@@ -1,12 +1,12 @@
 use super::{
     CompletePathsDegradedNotification, ConfigChangedNotification, DaemonClientError,
-    DaemonNotification, DeserializeOwned, HashMap, JsonRpcNotification, JsonRpcResponse, Message,
-    NOTIFY_COMPLETE_PATHS_DEGRADED, NOTIFY_CONFIG_CHANGED, NOTIFY_LINEUP_CHANGED,
+    DaemonNotification, DeserializeOwned, Frame, HashMap, JsonRpcNotification, JsonRpcResponse,
+    Message, NOTIFY_COMPLETE_PATHS_DEGRADED, NOTIFY_CONFIG_CHANGED, NOTIFY_LINEUP_CHANGED,
     NOTIFY_LISTS_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SCRIPT_OUTPUT, NOTIFY_SESSION_EVENT,
     NOTIFY_SYNC_STATUS_CHANGED, NOTIFY_USAGE_CHANGED, NOTIFY_WORKSPACE_CHANGED, OutboundCommand,
     PackagesChangedNotification, RequestId, ScriptOutputNotification, SessionEventEnvelope,
     SinkExt, StreamExt, SyncStatusChangedNotification, Value, WRITE_TIMEOUT,
-    WorkspaceChangedNotification, broadcast, mpsc, oneshot, send_frame, send_with_timeout,
+    WorkspaceChangedNotification, broadcast, into_message, mpsc, oneshot,
 };
 
 type Pending = HashMap<i64, oneshot::Sender<Result<Value, DaemonClientError>>>;
@@ -250,6 +250,9 @@ pub(super) fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNot
             .map(DaemonNotification::WorkspaceChanged),
         NOTIFY_SCRIPT_OUTPUT => decode::<ScriptOutputNotification>(&notif.method, params)
             .map(DaemonNotification::ScriptOutput),
+        zaino_protocol::NOTIFY_SESSION_ATTENTION => {
+            decode(&notif.method, params).map(DaemonNotification::Attention)
+        }
         NOTIFY_SESSION_EVENT => decode::<SessionEventEnvelope>(&notif.method, params)
             .map(DaemonNotification::SessionEvent),
         NOTIFY_COMPLETE_PATHS_DEGRADED => {
@@ -261,4 +264,39 @@ pub(super) fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNot
             None
         }
     }
+}
+async fn send_with_timeout<S>(sink: &mut S, message: Message) -> Result<(), String>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    match tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err(format!(
+            "WebSocket write did not finish within {} seconds",
+            WRITE_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+async fn send_frame<S>(sink: &mut S, frame: Frame) -> Result<(), String>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    send_with_timeout(sink, into_message(frame)).await
+}
+
+#[test]
+fn null_response_completes_unit_call() -> anyhow::Result<()> {
+    let (sender, receiver) = oneshot::channel();
+    let mut pending = Pending::from([(1, sender)]);
+    handle_response(
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": null}),
+        &mut pending,
+    );
+    let value = receiver.blocking_recv()??;
+    assert!(serde_json::from_value::<String>(value.clone()).is_err());
+    Ok(serde_json::from_value::<()>(value)?)
 }

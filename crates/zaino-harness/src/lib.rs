@@ -29,7 +29,7 @@ pub use claude::ENV_NATIVE_CONFIG_DIR;
 pub use claude::{ClaudePaths, parse_claude_policy_mode};
 pub use harness::{
     ASKING_MODE_LABEL, AcpLaunchSpec, CredentialLink, Harness, ProgramPurpose, SessionConfigError,
-    SessionConfigFile, SessionConfigFiles,
+    SessionConfigFile, SessionConfigFiles, acp_models,
 };
 pub use hooks::HookScriptSnapshot;
 pub use import::{

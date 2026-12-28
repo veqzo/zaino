@@ -15,6 +15,7 @@ mod methods;
 mod packages;
 mod progress;
 pub mod rich_view;
+pub mod upload;
 pub use progress::{
     BindingSource, METHOD_SESSION_PROGRESS_PIN, METHOD_SESSION_PROGRESS_REFRESH,
     METHOD_SESSION_PROGRESS_SHOWN, METHOD_SESSION_PROGRESS_UNPIN, ParentSpec, PinProgressParams,
@@ -22,6 +23,7 @@ pub use progress::{
     StepEntry, StepStatus, TicketBinding, TicketData, TicketError, TicketSnapshot, TicketState,
     UNKNOWN_TICKET, main_plan_entries, parse_ticket_reference,
 };
+pub use upload::METHOD_SESSION_UPLOAD;
 mod rtk;
 mod text;
 mod usage;
@@ -52,8 +54,8 @@ pub use jsonrpc::{
     receiver_limits,
 };
 pub use lineup::{
-    LineupActivateParams, LineupAssignmentDto, LineupDto, LineupListResult, METHOD_LINEUP_ACTIVATE,
-    METHOD_LINEUP_LIST, NOTIFY_LINEUP_CHANGED,
+    LineupActivateParams, LineupAssignmentDto, LineupDto, LineupListResult, LineupUpdateParams,
+    METHOD_LINEUP_ACTIVATE, METHOD_LINEUP_LIST, METHOD_LINEUP_UPDATE, NOTIFY_LINEUP_CHANGED,
 };
 pub use method_rules::{
     HARNESS_CLIENT_HEADROOM, MethodRule, QUICK_CLIENT_TIMEOUT, RTK_INSTALL_TIMEOUT, RepeatRule,
@@ -61,13 +63,14 @@ pub use method_rules::{
     timeout_message,
 };
 pub use methods::{
-    ApprovalKind, ClientCapabilities, ConfigAdoptParams, ConfigAdoptResult, ConfigApproveParams,
-    ConfigApproveResult, ConfigCategoryKind, ConfigChangedNotification, ConfigImportFileParams,
-    ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
-    ConfigRegenerateParams, ConfigRegenerateResult, DaemonCapabilities, DaemonRestartResult,
-    DaemonShutdownResult, DaemonStatusResult, DirectoriesSuggestParams, DirectoriesSuggestResult,
-    DirectoryOrigin, DiscoveredSkillDto, EffectiveComputeParams, EffectiveComputeResult,
-    EffectiveConfigRowDto, InitializeParams, InitializeResult, ItemSourceDto, LoadTimingKind,
+    ApprovalKind, AttentionKind, ClientCapabilities, ClientFocusParams, ConfigAdoptParams,
+    ConfigAdoptResult, ConfigApproveParams, ConfigApproveResult, ConfigCategoryKind,
+    ConfigChangedNotification, ConfigImportFileParams, ConfigImportFileResult, ConfigListParams,
+    ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
+    ConfigRegenerateResult, DaemonCapabilities, DaemonRestartResult, DaemonShutdownResult,
+    DaemonStatusResult, DirectoriesSuggestParams, DirectoriesSuggestResult, DirectoryOrigin,
+    DiscoveredSkillDto, EffectiveComputeParams, EffectiveComputeResult, EffectiveConfigRowDto,
+    InitializeParams, InitializeResult, ItemSourceDto, LoadTimingKind, METHOD_CLIENT_FOCUS,
     METHOD_CONFIG_ADOPT, METHOD_CONFIG_ADOPT_INTO_SOURCE, METHOD_CONFIG_APPROVE,
     METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE,
     METHOD_DAEMON_RESTART, METHOD_DAEMON_SHUTDOWN, METHOD_DAEMON_STATUS,
@@ -79,22 +82,23 @@ pub use methods::{
     METHOD_SESSION_SET_MODEL, METHOD_SESSION_SUBSCRIBE, METHOD_SETTINGS_GET,
     METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN, METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD,
     METHOD_WORKSPACE_LIST, Method, NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED,
-    NOTIFY_SESSION_EVENT, NOTIFY_SYNC_STATUS_CHANGED, PACKAGE_UPDATE_MERGE_CONFLICT_KIND,
-    PackageListItemDto, PackageSkillPatchDto, PackageUpdateCheckDto, PackageUpdateConflictData,
-    PackageUpdateOutcomeDto, PackagesAddParams, PackagesAddResult, PackagesChangedNotification,
-    PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
-    PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
-    PendingApproval, PermissionDecision, PermissionOptionDto, PromptId, SessionArchiveParams,
-    SessionArchiveResult, SessionCancelParams, SessionCancelResult, SessionCreateParams,
-    SessionCreateResult, SessionDto, SessionEffectiveConfig, SessionEventEnvelope,
-    SessionEventKind, SessionGetParams, SessionGetResult, SessionListParams, SessionListResult,
-    SessionPermissionParams, SessionPermissionResult, SessionPromptParams, SessionPromptResult,
-    SessionSelection, SessionSelectionOption, SessionSetModeParams, SessionSetModeResult,
-    SessionSetModelParams, SessionSetModelResult, SessionStateKind, SessionSubscribeParams,
-    SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams, StoreEntrySummary,
-    SuggestedDirectory, SyncRunResult, SyncStatusChangedNotification, SyncStatusResult,
-    TokenEstimateDto, UpstreamStatusDto, WorkspaceAddParams, WorkspaceAddResult, WorkspaceDto,
-    WorkspaceListResult,
+    NOTIFY_SESSION_ATTENTION, NOTIFY_SESSION_EVENT, NOTIFY_SYNC_STATUS_CHANGED,
+    PACKAGE_UPDATE_MERGE_CONFLICT_KIND, PackageListItemDto, PackageSkillPatchDto,
+    PackageUpdateCheckDto, PackageUpdateConflictData, PackageUpdateOutcomeDto, PackagesAddParams,
+    PackagesAddResult, PackagesChangedNotification, PackagesCheckUpdatesResult,
+    PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams,
+    PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult, PendingApproval,
+    PermissionDecision, PermissionOptionDto, PromptId, PromptMode, SessionArchiveParams,
+    SessionArchiveResult, SessionAttention, SessionCancelParams, SessionCancelResult,
+    SessionCreateParams, SessionCreateResult, SessionDto, SessionEffectiveConfig,
+    SessionEventEnvelope, SessionEventKind, SessionGetParams, SessionGetResult, SessionListParams,
+    SessionListResult, SessionPermissionParams, SessionPermissionResult, SessionPromptParams,
+    SessionPromptResult, SessionSelection, SessionSelectionOption, SessionSetModeParams,
+    SessionSetModeResult, SessionSetModelParams, SessionSetModelResult, SessionStateKind,
+    SessionSubscribeParams, SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams,
+    StoreEntrySummary, SuggestedDirectory, SyncRunResult, SyncStatusChangedNotification,
+    SyncStatusResult, TokenEstimateDto, UpstreamStatusDto, WorkspaceAddParams, WorkspaceAddResult,
+    WorkspaceDto, WorkspaceListResult,
 };
 pub use text::{escape_terminal_text, permission_text, progress_text};
 

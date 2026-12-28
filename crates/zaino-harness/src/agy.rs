@@ -2,7 +2,6 @@
 
 mod failures;
 mod hooks;
-use hooks::native_hooks;
 mod usage;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -630,11 +629,8 @@ pub(crate) fn acp_launch_spec() -> crate::AcpLaunchSpec {
     }
 }
 
-/// Maps agy's `update_steps` tool call to the same main ACP plan update as Claude Code.
-///
-/// The closed agent names `update_steps` and sends a full checklist in `rawInput.steps`.
-/// Unknown shapes stay unchanged so the shared Session path reports no plan and the
-/// Client falls back to the Session state.
+/// Map agy’s `update_steps` checklist in `rawInput.steps` to an ACP plan.
+/// Leave unknown shapes unchanged so the Client can fall back to Session state.
 fn normalize_acp_update(update: &mut Value) {
     if !matches!(
         update["sessionUpdate"].as_str(),
@@ -990,13 +986,15 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     hook_section: None,
     parse_guards: crate::import::parse_json_guards,
     visit_guards: visit_native_guards,
-    native_hooks,
+    native_hooks: hooks::native_hooks,
     passthrough_targets: |_| Vec::new(),
     rule_frontmatter: native_rule_frontmatter,
     hook_matcher,
+    model_catalog: crate::harness::acp_models,
     usage_source: |_| crate::UsageSource::Command(usage::READER),
     usage_program: Some(usage::READER.program),
     default_login_mode: crate::LoginMode::Private,
+    steering: false,
     asking_mode: Some("default"),
     secret_env_vars: &[],
     account_reader: None,

@@ -98,6 +98,7 @@ pub(super) fn load_persisted_sessions(
     store: &SessionDiskStore,
     paths: &DaemonPaths,
     harnesses: &HarnessRegistry,
+    workspaces: &super::WorkspaceManager,
 ) -> std::io::Result<LoadedSessions> {
     let read_start = tokio::time::Instant::now();
     let loaded = store.load_all()?;
@@ -108,7 +109,12 @@ pub(super) fn load_persisted_sessions(
     let mut max_seq_num = 0_u64;
 
     for loaded in loaded {
-        let (meta, damaged_detail) = unpack_loaded_meta(loaded);
+        let (mut meta, damaged_detail) = unpack_loaded_meta(loaded);
+        if meta.dto.project.is_none() {
+            meta.dto.project = workspaces
+                .project_name(&meta.dto.workspace_id)
+                .map_err(std::io::Error::other)?;
+        }
         if let Some(num) = meta
             .dto
             .id
@@ -148,6 +154,7 @@ pub(super) fn load_persisted_sessions(
             history: damaged_detail
                 .map_or_else(history::History::default, history::History::damaged_meta),
             writes: history::Writes::default(),
+            queue: std::collections::VecDeque::new(),
             active_turn: None,
             pending_permissions: PendingPermissions::default(),
             acp: None,
@@ -169,6 +176,7 @@ pub(super) fn load_persisted_sessions(
         }
         super::selections::apply_mode_labels(&mut record);
         let entry = Arc::new(SessionEntry {
+            attachments: Mutex::default(),
             calls: Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
             cancel: tokio_util::sync::CancellationToken::new(),
             lifecycle: Mutex::new(()),
@@ -195,15 +203,17 @@ impl SessionManager {
         let store = self.store.clone();
         let paths = self.paths.clone();
         let harnesses = Arc::clone(&self.harnesses);
+        let workspaces = Arc::clone(&self.workspaces);
         let loaded = match tokio::task::spawn_blocking(move || {
-            load_persisted_sessions(&store, &paths, &harnesses)
+            load_persisted_sessions(&store, &paths, &harnesses, &workspaces)
+                .map(|sessions| (sessions, super::model_catalog::load(paths.data_dir())))
         })
         .await
         {
             Ok(result) => result,
             Err(error) => Err(std::io::Error::other(error)),
         };
-        let loaded = match loaded {
+        let (loaded, catalogs) = match loaded {
             Ok(loaded) => loaded,
             Err(error) => {
                 self.load_state
@@ -211,6 +221,7 @@ impl SessionManager {
                 return Err(error);
             }
         };
+        *self.model_catalogs.lock().await = catalogs;
         *self.sessions.write().await = loaded.sessions;
         self.next_session_seq
             .store(loaded.max_seq_num + 1, Ordering::Relaxed);

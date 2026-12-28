@@ -400,6 +400,7 @@ pub(super) fn truncate_event_for_wire(envelope: &mut SessionEventEnvelope, max_b
     let text_budget = max_bytes.saturating_sub(1024);
     match &mut envelope.event {
         SessionEventKind::PromptSubmitted { text, .. }
+        | SessionEventKind::QueuedPromptFailed { text, .. }
         | SessionEventKind::ChildResultSubmitted { text, .. }
         | SessionEventKind::AgentMessageChunk { text }
         | SessionEventKind::TurnCompleted { stop_reason: text }

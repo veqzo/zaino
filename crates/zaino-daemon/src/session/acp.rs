@@ -625,7 +625,9 @@ struct AcpProcess {
 
 /// Running ACP agent subprocess and JSON-RPC 2.0 stdio transport.
 pub(crate) struct AcpClient {
+    pub(super) prompt_images: std::sync::atomic::AtomicBool,
     input_limit: Option<usize>,
+    steering: std::sync::OnceLock<bool>,
     next_id: AtomicI64,
     outbound: mpsc::UnboundedSender<String>,
     pending: SharedPendingResponses,

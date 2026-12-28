@@ -469,6 +469,134 @@ fn register_fake_harness(
     handle.register_test_harness(Arc::new(adapter));
 }
 
+#[tokio::test]
+async fn attention_tracks_turn_transitions() -> anyhow::Result<()> {
+    for (mode, terminal, expected) in [
+        (
+            "permission_after_turn",
+            "needs_you",
+            ["completed", "needs_you"],
+        ),
+        ("permission_then_fail_turn", "error", ["needs_you", "error"]),
+    ] {
+        let (harness, mut ws, session) = start_switch_session(mode).await?;
+        let mut observer = harness.connect().await?;
+        initialize_v3(&mut observer, 1).await?;
+        let id = &session["id"];
+        let prompt = send_rpc(
+            &mut ws,
+            4,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id": id, "text": "run"})),
+        )
+        .await?;
+        assert!(prompt["error"].is_null(), "{prompt}");
+        let mut notices = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(WATCHDOG, observer.next())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("closed"))??;
+            let Message::Text(text) = frame else { continue };
+            let msg: Value = serde_json::from_str(&text)?;
+            if msg["method"] == "session.attention" {
+                assert_eq!(msg["params"]["session_id"], *id);
+                notices.push(msg["params"]["kind"].clone());
+            }
+            if msg["params"]["event"]["state"] == terminal {
+                break;
+            }
+        }
+        assert_eq!(notices, expected);
+    }
+    Ok(())
+}
+
+/// Collects notifications on `ws` until a `session.event` with `state == terminal` arrives.
+async fn collect_until_state(ws: &mut WsClient, terminal: &str) -> anyhow::Result<Vec<Value>> {
+    let mut notices = Vec::new();
+    loop {
+        let frame = tokio::time::timeout(WATCHDOG, ws.next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("closed"))??;
+        let Message::Text(text) = frame else { continue };
+        let msg: Value = serde_json::from_str(&text)?;
+        if msg["method"] == "session.attention" {
+            notices.push(msg["params"]["kind"].clone());
+        }
+        if msg["params"]["event"]["state"] == terminal {
+            break;
+        }
+    }
+    Ok(notices)
+}
+
+#[tokio::test]
+async fn attention_goes_only_to_last_active_client() -> anyhow::Result<()> {
+    let (harness, mut a, session) = start_switch_session("permission_after_turn").await?;
+    let ws_id = session["workspace_id"].clone();
+    let id = session["id"].clone();
+    let mut b = harness.connect().await?;
+    initialize_v3(&mut b, 1).await?;
+
+    prompt_fake_session(&mut a, id.as_str().unwrap()).await?;
+    let (a_notices, b_notices) = tokio::try_join!(
+        collect_until_state(&mut a, "needs_you"),
+        collect_until_state(&mut b, "needs_you"),
+    )?;
+    let expected = ["completed", "needs_you"];
+    assert!(
+        (a_notices == expected && b_notices.is_empty())
+            || (b_notices == expected && a_notices.is_empty())
+    );
+
+    report_focus(&mut b, true).await?;
+    report_focus(&mut a, true).await?;
+    report_focus(&mut b, false).await?;
+    prompt_new_session(&mut b, &ws_id).await?;
+    let (a_notices, b_notices) = tokio::try_join!(
+        collect_until_state(&mut a, "needs_you"),
+        collect_until_state(&mut b, "needs_you"),
+    )?;
+    assert_eq!(b_notices, Vec::<Value>::new());
+    assert_eq!(a_notices, expected);
+
+    a.close(None).await?;
+    drop(a);
+    prompt_new_session(&mut b, &ws_id).await?;
+    assert_eq!(collect_until_state(&mut b, "needs_you").await?, expected);
+    Ok(())
+}
+
+async fn report_focus(ws: &mut WsClient, focused: bool) -> anyhow::Result<()> {
+    let reply = send_rpc(
+        ws,
+        11,
+        zaino_protocol::METHOD_CLIENT_FOCUS,
+        Some(json!({"focused": focused})),
+    )
+    .await?;
+    assert!(reply["error"].is_null(), "{reply}");
+    Ok(())
+}
+
+async fn prompt_new_session(ws: &mut WsClient, workspace: &Value) -> anyhow::Result<()> {
+    let created = send_rpc(
+        ws,
+        14,
+        METHOD_SESSION_CREATE,
+        Some(json!({"workspace_id": workspace, "harness": "fake"})),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "{created}");
+    prompt_fake_session(
+        ws,
+        created["result"]["session"]["id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing Session ID"))?,
+    )
+    .await
+}
+
 async fn next_session_event(ws: &mut WsClient) -> anyhow::Result<Value> {
     loop {
         let msg = tokio::time::timeout(WATCHDOG, ws.next())
@@ -3216,6 +3344,53 @@ async fn session_after_restart_uses_session_load_or_marks_read_only() -> anyhow:
 }
 
 #[tokio::test]
+async fn archived_session_list_keeps_search_metadata() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("config_options").await?;
+    let archived = send_rpc(
+        &mut ws,
+        4,
+        "session.archive",
+        Some(json!({"session_id": session["id"]})),
+    )
+    .await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    let list = send_rpc(
+        &mut ws,
+        5,
+        "session.list",
+        Some(json!({"include_archived": true})),
+    )
+    .await?;
+    let row = &list["result"]["sessions"][0];
+    assert_eq!(row["archived"], true);
+    assert_eq!(row["branch"], "main");
+    assert_eq!(row["project"], "repo");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_list_retains_model_catalog_after_archive() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("config_options").await?;
+    let archived = send_rpc(
+        &mut ws,
+        4,
+        "session.archive",
+        Some(json!({"session_id": session["id"]})),
+    )
+    .await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    let list = send_rpc(&mut ws, 5, "session.list", Some(json!({}))).await?;
+    assert_eq!(
+        list["result"]["model_catalogs"][session["harness"].as_str().unwrap()],
+        json!(["fast", "deep"]),
+        "{list}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn session_switches_model_advertised_as_config_option() -> anyhow::Result<()> {
     let (harness, mut ws, session) = start_switch_session("config_options").await?;
     assert_eq!(session["model"]["current_id"], "fast");
@@ -3238,7 +3413,13 @@ async fn session_switches_model_advertised_as_config_option() -> anyhow::Result<
 async fn start_switch_session(
     scenario: &str,
 ) -> anyhow::Result<(SessionTestHarness, WsClient, Value)> {
-    let harness = SessionTestHarness::start().await?;
+    start_switch_in(SessionTestHarness::start().await?, scenario).await
+}
+
+async fn start_switch_in(
+    harness: SessionTestHarness,
+    scenario: &str,
+) -> anyhow::Result<(SessionTestHarness, WsClient, Value)> {
     register_fake_harness(&harness.handle, scenario, None, Vec::new());
     let repo_dir = harness.tmp.path().join("repo");
     init_git_repo(&repo_dir)?;
@@ -3440,6 +3621,56 @@ async fn resumed_session_reapplies_stored_model_and_mode() -> anyhow::Result<()>
                     .is_some_and(|available| !available.is_empty())
         }),
         "missing restored model and mode advertisement: {replay}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_catalog_preserves_unknown_fields() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let path = harness.tmp.path().join("data/model-catalog.json");
+    let file = json!({"catalogs":{"other":["custom"]}, "future":{"enabled":true}});
+    std::fs::write(&path, file.to_string())?;
+    let (harness, _ws, _) = start_switch_in(harness.restart().await?, "config_options").await?;
+    let saved: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    assert_eq!(saved["future"], file["future"]);
+    assert_eq!(saved["catalogs"]["other"], json!(["custom"]));
+    assert_eq!(saved["catalogs"]["fake"], json!(["fast", "deep"]));
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_catalog_ignores_invalid_and_oversized_files() -> anyhow::Result<()> {
+    let mut harness = SessionTestHarness::start().await?;
+    let path = harness.tmp.path().join("data/model-catalog.json");
+    let oversized = json!({"catalogs":{"fake":["old"]}, "padding":"x".repeat(256 * 1024)});
+    for bytes in ["{".to_owned(), oversized.to_string()] {
+        std::fs::write(&path, &bytes)?;
+        harness = harness.restart().await?;
+        let mut ws = harness.connect().await?;
+        initialize_v3(&mut ws, 1).await?;
+        let list = send_rpc(&mut ws, 2, METHOD_SESSION_LIST, Some(json!({}))).await?;
+        assert!(list["result"]["sessions"].is_array());
+        assert!(list["result"]["model_catalogs"].is_null());
+        assert_eq!(std::fs::read_to_string(&path)?, bytes);
+    }
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restarted_daemon_keeps_model_catalog_without_a_live_session() -> anyhow::Result<()> {
+    let (harness, ws, _) = start_switch_session("config_options").await?;
+    drop(ws);
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let list = send_rpc(&mut ws, 2, METHOD_SESSION_LIST, Some(json!({}))).await?;
+    assert_eq!(
+        list["result"]["model_catalogs"]["fake"],
+        json!(["fast", "deep"])
     );
     harness.handle.shutdown().await;
     Ok(())
@@ -4281,6 +4512,826 @@ async fn prompt_id_must_fit_history_limit() -> anyhow::Result<()> {
     );
     assert_eq!(prompts[0]["event"]["prompt_id"], accepted_id);
 
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn uploads_on_one_connection_are_independent() -> anyhow::Result<()> {
+    let (_harness, mut ws, first) = start_fake_with_args("slow_reply", vec![]).await?;
+    let created = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_CREATE,
+        Some(json!({"workspace_id":first["workspace_id"], "harness":"fake"})),
+    )
+    .await?;
+    let second = &created["result"]["session"];
+    assert!(second["id"].is_string(), "{created}");
+    let chunk = |session: &Value, offset: usize| {
+        json!({
+            "session_id":session["id"], "name":"notes.txt", "mime":"text/plain",
+            "offset":offset, "total":2, "data": if session == &first {"YQ=="} else {"Yg=="}
+        })
+    };
+    for (id, params) in [(5, chunk(&first, 0)), (6, chunk(second, 0))] {
+        let reply = send_rpc(&mut ws, id, "session.upload", Some(params)).await?;
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+    for (id, session, expected) in [(10, &first, "aa"), (11, second, "bb")] {
+        let reply = send_rpc(&mut ws, id, "session.upload", Some(chunk(session, 1))).await?;
+        assert!(reply["error"].is_null(), "{reply}");
+        assert_eq!(
+            std::fs::read_to_string(reply["result"]["path"].as_str().unwrap())?,
+            expected
+        );
+    }
+    send_rpc(&mut ws, 12, "session.upload", Some(chunk(&first, 0))).await?;
+    send_rpc(&mut ws, 13, "session.upload", Some(chunk(second, 0))).await?;
+    let cancel = json!({"cancel":true,"session_id":first["id"]});
+    let reply = send_rpc(&mut ws, 14, "session.upload", Some(cancel)).await?;
+    assert!(reply["error"].is_null(), "{reply}");
+    let refused = send_rpc(&mut ws, 15, "session.upload", Some(chunk(&first, 1))).await?;
+    assert!(refused["error"].is_object());
+    let saved = send_rpc(&mut ws, 16, "session.upload", Some(chunk(second, 1))).await?;
+    assert!(saved["result"]["path"].is_string(), "{saved}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_security_contract() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("slow_reply", vec![]).await?;
+    let valid = json!({"session_id":session["id"],"name":"notes.txt","mime":"text/plain","offset":0,"total":1,"data":"YQ=="});
+    let mut accepted = Vec::new();
+    for (i, (key, value)) in [
+        ("name", json!("../notes.txt")),
+        ("name", json!("C:\\notes.txt")),
+        ("name", json!("run.exe")),
+        ("mime", json!("application/octet-stream")),
+        ("data", json!("AA==")),
+        ("total", json!(10_485_761)),
+        ("total", json!(0)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut bad = valid.clone();
+        bad[key] = value.clone();
+        let reply = send_rpc(&mut ws, 10 + i64::try_from(i)?, "session.upload", Some(bad)).await?;
+        if reply["error"]["code"] != -32602 {
+            accepted.push(value);
+        }
+    }
+    assert!(accepted.is_empty(), "{accepted:?}");
+    let mut partial = valid.clone();
+    partial["total"] = json!(2);
+    let mut next = partial.clone();
+    next["offset"] = json!(1);
+    send_rpc(&mut ws, 17, "session.upload", Some(partial.clone())).await?;
+    let cancelled = send_rpc(&mut ws, 18, "session.upload", Some(json!({"cancel":true}))).await?;
+    assert!(cancelled["error"].is_null());
+    assert!(
+        send_rpc(&mut ws, 19, "session.upload", Some(next.clone())).await?["error"].is_object()
+    );
+    let reply = send_rpc(&mut ws, 20, "session.upload", Some(valid.clone())).await?;
+    let path = std::path::Path::new(reply["result"]["path"].as_str().unwrap());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            path.parent().unwrap().metadata()?.permissions().mode() & 0o077,
+            0
+        );
+    }
+    send_rpc(&mut ws, 22, "session.upload", Some(partial)).await?;
+    drop(ws);
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    assert!(send_rpc(&mut ws, 23, "session.upload", Some(next)).await?["error"].is_object());
+    let root = path.parent().unwrap();
+    assert_eq!(root.read_dir()?.count(), 1);
+    #[cfg(unix)]
+    {
+        let foreign = tempfile::tempdir()?;
+        let moved = root.with_extension("moved");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Move the attachment directory aside for symlink substitution"
+        )]
+        std::fs::rename(root, &moved)?;
+        std::os::unix::fs::symlink(foreign.path(), root)?;
+        let refused = send_rpc(&mut ws, 24, "session.upload", Some(valid)).await?;
+        std::fs::remove_file(root)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Restore the original directory before archive"
+        )]
+        std::fs::rename(moved, root)?;
+        assert!(refused["error"].is_object());
+        assert_eq!(foreign.path().read_dir()?.count(), 0);
+    }
+    send_rpc(
+        &mut ws,
+        21,
+        METHOD_SESSION_ARCHIVE,
+        Some(json!({"session_id":session["id"]})),
+    )
+    .await?;
+    assert!(!path.exists());
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_large_text_attachment() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let receipt = dir.path().join("receipt");
+    let (harness, mut ws, session) = start_fake_with_args(
+        "slow_reply",
+        vec!["--receipt".into(), receipt.display().to_string()],
+    )
+    .await?;
+    let mut path = String::new();
+    for index in 0..5 {
+        let reply = send_rpc(&mut ws, 10 + index, "session.upload", Some(json!({
+            "session_id":session["id"], "name":"notes.txt", "mime":"text/plain",
+            "offset":index * 250_000, "total":1_250_000, "data":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "a".repeat(250_000))
+        }))).await?;
+        assert!(reply["error"].is_null(), "{reply}");
+        if index == 4 {
+            path = reply["result"]["path"].as_str().unwrap().to_owned();
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&path)?, "a".repeat(1_250_000));
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let other = send_rpc(
+        &mut ws,
+        17,
+        METHOD_SESSION_CREATE,
+        Some(json!({
+            "workspace_id":session["workspace_id"], "harness":"fake"
+        })),
+    )
+    .await?;
+    let other_id = other["result"]["session"]["id"].as_str().unwrap();
+    let uploaded = Path::new(&path);
+    let root = uploaded.parent().unwrap();
+    let alias = root
+        .join("..")
+        .join(root.file_name().unwrap())
+        .join(uploaded.file_name().unwrap());
+    for (target, invalid) in [
+        (session["id"].as_str().unwrap(), alias.to_str().unwrap()),
+        (other_id, path.as_str()),
+    ] {
+        let reply = send_rpc(
+            &mut ws,
+            9,
+            METHOD_SESSION_PROMPT,
+            Some(json!({
+                "session_id":target, "text":"review","mode":"queue",
+                "attachments":[{"name":"notes.txt","path":invalid}]
+            })),
+        )
+        .await?;
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("attachment")),
+            "{reply}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let copy = harness.tmp.path().join("same-bytes");
+        std::fs::copy(&path, &copy)?;
+        std::fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(&copy, &path)?;
+        let reply = send_rpc(
+            &mut ws,
+            18,
+            METHOD_SESSION_PROMPT,
+            Some(json!({
+                "session_id":session["id"], "text":"review","mode":"interrupt",
+                "attachments":[{"name":"notes.txt","path":path}]
+            })),
+        )
+        .await?;
+        assert!(reply["error"].is_object(), "{reply}");
+        std::fs::remove_file(&path)?;
+        std::fs::copy(copy, &path)?;
+    }
+    std::fs::write(receipt, &path)?;
+    for (number, text, attachments) in [
+        (15, "first", json!([])),
+        (16, "review", json!([{"name":"notes.txt","path":path}])),
+    ] {
+        let reply = send_rpc(
+            &mut ws,
+            number,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id":session["id"],"text":text,"mode":"queue","attachments":attachments})),
+        )
+        .await?;
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+    drop(ws);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        wait_for_event(&mut observer, |ev| {
+            ev["event"]["text"] == "read 1250000 bytes"
+        }),
+    )
+    .await??;
+    drop(observer);
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let history = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id":session["id"],"after_seq":0})),
+    )
+    .await?;
+    assert!(
+        history["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["event"]["text"] == "review\n\nAttached file: notes.txt")
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_queue_survives_disconnect_in_order() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("slow_reply", vec![]).await?;
+    let id = &session["id"];
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    for (number, text) in [(4, "first"), (5, "second"), (6, "third")] {
+        let reply = send_rpc(
+            &mut ws,
+            number,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id":id,"text":text,"mode":"queue"})),
+        )
+        .await?;
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+    drop(ws);
+    let (_, events) = wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == *id && ev["event"]["text"] == "third"
+    })
+    .await?;
+    let submitted: Vec<_> = events
+        .iter()
+        .filter(|ev| ev["event"]["kind"] == "prompt_submitted")
+        .map(|ev| &ev["event"]["text"])
+        .collect();
+    assert_eq!(submitted, vec!["first", "second", "third"]);
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_queue_cancel_and_archive_release_callers() -> anyhow::Result<()> {
+    for method in [METHOD_SESSION_CANCEL, "session.archive"] {
+        let (harness, mut ws, session) = start_fake_with_args("hold_open", vec![]).await?;
+        let id = &session["id"];
+        let mut observer = harness.connect().await?;
+        initialize_v3(&mut observer, 1).await?;
+        for number in 4..7 {
+            let reply = send_rpc(
+                &mut ws,
+                number,
+                METHOD_SESSION_PROMPT,
+                Some(json!({"session_id":id,"text":"wait","mode":"queue"})),
+            )
+            .await?;
+            assert!(reply["error"].is_null(), "{reply}");
+        }
+        let reply = send_rpc(&mut ws, 7, method, Some(json!({"session_id":id}))).await?;
+        assert!(reply["error"].is_null(), "{reply}");
+        if method == METHOD_SESSION_CANCEL {
+            wait_for_event(&mut observer, |ev| ev["event"]["state"] == "idle").await?;
+        }
+        let reply = send_rpc(
+            &mut ws,
+            8,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id":id,"text":"fresh"})),
+        )
+        .await?;
+        assert_eq!(
+            reply["error"].is_null(),
+            method == METHOD_SESSION_CANCEL,
+            "{reply}"
+        );
+        harness.handle.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_interrupt_cancels_then_submits() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("hold_open", vec![]).await?;
+    let id = &session["id"];
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    for (number, mode) in [(4, "immediate"), (5, "interrupt")] {
+        let reply = send_rpc(
+            &mut ws,
+            number,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id":id,"text":mode,"mode":mode})),
+        )
+        .await?;
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+    let (_, events) =
+        wait_for_event(&mut observer, |ev| ev["event"]["text"] == "interrupt").await?;
+    assert!(
+        events
+            .iter()
+            .any(|ev| ev["event"]["stop_reason"] == "cancelled")
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_admission_failure_preserves_unsent_text() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("slow_reply", vec![]).await?;
+    let id = &session["id"];
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    for (number, text) in [(4, "first"), (5, "retry this")] {
+        let reply = send_rpc(
+            &mut ws,
+            number,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id":id,"text":text,"mode":"queue","prompt_id":text})),
+        )
+        .await?;
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+    let repo = harness.tmp.path().join("repo");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Move the fixture Git directory to simulate loss of Workspace identity during a turn"
+    )]
+    std::fs::rename(repo.join(".git"), repo.join("moved-git"))?;
+    let (failure, _) =
+        wait_for_event(&mut observer, |ev| ev["event"]["prompt_id"] == "retry this").await?;
+    assert_eq!(failure["event"]["kind"], "queued_prompt_failed");
+    assert_eq!(failure["event"]["text"], "retry this");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn harness_death_reports_queued_prompts() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let pid_path = tmp.path().join("agent.pid");
+    let (harness, mut ws, session) = start_fake_with_args(
+        "hold_open",
+        vec!["--pid-file".to_owned(), pid_path.display().to_string()],
+    )
+    .await?;
+    let pid = wait_agent_pid(&pid_path).await?;
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    for (number, text) in [(4, "first"), (5, "second"), (6, "third")] {
+        let reply = send_rpc(
+            &mut ws,
+            number,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id":session["id"],"text":text,"mode":"queue","prompt_id":text})),
+        )
+        .await?;
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+    kill_process(pid)?;
+    for text in ["second", "third"] {
+        let (failure, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wait_for_event(&mut observer, |ev| ev["event"]["prompt_id"] == text),
+        )
+        .await??;
+        assert_eq!(failure["event"]["kind"], "queued_prompt_failed");
+        assert_eq!(failure["event"]["text"], text);
+    }
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn attachment_delivery_modes_and_image_fallback() -> anyhow::Result<()> {
+    for (scenario, mode, image_file) in [
+        ("images", "immediate", true),
+        ("text_only", "immediate", true),
+        ("reject_image", "immediate", true),
+        ("images", "queue", true),
+        ("images", "interrupt", true),
+        ("images", "interrupt", false),
+        ("images", "immediate", false),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("prompt");
+        let (harness, mut ws, session) = start_fake_with_args(
+            scenario,
+            vec!["--record-prompt".into(), output.display().to_string()],
+        )
+        .await?;
+        let image = json!({"session_id":session["id"],"name":"screen.png","mime":"image/png","offset":0,"total":68,"data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="});
+        let (name, upload) = if image_file {
+            ("screen.png", image)
+        } else {
+            (
+                "notes.txt",
+                json!({"session_id":session["id"],"name":"notes.txt","mime":"text/plain","offset":0,"total":5,"data":"bm90ZXM="}),
+            )
+        };
+        let reply = send_rpc(&mut ws, 10, "session.upload", Some(upload)).await?;
+        let path = reply["result"]["path"].as_str().expect("uploaded file");
+        if mode != "immediate" {
+            let first = send_rpc(
+                &mut ws,
+                11,
+                METHOD_SESSION_PROMPT,
+                Some(json!({"session_id":session["id"],"text":"hold"})),
+            )
+            .await?;
+            assert!(first["error"].is_null(), "{first}");
+        }
+        let text = "review";
+        let reply = send_rpc(
+            &mut ws,
+            12,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id":session["id"],"text":text,"mode":mode,"attachments":[{"name":name,"path":path}]})),
+        )
+        .await?;
+        assert!(reply["error"].is_null(), "{reply}");
+        wait_for_event(&mut ws, |ev| ev["event"]["text"] == "echo:review").await?;
+        let params: Value = serde_json::from_slice(&std::fs::read(&output)?)?;
+        if scenario == "reject_image" {
+            assert_eq!(std::fs::read(output.with_extension("rejected"))?, b"image");
+        }
+        if scenario == "images" && image_file {
+            assert_eq!(
+                params["prompt"][1],
+                json!({"type":"image","mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="})
+            );
+        } else {
+            assert_eq!(
+                params["prompt"],
+                json!([{"type":"text","text":text},{"type":"text","text":format!("\n\nAttachment ({name}): {path}")}])
+            );
+            assert_eq!(std::fs::read(path)?.len(), if image_file { 68 } else { 5 });
+        }
+        harness.handle.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_refuses_invalid_images() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("slow_reply", vec![]).await?;
+    for (name, mime, data, total) in [
+        (
+            "screen.png",
+            "image/png",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB",
+            24,
+        ),
+        (
+            "screen.jpg",
+            "image/jpeg",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            68,
+        ),
+        (
+            "screen.png",
+            "image/jpeg",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            68,
+        ),
+        (
+            "screen.png",
+            "image/png",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            10_485_761,
+        ),
+    ] {
+        let reply = send_rpc(&mut ws, 10, "session.upload", Some(json!({
+            "session_id":session["id"],"name":name,"mime":mime,"offset":0,"total":total,"data":data
+        }))).await?;
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("image") || msg.contains("Image")),
+            "{reply}"
+        );
+    }
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_image_is_refused_before_the_turn() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("images", vec![]).await?;
+    let image = json!({"session_id":session["id"],"name":"screen.png","mime":"image/png","offset":0,"total":68,"data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="});
+    let reply = send_rpc(&mut ws, 10, "session.upload", Some(image)).await?;
+    let path = reply["result"]["path"].as_str().expect("uploaded image");
+    std::fs::write(path, "replacement")?;
+    let text = "review";
+    let reply = send_rpc(
+        &mut ws,
+        11,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id":session["id"],"text":text,"attachments":[{"name":"screen.png","path":path}]})),
+    )
+    .await?;
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("Attach the image again")),
+        "{reply}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn steer_running_turn_once() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("steering", vec![]).await?;
+    assert_eq!(session["supports_steer"], true, "{session}");
+    let id = &session["id"];
+    for (number, text, mode) in [
+        (4, "first", "immediate"),
+        (5, "adjust", "steer"),
+        (6, "adjust", "steer"),
+    ] {
+        let reply = send_rpc(
+            &mut ws,
+            number,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id":id,"text":text,"mode":mode,"prompt_id":text})),
+        )
+        .await?;
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+    let history = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id":id,"after_seq":0})),
+    )
+    .await?;
+    let events = history["result"]["events"].as_array().expect("events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| ev["event"]["kind"] == "prompt_submitted")
+            .count(),
+        2
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn steer_refused_without_capability() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("hold_open", vec![]).await?;
+    assert_eq!(session["supports_steer"], false, "{session}");
+    let id = &session["id"];
+    let first = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "first", "mode": "immediate", "prompt_id": "first"})),
+    )
+    .await?;
+    assert!(first["error"].is_null(), "{first}");
+    let refused = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "adjust", "mode": "steer", "prompt_id": "adjust"})),
+    )
+    .await?;
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("steering"),
+        "expected steering refusal error, got: {refused}"
+    );
+    let history = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id":id,"after_seq":0})),
+    )
+    .await?;
+    let events = history["result"]["events"].as_array().expect("events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| ev["event"]["kind"] == "prompt_submitted")
+            .count(),
+        1
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn steer_rejected_by_harness_is_not_recorded() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("steering", vec![]).await?;
+    let id = &session["id"];
+    let first = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "first", "mode": "immediate", "prompt_id": "first"})),
+    )
+    .await?;
+    assert!(first["error"].is_null(), "{first}");
+    let rejected = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "reject", "mode": "steer", "prompt_id": "reject"})),
+    )
+    .await?;
+    assert!(!rejected["error"].is_null(), "expected error: {rejected}");
+    let history = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id":id,"after_seq":0})),
+    )
+    .await?;
+    let events = history["result"]["events"].as_array().expect("events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| ev["event"]["kind"] == "prompt_submitted")
+            .count(),
+        1
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn steer_requires_running_turn() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("steering", vec![]).await?;
+    let id = &session["id"];
+    let reply = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "adjust", "mode": "steer", "prompt_id": "adjust"})),
+    )
+    .await?;
+    assert!(!reply["error"].is_null(), "expected error: {reply}");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn steer_refused_with_image_attachment_and_allows_text_attachment() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let receipt = dir.path().join("receipt");
+    let (harness, mut ws, session) = start_fake_with_args(
+        "steering",
+        vec!["--receipt".into(), receipt.display().to_string()],
+    )
+    .await?;
+    assert_eq!(session["supports_steer"], true, "{session}");
+    let id = &session["id"];
+    let first = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "first", "mode": "immediate", "prompt_id": "first"})),
+    )
+    .await?;
+    assert!(first["error"].is_null(), "{first}");
+
+    let image = json!({
+        "session_id": id,
+        "name": "screen.png",
+        "mime": "image/png",
+        "offset": 0,
+        "total": 68,
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    });
+    let uploaded = send_rpc(&mut ws, 5, "session.upload", Some(image)).await?;
+    let image_path = uploaded["result"]["path"].as_str().expect("uploaded image");
+    let refused = send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text":"adjust","attachments":[{"name":"screen.png","path":image_path}], "mode": "steer", "prompt_id": "img"})),
+    )
+    .await?;
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.to_lowercase().contains("image"),
+        "expected image refusal error, got: {refused}"
+    );
+
+    let note_data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"notes");
+    let note = json!({
+        "session_id": id,
+        "name": "notes.txt",
+        "mime": "text/plain",
+        "offset": 0,
+        "total": 5,
+        "data": note_data
+    });
+    let uploaded_note = send_rpc(&mut ws, 7, "session.upload", Some(note)).await?;
+    let note_path = uploaded_note["result"]["path"]
+        .as_str()
+        .expect("uploaded note");
+    std::fs::write(receipt, note_path)?;
+    let accepted = send_rpc(
+        &mut ws,
+        8,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text":"adjust with note","attachments":[{"name":"notes.txt","path":note_path}], "mode": "steer", "prompt_id": "note"})),
+    )
+    .await?;
+    assert!(accepted["error"].is_null(), "{accepted}");
+
+    let history = send_rpc(
+        &mut ws,
+        9,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": id, "after_seq": 0})),
+    )
+    .await?;
+    let events = history["result"]["events"].as_array().expect("events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| ev["event"]["kind"] == "prompt_submitted")
+            .count(),
+        2
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_queued_attachment_fails_before_submission() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let output = dir.path().join("prompt");
+    let (harness, mut ws, session) = start_fake_with_args(
+        "slow_reply",
+        vec!["--record-prompt".into(), output.display().to_string()],
+    )
+    .await?;
+    let id = &session["id"];
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let upload = send_rpc(&mut ws,4,"session.upload",Some(json!({"session_id":id,"name":"notes.txt","mime":"text/plain","offset":0,"total":5,"data":"bm90ZXM="}))).await?;
+    let path = upload["result"]["path"].as_str().expect("uploaded note");
+    let first = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id":id,"text":"first"})),
+    )
+    .await?;
+    assert!(first["error"].is_null(), "{first}");
+    let queued=send_rpc(&mut ws,6,METHOD_SESSION_PROMPT,Some(json!({"session_id":id,"text":"review","mode":"queue","prompt_id":"queued","attachments":[{"name":"notes.txt","path":path}]}))).await?;
+    assert!(queued["error"].is_null(), "{queued}");
+    std::fs::write(path, b"other")?;
+    let (failure, events) =
+        wait_for_event(&mut observer, |ev| ev["event"]["prompt_id"] == "queued").await?;
+    assert_eq!(failure["event"]["kind"], "queued_prompt_failed");
+    assert_eq!(
+        failure["event"]["text"],
+        "review\n\nAttached file: notes.txt"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| ev["event"]["kind"] == "prompt_submitted")
+            .count(),
+        1
+    );
+    let params: Value = serde_json::from_slice(&std::fs::read(output)?)?;
+    assert_eq!(params["prompt"][0]["text"], "first");
     harness.handle.shutdown().await;
     Ok(())
 }

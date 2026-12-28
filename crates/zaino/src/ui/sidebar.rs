@@ -22,6 +22,7 @@ use gpui::{
 use zaino_protocol::{SessionStateKind, UsageGetResult};
 
 use crate::assets::{FontFamilies, IconName};
+use crate::model::connection::OtherDaemonWaiting;
 use crate::model::workspaces::{Tab, Workspaces};
 use crate::model::{NavRoute, SidebarItem, SyncBadge};
 use crate::motion::Tween;
@@ -37,17 +38,13 @@ use crate::ui::shell::{
 use crate::ui::sync_row::{PulseRing, sync_tooltip};
 use crate::ui::title_bar::TitleBar;
 
-/// Formats a primary-modifier shortcut hint (`⌘` on macOS, `Ctrl+` elsewhere).
+#[cfg(test)]
 pub(crate) fn shortcut_label(key: &str, macos: bool) -> String {
     if macos {
         format!("⌘{key}")
     } else {
         format!("Ctrl+{key}")
     }
-}
-
-fn platform_shortcut(key: &str) -> String {
-    shortcut_label(key, cfg!(target_os = "macos"))
 }
 
 /// Formats the Daemon count in the Workspaces section header.
@@ -72,8 +69,12 @@ pub(crate) struct SidebarModel {
     pub(crate) show_github_tickets: bool,
     pub(crate) sync: SyncBadge,
     pub(crate) context_menu_target: Option<String>,
+    pub(crate) new_session_shortcut: Option<String>,
+    pub(crate) search_shortcut: Option<String>,
     /// Height of the usage view. `None` while there is no usage to show.
     pub(crate) usage_height: Option<f32>,
+    /// Waiting Sessions on the Daemons other than the selected one.
+    pub(crate) waiting_on_other_daemons: OtherDaemonWaiting,
 }
 
 /// Focus handles for keyboard navigation (`↑` / `↓` / `Enter` / `Esc`) across sidebar rows.
@@ -396,25 +397,28 @@ impl Sidebar {
         }
         let daemon_label = daemon_count_label(daemon_count);
         let count_selector = format!("workspaces-daemon-count-{daemon_label}");
-        let content = content.child(
-            crate::theme::typography(crate::theme::TextRole::Section)
-                .debug_selector(|| "workspaces-header".into())
-                .px(unit(10.0))
-                .py(unit(6.0))
-                .mt(unit(10.0))
-                .border_t_1()
-                .border_color(colors::BORDER_FAINT.to_hsla())
-                .text_color(colors::TEXT_MUTED.to_hsla())
-                .flex()
-                .items_center()
-                .justify_between()
-                .child("WORKSPACES")
-                .child(
-                    div()
-                        .debug_selector(move || count_selector.clone())
-                        .child(daemon_label),
-                ),
-        );
+        let waiting_row = self.other_daemons_waiting_row(&state.waiting_on_other_daemons, cx);
+        let content = content
+            .child(
+                crate::theme::typography(crate::theme::TextRole::Section)
+                    .debug_selector(|| "workspaces-header".into())
+                    .px(unit(10.0))
+                    .py(unit(6.0))
+                    .mt(unit(10.0))
+                    .border_t_1()
+                    .border_color(colors::BORDER_FAINT.to_hsla())
+                    .text_color(colors::TEXT_MUTED.to_hsla())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child("WORKSPACES")
+                    .child(
+                        div()
+                            .debug_selector(move || count_selector.clone())
+                            .child(daemon_label),
+                    ),
+            )
+            .children(waiting_row);
         if scroll_tree {
             content.child(crate::ui::scrollbar::scrolled("workspace-tree", tree).in_right_gutter())
         } else {
@@ -504,7 +508,7 @@ impl Render for Sidebar {
         let new_session_row = render_nav_row(
             "new-session-tab",
             "New session",
-            Some(platform_shortcut("N")),
+            state.new_session_shortcut.clone(),
             IconName::NewSession,
             state.new_session_active,
             self.focus.handle(SidebarItem::NewSession),
@@ -514,7 +518,7 @@ impl Render for Sidebar {
         let search_row = render_nav_row(
             "nav-search",
             "Search",
-            Some(platform_shortcut("K")),
+            state.search_shortcut.clone(),
             IconName::Search,
             false,
             self.focus.handle(SidebarItem::Search),

@@ -80,6 +80,8 @@ model = "agy-fast-2"
 
 The Daemon writes its active Lineup ID to `active-lineup.toml` in the Daemon config directory. `lineup.activate` checks each assigned Harness's local login prerequisites before it replaces that file. A refusal keeps the prior selection. `lineup.list` reports the selected ID and the definitions in the Store. New Sessions take a snapshot of the active Lineup's Role assignment. A missing definition or Role assignment produces an error before a Harness starts.
 
+`lineup.update` replaces one Role's `harness` and optional `model` in `lineups/<id>.toml`. It edits the existing TOML document so comments and other fields stay, refuses unknown Lineups or Roles and symlinks, enforces the Store file size limit, writes atomically with default Store permissions, and emits `config.changed` for the Lineup path. An absent or empty `model` removes the field and returns to the Harness default. A refusal or failed write leaves the file unchanged.
+
 An optional top-level `fallback` names another Lineup by filename stem in
 the same Store. Empty, missing and self-referencing targets fail validation.
 Optional `thresholds` map
@@ -143,6 +145,23 @@ The Daemon checks that generation can reproduce the edit from that source. It pr
 A successful adoption replaces the Store source atomically and updates the manifest hash to clear Drift. The native file retains its bytes and ownership. If the manifest write fails after the Store write, the caller gets an error that identifies the Store source containing the edit. The old manifest still reports Drift. Retrying the action can update the manifest without rewriting the Store file. Once the Store write starts, the Daemon attempts to finish the manifest update even if the request is cancelled.
 
 The same directory holds the Workspace registry, `workspaces.json`. Its optional `removing_worktrees` list names the Workspaces whose archive started to remove the checkout (see [Managed Workspaces](../ARCHITECTURE.md#managed-workspaces)). A Daemon keeps fields that it does not know.
+
+### Machine-local model catalog
+
+The Daemon stores `model-catalog.json` in its OS data directory. The file
+contains the last nonempty ACP model IDs for each Harness. For example,
+
+```json
+{"catalogs":{"opencode":["provider/model"]}}
+```
+
+The Daemon loads the file before serving Session lists. Missing, unreadable,
+malformed or oversized files give an empty catalog. The limit is 256 KiB.
+On ACP updates the Daemon preserves unknown top-level fields and other
+Harness entries. It replaces the file atomically with user-only permissions.
+If it cannot safely read or replace an existing file, it leaves that file
+unchanged and serves the new choices from memory. No CLI command or Store
+sync writes this file.
 
 ## 7. Project Files in Effective Config
 

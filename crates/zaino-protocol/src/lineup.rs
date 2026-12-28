@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub const METHOD_LINEUP_LIST: &str = "lineup.list";
 /// Checks login prerequisites and changes the Daemon's active Lineup.
 pub const METHOD_LINEUP_ACTIVATE: &str = "lineup.activate";
+/// Updates one Role assignment in a Store Lineup.
+pub const METHOD_LINEUP_UPDATE: &str = "lineup.update";
 /// A Daemon committed an active Lineup change.
 pub const NOTIFY_LINEUP_CHANGED: &str = "lineup.changed";
 
@@ -55,4 +57,18 @@ pub struct LineupListResult {
 pub struct LineupActivateParams {
     /// Lineup identifier.
     pub id: String,
+}
+
+/// Request to update one Role assignment in a Store Lineup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineupUpdateParams {
+    /// Lineup identifier.
+    pub id: String,
+    /// Role identifier.
+    pub role: String,
+    /// Harness identifier.
+    pub harness: String,
+    /// Optional model identifier. Absent or empty clears the Lineup default.
+    #[serde(default)]
+    pub model: Option<String>,
 }

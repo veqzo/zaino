@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
     Styled as _, Window, div,
@@ -9,10 +10,14 @@ use super::ZainoShell;
 use crate::theme::{colors, layout, unit};
 use crate::ui::KeyboardControl as _;
 
+/// Label shown while an automatic reconnect attempt is scheduled.
+pub(super) const RETRY_PENDING_LABEL: &str = "Retry pending";
+
 impl ZainoShell {
     pub(super) fn render_offline_page(
         &mut self,
         reason: String,
+        retry_pending: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
         now: Instant,
@@ -37,11 +42,21 @@ impl ZainoShell {
                         .gap(unit(12.0))
                         .child(
                             div()
-                                .debug_selector(|| "session-offline-reason".into())
-                                .truncate()
-                                .text_size(unit(12.0))
-                                .text_color(colors::TEXT_3.to_hsla())
-                                .child(reason),
+                                .flex()
+                                .min_w(unit(0.))
+                                .items_center()
+                                .gap(unit(8.0))
+                                .child(
+                                    div()
+                                        .debug_selector(|| "session-offline-reason".into())
+                                        .truncate()
+                                        .text_size(unit(12.0))
+                                        .text_color(colors::TEXT_3.to_hsla())
+                                        .child(reason),
+                                )
+                                .when(retry_pending, |row| {
+                                    row.child(retry_pending_label("offline-retry-pending"))
+                                }),
                         )
                         .child(self.offline_reconnect_button(cx)),
                 )
@@ -68,6 +83,9 @@ impl ZainoShell {
                     .text_color(colors::TEXT_3.to_hsla())
                     .child(reason),
             )
+            .when(retry_pending, |page| {
+                page.child(retry_pending_label("offline-retry-pending"))
+            })
             .child(self.offline_reconnect_button(cx))
     }
 
@@ -99,4 +117,14 @@ impl ZainoShell {
                     .child("Reconnect"),
             )
     }
+}
+
+pub(super) fn retry_pending_label(debug_selector: &'static str) -> gpui::Div {
+    gpui::div()
+        .debug_selector(move || debug_selector.into())
+        .flex_none()
+        .whitespace_nowrap()
+        .text_size(unit(12.0))
+        .text_color(colors::TEXT_3.to_hsla())
+        .child(RETRY_PENDING_LABEL)
 }

@@ -79,7 +79,13 @@ impl SessionManager {
         }
     }
 
-    fn emit_created(&self, record: &mut SessionRecord) {
+    async fn initialize_choices(&self, record: &mut SessionRecord, advertised: &serde_json::Value) {
+        apply_advertisement(record, advertised);
+        let changed = self.cache_advertisement(record).await;
+        self.save_catalogs_if_changed(changed).await;
+    }
+
+    fn emit_created(&self, record: &mut SessionRecord, missing_tools: bool) {
         record_and_emit(
             record,
             &self.notifications,
@@ -95,6 +101,12 @@ impl SessionManager {
                 &self.notifications,
                 SessionEventKind::ProgressChanged { progress },
             );
+        }
+        if missing_tools {
+            warn_missing_tools(record, &self.notifications);
+        }
+        if record.dto.model.is_some() || record.dto.mode.is_some() {
+            emit_selections(record, &self.notifications);
         }
     }
 
@@ -112,6 +124,7 @@ impl SessionManager {
         }
         let workspace = self.workspaces.get(&params.workspace_id)?;
         self.require_folder(&workspace.id).await?;
+        let project = self.workspaces.project_name(&workspace.id)?;
         let remote = self.workspaces.github_remote(&workspace.id)?;
         let binding = branch_binding(
             workspace.branch.as_deref(),
@@ -150,6 +163,9 @@ impl SessionManager {
 
         let now = now_epoch_ms();
         let dto = SessionDto {
+            branch: workspace.branch,
+            project,
+            supports_steer: acp.supports_steer(harness),
             progress: binding.map(|binding| zaino_protocol::SessionProgress {
                 binding: Some(binding),
                 ..zaino_protocol::SessionProgress::default()
@@ -188,6 +204,7 @@ impl SessionManager {
             applied_policies: launch.applied_policies.take().unwrap_or_default(),
             history: history::History::new_session(),
             writes: history::Writes::default(),
+            queue: std::collections::VecDeque::new(),
             active_turn: None,
             pending_permissions: PendingPermissions::default(),
             acp: Some(Arc::clone(&acp)),
@@ -199,7 +216,7 @@ impl SessionManager {
             archiving: false,
             store: self.store.clone(),
         };
-        apply_advertisement(&mut record, &advertised);
+        self.initialize_choices(&mut record, &advertised).await;
         let tree = if record.parent_id.is_some() {
             Some(self.tree.lock().await)
         } else {
@@ -224,16 +241,11 @@ impl SessionManager {
         record.relay = agent.relay;
         let in_rx = agent.in_rx;
         signals.publishing.cancel();
-        self.emit_created(&mut record);
-        if missing {
-            warn_missing_tools(&mut record, &self.notifications);
-        }
-        if record.dto.model.is_some() || record.dto.mode.is_some() {
-            emit_selections(&mut record, &self.notifications);
-        }
+        self.emit_created(&mut record, missing);
         let final_dto = record.dto.clone();
 
         let entry = Arc::new(SessionEntry {
+            attachments: Mutex::default(),
             calls: Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
             cancel: tokio_util::sync::CancellationToken::new(),
             record: Mutex::new(record),

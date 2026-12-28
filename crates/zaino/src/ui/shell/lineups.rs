@@ -1,5 +1,6 @@
 //! Lineup controls and per-Daemon results.
 
+mod editor;
 mod rows;
 #[cfg(all(test, debug_assertions))]
 mod tests;
@@ -46,10 +47,12 @@ pub(super) struct Lineups {
     pub(super) daemons: crate::model::shared::Shared<Vec<DaemonLineups>>,
     clients: Vec<Arc<dyn DaemonClient>>,
     task: Option<gpui::Task<()>>,
+    save_task: Option<gpui::Task<()>>,
     refresh_pending: bool,
     pending_switch: Option<String>,
     choice: Option<String>,
     pub(super) role: Option<String>,
+    editor: Option<editor::RoleEditor>,
     pub(super) highlight: Rc<RefCell<Option<Tween>>>,
     pub(super) orb: Entity<Orb>,
     pub(super) orb_bounds: crate::ui::animation_slot::AnimationSlot,
@@ -64,10 +67,12 @@ impl Lineups {
             daemons: crate::model::shared::Shared::default(),
             clients: Vec::new(),
             task: None,
+            save_task: None,
             refresh_pending: false,
             pending_switch: None,
             choice: None,
             role: None,
+            editor: None,
             highlight: Rc::new(RefCell::new(None)),
             orb: cx.new(|_| Orb::new()),
             orb_bounds,
@@ -139,10 +144,12 @@ impl Lineups {
                 .collect(),
         );
         self.task = None;
+        self.save_task = None;
         self.refresh_pending = false;
         self.pending_switch = None;
         self.choice = None;
         self.role = None;
+        self.editor = None;
         *self.highlight.borrow_mut() = None;
     }
 }
@@ -221,6 +228,8 @@ pub(super) struct LineupsSnapshot {
     daemons: Arc<Vec<DaemonLineups>>,
     choice: Option<String>,
     role: Option<String>,
+    editor: Option<editor::RoleEditor>,
+    models: BTreeMap<String, Vec<String>>,
     busy: bool,
     table_height: Option<f32>,
     reduce_motion: bool,
@@ -236,6 +245,7 @@ pub(super) struct LineupsPage {
     usage_table: Entity<super::usage::UsageTable>,
     fonts: FontFamilies,
     model: Option<Subscription>,
+    edit_focus: Option<gpui::FocusHandle>,
 }
 
 pub(super) fn lineups_snapshot_from(shell: &ZainoShell, reduce_motion: bool) -> LineupsSnapshot {
@@ -243,6 +253,8 @@ pub(super) fn lineups_snapshot_from(shell: &ZainoShell, reduce_motion: bool) -> 
         daemons: shell.lineups.daemons.arc(),
         choice: shell.lineups.choice.clone(),
         role: shell.lineups.role.clone(),
+        editor: shell.lineups.editor.clone(),
+        models: shell.workspace_shell.model.model_catalogs().clone(),
         busy: shell.lineups.busy(),
         table_height: super::usage::table_height_design(&shell.usage),
         reduce_motion,
@@ -317,6 +329,7 @@ impl LineupsPage {
             usage_table,
             fonts,
             model: None,
+            edit_focus: None,
         }
     }
 
@@ -431,6 +444,9 @@ impl Render for LineupsPage {
         let Some(snapshot) = self.snapshot.clone() else {
             return div();
         };
+        if snapshot.editor.is_none() {
+            self.edit_focus = None;
+        }
         let lineups = &snapshot;
         let definitions = definitions(lineups);
         let active = active_id(lineups);
@@ -542,7 +558,7 @@ impl Render for LineupsPage {
         );
         if let Some(lineup) = preview {
             let selected_role = selected_role(lineups, lineup);
-            body = body.child(self.render_lineup_card(lineup, selected_role, cx));
+            body = body.child(self.render_lineup_card(lineup, selected_role, lineups, cx));
         } else if busy {
             body = body.child("Loading Lineups…");
         } else if lineups.daemons.is_empty() {
@@ -609,6 +625,7 @@ impl LineupsPage {
         &self,
         lineup: &LineupDto,
         selected_role: Option<&str>,
+        lineups: &LineupsSnapshot,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let roles = sorted_roles(lineup);
@@ -645,7 +662,6 @@ impl LineupsPage {
             let icon_selector = format!("lineup-role-icon-{role}");
             let name_selector = format!("lineup-role-name-{role}");
             let harness_selector = format!("lineup-role-harness-{role}");
-            let model_selector = format!("lineup-role-model-{role}");
             let click_role = role.to_owned();
             let shell = self.shell.clone();
             let tile = div()
@@ -718,16 +734,7 @@ impl LineupsPage {
                                     .child(name),
                             ),
                     )
-                    .child(
-                        div()
-                            .debug_selector(move || model_selector.clone())
-                            .flex_none()
-                            .font_family(self.fonts.mono.clone())
-                            .font_features(crate::theme::mono_no_ligatures())
-                            .text_size(unit(12.0))
-                            .text_color(colors::TEXT_3.to_hsla())
-                            .child(model),
-                    ),
+                    .child(self.model_editor_cell(lineup, role, assignment, model, lineups, cx)),
             );
         }
 
@@ -753,7 +760,6 @@ impl LineupsPage {
             .min_h(unit(274.0))
             .flex()
             .items_stretch()
-            .overflow_hidden()
             .child(left)
             .when(total != 0, |card| card.child(orb_column))
     }

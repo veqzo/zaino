@@ -7062,6 +7062,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "image",
  "memchr",
  "nix",
  "notify",

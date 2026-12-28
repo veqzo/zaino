@@ -89,8 +89,12 @@ fn path_parts_equal(left: &str, right: &str) -> bool {
 impl Timeline {
     pub(super) fn message_text(&self, seq: u64) -> Option<String> {
         let index = self.rows.iter().position(|row| row.seq == seq)?;
-        let boundary =
-            |row: &Row| matches!(row.content, Content::User(_) | Content::ChildResult(_));
+        let boundary = |row: &Row| {
+            matches!(
+                row.content,
+                Content::User(_) | Content::QueuedFailure(_) | Content::ChildResult(_)
+            )
+        };
         let start = self.rows[..index]
             .iter()
             .rposition(boundary)
@@ -397,7 +401,7 @@ impl ZainoShell {
         let workspace_path = self
             .workspace_shell
             .model
-            .session(session_id)
+            .session_record(session_id)
             .and_then(|session| self.workspace_shell.model.workspace(&session.workspace_id))
             .map(|workspace| workspace.path.clone());
         let (full, name) = match resolve_file_link(&editor, workspace_path.as_deref(), file_ref) {
@@ -444,7 +448,7 @@ impl ZainoShell {
         let workspace_path = self
             .workspace_shell
             .model
-            .session(id)
+            .session_record(id)
             .and_then(|session| self.workspace_shell.model.workspace(&session.workspace_id))
             .map(|workspace| workspace.path.clone());
         let settings_page = self.settings_page.clone();

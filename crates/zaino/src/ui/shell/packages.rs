@@ -477,6 +477,7 @@ mod tests {
                     .update(cx, super::SkillPackagesPage::packages_close_dialog);
                 *shell.connection = ConnectionState::Offline {
                     reason: "Disconnected".into(),
+                    retry_pending: false,
                 };
                 shell.retry_focus_pending = true;
                 cx.notify();

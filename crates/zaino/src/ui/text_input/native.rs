@@ -1,7 +1,7 @@
 use gpui::{App, Bounds, InputHandler, Pixels, Point, UTF16Selection, Window};
 use std::{ops::Range, rc::Rc};
 
-use super::{Composition, Field, FieldLayout, Selection};
+use super::{ChangeOrigin, Composition, Field, FieldLayout, Selection};
 
 pub(super) struct NativeInput {
     pub(super) field: Field,
@@ -113,7 +113,7 @@ impl InputHandler for NativeInput {
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
         if self.field.focus.is_focused(window) && self.field.editor.borrow().composition.is_some() {
-            self.field.commit(window, cx);
+            self.field.commit(ChangeOrigin::Edit, window, cx);
         }
     }
 

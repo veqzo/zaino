@@ -2684,6 +2684,48 @@ async fn archive_refusal_names_submodules_and_uncommitted_changes() -> anyhow::R
     Ok(())
 }
 
+#[tokio::test]
+async fn legacy_worktree_search_uses_the_main_repository_without_rewriting_metadata()
+-> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    register_fake_harness(&managed.harness.handle, "echo", None, vec![]);
+    let created = send_rpc(
+        &mut managed.ws,
+        4,
+        "session.create",
+        Some(json!({"workspace_id": managed.id, "harness": "fake"})),
+    )
+    .await?;
+    let session = &created["result"]["session"];
+    assert_eq!(session["branch"], "feature/kept");
+    assert_eq!(session["project"], "repo");
+    let id = session["id"].as_str().context("Session ID")?;
+    let tmp = managed.harness.tmp;
+    managed.harness.handle.shutdown().await;
+    let path = tmp.path().join("data/sessions").join(id).join("meta.json");
+    let mut meta: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let dto = meta["dto"].as_object_mut().context("Session metadata")?;
+    dto.remove("branch");
+    dto.remove("project");
+    let legacy = serde_json::to_vec(&meta)?;
+    std::fs::write(&path, &legacy)?;
+
+    let daemon = SessionTestHarness::start_in(tmp, false).await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let list = send_rpc(
+        &mut ws,
+        2,
+        "session.list",
+        Some(json!(zaino_protocol::SessionListParams::all())),
+    )
+    .await?;
+    assert_eq!(list["result"]["sessions"][0]["project"], "repo");
+    assert_eq!(std::fs::read(path)?, legacy);
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
 /// A managed worktree with one tracked file, made through the Daemon.
 struct Managed {
     harness: SessionTestHarness,
@@ -3310,4 +3352,43 @@ async fn a_replaced_git_directory_is_watched_again() -> anyhow::Result<()> {
         anyhow::bail!("out of request IDs")
     })
     .await?
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn archive_requires_confirmation_for_git_warnings() -> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    std::os::unix::fs::symlink("missing", managed.checkout.join(".gitignore"))?;
+    let tracked = managed.checkout.join("tracked");
+    std::fs::write(&tracked, "draft")?;
+
+    let refused = managed.archive(false).await?;
+    assert!(error_text(&refused).contains(".gitignore"), "{refused}");
+    assert!(
+        error_text(&refused).contains("confirmation required"),
+        "{refused}"
+    );
+    assert_eq!(std::fs::read_to_string(tracked)?, "draft");
+    let archived = managed.archive(true).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}
+
+#[tokio::test]
+async fn client_archive_with_corrupt_index_requires_force() -> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    let gitdir = std::fs::read_to_string(managed.checkout.join(".git"))?;
+    let admin = Path::new(gitdir.trim().strip_prefix("gitdir: ").context("gitdir")?);
+    std::fs::write(admin.join("index"), "invalid")?;
+    let tracked = managed.checkout.join("tracked");
+    std::fs::write(&tracked, "draft")?;
+
+    let refused = managed.archive(false).await?;
+    assert!(error_text(&refused).contains("Git"), "{refused}");
+    assert_eq!(std::fs::read_to_string(tracked)?, "draft");
+    assert_eq!(std::fs::read_to_string(admin.join("index"))?, "invalid");
+
+    let archived = managed.archive(true).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
 }

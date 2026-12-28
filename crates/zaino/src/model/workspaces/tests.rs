@@ -110,6 +110,8 @@ async fn workspace_tabs_remember_selection_and_archive_removes_foreign_tabs() {
     assert_eq!(shell.tabs(), []);
     daemon
         .session_prompt(SessionPromptParams {
+            attachments: Vec::new(),
+            mode: zaino_protocol::PromptMode::Immediate,
             session_id: first.clone(),
             text: "Review changes".into(),
             paths: Vec::new(),
@@ -357,6 +359,9 @@ fn workspace_notifications(app: &mut gpui::TestAppContext) {
 
 fn test_session(id: &str, latest_seq: u64, state: SessionStateKind) -> SessionDto {
     SessionDto {
+        branch: None,
+        project: None,
+        supports_steer: false,
         progress: None,
         id: id.into(),
         workspace_id: "a".into(),
@@ -404,6 +409,7 @@ fn test_snapshot(daemon: &DaemonId, sessions: Vec<SessionDto>) -> WorkspaceSnaps
         })
         .collect();
     WorkspaceSnapshot {
+        model_catalogs: BTreeMap::new(),
         workspaces,
         sessions,
     }

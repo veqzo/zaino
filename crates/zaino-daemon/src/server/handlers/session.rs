@@ -63,8 +63,13 @@ pub(super) async fn handle_session_list(
         .list(parsed)
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
-    bound_sessions_for_wire(&mut sessions, SESSION_WIRE_BUDGET);
-    to_json(&SessionListResult { sessions })
+    let model_catalogs = state.sessions.model_catalogs().await;
+    let bytes = serde_json::to_vec(&model_catalogs).map_or(0, |json| json.len());
+    bound_sessions_for_wire(&mut sessions, SESSION_WIRE_BUDGET.saturating_sub(bytes));
+    to_json(&SessionListResult {
+        sessions,
+        model_catalogs,
+    })
 }
 
 pub(super) async fn handle_session_get(
@@ -134,11 +139,11 @@ pub(super) async fn handle_session_prompt(
             .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         // A completion can be stale or supplied by another Client. Resolve
         // again before recording the turn and pass only checked URIs to ACP.
+        let paths = parsed.paths.clone();
         super::run_blocking(move || {
             let invalid = || JsonRpcError::invalid_params("invalid Workspace path reference");
             let root = crate::workspace::reference_root(&workspace.path).map_err(|_| invalid())?;
-            parsed
-                .paths
+            paths
                 .into_iter()
                 .map(|selected| {
                     let (path, _) = crate::workspace::resolve_reference(&root, &selected.path)
@@ -153,7 +158,7 @@ pub(super) async fn handle_session_prompt(
     };
     let mut session = state
         .sessions
-        .prompt(&parsed.session_id, parsed.text, resources, parsed.prompt_id)
+        .prompt(parsed, resources)
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
     bound_session_for_wire(&mut session, SESSION_WIRE_BUDGET);

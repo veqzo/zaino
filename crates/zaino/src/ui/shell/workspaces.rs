@@ -41,6 +41,7 @@ const WORKSPACE_REFRESH: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(super) struct WorkspaceShell {
+    pub(super) refresh_lists: Arc<tokio::sync::Notify>,
     pub(super) model: crate::model::shared::Shared<Workspaces>,
     new_session: new_session::Draft,
     drawer: diff::Drawer,
@@ -160,6 +161,7 @@ impl ZainoShell {
             &*self.connection,
             ConnectionState::Connected { capabilities, .. } if capabilities.list_notifications
         );
+        let refresh = self.workspace_shell.refresh_lists.clone();
         let mut lists = ListFeed::new(client.as_ref(), announces);
         #[cfg(all(test, debug_assertions))]
         let layout_load = self.workspace_shell.layout_load.take();
@@ -246,6 +248,7 @@ impl ZainoShell {
                 // A failed read is tried again on the next tick.
                 stale &= !current;
                 tokio::select! {
+                    () = refresh.notified() => stale = true,
                     () = lists.changed() => stale = true,
                     () = &mut tick => {
                         tick = executor.timer(WORKSPACE_REFRESH);
@@ -554,7 +557,7 @@ impl ZainoShell {
             return self.render_view_tab(window, cx);
         }
         if let Some(Tab::Session(id)) = active.as_ref()
-            && let Some(session) = self.workspace_shell.model.session(id).cloned()
+            && let Some(session) = self.workspace_shell.model.session_record(id).cloned()
         {
             return div()
                 .size_full()
@@ -591,7 +594,7 @@ impl ZainoShell {
             Some(Tab::Session(id)) => self
                 .workspace_shell
                 .model
-                .session(&id)
+                .session_record(&id)
                 .map_or_else(|| "Session".into(), |session| session_title(session)),
             Some(Tab::Diff { path, .. }) => path,
             Some(Tab::View { title, .. }) => title,

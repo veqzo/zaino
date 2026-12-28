@@ -129,12 +129,53 @@ impl AcpClient {
                 Some(ACP_HANDSHAKE_TIMEOUT),
             )
             .await?;
+        self.prompt_images.store(
+            result["agentCapabilities"]["promptCapabilities"]["image"].as_bool() == Some(true),
+            Ordering::Relaxed,
+        );
         let supports_load = result
             .get("agentCapabilities")
             .and_then(|caps| caps.get("loadSession"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        self.steering.get_or_init(|| {
+            result
+                .pointer("/_meta/steering/supported")
+                .and_then(Value::as_bool)
+                == Some(true)
+        });
         Ok(supports_load)
+    }
+
+    pub(crate) fn supports_steer(&self, harness: Option<zaino_harness::Harness>) -> bool {
+        self.steering.get() == Some(&true)
+            && harness.is_none_or(zaino_harness::Harness::supports_steer)
+    }
+
+    pub(crate) async fn steer(
+        &self,
+        id: &str,
+        text: &str,
+        attachment: Option<String>,
+    ) -> Result<(), AcpError> {
+        let method = "_session/steering";
+        let mut blocks = vec![json!({"type":"text","text":text})];
+        blocks.extend(attachment.map(|description| json!({"type":"text","text":description})));
+        let params = json!({
+            "sessionId": id,
+            "prompt": blocks,
+            "_meta": {"steering":{"idleBehavior":"promptRequired"}}
+        });
+        let result = self
+            .request(method, params, Some(ACP_HANDSHAKE_TIMEOUT))
+            .await?;
+        if result["outcome"] != "injected" {
+            return Err(AcpError::InvalidResponse {
+                method,
+                detail: "Harness did not confirm steering the running turn".into(),
+            });
+        }
+        Ok(())
     }
 
     /// Creates an ACP Session and returns its ID and advertised selections.
@@ -376,11 +417,12 @@ impl AcpClient {
     }
 
     /// Sends `session/prompt` and returns the ACP `stopReason`.
-    pub(crate) async fn prompt(
+    pub(in crate::session) async fn prompt(
         &self,
         agent_session_id: &str,
         text: &str,
         paths: &[super::super::PromptResource],
+        attachment: Option<super::super::upload::VerifiedAttachment>,
     ) -> Result<String, AcpError> {
         let send = |blocks: Vec<Value>| {
             self.request(
@@ -403,11 +445,21 @@ impl AcpClient {
         if offset < text.len() || blocks.is_empty() {
             blocks.push(json!({"type":"text","text":&text[offset..]}));
         }
+        let fallback = attachment
+            .as_ref()
+            .map(|file| json!({"type":"text","text":file.text}));
+        let image = attachment
+            .and_then(|file| file.image)
+            .filter(|_| self.prompt_images.load(Ordering::Relaxed));
+        let has_image = image.is_some();
+        blocks.extend(image.or_else(|| fallback.clone()));
         // Retry only on explicit invalid params. Transport errors leave the
         // outcome of a turn unknown.
         let result = match send(blocks).await {
-            Err(AcpError::Rpc { code: -32602, .. }) if offset > 0 => {
-                send(vec![json!({"type":"text","text":text})]).await
+            Err(AcpError::Rpc { code: -32602, .. }) if offset > 0 || has_image => {
+                let mut plain = vec![json!({"type":"text","text":text})];
+                plain.extend(fallback);
+                send(plain).await
             }
             other => other,
         };

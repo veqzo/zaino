@@ -1,38 +1,168 @@
 use super::{IsolatedCheckout, ProgramTable, Result, WorkspaceGitAccess, bail};
-pub(super) fn check_clean_checkout(programs: &ProgramTable, repo: &IsolatedCheckout) -> Result<()> {
-    let entries = repo.run(
-        programs,
-        &["ls-files", "--stage", "-z"],
-        WorkspaceGitAccess::ReadOnly,
-    )?;
+use super::{
+    WorkspaceManager, common_dir, ensure_no_nested_worktree, git, in_daemon_slot, is_missing,
+    verify_and_resolve_common_dir, with_isolated_checkout,
+};
+use anyhow::{Context, ensure};
+use std::fs;
+use std::path::Path;
+fn check_checkout(programs: &ProgramTable, repo: &IsolatedCheckout, force: bool) -> Result<()> {
+    let entries = repo
+        .run(
+            programs,
+            &["ls-files", "--stage", "-z"],
+            WorkspaceGitAccess::ReadOnly,
+        )
+        .context("Cannot verify Git checkout state")?;
     let submodules = entries
         .stdout
         .split(|byte| *byte == 0)
         .any(|entry| entry.starts_with(b"160000 "));
     // Recursive status loads each submodule's own config, so
     // `--ignore-submodules=dirty` keeps it out of the submodules.
-    let status = repo.run(
-        programs,
-        &[
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--ignore-submodules=dirty",
-        ],
-        WorkspaceGitAccess::ReadOnly,
-    )?;
-    let dirty = !status.stdout.is_empty();
-    // One refusal names every reason: a confirmed archive skips both checks.
-    match (submodules, dirty) {
-        (false, false) => Ok(()),
-        (false, true) => {
-            bail!("worktree has uncommitted changes; confirmation required")
+    let status = repo
+        .run(
+            programs,
+            &[
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "--ignore-submodules=dirty",
+            ],
+            WorkspaceGitAccess::ReadOnly,
+        )
+        .context("Cannot verify Git checkout state")?;
+    if force {
+        return Ok(());
+    }
+    let mut reasons = Vec::new();
+    if submodules {
+        reasons.push("contains submodules".to_owned());
+    }
+    if !status.stdout.is_empty() {
+        reasons.push("has uncommitted changes".to_owned());
+    }
+    for output in [entries, status] {
+        if !output.stderr.is_empty() {
+            let warning = crate::git::redact_git_text(output.stderr_lossy().trim());
+            reasons.push(format!(
+                "Git warning: {}",
+                warning.chars().take(512).collect::<String>()
+            ));
         }
-        (true, false) => {
-            bail!("worktree contains submodules; confirmation required")
+    }
+    ensure!(
+        reasons.is_empty(),
+        "worktree {}; confirmation required",
+        reasons.join(" and ")
+    );
+    Ok(())
+}
+
+impl WorkspaceManager {
+    pub(crate) fn check_child(
+        &self,
+        programs: &ProgramTable,
+        caller: &zaino_protocol::SessionDto,
+        id: &str,
+        force: bool,
+    ) -> Result<()> {
+        ensure!(id != caller.workspace_id, "Cannot archive own Workspace");
+        let owner = self
+            .inner
+            .lock()
+            .map_err(|_| super::super::WorkspaceError::LockPoisoned)?
+            .created_by_session_id
+            .get(id)
+            .cloned();
+        ensure!(
+            owner.as_deref() == Some(&caller.id),
+            "Only the Workspace creator can archive it"
+        );
+        let (path, common) = self.managed_worktree(id)?;
+        self.scoped_workspace(programs, &caller.workspace_id, id)?;
+        let source = self.get(&caller.workspace_id)?;
+        ensure!(
+            in_daemon_slot(&path)
+                && dunce::canonicalize(&path)? == path
+                && !same_file::is_same_file(Path::new(&source.path), &path)?,
+            "Unsafe Workspace path"
+        );
+        let verified = verify_and_resolve_common_dir(programs, &path)?;
+        ensure!(
+            verified.is_linked_worktree && verified.common_dir == common,
+            "Expected linked worktree"
+        );
+        ensure!(
+            fs::symlink_metadata(verified.git_dir.join("index"))
+                .context("Missing Git index")?
+                .is_file(),
+            "Unsafe Git index"
+        );
+        ensure_no_nested_worktree(programs, &common, &path, true)?;
+        self.check_archive(programs, id, force)?;
+        if force {
+            // A child archive must still verify the checkout after confirmation.
+            with_isolated_checkout(programs, &path, &common, |repo| {
+                check_checkout(programs, repo, true)
+            })?;
         }
-        (true, true) => {
-            bail!("worktree contains submodules and has uncommitted changes; confirmation required")
+        let local = git(
+            programs,
+            &path,
+            &["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"],
+        )?;
+        ensure!(local.stderr.is_empty(), "Cannot verify remote Git state");
+        ensure!(
+            force || local.stdout.is_empty(),
+            "Worktree has unpushed commits"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn check_archive(
+        &self,
+        programs: &ProgramTable,
+        id: &str,
+        force: bool,
+    ) -> Result<()> {
+        let (path, common) = self.managed_worktree(id)?;
+        self.restore_interrupted_removal(programs, id, &path, &common)?;
+        if !path.try_exists()? {
+            ensure!(is_missing(&path), "managed worktree path has changed");
+            return Ok(());
         }
+        // Equal only when no part of the path is a link or a junction.
+        ensure!(
+            dunce::canonicalize(&path)? == path,
+            "managed worktree path has changed"
+        );
+        match fs::symlink_metadata(path.join(".git")) {
+            Ok(metadata) if metadata.is_file() => {
+                let top = git(programs, &path, &["rev-parse", "--show-toplevel"])?;
+                ensure!(
+                    dunce::canonicalize(top.stdout_lossy().trim_end_matches(['\r', '\n']))? == path
+                        && common_dir(programs, &path)? == common,
+                    "managed worktree path has changed"
+                );
+                ensure_no_nested_worktree(programs, &common, &path, false)?;
+                if !force {
+                    with_isolated_checkout(programs, &path, &common, |repo| {
+                        check_checkout(programs, repo, false)
+                    })?;
+                }
+            }
+            // `git worktree remove` stopped part way, for example on an open file.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ensure!(in_daemon_slot(&path), "managed worktree path has changed");
+                ensure_no_nested_worktree(programs, &common, &path, true)?;
+                ensure!(
+                    force,
+                    "worktree Git data is missing and Zaino cannot check for uncommitted changes; confirmation required"
+                );
+            }
+            _ => bail!("managed worktree path has changed"),
+        }
+        Ok(())
     }
 }

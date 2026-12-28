@@ -12,6 +12,64 @@ pub(super) struct RowFrame<'a> {
 }
 
 impl Sidebar {
+    pub(super) fn other_daemons_waiting_row(
+        &self,
+        waiting: &OtherDaemonWaiting,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<Div>> {
+        let oldest = waiting.oldest.as_ref()?;
+        if waiting.count == 0 {
+            return None;
+        }
+        let count = waiting.count;
+        let label_selector = "sidebar-other-waiting-label-needs you".to_owned();
+        let count_selector = format!("sidebar-other-waiting-count-{count}");
+        let daemon = oldest.daemon.0.clone();
+        let session_id = oldest.session_id.clone();
+        let shell = self.shell.clone();
+        Some(
+            div()
+                .id("sidebar-other-waiting")
+                .debug_selector(|| "sidebar-other-waiting".into())
+                .flex_shrink_0()
+                .h(unit(SESSION_ROW_HEIGHT))
+                .px(unit(10.0))
+                .rounded(unit(layout::ROW_RADIUS))
+                .flex()
+                .items_center()
+                .gap(unit(8.0))
+                .cursor_pointer()
+                .text_size(unit(12.5))
+                .text_color(colors::ACCENT_TEXT.to_hsla())
+                .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    let daemon = daemon.clone();
+                    let session_id = session_id.clone();
+                    drop(shell.update(cx, |shell, cx| {
+                        shell.open_waiting_session(daemon, session_id, cx);
+                    }));
+                }))
+                .child(
+                    div()
+                        .size(unit(6.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(colors::ACCENT.to_hsla()),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || label_selector.clone())
+                        .flex_1()
+                        .child("needs you"),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || count_selector.clone())
+                        .child(count.to_string()),
+                ),
+        )
+    }
+
     pub(super) fn workspace_group(
         &self,
         workspace: &OwnedByDaemon<zaino_protocol::WorkspaceDto>,

@@ -7,19 +7,15 @@ actions!(zaino, [Quit]);
 
 impl ZainoShell {
     /// Routes application Quit and last-window close through owned Daemon cleanup.
-    /// On macOS it also sets the menu bar and the window keys.
+    /// Registers window shortcuts on all platforms and installs menus on macOS.
     pub fn register_quit(shell: &Entity<Self>, cx: &mut App) {
         cx.set_quit_mode(QuitMode::Explicit);
-        if TitleBarOs::current(cx) == TitleBarOs::Macos {
-            cx.bind_keys([gpui::KeyBinding::new("cmd-q", Quit, None)]);
-            let window_menu = window_actions::register(cx);
-            cx.set_menus([
-                gpui::Menu::new("Zaino").items([gpui::MenuItem::action("Quit Zaino", Quit)]),
-                window_menu,
-            ]);
-        } else {
-            cx.bind_keys([gpui::KeyBinding::new("ctrl-q", Quit, None)]);
+        let macos = TitleBarOs::current(cx) == TitleBarOs::Macos;
+        window_actions::register_handlers(cx, macos);
+        if macos {
+            Self::install_menus(cx);
         }
+        shell.update(cx, |shell, _| shell.menus_installed = macos);
         let owner = shell.clone();
         cx.on_action(move |_: &Quit, cx| Self::request_quit(&owner, cx));
         let owner = shell.clone();
@@ -29,6 +25,13 @@ impl ZainoShell {
             }
         })
         .detach();
+    }
+
+    pub(super) fn install_menus(cx: &App) {
+        cx.set_menus([
+            gpui::Menu::new("Zaino").items([gpui::MenuItem::action("Quit Zaino", Quit)]),
+            window_actions::menu(),
+        ]);
     }
 
     /// Registers the system close request before the first frame.
@@ -60,7 +63,7 @@ impl ZainoShell {
         }
     }
 
-    fn quit(owner: &Entity<Self>, cx: &mut App) {
+    pub(super) fn quit(owner: &Entity<Self>, cx: &mut App) {
         owner.update(cx, |shell, cx| {
             if shell.quitting {
                 return;
@@ -72,6 +75,9 @@ impl ZainoShell {
                     peer.settings_page
                         .update(cx, |page, _| page.cancel_rtk_status());
                     peer.quitting = true;
+                    peer.auto_reconnect = false;
+                    peer.reconnect_timer = None;
+                    peer.notification_listener = None;
                     peer.workspace_shell.watch = None;
                     (peer.connecting.take(), peer.workspace_shell.save.take())
                 });
@@ -80,8 +86,12 @@ impl ZainoShell {
             shell
                 .settings_page
                 .update(cx, |page, _| page.cancel_rtk_status());
+            shell.auto_reconnect = false;
+            shell.reconnect_timer = None;
+            shell.notification_listener = None;
             // A quit during startup must also collect the child the launcher is still starting.
             let connecting = shell.connecting.take();
+            let owner_ssh = shell.ssh.take();
             shell.workspace_shell.watch = None;
             let workspace_save = shell.workspace_shell.save.take();
             cx.spawn(async move |this, cx| {
@@ -98,8 +108,14 @@ impl ZainoShell {
                         tracing::warn!(%err,"Remote tab writer stopped during quit");
                     }
                 }
+                if let Some(ssh) = owner_ssh {
+                    ssh.stop().await;
+                }
                 if let Some(connecting) = connecting {
                     connecting.await;
+                }
+                if let Ok(Some(ssh)) = this.update(cx, |shell, _| shell.ssh.take()) {
+                    ssh.stop().await;
                 }
                 let owned_daemon = this.update(cx, |shell, _| {
                     shell

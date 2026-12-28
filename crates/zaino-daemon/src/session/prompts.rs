@@ -1,7 +1,6 @@
 use super::acp::{AcpClient, AcpError, SelectionKind};
 use super::permissions::request_permission;
 
-use super::selections::{apply_advertisement, emit_selections};
 use super::{
     ActiveTurn, PromptResource, SessionEntry, SessionError, SessionManager, StartedAgent,
     discovery, progress, record_and_emit, set_state, warn_missing_tools, warn_session,
@@ -12,12 +11,22 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 #[cfg(any(test, feature = "test-support"))]
 use std::time::Duration;
-use zaino_protocol::{SessionDto, SessionEventKind, SessionStateKind};
+use zaino_protocol::upload::{PromptAttachment, timeline_text};
+use zaino_protocol::{SessionDto, SessionEventKind, SessionPromptParams, SessionStateKind};
+
+pub(super) struct QueuedPrompt {
+    attachments: Vec<PromptAttachment>,
+    text: String,
+    paths: Vec<PromptResource>,
+    prompt_id: Option<zaino_protocol::PromptId>,
+}
 
 pub(super) enum PromptSource {
     Client {
+        attachments: Vec<PromptAttachment>,
         paths: Vec<PromptResource>,
         prompt_id: Option<zaino_protocol::PromptId>,
+        queued: Option<Arc<QueuedPrompt>>,
     },
     Parent,
     /// Intentionally non-forwarding: limits how far untrusted child text travels
@@ -26,6 +35,22 @@ pub(super) enum PromptSource {
         session_id: String,
         turn: u64,
     },
+}
+
+impl PromptSource {
+    fn prompt_id(&self) -> Option<&zaino_protocol::PromptId> {
+        match self {
+            Self::Client { prompt_id, .. } => prompt_id.as_ref(),
+            Self::Child { .. } | Self::Parent => None,
+        }
+    }
+
+    fn attachments(&self) -> &[PromptAttachment] {
+        match self {
+            Self::Client { attachments, .. } => attachments,
+            Self::Child { .. } | Self::Parent => &[],
+        }
+    }
 }
 
 fn is_first_prompt(source: &PromptSource, record: &super::SessionRecord) -> bool {
@@ -69,11 +94,13 @@ fn prompt_submitted_event(
         },
         PromptSource::Client {
             paths: selected,
+            attachments,
             prompt_id,
+            ..
         } => {
             *paths = selected;
             SessionEventKind::PromptSubmitted {
-                text: text.to_owned(),
+                text: timeline_text(text, &attachments),
                 prompt_id,
             }
         }
@@ -199,17 +226,166 @@ impl PromptCompletion {
     }
 }
 
+fn check_queue(
+    guard: &super::SessionRecord,
+    source: &PromptSource,
+    session_id: &str,
+) -> Result<(), SessionError> {
+    if let PromptSource::Client {
+        queued: Some(item), ..
+    } = source
+    {
+        if !guard
+            .queue
+            .front()
+            .is_some_and(|head| Arc::ptr_eq(head, item))
+        {
+            return Err(SessionError::NoActiveTurn {
+                id: session_id.to_owned(),
+            });
+        }
+    } else if !guard.queue.is_empty() {
+        return Err(SessionError::Busy {
+            id: session_id.to_owned(),
+            state: guard.dto.state,
+        });
+    }
+
+    Ok(())
+}
 impl SessionManager {
+    async fn steer(&self, prompt: SessionPromptParams) -> Result<SessionDto, SessionError> {
+        let SessionPromptParams {
+            session_id,
+            text,
+            paths,
+            attachments,
+            prompt_id,
+            mode: _,
+        } = prompt;
+        let session_id = session_id.as_str();
+        let entry = self.lookup(session_id).await?;
+        let _lifecycle = entry.lifecycle.lock().await;
+        let (acp, agent_id) = {
+            let record = self.loaded(&entry).await?;
+            if !record.dto.supports_steer {
+                return Err(SessionError::SelectionNotAdvertised("steering capability"));
+            }
+            if prompt_id
+                .as_ref()
+                .is_some_and(|id| record.history.seen_prompt_id(id))
+            {
+                return Ok(record.dto.clone());
+            }
+            if !paths.is_empty()
+                || record.dto.archived
+                || record
+                    .active_turn
+                    .as_ref()
+                    .is_none_or(|turn| turn.cancel_requested)
+            {
+                return Err(SessionError::Acp(AcpError::InvalidResponse {
+                    method: "_session/steering",
+                    detail: "Steer requires a running turn and plain text".into(),
+                }));
+            }
+            record
+                .acp
+                .clone()
+                .zip(record.agent_session_id.clone())
+                .ok_or_else(|| SessionError::NotRunning {
+                    id: session_id.to_owned(),
+                })?
+        };
+        let attachment = entry.verify_attachment(&attachments, false).await?;
+        if attachments
+            .iter()
+            .any(|a| zaino_protocol::upload::image_type(&a.name).is_some())
+        {
+            return Err(SessionError::Acp(AcpError::InvalidResponse {
+                method: "_session/steering",
+                detail: "Steer does not support image attachments. Use Queue or Interrupt instead."
+                    .into(),
+            }));
+        }
+        acp.steer(&agent_id, &text, attachment.map(|file| file.text))
+            .await?;
+        let mut record = entry.record.lock().await;
+        record_and_emit(
+            &mut record,
+            &self.notifications,
+            SessionEventKind::PromptSubmitted {
+                text: timeline_text(&text, &attachments),
+                prompt_id,
+            },
+        );
+        Ok(record.dto.clone())
+    }
+
     /// Submits a prompt to the Session, resuming via ACP `session/load` if needed.
     pub(crate) async fn prompt(
         self: &Arc<Self>,
-        session_id: &str,
-        text: String,
+        prompt: SessionPromptParams,
         paths: Vec<PromptResource>,
-        prompt_id: Option<zaino_protocol::PromptId>,
     ) -> Result<SessionDto, SessionError> {
-        self.submit(session_id, text, PromptSource::Client { paths, prompt_id })
-            .await
+        if prompt.mode == zaino_protocol::PromptMode::Steer {
+            return self.steer(prompt).await;
+        }
+        let SessionPromptParams {
+            session_id,
+            text,
+            attachments,
+            prompt_id,
+            mode,
+            paths: _,
+        } = prompt;
+        let session_id = session_id.as_str();
+        if mode != zaino_protocol::PromptMode::Immediate {
+            let entry = self.lookup(session_id).await?;
+            entry.verify_attachment(&attachments, false).await?;
+            let mut record = self.loaded(&entry).await?;
+            if record.active_turn.is_some() || !record.queue.is_empty() {
+                if let Some(id) = &prompt_id
+                    && (record.history.seen_prompt_id(id)
+                        || record
+                            .queue
+                            .iter()
+                            .any(|item| item.prompt_id.as_ref() == Some(id)))
+                {
+                    return Ok(record.dto.clone());
+                }
+                if record.queue.len() >= 32 {
+                    return Err(SessionError::Busy {
+                        id: session_id.to_owned(),
+                        state: record.dto.state,
+                    });
+                }
+                let item = Arc::new(QueuedPrompt {
+                    attachments,
+                    text,
+                    paths,
+                    prompt_id,
+                });
+                if mode == zaino_protocol::PromptMode::Interrupt && record.active_turn.is_some() {
+                    self.cancel_active(&entry, &mut record, session_id)?;
+                    record.queue.push_front(item);
+                } else {
+                    record.queue.push_back(item);
+                }
+                return Ok(record.dto.clone());
+            }
+        }
+        self.submit(
+            session_id,
+            text,
+            PromptSource::Client {
+                attachments,
+                paths,
+                prompt_id,
+                queued: None,
+            },
+        )
+        .await
     }
 
     pub(crate) async fn agent_prompt(
@@ -227,15 +403,12 @@ impl SessionManager {
         source: PromptSource,
     ) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
-        let prompt_id = match &source {
-            PromptSource::Client { prompt_id, .. } => prompt_id.clone(),
-            PromptSource::Parent | PromptSource::Child { .. } => None,
-        };
+        let prompt_id = source.prompt_id();
         // A damaged log or a missing folder refuses the prompt before a Harness starts.
         // A repeated prompt ID returns the current Session without starting a Harness.
         let workspace_id = {
             let guard = self.loaded(&entry).await?;
-            if let Some(id) = prompt_id.as_ref()
+            if let Some(id) = prompt_id
                 && guard.history.seen_prompt_id(id)
             {
                 return Ok(guard.dto.clone());
@@ -244,6 +417,7 @@ impl SessionManager {
         };
         self.require_folder(&workspace_id).await?;
         let forward = matches!(source, PromptSource::Parent);
+        let attachment = entry.verify_attachment(source.attachments(), true).await?;
         let mut paths = Vec::new();
         let mut retried = false;
         let (dto_snapshot, turn_id, acp, agent_session_id) = loop {
@@ -253,12 +427,13 @@ impl SessionManager {
                 tracing::warn!(?err, "Session admission test gate failed");
             }
             let mut guard = self.loaded(&entry).await?;
-            if let Some(id) = prompt_id.as_ref()
+            if let Some(id) = prompt_id
                 && guard.history.seen_prompt_id(id)
             {
                 return Ok(guard.dto.clone());
             }
             check_admission(&guard.dto, session_id)?;
+            check_queue(&guard, &source, session_id)?;
             if !guard
                 .acp
                 .as_ref()
@@ -299,6 +474,7 @@ impl SessionManager {
                     SessionEventKind::ProgressChanged { progress },
                 );
             }
+            guard.queue.pop_front();
             let turn_id = self.next_turn_seq.fetch_add(1, Ordering::Relaxed);
             guard.active_turn = Some(ActiveTurn {
                 id: turn_id,
@@ -318,15 +494,72 @@ impl SessionManager {
         let notifications = self.notifications.clone();
         let result_ready = self.result_ready.clone();
         let entry_bg = Arc::clone(&entry);
+        let manager = Arc::downgrade(self);
         let usage = self.usage.clone();
         tokio::spawn(async move {
-            let result = acp.prompt(&agent_session_id, &text, &paths).await;
+            let result = acp
+                .prompt(&agent_session_id, &text, &paths, attachment)
+                .await;
             PromptCompletion { turn_id, forward }
                 .publish(result, &entry_bg, &notifications, &usage, &result_ready)
                 .await;
+            if let Some(manager) = manager.upgrade() {
+                manager.drain_queue(entry_bg);
+            }
         });
 
         Ok(dto_snapshot)
+    }
+
+    pub(super) fn fail_queued_prompt(&self, record: &mut super::SessionRecord) {
+        if let Some(item) = record.queue.pop_front() {
+            record_and_emit(
+                record,
+                &self.notifications,
+                SessionEventKind::QueuedPromptFailed {
+                    text: timeline_text(&item.text, &item.attachments),
+                    prompt_id: item.prompt_id.clone(),
+                },
+            );
+        }
+    }
+
+    pub(super) fn drain_queue(self: &Arc<Self>, entry: Arc<SessionEntry>) {
+        let manager = self.clone();
+        tokio::spawn(async move { manager.run_queue(entry).await });
+    }
+
+    async fn run_queue(self: &Arc<Self>, entry: Arc<SessionEntry>) {
+        let manager = self;
+        loop {
+            let (id, item) = {
+                let record = entry.record.lock().await;
+                if record.active_turn.is_some() || record.dto.archived {
+                    return;
+                }
+                let Some(item) = record.queue.front() else {
+                    return;
+                };
+                (record.dto.id.clone(), item.clone())
+            };
+            let source = PromptSource::Client {
+                attachments: item.attachments.clone(),
+                paths: item.paths.clone(),
+                prompt_id: item.prompt_id.clone(),
+                queued: Some(item.clone()),
+            };
+            if manager.submit(&id, item.text.clone(), source).await.is_ok() {
+                return;
+            }
+            let mut record = entry.record.lock().await;
+            if record
+                .queue
+                .front()
+                .is_some_and(|head| Arc::ptr_eq(head, &item))
+            {
+                self.fail_queued_prompt(&mut record);
+            }
+        }
     }
 
     async fn ensure_live_agent(
@@ -424,9 +657,11 @@ impl SessionManager {
         };
         launch.keep_config();
         let in_rx = agent.in_rx;
+        let catalog_changed;
         {
             let mut guard = entry.record.lock().await;
             guard.authorization = launch.authorization.take();
+            guard.dto.supports_steer = acp.supports_steer(guard.harness);
             guard.acp = Some(Arc::clone(&acp));
             guard.relay = agent.relay;
             guard.supports_load_session = true;
@@ -439,15 +674,16 @@ impl SessionManager {
                     guard.dto.policy_rules_unenforced = unenforced;
                 }
             }
-            if apply_advertisement(&mut guard, &advertised) {
-                emit_selections(&mut guard, &self.notifications);
-            }
+            catalog_changed = self
+                .apply_and_publish_advertisement(&mut guard, &advertised)
+                .await;
             for warning in &restore_warnings {
                 warn_session(&mut guard, &self.notifications, warning);
             }
             guard.save_meta("failed to save resumed session metadata");
             guard.announce(&self.notifications);
         }
+        self.save_catalogs_if_changed(catalog_changed).await;
 
         self.spawn_incoming_pump(
             session_id.to_owned(),

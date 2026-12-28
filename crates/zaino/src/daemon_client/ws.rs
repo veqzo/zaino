@@ -64,9 +64,10 @@ use zaino_protocol::{
 };
 
 use zaino_protocol::{
-    LineupActivateParams, LineupListResult, METHOD_LINEUP_ACTIVATE, METHOD_LINEUP_LIST,
-    METHOD_USAGE_GET, METHOD_USAGE_REFRESH, NOTIFY_LINEUP_CHANGED, NOTIFY_LISTS_CHANGED,
-    NOTIFY_USAGE_CHANGED, UsageGetResult, UsageRefreshParams,
+    LineupActivateParams, LineupListResult, LineupUpdateParams, METHOD_LINEUP_ACTIVATE,
+    METHOD_LINEUP_LIST, METHOD_LINEUP_UPDATE, METHOD_USAGE_GET, METHOD_USAGE_REFRESH,
+    NOTIFY_LINEUP_CHANGED, NOTIFY_LISTS_CHANGED, NOTIFY_USAGE_CHANGED, UsageGetResult,
+    UsageRefreshParams,
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
@@ -151,10 +152,10 @@ enum OutboundCommand {
 }
 
 pub(crate) struct SshProcess {
-    stop: oneshot::Sender<()>,
-    worker: tokio::task::JoinHandle<()>,
+    pub(crate) stop: oneshot::Sender<()>,
+    pub(crate) worker: tokio::task::JoinHandle<()>,
     #[cfg(any(test, feature = "test-support"))]
-    pid: Option<u32>,
+    pub(crate) pid: Option<u32>,
 }
 
 impl SshProcess {
@@ -555,6 +556,16 @@ impl WsDaemonClient {
 }
 
 impl DaemonClient for WsDaemonClient {
+    fn report_focus(&self, focused: bool) -> ClientFuture<'_, ()> {
+        Box::pin(async move {
+            let params = zaino_protocol::ClientFocusParams { focused };
+            let _: bool = self
+                .call(zaino_protocol::METHOD_CLIENT_FOCUS, Some(&params))
+                .await?;
+            Ok(())
+        })
+    }
+
     fn initialize(&self) -> ClientFuture<'_, InitializeResult> {
         Box::pin(async move {
             let mut nonce = [0; 32];
@@ -757,6 +768,10 @@ impl DaemonClient for WsDaemonClient {
         Box::pin(async move { self.call(METHOD_LINEUP_ACTIVATE, Some(&params)).await })
     }
 
+    fn lineup_update(&self, params: LineupUpdateParams) -> ClientFuture<'_, LineupListResult> {
+        Box::pin(async move { self.call(METHOD_LINEUP_UPDATE, Some(&params)).await })
+    }
+
     fn workspace_diff(
         &self,
         params: zaino_protocol::WorkspaceDiffParams,
@@ -810,6 +825,16 @@ impl DaemonClient for WsDaemonClient {
     ) -> ClientFuture<'_, zaino_protocol::CompletePathsResult> {
         Box::pin(async move {
             self.call(zaino_protocol::METHOD_COMPLETE_PATHS, Some(&params))
+                .await
+        })
+    }
+
+    fn session_upload(
+        &self,
+        chunk: zaino_protocol::upload::Chunk,
+    ) -> ClientFuture<'_, zaino_protocol::upload::Receipt> {
+        Box::pin(async move {
+            self.call(zaino_protocol::METHOD_SESSION_UPLOAD, Some(&chunk))
                 .await
         })
     }
@@ -912,34 +937,11 @@ impl DaemonClient for WsDaemonClient {
     }
 }
 
-async fn send_with_timeout<S>(sink: &mut S, message: Message) -> Result<(), String>
-where
-    S: futures_util::Sink<Message> + Unpin,
-    S::Error: std::fmt::Display,
-{
-    match tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err(err.to_string()),
-        Err(_) => Err(format!(
-            "WebSocket write did not finish within {} seconds",
-            WRITE_TIMEOUT.as_secs()
-        )),
-    }
-}
-
 /// Converts a size-checked protocol frame into a WebSocket text message.
 ///
 /// This is the only place in the Client that constructs [`Message::Text`].
 fn into_message(frame: Frame) -> Message {
     Message::Text(frame.into_string().into())
-}
-
-async fn send_frame<S>(sink: &mut S, frame: Frame) -> Result<(), String>
-where
-    S: futures_util::Sink<Message> + Unpin,
-    S::Error: std::fmt::Display,
-{
-    send_with_timeout(sink, into_message(frame)).await
 }
 
 #[cfg(test)]
@@ -1109,6 +1111,8 @@ mod start_limit_tests {
             let started = tokio::time::Instant::now();
             let error = client
                 .session_prompt(SessionPromptParams {
+                    attachments: Vec::new(),
+                    mode: zaino_protocol::PromptMode::Immediate,
                     session_id: "sess-1".to_owned(),
                     text: "x".repeat(1024),
                     paths: Vec::new(),

@@ -45,6 +45,7 @@ mod markdown;
 mod rich_view;
 mod rich_view_tab;
 mod selection;
+mod undo;
 mod window_keys;
 
 #[gpui::test]
@@ -77,6 +78,35 @@ async fn new_session_role_pills_show_design_icons_and_neutral_fallback(app: &mut
         assert_eq!(icon.size.width, px(14.0), "{role}");
         assert_eq!(icon.size.height, px(14.0), "{role}");
     }
+}
+
+#[gpui::test]
+async fn new_session_picks_only_the_selected_harness_models(app: &mut TestAppContext) {
+    let mut fixture = new_session_fixture(app).await.unwrap();
+    let mut list = fixture
+        .client
+        .session_list(zaino_protocol::SessionListParams::default())
+        .await
+        .unwrap();
+    list.model_catalogs
+        .insert(PRIMARY.as_str().to_owned(), vec!["deep".into()]);
+    list.model_catalogs
+        .insert(ALTERNATE.as_str().to_owned(), vec!["other".into()]);
+    fixture
+        .client
+        .hold_session_list()
+        .send(Ok(list.clone()))
+        .unwrap();
+    fixture.client.hold_session_list().send(Ok(list)).unwrap();
+    fixture.click(model_selector(PRIMARY, "large"));
+    fixture.wait("model-choice-deep");
+    assert_not_drawn(&mut fixture, &["model-choice-other".into()]);
+    fixture.click("model-choice-deep");
+    fixture.wait(model_selector(PRIMARY, "deep"));
+    fixture.click("role-reviewer");
+    fixture.click(model_selector(ALTERNATE, "fast"));
+    fixture.click("model-choice-other");
+    fixture.wait(model_selector(ALTERNATE, "other"));
 }
 
 #[gpui::test]
@@ -1546,6 +1576,10 @@ fn open_session_context_menu(fixture: &mut Fixture) {
 }
 
 async fn seeded_session() -> anyhow::Result<(Arc<MockDaemonClient>, String)> {
+    seeded_session_with_title("Review changes").await
+}
+
+async fn seeded_session_with_title(title: &str) -> anyhow::Result<(Arc<MockDaemonClient>, String)> {
     let client = Arc::new(MockDaemonClient::new());
     let workspace = client
         .workspace_add(WorkspaceAddParams {
@@ -1557,7 +1591,7 @@ async fn seeded_session() -> anyhow::Result<(Arc<MockDaemonClient>, String)> {
     let session = client
         .session_create(SessionCreateParams {
             workspace_id: workspace.id,
-            title: Some("Review changes".into()),
+            title: Some(title.into()),
             harness: zaino_protocol::HarnessKind::DEFAULT.as_str().into(),
             role: None,
             model: None,
@@ -2379,8 +2413,16 @@ impl Fixture {
     }
 
     async fn with_container(app: &mut TestAppContext, container: bool) -> anyhow::Result<Self> {
+        Self::with_title(app, container, "Review changes").await
+    }
+
+    async fn with_title(
+        app: &mut TestAppContext,
+        container: bool,
+        title: &str,
+    ) -> anyhow::Result<Self> {
         let runtime = Arc::new(Builder::new_current_thread().enable_all().build()?);
-        let (client, session_id) = seeded_session().await?;
+        let (client, session_id) = seeded_session_with_title(title).await?;
         let mut init = client.initialize().await?;
         init.container = container;
         let (root_shell, mut view) = app.add_window_view(|_, cx| {
@@ -3439,6 +3481,33 @@ async fn live_request_after_idle_state_stays_active_and_toasts(app: &mut TestApp
 }
 
 #[gpui::test]
+async fn old_list_cannot_reopen_archived_session(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    let old = f
+        .runtime
+        .block_on(crate::model::workspaces::WorkspaceSnapshot::fetch(
+            f.client.as_ref(),
+            &crate::model::workspaces::DaemonId(None),
+        ))
+        .unwrap();
+    open_session_context_menu(&mut f);
+    f.click("context-menu-archive");
+    f.wait("workspace-no-tabs");
+    f.root_shell.update(&mut f.view, |shell, cx| {
+        shell.workspace_shell.model.apply(old);
+        shell.watch_selected_session(cx);
+        cx.notify();
+    });
+    f.view.run_until_parked_with_frame();
+    assert!(
+        f.view
+            .drawn_bounds(format!("session-{}", f.session_id).leak())
+            .is_none()
+    );
+}
+
+#[gpui::test]
 async fn old_list_snapshot_keeps_a_live_request_active(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.wait(format!("session-{}", fixture.session_id).leak());
@@ -4296,6 +4365,82 @@ async fn archiving_releases_session_images(app: &mut TestAppContext) {
     fixture.root_shell.update(&mut fixture.view, |shell, _| {
         let images = &shell.workspace_shell.sessions.images;
         assert!(images.lightbox.is_none() && images.get(&id, "photo").is_none());
+    });
+}
+
+#[gpui::test]
+async fn archived_session_retains_cached_images_on_watch(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    let id = fixture.session_id.clone();
+    fixture.emit(
+        1,
+        SessionEventKind::AgentImageAttached {
+            image_id: "photo".into(),
+            name: "photo.png".into(),
+            caption: None,
+            media_type: zaino_protocol::ImageMediaType::Png,
+            width: 10,
+            height: 10,
+            byte_len: 10,
+        },
+    );
+    fixture.wait_until("image cached", |f| {
+        f.root_shell.read_with(&f.view, |shell, _| {
+            shell
+                .workspace_shell
+                .sessions
+                .images
+                .get(&id, "photo")
+                .is_some()
+        })
+    });
+    let mut archived = fixture
+        .client
+        .session_subscribe(zaino_protocol::SessionSubscribeParams {
+            session_id: id.clone(),
+            after_seq: None,
+        })
+        .await
+        .unwrap()
+        .session;
+    archived.archived = true;
+    fixture.view.update(|_, cx| {
+        fixture.root_shell.update(cx, |shell, cx| {
+            shell.workspace_shell.model.refresh_session(archived);
+            shell.watch_selected_session(cx);
+        });
+    });
+    fixture.root_shell.read_with(&fixture.view, |shell, _| {
+        assert!(
+            shell
+                .workspace_shell
+                .sessions
+                .images
+                .get(&id, "photo")
+                .is_some(),
+            "archived session should keep its cached images when selected"
+        );
+    });
+    fixture.view.update(|_, cx| {
+        fixture.root_shell.update(cx, |shell, cx| {
+            assert!(
+                shell
+                    .workspace_shell
+                    .model
+                    .close(&crate::model::workspaces::Tab::Session(id.clone()))
+            );
+            shell.watch_selected_session(cx);
+            assert!(
+                shell
+                    .workspace_shell
+                    .sessions
+                    .images
+                    .get(&id, "photo")
+                    .is_none()
+            );
+        });
     });
 }
 
@@ -8065,4 +8210,429 @@ async fn composer_busy_permission_enter(app: &mut TestAppContext) {
     f.view.simulate_input("later");
     f.view.simulate_keystrokes("enter");
     assert!(toast_ends_with(&f, "Answer the permission request first."));
+}
+
+#[gpui::test]
+async fn composer_upload_queued_file(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.md");
+    let saved = path.clone();
+    f.runtime
+        .block_on(async {
+            tokio::task::spawn_blocking(move || std::fs::write(saved, "a".repeat(1_250_000))).await
+        })
+        .unwrap()
+        .unwrap();
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("run");
+    f.view.simulate_keystrokes("enter");
+    f.wait("session-cancel");
+    f.click("session-attach");
+    f.view
+        .platform()
+        .simulate_path_prompt_response(move |_| Some(vec![path]));
+    f.wait("session-attached");
+    f.click("session-composer");
+    f.view.simulate_input("review");
+    f.wait("session-queue");
+    f.click("session-queue");
+    f.wait("queued-prompt");
+    let calls = f.client.session_prompt_calls();
+    assert_eq!(calls[1].text, "review");
+    assert_eq!(
+        serde_json::to_value(&calls[1]).unwrap()["attachments"],
+        serde_json::json!([{"name":"notes.md","path":"/mock/attachment"}])
+    );
+    assert_eq!(serde_json::to_value(&calls[1]).unwrap()["mode"], "queue");
+}
+
+#[gpui::test]
+async fn composer_upload_refusal_keeps_text(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("keep this draft");
+    for (name, reason) in [
+        (
+            "screen.png",
+            "Invalid image. Check the file type and dimensions.",
+        ),
+        (
+            "run.exe",
+            "Select a .txt, .md, PNG, JPEG, GIF or WebP file.",
+        ),
+    ] {
+        let path = dir.path().join(name);
+        let saved = path.clone();
+        f.runtime
+            .block_on(async {
+                tokio::task::spawn_blocking(move || std::fs::write(saved, "not text")).await
+            })
+            .unwrap()
+            .unwrap();
+        f.click("session-attach");
+        f.view
+            .platform()
+            .simulate_path_prompt_response(move |_| Some(vec![path]));
+        f.wait_until("refusal toast", |f| toast_ends_with(f, reason));
+        f.root_shell.read_with(&f.view, |shell, _| {
+            assert_eq!(
+                shell.workspace_shell.sessions.draft_text(&f.session_id),
+                Some("keep this draft")
+            );
+        });
+    }
+}
+
+#[gpui::test]
+async fn composer_follow_up_modes(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("run");
+    f.view.simulate_keystrokes("enter");
+    f.wait("session-cancel");
+    for (selector, text) in [("session-queue", "later"), ("session-interrupt", "now")] {
+        f.click("session-composer");
+        f.view.simulate_input(text);
+        f.wait(selector);
+        f.click(selector);
+        f.wait("queued-prompt");
+        f.wait_until("follow-up accepted", |f| {
+            f.root_shell.read_with(&f.view, |shell, _| {
+                shell.workspace_shell.sessions.draft_text(&f.session_id) == Some("")
+            })
+        });
+    }
+    let calls = f.client.session_prompt_calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(serde_json::to_value(&calls[1]).unwrap()["mode"], "queue");
+    assert_eq!(
+        serde_json::to_value(&calls[2]).unwrap()["mode"],
+        "interrupt"
+    );
+}
+
+#[gpui::test]
+async fn queued_failure_moves_from_composer_to_timeline(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("run");
+    f.view.simulate_keystrokes("enter");
+    f.wait("session-cancel");
+    f.click("session-composer");
+    f.view.simulate_input("retry this");
+    f.click("session-queue");
+    f.wait("queued-prompt");
+    let prompt = f.client.session_prompt_calls().pop().unwrap();
+    f.emit(
+        2,
+        SessionEventKind::QueuedPromptFailed {
+            text: prompt.text,
+            prompt_id: prompt.prompt_id,
+        },
+    );
+    f.wait("session-queued-failure-2");
+    assert!(f.view.drawn_bounds("queued-prompt").is_none());
+}
+
+#[gpui::test]
+async fn composer_image_preview_and_removal(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("screen.png");
+    let saved = path.clone();
+    f.runtime.block_on(async {
+        tokio::task::spawn_blocking(move || std::fs::write(saved, base64::Engine::decode(&base64::engine::general_purpose::STANDARD,"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap())).await
+    }).unwrap().unwrap();
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("review");
+    f.click("session-attach");
+    f.view
+        .platform()
+        .simulate_path_prompt_response(move |_| Some(vec![path]));
+    f.wait("session-image-preview");
+    f.click("session-attached");
+    f.wait("session-attach");
+    f.click("session-composer");
+    f.view.simulate_keystrokes("enter");
+    f.wait_until("text only", |f| !f.client.session_prompt_calls().is_empty());
+    assert_eq!(f.client.session_prompt_calls()[0].text, "review");
+}
+
+#[gpui::test]
+async fn steer_composer_sends_without_queueing(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.client.set_steering(&f.session_id);
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("run");
+    f.press_enter();
+    f.wait("session-cancel");
+    f.click("session-composer");
+    f.view.simulate_input("adjust");
+    f.click("session-steer");
+    f.wait_until("steer accepted", |f| {
+        f.root_shell.read_with(&f.view, |shell, _| {
+            shell.workspace_shell.sessions.draft_text(&f.session_id) == Some("")
+        })
+    });
+    let calls = f.client.session_prompt_calls();
+    assert_eq!(calls[1].mode, zaino_protocol::PromptMode::Steer);
+    assert_eq!(calls[1].text, "adjust");
+    assert!(f.view.drawn_bounds("queued-prompt").is_none());
+}
+
+#[gpui::test]
+async fn steer_hidden_when_unsupported(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("run");
+    f.press_enter();
+    f.wait("session-cancel");
+    f.click("session-composer");
+    f.view.simulate_input("adjust");
+    f.wait("session-queue");
+    assert!(f.view.drawn_bounds("session-steer").is_none());
+}
+
+#[gpui::test]
+async fn steer_refusal_keeps_draft(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.client.set_steering(&f.session_id);
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("run");
+    f.press_enter();
+    f.wait("session-cancel");
+    let hold = f.client.hold_session_prompt();
+    f.click("session-composer");
+    f.view.simulate_input("adjust");
+    f.click("session-steer");
+    hold.send(Err(crate::daemon_client::DaemonClientError::Rpc {
+        code: -32000,
+        message: "Harness did not confirm steering the running turn".to_owned(),
+        data: None,
+    }))
+    .unwrap();
+    f.wait_until("steer refusal settled", |f| {
+        toast_ends_with(f, "Harness did not confirm steering the running turn")
+    });
+    let draft = f.root_shell.read_with(&f.view, |shell, _| {
+        shell
+            .workspace_shell
+            .sessions
+            .draft_text(&f.session_id)
+            .map(str::to_owned)
+    });
+    assert_eq!(draft.as_deref(), Some("adjust"));
+    assert!(f.view.drawn_bounds("queued-prompt").is_none());
+}
+
+#[gpui::test]
+async fn steer_hidden_with_image_attachment_and_shown_with_text_attachment(
+    app: &mut TestAppContext,
+) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.client.set_steering(&f.session_id);
+    let dir = tempfile::tempdir().unwrap();
+    let img_path = dir.path().join("screen.png");
+    let txt_path = dir.path().join("notes.txt");
+    let saved_img = img_path.clone();
+    let saved_txt = txt_path.clone();
+    f.runtime
+        .block_on(async {
+            tokio::task::spawn_blocking(move || {
+                let bytes = base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                )
+                .unwrap();
+                std::fs::write(saved_img, bytes).unwrap();
+                std::fs::write(saved_txt, "hello").unwrap();
+            })
+            .await
+        })
+        .unwrap();
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("run");
+    f.press_enter();
+    f.wait("session-cancel");
+    f.click("session-composer");
+    f.view.simulate_input("adjust");
+    f.wait("session-steer");
+
+    f.click("session-attach");
+    f.view
+        .platform()
+        .simulate_path_prompt_response(move |_| Some(vec![img_path]));
+    f.wait("session-image-preview");
+    f.wait("session-queue");
+    assert!(f.view.drawn_bounds("session-steer").is_none());
+    f.root_shell.read_with(&f.view, |shell, _| {
+        assert_eq!(
+            shell.workspace_shell.sessions.draft_text(&f.session_id),
+            Some("adjust")
+        );
+    });
+
+    f.click("session-attached");
+    f.wait("session-attach");
+    f.click("session-attach");
+    f.view
+        .platform()
+        .simulate_path_prompt_response(move |_| Some(vec![txt_path]));
+    f.wait("session-attached");
+    f.wait("session-steer");
+    let hold = f.client.hold_session_prompt();
+    f.click("session-steer");
+    hold.send(Err(crate::daemon_client::DaemonClientError::Rpc {
+        code: -32000,
+        message: "Invalid attachment".to_owned(),
+        data: None,
+    }))
+    .unwrap();
+    f.wait_until("attachment refusal", |f| {
+        toast_ends_with(f, "Invalid attachment")
+    });
+    f.wait("session-attached");
+    f.root_shell.read_with(&f.view, |shell, _| {
+        assert_eq!(
+            shell.workspace_shell.sessions.draft_text(&f.session_id),
+            Some("adjust")
+        );
+    });
+}
+
+#[gpui::test]
+async fn event_before_response_with_attachment_clears_draft_without_queued_row(
+    app: &mut TestAppContext,
+) {
+    let mut f = Fixture::new(app).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.md");
+    let saved = path.clone();
+    f.runtime
+        .block_on(async {
+            tokio::task::spawn_blocking(move || std::fs::write(saved, "hello")).await
+        })
+        .unwrap()
+        .unwrap();
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("run");
+    f.press_enter();
+    f.wait("session-cancel");
+
+    f.click("session-attach");
+    f.view
+        .platform()
+        .simulate_path_prompt_response(move |_| Some(vec![path]));
+    f.wait("session-attached");
+    f.click("session-composer");
+    f.view.simulate_input("review");
+    f.wait("session-queue");
+
+    let hold = f.client.hold_session_prompt();
+    f.click("session-queue");
+    f.wait_until("queued prompt sent", |f| {
+        f.client.session_prompt_calls().len() == 2
+    });
+    let prompt = f.client.session_prompt_calls().pop().unwrap();
+    assert_eq!(prompt.text, "review");
+    assert_eq!(prompt.attachments[0].name, "notes.md");
+    f.emit(
+        2,
+        SessionEventKind::PromptSubmitted {
+            text: "review\n\nAttached file: notes.md".to_owned(),
+            prompt_id: prompt.prompt_id.clone(),
+        },
+    );
+    f.wait("session-user-2");
+
+    let session = f
+        .client
+        .session_subscribe(zaino_protocol::SessionSubscribeParams {
+            session_id: f.session_id.clone(),
+            after_seq: None,
+        })
+        .await
+        .unwrap()
+        .session;
+    hold.send(Ok(zaino_protocol::SessionPromptResult { session }))
+        .unwrap();
+    f.wait_until("draft cleared after event-before-response", |f| {
+        f.root_shell.read_with(&f.view, |shell, _| {
+            shell.workspace_shell.sessions.draft_text(&f.session_id) == Some("")
+        })
+    });
+    assert!(f.view.drawn_bounds("session-attach").is_some());
+    assert!(f.view.drawn_bounds("queued-prompt").is_none());
+}
+
+#[gpui::test]
+async fn delivery_unknown_with_attachment_clears_on_late_prompt_submitted(
+    app: &mut TestAppContext,
+) {
+    let mut f = Fixture::new(app).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.md");
+    let saved = path.clone();
+    f.runtime
+        .block_on(async {
+            tokio::task::spawn_blocking(move || std::fs::write(saved, "hello")).await
+        })
+        .unwrap()
+        .unwrap();
+    f.open_session();
+    f.click("session-attach");
+    f.view
+        .platform()
+        .simulate_path_prompt_response(move |_| Some(vec![path]));
+    f.wait("session-attached");
+    f.click("session-composer");
+    f.view.simulate_input("review");
+
+    let hold = f.client.hold_session_prompt();
+    f.press_enter();
+    f.wait_until("prompt sent", |f| {
+        !f.client.session_prompt_calls().is_empty()
+    });
+    let prompt = f.client.session_prompt_calls().pop().unwrap();
+    assert_eq!(prompt.text, "review");
+    assert_eq!(prompt.attachments[0].name, "notes.md");
+    hold.send(Err(crate::daemon_client::DaemonClientError::Timeout {
+        operation: "session.prompt".to_owned(),
+    }))
+    .unwrap();
+    f.wait_until("timeout toast shown", |f| {
+        toast_ends_with(
+            f,
+            zaino_protocol::method_rule("session.prompt")
+                .unwrap()
+                .repeat
+                .timeout_message(),
+        )
+    });
+
+    f.emit(
+        1,
+        SessionEventKind::PromptSubmitted {
+            text: "review\n\nAttached file: notes.md".to_owned(),
+            prompt_id: None,
+        },
+    );
+    f.wait_until("late event clears draft with attachment", |f| {
+        f.root_shell.read_with(&f.view, |shell, _| {
+            shell.workspace_shell.sessions.draft_text(&f.session_id) == Some("")
+        })
+    });
+    assert!(f.view.drawn_bounds("session-attach").is_some());
 }

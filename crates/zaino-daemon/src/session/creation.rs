@@ -81,7 +81,8 @@ impl SessionManager {
 
     async fn initialize_choices(&self, record: &mut SessionRecord, advertised: &serde_json::Value) {
         apply_advertisement(record, advertised);
-        self.cache_advertisement(record).await;
+        let changed = self.cache_advertisement(record).await;
+        self.save_catalogs_if_changed(changed).await;
     }
 
     fn emit_created(&self, record: &mut SessionRecord, missing_tools: bool) {

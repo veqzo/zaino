@@ -597,7 +597,7 @@ impl Agent<'_> {
                         "_meta": {"steering": {"supported": self.scenario == "steering"}},
                         "agentCapabilities": {
                             "loadSession": supports_load,
-                            "promptCapabilities":{"image":self.scenario == "images"}
+                            "promptCapabilities":{"image":matches!(self.scenario.as_str(),"images"|"reject_image")}
                         }
                     }
                 }),
@@ -831,6 +831,24 @@ impl Agent<'_> {
     }
 
     fn prompt(&mut self, id: Option<Value>, params: Option<&Value>) -> AgentResult {
+        if self.scenario == "reject_image"
+            && params.is_some_and(|p| p["prompt"][1]["type"] == "image")
+        {
+            let record = self
+                .args
+                .windows(2)
+                .find(|pair| pair[0] == "--record-prompt")
+                .ok_or("missing output")?;
+            std::fs::write(
+                std::path::Path::new(&record[1]).with_extension("rejected"),
+                "image",
+            )?;
+            send_json(
+                &mut self.stdout,
+                &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"unsupported image"}}),
+            )?;
+            return Ok(None);
+        }
         if self.scenario == "text_only"
             && params
                 .and_then(|p| p["prompt"].as_array())
@@ -987,6 +1005,7 @@ impl Agent<'_> {
                 return Ok(Some(ExitCode::from(42)));
             }
             "steering" => self.steering_turn()?,
+            "images" if prompt_text == "hold" => self.slow_reply(None)?,
             "slow_reply" => self.slow_reply(attachment.filter(|_| prompt_text == "review"))?,
             "hold_open" | "orchestration"
                 if (self.scenario == "hold_open" && !(self.ignore_cancel && self.loaded))
@@ -1244,9 +1263,7 @@ impl Agent<'_> {
                 "promptRequired"
             } else {
                 if text == "adjust with note" {
-                    let path = message["params"]["prompt"][1]["text"]
-                        .as_str()
-                        .ok_or("missing note path")?;
+                    let path = self.note_path(message["params"]["prompt"][1]["text"].as_str())?;
                     assert_eq!(std::fs::read(path)?, b"notes");
                 } else {
                     assert_eq!(text, "adjust");
@@ -1260,12 +1277,25 @@ impl Agent<'_> {
         }
         Ok("cancelled")
     }
+    fn note_path(&self, block: Option<&str>) -> Result<String, Box<dyn std::error::Error>> {
+        let receipt = self
+            .args
+            .windows(2)
+            .find(|pair| pair[0] == "--receipt")
+            .ok_or("missing receipt")?;
+        let path = std::fs::read_to_string(&receipt[1])?;
+        assert_eq!(
+            block.ok_or("missing attachment")?,
+            format!("\n\nAttachment (notes.txt): {path}")
+        );
+        Ok(path)
+    }
     fn slow_reply(
         &mut self,
         attachment: Option<&str>,
     ) -> Result<&'static str, Box<dyn std::error::Error>> {
-        if let Some(path) = attachment {
-            let bytes = std::fs::read(path)?;
+        if let Some(block) = attachment {
+            let bytes = std::fs::read(self.note_path(Some(block))?)?;
             send_update(
                 &mut self.stdout,
                 &self.session_id,

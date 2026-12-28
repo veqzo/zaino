@@ -75,7 +75,9 @@ impl Draft {
 
     pub(super) fn clear_if_confirmed(&mut self, text: &str, prompt_id: Option<&PromptId>) {
         self.queued.retain(|item| {
-            item.prompt_id.as_ref() != prompt_id || (prompt_id.is_none() && item.text != text)
+            item.prompt_id.as_ref() != prompt_id
+                || (prompt_id.is_none()
+                    && zaino_protocol::upload::timeline_text(&item.text, &item.attachments) != text)
         });
         let same_id = prompt_id.is_some() && self.prompt_id.as_ref() == prompt_id;
         let legacy_match = prompt_id.is_none() && self.delivery_unknown;
@@ -792,4 +794,29 @@ fn queued_row(item: &SessionPromptParams) -> Div {
             "Queued · {}",
             zaino_protocol::upload::timeline_text(&item.text, &item.attachments)
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Draft, PromptMode, SessionPromptParams};
+
+    #[test]
+    fn queued_attachment_without_id_clears_on_timeline_confirmation() {
+        let mut draft = Draft::default();
+        draft.queued.push(SessionPromptParams {
+            mode: PromptMode::Queue,
+            session_id: "session".into(),
+            text: "review".into(),
+            attachments: vec![zaino_protocol::upload::PromptAttachment {
+                name: "notes.txt".into(),
+                path: "upload".into(),
+            }],
+            paths: vec![],
+            prompt_id: None,
+        });
+        draft.clear_if_confirmed("review", None);
+        assert_eq!(draft.queued.len(), 1);
+        draft.clear_if_confirmed("review\n\nAttached file: notes.txt", None);
+        assert_eq!(draft.queued, Vec::<SessionPromptParams>::new());
+    }
 }

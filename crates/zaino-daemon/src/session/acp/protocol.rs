@@ -160,7 +160,7 @@ impl AcpClient {
     ) -> Result<(), AcpError> {
         let method = "_session/steering";
         let mut blocks = vec![json!({"type":"text","text":text})];
-        blocks.extend(attachment.map(|path| json!({"type":"text","text":path})));
+        blocks.extend(attachment.map(|description| json!({"type":"text","text":description})));
         let params = json!({
             "sessionId": id,
             "prompt": blocks,
@@ -447,7 +447,7 @@ impl AcpClient {
         }
         let fallback = attachment
             .as_ref()
-            .map(|file| json!({"type":"text","text":file.path}));
+            .map(|file| json!({"type":"text","text":file.text}));
         let image = attachment
             .and_then(|file| file.image)
             .filter(|_| self.prompt_images.load(Ordering::Relaxed));

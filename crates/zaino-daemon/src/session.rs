@@ -213,6 +213,7 @@ struct SessionRecord {
     applied_policies: Vec<String>,
     history: history::History,
     writes: history::Writes,
+    queue: std::collections::VecDeque<Arc<prompts::QueuedPrompt>>,
     active_turn: Option<ActiveTurn>,
     pending_permissions: PendingPermissions,
     acp: Option<Arc<AcpClient>>,
@@ -265,6 +266,7 @@ impl SessionRecord {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct PromptResource {
     pub(crate) selected: zaino_protocol::PromptPath,
     pub(crate) uri: reqwest::Url,
@@ -523,6 +525,7 @@ impl SessionManager {
             let mut guard = entry.record.lock().await;
             guard.archiving = true;
             guard.dto.archived = true;
+            guard.queue.clear();
             self.ticket_bindings_changed.notify_one();
             guard.cancel_open_permissions();
             guard.active_turn = None;

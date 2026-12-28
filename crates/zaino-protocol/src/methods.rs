@@ -1377,9 +1377,30 @@ impl std::fmt::Display for PromptId {
     }
 }
 
+/// How to submit a follow-up during a turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptMode {
+    /// Refuse a busy Session.
+    #[default]
+    Immediate,
+    /// Wait for preceding turns.
+    Queue,
+    /// Cancel the active turn and run this prompt next.
+    Interrupt,
+}
+impl PromptMode {
+    fn immediate(&self) -> bool {
+        *self == Self::Immediate
+    }
+}
+
 /// Parameters for `session.prompt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPromptParams {
+    /// Action when the Session is busy.
+    #[serde(default, skip_serializing_if = "PromptMode::immediate")]
+    pub mode: PromptMode,
     /// Target Session identifier.
     pub session_id: String,
     /// Prompt text to send to the agent.

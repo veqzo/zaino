@@ -188,6 +188,7 @@ impl SessionManager {
             applied_policies: launch.applied_policies.take().unwrap_or_default(),
             history: history::History::new_session(),
             writes: history::Writes::default(),
+            queue: Default::default(),
             active_turn: None,
             pending_permissions: PendingPermissions::default(),
             acp: Some(Arc::clone(&acp)),

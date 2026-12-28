@@ -5,7 +5,7 @@ use gpui::{
     Styled as _, Window, div,
 };
 use zaino_protocol::{
-    PromptId, SessionCancelParams, SessionDto, SessionPromptParams, SessionStateKind,
+    PromptId, PromptMode, SessionCancelParams, SessionDto, SessionPromptParams, SessionStateKind,
 };
 
 use super::motion_enabled;
@@ -28,6 +28,7 @@ pub(super) struct Draft {
     pub(super) focus: Option<gpui::FocusHandle>,
     text: String,
     sending: bool,
+    queued: Vec<SessionPromptParams>,
     cancelling: bool,
     /// Client-generated ID for the current draft. Kept across retries of the
     /// same text and cleared when the text changes or the prompt is accepted.
@@ -68,6 +69,8 @@ impl Draft {
     }
 
     pub(super) fn clear_if_confirmed(&mut self, text: &str, prompt_id: Option<&PromptId>) {
+        self.queued
+            .retain(|item| item.prompt_id.as_ref() != prompt_id || item.text != text);
         let same_id = prompt_id.is_some() && self.prompt_id.as_ref() == prompt_id;
         let legacy_match = prompt_id.is_none() && self.delivery_unknown;
         if (same_id || legacy_match) && self.text == text {
@@ -307,19 +310,46 @@ impl ZainoShell {
             }
             button
         };
-        dock.child(context_row)
-            .children(self.completion_menu(session, draft, window, cx))
-            .child(
-                dock::composer_surface(window).child(field).child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(unit(6.0))
-                        .child(self.render_session_selections(session, window, cx))
-                        .child(div().flex_1())
-                        .child(action),
-                ),
-            )
+        let choices = (active && enabled).then(|| {
+            let mut row = div().flex().justify_end().gap(unit(6.0));
+            for (selector, label, mode) in [
+                ("session-queue", "Queue", PromptMode::Queue),
+                ("session-interrupt", "Interrupt", PromptMode::Interrupt),
+            ] {
+                let target = session.id.clone();
+                row = row.child(
+                    shared_button(selector, Button::Quiet, true, window, cx)
+                        .debug_selector(move || selector.into())
+                        .child(label)
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.send_with_mode(&target, mode, cx)
+                        })),
+                );
+            }
+            row
+        });
+        dock.children(draft.queued.iter().map(|item| {
+            div()
+                .debug_selector(|| "queued-prompt".into())
+                .truncate()
+                .text_size(unit(12.0))
+                .text_color(colors::TEXT_MUTED.to_hsla())
+                .child(format!("Queued · {}", item.text))
+        }))
+        .child(context_row)
+        .children(choices)
+        .children(self.completion_menu(session, draft, window, cx))
+        .child(
+            dock::composer_surface(window).child(field).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(unit(6.0))
+                    .child(self.render_session_selections(session, window, cx))
+                    .child(div().flex_1())
+                    .child(action),
+            ),
+        )
     }
 
     fn composer_context_row(
@@ -543,6 +573,10 @@ impl ZainoShell {
         }
     }
     fn send_prompt(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.send_with_mode(id, PromptMode::Immediate, cx);
+    }
+
+    fn send_with_mode(&mut self, id: &str, mode: PromptMode, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -562,7 +596,7 @@ impl ZainoShell {
                 .timelines
                 .get(id)
                 .is_some_and(|timeline| timeline.pending_permissions().next().is_some());
-        if permission || turn_active(session.state) {
+        if mode == PromptMode::Immediate && (permission || turn_active(session.state)) {
             let message = if permission {
                 "Answer the permission request first."
             } else {
@@ -581,11 +615,13 @@ impl ZainoShell {
         let id = id.to_owned();
         let sent = draft.text.clone();
         let params = SessionPromptParams {
+            mode,
             session_id: id.clone(),
             text: sent.clone(),
             paths: draft.paths.clone(),
             prompt_id,
         };
+        let pending = (mode != PromptMode::Immediate).then(|| params.clone());
         let request = self
             .tokio_rt
             .spawn(async move { client.session_prompt(params).await });
@@ -594,6 +630,16 @@ impl ZainoShell {
             let result = request.await;
             drop(this.update(cx, |shell, cx| {
                 if let Some(draft) = shell.workspace_shell.sessions.drafts.get_mut(&id) {
+                    if let Some(item) = pending
+                        && matches!(result, Ok(Ok(_)))
+                        && draft.prompt_id == item.prompt_id
+                    {
+                        if mode == PromptMode::Interrupt {
+                            draft.queued.insert(0, item);
+                        } else {
+                            draft.queued.push(item);
+                        }
+                    }
                     draft.sending = false;
                     match &result {
                         Ok(Ok(_)) if draft.text == sent => draft.clear_sent(),
@@ -639,6 +685,11 @@ impl ZainoShell {
         cx.spawn(async move |this, cx| {
             let result = request.await;
             drop(this.update(cx, |shell, cx| {
+                if matches!(result, Ok(Ok(_)))
+                    && let Some(draft) = shell.workspace_shell.sessions.drafts.get_mut(&id)
+                {
+                    draft.queued.clear();
+                }
                 match result {
                     Ok(Ok(reply)) => shell.workspace_shell.model.refresh_session(reply.session),
                     Ok(Err(err)) => shell.show_toast(err.to_string(), true, cx),

@@ -14,10 +14,17 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use zaino_protocol::{SessionDto, SessionEventKind, SessionStateKind};
 
+pub(super) struct QueuedPrompt {
+    text: String,
+    paths: Vec<PromptResource>,
+    prompt_id: Option<zaino_protocol::PromptId>,
+}
+
 pub(super) enum PromptSource {
     Client {
         paths: Vec<PromptResource>,
         prompt_id: Option<zaino_protocol::PromptId>,
+        queued: Option<Arc<QueuedPrompt>>,
     },
     Parent,
     /// Intentionally non-forwarding: limits how far untrusted child text travels
@@ -70,6 +77,7 @@ fn prompt_submitted_event(
         PromptSource::Client {
             paths: selected,
             prompt_id,
+            ..
         } => {
             *paths = selected;
             SessionEventKind::PromptSubmitted {
@@ -207,9 +215,51 @@ impl SessionManager {
         text: String,
         paths: Vec<PromptResource>,
         prompt_id: Option<zaino_protocol::PromptId>,
+        mode: zaino_protocol::PromptMode,
     ) -> Result<SessionDto, SessionError> {
-        self.submit(session_id, text, PromptSource::Client { paths, prompt_id })
-            .await
+        if mode != zaino_protocol::PromptMode::Immediate {
+            let entry = self.lookup(session_id).await?;
+            let mut record = self.loaded(&entry).await?;
+            if record.active_turn.is_some() || !record.queue.is_empty() {
+                if let Some(id) = &prompt_id
+                    && (record.history.seen_prompt_id(id)
+                        || record
+                            .queue
+                            .iter()
+                            .any(|item| item.prompt_id.as_ref() == Some(id)))
+                {
+                    return Ok(record.dto.clone());
+                }
+                if record.queue.len() >= 32 {
+                    return Err(SessionError::Busy {
+                        id: session_id.to_owned(),
+                        state: record.dto.state,
+                    });
+                }
+                let item = Arc::new(QueuedPrompt {
+                    text,
+                    paths,
+                    prompt_id,
+                });
+                if mode == zaino_protocol::PromptMode::Interrupt && record.active_turn.is_some() {
+                    self.cancel_active(&entry, &mut record, session_id)?;
+                    record.queue.push_front(item);
+                } else {
+                    record.queue.push_back(item);
+                }
+                return Ok(record.dto.clone());
+            }
+        }
+        self.submit(
+            session_id,
+            text,
+            PromptSource::Client {
+                paths,
+                prompt_id,
+                queued: None,
+            },
+        )
+        .await
     }
 
     pub(crate) async fn agent_prompt(
@@ -259,6 +309,25 @@ impl SessionManager {
                 return Ok(guard.dto.clone());
             }
             check_admission(&guard.dto, session_id)?;
+            if let PromptSource::Client {
+                queued: Some(item), ..
+            } = &source
+            {
+                if !guard
+                    .queue
+                    .front()
+                    .is_some_and(|head| Arc::ptr_eq(head, item))
+                {
+                    return Err(SessionError::NoActiveTurn {
+                        id: session_id.to_owned(),
+                    });
+                }
+            } else if !guard.queue.is_empty() {
+                return Err(SessionError::Busy {
+                    id: session_id.to_owned(),
+                    state: guard.dto.state,
+                });
+            }
             if !guard
                 .acp
                 .as_ref()
@@ -299,6 +368,7 @@ impl SessionManager {
                     SessionEventKind::ProgressChanged { progress },
                 );
             }
+            guard.queue.pop_front();
             let turn_id = self.next_turn_seq.fetch_add(1, Ordering::Relaxed);
             guard.active_turn = Some(ActiveTurn {
                 id: turn_id,
@@ -318,15 +388,54 @@ impl SessionManager {
         let notifications = self.notifications.clone();
         let result_ready = self.result_ready.clone();
         let entry_bg = Arc::clone(&entry);
+        let manager = Arc::downgrade(self);
         let usage = self.usage.clone();
         tokio::spawn(async move {
             let result = acp.prompt(&agent_session_id, &text, &paths).await;
             PromptCompletion { turn_id, forward }
                 .publish(result, &entry_bg, &notifications, &usage, &result_ready)
                 .await;
+            if let Some(manager) = manager.upgrade() {
+                manager.drain_queue(entry_bg);
+            }
         });
 
         Ok(dto_snapshot)
+    }
+
+    pub(super) fn drain_queue(self: &Arc<Self>, entry: Arc<SessionEntry>) {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let (id, item) = {
+                    let record = entry.record.lock().await;
+                    if record.active_turn.is_some() || record.dto.archived {
+                        return;
+                    }
+                    let Some(item) = record.queue.front() else {
+                        return;
+                    };
+                    (record.dto.id.clone(), item.clone())
+                };
+                let source = PromptSource::Client {
+                    paths: item.paths.clone(),
+                    prompt_id: item.prompt_id.clone(),
+                    queued: Some(item.clone()),
+                };
+                if manager.submit(&id, item.text.clone(), source).await.is_ok() {
+                    return;
+                }
+                let mut record = entry.record.lock().await;
+                if record
+                    .queue
+                    .front()
+                    .is_some_and(|head| Arc::ptr_eq(head, &item))
+                {
+                    record.queue.pop_front();
+                    tracing::warn!("queued prompt admission failed");
+                }
+            }
+        });
     }
 
     async fn ensure_live_agent(

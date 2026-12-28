@@ -469,6 +469,7 @@ mod tests {
             applied_policies: Vec::new(),
             history: History::new_session(),
             writes: Writes::default(),
+            queue: Default::default(),
             active_turn: Some(ActiveTurn::default()),
             pending_permissions: PendingPermissions::default(),
             acp: None,

@@ -4284,3 +4284,100 @@ async fn prompt_id_must_fit_history_limit() -> anyhow::Result<()> {
     harness.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn prompt_queue_survives_disconnect_in_order() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("slow_reply", vec![]).await?;
+    let id = &session["id"];
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    for (number, text) in [(4, "first"), (5, "second"), (6, "third")] {
+        let reply = send_rpc(
+            &mut ws,
+            number,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id":id,"text":text,"mode":"queue"})),
+        )
+        .await?;
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+    drop(ws);
+    let (_, events) = wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == *id && ev["event"]["text"] == "third"
+    })
+    .await?;
+    let submitted: Vec<_> = events
+        .iter()
+        .filter(|ev| ev["event"]["kind"] == "prompt_submitted")
+        .map(|ev| &ev["event"]["text"])
+        .collect();
+    assert_eq!(submitted, vec!["first", "second", "third"]);
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_queue_cancel_and_archive_release_callers() -> anyhow::Result<()> {
+    for method in [METHOD_SESSION_CANCEL, "session.archive"] {
+        let (harness, mut ws, session) = start_fake_with_args("hold_open", vec![]).await?;
+        let id = &session["id"];
+        let mut observer = harness.connect().await?;
+        initialize_v3(&mut observer, 1).await?;
+        for number in 4..7 {
+            let reply = send_rpc(
+                &mut ws,
+                number,
+                METHOD_SESSION_PROMPT,
+                Some(json!({"session_id":id,"text":"wait","mode":"queue"})),
+            )
+            .await?;
+            assert!(reply["error"].is_null(), "{reply}");
+        }
+        let reply = send_rpc(&mut ws, 7, method, Some(json!({"session_id":id}))).await?;
+        assert!(reply["error"].is_null(), "{reply}");
+        if method == METHOD_SESSION_CANCEL {
+            wait_for_event(&mut observer, |ev| ev["event"]["state"] == "idle").await?;
+        }
+        let reply = send_rpc(
+            &mut ws,
+            8,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id":id,"text":"fresh"})),
+        )
+        .await?;
+        assert_eq!(
+            reply["error"].is_null(),
+            method == METHOD_SESSION_CANCEL,
+            "{reply}"
+        );
+        harness.handle.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_interrupt_cancels_then_submits() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_fake_with_args("hold_open", vec![]).await?;
+    let id = &session["id"];
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    for (number, mode) in [(4, "immediate"), (5, "interrupt")] {
+        let reply = send_rpc(
+            &mut ws,
+            number,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id":id,"text":mode,"mode":mode})),
+        )
+        .await?;
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+    let (_, events) =
+        wait_for_event(&mut observer, |ev| ev["event"]["text"] == "interrupt").await?;
+    assert!(
+        events
+            .iter()
+            .any(|ev| ev["event"]["stop_reason"] == "cancelled")
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}

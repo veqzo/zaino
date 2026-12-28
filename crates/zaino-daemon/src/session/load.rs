@@ -148,6 +148,7 @@ pub(super) fn load_persisted_sessions(
             history: damaged_detail
                 .map_or_else(history::History::default, history::History::damaged_meta),
             writes: history::Writes::default(),
+            queue: Default::default(),
             active_turn: None,
             pending_permissions: PendingPermissions::default(),
             acp: None,

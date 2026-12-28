@@ -241,6 +241,7 @@ impl SessionManager {
         let final_dto = record.dto.clone();
 
         let entry = Arc::new(SessionEntry {
+            attachments: Mutex::default(),
             calls: Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
             cancel: tokio_util::sync::CancellationToken::new(),
             record: Mutex::new(record),

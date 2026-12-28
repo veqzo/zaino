@@ -170,6 +170,7 @@ pub(super) fn load_persisted_sessions(
         }
         super::selections::apply_mode_labels(&mut record);
         let entry = Arc::new(SessionEntry {
+            attachments: Mutex::default(),
             calls: Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
             cancel: tokio_util::sync::CancellationToken::new(),
             lifecycle: Mutex::new(()),

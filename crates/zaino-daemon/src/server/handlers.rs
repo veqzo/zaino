@@ -52,6 +52,7 @@ use workspace::{handle_workspace_add, handle_workspace_list};
 
 #[derive(Clone)]
 pub(crate) struct ServerState {
+    pub(super) upload: Arc<Mutex<Option<crate::session::upload::Transfer>>>,
     pub(super) completions: completion::Completions,
     pub(super) orchestration: Arc<super::orchestration::Tools>,
     pub(crate) container_paths: Option<Arc<std::collections::BTreeMap<String, String>>>,
@@ -185,6 +186,7 @@ pub(crate) async fn dispatch_request(
             handle_session_subscribe(state, visibility, req.params, client.as_ref()).await
         }
         Method::SessionImageRead => handle_session_image_read(state, req.params).await,
+        Method::SessionUpload => state.sessions.upload(&state.upload, req.params).await,
         Method::RequestCancel => Err(JsonRpcError::method_not_found(&req.method)),
     };
 

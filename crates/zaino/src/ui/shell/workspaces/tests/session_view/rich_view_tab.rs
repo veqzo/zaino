@@ -144,6 +144,12 @@ async fn restored_view_tab_reads_second_history_page(app: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workspace-tabs.json");
     write_layout(&fixture.runtime, &path, &workspace, &fixture.session_id, 2);
+    let sessions = fixture
+        .client
+        .session_list(zaino_protocol::SessionListParams::default())
+        .await
+        .unwrap();
+    let held = fixture.client.hold_session_list();
     fixture.view.background_executor().allow_parking();
     let init = fixture.client.initialize().await.unwrap();
     let client = fixture.client.clone();
@@ -158,6 +164,7 @@ async fn restored_view_tab_reads_second_history_page(app: &mut TestAppContext) {
     });
     fixture.wait("tab-label-1");
     fixture.click("tab-label-1");
+    held.send(Ok(sessions)).unwrap();
     fixture.wait("view-tab-frame");
     fixture.wait("session-graph-node-0");
 }

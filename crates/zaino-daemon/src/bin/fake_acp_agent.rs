@@ -596,7 +596,8 @@ impl Agent<'_> {
                         "protocolVersion": 1,
                         "_meta": {"steering": {"supported": self.scenario == "steering"}},
                         "agentCapabilities": {
-                            "loadSession": supports_load
+                            "loadSession": supports_load,
+                            "promptCapabilities":{"image":self.scenario == "images"}
                         }
                     }
                 }),

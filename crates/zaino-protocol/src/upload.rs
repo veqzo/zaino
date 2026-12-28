@@ -1,6 +1,19 @@
 //! Connection-local file transfer. Send chunks sequentially.
 use serde::{Deserialize, Serialize};
 
+/// Image type declared by an attachment's file extension.
+#[must_use]
+pub fn image_type(name: &str) -> Option<crate::ImageMediaType> {
+    use crate::ImageMediaType;
+    match name.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+        "png" => Some(ImageMediaType::Png),
+        "jpg" | "jpeg" => Some(ImageMediaType::Jpeg),
+        "webp" => Some(ImageMediaType::Webp),
+        "gif" => Some(ImageMediaType::Gif),
+        _ => None,
+    }
+}
+
 /// Append a chunk to the current upload.
 pub const METHOD_SESSION_UPLOAD: &str = "session.upload";
 

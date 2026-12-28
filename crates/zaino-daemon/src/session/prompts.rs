@@ -440,7 +440,7 @@ impl SessionManager {
                 }
             }
             if apply_advertisement(&mut guard, &advertised) {
-                self.publish_advertisement(&mut guard);
+                self.publish_advertisement(&mut guard).await;
             }
             for warning in &restore_warnings {
                 warn_session(&mut guard, &self.notifications, warning);

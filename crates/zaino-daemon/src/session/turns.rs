@@ -114,7 +114,7 @@ impl SessionManager {
                 && update["configOptions"].is_array()
                 && apply_advertisement(record, update)
             {
-                self.publish_advertisement(record);
+                self.publish_advertisement(record).await;
             }
             return;
         }
@@ -351,7 +351,7 @@ impl SessionManager {
                         &mut guard,
                         &serde_json::json!({"configOptions": options}),
                     ) {
-                        self.publish_advertisement(&mut guard);
+                        self.publish_advertisement(&mut guard).await;
                     }
                 }
             }

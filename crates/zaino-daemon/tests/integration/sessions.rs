@@ -3259,7 +3259,13 @@ async fn session_switches_model_advertised_as_config_option() -> anyhow::Result<
 async fn start_switch_session(
     scenario: &str,
 ) -> anyhow::Result<(SessionTestHarness, WsClient, Value)> {
-    let harness = SessionTestHarness::start().await?;
+    start_switch_in(SessionTestHarness::start().await?, scenario).await
+}
+
+async fn start_switch_in(
+    harness: SessionTestHarness,
+    scenario: &str,
+) -> anyhow::Result<(SessionTestHarness, WsClient, Value)> {
     register_fake_harness(&harness.handle, scenario, None, Vec::new());
     let repo_dir = harness.tmp.path().join("repo");
     init_git_repo(&repo_dir)?;
@@ -3461,6 +3467,56 @@ async fn resumed_session_reapplies_stored_model_and_mode() -> anyhow::Result<()>
                     .is_some_and(|available| !available.is_empty())
         }),
         "missing restored model and mode advertisement: {replay}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_catalog_preserves_unknown_fields() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let path = harness.tmp.path().join("data/model-catalog.json");
+    let file = json!({"catalogs":{"other":["custom"]}, "future":{"enabled":true}});
+    std::fs::write(&path, file.to_string())?;
+    let (harness, _ws, _) = start_switch_in(harness.restart().await?, "config_options").await?;
+    let saved: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    assert_eq!(saved["future"], file["future"]);
+    assert_eq!(saved["catalogs"]["other"], json!(["custom"]));
+    assert_eq!(saved["catalogs"]["fake"], json!(["fast", "deep"]));
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_catalog_ignores_invalid_and_oversized_files() -> anyhow::Result<()> {
+    let mut harness = SessionTestHarness::start().await?;
+    let path = harness.tmp.path().join("data/model-catalog.json");
+    let oversized = json!({"catalogs":{"fake":["old"]}, "padding":"x".repeat(256 * 1024)});
+    for bytes in ["{".to_owned(), oversized.to_string()] {
+        std::fs::write(&path, &bytes)?;
+        harness = harness.restart().await?;
+        let mut ws = harness.connect().await?;
+        initialize_v3(&mut ws, 1).await?;
+        let list = send_rpc(&mut ws, 2, METHOD_SESSION_LIST, Some(json!({}))).await?;
+        assert!(list["result"]["sessions"].is_array());
+        assert!(list["result"]["model_catalogs"].is_null());
+        assert_eq!(std::fs::read_to_string(&path)?, bytes);
+    }
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restarted_daemon_keeps_model_catalog_without_a_live_session() -> anyhow::Result<()> {
+    let (harness, ws, _) = start_switch_session("config_options").await?;
+    drop(ws);
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let list = send_rpc(&mut ws, 2, METHOD_SESSION_LIST, Some(json!({}))).await?;
+    assert_eq!(
+        list["result"]["model_catalogs"]["fake"],
+        json!(["fast", "deep"])
     );
     harness.handle.shutdown().await;
     Ok(())

@@ -144,6 +144,23 @@ A successful adoption replaces the Store source atomically and updates the manif
 
 The same directory holds the Workspace registry, `workspaces.json`. Its optional `removing_worktrees` list names the Workspaces whose archive started to remove the checkout (see [Managed Workspaces](../ARCHITECTURE.md#managed-workspaces)). A Daemon keeps fields that it does not know.
 
+### Machine-local model catalog
+
+The Daemon stores `model-catalog.json` in its OS data directory. The file
+contains the last nonempty ACP model IDs for each Harness. For example,
+
+```json
+{"catalogs":{"opencode":["provider/model"]}}
+```
+
+The Daemon loads the file before serving Session lists. Missing, unreadable,
+malformed or oversized files give an empty catalog. The limit is 256 KiB.
+On ACP updates the Daemon preserves unknown top-level fields and other
+Harness entries. It replaces the file atomically with user-only permissions.
+If it cannot safely read or replace an existing file, it leaves that file
+unchanged and serves the new choices from memory. No CLI command or Store
+sync writes this file.
+
 ## 7. Project Files in Effective Config
 
 For a directory `<dir>`, `Effective config` (`DESIGN.md` §14) discovers Project files per Harness and adds them to `At start` and `On demand` alongside global (`Zaino` and `Unmanaged`) items:

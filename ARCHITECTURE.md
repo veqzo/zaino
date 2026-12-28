@@ -220,7 +220,8 @@ Each notification is serialized once for all Clients
 
 ## Model choices
 
-The Daemon keeps the last nonempty model IDs per Harness in memory. It reads
+The Daemon keeps the last nonempty model IDs per Harness in the
+[Machine-local cache](docs/store-format.md#machine-local-model-catalog). It reads
 [ACP Session config options](https://agentclientprotocol.com/protocol/session-config-options)
 on create, resume and config updates. Older agents can advertise
 `models.availableModels`. The adapter slot receives IDs from the same parser
@@ -232,8 +233,7 @@ and [OpenCode](https://github.com/anomalyco/opencode/blob/730406d683bfbdaba14f32
 
 The optional `session.list` field `model_catalogs` is independent of Session
 filters. Opening the model menu requests a list refresh. The Client also
-receives list change notifications. Before the first advertisement after
-Daemon startup, users can type an ID or keep the Lineup default. Opening
+receives list change notifications. When the cache is empty, users can type an ID or keep the Lineup default. Opening
 the menu never creates a Session.
 
 ## Usage limits

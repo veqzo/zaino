@@ -1914,7 +1914,7 @@ impl DaemonClient for MockDaemonClient {
                 .collect();
             Ok(SessionListResult {
                 sessions,
-                model_catalogs: Default::default(),
+                model_catalogs: std::collections::BTreeMap::new(),
             })
         })
     }

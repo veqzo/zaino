@@ -482,9 +482,12 @@ impl Workspaces {
         let Some(workspace) = self.current() else {
             return false;
         };
-        if tab
-            .session_id()
-            .is_some_and(|id| self.session(id).is_none())
+        // Saved tabs are clickable before the first Session list arrives.
+        let restored = !self.loaded && self.tabs().contains(&tab);
+        if !restored
+            && tab
+                .session_id()
+                .is_some_and(|id| self.session(id).is_none())
         {
             return false;
         }

@@ -572,7 +572,7 @@ impl DaemonClient for WsDaemonClient {
             let params = InitializeParams {
                 protocol_version: ProtocolVersion::CURRENT,
                 nonce: Some(nonce),
-                client_name: "zaino".to_owned(),
+                client_name: zaino_protocol::ClientName::new("zaino"),
                 client_version: env!("CARGO_PKG_VERSION").to_owned(),
                 capabilities: ClientCapabilities {
                     session_progress: true,

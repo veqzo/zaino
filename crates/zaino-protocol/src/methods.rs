@@ -1,6 +1,6 @@
 //! Phase 1 RPC method names, parameter schemas, result schemas, and live notifications.
 
-use crate::HarnessKind;
+use crate::{ClientName, HarnessKind};
 use serde::{Deserialize, Serialize};
 
 use crate::ProtocolVersion;
@@ -271,7 +271,7 @@ pub struct InitializeParams {
     /// Fresh Client challenge. Absent only when decoding an older Client request.
     pub nonce: Option<[u8; 32]>,
     /// Human-readable Client name (e.g. `"zaino"`).
-    pub client_name: String,
+    pub client_name: ClientName,
     /// Client semantic version.
     pub client_version: String,
     /// Optional capability flags advertised by the Client.

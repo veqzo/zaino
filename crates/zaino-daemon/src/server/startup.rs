@@ -114,18 +114,14 @@ pub(super) async fn start_with_github(
         config.paths.clone(),
         notif_tx.clone(),
     ));
-    let sessions = Arc::new(
-        SessionManager::new(
-            endpoint,
-            config.paths.clone(),
-            config.env_role.clone(),
-            notif_tx.clone(),
-            Arc::clone(&harnesses),
-            Arc::clone(&workspaces),
-            Arc::clone(&usage),
-        )
-        .map_err(|err| ServerError::StateLoad(err.to_string()))?,
-    );
+    let sessions = start_sessions(
+        endpoint,
+        &config,
+        &notif_tx,
+        &harnesses,
+        &workspaces,
+        &usage,
+    )?;
     let sessions_new_done = started.elapsed();
     let run_shutdown = config.shutdown.clone();
     let load_started = Instant::now();
@@ -180,6 +176,7 @@ pub(super) async fn start_with_github(
         });
         let delivery = tokio::spawn(sessions.clone().forward_results());
         let mut conn_tasks = tokio::task::JoinSet::new();
+        super::relay::spawn(&state, &mut conn_tasks);
         accept_connections(
             &listener,
             local_addr,
@@ -248,4 +245,27 @@ pub(super) async fn start_with_github(
         notifications: agent_notifications,
         task,
     })
+}
+
+fn start_sessions(
+    endpoint: SocketAddr,
+    config: &ServeConfig,
+    notif_tx: &Notifier,
+    harnesses: &Arc<HarnessRegistry>,
+    workspaces: &Arc<WorkspaceManager>,
+    usage: &Arc<crate::usage::UsageManager>,
+) -> Result<Arc<SessionManager>, ServerError> {
+    let sessions = Arc::new(
+        SessionManager::new(
+            endpoint,
+            config.paths.clone(),
+            config.env_role.clone(),
+            notif_tx.clone(),
+            Arc::clone(harnesses),
+            Arc::clone(workspaces),
+            Arc::clone(usage),
+        )
+        .map_err(|err| ServerError::StateLoad(err.to_string()))?,
+    );
+    Ok(sessions)
 }

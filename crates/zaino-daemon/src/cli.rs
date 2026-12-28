@@ -46,7 +46,16 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+enum RelayCommand {
+    Pair,
+}
+
+#[derive(Debug, Subcommand)]
 enum Command {
+    Relay {
+        #[command(subcommand)]
+        command: RelayCommand,
+    },
     /// Forward WebSocket frames over SSH stdio to the loopback Daemon.
     Bridge,
     /// Initialize the Store and Machine-local Daemon configuration.
@@ -137,27 +146,8 @@ fn import_help_name(harness: Harness) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct HarnessArg(Harness);
-
-impl ValueEnum for HarnessArg {
-    fn value_variants<'a>() -> &'a [Self] {
-        const VARIANTS: [HarnessArg; Harness::ALL.len()] = {
-            let mut variants = [HarnessArg(Harness::ALL[0]); Harness::ALL.len()];
-            let mut index = 0;
-            while index < variants.len() {
-                variants[index] = HarnessArg(Harness::ALL[index]);
-                index += 1;
-            }
-            variants
-        };
-        &VARIANTS
-    }
-
-    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
-        Some(clap::builder::PossibleValue::new(self.0.as_str()))
-    }
-}
+mod harness_arg;
+use harness_arg::HarnessArg;
 
 #[derive(Debug, Subcommand)]
 enum PackageCommand {
@@ -326,6 +316,13 @@ where
             role,
             probe_project_mcp,
         } => run_status_command(&dir, harness.0, role.as_deref(), probe_project_mcp, out),
+        Command::Relay {
+            command: RelayCommand::Pair,
+        } => {
+            let paths = DaemonPaths::resolve_from_env()?;
+            crate::server::relay::pair(paths.data_dir(), out).map_err(ServerError::Relay)?;
+            Ok(())
+        }
         Command::Bridge => {
             let paths = DaemonPaths::resolve_from_env()?;
             crate::bridge::run(resolve_bind_addr(None, false)?, &paths.auth_token_path())

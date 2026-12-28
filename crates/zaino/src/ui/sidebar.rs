@@ -22,6 +22,7 @@ use gpui::{
 use zaino_protocol::{SessionStateKind, UsageGetResult};
 
 use crate::assets::{FontFamilies, IconName};
+use crate::model::connection::OtherDaemonWaiting;
 use crate::model::workspaces::{Tab, Workspaces};
 use crate::model::{NavRoute, SidebarItem, SyncBadge};
 use crate::motion::Tween;
@@ -74,6 +75,8 @@ pub(crate) struct SidebarModel {
     pub(crate) context_menu_target: Option<String>,
     /// Height of the usage view. `None` while there is no usage to show.
     pub(crate) usage_height: Option<f32>,
+    /// Waiting Sessions on the Daemons other than the selected one.
+    pub(crate) waiting_on_other_daemons: OtherDaemonWaiting,
 }
 
 /// Focus handles for keyboard navigation (`↑` / `↓` / `Enter` / `Esc`) across sidebar rows.
@@ -396,25 +399,28 @@ impl Sidebar {
         }
         let daemon_label = daemon_count_label(daemon_count);
         let count_selector = format!("workspaces-daemon-count-{daemon_label}");
-        let content = content.child(
-            crate::theme::typography(crate::theme::TextRole::Section)
-                .debug_selector(|| "workspaces-header".into())
-                .px(unit(10.0))
-                .py(unit(6.0))
-                .mt(unit(10.0))
-                .border_t_1()
-                .border_color(colors::BORDER_FAINT.to_hsla())
-                .text_color(colors::TEXT_MUTED.to_hsla())
-                .flex()
-                .items_center()
-                .justify_between()
-                .child("WORKSPACES")
-                .child(
-                    div()
-                        .debug_selector(move || count_selector.clone())
-                        .child(daemon_label),
-                ),
-        );
+        let waiting_row = self.other_daemons_waiting_row(&state.waiting_on_other_daemons, cx);
+        let content = content
+            .child(
+                crate::theme::typography(crate::theme::TextRole::Section)
+                    .debug_selector(|| "workspaces-header".into())
+                    .px(unit(10.0))
+                    .py(unit(6.0))
+                    .mt(unit(10.0))
+                    .border_t_1()
+                    .border_color(colors::BORDER_FAINT.to_hsla())
+                    .text_color(colors::TEXT_MUTED.to_hsla())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child("WORKSPACES")
+                    .child(
+                        div()
+                            .debug_selector(move || count_selector.clone())
+                            .child(daemon_label),
+                    ),
+            )
+            .children(waiting_row);
         if scroll_tree {
             content.child(crate::ui::scrollbar::scrolled("workspace-tree", tree).in_right_gutter())
         } else {

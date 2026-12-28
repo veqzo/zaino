@@ -563,6 +563,13 @@ impl ZainoShell {
         self.state.sync.publish(cx);
         self.connection.publish(cx);
         self.workspace_shell.model.publish(cx);
+        if let Some(connections) = daemons::connections_of(self, cx) {
+            let current = cx.entity();
+            let own = self.workspace_shell.model.entity.clone();
+            connections.update(cx, |connections, cx| {
+                connections.sync_workspace_models(&current, own, cx);
+            });
+        }
         self.lineups.daemons.publish(cx);
         self.usage.observed.publish(cx);
         self.publish_view_models(cx);
@@ -645,6 +652,13 @@ impl ZainoShell {
             let entries = usage::line::line_entries(Some(observed), pins.as_deref()).len();
             usage::sidebar_height_design(entries)
         });
+        let waiting_on_other_daemons = daemons::connections_of(self, cx)
+            .map(|connections| {
+                connections
+                    .read(cx)
+                    .waiting_on_other_daemons(cx.entity_id(), cx)
+            })
+            .unwrap_or_default();
         let model = SidebarModel {
             route: self.state.route,
             drift_hint: self.state.drift_hint(),
@@ -658,6 +672,7 @@ impl ZainoShell {
             sync: (*self.state.sync).clone(),
             context_menu_target: self.context_menu_view.read(cx).target().map(str::to_owned),
             usage_height,
+            waiting_on_other_daemons,
         };
         self.sidebar_model.replace(model);
         self.sidebar_model.publish(cx);

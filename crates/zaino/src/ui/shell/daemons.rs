@@ -1,5 +1,6 @@
 //! A shell per Daemon keeps every asynchronous reply in its original view.
 use super::*;
+use crate::model::connection::OtherDaemonWaiting;
 use crate::model::{settings::RemoteDaemon, workspaces::DaemonId};
 use crate::{
     theme::{layout, unit},
@@ -12,6 +13,8 @@ pub(crate) struct Connections {
     rows: Vec<(String, WeakEntity<ZainoShell>)>,
     sources: Vec<Option<Entity<Arc<ConnectionState>>>>,
     selected: usize,
+    observed_models: Vec<gpui::EntityId>,
+    workspace_observations: Vec<Subscription>,
 }
 
 pub(crate) struct OfflineBar {
@@ -263,6 +266,8 @@ impl ZainoShell {
                 rows,
                 sources,
                 selected,
+                observed_models: Vec::new(),
+                workspace_observations: Vec::new(),
             }
         });
         for page in &pages {
@@ -369,6 +374,65 @@ impl Connections {
         self.selected
     }
 
+    /// Redraws the Sidebar of every Daemon when one Daemon's list changes.
+    pub(super) fn sync_workspace_models(
+        &mut self,
+        current: &Entity<ZainoShell>,
+        own: Option<Entity<Arc<crate::model::workspaces::Workspaces>>>,
+        cx: &mut Context<Self>,
+    ) {
+        let models = self.palette_models(current, own, cx);
+        let ids: Vec<_> = models.iter().map(Entity::entity_id).collect();
+        if ids == self.observed_models {
+            return;
+        }
+        self.observed_models = ids;
+        self.workspace_observations = models
+            .iter()
+            .map(|model| cx.observe(model, |_, _, cx| cx.notify()))
+            .collect();
+    }
+
+    /// Waiting Sessions on the Daemons other than `current`.
+    pub(super) fn waiting_on_other_daemons(
+        &self,
+        current: gpui::EntityId,
+        cx: &gpui::App,
+    ) -> OtherDaemonWaiting {
+        use crate::model::connection::WaitingSession;
+        use zaino_protocol::SessionStateKind;
+
+        let mut sessions = Vec::new();
+        for (_, weak) in &self.rows {
+            if weak.entity_id() == current {
+                continue;
+            }
+            let Some(shell) = weak.upgrade() else {
+                continue;
+            };
+            let shell = shell.read(cx);
+            if !shell.connection.is_connected() {
+                continue;
+            }
+            let Some(model) = shell.workspace_shell.model.entity.as_ref() else {
+                continue;
+            };
+            let model = model.read(cx);
+            for workspace in model.workspaces() {
+                for session in model.sessions_in(&workspace.id) {
+                    if session.state == SessionStateKind::NeedsYou {
+                        sessions.push(WaitingSession {
+                            daemon: session.daemon.clone(),
+                            session_id: session.id.clone(),
+                            waiting_since_ms: session.updated_at_ms,
+                        });
+                    }
+                }
+            }
+        }
+        OtherDaemonWaiting::from_sessions(sessions)
+    }
+
     pub(super) fn palette_models(
         &self,
         current: &Entity<ZainoShell>,
@@ -469,6 +533,25 @@ impl Connections {
             shell.change_workspace_tabs(cx, |model| model.open_session(&session_id, false));
         });
         Some(target)
+    }
+}
+
+impl ZainoShell {
+    pub(crate) fn open_waiting_session(
+        &mut self,
+        daemon: Option<String>,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(connections) = connections_of(self, cx) else {
+            self.change_workspace_tabs(cx, |model| model.open_session(&session_id, false));
+            return;
+        };
+        cx.defer(move |cx| {
+            connections.update(cx, |connections, cx| {
+                drop(connections.open_session(daemon.as_deref(), &session_id, cx));
+            });
+        });
     }
 }
 

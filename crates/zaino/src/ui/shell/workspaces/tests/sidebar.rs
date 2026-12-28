@@ -966,3 +966,272 @@ async fn a_short_session_title_keeps_its_tag_at_the_right_edge(app: &mut TestApp
     let tag = fixture.wait(format!("session-row-tag-{}-Allow?", fixture.session_id).leak());
     assert_eq!(tag.right(), row.right() - gpui::px(8.0));
 }
+
+struct WaitingFixture {
+    runtime: Arc<tokio::runtime::Runtime>,
+    root: Entity<ZainoShell>,
+    remote: Entity<ZainoShell>,
+    remote_client: Arc<MockDaemonClient>,
+    view: VisualTestContext,
+    remote_ids: Vec<String>,
+}
+
+impl WaitingFixture {
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+    fn wait_drawn(&mut self, selector: &'static str) -> gpui::Bounds<gpui::Pixels> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.view.run_until_parked_with_frame();
+            if let Some(bounds) = self.view.drawn_bounds(selector) {
+                return bounds;
+            }
+            assert!(Instant::now() < deadline, "Missing {selector}");
+            self.runtime
+                .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        }
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+    fn wait_absent(&mut self, selector: &'static str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.view.run_until_parked_with_frame();
+            if self.view.drawn_bounds(selector).is_none() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{selector} stayed visible");
+            self.runtime
+                .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        }
+    }
+}
+
+async fn add_sessions(
+    client: &MockDaemonClient,
+    path: &str,
+    sessions: &[(&str, SessionStateKind, u64)],
+) -> anyhow::Result<Vec<String>> {
+    let workspace = client
+        .workspace_add(WorkspaceAddParams {
+            path: path.into(),
+            confirmed_common_dir: None,
+        })
+        .await?
+        .workspace;
+    let mut ids = Vec::with_capacity(sessions.len());
+    for (title, state, updated_at_ms) in sessions {
+        let session = client
+            .session_create(SessionCreateParams {
+                workspace_id: workspace.id.clone(),
+                title: Some((*title).into()),
+                harness: HarnessKind::DEFAULT.as_str().to_owned(),
+                role: None,
+                model: None,
+            })
+            .await?
+            .session;
+        client.set_session_state(&session.id, *state);
+        client.set_session_updated_at_ms(&session.id, *updated_at_ms);
+        ids.push(session.id);
+    }
+    Ok(ids)
+}
+
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+async fn waiting_fixture(
+    app: &mut TestAppContext,
+    local_sessions: &[(&str, SessionStateKind, u64)],
+    remote_sessions: &[(&str, SessionStateKind, u64)],
+) -> anyhow::Result<WaitingFixture> {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?,
+    );
+    let local_client = Arc::new(MockDaemonClient::new());
+    let remote_client = Arc::new(MockDaemonClient::new());
+    add_sessions(&local_client, "/work/local", local_sessions).await?;
+    let remote_ids = add_sessions(&remote_client, "/work/remote", remote_sessions).await?;
+    let local_init = local_client.initialize().await?;
+    let remote_init = remote_client.initialize().await?;
+    let local_for_shell = Arc::clone(&local_client);
+    let remote_for_shell = Arc::clone(&remote_client);
+    let runtime_for_view = Arc::clone(&runtime);
+    let (root, mut view) = app.add_window_view(|_, cx| {
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        let mut shell = ZainoShell::new_with_client(
+            runtime_for_view.clone(),
+            fonts.clone(),
+            local_for_shell,
+            local_init,
+            cx,
+        );
+        let peer = cx.new(|cx| {
+            let page = cx
+                .new(|cx| crate::ui::views::SettingsPage::new(runtime_for_view.clone(), None, cx));
+            let mut peer = ZainoShell::build(runtime_for_view.clone(), fonts, page, cx);
+            peer.daemon = crate::model::workspaces::DaemonId(Some("vps".into()));
+            peer.state.navigate(NavRoute::Workspace);
+            peer.attach_daemon(remote_for_shell, remote_init, None, cx);
+            peer
+        });
+        shell.set_remotes(vec![("vps".into(), peer)], cx);
+        shell
+    });
+    view.update(|_, cx| cx.set_reduce_motion(true));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        view.run_until_parked_with_frame();
+        let ready = root.read_with(&view, |shell, cx| {
+            let local_ready = shell
+                .workspace_shell
+                .model
+                .entity
+                .as_ref()
+                .is_some_and(|model| model.read(cx).lists_loaded());
+            let remote_ready = shell.remotes.first().is_some_and(|peer| {
+                peer.read(cx)
+                    .workspace_shell
+                    .model
+                    .entity
+                    .as_ref()
+                    .is_some_and(|model| model.read(cx).lists_loaded())
+            });
+            local_ready && remote_ready
+        });
+        if ready {
+            break;
+        }
+        assert!(Instant::now() < deadline, "both Daemon lists did not load");
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+    }
+    let remote = root.read_with(&view, |shell, _| shell.remotes[0].clone());
+    let view = view.clone();
+    Ok(WaitingFixture {
+        runtime,
+        root,
+        remote,
+        remote_client,
+        view,
+        remote_ids,
+    })
+}
+
+#[gpui::test]
+async fn sidebar_counts_waiting_sessions_of_other_daemons(app: &mut TestAppContext) {
+    let now = crate::model::progress::now_epoch_ms();
+    let mut fixture = waiting_fixture(
+        app,
+        &[("Local waiting", SessionStateKind::NeedsYou, now - 300_000)],
+        &[
+            (
+                "Remote waiting one",
+                SessionStateKind::NeedsYou,
+                now - 120_000,
+            ),
+            (
+                "Remote waiting two",
+                SessionStateKind::NeedsYou,
+                now - 60_000,
+            ),
+            ("Remote idle", SessionStateKind::Idle, now - 10_000),
+        ],
+    )
+    .await
+    .unwrap();
+    fixture.wait_drawn("sidebar-other-waiting");
+    fixture.wait_drawn("sidebar-other-waiting-count-2");
+    fixture.wait_drawn("sidebar-other-waiting-label-needs you");
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("sidebar-other-waiting-count-1")
+            .is_none()
+    );
+    assert!(
+        fixture
+            .view
+            .drawn_bounds("sidebar-other-waiting-count-3")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+async fn waiting_count_click_opens_the_oldest_session(app: &mut TestAppContext) {
+    let now = crate::model::progress::now_epoch_ms();
+    let mut fixture = waiting_fixture(
+        app,
+        &[("Local waiting", SessionStateKind::NeedsYou, now - 600_000)],
+        &[
+            ("Remote newer", SessionStateKind::NeedsYou, now - 30_000),
+            ("Remote oldest", SessionStateKind::NeedsYou, now - 180_000),
+            ("Remote middle", SessionStateKind::NeedsYou, now - 90_000),
+        ],
+    )
+    .await
+    .unwrap();
+    let oldest_id = fixture.remote_ids[1].clone();
+    let row = fixture.wait_drawn("sidebar-other-waiting");
+    fixture
+        .view
+        .simulate_click(row.center(), Modifiers::default());
+    fixture.view.run_until_parked_with_frame();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.view.run_until_parked_with_frame();
+        let switched = fixture
+            .root
+            .read_with(&fixture.view, |shell, _| shell.selected_remote.is_some());
+        let opened = fixture.remote.read_with(&fixture.view, |remote, _| {
+            remote
+                .workspace_shell
+                .model
+                .active()
+                .and_then(Tab::session_id)
+                == Some(oldest_id.as_str())
+        });
+        if switched && opened {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "click did not switch to the oldest waiting Session (switched={switched}, opened={opened})"
+        );
+        fixture
+            .runtime
+            .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+    }
+}
+
+#[gpui::test]
+async fn sidebar_hides_waiting_row_without_waiting_sessions(app: &mut TestAppContext) {
+    let now = crate::model::progress::now_epoch_ms();
+    let mut fixture = waiting_fixture(
+        app,
+        &[("Local waiting", SessionStateKind::NeedsYou, now - 60_000)],
+        &[("Remote waiting", SessionStateKind::NeedsYou, now - 30_000)],
+    )
+    .await
+    .unwrap();
+    fixture.wait_drawn("sidebar-other-waiting");
+    let remote_id = fixture.remote_ids[0].clone();
+    fixture
+        .remote_client
+        .set_session_state(&remote_id, SessionStateKind::Idle);
+    fixture
+        .remote_client
+        .emit_notification(DaemonNotification::SessionEvent(SessionEventEnvelope {
+            session_id: remote_id,
+            seq: 1,
+            timestamp_ms: 0,
+            event: SessionEventKind::StateChanged {
+                state: SessionStateKind::Idle,
+                reason: None,
+                error: None,
+            },
+        }));
+    fixture.wait_absent("sidebar-other-waiting");
+}

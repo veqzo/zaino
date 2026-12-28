@@ -469,6 +469,48 @@ fn register_fake_harness(
     handle.register_test_harness(Arc::new(adapter));
 }
 
+#[tokio::test]
+async fn attention_tracks_turn_transitions() -> anyhow::Result<()> {
+    for (mode, terminal, expected) in [
+        (
+            "permission_after_turn",
+            "needs_you",
+            ["completed", "needs_you"],
+        ),
+        ("permission_then_fail_turn", "error", ["needs_you", "error"]),
+    ] {
+        let (harness, mut ws, session) = start_switch_session(mode).await?;
+        let mut observer = harness.connect().await?;
+        initialize_v3(&mut observer, 1).await?;
+        let id = &session["id"];
+        let prompt = send_rpc(
+            &mut ws,
+            4,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id": id, "text": "run"})),
+        )
+        .await?;
+        assert!(prompt["error"].is_null(), "{prompt}");
+        let mut notices = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(WATCHDOG, observer.next())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("closed"))??;
+            let Message::Text(text) = frame else { continue };
+            let msg: Value = serde_json::from_str(&text)?;
+            if msg["method"] == "session.attention" {
+                assert_eq!(msg["params"]["session_id"], *id);
+                notices.push(msg["params"]["kind"].clone());
+            }
+            if msg["params"]["event"]["state"] == terminal {
+                break;
+            }
+        }
+        assert_eq!(notices, expected);
+    }
+    Ok(())
+}
+
 async fn next_session_event(ws: &mut WsClient) -> anyhow::Result<Value> {
     loop {
         let msg = tokio::time::timeout(WATCHDOG, ws.next())

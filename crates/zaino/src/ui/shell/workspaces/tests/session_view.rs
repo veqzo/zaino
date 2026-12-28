@@ -1576,6 +1576,10 @@ fn open_session_context_menu(fixture: &mut Fixture) {
 }
 
 async fn seeded_session() -> anyhow::Result<(Arc<MockDaemonClient>, String)> {
+    seeded_session_with_title("Review changes").await
+}
+
+async fn seeded_session_with_title(title: &str) -> anyhow::Result<(Arc<MockDaemonClient>, String)> {
     let client = Arc::new(MockDaemonClient::new());
     let workspace = client
         .workspace_add(WorkspaceAddParams {
@@ -1587,7 +1591,7 @@ async fn seeded_session() -> anyhow::Result<(Arc<MockDaemonClient>, String)> {
     let session = client
         .session_create(SessionCreateParams {
             workspace_id: workspace.id,
-            title: Some("Review changes".into()),
+            title: Some(title.into()),
             harness: zaino_protocol::HarnessKind::DEFAULT.as_str().into(),
             role: None,
             model: None,
@@ -2409,8 +2413,16 @@ impl Fixture {
     }
 
     async fn with_container(app: &mut TestAppContext, container: bool) -> anyhow::Result<Self> {
+        Self::with_title(app, container, "Review changes").await
+    }
+
+    async fn with_title(
+        app: &mut TestAppContext,
+        container: bool,
+        title: &str,
+    ) -> anyhow::Result<Self> {
         let runtime = Arc::new(Builder::new_current_thread().enable_all().build()?);
-        let (client, session_id) = seeded_session().await?;
+        let (client, session_id) = seeded_session_with_title(title).await?;
         let mut init = client.initialize().await?;
         init.container = container;
         let (root_shell, mut view) = app.add_window_view(|_, cx| {

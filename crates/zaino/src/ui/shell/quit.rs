@@ -91,7 +91,7 @@ impl ZainoShell {
             shell.notification_listener = None;
             // A quit during startup must also collect the child the launcher is still starting.
             let connecting = shell.connecting.take();
-            let owner_ssh = shell.ssh.take();
+            let owner_cleanup = shell.cleanup.take();
             shell.workspace_shell.watch = None;
             let workspace_save = shell.workspace_shell.save.take();
             cx.spawn(async move |this, cx| {
@@ -99,8 +99,8 @@ impl ZainoShell {
                     if let Some(connecting) = connecting {
                         connecting.await;
                     }
-                    if let Some(ssh) = peer.update(cx, |peer, _| peer.ssh.take()) {
-                        ssh.stop().await;
+                    if let Some(cleanup) = peer.update(cx, |peer, _| peer.cleanup.take()) {
+                        cleanup.stop().await;
                     }
                     if let Some(save) = save
                         && let Err(err) = save.await
@@ -108,14 +108,14 @@ impl ZainoShell {
                         tracing::warn!(%err,"Remote tab writer stopped during quit");
                     }
                 }
-                if let Some(ssh) = owner_ssh {
-                    ssh.stop().await;
+                if let Some(cleanup) = owner_cleanup {
+                    cleanup.stop().await;
                 }
                 if let Some(connecting) = connecting {
                     connecting.await;
                 }
-                if let Ok(Some(ssh)) = this.update(cx, |shell, _| shell.ssh.take()) {
-                    ssh.stop().await;
+                if let Ok(Some(cleanup)) = this.update(cx, |shell, _| shell.cleanup.take()) {
+                    cleanup.stop().await;
                 }
                 let owned_daemon = this.update(cx, |shell, _| {
                     shell

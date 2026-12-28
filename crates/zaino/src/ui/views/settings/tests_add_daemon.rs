@@ -130,7 +130,9 @@ fn add_daemon_shows_already_added_error_without_probing(app: &mut TestAppContext
         page.section = Section::Daemons;
         let mut settings = page.model.client_settings().clone();
         settings.daemons.push(RemoteDaemon {
-            destination: "me@vps".into(),
+            transport: crate::model::settings::RemoteTransport::SshBridge {
+                destination: "me@vps".into(),
+            },
             label: "vps".into(),
         });
         page.model.set_client_settings(settings);
@@ -483,7 +485,7 @@ fn add_daemon_submit_without_test_runs_probe_then_adds(app: &mut TestAppContext)
                     .client_settings()
                     .daemons
                     .iter()
-                    .any(|entry| entry.destination == "me@build-server")
+                    .any(|entry| entry.transport.id() == "me@build-server")
         })
     });
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -624,7 +626,9 @@ fn add_and_remove_daemon_persist_without_writing_general_draft_or_losing_usage_p
         page.toggle_reduce_motion(cx);
         page.add_remote_daemon(
             RemoteDaemon {
-                destination: "me@build".into(),
+                transport: crate::model::settings::RemoteTransport::SshBridge {
+                    destination: "me@build".into(),
+                },
                 label: "build".into(),
             },
             cx,
@@ -636,7 +640,7 @@ fn add_and_remove_daemon_persist_without_writing_general_draft_or_losing_usage_p
     });
     let saved = ClientSettings::load_from_path(&path).unwrap();
     assert_eq!(saved.daemons.len(), 1);
-    assert_eq!(saved.daemons[0].destination, "me@build");
+    assert_eq!(saved.daemons[0].transport.id(), "me@build");
     assert_eq!(saved.usage_pins, Some(vec![pin.clone()]));
     assert!(
         !saved.reduce_motion,

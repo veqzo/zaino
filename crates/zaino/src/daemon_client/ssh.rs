@@ -9,6 +9,22 @@ use zaino_protocol::{INCOMPATIBLE_VERSION, InitializeResult, escape_terminal_tex
 use super::DaemonClientError;
 use super::ws::WsDaemonClient;
 
+pub(crate) struct SshProcess {
+    pub(crate) stop: tokio::sync::oneshot::Sender<()>,
+    pub(crate) worker: tokio::task::JoinHandle<()>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) pid: Option<u32>,
+}
+
+impl SshProcess {
+    pub(crate) async fn stop(self) {
+        drop(self.stop);
+        if let Err(err) = self.worker.await {
+            tracing::warn!(%err,"SSH cleanup task stopped");
+        }
+    }
+}
+
 /// Validates an SSH destination before any `ssh` subprocess is spawned.
 ///
 /// Refuses empty strings, leading `-` (which SSH parses as an option), control characters,
@@ -195,7 +211,7 @@ pub(crate) async fn probe_ssh_daemon(
     ssh.args(["-oForwardAgent=no", "-oClearAllForwardings=yes"]);
     match WsDaemonClient::connect_ssh(ssh, destination).await {
         Ok((mut client, init)) => {
-            if let Some(ssh) = client.ssh.take() {
+            if let Some(ssh) = client.cleanup.take() {
                 ssh.stop().await;
             }
             Ok(init)

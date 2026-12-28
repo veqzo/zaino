@@ -86,7 +86,7 @@ impl ZainoShell {
     }
 
     fn spawn_remote_shell(&self, entry: &RemoteDaemon, cx: &mut Context<Self>) -> Entity<Self> {
-        let daemon = DaemonId(Some(entry.destination.clone()));
+        let daemon = DaemonId(Some(entry.transport.id().to_owned()));
         let rt = self.tokio_rt.clone();
         let fonts = self.fonts.clone();
         let local_settings = self.settings_page.clone();
@@ -98,6 +98,7 @@ impl ZainoShell {
             let page = cx.new(|cx| SettingsPage::for_remote(&local_settings, daemon.clone(), cx));
             let mut peer = Self::build(rt, fonts, page, cx);
             peer.daemon = daemon;
+            peer.remote = Some(entry.transport.clone());
             peer.workspace_shell.path = tabs;
             peer.state.navigate(NavRoute::Workspace);
             peer.start_daemon_connection(super::Launch::Fresh, cx);
@@ -109,7 +110,7 @@ impl ZainoShell {
         let mut seen = std::collections::BTreeSet::new();
         let mut remotes = Vec::new();
         for entry in entries {
-            if !seen.insert(&entry.destination) {
+            if !seen.insert(entry.transport.id()) {
                 continue;
             }
             let peer = self.spawn_remote_shell(entry, cx);
@@ -125,7 +126,7 @@ impl ZainoShell {
         let exists = self
             .remotes
             .iter()
-            .any(|peer| peer.read(cx).daemon.0.as_deref() == Some(entry.destination.as_str()));
+            .any(|peer| peer.read(cx).daemon.0.as_deref() == Some(entry.transport.id()));
         if exists {
             return;
         }
@@ -165,9 +166,9 @@ impl ZainoShell {
             peer.connecting = None;
             peer.workspace_shell.watch = None;
             peer.reset_session_streams();
-            if let Some(ssh) = peer.ssh.take() {
+            if let Some(cleanup) = peer.cleanup.take() {
                 peer.tokio_rt.spawn(async move {
-                    ssh.stop().await;
+                    cleanup.stop().await;
                 });
             }
             peer.set_client(None, cx);
@@ -664,7 +665,9 @@ mod tests {
             let mut shell = ZainoShell::new_with_client(rt.clone(), fonts, client, init, cx);
             shell.start_remotes(
                 &[RemoteDaemon {
-                    destination: "-invalid".into(),
+                    transport: crate::model::settings::RemoteTransport::SshBridge {
+                        destination: "-invalid".into(),
+                    },
                     label: "Offline".into(),
                 }],
                 cx,
@@ -1294,7 +1297,9 @@ mod tests {
             shell.settings_page.update(cx, |page, cx| {
                 let mut settings = page.model_client_settings_for_test();
                 settings.daemons.push(RemoteDaemon {
-                    destination: "me@build".into(),
+                    transport: crate::model::settings::RemoteTransport::SshBridge {
+                        destination: "me@build".into(),
+                    },
                     label: "Build".into(),
                 });
                 page.set_client_settings_for_test(settings, cx);

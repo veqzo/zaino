@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use tokio::io::AsyncReadExt as _;
 
+use super::ssh::SshProcess;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -151,18 +152,14 @@ enum OutboundCommand {
     Shutdown,
 }
 
-pub(crate) struct SshProcess {
-    pub(crate) stop: oneshot::Sender<()>,
-    pub(crate) worker: tokio::task::JoinHandle<()>,
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) pid: Option<u32>,
+pub(crate) enum RemoteCleanup {
+    SshBridge(SshProcess),
 }
 
-impl SshProcess {
+impl RemoteCleanup {
     pub(crate) async fn stop(self) {
-        drop(self.stop);
-        if let Err(err) = self.worker.await {
-            tracing::warn!(%err,"SSH cleanup task stopped");
+        match self {
+            Self::SshBridge(process) => process.stop().await,
         }
     }
 }
@@ -257,7 +254,7 @@ pub struct WsDaemonClient {
     endpoint: String,
     // The remote Bridge checks the proof before it forwards initialize.
     auth: Option<DaemonAuth>,
-    pub(crate) ssh: Option<SshProcess>,
+    pub(crate) cleanup: Option<RemoteCleanup>,
     next_id: AtomicI64,
     tx: mpsc::Sender<OutboundCommand>,
     notifications: broadcast::Sender<DaemonNotification>,
@@ -275,13 +272,15 @@ impl fmt::Debug for WsDaemonClient {
 impl WsDaemonClient {
     /// Returns the OS process ID of the spawned SSH child, if this client uses SSH.
     pub fn ssh_child_pid(&self) -> Option<u32> {
-        self.ssh.as_ref().and_then(|ssh| ssh.pid)
+        self.cleanup.as_ref().and_then(|cleanup| match cleanup {
+            RemoteCleanup::SshBridge(ssh) => ssh.pid,
+        })
     }
 }
 
 impl Drop for WsDaemonClient {
     fn drop(&mut self) {
-        drop(self.ssh.take());
+        drop(self.cleanup.take());
         // Let the I/O loop send a close frame and release the socket. It exits on Shutdown,
         // or when the channel closes after this sender drops.
         drop(self.tx.try_send(OutboundCommand::Shutdown));
@@ -478,7 +477,7 @@ impl WsDaemonClient {
         let client = Self {
             endpoint,
             auth,
-            ssh,
+            cleanup: ssh.map(RemoteCleanup::SshBridge),
             next_id: AtomicI64::new(1),
             tx,
             notifications: notif_tx,
@@ -1047,7 +1046,7 @@ mod start_limit_tests {
         let client = WsDaemonClient {
             endpoint: String::new(),
             auth: None,
-            ssh: None,
+            cleanup: None,
             next_id: AtomicI64::new(1),
             tx,
             notifications,
@@ -1095,7 +1094,7 @@ mod start_limit_tests {
         let client = WsDaemonClient {
             endpoint: String::new(),
             auth: None,
-            ssh: None,
+            cleanup: None,
             next_id: AtomicI64::new(1),
             tx,
             notifications,

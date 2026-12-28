@@ -13,7 +13,7 @@ pub(crate) use crate::daemon_client::ssh::SshProbeFn;
 use crate::daemon_client::ssh::{
     default_ssh_probe, format_probe_success, ssh_destination_host, validate_ssh_destination,
 };
-use crate::model::settings::RemoteDaemon;
+use crate::model::settings::{RemoteDaemon, RemoteTransport};
 use crate::theme::{colors, unit};
 use crate::ui::components::{Activation, Button, Dialog, DialogKind, button};
 use crate::ui::text_input::text_field;
@@ -68,6 +68,12 @@ impl Drop for AddDaemonState {
 }
 
 impl AddDaemonState {
+    fn transport(&self) -> RemoteTransport {
+        RemoteTransport::SshBridge {
+            destination: self.destination.trim().to_owned(),
+        }
+    }
+
     fn new(return_focus: Option<FocusHandle>, cx: &mut Context<SettingsPage>) -> Self {
         Self {
             destination: String::new(),
@@ -255,7 +261,7 @@ impl SettingsPage {
             .client_settings()
             .daemons
             .iter()
-            .any(|entry| entry.destination == destination)
+            .any(|entry| entry.transport.id() == destination)
     }
 
     pub(super) fn set_add_daemon_destination(&mut self, raw: String, cx: &mut Context<Self>) {
@@ -341,17 +347,19 @@ impl SettingsPage {
         };
         state.status = ProbeStatus::Connecting;
         let seq = state.probe_seq;
-        let probe = self
-            .ssh_probe
-            .clone()
-            .unwrap_or_else(|| Arc::new(default_ssh_probe));
+        let target = state.transport();
+        let ssh_probe = self.ssh_probe.clone();
         let rt = Arc::clone(&self.rt);
         let task = cx.spawn_in(window, async move |this, cx| {
             let (tx, rx) = oneshot::channel();
-            let dest = destination.clone();
             let abort = rt
                 .spawn(async move {
-                    let result = probe(dest).await;
+                    let result = match target {
+                        RemoteTransport::SshBridge { destination } => {
+                            let probe = ssh_probe.unwrap_or_else(|| Arc::new(default_ssh_probe));
+                            probe(destination).await
+                        }
+                    };
                     drop(tx.send(result));
                 })
                 .abort_handle();
@@ -433,7 +441,7 @@ impl SettingsPage {
             return;
         }
         let entry = RemoteDaemon {
-            destination: state.destination.trim().to_owned(),
+            transport: state.transport(),
             label: state.name.trim().to_owned(),
         };
         if self.add_remote_daemon(entry, cx).is_err() {

@@ -157,7 +157,7 @@ impl super::SessionManager {
                 }
                 *dir = Some(Attachments {
                     root: builder.tempdir().map_err(io_error)?,
-                    images: Default::default(),
+                    images: std::collections::HashMap::new(),
                 });
             }
             let attachments = dir.as_mut().ok_or_else(invalid)?;

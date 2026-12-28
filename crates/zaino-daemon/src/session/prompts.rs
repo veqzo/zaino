@@ -35,6 +35,26 @@ pub(super) enum PromptSource {
     },
 }
 
+impl PromptSource {
+    fn prompt_id(&self) -> Option<&zaino_protocol::PromptId> {
+        match self {
+            Self::Client { prompt_id, .. } => prompt_id.as_ref(),
+            Self::Child { .. } | Self::Parent => None,
+        }
+    }
+
+    async fn image(
+        &self,
+        entry: &SessionEntry,
+        text: &str,
+    ) -> Result<Option<serde_json::Value>, SessionError> {
+        match self {
+            Self::Client { .. } => entry.prompt_image(text).await,
+            Self::Child { .. } | Self::Parent => Ok(None),
+        }
+    }
+}
+
 fn is_first_prompt(source: &PromptSource, record: &super::SessionRecord) -> bool {
     !matches!(source, PromptSource::Child { .. })
         && record.dto.progress.as_ref().is_none_or(|p| {
@@ -357,15 +377,12 @@ impl SessionManager {
         source: PromptSource,
     ) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
-        let prompt_id = match &source {
-            PromptSource::Client { prompt_id, .. } => prompt_id.clone(),
-            PromptSource::Parent | PromptSource::Child { .. } => None,
-        };
+        let prompt_id = source.prompt_id();
         // A damaged log or a missing folder refuses the prompt before a Harness starts.
         // A repeated prompt ID returns the current Session without starting a Harness.
         let workspace_id = {
             let guard = self.loaded(&entry).await?;
-            if let Some(id) = prompt_id.as_ref()
+            if let Some(id) = prompt_id
                 && guard.history.seen_prompt_id(id)
             {
                 return Ok(guard.dto.clone());
@@ -374,11 +391,7 @@ impl SessionManager {
         };
         self.require_folder(&workspace_id).await?;
         let forward = matches!(source, PromptSource::Parent);
-        let image = if matches!(source, PromptSource::Client { .. }) {
-            entry.prompt_image(&text).await?
-        } else {
-            None
-        };
+        let image = source.image(&entry, &text).await?;
         let mut paths = Vec::new();
         let mut retried = false;
         let (dto_snapshot, turn_id, acp, agent_session_id) = loop {
@@ -388,7 +401,7 @@ impl SessionManager {
                 tracing::warn!(?err, "Session admission test gate failed");
             }
             let mut guard = self.loaded(&entry).await?;
-            if let Some(id) = prompt_id.as_ref()
+            if let Some(id) = prompt_id
                 && guard.history.seen_prompt_id(id)
             {
                 return Ok(guard.dto.clone());

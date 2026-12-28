@@ -1,0 +1,153 @@
+use super::{NavRoute, Tab, ZainoShell, daemons};
+use gpui::Context;
+use std::time::{Duration, Instant};
+use zaino_protocol::{AttentionKind, SessionAttention};
+
+pub(super) struct Notices {
+    pub(super) sink: Box<dyn Fn(String)>,
+    pub(super) active: bool,
+    pub(super) activation: Option<gpui::Subscription>,
+    recent: Vec<(String, AttentionKind, Instant)>,
+}
+
+impl Notices {
+    pub(super) fn new(runtime: tokio::runtime::Handle) -> Self {
+        Self {
+            sink: Box::new(move |message| {
+                drop(runtime.spawn(show(message)));
+            }),
+            active: false,
+            activation: None,
+            recent: Vec::new(),
+        }
+    }
+}
+
+impl ZainoShell {
+    pub(super) fn notify_session(&mut self, notice: &SessionAttention, cx: &Context<Self>) {
+        if self.notices.active
+            && self.state.route == NavRoute::Workspace
+            && self
+                .workspace_shell
+                .model
+                .active()
+                .and_then(Tab::session_id)
+                == Some(notice.session_id.as_str())
+            && daemons::connections_of(self, cx)
+                .is_none_or(|group| group.read(cx).selected_shell() == cx.weak_entity())
+        {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let recent = &mut self.notices.recent;
+        recent.retain(|(_, _, time)| now.duration_since(*time) < Duration::from_secs(5));
+        if recent
+            .iter()
+            .any(|(id, kind, _)| id == &notice.session_id && *kind == notice.kind)
+        {
+            return;
+        }
+        recent.push((notice.session_id.clone(), notice.kind, now));
+        let status = match notice.kind {
+            AttentionKind::NeedsYou => "Session needs you",
+            AttentionKind::Completed => "Session completed",
+            AttentionKind::Error => "Session failed",
+        };
+        let title = self
+            .workspace_shell
+            .model
+            .session(&notice.session_id)
+            .and_then(|session| session.title.as_deref())
+            .map_or_default(clean_title);
+        (self.notices.sink)(if title.is_empty() {
+            status.to_owned()
+        } else {
+            format!("{status} — {title}")
+        });
+    }
+}
+
+fn clean_title(title: &str) -> String {
+    let clean: String = title.chars().filter(|c| !c.is_control()).collect();
+    if zaino_config::is_secret_value_pattern(&clean) {
+        return String::new();
+    }
+    clean.trim().chars().take(80).collect()
+}
+
+// No click action. Other platforms without a backend skip delivery.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+async fn show(_: String) {}
+
+#[cfg(windows)]
+fn toast_command(message: &str) -> Option<tokio::process::Command> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // PowerShell has a registered AppUserModelID even for unpackaged Clients.
+    const SCRIPT: &str = r"
+$manager = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime]
+$xml = $manager::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+$text = $xml.GetElementsByTagName('text')
+$text.Item(0).AppendChild($xml.CreateTextNode('Zaino')) | Out-Null
+$text.Item(1).AppendChild($xml.CreateTextNode($env:ZAINO_NOTICE)) | Out-Null
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+$manager::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show($toast)
+";
+    let root = std::path::PathBuf::from(std::env::var_os("SystemRoot")?);
+    let mut command =
+        tokio::process::Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+    command
+        .creation_flags(CREATE_NO_WINDOW)
+        .env("ZAINO_NOTICE", message)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            SCRIPT,
+        ]);
+    Some(command)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+async fn show(message: String) {
+    use std::process::Stdio;
+    #[cfg(not(windows))]
+    use tokio::process::Command;
+    #[cfg(target_os = "linux")]
+    let mut command = Command::new("notify-send");
+    #[cfg(target_os = "linux")]
+    command.arg("Zaino").arg(
+        message
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;"),
+    );
+    #[cfg(windows)]
+    let Some(mut command) = toast_command(&message) else {
+        return;
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("/usr/bin/osascript");
+    #[cfg(target_os = "macos")]
+    command.args([
+        "-e",
+        "on run argv",
+        "-e",
+        "display notification (item 1 of argv) with title \"Zaino\"",
+        "-e",
+        "end run",
+        &message,
+    ]);
+    if let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        && tokio::time::timeout(Duration::from_secs(3), child.wait())
+            .await
+            .is_err()
+    {
+        drop(child.kill().await);
+    }
+}

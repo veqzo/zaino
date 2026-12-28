@@ -250,6 +250,9 @@ pub(super) fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNot
             .map(DaemonNotification::WorkspaceChanged),
         NOTIFY_SCRIPT_OUTPUT => decode::<ScriptOutputNotification>(&notif.method, params)
             .map(DaemonNotification::ScriptOutput),
+        zaino_protocol::NOTIFY_SESSION_ATTENTION => {
+            decode(&notif.method, params).map(DaemonNotification::Attention)
+        }
         NOTIFY_SESSION_EVENT => decode::<SessionEventEnvelope>(&notif.method, params)
             .map(DaemonNotification::SessionEvent),
         NOTIFY_COMPLETE_PATHS_DEGRADED => {

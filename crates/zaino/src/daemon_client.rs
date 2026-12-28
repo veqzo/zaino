@@ -90,6 +90,8 @@ pub enum DaemonNotification {
     UsageChanged,
     /// A Session produced a live sequenced event (`session.event`).
     SessionEvent(SessionEventEnvelope),
+    /// Live Session transition, never replayed from history.
+    Attention(zaino_protocol::SessionAttention),
     /// The Workspace list or the Session list changed (`lists.changed`).
     ListsChanged,
     /// A Workspace was created or archived, or creation failed (`workspace.changed`).

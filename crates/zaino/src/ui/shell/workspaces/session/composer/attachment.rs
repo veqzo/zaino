@@ -1,4 +1,4 @@
-use super::ZainoShell;
+use super::{Attachment, ZainoShell};
 use crate::daemon_client::DaemonClient;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{Context, PathPromptOptions};
@@ -12,11 +12,12 @@ impl ZainoShell {
         let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
             return;
         };
-        if draft.uploading || draft.sending {
+        if matches!(draft.attachment, Attachment::Uploading) || draft.sending {
             return;
         }
         draft.prompt_id = None;
-        if draft.attachment.take().is_some() {
+        if matches!(draft.attachment, Attachment::Ready(..)) {
+            draft.attachment = Attachment::Empty;
             cx.notify();
             return;
         }
@@ -28,7 +29,7 @@ impl ZainoShell {
         });
         let rt = self.tokio_rt.clone();
         let id = id.to_owned();
-        draft.uploading = true;
+        draft.attachment = Attachment::Uploading;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = match picker.await {
@@ -43,9 +44,10 @@ impl ZainoShell {
             };
             drop(this.update(cx, |shell, cx| {
                 if let Some(draft) = shell.workspace_shell.sessions.drafts.get_mut(&id) {
-                    draft.uploading = false;
+                    draft.attachment = Attachment::Empty;
                     match result {
-                        Ok(value) => draft.attachment = value,
+                        Ok(Some((name, path))) => draft.attachment = Attachment::Ready(name, path),
+                        Ok(None) => {}
                         Err(message) => shell.show_toast(message, true, cx),
                     }
                     cx.notify();

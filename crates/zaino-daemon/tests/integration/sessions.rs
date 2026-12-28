@@ -4373,7 +4373,7 @@ async fn upload_security_contract() -> anyhow::Result<()> {
         ("name", json!("run.exe")),
         ("mime", json!("application/octet-stream")),
         ("data", json!("AA==")),
-        ("total", json!(10485761)),
+        ("total", json!(10_485_761)),
         ("total", json!(0)),
     ]
     .into_iter()
@@ -4419,10 +4419,18 @@ async fn upload_security_contract() -> anyhow::Result<()> {
     {
         let foreign = tempfile::tempdir()?;
         let moved = root.with_extension("moved");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Move the attachment directory aside for symlink substitution"
+        )]
         std::fs::rename(root, &moved)?;
         std::os::unix::fs::symlink(foreign.path(), root)?;
         let refused = send_rpc(&mut ws, 24, "session.upload", Some(valid)).await?;
         std::fs::remove_file(root)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Restore the original directory before archive"
+        )]
         std::fs::rename(moved, root)?;
         assert!(refused["error"].is_object());
         assert_eq!(foreign.path().read_dir()?.count(), 0);
@@ -4447,14 +4455,14 @@ async fn upload_large_text_attachment() -> anyhow::Result<()> {
     for index in 0..5 {
         let reply = send_rpc(&mut ws, 10 + index, "session.upload", Some(json!({
             "session_id":session["id"], "name":"notes.txt", "mime":"text/plain",
-            "offset":index * 250000, "total":1250000, "data":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "a".repeat(250000))
+            "offset":index * 250_000, "total":1_250_000, "data":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "a".repeat(250_000))
         }))).await?;
         assert!(reply["error"].is_null(), "{reply}");
         if index == 4 {
             path = reply["result"]["path"].as_str().unwrap().to_owned();
         }
     }
-    assert_eq!(std::fs::read_to_string(&path)?, "a".repeat(1250000));
+    assert_eq!(std::fs::read_to_string(&path)?, "a".repeat(1_250_000));
     let mut observer = harness.connect().await?;
     initialize_v3(&mut observer, 1).await?;
     for (number, text) in [

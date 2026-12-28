@@ -8127,6 +8127,30 @@ async fn composer_upload_queued_file(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn composer_upload_refusal_keeps_text(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("run.exe");
+    std::fs::write(&path, "not text").unwrap();
+    f.open_session();
+    f.click("session-composer");
+    f.view.simulate_input("keep this draft");
+    f.click("session-attach");
+    f.view
+        .platform()
+        .simulate_path_prompt_response(move |_| Some(vec![path]));
+    f.wait_until("refusal toast", |f| {
+        toast_ends_with(f, "Select a .txt or .md file.")
+    });
+    f.root_shell.read_with(&f.view, |shell, _| {
+        assert_eq!(
+            shell.workspace_shell.sessions.draft_text(&f.session_id),
+            Some("keep this draft")
+        );
+    });
+}
+
+#[gpui::test]
 async fn composer_follow_up_modes(app: &mut TestAppContext) {
     let mut f = Fixture::new(app).await.unwrap();
     f.open_session();

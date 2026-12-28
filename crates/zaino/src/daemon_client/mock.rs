@@ -2045,7 +2045,11 @@ impl DaemonClient for MockDaemonClient {
             use base64::Engine as _;
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(chunk.data)
-                .unwrap();
+                .map_err(|e| DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: e.to_string(),
+                    data: None,
+                })?;
             assert!(bytes.len() <= 256 * 1024);
             Ok(zaino_protocol::upload::Receipt {
                 path: (chunk.offset + bytes.len() == chunk.total)

@@ -93,7 +93,7 @@ async fn silent_daemon_becomes_offline() -> anyhow::Result<()> {
         );
         let closed = notifications.recv().await?;
         state.apply_notification(&closed);
-        let ConnectionState::Offline { reason } = state else {
+        let ConnectionState::Offline { reason, .. } = state else {
             anyhow::bail!("expected Offline state, got {state:?}");
         };
         assert!(reason.contains("frame"), "unexpected reason: {reason}");

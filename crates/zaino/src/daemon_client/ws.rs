@@ -151,10 +151,10 @@ enum OutboundCommand {
 }
 
 pub(crate) struct SshProcess {
-    stop: oneshot::Sender<()>,
-    worker: tokio::task::JoinHandle<()>,
+    pub(crate) stop: oneshot::Sender<()>,
+    pub(crate) worker: tokio::task::JoinHandle<()>,
     #[cfg(any(test, feature = "test-support"))]
-    pid: Option<u32>,
+    pub(crate) pid: Option<u32>,
 }
 
 impl SshProcess {

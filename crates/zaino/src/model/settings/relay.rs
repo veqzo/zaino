@@ -156,12 +156,22 @@ fn private_key(path: &Path) -> Result<[u8; 32]> {
 }
 
 impl Target {
+    fn token_name(&self) -> String {
+        URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}:{}", self.id, self.relay_url)))
+    }
+
+    pub(crate) fn remove_token(&self, settings: &Path) -> std::io::Result<()> {
+        match fs::remove_file(settings.with_file_name("relay").join(self.token_name())) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
     pub(crate) async fn open(self, invitation: Option<Invitation>) -> Result<zaino_relay::Client> {
         let id = DaemonId::from_public_key(decode(
             self.id.strip_prefix("relay:").context("Invalid Relay ID")?,
         )?);
-        let token_name =
-            URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}:{}", self.id, self.relay_url)));
+        let token_name = self.token_name();
         let pairing = invitation.is_some();
         let (key, path, saved) = tokio::task::spawn_blocking(move || -> Result<_> {
             let dir = super::client_settings_path()?.with_file_name("relay");

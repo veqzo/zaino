@@ -159,21 +159,18 @@ async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
     };
     let relay = serve().await?;
 
-    let data = paths.data_dir();
-    let invite = |n: u64| async move {
-        std::fs::write(data.join("relay-pair.request"), n.to_be_bytes())?;
-        let response = data.join(format!("relay-pair-{n}"));
-        timeout(Duration::from_secs(40), async {
-            while !response.exists() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+    let invite = || async {
+        let data = paths.data_dir().to_owned();
+        let uri = tokio::task::spawn_blocking(move || {
+            request(&data, zaino_protocol::relay::RelayAction::Pair)
         })
-        .await?;
-        zaino_relay::Pairing::parse(&std::fs::read_to_string(response)?)
+        .await??
+        .context("missing invitation")?;
+        zaino_relay::Pairing::parse(&uri)
     };
     let a = noise::generate_keypair()?;
     let b = noise::generate_keypair()?;
-    let first = invite(1).await?;
+    let first = invite().await?;
     let open = |key: Vec<u8>, secret: Option<[u8; 32]>| {
         let pair = &first;
         async move {
@@ -189,7 +186,7 @@ async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
         }
     };
     let alice = open(a.private.clone(), Some(first.one_time_secret)).await?;
-    let mut bob = open(b.private.clone(), Some(invite(2).await?.one_time_secret)).await?;
+    let mut bob = open(b.private.clone(), Some(invite().await?.one_time_secret)).await?;
     assert_eq!(server.connection_ids().len(), 2);
     drop(alice);
     pause(1).await;

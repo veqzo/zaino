@@ -6,12 +6,32 @@ use std::{fs, path::Path};
 use zaino_protocol::noise;
 use zaino_relay::{DaemonId, Pairing};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default)]
+struct PendingToken(std::sync::Arc<std::sync::Mutex<Option<String>>>);
+
+impl std::fmt::Debug for PendingToken {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("[redacted]")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Target {
     pub(crate) id: String,
     relay_url: String,
     daemon_pubkey: [u8; 32],
+    #[serde(skip)]
+    pending: PendingToken,
 }
+
+impl PartialEq for Target {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.relay_url == other.relay_url
+            && self.daemon_pubkey == other.daemon_pubkey
+    }
+}
+impl Eq for Target {}
 
 /// Optional "Open in editor" targets stored on a Relay Daemon entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,22 +58,55 @@ impl EditorSettings {
 }
 
 impl super::ClientSettings {
-    pub(super) fn remove_obsolete_tokens(
-        &self,
-        previous: Option<Self>,
-        path: &Path,
-    ) -> Result<(), super::ClientSettingsError> {
-        use super::{ClientSettingsError, RemoteTransport};
-        if let Some(previous) = previous {
-            for daemon in previous.daemons {
-                if let RemoteTransport::Relay { target, .. } = daemon.transport
-                    && !self.daemons.iter().any(|entry| matches!(&entry.transport,
-                        RemoteTransport::Relay {target: kept,..} if kept.token_name() == target.token_name()))
-                {
-                    target.remove_token(path).map_err(|source| ClientSettingsError::Write {
-                        path: path.to_owned(), source
-                    })?;
+    pub(super) fn sync_tokens(&self, path: &Path) -> Result<(), super::ClientSettingsError> {
+        self.persist_tokens(path)
+            .map_err(|source| super::ClientSettingsError::Write {
+                path: path.to_owned(),
+                source,
+            })
+    }
+    fn persist_tokens(&self, path: &Path) -> std::io::Result<()> {
+        let dir = path.with_file_name("relay");
+        if !dir.try_exists()? {
+            if !self
+                .daemons
+                .iter()
+                .any(|entry| matches!(entry.transport, super::RemoteTransport::Relay { .. }))
+            {
+                return Ok(());
+            }
+            fs::create_dir_all(&dir)?;
+        }
+        if !dir.symlink_metadata()?.is_dir() {
+            return Err(std::io::Error::other("invalid Relay directory"));
+        }
+        let mut active = std::collections::HashSet::new();
+        for entry in &self.daemons {
+            if let super::RemoteTransport::Relay { target, .. } = &entry.transport {
+                let name = target.token_name();
+                let mut pending = target
+                    .pending
+                    .0
+                    .lock()
+                    .map_err(|_| std::io::Error::other("Relay token unavailable"))?;
+                if let Some(token) = pending.as_ref() {
+                    save(&dir.join(&name), token.as_bytes())?;
+                    *pending = None;
                 }
+                active.insert(name);
+            }
+        }
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            if let Some(name) = item.file_name().to_str()
+                && !active.contains(name)
+                && let Some(hash) = name.strip_prefix("token-")
+                && URL_SAFE_NO_PAD
+                    .decode(hash)
+                    .is_ok_and(|hash| hash.len() == 32)
+                && item.file_type()?.is_file()
+            {
+                fs::remove_file(item.path())?;
             }
         }
         Ok(())
@@ -134,6 +187,9 @@ pub(crate) fn parse(fields: &[String; 5]) -> Result<(Target, Invitation)> {
             id: format!("relay:{}", URL_SAFE_NO_PAD.encode(pair.daemon_id.bytes())),
             relay_url: pair.relay_url,
             daemon_pubkey: pair.daemon_pubkey,
+            pending: PendingToken(std::sync::Arc::new(std::sync::Mutex::new(Some(
+                token.clone(),
+            )))),
         },
         Invitation {
             secret: pair.one_time_secret,
@@ -142,7 +198,7 @@ pub(crate) fn parse(fields: &[String; 5]) -> Result<(Target, Invitation)> {
     ))
 }
 
-fn save(path: &Path, bytes: &[u8]) -> Result<()> {
+fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     zaino_config::write_bytes_atomic_nofollow(
         path,
         bytes,
@@ -178,14 +234,9 @@ fn private_key(path: &Path) -> Result<[u8; 32]> {
 
 impl Target {
     fn token_name(&self) -> String {
-        URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}:{}", self.id, self.relay_url)))
-    }
-
-    pub(crate) fn remove_token(&self, settings: &Path) -> std::io::Result<()> {
-        match fs::remove_file(settings.with_file_name("relay").join(self.token_name())) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        }
+        let hash =
+            URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}:{}", self.id, self.relay_url)));
+        format!("token-{hash}")
     }
 
     pub(crate) async fn open(self, invitation: Option<Invitation>) -> Result<zaino_relay::Client> {
@@ -194,7 +245,8 @@ impl Target {
         )?);
         let token_name = self.token_name();
         let pairing = invitation.is_some();
-        let (key, path, saved) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let pending = self.pending.clone();
+        let (key, saved) = tokio::task::spawn_blocking(move || -> Result<_> {
             let dir = super::client_settings_path()?.with_file_name("relay");
             fs::create_dir_all(&dir)?;
             let key = private_key(&dir.join("client.key"))?;
@@ -202,9 +254,16 @@ impl Target {
             let saved = if pairing {
                 String::new()
             } else {
-                fs::read_to_string(&path)?
+                let value = pending
+                    .0
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Relay token unavailable"))?;
+                match value.as_ref() {
+                    Some(token) => token.clone(),
+                    None => fs::read_to_string(&path)?,
+                }
             };
-            Ok((key, path, saved))
+            Ok((key, saved))
         })
         .await?
         .context("Cannot read Relay credentials. Check the Client key and token files.")?;
@@ -220,11 +279,6 @@ impl Target {
             invitation.as_ref().map(|i| &i.secret),
         )
         .await?;
-        if let Some(invitation) = invitation {
-            tokio::task::spawn_blocking(move || save(&path, invitation.token.as_bytes()))
-                .await?
-                .context("Cannot save Relay token.")?;
-        }
         Ok(client)
     }
 }
@@ -313,6 +367,7 @@ fn remove_token_after_save() -> anyhow::Result<()> {
         id: "synthetic".into(),
         relay_url: "wss://example.invalid".into(),
         daemon_pubkey: [0; 32],
+        pending: PendingToken::default(),
     };
     let token = dir.path().join("relay").join(target.token_name());
     fs::create_dir(dir.path().join("relay"))?;
@@ -331,5 +386,44 @@ fn remove_token_after_save() -> anyhow::Result<()> {
     assert!(token.exists());
     settings.save_to_path(&path)?;
     assert!(!token.exists());
+    Ok(())
+}
+
+#[test]
+fn pairing_token_follows_saved_entry_and_cleanup_retries() -> anyhow::Result<()> {
+    use super::{ClientSettings, RemoteDaemon, RemoteTransport};
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("settings.json");
+    let dir = root.path().join("relay");
+    fs::create_dir(&dir)?;
+    let field = URL_SAFE_NO_PAD.encode([1; 32]);
+    let (target, _) = parse(&[
+        "wss://example.invalid".into(),
+        field.clone(),
+        field.clone(),
+        field,
+        "synthetic".into(),
+    ])?;
+    let token = dir.join(target.token_name());
+    let mut settings = ClientSettings::default();
+    settings.save_to_path(&path)?;
+    assert!(!token.exists());
+    settings.daemons.push(RemoteDaemon {
+        transport: RemoteTransport::Relay {
+            target,
+            editor: EditorSettings::default(),
+        },
+        label: String::new(),
+    });
+    settings.save_to_path(&path)?;
+    assert_eq!(fs::read(&token)?, b"synthetic");
+    assert!(!fs::read_to_string(&path)?.contains("synthetic"));
+    settings.daemons.clear();
+    settings.save_to_path(&path)?;
+    fs::write(&token, b"stale")?;
+    fs::write(dir.join("unrelated"), b"keep")?;
+    settings.save_to_path(&path)?;
+    assert!(!token.exists());
+    assert!(dir.join("unrelated").exists());
     Ok(())
 }

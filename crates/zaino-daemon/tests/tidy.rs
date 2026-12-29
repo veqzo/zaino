@@ -2407,3 +2407,120 @@ fn tcp_accept_is_only_called_by_retry_helpers() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+fn strip_parentheticals(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut depth = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn backtick_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut parts = text.split('`');
+    let _ = parts.next();
+    while let Some(token) = parts.next() {
+        tokens.push(token.trim().to_owned());
+        let _ = parts.next();
+    }
+    tokens
+}
+
+fn parse_architecture_crate_map(doc: &str) -> anyhow::Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut lines = doc
+        .lines()
+        .skip_while(|line| line.trim() != "## Crate Map and Dependency Direction");
+    anyhow::ensure!(
+        lines.next().is_some(),
+        "missing `## Crate Map and Dependency Direction` section in ARCHITECTURE.md"
+    );
+    let mut table = lines
+        .skip_while(|line| !line.trim_start().starts_with('|'))
+        .take_while(|line| line.trim_start().starts_with('|'));
+    anyhow::ensure!(table.next().is_some(), "missing crate map table header");
+    anyhow::ensure!(table.next().is_some(), "missing crate map table separator");
+
+    let mut map = BTreeMap::new();
+    for row in table {
+        let cells: Vec<&str> = row.trim().trim_matches('|').split('|').collect();
+        anyhow::ensure!(cells.len() >= 2, "malformed crate map row: {row}");
+        let crate_tokens = backtick_tokens(cells[0]);
+        anyhow::ensure!(
+            crate_tokens.len() == 1,
+            "expected one backtick crate name in row: {row}"
+        );
+        let crate_name = crate_tokens[0].clone();
+        let deps_cell = strip_parentheticals(cells[1]);
+        let deps = if deps_cell.trim().eq_ignore_ascii_case("none") {
+            BTreeSet::new()
+        } else {
+            backtick_tokens(&deps_cell).into_iter().collect()
+        };
+        anyhow::ensure!(
+            map.insert(crate_name.clone(), deps).is_none(),
+            "duplicate crate row in ARCHITECTURE.md: {crate_name}"
+        );
+    }
+    Ok(map)
+}
+
+fn check_architecture_crate_map(doc: &str, expected: &[(&str, &[&str])]) -> anyhow::Result<()> {
+    let actual = parse_architecture_crate_map(doc)?;
+    let expected_map: BTreeMap<String, BTreeSet<String>> = expected
+        .iter()
+        .map(|(name, deps)| {
+            (
+                (*name).to_owned(),
+                deps.iter().map(|dep| (*dep).to_owned()).collect(),
+            )
+        })
+        .collect();
+    anyhow::ensure!(
+        actual == expected_map,
+        "ARCHITECTURE.md crate map drifted from DEPENDENCY_DIRECTIONS:\nactual:   {actual:?}\nexpected: {expected_map:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn architecture_crate_map_matches_dependency_directions() -> anyhow::Result<()> {
+    let doc = fs::read_to_string(workspace_root().join("ARCHITECTURE.md"))?;
+    check_architecture_crate_map(&doc, &DEPENDENCY_DIRECTIONS)
+}
+
+#[test]
+fn architecture_crate_map_check_rejects_missing_dependency_and_stale_row() -> anyhow::Result<()> {
+    let valid = "\
+## Crate Map and Dependency Direction
+
+| Crate | Workspace dependencies | Responsibility |
+| --- | --- | --- |
+| `zaino-protocol` | None | Wire types |
+| `zaino-relay` | `zaino-protocol` | Relay |
+| `zaino-harness` | `zaino-protocol` (only `HarnessKind`) | Adapters |
+| `zaino-daemon` | `zaino-protocol`, `zaino-relay` | Daemon |
+";
+    let expected: [(&str, &[&str]); 4] = [
+        ("zaino-protocol", &[]),
+        ("zaino-relay", &["zaino-protocol"]),
+        ("zaino-harness", &["zaino-protocol"]),
+        ("zaino-daemon", &["zaino-protocol", "zaino-relay"]),
+    ];
+    check_architecture_crate_map(valid, &expected)?;
+
+    // Planted mistake from #490 before 7eae7536: zaino-daemon omits zaino-relay.
+    let missing_dep = valid.replace("`zaino-protocol`, `zaino-relay`", "`zaino-protocol`");
+    assert!(check_architecture_crate_map(&missing_dep, &expected).is_err());
+
+    // Planted stale crate row not in DEPENDENCY_DIRECTIONS.
+    let extra_row = format!("{valid}| `zaino-old` | None | Removed crate |\n");
+    assert!(check_architecture_crate_map(&extra_row, &expected).is_err());
+    Ok(())
+}

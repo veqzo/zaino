@@ -47,6 +47,7 @@ fn rule(method: Method, params: Option<&Value>) -> Rule {
         | Method::ConfigRegenerate
         | Method::ConfigApprove
         | Method::ConfigImportFile
+        | Method::RelayManage
         | Method::SettingsUpdate
         | Method::LineupActivate
         | Method::LineupUpdate

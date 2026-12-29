@@ -17,8 +17,21 @@ use zaino_protocol::{
 use zaino_relay::{Connection, connect_daemon, identity};
 mod invite;
 mod keys;
-pub(crate) use invite::pair;
+pub(crate) use invite::{pair, request};
 use keys::Keys;
+pub(crate) use keys::list;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone)]
+pub(super) struct PairedPeer(Shared, [u8; 32]);
+impl PairedPeer {
+    pub(super) fn rename(&self, name: zaino_protocol::ClientName) -> Result<()> {
+        self.0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("pairing unavailable"))?
+            .rename(self.1, name)
+    }
+}
 #[cfg(test)]
 mod tests;
 
@@ -161,9 +174,12 @@ struct Peer {
     out: Outbound,
 }
 impl Peer {
-    async fn run(mut self, private: [u8; 32], keys: Shared, state: ServerState) {
-        let Ok(Ok(mut channel)) =
-            timeout(super::HANDSHAKE_TIMEOUT, self.handshake(private, keys)).await
+    async fn run(mut self, private: [u8; 32], keys: Shared, mut state: ServerState) {
+        let Ok(Ok((mut channel, key, shutdown))) = timeout(
+            super::HANDSHAKE_TIMEOUT,
+            self.handshake(private, keys.clone(), state.shutdown.clone()),
+        )
+        .await
         else {
             // A refusal is advisory. Only an authenticated confirmation enables RPC.
             drop(self.out.send((self.id, vec![0])).await);
@@ -175,7 +191,8 @@ impl Peer {
         if self.out.send((self.id, confirmation)).await.is_err() {
             return;
         }
-        let shutdown = state.shutdown.child_token();
+        state.relay_peer = Some(PairedPeer(keys, key));
+
         Box::pin(connection::serve(
             Encrypted {
                 peer: self,
@@ -186,7 +203,12 @@ impl Peer {
         ))
         .await;
     }
-    async fn handshake(&mut self, private: [u8; 32], keys: Shared) -> Result<noise::Channel> {
+    async fn handshake(
+        &mut self,
+        private: [u8; 32],
+        keys: Shared,
+        shutdown: CancellationToken,
+    ) -> Result<(noise::Channel, [u8; 32], CancellationToken)> {
         let mut daemon = noise::Daemon::new(&private)?;
         let hello = self.rx.recv().await.context("detached")?;
         let reply = daemon.hello(&hello)?;
@@ -202,9 +224,13 @@ impl Peer {
                     .lock()
                     .map_err(|_| anyhow::anyhow!("pairing unavailable"))?;
                 let mut failure = None;
+                let mut peer = None;
                 let result =
                     daemon.accept(&finish, |key, secret| match keys.authorize(key, secret) {
-                        Ok(ok) => ok,
+                        Ok(ok) => {
+                            peer = Some(*key);
+                            ok
+                        }
                         Err(err) => {
                             failure = Some(err);
                             false
@@ -213,7 +239,9 @@ impl Peer {
                 if let Some(err) = failure {
                     return Err(err);
                 }
-                Ok(result?)
+                let channel = result?;
+                let key = peer.context("missing Client key")?;
+                Ok((channel, key, keys.connection(key, &shutdown)))
             })
             .await?;
         }
@@ -257,7 +285,16 @@ impl Channel for Encrypted {
     async fn control(&mut self, event: Self::Control) -> bool {
         match event {}
     }
-    async fn close(&mut self) {}
+    async fn close(&mut self) {
+        // A refusal terminates the remote record stream even when the Relay keeps its socket open.
+        drop(
+            timeout(
+                super::WRITE_TIMEOUT,
+                self.peer.out.send((self.peer.id, vec![0])),
+            )
+            .await,
+        );
+    }
 }
 
 pub(super) fn spawn(state: &ServerState, conn_tasks: &mut tokio::task::JoinSet<()>) {

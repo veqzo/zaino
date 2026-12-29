@@ -52,6 +52,7 @@ use workspace::{handle_workspace_add, handle_workspace_list};
 
 #[derive(Clone)]
 pub(crate) struct ServerState {
+    pub(super) relay_peer: Option<super::relay::PairedPeer>,
     pub(super) connections: super::Connections,
     pub(super) uploads: Arc<Mutex<Vec<crate::session::upload::Transfer>>>,
     pub(super) completions: completion::Completions,
@@ -137,6 +138,7 @@ pub(crate) async fn dispatch_request(
         Method::PackagesRemove => handle_packages_remove(state, req.params, cancellation).await,
         Method::SyncStatus => handle_sync_status(state, req.params, cancellation).await,
         Method::SyncRun => handle_sync_run(state, req.params, cancellation).await,
+        Method::RelayManage => handle_relay(state, req.params).await,
         Method::SettingsGet => handle_settings_get(state, req.params).await,
         Method::SettingsUpdate => handle_settings_update(state, req.params).await,
         Method::WorkspaceAdd => handle_workspace_add(state, req.params).await,
@@ -206,6 +208,30 @@ pub(crate) async fn dispatch_request(
 fn parse_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, JsonRpcError> {
     let val = params.unwrap_or(Value::Object(serde_json::Map::new()));
     serde_json::from_value(val).map_err(|err| JsonRpcError::invalid_params(err.to_string()))
+}
+
+async fn handle_relay(state: &ServerState, params: Option<Value>) -> Result<Value, JsonRpcError> {
+    use zaino_protocol::relay::{RelayAction, RelaySettings};
+    let action: RelayAction = parse_required_params(params)?;
+    let dir = state.paths.data_dir().to_owned();
+    run_blocking(move || {
+        let list = || {
+            super::relay::list(&dir).map_err(|error| JsonRpcError::domain_error(error.to_string()))
+        };
+        let mut clients = list()?;
+        let uri = if matches!(action, RelayAction::List) {
+            None
+        } else {
+            let uri = super::relay::request(&dir, action)
+                .map_err(|error| JsonRpcError::domain_error(error.to_string()))?;
+            if uri.is_none() {
+                clients = list()?;
+            }
+            uri
+        };
+        to_json(&RelaySettings { clients, uri })
+    })
+    .await
 }
 
 async fn handle_usage_refresh(

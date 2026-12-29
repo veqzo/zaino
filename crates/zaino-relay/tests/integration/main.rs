@@ -388,7 +388,7 @@ async fn relay_bounds_control_frames() -> anyhow::Result<()> {
     record.push(42);
     for _ in 0..257 {
         if client
-            .send(Message::Pong(Default::default()))
+            .send(Message::Pong(tokio_tungstenite::tungstenite::Bytes::new()))
             .await
             .is_err()
         {

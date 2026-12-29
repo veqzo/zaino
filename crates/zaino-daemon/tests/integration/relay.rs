@@ -55,6 +55,7 @@ async fn relay_pair_and_reconnect() -> Result<()> {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("██"));
     let uri = String::from_utf8(output.stdout)?;
     assert!(!uri.contains(token));
     let pairing = Pairing::parse(uri.trim())?;
@@ -71,13 +72,26 @@ async fn relay_pair_and_reconnect() -> Result<()> {
         )
         .await?;
         let frame = Frame::encode(
-            &json!({"jsonrpc":"2.0","id":1,"method":METHOD_INITIALIZE,"params":{"protocol_version":PROTOCOL_VERSION,"nonce":([42_u8;32]),"client_name":"test","client_version":"1","capabilities":{"live_notifications":true}}}),
+            &json!({"jsonrpc":"2.0","id":1,"method":METHOD_INITIALIZE,"params":{"protocol_version":PROTOCOL_VERSION,"nonce":([42_u8;32]),"client_name":"te\n\u{202e}st","client_version":"1","capabilities":{"live_notifications":true}}}),
             METHOD_INITIALIZE,
         )?;
         client.send(&frame).await?;
         let response = tokio::time::timeout(Duration::from_secs(5), client.receive()).await??;
         let reply: Value = serde_json::from_slice(&response)?;
         reply.get("result").context("initialize failed")?;
+        let listed = command().args(["relay", "list"]).output()?;
+        assert!(
+            listed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&listed.stderr)
+        );
+        let listing = String::from_utf8(listed.stdout)?;
+        let (id, name) = listing
+            .trim_end()
+            .split_once('\t')
+            .context("missing Client")?;
+        assert_eq!(name, "test");
+        assert_ne!(id, "");
         if secret.is_some() {
             let stranger = noise::generate_keypair()?;
             for (pin, reason) in [(pairing.daemon_pubkey, "expired"), ([42; 32], "key")] {
@@ -101,10 +115,144 @@ async fn relay_pair_and_reconnect() -> Result<()> {
             }
         } else {
             list_sessions_repeatedly(&mut client).await?;
+            revoke_second_client(&mut client, id, token, &url).await?;
+            let revoked = command().args(["relay", "revoke", id]).output()?;
+            assert!(
+                revoked.status.success(),
+                "{}",
+                String::from_utf8_lossy(&revoked.stderr)
+            );
+            assert_closed(&mut client).await?;
+            let remaining = command().args(["relay", "list"]).output()?;
+            assert!(remaining.status.success());
+            assert_eq!(remaining.stdout, b"");
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    zaino_relay::open(
+                        &url,
+                        Some(token),
+                        pairing.daemon_id,
+                        &pairing.daemon_pubkey,
+                        &key.private,
+                        None
+                    )
+                )
+                .await?
+                .is_err()
+            );
+
+            failed_acknowledgement(command(), dir.path(), token, &key.private, id).await?;
         }
     }
+    let file = dir.path().join("data/paired_clients.json");
+    std::fs::write(&file, b"[broken")?;
+    let failed = command().args(["relay", "list"]).output()?;
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("paired_clients.json"));
+    assert_eq!(std::fs::read(file)?, b"[broken");
     relay.abort();
     Ok(())
+}
+
+async fn revoke_second_client(
+    client: &mut zaino_relay::Client,
+    id: &str,
+    token: &str,
+    url: &str,
+) -> Result<()> {
+    let clients = manage(client, json!({"action":"list"})).await?;
+    assert_eq!(clients["clients"], json!([{"id":id,"name":"test"}]));
+    let invitation = manage(client, json!({"action":"pair"})).await?;
+    let other = Pairing::parse(invitation["uri"].as_str().context("missing URI")?)?;
+    let second_key = noise::generate_keypair()?;
+    let mut second = zaino_relay::open(
+        url,
+        Some(token),
+        other.daemon_id,
+        &other.daemon_pubkey,
+        &second_key.private,
+        Some(&other.one_time_secret),
+    )
+    .await?;
+    let both = manage(client, json!({"action":"list"})).await?;
+    let after = manage(
+        client,
+        json!({"action":"revoke","client":both["clients"][1]["id"]}),
+    )
+    .await?;
+    assert_eq!(after["clients"], clients["clients"]);
+    assert_closed(&mut second).await?;
+
+    Ok(())
+}
+
+struct Clock;
+impl zaino_config::RetryClock for Clock {
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+async fn failed_acknowledgement(
+    mut command: Command,
+    dir: &std::path::Path,
+    token: &str,
+    private: &[u8],
+    id: &str,
+) -> Result<()> {
+    let fresh = command.args(["relay", "pair"]).output()?;
+    let fresh = Pairing::parse(String::from_utf8(fresh.stdout)?.trim())?;
+    let mut paired = zaino_relay::open(
+        &fresh.relay_url,
+        Some(token),
+        fresh.daemon_id,
+        &fresh.daemon_pubkey,
+        private,
+        Some(&fresh.one_time_secret),
+    )
+    .await?;
+    // Refuse the CLI acknowledgement after the allow-list commit.
+    std::fs::create_dir(dir.join("data/relay-pair-42"))?;
+    zaino_config::write_bytes_atomic_nofollow(
+        &dir.join("data/relay-pair.request"),
+        &serde_json::to_vec(&json!([42,{"action":"revoke","client":id}]))?,
+        zaino_config::FilePermissions::UserOnly,
+        &Clock,
+    )?;
+    assert_closed(&mut paired).await?;
+
+    Ok(())
+}
+
+async fn manage(client: &mut zaino_relay::Client, params: Value) -> Result<Value> {
+    let method = "relay.manage";
+    client
+        .send(&Frame::encode(
+            &json!({"jsonrpc":"2.0","id":200,"method":method,"params":params}),
+            method,
+        )?)
+        .await?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let frame: Value = serde_json::from_slice(&client.receive().await?)?;
+            if frame["id"] == 200 {
+                return frame.get("result").cloned().context("relay.manage failed");
+            }
+        }
+    })
+    .await?
+}
+
+async fn assert_closed(client: &mut zaino_relay::Client) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(bytes) = client.receive().await {
+            let frame: Value = serde_json::from_slice(&bytes)?;
+            assert!(frame.get("id").is_none());
+        }
+        Ok(())
+    })
+    .await?
 }
 
 async fn list_sessions_repeatedly(client: &mut zaino_relay::Client) -> Result<()> {

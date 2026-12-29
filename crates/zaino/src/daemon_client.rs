@@ -285,6 +285,12 @@ pub trait DaemonClient: Send + Sync {
     /// Runs Store git sync via `sync.run`.
     fn sync_run(&self) -> ClientFuture<'_, SyncRunResult>;
 
+    /// Manage paired Relay Clients on this Daemon.
+    fn relay_manage(
+        &self,
+        action: zaino_protocol::relay::RelayAction,
+    ) -> ClientFuture<'_, zaino_protocol::relay::RelaySettings>;
+
     /// Reads Machine-local Daemon settings via `settings.get`.
     fn settings_get(&self) -> ClientFuture<'_, SettingsGetResult>;
 

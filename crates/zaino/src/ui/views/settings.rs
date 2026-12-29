@@ -28,6 +28,7 @@ mod client_settings;
 use client_settings::General;
 mod daemon;
 mod draft;
+mod relay;
 mod render;
 mod rtk;
 mod scripts;
@@ -164,6 +165,7 @@ pub(crate) struct SettingsPage {
     client: Option<Arc<dyn DaemonClient>>,
     settings_path: Option<PathBuf>,
     client_settings_writable: bool,
+    relay: relay::Panel,
     busy: bool,
     daemon: DaemonId,
     workspace_add_seq: u64,
@@ -285,6 +287,7 @@ impl SettingsPage {
             client: None,
             settings_path,
             client_settings_writable: false,
+            relay: relay::Panel::default(),
             busy: false,
             daemon: DaemonId::default(),
             workspace_add_seq: 0,
@@ -322,6 +325,7 @@ impl SettingsPage {
         self.archive_seq = self.archive_seq.wrapping_add(1);
         self.archive_feedback = None;
         self.script_runs.clear();
+        self.relay = relay::Panel::default();
         self.client = Some(client);
         self.run_rtk(RtkAction::Status, cx);
         self.reload(cx);

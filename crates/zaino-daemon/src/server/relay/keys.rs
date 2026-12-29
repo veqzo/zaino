@@ -1,4 +1,5 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -7,6 +8,7 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::time::Instant;
 use zaino_protocol::noise;
+use zaino_protocol::{ClientName, relay::PairedClient};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,10 +18,53 @@ struct Identity {
     registration: [u8; 32],
 }
 
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged, deny_unknown_fields)]
+enum Entry {
+    Legacy([u8; 32]),
+    Named { key: [u8; 32], name: ClientName },
+}
+impl Entry {
+    fn key(&self) -> &[u8; 32] {
+        match self {
+            Self::Legacy(key) | Self::Named { key, .. } => key,
+        }
+    }
+    fn id(&self) -> String {
+        URL_SAFE_NO_PAD.encode(self.key())
+    }
+}
+
+fn read(file: &Path) -> Result<Vec<Entry>> {
+    let entries: Vec<Entry> =
+        serde_json::from_slice(&std::fs::read(file).context("cannot read paired_clients.json")?)
+            .context("damaged paired_clients.json")?;
+    let mut keys = std::collections::HashSet::new();
+    ensure!(
+        entries.iter().all(|e| keys.insert(e.key())),
+        "duplicate key in paired_clients.json"
+    );
+    Ok(entries)
+}
+
+pub(crate) fn list(dir: &Path) -> Result<Vec<PairedClient>> {
+    Ok(read(&dir.join("paired_clients.json"))?
+        .into_iter()
+        .map(|entry| PairedClient {
+            id: entry.id(),
+            name: match entry {
+                Entry::Legacy(_) => ClientName::new("Unnamed Client"),
+                Entry::Named { name, .. } => name,
+            },
+        })
+        .collect())
+}
+
 pub(super) struct Keys {
+    active: super::HashMap<[u8; 32], super::CancellationToken>,
     identity: Identity,
     file: PathBuf,
-    clients: Vec<[u8; 32]>,
+    clients: Vec<Entry>,
     pending: Option<(Instant, [u8; 32])>,
 }
 
@@ -65,22 +110,71 @@ impl Keys {
         let identity: Identity = serde_json::from_slice(&std::fs::read(path)?)?;
         let (_, hello) = noise::Client::start(&identity.private, &identity.public)?;
         noise::Daemon::new(&identity.private)?.hello(&hello)?;
-        let clients = serde_json::from_slice(&std::fs::read(&file)?)?;
+        let clients = read(&file)?;
         Ok(Self {
+            active: super::HashMap::new(),
             identity,
             file,
             clients,
             pending: None,
         })
     }
+    pub(super) fn connection(
+        &mut self,
+        key: [u8; 32],
+        shutdown: &super::CancellationToken,
+    ) -> super::CancellationToken {
+        self.active
+            .entry(key)
+            .or_insert_with(|| shutdown.child_token())
+            .child_token()
+    }
+    pub(super) fn revoke(&mut self, id: &str) -> Result<()> {
+        let mut clients = self.clients.clone();
+        let index = clients
+            .iter()
+            .position(|entry| entry.id() == id)
+            .context("unknown paired Client")?;
+        let removed = clients.remove(index);
+        self.replace(clients)?;
+        if let Some(active) = self.active.remove(removed.key()) {
+            active.cancel();
+        }
+        Ok(())
+    }
+    fn replace(&mut self, clients: Vec<Entry>) -> Result<()> {
+        ensure!(
+            read(&self.file)? == self.clients,
+            "paired_clients.json changed"
+        );
+        save(&self.file, &serde_json::to_vec(&clients)?)?;
+        self.clients = clients;
+        Ok(())
+    }
+    pub(super) fn rename(&mut self, key: [u8; 32], name: ClientName) -> Result<()> {
+        let mut clients = self.clients.clone();
+        let entry = clients
+            .iter_mut()
+            .find(|e| e.key() == &key)
+            .context("Client revoked")?;
+        *entry = Entry::Named { key, name };
+        if clients != self.clients {
+            self.replace(clients)?;
+        }
+        Ok(())
+    }
     pub(super) fn issue(&mut self) -> Result<[u8; 32]> {
+        ensure!(
+            read(&self.file)? == self.clients,
+            "paired_clients.json changed"
+        );
         let secret = random()?;
         self.pending = Some((Instant::now(), secret));
         Ok(secret)
     }
     pub(super) fn authorize(&mut self, key: &[u8; 32], secret: Option<&[u8]>) -> Result<bool> {
         let Some(secret) = secret else {
-            return Ok(self.clients.contains(key));
+            return Ok(self.clients.iter().any(|e| e.key() == key));
         };
         let Some((issued, expected)) = self.pending else {
             return Ok(false);
@@ -90,11 +184,10 @@ impl Keys {
         {
             return Ok(false);
         }
-        if !self.clients.contains(key) {
+        if !self.clients.iter().any(|e| e.key() == key) {
             let mut clients = self.clients.clone();
-            clients.push(*key);
-            save(&self.file, &serde_json::to_vec(&clients)?)?;
-            self.clients = clients;
+            clients.push(Entry::Legacy(*key));
+            self.replace(clients)?;
         }
         self.pending = None;
         Ok(true)

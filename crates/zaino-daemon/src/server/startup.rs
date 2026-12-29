@@ -135,6 +135,7 @@ pub(super) async fn start_with_github(
     let mut usage_tasks = usage.start_pollers(&run_shutdown);
     let connections = super::Connections::default();
     let state = ServerState {
+        relay_peer: None,
         connections: connections.clone(),
         completions: handlers::completion::Completions::default(),
         uploads: Arc::default(),

@@ -198,6 +198,7 @@ impl SettingsPage {
         }
         body.child(self.render_daemon_card(index, window, cx))
             .child(self.render_machine_card(window, cx))
+            .child(self.relay_card(window, cx))
             .child(self.render_sync_card(window, cx))
             .child(self.render_directories_card(window, cx))
             .child(self.render_rtk_card(window, cx))

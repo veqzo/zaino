@@ -45,10 +45,8 @@ struct Cli {
     command: Command,
 }
 
-#[derive(Debug, Subcommand)]
-enum RelayCommand {
-    Pair,
-}
+mod relay;
+use relay::RelayCommand;
 
 #[derive(Debug, Subcommand)]
 enum Command {
@@ -316,13 +314,7 @@ where
             role,
             probe_project_mcp,
         } => run_status_command(&dir, harness.0, role.as_deref(), probe_project_mcp, out),
-        Command::Relay {
-            command: RelayCommand::Pair,
-        } => {
-            let paths = DaemonPaths::resolve_from_env()?;
-            crate::server::relay::pair(paths.data_dir(), out).map_err(ServerError::Relay)?;
-            Ok(())
-        }
+        Command::Relay { command } => command.run(out, err),
         Command::Bridge => {
             let paths = DaemonPaths::resolve_from_env()?;
             crate::bridge::run(resolve_bind_addr(None, false)?, &paths.auth_token_path())

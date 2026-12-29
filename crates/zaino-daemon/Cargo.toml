@@ -53,6 +53,7 @@ zaino-config.workspace = true
 zaino-harness.workspace = true
 zaino-protocol.workspace = true
 zaino-relay = { path = "../zaino-relay" }
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 serde_yaml_ng.workspace = true

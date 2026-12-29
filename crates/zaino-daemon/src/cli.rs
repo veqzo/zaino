@@ -45,15 +45,8 @@ struct Cli {
     command: Command,
 }
 
-#[derive(Debug, Subcommand)]
-enum RelayCommand {
-    Revoke {
-        #[arg(allow_hyphen_values = true)]
-        client: String,
-    },
-    List,
-    Pair,
-}
+mod relay;
+use relay::RelayCommand;
 
 #[derive(Debug, Subcommand)]
 enum Command {
@@ -321,35 +314,7 @@ where
             role,
             probe_project_mcp,
         } => run_status_command(&dir, harness.0, role.as_deref(), probe_project_mcp, out),
-        Command::Relay {
-            command: RelayCommand::Revoke { client },
-        } => {
-            let paths = DaemonPaths::resolve_from_env()?;
-            crate::server::relay::request(
-                paths.data_dir(),
-                zaino_protocol::relay::RelayAction::Revoke { client },
-            )
-            .map_err(ServerError::Relay)?;
-            Ok(())
-        }
-        Command::Relay {
-            command: RelayCommand::List,
-        } => {
-            let paths = DaemonPaths::resolve_from_env()?;
-            for client in
-                crate::server::relay::list(paths.data_dir()).map_err(ServerError::Relay)?
-            {
-                writeln!(out, "{}\t{}", client.id, client.name.as_str())?;
-            }
-            Ok(())
-        }
-        Command::Relay {
-            command: RelayCommand::Pair,
-        } => {
-            let paths = DaemonPaths::resolve_from_env()?;
-            crate::server::relay::pair(paths.data_dir(), out, err).map_err(ServerError::Relay)?;
-            Ok(())
-        }
+        Command::Relay { command } => command.run(out, err),
         Command::Bridge => {
             let paths = DaemonPaths::resolve_from_env()?;
             crate::bridge::run(resolve_bind_addr(None, false)?, &paths.auth_token_path())

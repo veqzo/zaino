@@ -115,28 +115,7 @@ async fn relay_pair_and_reconnect() -> Result<()> {
             }
         } else {
             list_sessions_repeatedly(&mut client).await?;
-            let clients = manage(&mut client, json!({"action":"list"})).await?;
-            assert_eq!(clients["clients"], json!([{"id":id,"name":"test"}]));
-            let invitation = manage(&mut client, json!({"action":"pair"})).await?;
-            let other = Pairing::parse(invitation["uri"].as_str().context("missing URI")?)?;
-            let second_key = noise::generate_keypair()?;
-            let mut second = zaino_relay::open(
-                &url,
-                Some(token),
-                other.daemon_id,
-                &other.daemon_pubkey,
-                &second_key.private,
-                Some(&other.one_time_secret),
-            )
-            .await?;
-            let both = manage(&mut client, json!({"action":"list"})).await?;
-            let after = manage(
-                &mut client,
-                json!({"action":"revoke","client":both["clients"][1]["id"]}),
-            )
-            .await?;
-            assert_eq!(after["clients"], clients["clients"]);
-            assert_closed(&mut second).await?;
+            revoke_second_client(&mut client, id, token, &url).await?;
             let revoked = command().args(["relay", "revoke", id]).output()?;
             assert!(
                 revoked.status.success(),
@@ -167,26 +146,7 @@ async fn relay_pair_and_reconnect() -> Result<()> {
                 .is_err()
             );
 
-            let fresh = command().args(["relay", "pair"]).output()?;
-            let fresh = Pairing::parse(String::from_utf8(fresh.stdout)?.trim())?;
-            let mut paired = zaino_relay::open(
-                &url,
-                Some(token),
-                fresh.daemon_id,
-                &fresh.daemon_pubkey,
-                &key.private,
-                Some(&fresh.one_time_secret),
-            )
-            .await?;
-            // Refuse the CLI acknowledgement after the allow-list commit.
-            std::fs::create_dir(dir.path().join("data/relay-pair-42"))?;
-            let pending = dir.path().join("data/pending");
-            std::fs::write(
-                &pending,
-                serde_json::to_vec(&json!([42,{"action":"revoke","client":id}]))?,
-            )?;
-            std::fs::rename(pending, &request)?;
-            assert_closed(&mut paired).await?;
+            failed_acknowledgement(command(), dir.path(), token, &key.private, id).await?;
         }
     }
     let file = dir.path().join("data/paired_clients.json");
@@ -196,6 +156,69 @@ async fn relay_pair_and_reconnect() -> Result<()> {
     assert!(String::from_utf8_lossy(&failed.stderr).contains("paired_clients.json"));
     assert_eq!(std::fs::read(file)?, b"[broken");
     relay.abort();
+    Ok(())
+}
+
+async fn revoke_second_client(
+    client: &mut zaino_relay::Client,
+    id: &str,
+    token: &str,
+    url: &str,
+) -> Result<()> {
+    let clients = manage(client, json!({"action":"list"})).await?;
+    assert_eq!(clients["clients"], json!([{"id":id,"name":"test"}]));
+    let invitation = manage(client, json!({"action":"pair"})).await?;
+    let other = Pairing::parse(invitation["uri"].as_str().context("missing URI")?)?;
+    let second_key = noise::generate_keypair()?;
+    let mut second = zaino_relay::open(
+        url,
+        Some(token),
+        other.daemon_id,
+        &other.daemon_pubkey,
+        &second_key.private,
+        Some(&other.one_time_secret),
+    )
+    .await?;
+    let both = manage(client, json!({"action":"list"})).await?;
+    let after = manage(
+        client,
+        json!({"action":"revoke","client":both["clients"][1]["id"]}),
+    )
+    .await?;
+    assert_eq!(after["clients"], clients["clients"]);
+    assert_closed(&mut second).await?;
+
+    Ok(())
+}
+
+async fn failed_acknowledgement(
+    mut command: Command,
+    dir: &std::path::Path,
+    token: &str,
+    private: &[u8],
+    id: &str,
+) -> Result<()> {
+    let fresh = command.args(["relay", "pair"]).output()?;
+    let fresh = Pairing::parse(String::from_utf8(fresh.stdout)?.trim())?;
+    let mut paired = zaino_relay::open(
+        &fresh.relay_url,
+        Some(token),
+        fresh.daemon_id,
+        &fresh.daemon_pubkey,
+        private,
+        Some(&fresh.one_time_secret),
+    )
+    .await?;
+    // Refuse the CLI acknowledgement after the allow-list commit.
+    std::fs::create_dir(dir.join("data/relay-pair-42"))?;
+    let pending = dir.join("data/pending");
+    std::fs::write(
+        &pending,
+        serde_json::to_vec(&json!([42,{"action":"revoke","client":id}]))?,
+    )?;
+    std::fs::rename(pending, dir.join("data/relay-pair.request"))?;
+    assert_closed(&mut paired).await?;
+
     Ok(())
 }
 

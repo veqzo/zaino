@@ -136,10 +136,11 @@ impl Keys {
             .position(|entry| entry.id() == id)
             .context("unknown paired Client")?;
         let removed = clients.remove(index);
+        self.pending = None;
+        // Keep a cancelled token until persistence succeeds so a failed revoke can be retried.
+        self.active.entry(*removed.key()).or_default().cancel();
         self.replace(clients)?;
-        if let Some(active) = self.active.remove(removed.key()) {
-            active.cancel();
-        }
+        self.active.remove(removed.key());
         Ok(())
     }
     fn replace(&mut self, clients: Vec<Entry>) -> Result<()> {
@@ -173,6 +174,13 @@ impl Keys {
         Ok(secret)
     }
     pub(super) fn authorize(&mut self, key: &[u8; 32], secret: Option<&[u8]>) -> Result<bool> {
+        if self
+            .active
+            .get(key)
+            .is_some_and(super::CancellationToken::is_cancelled)
+        {
+            return Ok(false);
+        }
         let Some(secret) = secret else {
             return Ok(self.clients.iter().any(|e| e.key() == key));
         };

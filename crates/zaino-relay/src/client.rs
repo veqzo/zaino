@@ -1,5 +1,4 @@
-use super::{Connection, DEADLINE, DaemonId, Result, connect_client, ensure, timeout};
-use anyhow::Context;
+use super::{Connection, DEADLINE, DaemonId, Error, Result, connect_client, timeout};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::http::Uri;
@@ -31,10 +30,12 @@ impl Pairing {
     }
     /// Decode an invitation without printing its contents on failure.
     pub fn parse(uri: &str) -> Result<Self> {
-        let bytes =
-            URL_SAFE_NO_PAD.decode(uri.strip_prefix(PREFIX).context("invalid pairing URI")?)?;
+        let bytes = URL_SAFE_NO_PAD.decode(
+            uri.strip_prefix(PREFIX)
+                .ok_or(Error::Protocol("invalid pairing URI"))?,
+        )?;
         let pairing: Self =
-            serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid pairing data"))?;
+            serde_json::from_slice(&bytes).map_err(|_| Error::Protocol("invalid pairing data"))?;
         validate_url(&pairing.relay_url)?;
         Ok(pairing)
     }
@@ -45,7 +46,7 @@ pub fn validate_url(url: &str) -> Result<()> {
     let rest = url
         .strip_prefix("wss://")
         .or_else(|| url.strip_prefix("ws://"))
-        .context("invalid Relay scheme")?;
+        .ok_or(Error::Protocol("invalid Relay scheme"))?;
     ensure!(
         !rest.is_empty()
             && !rest.starts_with('/')
@@ -100,7 +101,7 @@ pub async fn open(
     validate_endpoint(url, token)?;
     timeout(DEADLINE, async {
         let mut connection = connect_client(url, token, id).await.map_err(|_| {
-            anyhow::anyhow!("Cannot reach the Daemon. Check the Relay address and token.")
+            Error::Protocol("Cannot reach the Daemon. Check the Relay address and token.")
         })?;
         let client = connection.client_id();
         let (state, hello) = noise::Client::start(private, pin)?;
@@ -108,21 +109,21 @@ pub async fn open(
         let (_, reply) = connection.recv().await?;
         let (mut channel, finish) = state
             .finish(&reply, secret.map(<[u8; 32]>::as_slice))
-            .context("Daemon key changed or handshake refused. Verify the key before pairing again.")?;
+            .map_err(|_|Error::Protocol("Daemon key changed or handshake refused. Verify the key before pairing again."))?;
         connection.send(client, &finish).await?;
         let (_, confirmation) = connection.recv().await?;
-        channel.verify_confirmation(&confirmation).context(if secret.is_some() {
+        channel.verify_confirmation(&confirmation).map_err(|_|Error::Protocol(if secret.is_some() {
             "Pairing refused. The secret may be expired or already used. Request a new pairing link."
         } else {
             "Daemon refused this Client. Pair again."
-        })?;
+        }))?;
         Ok(Client {
             connection,
             channel,
             next_record: tokio::time::Instant::now(),
         })
     })
-    .await.context("Relay handshake timed out. Check the Daemon and its key.")?
+    .await.map_err(|_|Error::Protocol("Relay handshake timed out. Check the Daemon and its key."))?
 }
 
 impl Client {

@@ -60,6 +60,19 @@ async fn relay_pair_and_reconnect() -> Result<()> {
     assert!(!uri.contains(token));
     let pairing = Pairing::parse(uri.trim())?;
     assert_eq!(pairing.relay_url, url);
+    let mut refused = Vec::new();
+    for _ in 0..33 {
+        let mut peer = zaino_relay::connect_client(&url, Some(token), pairing.daemon_id).await?;
+        peer.send(peer.client_id(), b"bad hello").await?;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), peer.recv())
+                .await??
+                .1,
+            [0]
+        );
+        refused.push(peer);
+    }
+    drop(refused);
     let key = noise::generate_keypair()?;
     for secret in [Some(&pairing.one_time_secret), None] {
         let mut client = zaino_relay::open(
@@ -221,6 +234,17 @@ async fn failed_acknowledgement(
         &Clock,
     )?;
     assert_closed(&mut paired).await?;
+    // Revocation cancels the socket before persisting the updated allow-list.
+    let clients = dir.join("data/paired_clients.json");
+    let request = dir.join("data/relay-pair.request");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while request.exists()
+            || std::fs::read_to_string(&clients).is_ok_and(|text| text.trim() != "[]")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
 
     Ok(())
 }
@@ -276,5 +300,42 @@ async fn list_sessions_repeatedly(client: &mut zaino_relay::Client) -> Result<()
         })
         .await??;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn relay_offline_revoke() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = dir.path().join("store");
+    zaino_config::init_store(&zaino_config::StoreRoot::new(store.clone()))?;
+    let data = dir.path().join("data");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}", listener.local_addr()?);
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
+        cmd.env("ZAINO_HOME", dir.path())
+            .env("ZAINO_DATA_DIR", &data)
+            .env("ZAINO_CONFIG_DIR", dir.path().join("config"))
+            .env("ZAINO_STORE_DIR", &store)
+            .env("ZAINO_RELAY_URL", &url);
+        cmd
+    };
+    let _daemon = Child(
+        command()
+            .args(["serve", "--bind", "127.0.0.1:0"])
+            .stdin(Stdio::piped())
+            .spawn()?,
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Integration test accepts one connection and leaves it silent"
+    )]
+    let _silent = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
+    let result = command().args(["relay", "revoke", "unknown"]).output()?;
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("unknown paired Client"),
+        "{:?}",
+        result.stderr
+    );
     Ok(())
 }

@@ -301,3 +301,64 @@ fn token_policy_preserves_loopback_tls_and_token_free_endpoints() -> anyhow::Res
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn relay_limits_attachments_per_daemon() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let mut peers = Vec::new();
+    for _ in 0..64 {
+        peers.push(connect_client(&url, None, daemon.id()).await?);
+    }
+    assert!(connect_client(&url, None, daemon.id()).await.is_err());
+    let other = connect_daemon(&url, None, &identity(&[2; 32])?).await?;
+    connect_client(&url, None, other.id()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn relay_limits_unregistered_connections() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let mut peers = Vec::new();
+    for _ in 0..16 {
+        peers.push(connect_async(&url).await?);
+    }
+    assert!(connect_async(&url).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn relay_limits_total_connections() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let mut peers = Vec::new();
+    for n in 0..96 {
+        peers.push(connect_daemon(&url, None, &identity(&[n; 32])?).await?);
+    }
+    assert!(connect_async(&url).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn relay_excludes_control_frames_from_record_limit() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let (mut client, _) = connect_async(&url).await?;
+    let mut hello = vec![0];
+    hello.extend(daemon.id().bytes());
+    client.send(Message::binary(hello)).await?;
+    let mut record = client.next().await.unwrap()?.into_data().to_vec();
+    record.push(42);
+    for _ in 0..128 {
+        client
+            .send(Message::Pong(tokio_tungstenite::tungstenite::Bytes::new()))
+            .await?;
+    }
+    client.send(Message::binary(record)).await?;
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), daemon.recv())
+            .await??
+            .1,
+        [42]
+    );
+    Ok(())
+}

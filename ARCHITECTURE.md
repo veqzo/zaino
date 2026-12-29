@@ -80,8 +80,8 @@ timer. A new Session and a new prompt check the folder before a Harness starts.
 | `zaino-relay` | `zaino-protocol` | WebSocket registration, connection API and opaque record routing |
 | `zaino-config` | None | Synchronous Store domain, data formats, and atomic file replacement |
 | `zaino-harness` | `zaino-config`, `zaino-protocol` (only `HarnessKind`) | Synchronous native Harness adapters |
-| `zaino-daemon` | `zaino-protocol`, `zaino-config`, `zaino-harness` | Store and native I/O, CLI, and WebSocket server |
-| `zaino` | `zaino-protocol`, `zaino-config` | Native GPUI Client for Windows, macOS and Linux. Uses official `gpui` and `gpui_platform`, pinned to [one Git commit](#gpui-source) |
+| `zaino-daemon` | `zaino-protocol`, `zaino-config`, `zaino-harness`, `zaino-relay` | Store and native I/O, CLI, and WebSocket server |
+| `zaino` | `zaino-protocol`, `zaino-config`, `zaino-relay` | Native GPUI Client for Windows, macOS and Linux. Uses official `gpui` and `gpui_platform`, pinned to [one Git commit](#gpui-source) |
 
 The Client accesses the Store through the Daemon's wire API. The synchronous core computes plans without an async runtime or process globals. The Daemon owns filesystem writes and subprocesses. Async concurrency stays at the Daemon, Client and Relay edges. File replacement goes through the atomic helper in `zaino-config`; the Client and Daemon supply the retry clock, so a Windows retry wait does not block an async worker. Directory and link moves keep a reasoned `#[expect]` for the raw rename. `zaino-harness` imports only `zaino_protocol::HarnessKind`, the shared Harness identity used by `Harness`, Session DTOs and the Client. [Tidy](crates/zaino-daemon/tests/tidy.rs) checks the manifest dependencies and that import restriction.
 
@@ -89,9 +89,11 @@ The Client accesses the Store through the Daemon's wire API. The synchronous cor
 
 Run `docker compose -f compose.relay.yaml up --build` to publish the Relay on loopback. Set `ZAINO_RELAY_PORT` to change the default port (8080). Forward WebSocket upgrades from a host TLS proxy to that loopback port. For the standalone binary set `ZAINO_RELAY_BIND` to the listening socket address. An empty or absent `ZAINO_RELAY_TOKEN` permits public access. Use WSS outside loopback because the registration message carries the token.
 
-The Daemon passes its 32-byte persistent Noise private key to `zaino_relay::identity`. HMAC-SHA256 with a fixed domain label derives an independent Ed25519 seed. The registration public key is the 32-byte `daemon_id`. Keep the Noise public key separate for end-to-end authentication. The Relay keeps no key file. It checks a signature over a fresh random challenge before reserving the address.
+The Daemon stores independent random Noise and registration secrets in `relay_identity.json`. `zaino_relay::identity` derives the Ed25519 signing seed from the registration secret with HMAC-SHA256 and a fixed domain label. The registration public key is the 32-byte `daemon_id`. Keep the Noise public key separate for end-to-end authentication. The Relay keeps no key file. It checks a signature over a fresh random challenge before reserving the address.
 
-The WebSocket binds the Daemon address. The Relay assigns each attached Client a random nonzero connection ID. Each binary message carries that ID in eight big-endian bytes and up to 65,536 opaque bytes. The Relay closes a Client on message 129 in a one-second window. After 512 messages in a one-second window it pauses Daemon reads until the window ends. Outbound delivery continues. A full 32-record Client queue drops only that Client. The Daemon reads `Connection::recv_event()` for ordered `Attached`, `Record` and `Detached` events. Only the Relay can send control frames with address zero. A Daemon disconnect closes its Client routes.
+The Relay accepts up to 96 connections, including at most 16 pending WebSocket or registration handshakes. Each Daemon address accepts up to 64 Clients. The Daemon handles up to 32 simultaneous Peers and frees each route when the Peer exits. A failed accept delays the next attempt by 100 ms.
+
+The WebSocket binds the Daemon address. The Relay assigns each attached Client a random nonzero connection ID. Each binary message carries that ID in eight big-endian bytes and up to 65,536 opaque bytes. The Relay closes a Client on binary record 129 in a one-second window. After 512 binary records in a one-second window it pauses Daemon reads until the window ends. Outbound delivery continues. Ping and Pong frames do not count. The Relay queues up to 512 messages per Daemon and 256 per Client, with a shared limit of 4,096 queued records. A full Client queue drops only that Client. The Daemon reads `Connection::recv_event()` for ordered `Attached`, `Record` and `Detached` events. Only the Relay can send control frames with address zero. A Daemon disconnect closes its Client routes.
 
 ### GPUI source
 
@@ -434,6 +436,4 @@ remain part of the trust model.
   Session support, test process arguments, cancellation, and native
   files on the supported operating systems. Run the pre-review checks.
 
-The Daemon depends on zaino-relay for outbound registration and routing.
-The shared Relay library also owns the pairing URI and Client connection API.
 Noise and JSON-RPC framing stay in zaino-protocol.

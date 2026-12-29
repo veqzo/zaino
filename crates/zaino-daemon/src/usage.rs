@@ -547,3 +547,16 @@ fn wire_window(window: UsageWindow) -> UsageWindowDto {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn relay_token_absent_in_usage_processes() {
+    let mut command = Command::new("unused");
+    command.env("ZAINO_RELAY_TOKEN", "synthetic");
+    strip_secret_env(&mut command);
+    assert!(
+        !command
+            .as_std()
+            .get_envs()
+            .any(|(name, value)| name == "ZAINO_RELAY_TOKEN" && value.is_some())
+    );
+}

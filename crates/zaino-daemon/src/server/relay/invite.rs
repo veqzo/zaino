@@ -45,7 +45,7 @@ pub(crate) fn request(dir: &Path, action: RelayAction) -> Result<Option<String>>
     bail!("no response from Relay-enabled Daemon")
 }
 
-pub(super) async fn respond(dir: &Path, keys: Arc<Mutex<Keys>>, url: &str, id: DaemonId) {
+pub(super) async fn respond(dir: &Path, keys: Arc<Mutex<Keys>>, url: &str, id: Option<DaemonId>) {
     if process_request(dir, keys, url, id).await.is_err() {
         tracing::warn!("Relay pairing request failed");
     }
@@ -55,7 +55,7 @@ async fn process_request(
     dir: &Path,
     keys: Arc<Mutex<Keys>>,
     url: &str,
-    id: DaemonId,
+    id: Option<DaemonId>,
 ) -> Result<()> {
     let request = dir.join(REQUEST);
     let bytes = match tokio::fs::read(&request).await {
@@ -76,11 +76,11 @@ async fn process_request(
             RelayAction::Pair => (|| {
                 let pairing = Pairing {
                     relay_url,
-                    daemon_id: id,
+                    daemon_id: id.ok_or_else(|| anyhow::anyhow!("Relay disconnected"))?,
                     daemon_pubkey: keys.public(),
                     one_time_secret: keys.issue()?,
                 };
-                pairing.uri().map(Some)
+                anyhow::Ok(Some(pairing.uri()?))
             })(),
         }
         .map_err(|e| e.to_string());

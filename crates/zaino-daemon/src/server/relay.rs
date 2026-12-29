@@ -96,16 +96,38 @@ fn route(
 
 impl Transport {
     async fn supervise(self, state: ServerState) -> Result<()> {
+        let (connected, current) = tokio::sync::watch::channel(None);
+        tokio::select! {
+            result=self.reconnect(state.clone(),connected)=>result,
+            ()=async {
+                // CLI requests arrive as files without an in-process wakeup, even during backoff.
+                let mut tick=tokio::time::interval(Duration::from_millis(250));
+                loop {
+                    tick.tick().await;
+                    let id=*current.borrow();
+                    invite::respond(state.paths.data_dir(),self.keys.clone(),&self.url,id).await;
+                }
+            }=>Ok(()),
+        }
+    }
+
+    async fn reconnect(
+        &self,
+        state: ServerState,
+        connected: tokio::sync::watch::Sender<Option<zaino_relay::DaemonId>>,
+    ) -> Result<()> {
         let key = identity(&self.registration)?;
         let mut window = Duration::from_secs(1);
         loop {
-            let connected = tokio::select! {
+            let attempt = tokio::select! {
                 () = state.shutdown.cancelled() => return Ok(()),
                 result = Box::pin(connect_daemon(&self.url,self.token.as_deref(),&key)) => result,
             };
-            if let Ok(socket) = connected {
+            if let Ok(socket) = attempt {
                 window = Duration::from_secs(1);
+                connected.send_replace(Some(socket.id()));
                 self.session(socket, state.clone()).await;
+                connected.send_replace(None);
             } else {
                 tracing::error!("Relay startup failed, retrying");
             }
@@ -130,18 +152,14 @@ impl Transport {
         &self,
         mut socket: Box<Connection>,
         state: ServerState,
-        jobs: &mut tokio::task::JoinSet<()>,
+        jobs: &mut tokio::task::JoinSet<ClientId>,
     ) -> Result<()> {
         let mut routes = HashMap::new();
         let (out, mut writes) = mpsc::channel::<(ClientId, Vec<u8>)>(64);
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
             tokio::select! {
                 () = state.shutdown.cancelled() => return Ok(()),
-                Some(result) = jobs.join_next() => { result?; },
-                _ = tick.tick() => {
-                    invite::respond(state.paths.data_dir(), self.keys.clone(), &self.url, socket.id()).await;
-                }
+                Some(result) = jobs.join_next() => { routes.remove(&result?); },
                 Some((id, data)) = writes.recv() => {
                     timeout(super::WRITE_TIMEOUT, socket.send(id, &data)).await??;
                 }
@@ -153,7 +171,8 @@ impl Transport {
                         let (tx, rx) = mpsc::channel(LIMIT);
                         routes.insert(id, tx);
                         let peer = Peer { id, rx, out: out.clone() };
-                        jobs.spawn(peer.run(self.private, self.keys.clone(), state.clone()));
+                        let task=peer.run(self.private, self.keys.clone(), state.clone());
+                        jobs.spawn(async move { task.await; id });
                     }
                     Event::Detached(id) => { routes.remove(&id); }
                     Event::Record(id, data) => {

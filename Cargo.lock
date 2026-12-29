@@ -7484,8 +7484,11 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "subtle",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
  "zaino-protocol",
 ]
 

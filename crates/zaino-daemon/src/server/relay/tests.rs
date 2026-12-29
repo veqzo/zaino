@@ -111,6 +111,7 @@ async fn queue_refuses_only_overflow() -> anyhow::Result<()> {
 }
 #[test]
 fn control_and_direction_marks_are_removed() {
+    assert_eq!(ClientName::new(&"é".repeat(65)).as_str(), "é".repeat(64));
     assert_eq!(
         ClientName::new("one\n\u{202e}two\u{2069}").as_str(),
         "onetwo"
@@ -160,13 +161,28 @@ async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
     let relay = serve().await?;
 
     let invite = || async {
-        let data = paths.data_dir().to_owned();
-        let uri = tokio::task::spawn_blocking(move || {
-            request(&data, zaino_protocol::relay::RelayAction::Pair)
-        })
-        .await??
-        .context("missing invitation")?;
-        zaino_relay::Pairing::parse(&uri)
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let data = paths.data_dir().to_owned();
+            let reply = tokio::task::spawn_blocking(move || {
+                request(&data, zaino_protocol::relay::RelayAction::Pair)
+            })
+            .await?;
+            match reply {
+                Ok(uri) => {
+                    return anyhow::Ok(zaino_relay::Pairing::parse(
+                        &uri.context("missing invitation")?,
+                    )?);
+                }
+                Err(error)
+                    if error.to_string().contains("Relay disconnected")
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     };
     let a = noise::generate_keypair()?;
     let b = noise::generate_keypair()?;
@@ -249,5 +265,34 @@ async fn initialize(client: &mut zaino_relay::Client) -> Result<()> {
     client.send(&frame).await?;
     let reply: serde_json::Value = serde_json::from_slice(&client.receive().await?)?;
     assert!(reply.get("result").is_some());
+    Ok(())
+}
+
+#[test]
+fn revoke_invalidates_unused_invitation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut keys = Keys::load(dir.path())?;
+    let secret = keys.issue()?;
+    assert!(keys.authorize(&[3; 32], Some(&secret))?);
+    let next = keys.issue()?;
+    keys.revoke(&list(dir.path())?[0].id)?;
+    assert!(!keys.authorize(&[3; 32], Some(&next))?);
+    Ok(())
+}
+
+#[test]
+fn revoke_blocks_reconnect_on_persistence_failure() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut keys = Keys::load(dir.path())?;
+    let secret = keys.issue()?;
+    assert!(keys.authorize(&[3; 32], Some(&secret))?);
+    let active = keys.connection([3; 32], &CancellationToken::new());
+    let id = list(dir.path())?[0].id.clone();
+    let file = dir.path().join("paired_clients.json");
+    std::fs::write(&file, b"broken")?;
+    assert!(keys.revoke(&id).is_err());
+    assert!(active.is_cancelled());
+    assert!(!keys.authorize(&[3; 32], None)?);
+    assert_eq!(std::fs::read(file)?, b"broken");
     Ok(())
 }

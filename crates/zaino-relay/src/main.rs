@@ -5,6 +5,7 @@ use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    tracing_subscriber::fmt::init();
     let address: SocketAddr = env::var("ZAINO_RELAY_BIND")
         .context("missing ZAINO_RELAY_BIND")?
         .parse()?;
@@ -15,5 +16,6 @@ async fn main() -> Result<()> {
         })
         .transpose()?
         .filter(|s| !s.is_empty());
-    zaino_relay::serve(TcpListener::bind(address).await?, token).await
+    zaino_relay::serve(TcpListener::bind(address).await?, token).await?;
+    Ok(())
 }

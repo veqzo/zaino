@@ -426,3 +426,58 @@ fn relay_daemon_editor_edit_forwards_from_daemon_page_to_local_settings(app: &mu
         assert!(remote.read(cx).editor().path("/repo/store").is_ok());
     });
 }
+
+#[gpui::test]
+fn relay_remove_deletes_only_target_token(app: &mut TestAppContext) {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest as _, Sha256};
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(CLIENT_SETTINGS_FILE);
+    let (target, id) = relay_target_and_id();
+    let mut settings = ClientSettings::default();
+    settings.daemons.push(RemoteDaemon {
+        transport: RemoteTransport::Relay {
+            target,
+            editor: EditorSettings::default(),
+        },
+        label: "Test".into(),
+    });
+    settings.save_to_path(&path).unwrap();
+    let rt = rt();
+    let dir_path = dir.path().to_path_buf();
+    let token_id = id.clone();
+    let (token, key) = rt
+        .block_on(async move {
+            tokio::task::spawn_blocking(move || {
+                let relay = dir_path.join("relay");
+                std::fs::create_dir(&relay).unwrap();
+                let token = relay.join(
+                    URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{token_id}:ws://localhost"))),
+                );
+                let key = relay.join("client.key");
+                std::fs::write(&token, b"synthetic").unwrap();
+                std::fs::write(&key, b"shared").unwrap();
+                (token, key)
+            })
+            .await
+        })
+        .unwrap();
+    let (page, mut view) =
+        app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), Some(path.clone()), cx));
+    view.run_until_parked_with_frame();
+    wait_until(&rt, &mut view, "loaded", |v| {
+        page.read_with(v, |p, _| p.client_settings_loaded())
+    });
+    page.update(&mut view, |page, cx| {
+        assert!(page.remove_remote_daemon(&id, cx));
+    });
+    wait_until(&rt, &mut view, "removed", |_| {
+        let loaded = ClientSettings::load_from_path(&path).is_ok_and(|s| s.daemons.is_empty());
+        let check = token.clone();
+        loaded
+            && rt
+                .block_on(async move { tokio::task::spawn_blocking(move || !check.exists()).await })
+                .unwrap()
+    });
+    assert_eq!(std::fs::read(key).unwrap(), b"shared");
+}

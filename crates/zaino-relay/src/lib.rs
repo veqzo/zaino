@@ -1,6 +1,58 @@
 //! Relay server and connection API for opaque Noise records.
+/// Relay transport, registration and pairing failures.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// Invalid endpoint, registration, pairing or route state.
+    #[error("{0}")]
+    Protocol(&'static str),
+    /// Socket I/O failed.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// A WebSocket operation failed.
+    #[error(transparent)]
+    Socket(Box<tokio_tungstenite::tungstenite::Error>),
+    /// A handshake or route deadline expired.
+    #[error(transparent)]
+    Timeout(#[from] tokio::time::error::Elapsed),
+    /// Invalid fixed-width wire field.
+    #[error(transparent)]
+    Width(#[from] std::array::TryFromSliceError),
+    /// The OS random source failed.
+    #[error(transparent)]
+    Random(#[from] getrandom::Error),
+    /// Invalid invitation encoding.
+    #[error(transparent)]
+    Encoding(#[from] base64::DecodeError),
+    /// Pairing serialization failed.
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    /// Noise rejected a handshake or record.
+    #[error(transparent)]
+    Noise(#[from] zaino_protocol::noise::Rejected),
+}
+
+impl From<tokio_tungstenite::tungstenite::Error> for Error {
+    fn from(error: tokio_tungstenite::tungstenite::Error) -> Self {
+        Self::Socket(Box::new(error))
+    }
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+macro_rules! ensure {
+    ($condition:expr,$message:expr) => {
+        if !$condition {
+            return Err(Error::Protocol($message));
+        }
+    };
+    ($condition:expr) => {
+        ensure!(
+            $condition,
+            concat!("Condition failed: ", stringify!($condition))
+        )
+    };
+}
 mod client;
-use anyhow::{Context, Result, ensure};
 pub use client::{Client, Pairing, open, validate_endpoint, validate_url};
 use futures_util::{SinkExt, StreamExt};
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -8,7 +60,7 @@ use rustls as _; // Enable the ring provider for standalone WSS connections.
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Mutex, mpsc},
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc},
     time::{Instant, timeout, timeout_at},
 };
 use tokio_tungstenite::{
@@ -49,7 +101,7 @@ pub fn identity(private: &[u8; 32]) -> Result<Ed25519KeyPair> {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, private);
     let seed = ring::hmac::sign(&key, b"zaino relay signing key v1");
     Ed25519KeyPair::from_seed_unchecked(seed.as_ref())
-        .map_err(|_| anyhow::anyhow!("invalid signing key"))
+        .map_err(|_| Error::Protocol("invalid signing key"))
 }
 
 /// An authenticated route.
@@ -91,14 +143,14 @@ impl Connection {
         loop {
             let msg = timeout_at(self.last_read + IDLE, self.socket.next())
                 .await?
-                .context("route closed")??;
+                .ok_or(Error::Protocol("route closed"))??;
             self.last_read = Instant::now();
             match msg {
                 Message::Binary(data) => {
-                    return Event::from_frame(&data).context("invalid envelope");
+                    return Event::from_frame(&data).ok_or(Error::Protocol("invalid envelope"));
                 }
                 Message::Ping(_) | Message::Pong(_) => {}
-                _ => anyhow::bail!("route closed"),
+                _ => return Err(Error::Protocol("route closed")),
             }
         }
     }
@@ -108,10 +160,14 @@ async fn binary<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
 ) -> Result<Vec<u8>> {
     loop {
-        match socket.next().await.context("route closed")?? {
+        match socket
+            .next()
+            .await
+            .ok_or(Error::Protocol("route closed"))??
+        {
             Message::Binary(data) => return Ok(data.to_vec()),
             Message::Ping(_) | Message::Pong(_) => {}
-            _ => anyhow::bail!("expected binary message"),
+            _ => return Err(Error::Protocol("expected binary message")),
         }
     }
 }
@@ -157,41 +213,74 @@ async fn connect(
     })
 }
 
+struct Queued {
+    message: Message,
+    _slot: Option<OwnedSemaphorePermit>,
+}
+
+impl Queued {
+    fn control(event: &Event) -> Self {
+        Self {
+            message: Message::binary(event.frame()),
+            _slot: None,
+        }
+    }
+}
+
 struct Route {
-    tx: mpsc::Sender<Message>,
-    detach: Option<(ClientId, mpsc::OwnedPermit<Message>)>,
+    tx: mpsc::Sender<Queued>,
+    detach: Option<(ClientId, mpsc::OwnedPermit<Queued>)>,
     _lifetime: tokio::sync::oneshot::Sender<()>,
 }
 
 impl Drop for Route {
     fn drop(&mut self) {
         if let Some((id, permit)) = self.detach.take() {
-            permit.send(Message::binary(Event::Detached(id).frame()));
+            permit.send(Queued::control(&Event::Detached(id)));
         }
     }
 }
 
-type Routes = Arc<Mutex<HashMap<(DaemonId, ClientId), Route>>>;
+#[derive(Clone)]
+struct Routes {
+    peers: Arc<Mutex<HashMap<(DaemonId, ClientId), Route>>>,
+    records: Arc<Semaphore>,
+}
 
-/// Serve connections until the listener fails.
+/// Serve connections with bounded registration and forwarding.
 pub async fn serve(listener: TcpListener, token: Option<String>) -> Result<()> {
     let token = token.map(Arc::<str>::from);
-    let routes = Routes::default();
+    let routes = Routes {
+        peers: Arc::default(),
+        records: Arc::new(Semaphore::new(4096)),
+    };
+    let registrations = Arc::new(Semaphore::new(16));
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         #[expect(
             clippy::disallowed_methods,
-            reason = "An accept error terminates serve instead of retrying in a busy loop."
+            reason = "retry_accept delays retries after listener errors."
         )]
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = retry_accept(|| listener.accept()).await?;
         let routes = routes.clone();
         let token = token.clone();
         while tasks.try_join_next().is_some() {}
-        tasks.spawn(async move { handle(stream, routes, token).await });
+        if tasks.len() >= 96 {
+            continue;
+        }
+        let Ok(registration) = registrations.clone().try_acquire_owned() else {
+            continue;
+        };
+        tasks.spawn(async move { handle(stream, routes, token, registration).await });
     }
 }
 
-async fn handle(stream: TcpStream, routes: Routes, token: Option<Arc<str>>) -> Result<()> {
+async fn handle(
+    stream: TcpStream,
+    routes: Routes,
+    token: Option<Arc<str>>,
+    registration: OwnedSemaphorePermit,
+) -> Result<()> {
     let (mut socket, id, client) = timeout(DEADLINE, async {
         let config = WebSocketConfig::default()
             .max_frame_size(Some(65544))
@@ -214,32 +303,42 @@ async fn handle(stream: TcpStream, routes: Routes, token: Option<Arc<str>>) -> R
             let proof = binary(&mut socket).await?;
             ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, id.0)
                 .verify(&challenge, &proof)
-                .map_err(|_| anyhow::anyhow!("registration denied"))?;
+                .map_err(|_| Error::Protocol("registration denied"))?;
             0
         } else {
             getrandom::u64()? | 1
         };
-        Ok::<_, anyhow::Error>((socket, id, client))
+        Ok::<_, Error>((socket, id, client))
     })
     .await??;
     let (tx, rx) = mpsc::channel(if client == 0 { 512 } else { 256 });
     let (lifetime, removed) = tokio::sync::oneshot::channel();
     {
-        let mut map = routes.lock().await;
+        let mut map = routes.peers.lock().await;
 
         ensure!(!map.contains_key(&(id, client)));
         let detach = if client == 0 {
             None
         } else {
-            let daemon = &map.get(&(id, 0)).context("unknown daemon")?.tx;
+            ensure!(
+                map.keys()
+                    .filter(|(peer, address)| *peer == id && *address != 0)
+                    .count()
+                    < 64,
+                "daemon busy"
+            );
+            let daemon = &map
+                .get(&(id, 0))
+                .ok_or(Error::Protocol("unknown daemon"))?
+                .tx;
             // Keep space for detach even if incoming records fill the queue.
             let permit = daemon
                 .clone()
                 .try_reserve_owned()
-                .map_err(|_| anyhow::anyhow!("daemon busy"))?;
+                .map_err(|_| Error::Protocol("daemon busy"))?;
             daemon
-                .try_send(Message::binary(Event::Attached(client).frame()))
-                .map_err(|_| anyhow::anyhow!("daemon busy"))?;
+                .try_send(Queued::control(&Event::Attached(client)))
+                .map_err(|_| Error::Protocol("daemon busy"))?;
             Some((client, permit))
         };
         map.insert(
@@ -251,12 +350,13 @@ async fn handle(stream: TcpStream, routes: Routes, token: Option<Arc<str>>) -> R
             },
         );
     }
+    drop(registration);
     let result = tokio::select! {
         biased;
         _ = removed => return Ok(()),
         result = forward(&mut socket, &routes, id, client, rx) => result,
     };
-    let mut map = routes.lock().await;
+    let mut map = routes.peers.lock().await;
     map.remove(&(id, client));
     if client == 0 {
         map.retain(|(peer, _), _| *peer != id);
@@ -269,7 +369,7 @@ async fn forward(
     routes: &Routes,
     id: DaemonId,
     client: ClientId,
-    mut rx: mpsc::Receiver<Message>,
+    mut rx: mpsc::Receiver<Queued>,
 ) -> Result<()> {
     let mut window = Instant::now();
     let mut count = 0;
@@ -281,16 +381,17 @@ async fn forward(
         .await?;
     loop {
         tokio::select! {
-            () = tokio::time::sleep_until(last_read + IDLE) => anyhow::bail!("idle route"),
+            () = tokio::time::sleep_until(last_read + IDLE) => return Err(Error::Protocol("idle route")),
             _ = ping.tick() => timeout(DEADLINE, socket.send(Message::Ping(tokio_tungstenite::tungstenite::Bytes::new()))).await??,
-            out = rx.recv() => timeout(DEADLINE, socket.send(out.context("detached")?)).await??,
+            out = rx.recv() => timeout(DEADLINE, socket.send(out.ok_or(Error::Protocol("detached"))?.message)).await??,
             () = tokio::time::sleep_until(window + Duration::from_secs(1)), if client == 0 && count >= 512 => {
                 window = Instant::now();
                 count = 0;
             }
             incoming = socket.next(), if client != 0 || count < 512 => {
                 last_read = Instant::now();
-                let msg = incoming.context("closed")??;
+                let msg = incoming.ok_or(Error::Protocol("closed"))??;
+                if matches!(msg, Message::Ping(_) | Message::Pong(_)) { continue; }
                 if window.elapsed() >= Duration::from_secs(1) {
                     window = Instant::now();
                     count = 0;
@@ -304,22 +405,61 @@ async fn forward(
 }
 
 async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) -> Result<()> {
-    if matches!(msg, Message::Ping(_) | Message::Pong(_)) {
-        return Ok(());
-    }
     let Message::Binary(data) = &msg else {
-        anyhow::bail!("expected binary message")
+        return Err(Error::Protocol("expected binary message"));
     };
-    let (address, _) = decode(data).context("invalid envelope")?;
+    let (address, _) = decode(data).ok_or(Error::Protocol("invalid envelope"))?;
     ensure!(address != 0 && (client == 0 || client == address));
     let target = if client == 0 { address } else { 0 };
-    let mut map = routes.lock().await;
+    let mut map = routes.peers.lock().await;
     ensure!(map.contains_key(&(id, client)));
     if let Some(peer) = map.get(&(id, target))
-        && peer.tx.try_send(msg).is_err()
+        && routes
+            .records
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .is_none_or(|slot| {
+                peer.tx
+                    .try_send(Queued {
+                        message: msg,
+                        _slot: Some(slot),
+                    })
+                    .is_err()
+            })
     {
         ensure!(target != 0, "daemon queue full");
         map.remove(&(id, target));
     }
+    Ok(())
+}
+
+async fn retry_accept<T, F: Future<Output = std::io::Result<T>>>(
+    mut accept: impl FnMut() -> F,
+) -> std::io::Result<T> {
+    loop {
+        match accept().await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                tracing::warn!(%error,"Relay accept failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_retries_accept_after_delay() -> Result<()> {
+    let start = Instant::now();
+    let mut failed = false;
+    retry_accept(|| {
+        std::future::ready(if std::mem::replace(&mut failed, true) {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("busy"))
+        })
+    })
+    .await?;
+    assert!(start.elapsed() >= Duration::from_millis(100));
     Ok(())
 }

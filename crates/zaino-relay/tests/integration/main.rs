@@ -1,11 +1,10 @@
 use futures_util::{SinkExt, StreamExt};
 use ring::signature::KeyPair;
-use tokio::net::TcpListener;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use zaino_relay::{connect_client, connect_daemon, identity, serve};
 
 async fn server(token: Option<String>) -> anyhow::Result<String> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = zaino_relay::bind("127.0.0.1:0".parse()?)?;
     let url = format!("ws://{}", listener.local_addr()?);
     tokio::spawn(serve(listener, token));
     Ok(url)
@@ -177,6 +176,7 @@ fn compose_publishes_the_listener_on_loopback() -> anyhow::Result<()> {
     let compose: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(include_str!("../../../../compose.relay.yaml"))?;
     let relay = &compose["services"]["relay"];
+    assert!(include_str!("../../Dockerfile").contains("ENV MALLOC_ARENA_MAX=2"));
     assert_eq!(relay["pids_limit"], 128);
     assert_eq!(relay["cpus"], 2);
     assert_eq!(relay["ulimits"]["nofile"]["hard"], 512);
@@ -210,7 +210,7 @@ fn hold_time_during_io() -> tokio::task::JoinHandle<()> {
 #[tokio::test(start_paused = true)]
 async fn slow_reader_survives_burst_and_relay_restart_closes_routes() -> anyhow::Result<()> {
     let clock = hold_time_during_io();
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = zaino_relay::bind("127.0.0.1:0".parse()?)?;
     let url = format!("ws://{}", listener.local_addr()?);
     let server = tokio::spawn(serve(listener, None));
     let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
@@ -255,7 +255,7 @@ async fn relay_drops_unresponsive_control_route() -> anyhow::Result<()> {
 
 #[tokio::test(start_paused = true)]
 async fn silent_relay_expires_in_eight_seconds() -> anyhow::Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = zaino_relay::bind("127.0.0.1:0".parse()?)?;
     let url = format!("ws://{}", listener.local_addr()?);
     let start = tokio::time::Instant::now();
     assert!(
@@ -722,5 +722,22 @@ async fn idle_control_traffic_preserves_record_allowance() -> anyhow::Result<()>
     client.send(Message::binary(record)).await?;
     assert_eq!(daemon.recv().await?.1.len(), 65536);
     clock.abort();
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn accepted_socket_inherits_bounded_buffers() -> anyhow::Result<()> {
+    let listener = zaino_relay::bind("127.0.0.1:0".parse()?)?;
+    let _peer = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The test accepts exactly one local socket."
+    )]
+    let (stream, _) = listener.accept().await?;
+    let socket = tokio::net::TcpSocket::from_std_stream(stream.into_std()?);
+    for bytes in [socket.send_buffer_size()?, socket.recv_buffer_size()?] {
+        assert!((1..=256 * 1024).contains(&bytes), "{bytes}");
+    }
     Ok(())
 }

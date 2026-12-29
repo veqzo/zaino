@@ -369,6 +369,23 @@ fn reason(error: &Error) -> &'static str {
     }
 }
 
+/// Bind the standalone Relay with bounded TCP queues before accepting traffic.
+pub fn bind(address: std::net::SocketAddr) -> std::io::Result<TcpListener> {
+    use tokio::net::TcpSocket;
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    // Linux doubles both requests and inherits them during the TCP handshake.
+    socket.set_recv_buffer_size(128 * 1024)?;
+    socket.set_send_buffer_size(128 * 1024)?;
+    socket.bind(address)?;
+    socket.listen(32)
+}
+
 /// Serve connections with bounded registration and forwarding.
 pub async fn serve(listener: TcpListener, token: Option<String>) -> Result<()> {
     let url = format!("ws://{}", listener.local_addr()?);

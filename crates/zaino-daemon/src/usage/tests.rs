@@ -1247,7 +1247,7 @@ async fn failed_read_keeps_last_good_windows_and_marks_stale() -> anyhow::Result
 #[tokio::test]
 async fn usage_command_strips_other_harness_secret_env_vars() -> anyhow::Result<()> {
     let var = reader().token_var;
-    let mut command = Command::new(node_program());
+    let mut command = tokio::process::Command::new(node_program());
     command
         .arg("-e")
         .arg("process.stdout.write(process.argv[1] in process.env ? 'present' : 'absent')")

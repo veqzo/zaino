@@ -128,7 +128,7 @@ fn error_details_are_bounded_and_remove_control_characters() {
 }
 
 fn spawn_group_leader(script: &str) -> std::io::Result<Child> {
-    Command::new("sh")
+    std::process::Command::new("sh")
         .args(["-c", script])
         .process_group(0)
         .stdin(Stdio::null())

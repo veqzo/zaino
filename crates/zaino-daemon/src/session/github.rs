@@ -6,7 +6,7 @@ use reqwest::{
     header::{AUTHORIZATION, HeaderValue},
 };
 use serde::Deserialize;
-use tokio::{io::AsyncReadExt as _, process::Command};
+use tokio::io::AsyncReadExt as _;
 use zaino_protocol::{SpecCounts, TicketData, TicketError as Error, TicketState};
 
 use tokio_util::sync::CancellationToken;
@@ -307,7 +307,7 @@ impl Reader {
 
 impl ReaderConfig {
     async fn token(&self, host: &str, shutdown: &CancellationToken) -> Result<HeaderValue, Error> {
-        let mut command = Command::new("gh");
+        let mut command = crate::arena::async_child("gh");
         if let Some(bin) = &self.bin {
             command.env("PATH", bin);
         }

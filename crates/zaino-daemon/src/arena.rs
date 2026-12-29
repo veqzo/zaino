@@ -46,3 +46,13 @@ pub(crate) fn restore(command: &mut Command) {
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     let _ = command;
 }
+
+pub(crate) fn child(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command.env_remove("ZAINO_RELAY_TOKEN");
+    command
+}
+
+pub(crate) fn async_child(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    child(program).into()
+}

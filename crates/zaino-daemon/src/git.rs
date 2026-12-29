@@ -640,7 +640,7 @@ where
     };
 
     let spec = programs.get(ExternalProgram::Git);
-    let mut cmd = Command::new(spec.command());
+    let mut cmd = crate::arena::child(spec.command());
     cmd.args(spec.leading_args());
     #[cfg(windows)]
     {

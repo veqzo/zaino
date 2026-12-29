@@ -10,10 +10,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt as _},
-    process::Command,
-};
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 use zaino_protocol::{METHOD_RTK_INSTALL, METHOD_RTK_WIRE, RtkInstallParams, RtkStatus};
 
 const RTK_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -137,7 +134,7 @@ async fn run(
     cancel: &CancellationToken,
 ) -> Result<Option<String>, JsonRpcError> {
     let name = spec.command().to_string_lossy();
-    let mut command = Command::new(spec.command());
+    let mut command = crate::arena::async_child(spec.command());
     command
         .args(spec.leading_args())
         .stdin(Stdio::null())

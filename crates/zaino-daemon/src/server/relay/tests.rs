@@ -186,6 +186,7 @@ async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
         }
     };
     let alice = open(a.private.clone(), Some(first.one_time_secret)).await?;
+    let alice_id = list(paths.data_dir())?.pop().context("missing Alice")?.id;
     let mut bob = open(b.private.clone(), Some(invite().await?.one_time_secret)).await?;
     assert_eq!(server.connection_ids().len(), 2);
     drop(alice);
@@ -203,7 +204,26 @@ async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
     let mut alice = open(a.private.clone(), None).await?;
     let mut bob = open(b.private.clone(), None).await?;
     initialize(&mut alice).await?;
+    let data = paths.data_dir().to_owned();
+    assert_eq!(list(&data)?.len(), 2);
+    tokio::task::spawn_blocking(move || {
+        request(
+            &data,
+            zaino_protocol::relay::RelayAction::Revoke { client: alice_id },
+        )
+    })
+    .await??;
+    assert!(
+        timeout(Duration::from_secs(2), alice.receive())
+            .await?
+            .is_err()
+    );
+    assert_eq!(server.connection_ids().len(), 1);
     initialize(&mut bob).await?;
+    assert_eq!(list(paths.data_dir())?.len(), 1);
+    assert!(open(a.private.clone(), None).await.is_err());
+    let mut alice = open(a.private.clone(), Some(invite().await?.one_time_secret)).await?;
+    initialize(&mut alice).await?;
     server.shutdown().await;
     jobs.join_next().await.context("missing transport")??;
     assert!(alice.receive().await.is_err());

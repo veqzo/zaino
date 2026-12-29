@@ -599,7 +599,8 @@ async fn detach_flushes_queued_records_before_websocket_close() -> anyhow::Resul
         daemon.send(id, &[value]).await?;
     }
     daemon.send(0, &encode(id, &[0])).await?;
-    assert_eq!(daemon.recv_event().await?, Event::Detached(id));
+    // Detached follows socket disposal, so the Client must read before the Relay
+    // resets it at the drain deadline. Windows discards unread data on a reset.
     for value in (0..8).rev() {
         assert_eq!(
             client.next().await.transpose()?,
@@ -610,6 +611,8 @@ async fn detach_flushes_queued_records_before_websocket_close() -> anyhow::Resul
         client.next().await.transpose()?,
         Some(Message::Close(_))
     ));
+    client.flush().await?;
+    assert_eq!(daemon.recv_event().await?, Event::Detached(id));
     Ok(())
 }
 

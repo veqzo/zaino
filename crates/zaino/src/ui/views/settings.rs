@@ -101,6 +101,8 @@ pub(crate) struct SettingsFocus {
     workspace_path: FocusHandle,
     custom_template: FocusHandle,
     remote_template: FocusHandle,
+    relay_ssh_destination: FocusHandle,
+    relay_editor_url: FocusHandle,
 }
 
 impl SettingsFocus {
@@ -114,6 +116,8 @@ impl SettingsFocus {
             workspace_path: cx.focus_handle().tab_stop(true),
             custom_template: cx.focus_handle().tab_stop(true),
             remote_template: cx.focus_handle().tab_stop(true),
+            relay_ssh_destination: cx.focus_handle().tab_stop(true),
+            relay_editor_url: cx.focus_handle().tab_stop(true),
         }
     }
 
@@ -186,6 +190,7 @@ pub(crate) struct SettingsPage {
     add_daemon: Option<add_daemon::AddDaemonState>,
     remove_confirm: Option<add_daemon::RemoveDaemonConfirm>,
     ssh_probe: Option<add_daemon::SshProbeFn>,
+    relay_editor: Option<daemon::RelayEditorDraft>,
     shell_hosts_dialogs: bool,
     pill_clearance: f32,
 }
@@ -307,6 +312,7 @@ impl SettingsPage {
             add_daemon: None,
             remove_confirm: None,
             ssh_probe: None,
+            relay_editor: None,
             shell_hosts_dialogs: false,
             pill_clearance: 0.,
         }

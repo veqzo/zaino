@@ -3,7 +3,9 @@
 //! Tokens are split before placeholders are substituted so a path with spaces stays one
 //! argument. File opens pass a line; directory opens pass `None`.
 
+use crate::daemon_client::ssh::validate_ssh_destination;
 use crate::model::ClientSettings;
+use crate::model::settings::relay::{EditorSettings, validate_url_template};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -31,6 +33,15 @@ pub(crate) enum EditorError {
         #[source]
         source: std::io::Error,
     },
+}
+
+/// Result of one editor action; URL targets are opened by the UI with `open_url`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EditorLaunch {
+    /// A subprocess was started to open the file.
+    Opened,
+    /// The UI must open this URL with the platform opener.
+    Url(String),
 }
 
 /// Splits `template` into argv tokens, then substitutes placeholders inside each token.
@@ -150,10 +161,23 @@ fn substitute_once(
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum EditorMode {
+    #[default]
+    Command,
+    Url,
+    Disabled(&'static str),
+}
+
+const RELAY_EDITOR_NOT_CONFIGURED: &str =
+    "Set an SSH destination or a remote editor URL template for this Relay Daemon in Settings";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Editor {
     template: String,
     host: Option<String>,
     paths: Option<Arc<BTreeMap<String, String>>>,
+    remote: bool,
+    mode: EditorMode,
 }
 
 impl Editor {
@@ -162,15 +186,80 @@ impl Editor {
         host: Option<String>,
         paths: Option<Arc<BTreeMap<String, String>>>,
     ) -> Self {
-        let template = if host.is_some() {
-            settings.remote_template()
-        } else {
-            settings.local_template()
+        let Some(daemon) = host else {
+            return Self {
+                template: settings.local_template().to_owned(),
+                host: None,
+                paths,
+                remote: false,
+                mode: EditorMode::Command,
+            };
         };
+        if let Some(editor) = settings.relay_editor(&daemon) {
+            return Self::for_relay(settings, editor, paths);
+        }
         Self {
-            template: template.to_owned(),
-            host,
+            template: settings.remote_template().to_owned(),
+            host: Some(daemon),
             paths,
+            remote: true,
+            mode: EditorMode::Command,
+        }
+    }
+
+    fn for_relay(
+        settings: &ClientSettings,
+        editor: &EditorSettings,
+        paths: Option<Arc<BTreeMap<String, String>>>,
+    ) -> Self {
+        let ssh = editor
+            .ssh_destination
+            .as_deref()
+            .map(str::trim)
+            .filter(|destination| !destination.is_empty());
+        let url = editor
+            .editor_url_template
+            .as_deref()
+            .map(str::trim)
+            .filter(|template| !template.is_empty());
+        if let Some(destination) = ssh
+            && let Err(reason) = validate_ssh_destination(destination)
+        {
+            return Self::disabled(reason, paths);
+        }
+        if let Some(template) = url
+            && let Err(reason) = validate_url_template(template)
+        {
+            return Self::disabled(reason, paths);
+        }
+        if let Some(destination) = ssh {
+            return Self {
+                template: settings.remote_template().to_owned(),
+                host: Some(destination.to_owned()),
+                paths,
+                remote: true,
+                mode: EditorMode::Command,
+            };
+        }
+        if let Some(template) = url {
+            return Self {
+                template: template.to_owned(),
+                host: None,
+                paths,
+                remote: true,
+                mode: EditorMode::Url,
+            };
+        }
+        Self::disabled(RELAY_EDITOR_NOT_CONFIGURED, paths)
+    }
+
+    fn disabled(reason: &'static str, paths: Option<Arc<BTreeMap<String, String>>>) -> Self {
+        Self {
+            template: String::new(),
+            host: None,
+            paths,
+            remote: true,
+            mode: EditorMode::Disabled(reason),
         }
     }
 
@@ -181,7 +270,7 @@ impl Editor {
         {
             return Err("Invalid file path");
         }
-        if self.host.is_none() && self.paths.is_none() {
+        if !self.remote && self.paths.is_none() {
             let file = std::path::Path::new(relative);
             if !file
                 .components()
@@ -198,7 +287,13 @@ impl Editor {
     }
 
     pub(crate) fn path(&self, path: &str) -> Result<String, &'static str> {
-        if self.host.is_some() && self.template.trim().is_empty() {
+        if let EditorMode::Disabled(reason) = self.mode {
+            return Err(reason);
+        }
+        if self.remote
+            && matches!(self.mode, EditorMode::Command)
+            && self.template.trim().is_empty()
+        {
             return Err("Set a remote editor template in Settings");
         }
         if path.starts_with('-') || !is_absolute_path(path) {
@@ -301,18 +396,41 @@ pub(crate) fn launch(
 }
 
 impl Editor {
-    pub(crate) fn open(&self, resolved: &str, line: Option<u32>) -> Result<(), String> {
-        launch(&self.template, resolved, line, self.host.as_deref()).map_err(|err| err.to_string())
+    fn url_for(&self, resolved: &str, line: Option<u32>) -> Result<String, &'static str> {
+        if !matches!(self.mode, EditorMode::Url) {
+            return Err("Remote editor URL template is not configured");
+        }
+        let url = render_token(self.template.trim(), resolved, line, self.host.as_deref());
+        if url.contains(['{', '}']) {
+            return Err("Remote editor URL template has an unknown placeholder");
+        }
+        validate_url_template(&url)?;
+        Ok(url)
+    }
+
+    pub(crate) fn open(&self, resolved: &str, line: Option<u32>) -> Result<EditorLaunch, String> {
+        match self.mode {
+            EditorMode::Disabled(reason) => Err(reason.to_owned()),
+            EditorMode::Url => self
+                .url_for(resolved, line)
+                .map(EditorLaunch::Url)
+                .map_err(str::to_owned),
+            EditorMode::Command => launch(&self.template, resolved, line, self.host.as_deref())
+                .map(|()| EditorLaunch::Opened)
+                .map_err(|err| err.to_string()),
+        }
     }
 
     pub(crate) async fn open_store_file(
         &self,
         store: PathBuf,
         relative: String,
-    ) -> Result<(), String> {
+    ) -> Result<EditorLaunch, String> {
         // Only a native local Store can be checked against the Client filesystem.
-        if self.host.is_none() && self.paths.is_none() {
-            return launch_store_file(&self.template, store, relative).await;
+        if !self.remote && self.paths.is_none() {
+            return launch_store_file(&self.template, store, relative)
+                .await
+                .map(|()| EditorLaunch::Opened);
         }
         let relative = StoreRelativePath::parse(&relative).ok_or("Invalid Store file path")?;
         let path = self.file(&store.to_string_lossy(), relative.as_str())?;
@@ -367,10 +485,167 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        Arc, BTreeMap, ClientSettings, Editor, EditorError, build_argv, launch, launch_store_file,
-        store_file_path,
+        Arc, BTreeMap, ClientSettings, Editor, EditorError, EditorLaunch, build_argv, launch,
+        launch_store_file, store_file_path,
     };
+    use crate::model::settings::relay::{self, EditorSettings};
+    use crate::model::settings::{RemoteDaemon, RemoteTransport};
     use crate::test_support::WATCHDOG;
+
+    fn relay_target() -> relay::Target {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let fields = [
+            "ws://localhost".to_owned(),
+            URL_SAFE_NO_PAD.encode([1_u8; 32]),
+            URL_SAFE_NO_PAD.encode([2_u8; 32]),
+            URL_SAFE_NO_PAD.encode([3_u8; 32]),
+            String::new(),
+        ];
+        relay::parse(&fields).expect("relay target").0
+    }
+
+    fn relay_settings(editor: EditorSettings) -> (ClientSettings, String) {
+        let target = relay_target();
+        let id = target.id.clone();
+        let settings = ClientSettings {
+            daemons: vec![RemoteDaemon {
+                transport: RemoteTransport::Relay { target, editor },
+                label: "Relay".into(),
+            }],
+            ..Default::default()
+        };
+        (settings, id)
+    }
+
+    #[test]
+    fn relay_editor_uses_ssh_destination() {
+        let (settings, daemon) = relay_settings(EditorSettings {
+            ssh_destination: Some("me@relay-host".into()),
+            editor_url_template: None,
+        });
+        let settings = ClientSettings {
+            editor_preset: crate::model::EditorPreset::Zed,
+            ..settings
+        };
+        let remote = Editor::new(&settings, Some(daemon), None);
+        assert_eq!(remote.path("/repo/a b").as_deref(), Ok("/repo/a b"));
+        assert_eq!(
+            build_argv(
+                &remote.template,
+                "/repo/a b",
+                Some(42),
+                remote.host.as_deref()
+            ),
+            ["zed", "ssh://me@relay-host/repo/a%20b"]
+        );
+    }
+
+    #[test]
+    fn relay_editor_uses_url_template() {
+        let (settings, daemon) = relay_settings(EditorSettings {
+            ssh_destination: None,
+            editor_url_template: Some("https://vscode.dev/tunnel/dev{path}?line={line}".into()),
+        });
+        let remote = Editor::new(&settings, Some(daemon), None);
+        assert_eq!(remote.path("/repo/a b").as_deref(), Ok("/repo/a b"));
+        assert_eq!(
+            remote.open("/repo/a#b/%2e%2e/file.rs", Some(7)),
+            Ok(EditorLaunch::Url(
+                "https://vscode.dev/tunnel/dev/repo/a%23b/%252e%252e/file.rs?line=7".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn relay_editor_disabled_without_target() {
+        let (settings, daemon) = relay_settings(EditorSettings::default());
+        let editor = Editor::new(&settings, Some(daemon), None);
+        let reason = editor.path("/repo/a").expect_err("no target");
+        assert!(reason.contains("SSH destination"), "{reason}");
+        assert!(reason.contains("URL template"), "{reason}");
+        assert_eq!(editor.file("/repo", "a").err(), Some(reason));
+
+        let (settings, daemon) = relay_settings(EditorSettings {
+            ssh_destination: Some("-oProxyCommand=id".into()),
+            editor_url_template: None,
+        });
+        let editor = Editor::new(&settings, Some(daemon), None);
+        assert!(
+            editor
+                .path("/repo/a")
+                .expect_err("bad destination")
+                .contains("Invalid SSH destination")
+        );
+
+        let (settings, daemon) = relay_settings(EditorSettings {
+            ssh_destination: None,
+            editor_url_template: Some("file:///etc/passwd".into()),
+        });
+        let editor = Editor::new(&settings, Some(daemon), None);
+        assert!(
+            editor
+                .path("/repo/a")
+                .expect_err("bad scheme")
+                .contains("http://")
+        );
+    }
+
+    #[test]
+    fn local_and_ssh_editor_unchanged() {
+        use crate::model::EditorPreset;
+
+        let settings = ClientSettings {
+            editor_preset: EditorPreset::Zed,
+            daemons: vec![RemoteDaemon {
+                transport: RemoteTransport::SshBridge {
+                    destination: "me@old-host".into(),
+                },
+                label: "Old".into(),
+            }],
+            ..Default::default()
+        };
+        let local = Editor::new(&settings, None, None);
+        assert_eq!(
+            build_argv(&local.template, "/tmp/a b", Some(3), local.host.as_deref()),
+            ["zed", "/tmp/a b:3"]
+        );
+        assert_eq!(local.path("/tmp/a b").as_deref(), Ok("/tmp/a b"));
+        assert_eq!(
+            local.file("/tmp/store", "rules/a.md").as_deref(),
+            Ok("/tmp/store/rules/a.md")
+        );
+
+        let ssh = Editor::new(&settings, Some("me@old-host".into()), None);
+        assert_eq!(
+            build_argv(&ssh.template, "/srv/a b", Some(3), ssh.host.as_deref()),
+            ["zed", "ssh://me@old-host/srv/a%20b"]
+        );
+        assert_eq!(
+            ssh.file("/srv/store", "rules/a.md").as_deref(),
+            Ok("/srv/store/rules/a.md")
+        );
+
+        let custom = ClientSettings {
+            editor_preset: EditorPreset::Custom,
+            custom_local_template: "edit {path}:{line}".into(),
+            custom_remote_template: "edit-remote {host} {path} {line}".into(),
+            ..ClientSettings::default()
+        };
+        assert_eq!(
+            build_argv(
+                &Editor::new(&custom, None, None).template,
+                "/tmp/a b",
+                Some(3),
+                None
+            ),
+            ["edit", "/tmp/a b:3"]
+        );
+        let ssh = Editor::new(&custom, Some("me@old-host".into()), None);
+        assert_eq!(
+            build_argv(&ssh.template, "/srv/a b", Some(3), ssh.host.as_deref()),
+            ["edit-remote", "me@old-host", "/srv/a b", "3"]
+        );
+    }
 
     #[test]
     fn zed_remote_url_percent_encodes_path_segments_and_keeps_ascii_safe_unchanged() {

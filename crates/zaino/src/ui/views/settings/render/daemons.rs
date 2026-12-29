@@ -1,3 +1,4 @@
+use super::super::daemon::RelayEditorField;
 use super::*;
 
 fn format_last_seen(last_seen: Option<std::time::Instant>, now: std::time::Instant) -> String {
@@ -196,11 +197,15 @@ impl SettingsPage {
                 ),
             );
         }
-        body.child(self.render_daemon_card(index, window, cx))
+        let mut body = body
+            .child(self.render_daemon_card(index, window, cx))
             .child(self.render_machine_card(window, cx))
             .child(self.relay_card(window, cx))
-            .child(self.render_sync_card(window, cx))
-            .child(self.render_directories_card(window, cx))
+            .child(self.render_sync_card(window, cx));
+        if let Some(editor) = self.render_relay_editor_card(window, cx) {
+            body = body.child(editor);
+        }
+        body.child(self.render_directories_card(window, cx))
             .child(self.render_rtk_card(window, cx))
     }
 
@@ -424,6 +429,53 @@ impl SettingsPage {
             )
     }
 
+    pub(super) fn render_relay_editor_card(
+        &self,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let display = self.relay_editor_display()?;
+        let ssh_page = cx.entity();
+        let url_page = cx.entity();
+        let mut card = card("Open in editor")
+            .child(relay_editor_input(
+                "settings-relay-ssh-destination",
+                "SSH destination",
+                &display.ssh_destination,
+                "me@build-server",
+                &self.focus.relay_ssh_destination,
+                move |text, _, cx| {
+                    let text = text.to_owned();
+                    ssh_page.update(cx, |page, cx| {
+                        page.set_relay_editor_field(RelayEditorField::SshDestination, text, cx);
+                    });
+                },
+            ))
+            .child(relay_editor_input(
+                "settings-relay-editor-url",
+                "Remote editor URL template",
+                &display.editor_url_template,
+                "https://vscode.dev/tunnel/name{path}",
+                &self.focus.relay_editor_url,
+                move |text, _, cx| {
+                    let text = text.to_owned();
+                    url_page.update(cx, |page, cx| {
+                        page.set_relay_editor_field(RelayEditorField::UrlTemplate, text, cx);
+                    });
+                },
+            ));
+        if let Some(error) = display.error {
+            card = card.child(
+                div()
+                    .debug_selector(|| "settings-relay-editor-error".into())
+                    .text_size(unit(12.))
+                    .text_color(colors::DANGER.to_hsla())
+                    .child(error),
+            );
+        }
+        Some(card)
+    }
+
     pub(super) fn render_directories_card(
         &self,
         window: &mut Window,
@@ -488,6 +540,46 @@ impl SettingsPage {
                 ),
         )
     }
+}
+
+fn relay_editor_input(
+    id: &'static str,
+    label: &'static str,
+    value: &str,
+    placeholder: &'static str,
+    focus: &gpui::FocusHandle,
+    change: impl Fn(&str, &mut Window, &mut gpui::App) + 'static,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(unit(4.))
+        .child(
+            div()
+                .text_size(unit(11.))
+                .text_color(colors::TEXT_MUTED.to_hsla())
+                .child(label),
+        )
+        .child(crate::ui::text_input::text_field(
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .track_focus(focus)
+                .flex_1()
+                .px(unit(10.))
+                .py(unit(6.))
+                .rounded(unit(8.))
+                .border_1()
+                .border_color(colors::BORDER.to_hsla())
+                .bg(colors::BG_INPUT.to_hsla())
+                .text_size(unit(12.))
+                .min_w(unit(0.))
+                .cursor_text(),
+            value,
+            placeholder,
+            focus,
+            change,
+        ))
 }
 
 #[cfg(test)]

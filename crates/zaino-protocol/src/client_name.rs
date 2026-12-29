@@ -10,7 +10,7 @@ impl ClientName {
     pub fn new(name: &str) -> Self {
         Self(name.chars().filter(|c| !c.is_control() && !matches!(c,
             '\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'
-        )).collect())
+        )).take(64).collect())
     }
 
     /// Text safe to display.

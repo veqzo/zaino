@@ -111,6 +111,7 @@ async fn queue_refuses_only_overflow() -> anyhow::Result<()> {
 }
 #[test]
 fn control_and_direction_marks_are_removed() {
+    assert_eq!(ClientName::new(&"é".repeat(65)).as_str(), "é".repeat(64));
     assert_eq!(
         ClientName::new("one\n\u{202e}two\u{2069}").as_str(),
         "onetwo"

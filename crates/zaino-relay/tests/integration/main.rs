@@ -349,7 +349,9 @@ async fn relay_excludes_control_frames_from_record_limit() -> anyhow::Result<()>
     let mut record = client.next().await.unwrap()?.into_data().to_vec();
     record.push(42);
     for _ in 0..128 {
-        client.send(Message::Pong(Default::default())).await?;
+        client
+            .send(Message::Pong(tokio_tungstenite::tungstenite::Bytes::new()))
+            .await?;
     }
     client.send(Message::binary(record)).await?;
     assert_eq!(

@@ -376,7 +376,7 @@ impl SettingsPage {
             cx.spawn(async move |this, cx| {
                 if !matches!(cleanup.await, Ok(Ok(()))) {
                     drop(this.update(cx, |_, cx| {
-                        Self::emit_toast("Cannot remove Relay token.", true, cx)
+                        Self::emit_toast("Cannot remove Relay token.", true, cx);
                     }));
                 }
             })

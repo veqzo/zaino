@@ -443,13 +443,25 @@ fn relay_remove_deletes_only_target_token(app: &mut TestAppContext) {
         label: "Test".into(),
     });
     settings.save_to_path(&path).unwrap();
-    let relay = dir.path().join("relay");
-    std::fs::create_dir(&relay).unwrap();
-    let token = relay.join(URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{id}:ws://localhost"))));
-    let key = relay.join("client.key");
-    std::fs::write(&token, b"synthetic").unwrap();
-    std::fs::write(&key, b"shared").unwrap();
     let rt = rt();
+    let dir_path = dir.path().to_path_buf();
+    let token_id = id.clone();
+    let (token, key) = rt
+        .block_on(async move {
+            tokio::task::spawn_blocking(move || {
+                let relay = dir_path.join("relay");
+                std::fs::create_dir(&relay).unwrap();
+                let token = relay.join(
+                    URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{token_id}:ws://localhost"))),
+                );
+                let key = relay.join("client.key");
+                std::fs::write(&token, b"synthetic").unwrap();
+                std::fs::write(&key, b"shared").unwrap();
+                (token, key)
+            })
+            .await
+        })
+        .unwrap();
     let (page, mut view) =
         app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), Some(path.clone()), cx));
     view.run_until_parked_with_frame();
@@ -457,10 +469,15 @@ fn relay_remove_deletes_only_target_token(app: &mut TestAppContext) {
         page.read_with(v, |p, _| p.client_settings_loaded())
     });
     page.update(&mut view, |page, cx| {
-        assert!(page.remove_remote_daemon(&id, cx))
+        assert!(page.remove_remote_daemon(&id, cx));
     });
     wait_until(&rt, &mut view, "removed", |_| {
-        ClientSettings::load_from_path(&path).is_ok_and(|s| s.daemons.is_empty()) && !token.exists()
+        let loaded = ClientSettings::load_from_path(&path).is_ok_and(|s| s.daemons.is_empty());
+        let check = token.clone();
+        loaded
+            && rt
+                .block_on(async move { tokio::task::spawn_blocking(move || !check.exists()).await })
+                .unwrap()
     });
     assert_eq!(std::fs::read(key).unwrap(), b"shared");
 }

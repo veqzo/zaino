@@ -119,11 +119,11 @@ impl Transport {
         let key = identity(&self.registration)?;
         let mut window = Duration::from_secs(1);
         loop {
-            let connected = tokio::select! {
+            let attempt = tokio::select! {
                 () = state.shutdown.cancelled() => return Ok(()),
                 result = Box::pin(connect_daemon(&self.url,self.token.as_deref(),&key)) => result,
             };
-            if let Ok(socket) = connected {
+            if let Ok(socket) = attempt {
                 window = Duration::from_secs(1);
                 connected.send_replace(Some(socket.id()));
                 self.session(socket, state.clone()).await;

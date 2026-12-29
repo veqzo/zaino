@@ -234,6 +234,17 @@ async fn failed_acknowledgement(
         &Clock,
     )?;
     assert_closed(&mut paired).await?;
+    // Revocation cancels the socket before persisting the updated allow-list.
+    let clients = dir.join("data/paired_clients.json");
+    let request = dir.join("data/relay-pair.request");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while request.exists()
+            || std::fs::read_to_string(&clients).is_ok_and(|text| text.trim() != "[]")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
 
     Ok(())
 }
@@ -315,6 +326,10 @@ async fn relay_offline_revoke() -> Result<()> {
             .stdin(Stdio::piped())
             .spawn()?,
     );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Integration test accepts one connection and leaves it silent"
+    )]
     let _silent = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
     let result = command().args(["relay", "revoke", "unknown"]).output()?;
     assert!(

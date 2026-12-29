@@ -161,13 +161,28 @@ async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
     let relay = serve().await?;
 
     let invite = || async {
-        let data = paths.data_dir().to_owned();
-        let uri = tokio::task::spawn_blocking(move || {
-            request(&data, zaino_protocol::relay::RelayAction::Pair)
-        })
-        .await??
-        .context("missing invitation")?;
-        zaino_relay::Pairing::parse(&uri)
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let data = paths.data_dir().to_owned();
+            let reply = tokio::task::spawn_blocking(move || {
+                request(&data, zaino_protocol::relay::RelayAction::Pair)
+            })
+            .await?;
+            match reply {
+                Ok(uri) => {
+                    return anyhow::Ok(zaino_relay::Pairing::parse(
+                        &uri.context("missing invitation")?,
+                    )?);
+                }
+                Err(error)
+                    if error.to_string().contains("Relay disconnected")
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     };
     let a = noise::generate_keypair()?;
     let b = noise::generate_keypair()?;

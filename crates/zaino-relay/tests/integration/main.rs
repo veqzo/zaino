@@ -257,3 +257,47 @@ async fn silent_relay_expires_in_eight_seconds() -> anyhow::Result<()> {
     assert!(start.elapsed() <= std::time::Duration::from_millis(8001));
     Ok(())
 }
+
+#[tokio::test]
+async fn remote_plaintext_token_is_refused_before_connecting() -> anyhow::Result<()> {
+    let token = "synthetic-private-value";
+    let key = identity(&[1; 32])?;
+    let id = zaino_relay::DaemonId::from_public_key([2; 32]);
+    for url in [
+        "ws://0.0.0.0:0",
+        "ws://127.0.0.1.example.com:8080/path",
+        "ws://localhost@remote.invalid:80",
+        "ws://[2001:db8::1]:8080",
+    ] {
+        let errors = [
+            connect_daemon(url, Some(token), &key).await.err(),
+            connect_client(url, Some(token), id).await.err(),
+            zaino_relay::open(url, Some(token), id, &[3; 32], &[4; 32], None)
+                .await
+                .err(),
+        ];
+        for error in errors {
+            let message = error.expect("unsafe connection accepted").to_string();
+            assert!(!message.contains(token));
+            assert!(message.contains("wss://") && message.contains("token"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn token_policy_preserves_loopback_tls_and_token_free_endpoints() -> anyhow::Result<()> {
+    for url in [
+        "ws://localhost",
+        "ws://LOCALHOST:9000/path",
+        "ws://127.42.0.9:8080",
+        "ws://[::1]:8080",
+        "wss://remote.invalid",
+    ] {
+        zaino_relay::validate_endpoint(url, Some("synthetic"))?;
+    }
+    for token in [None, Some("")] {
+        zaino_relay::validate_endpoint("ws://remote.invalid", token)?;
+    }
+    Ok(())
+}

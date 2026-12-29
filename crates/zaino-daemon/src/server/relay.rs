@@ -40,10 +40,13 @@ async fn start(dir: &Path, address: Option<std::ffi::OsString>) -> Result<Option
         return Ok(None);
     };
     let url = url.into_string().ok().context("invalid Relay URL")?;
-    zaino_relay::validate_url(&url)?;
     let token = std::env::var_os("ZAINO_RELAY_TOKEN")
         .map(|v| v.into_string().ok().context("invalid Relay token"))
         .transpose()?;
+    if let Err(reason) = zaino_relay::validate_endpoint(&url, token.as_deref()) {
+        tracing::error!("Relay startup failed: {reason}");
+        return Ok(None);
+    }
     let dir = dir.to_owned();
     let keys = tokio::task::spawn_blocking(move || Keys::load(&dir)).await??;
     Ok(Some(Transport {

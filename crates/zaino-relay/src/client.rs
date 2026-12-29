@@ -2,6 +2,7 @@ use super::{Connection, DEADLINE, DaemonId, Result, connect_client, ensure, time
 use anyhow::Context;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
+use tokio_tungstenite::tungstenite::http::Uri;
 use zaino_protocol::{Frame, noise};
 
 const PREFIX: &str = "zaino://pair/";
@@ -55,6 +56,30 @@ pub fn validate_url(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate the endpoint before sending a Relay access token outside Noise.
+pub fn validate_endpoint(url: &str, token: Option<&str>) -> Result<()> {
+    if url.starts_with("ws://") && token.is_some_and(|value| !value.is_empty()) {
+        let uri = url.parse::<Uri>().ok();
+        ensure!(
+            uri.as_ref().and_then(Uri::host).is_some_and(is_loopback),
+            "A Relay token requires wss:// outside loopback."
+        );
+    }
+    validate_url(url)
+}
+
+fn is_loopback(host: &str) -> bool {
+    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return ip
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Encrypted Client connection. Discard it after any send or receive error.
 pub struct Client {
     connection: Connection,
@@ -72,7 +97,7 @@ pub async fn open(
     private: &[u8],
     secret: Option<&[u8; 32]>,
 ) -> Result<Client> {
-    validate_url(url)?;
+    validate_endpoint(url, token)?;
     timeout(DEADLINE, async {
         let mut connection = connect_client(url, token, id).await.map_err(|_| {
             anyhow::anyhow!("Cannot reach the Daemon. Check the Relay address and token.")

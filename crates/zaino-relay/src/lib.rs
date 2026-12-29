@@ -1,7 +1,7 @@
 //! Relay server and connection API for opaque Noise records.
 mod client;
 use anyhow::{Context, Result, ensure};
-pub use client::{Client, Pairing, open, validate_url};
+pub use client::{Client, Pairing, open, validate_endpoint, validate_url};
 use futures_util::{SinkExt, StreamExt};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use rustls as _; // Enable the ring provider for standalone WSS connections.
@@ -135,6 +135,7 @@ async fn connect(
     id: DaemonId,
     key: Option<&Ed25519KeyPair>,
 ) -> Result<Connection> {
+    validate_endpoint(url, token)?;
     let (mut socket, _) = connect_async(url).await?;
     let mut hello = vec![u8::from(key.is_some())];
     hello.extend(id.0);

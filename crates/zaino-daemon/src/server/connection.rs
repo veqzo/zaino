@@ -166,15 +166,21 @@ pub(super) async fn serve(
     let mut held = VecDeque::new();
 
     loop {
+        let step = async {
+            tokio::select! {
+                incoming = channel.next_frame() => handle_incoming(incoming, &mut channel, &mut requests).await,
+                Some(finished) = requests.tasks.join_next_with_id(), if !requests.tasks.is_empty() => {
+                    finish_request(finished, &state, &mut requests, &mut channel, &mut held).await
+                }
+                notif_res = notif_rx.recv() => {
+                    forward_notification(notif_res, &requests, &mut channel, &mut held).await
+                }
+            }
+        };
         let connected = tokio::select! {
+            biased;
             () = shutdown.cancelled() => break,
-            incoming = channel.next_frame() => handle_incoming(incoming, &mut channel, &mut requests).await,
-            Some(finished) = requests.tasks.join_next_with_id(), if !requests.tasks.is_empty() => {
-                finish_request(finished, &state, &mut requests, &mut channel, &mut held).await
-            }
-            notif_res = notif_rx.recv() => {
-                forward_notification(notif_res, &requests, &mut channel, &mut held).await
-            }
+            connected = step => connected,
         };
         if !connected {
             break;

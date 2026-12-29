@@ -112,7 +112,14 @@ pub struct Connection {
     last_read: Instant,
 }
 
+const ABORT_ROUTE: &[u8] = &[2];
+
 impl Connection {
+    /// Discard both queues and disconnect a revoked Client without a graceful drain.
+    pub async fn abort_client(&mut self, client: ClientId) -> Result<()> {
+        self.send(0, &encode(client, ABORT_ROUTE)).await
+    }
+
     /// Address for pairing.
     #[must_use]
     pub fn id(&self) -> DaemonId {
@@ -619,7 +626,7 @@ async fn forward(
     socket
         .send(Message::binary(client.to_be_bytes().to_vec()))
         .await?;
-    loop {
+    while !rx.is_closed() {
         tokio::select! {
             () = tokio::time::sleep_until(last_read + IDLE) => return Err(Error::Protocol("idle route")),
             _ = ping.tick() => timeout(DEADLINE, socket.send(Message::Ping(tokio_tungstenite::tungstenite::Bytes::new()))).await??,
@@ -650,6 +657,9 @@ async fn forward(
             }
         }
     }
+    // A single poll can forward many ready records. Once the route disappears,
+    // only handle's removal branch may drain the remaining queue.
+    std::future::pending().await
 }
 
 // Report overload through the removed Client task so the Daemon stays connected.
@@ -665,8 +675,14 @@ async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) ->
     let Message::Binary(data) = &msg else {
         return Err(Error::Protocol("expected binary message"));
     };
-    let (address, _) = decode(data).ok_or(Error::Protocol("invalid envelope"))?;
+    let (address, body) = decode(data).ok_or(Error::Protocol("invalid envelope"))?;
     if client == 0 && address == 0 {
+        if let Some((target, ABORT_ROUTE)) = decode(body) {
+            ensure!(target != 0);
+            // Dropping the finish sender interrupts forward without flushing its socket.
+            routes.peers.lock().await.remove(&(id, target));
+            return Ok(());
+        }
         let Some(Event::Detached(target)) = Event::from_frame(data) else {
             return Err(Error::Protocol("invalid control"));
         };

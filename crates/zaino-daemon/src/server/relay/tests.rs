@@ -333,7 +333,9 @@ async fn pairing_commit_survives_deadline_and_eviction() -> Result<()> {
     let peer = Peer { id: 1, rx, out };
     let task = tokio::spawn(peer.run(private, keys.clone(), server.relay_state.clone(), eviction));
     input.send(hello).await?;
-    let (_, reply) = output.recv().await.context("missing Noise reply")?;
+    let Some(Write::Control(1, reply)) = next_write(&mut output).await else {
+        anyhow::bail!("missing Noise reply")
+    };
     let (mut channel, finish) = client.finish(&reply, Some(&secret))?;
     let (ready, locked) = tokio::sync::oneshot::channel();
     let (release, wait) = std::sync::mpsc::channel();
@@ -350,11 +352,33 @@ async fn pairing_commit_survives_deadline_and_eviction() -> Result<()> {
     let protected = evict.send(()).is_err();
     release.send(())?;
     blocker.await?;
-    let (_, confirmation) = output.recv().await.context("missing decision")?;
+    let Some(Write::Record(1, confirmation, _)) = next_write(&mut output).await else {
+        anyhow::bail!("missing decision")
+    };
     channel.verify_confirmation(&confirmation)?;
     assert!(protected);
     drop(input);
     task.await?;
     server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn revocation_discards_queued_and_blocked_records() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut keys = Keys::load(dir.path())?;
+    let secret = keys.issue()?;
+    assert!(keys.authorize(&[3; 32], Some(&secret))?);
+    let stop = keys.connection([3; 32], &CancellationToken::new());
+    let (out, mut writes) = mpsc::channel(1);
+    let (_, rx) = mpsc::channel(1);
+    let peer = Peer { id: 1, rx, out };
+    assert!(peer.send_record(vec![1], &stop).await);
+    let mut blocked = Box::pin(peer.send_record(vec![2], &stop));
+    assert!(futures_util::poll!(&mut blocked).is_pending());
+    keys.revoke(&list(dir.path())?[0].id)?;
+    assert!(!blocked.await);
+    drop(peer);
+    assert!(next_write(&mut writes).await.is_none());
     Ok(())
 }

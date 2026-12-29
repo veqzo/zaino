@@ -408,6 +408,18 @@ async fn relay_bounds_control_frames() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn revocation_closes_only_the_target_route() -> anyhow::Result<()> {
+    use zaino_protocol::relay::Event;
+    let (mut daemon, mut client) = pair().await?;
+    let id = client.client_id();
+    assert_eq!(daemon.recv_event().await?, Event::Attached(id));
+    daemon.abort_client(id).await?;
+    assert_eq!(daemon.recv_event().await?, Event::Detached(id));
+    assert!(client.recv().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn relay_honors_daemon_detach() -> anyhow::Result<()> {
     use zaino_protocol::relay::Event;
     let (mut daemon, mut client) = pair().await?;

@@ -38,7 +38,26 @@ mod tests;
 // A 1 MiB frame takes 17 Noise records. The Client can pipeline it behind
 // the XK finish while the Daemon is still persisting the new key.
 const LIMIT: usize = 128;
-type Outbound = mpsc::Sender<(ClientId, Vec<u8>)>;
+type Outbound = mpsc::Sender<Write>;
+
+enum Write {
+    Control(ClientId, Vec<u8>),
+    Record(ClientId, Vec<u8>, CancellationToken),
+    Abort(ClientId),
+}
+
+async fn next_write(writes: &mut mpsc::Receiver<Write>) -> Option<Write> {
+    while let Some(write) = writes.recv().await {
+        if let Write::Record(_, _, stop) = &write
+            && stop.is_cancelled()
+        {
+            continue;
+        }
+        return Some(write);
+    }
+    None
+}
+
 type Shared = Arc<Mutex<Keys>>;
 
 struct Transport {
@@ -182,14 +201,20 @@ impl Transport {
     ) -> Result<()> {
         let mut routes = HashMap::new();
         let mut pending = Pending::default();
-        let (out, mut writes) = mpsc::channel::<(ClientId, Vec<u8>)>(64);
+        let (out, mut writes) = mpsc::channel(64);
         loop {
             tokio::select! {
                 () = state.shutdown.cancelled() => return Ok(()),
                 Some(result) = jobs.join_next() => { routes.remove(&result?); },
-                Some((id, data)) = writes.recv() => {
-                    timeout(super::WRITE_TIMEOUT, socket.send(id, &data)).await??;
-                }
+                Some(write) = next_write(&mut writes) => match write {
+                    Write::Control(id, data) | Write::Record(id, data, _) => {
+                        timeout(super::WRITE_TIMEOUT, socket.send(id, &data)).await??;
+                    }
+                    Write::Abort(id) => {
+                        routes.remove(&id);
+                        timeout(super::WRITE_TIMEOUT, socket.abort_client(id)).await??;
+                    }
+                },
                 event = socket.recv_event() => match event? {
                     Event::Attached(id) => {
                         let Some(evicted) = pending.admit(&mut routes,id) else {
@@ -203,7 +228,7 @@ impl Transport {
                         let close = out.clone();
                         jobs.spawn(async move {
                             task.await;
-                            drop(close.send((0, zaino_protocol::relay::encode(id, &[0]))).await);
+                            drop(close.send(Write::Control(0, zaino_protocol::relay::encode(id, &[0]))).await);
                             id
                         });
                     }
@@ -255,19 +280,23 @@ impl Peer {
         };
         let Ok((mut channel, key, shutdown)) = decision else {
             // A refusal is advisory. Only an authenticated confirmation enables RPC.
-            drop(self.out.send((self.id, vec![0])).await);
+            drop(self.out.send(Write::Control(self.id, vec![0])).await);
             return;
         };
         let Ok(confirmation) = channel.confirmation() else {
             return;
         };
-        if self.out.send((self.id, confirmation)).await.is_err() {
+        if !self.send_record(confirmation, &shutdown).await {
+            if shutdown.is_cancelled() {
+                drop(self.out.send(Write::Abort(self.id)).await);
+            }
             return;
         }
         state.relay_peer = Some(PairedPeer(keys, key));
 
         Box::pin(connection::serve(
             Encrypted {
+                shutdown: shutdown.clone(),
                 peer: self,
                 channel,
             },
@@ -276,15 +305,25 @@ impl Peer {
         ))
         .await;
     }
+    async fn send_record(&self, record: Vec<u8>, stop: &CancellationToken) -> bool {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => false,
+            result = timeout(super::WRITE_TIMEOUT, self.out.send(Write::Record(self.id, record, stop.clone()))) => matches!(result, Ok(Ok(()))),
+        }
+    }
+
     async fn read_finish(&mut self, private: [u8; 32]) -> Result<(noise::Daemon, Vec<u8>)> {
         let mut daemon = noise::Daemon::new(&private)?;
         let hello = self.rx.recv().await.context("detached")?;
         let reply = daemon.hello(&hello)?;
-        self.out.send((self.id, reply)).await?;
+        self.out.send(Write::Control(self.id, reply)).await?;
         loop {
             let finish = self.rx.recv().await.context("detached")?;
             if finish == hello {
-                self.out.send((self.id, daemon.hello(&hello)?)).await?;
+                self.out
+                    .send(Write::Control(self.id, daemon.hello(&hello)?))
+                    .await?;
                 continue;
             }
             return Ok((daemon, finish));
@@ -325,6 +364,7 @@ impl Peer {
 }
 
 struct Encrypted {
+    shutdown: CancellationToken,
     peer: Peer,
     channel: noise::Channel,
 }
@@ -334,14 +374,7 @@ impl FrameWriter for Encrypted {
             return false;
         };
         for record in records {
-            if !matches!(
-                timeout(
-                    super::WRITE_TIMEOUT,
-                    self.peer.out.send((self.peer.id, record))
-                )
-                .await,
-                Ok(Ok(()))
-            ) {
+            if !self.peer.send_record(record, &self.shutdown).await {
                 return false;
             }
         }
@@ -362,14 +395,10 @@ impl Channel for Encrypted {
         match event {}
     }
     async fn close(&mut self) {
-        // A refusal terminates the remote record stream even when the Relay keeps its socket open.
-        drop(
-            timeout(
-                super::WRITE_TIMEOUT,
-                self.peer.out.send((self.peer.id, vec![0])),
-            )
-            .await,
-        );
+        // A refusal ends the remote record stream on a graceful disconnect.
+        if !self.peer.send_record(vec![0], &self.shutdown).await && self.shutdown.is_cancelled() {
+            drop(self.peer.out.send(Write::Abort(self.peer.id)).await);
+        }
     }
 }
 

@@ -7348,6 +7348,7 @@ dependencies = [
  "base64 0.23.1",
  "directories",
  "futures-util",
+ "gethostname",
  "getrandom 0.4.4",
  "gpui",
  "gpui_platform",

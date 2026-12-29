@@ -1,4 +1,7 @@
 use super::*;
+
+const REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
 impl AcpProcess {
     pub(super) fn new(child: Child) -> Self {
         #[cfg(unix)]
@@ -595,7 +598,7 @@ impl AcpClient {
         (status, tail)
     }
 
-    /// Kills and reaps the ACP subprocess and its process tree.
+    /// Stops the process tree and leaves a slow reaper available for a later join.
     pub(crate) async fn kill_and_reap(&self) -> Option<ExitStatus> {
         // Closing the job first terminates every descendant the Session started,
         // including when the direct child was already reaped.
@@ -603,7 +606,16 @@ impl AcpClient {
         self.close_job();
         #[cfg(unix)]
         self.process.kill_process_group();
-        self.process.join_reaper(true).await
+        if let Ok(status) = tokio::time::timeout(REAP_TIMEOUT, self.process.join_reaper(true)).await
+        {
+            status
+        } else {
+            tracing::warn!(
+                timeout_ms = REAP_TIMEOUT.as_millis(),
+                "ACP cancellation timed out waiting for the child reaper"
+            );
+            None
+        }
     }
 }
 

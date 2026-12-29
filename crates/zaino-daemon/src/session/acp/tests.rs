@@ -355,6 +355,35 @@ async fn cancellation_joins_an_existing_exit_wait() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn cancellation_leaves_a_stalled_reaper_for_a_later_join() -> anyhow::Result<()> {
+    let spec = AcpLaunchSpec {
+        program: "sh".into(),
+        args: vec!["-c".to_owned(), "exec sleep 60".to_owned()],
+        env: std::collections::BTreeMap::new(),
+        remove_env: Vec::new(),
+    };
+    let (client, _incoming) = AcpClient::spawn(&spec, Path::new("."), None, None)?;
+    let mut wait = Box::pin(client.process.wait_leader());
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    drop(wait);
+    let (release, stalled) = tokio::sync::oneshot::channel();
+    {
+        let mut slot = client.process.reaper.lock().await;
+        let reaper = slot.take().context("missing exit watcher")?;
+        *slot = Some(tokio::spawn(async move {
+            drop(stalled.await);
+            reaper.await?
+        }));
+    }
+    let status = tokio::time::timeout(Duration::from_secs(5), client.kill_and_reap()).await?;
+    assert!(status.is_none());
+    release.send(()).expect("reaper still waiting");
+    let exit = client.process.wait_leader().await.context("lost reaper")?;
+    assert!(!exit.success());
+    Ok(())
+}
+
 #[tokio::test]
 async fn stdout_close_stops_live_process() -> anyhow::Result<()> {
     let spec = AcpLaunchSpec {

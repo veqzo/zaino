@@ -7486,6 +7486,8 @@ dependencies = [
  "subtle",
  "tokio",
  "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
  "zaino-protocol",
 ]
 

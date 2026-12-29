@@ -16,5 +16,6 @@ async fn main() -> Result<()> {
         })
         .transpose()?
         .filter(|s| !s.is_empty());
-    zaino_relay::serve(TcpListener::bind(address).await?, token).await
+    zaino_relay::serve(TcpListener::bind(address).await?, token).await?;
+    Ok(())
 }

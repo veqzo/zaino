@@ -80,7 +80,7 @@ async fn process_request(
                     daemon_pubkey: keys.public(),
                     one_time_secret: keys.issue()?,
                 };
-                pairing.uri().map(Some)
+                anyhow::Ok(Some(pairing.uri()?))
             })(),
         }
         .map_err(|e| e.to_string());

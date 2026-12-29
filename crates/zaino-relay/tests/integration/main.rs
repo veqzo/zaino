@@ -619,3 +619,34 @@ async fn stalled_daemon_memory_limit() -> anyhow::Result<()> {
     assert!(peak.split_whitespace().nth(1).unwrap().parse::<usize>()? < 256 * 1024);
     Ok(())
 }
+
+async fn incomplete_message_closes(registered: bool) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    let url = server(None).await?;
+    let daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let (mut client, _) = connect_async(&url).await?;
+    if registered {
+        let mut hello = vec![0];
+        hello.extend(daemon.id().bytes());
+        client.send(Message::binary(hello)).await?;
+        assert!(matches!(client.next().await, Some(Ok(Message::Binary(_)))));
+    }
+    let mut fragments = [0, 128, 1, 2, 3, 4].repeat(24000);
+    fragments[0] = 2;
+    drop(client.get_mut().write_all(&fragments).await);
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), client.next()).await?,
+        None | Some(Err(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_hello_is_bounded() -> anyhow::Result<()> {
+    incomplete_message_closes(false).await
+}
+
+#[tokio::test]
+async fn incomplete_record_is_bounded() -> anyhow::Result<()> {
+    incomplete_message_closes(true).await
+}

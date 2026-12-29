@@ -361,7 +361,9 @@ pub async fn serve_at(listener: TcpListener, token: Option<String>, url: &str) -
         burst: Arc::new(Semaphore::new(96 * 1024 * 1024)),
     };
     let mut reports = Reports::default();
-    let mut pending = std::collections::VecDeque::new();
+    let url = Arc::<str>::from(url);
+    let mut order = std::collections::VecDeque::<tokio::task::AbortHandle>::new();
+    let mut pending = tokio::task::JoinSet::new();
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         #[expect(
@@ -378,49 +380,51 @@ pub async fn serve_at(listener: TcpListener, token: Option<String>, url: &str) -
                     Ok(Ok(())) => "route removed",
                     Err(_) => "task stopped",
                 }),
-                result = next_registration(&mut pending) => {
+                Some(outcome) = pending.join_next_with_id() => {
+                    let id = match &outcome { Ok((id,_)) => *id, Err(error) => error.id() };
+                    order.retain(|task| task.id()!=id);
+                    let Ok((_, result)) = outcome else {continue};
                     match result {
                         Ok(registered) if tasks.len() < 96 => { tasks.spawn(handle(registered,routes.clone())); }
                         Ok(_) => reports.record("connection limit"),
                         Err(error) => reports.record(reason(&error)),
                     }
                 }
-                accepted = &mut accept => break accepted?,
+                accepted = &mut accept, if pending.len() <= 64 => break accepted?,
             }
         };
         if tasks.len() >= 96 {
             reports.record("connection limit");
             continue;
         }
-        if pending.len() == 64 {
+        if order.len() == 64
+            && let Some(oldest) = order.pop_front()
+        {
             reports.record("pending handshake evicted");
-            pending.pop_front();
+            oldest.abort();
         }
-        pending.push_back(Box::pin(register(stream, token.clone(), url)));
+        let token = token.clone();
+        let url = url.clone();
+        order.push_back(pending.spawn(async move { register(stream, token, &url).await }));
     }
 }
 
-type Registered = (WebSocketStream<TcpStream>, DaemonId, ClientId);
-
-async fn next_registration<F: Future<Output = Result<Registered>>>(
-    pending: &mut std::collections::VecDeque<std::pin::Pin<Box<F>>>,
-) -> Result<Registered> {
-    use std::task::Poll;
-    std::future::poll_fn(|cx| {
-        for (index, task) in pending.iter_mut().enumerate() {
-            if let Poll::Ready(result) = task.as_mut().poll(cx) {
-                pending.remove(index);
-                return Poll::Ready(result);
-            }
-        }
-        Poll::Pending
-    })
-    .await
-}
+type LimitedSocket = WebSocketStream<
+    tokio::io::Join<
+        tokio::io::Take<tokio::net::tcp::OwnedReadHalf>,
+        tokio::net::tcp::OwnedWriteHalf,
+    >,
+>;
+type Registered = (LimitedSocket, DaemonId, ClientId);
+const READ_LIMIT: u64 = 128 * 1024;
 
 async fn register(stream: TcpStream, token: Option<Arc<str>>, url: &str) -> Result<Registered> {
     timeout(Duration::from_secs(3), async {
+        use tokio::io::AsyncReadExt as _;
+        let (reader, writer) = stream.into_split();
+        let stream = tokio::io::join(reader.take(READ_LIMIT), writer);
         let config = WebSocketConfig::default()
+            .read_buffer_size(8192)
             .max_frame_size(Some(65544))
             .max_message_size(Some(65544));
         let mut socket = accept_async_with_config(stream, Some(config)).await?;
@@ -446,6 +450,7 @@ async fn register(stream: TcpStream, token: Option<Arc<str>>, url: &str) -> Resu
         } else {
             getrandom::u64()? | 1
         };
+        socket.get_mut().reader_mut().set_limit(READ_LIMIT);
         Ok::<_, Error>((socket, id, client))
     })
     .await?
@@ -538,7 +543,7 @@ impl Controls {
 }
 
 async fn forward(
-    socket: &mut WebSocketStream<TcpStream>,
+    socket: &mut LimitedSocket,
     routes: &Routes,
     id: DaemonId,
     client: ClientId,
@@ -572,6 +577,7 @@ async fn forward(
                 }
                 count += 1;
                 ensure!(client == 0 || count <= 128, "rate exceeded");
+                socket.get_mut().reader_mut().set_limit(READ_LIMIT);
                 route(routes, id, client, msg).await?;
             }
         }

@@ -8,9 +8,12 @@ impl ClientName {
     /// Clean a name supplied by a Client.
     #[must_use]
     pub fn new(name: &str) -> Self {
-        Self(name.chars().filter(|c| !c.is_control() && !matches!(c,
-            '\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'
-        )).take(64).collect())
+        Self(
+            name.chars()
+                .filter(|c| !c.is_control() && !crate::is_bidi_or_zero_width_format(*c))
+                .take(64)
+                .collect(),
+        )
     }
 
     /// Text safe to display.

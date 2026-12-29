@@ -42,6 +42,8 @@ pub(crate) enum RemoteTransport {
     Relay {
         #[serde(flatten)]
         target: relay::Target,
+        #[serde(flatten)]
+        editor: relay::EditorSettings,
     },
 }
 
@@ -49,7 +51,7 @@ impl RemoteTransport {
     pub(crate) fn id(&self) -> &str {
         match self {
             Self::SshBridge { destination } => destination,
-            Self::Relay { target } => &target.id,
+            Self::Relay { target, .. } => &target.id,
         }
     }
 }

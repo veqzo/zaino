@@ -13,6 +13,57 @@ pub(crate) struct Target {
     daemon_pubkey: [u8; 32],
 }
 
+/// Optional "Open in editor" targets stored on a Relay Daemon entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EditorSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ssh_destination: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) editor_url_template: Option<String>,
+}
+
+const INVALID_URL_TEMPLATE: &str =
+    "Use an http:// or https:// URL template without spaces, control characters, or user info";
+
+impl EditorSettings {
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if let Some(destination) = self.ssh_destination.as_deref() {
+            crate::daemon_client::ssh::validate_ssh_destination(destination)?;
+        }
+        if let Some(template) = self.editor_url_template.as_deref() {
+            validate_url_template(template)?;
+        }
+        Ok(())
+    }
+}
+
+impl super::ClientSettings {
+    pub(crate) fn relay_editor(&self, daemon: &str) -> Option<&EditorSettings> {
+        self.daemons
+            .iter()
+            .find_map(|entry| match &entry.transport {
+                super::RemoteTransport::Relay { target, editor } if target.id == daemon => {
+                    Some(editor)
+                }
+                _ => None,
+            })
+    }
+}
+
+pub(crate) fn validate_url_template(template: &str) -> Result<(), &'static str> {
+    if template.is_empty()
+        || template
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        || !(template.to_ascii_lowercase().starts_with("http://")
+            || template.to_ascii_lowercase().starts_with("https://"))
+        || !crate::model::agent_config::markdown_links::is_allowed_web_url(template)
+    {
+        return Err(INVALID_URL_TEMPLATE);
+    }
+    Ok(())
+}
+
 pub(crate) struct Invitation {
     pub(crate) secret: [u8; 32],
     pub(crate) token: String,
@@ -128,6 +179,55 @@ impl Target {
 
 #[cfg(test)]
 mod tests {
+    use super::{EditorSettings, validate_url_template};
+
+    #[test]
+    fn relay_editor_settings_validate_and_round_trip() -> anyhow::Result<()> {
+        let settings = EditorSettings {
+            ssh_destination: Some("me@relay-host".into()),
+            editor_url_template: Some("https://vscode.dev/tunnel/dev{path}".into()),
+        };
+        let json = serde_json::to_string(&settings)?;
+        assert_eq!(serde_json::from_str::<EditorSettings>(&json)?, settings);
+        assert_eq!(serde_json::to_string(&EditorSettings::default())?, "{}");
+        assert!(settings.validate().is_ok());
+
+        for destination in ["", "-oProxyCommand=id", "me@host;id", "me@host with space"] {
+            let invalid = EditorSettings {
+                ssh_destination: Some(destination.into()),
+                editor_url_template: None,
+            };
+            assert!(
+                invalid.validate().is_err(),
+                "expected invalid SSH destination: {destination:?}"
+            );
+        }
+        for template in [
+            "http://localhost:8080{path}",
+            "https://code.example.invalid/?folder={path}",
+        ] {
+            assert!(
+                validate_url_template(template).is_ok(),
+                "expected valid URL template: {template:?}"
+            );
+        }
+        for template in [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://example.com/{path}",
+            "https://user:pass@example.com/{path}",
+            "https://example.com/a b",
+            "https://example.com/\u{1b}[31m",
+        ] {
+            assert!(
+                validate_url_template(template).is_err(),
+                "expected invalid URL template: {template:?}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn relay_key_survives_restart_and_damage_stops_connection() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;

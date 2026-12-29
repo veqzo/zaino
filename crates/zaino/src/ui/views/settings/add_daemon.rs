@@ -75,7 +75,10 @@ impl AddDaemonState {
         if let Some(fields) = &self.relay
             && let Ok((target, _)) = fields.parse()
         {
-            return RemoteTransport::Relay { target };
+            return RemoteTransport::Relay {
+                target,
+                editor: fields.editor_settings(),
+            };
         }
         RemoteTransport::SshBridge {
             destination: self.destination.trim().to_owned(),
@@ -373,7 +376,7 @@ impl SettingsPage {
                                 .await
                                 .map_err(|err| err.message().to_owned())
                         }
-                        RemoteTransport::Relay { target } => {
+                        RemoteTransport::Relay { target, .. } => {
                             crate::daemon_client::ws::WsDaemonClient::connect_relay(
                                 target, invitation,
                             )

@@ -7348,6 +7348,7 @@ dependencies = [
  "gpui_renderer_wgpu",
  "image",
  "nix",
+ "open",
  "process-wrap",
  "pulldown-cmark",
  "raw-window-handle",

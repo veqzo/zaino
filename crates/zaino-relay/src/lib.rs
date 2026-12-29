@@ -227,9 +227,52 @@ async fn connect(
     })
 }
 
+struct RecordPermit {
+    _record: OwnedSemaphorePermit,
+    _local: OwnedSemaphorePermit,
+    _global: OwnedSemaphorePermit,
+}
+
+struct Direction {
+    records: Arc<Semaphore>,
+    reserved: Arc<Semaphore>,
+}
+
+impl Direction {
+    fn new() -> Self {
+        Self {
+            records: Arc::new(Semaphore::new(128)),
+            reserved: Arc::new(Semaphore::new(512 * 1024)),
+        }
+    }
+
+    fn reserve(
+        &self,
+        routes: &Routes,
+        address: &Arc<Semaphore>,
+        size: usize,
+    ) -> Option<RecordPermit> {
+        let bytes = u32::try_from(size).ok()?;
+        let record = self.records.clone().try_acquire_owned().ok()?;
+        let (local, pool) = if let Ok(slot) = self.reserved.clone().try_acquire_many_owned(bytes) {
+            (slot, &routes.reserved)
+        } else {
+            (
+                address.clone().try_acquire_many_owned(bytes).ok()?,
+                &routes.burst,
+            )
+        };
+        Some(RecordPermit {
+            _record: record,
+            _local: local,
+            _global: pool.clone().try_acquire_many_owned(bytes).ok()?,
+        })
+    }
+}
+
 struct Queued {
     message: Message,
-    _slot: Option<OwnedSemaphorePermit>,
+    _slot: Option<RecordPermit>,
 }
 
 impl Queued {
@@ -242,10 +285,12 @@ impl Queued {
 }
 
 struct Route {
-    records: Arc<Semaphore>,
+    uplink: Direction,
+    downlink: Direction,
+    burst: Arc<Semaphore>,
     tx: mpsc::Sender<Queued>,
     detach: Option<(ClientId, mpsc::OwnedPermit<Queued>)>,
-    _lifetime: tokio::sync::oneshot::Sender<()>,
+    finish: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Drop for Route {
@@ -258,31 +303,37 @@ impl Drop for Route {
 
 #[derive(Clone)]
 struct Routes {
+    reserved: Arc<Semaphore>,
+    burst: Arc<Semaphore>,
     peers: Arc<Mutex<HashMap<(DaemonId, ClientId), Route>>>,
 }
 
 #[derive(Default)]
-struct Reports {
+struct Reports(HashMap<&'static str, Report>);
+
+#[derive(Default)]
+struct Report {
     last: Option<Instant>,
     suppressed: u64,
 }
 
 impl Reports {
     fn record(&mut self, reason: &'static str) {
-        if self
+        let report = self.0.entry(reason).or_default();
+        if report
             .last
             .is_some_and(|last| last.elapsed() < Duration::from_secs(5))
         {
-            self.suppressed = self.suppressed.saturating_add(1);
+            report.suppressed = report.suppressed.saturating_add(1);
             return;
         }
         tracing::warn!(
             reason,
-            suppressed = self.suppressed,
+            suppressed = report.suppressed,
             "Relay connection ended"
         );
-        self.last = Some(Instant::now());
-        self.suppressed = 0;
+        report.last = Some(Instant::now());
+        report.suppressed = 0;
     }
 }
 
@@ -306,9 +357,13 @@ pub async fn serve_at(listener: TcpListener, token: Option<String>, url: &str) -
     let token = token.map(Arc::<str>::from);
     let routes = Routes {
         peers: Arc::default(),
+        reserved: Arc::new(Semaphore::new(96 * 1024 * 1024)),
+        burst: Arc::new(Semaphore::new(96 * 1024 * 1024)),
     };
     let mut reports = Reports::default();
-    let mut pending = std::collections::VecDeque::new();
+    let url = Arc::<str>::from(url);
+    let mut order = std::collections::VecDeque::<tokio::task::AbortHandle>::new();
+    let mut pending = tokio::task::JoinSet::new();
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         #[expect(
@@ -325,49 +380,51 @@ pub async fn serve_at(listener: TcpListener, token: Option<String>, url: &str) -
                     Ok(Ok(())) => "route removed",
                     Err(_) => "task stopped",
                 }),
-                result = next_registration(&mut pending) => {
+                Some(outcome) = pending.join_next_with_id() => {
+                    let id = match &outcome { Ok((id,_)) => *id, Err(error) => error.id() };
+                    order.retain(|task| task.id()!=id);
+                    let Ok((_, result)) = outcome else {continue};
                     match result {
                         Ok(registered) if tasks.len() < 96 => { tasks.spawn(handle(registered,routes.clone())); }
                         Ok(_) => reports.record("connection limit"),
                         Err(error) => reports.record(reason(&error)),
                     }
                 }
-                accepted = &mut accept => break accepted?,
+                accepted = &mut accept, if pending.len() <= 64 => break accepted?,
             }
         };
         if tasks.len() >= 96 {
             reports.record("connection limit");
             continue;
         }
-        if pending.len() == 64 {
+        if order.len() == 64
+            && let Some(oldest) = order.pop_front()
+        {
             reports.record("pending handshake evicted");
-            pending.pop_front();
+            oldest.abort();
         }
-        pending.push_back(Box::pin(register(stream, token.clone(), url)));
+        let token = token.clone();
+        let url = url.clone();
+        order.push_back(pending.spawn(async move { register(stream, token, &url).await }));
     }
 }
 
-type Registered = (WebSocketStream<TcpStream>, DaemonId, ClientId);
-
-async fn next_registration<F: Future<Output = Result<Registered>>>(
-    pending: &mut std::collections::VecDeque<std::pin::Pin<Box<F>>>,
-) -> Result<Registered> {
-    use std::task::Poll;
-    std::future::poll_fn(|cx| {
-        for (index, task) in pending.iter_mut().enumerate() {
-            if let Poll::Ready(result) = task.as_mut().poll(cx) {
-                pending.remove(index);
-                return Poll::Ready(result);
-            }
-        }
-        Poll::Pending
-    })
-    .await
-}
+type LimitedSocket = WebSocketStream<
+    tokio::io::Join<
+        tokio::io::Take<tokio::net::tcp::OwnedReadHalf>,
+        tokio::net::tcp::OwnedWriteHalf,
+    >,
+>;
+type Registered = (LimitedSocket, DaemonId, ClientId);
+const READ_LIMIT: u64 = 128 * 1024;
 
 async fn register(stream: TcpStream, token: Option<Arc<str>>, url: &str) -> Result<Registered> {
     timeout(Duration::from_secs(3), async {
+        use tokio::io::AsyncReadExt as _;
+        let (reader, writer) = stream.into_split();
+        let stream = tokio::io::join(reader.take(READ_LIMIT), writer);
         let config = WebSocketConfig::default()
+            .read_buffer_size(8192)
             .max_frame_size(Some(65544))
             .max_message_size(Some(65544));
         let mut socket = accept_async_with_config(stream, Some(config)).await?;
@@ -393,20 +450,21 @@ async fn register(stream: TcpStream, token: Option<Arc<str>>, url: &str) -> Resu
         } else {
             getrandom::u64()? | 1
         };
+        socket.get_mut().reader_mut().set_limit(READ_LIMIT);
         Ok::<_, Error>((socket, id, client))
     })
     .await?
 }
 
 async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<()> {
-    let (tx, rx) = mpsc::channel(if client == 0 { 512 } else { 256 });
+    let (tx, mut rx) = mpsc::channel(if client == 0 { 64 * 130 } else { 128 });
     let (lifetime, removed) = tokio::sync::oneshot::channel();
     {
         let mut map = routes.peers.lock().await;
 
         ensure!(!map.contains_key(&(id, client)));
-        let (records, detach) = if client == 0 {
-            (Arc::new(Semaphore::new(128)), None)
+        let (burst, detach) = if client == 0 {
+            (Arc::new(Semaphore::new(24 * 1024 * 1024)), None)
         } else {
             ensure!(
                 map.keys()
@@ -425,23 +483,35 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
             daemon
                 .try_send(Queued::control(&Event::Attached(client)))
                 .map_err(|_| Error::Protocol("daemon busy"))?;
-            (owner.records.clone(), Some((client, permit)))
+            (owner.burst.clone(), Some((client, permit)))
         };
         map.insert(
             (id, client),
             Route {
-                records,
+                uplink: Direction::new(),
+                downlink: Direction::new(),
+                burst,
                 tx,
                 detach,
-                _lifetime: lifetime,
+                finish: Some(lifetime),
             },
         );
     }
 
     let result = tokio::select! {
         biased;
-        _ = removed => return Ok(()),
-        result = forward(&mut socket, &routes, id, client, rx) => result,
+        finish = removed => {
+            if finish.is_ok() {
+                timeout(DEADLINE, async {
+                    while let Some(record) = rx.recv().await {
+                        socket.send(record.message).await?;
+                    }
+                    socket.send(Message::Close(None)).await
+                }).await??;
+            }
+            return Ok(());
+        }
+        result = forward(&mut socket, &routes, id, client, &mut rx) => result,
     };
     let mut map = routes.peers.lock().await;
     map.remove(&(id, client));
@@ -473,11 +543,11 @@ impl Controls {
 }
 
 async fn forward(
-    socket: &mut WebSocketStream<TcpStream>,
+    socket: &mut LimitedSocket,
     routes: &Routes,
     id: DaemonId,
     client: ClientId,
-    mut rx: mpsc::Receiver<Queued>,
+    rx: &mut mpsc::Receiver<Queued>,
 ) -> Result<()> {
     let mut controls = Controls::default();
     let mut window = Instant::now();
@@ -492,7 +562,7 @@ async fn forward(
         tokio::select! {
             () = tokio::time::sleep_until(last_read + IDLE) => return Err(Error::Protocol("idle route")),
             _ = ping.tick() => timeout(DEADLINE, socket.send(Message::Ping(tokio_tungstenite::tungstenite::Bytes::new()))).await??,
-            out = rx.recv() => timeout(DEADLINE, socket.send(out.ok_or(Error::Protocol("detached"))?.message)).await??,
+            Some(out) = rx.recv() => timeout(DEADLINE, socket.send(out.message)).await??,
             () = tokio::time::sleep_until(window + Duration::from_secs(1)), if client == 0 && count >= 512 => {
                 window = Instant::now();
                 count = 0;
@@ -507,6 +577,7 @@ async fn forward(
                 }
                 count += 1;
                 ensure!(client == 0 || count <= 128, "rate exceeded");
+                socket.get_mut().reader_mut().set_limit(READ_LIMIT);
                 route(routes, id, client, msg).await?;
             }
         }
@@ -523,30 +594,42 @@ async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) ->
             return Err(Error::Protocol("invalid control"));
         };
         ensure!(target != 0);
-        routes.peers.lock().await.remove(&(id, target));
+        if let Some(mut peer) = routes.peers.lock().await.remove(&(id, target))
+            && let Some(finish) = peer.finish.take()
+        {
+            let _already_closed = finish.send(()).is_err();
+        }
         return Ok(());
     }
     ensure!(address != 0 && (client == 0 || client == address));
     let target = if client == 0 { address } else { 0 };
     let mut map = routes.peers.lock().await;
-    ensure!(map.contains_key(&(id, client)));
+    // Detach can win the lock after a Client read becomes ready.
+    if !map.contains_key(&(id, client)) {
+        return Ok(());
+    }
+    let owner = address;
+    let Some(route) = map.get(&(id, owner)) else {
+        return Ok(());
+    };
+    let budget = if client == 0 {
+        &route.downlink
+    } else {
+        &route.uplink
+    };
     if let Some(peer) = map.get(&(id, target))
-        && peer
-            .records
-            .clone()
-            .try_acquire_owned()
-            .ok()
+        && budget
+            .reserve(routes, &route.burst, data.len())
             .is_none_or(|slot| {
                 peer.tx
                     .try_send(Queued {
-                        message: msg,
+                        message: Message::binary(data.to_vec()),
                         _slot: Some(slot),
                     })
                     .is_err()
             })
     {
-        ensure!(target != 0, "daemon queue full");
-        map.remove(&(id, target));
+        map.remove(&(id, owner));
     }
     Ok(())
 }

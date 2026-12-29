@@ -162,9 +162,8 @@ impl ClientSettings {
 
     /// Writes settings atomically, creating the parent directory when needed.
     pub fn save_to_path(&self, path: &Path) -> Result<(), ClientSettingsError> {
-        let previous = Self::load_from_path(path).ok();
         save_client_json(self, path)?;
-        self.remove_obsolete_tokens(previous, path)
+        self.sync_tokens(path)
     }
 }
 

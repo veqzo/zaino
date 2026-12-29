@@ -2232,23 +2232,32 @@ fn settings_reject_drift_and_disabled_lints() -> anyhow::Result<()> {
 
 #[test]
 fn daemon_children_use_token_free_commands() -> anyhow::Result<()> {
-    let root = workspace_root().join("crates/zaino-daemon/src");
-    let mut files = Vec::new();
-    collect_rs_files(&root, &mut files)?;
-    for file in files {
-        let path = file
-            .strip_prefix(&root)?
-            .to_string_lossy()
-            .replace('\\', "/");
-        if is_test_only_path(&path) || path == "arena.rs" {
-            continue;
-        }
-        let source = fs::read_to_string(&file)?;
-        for line in source.lines().take(production_line_count(&source)) {
-            assert!(
-                !line.contains("Command::new("),
-                "use arena child constructors in {path}"
-            );
+    for package in ["zaino-daemon", "zaino-config", "zaino-harness"] {
+        let root = workspace_root().join("crates").join(package).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&root, &mut files)?;
+        for file in files {
+            let path = file
+                .strip_prefix(&root)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_test_only_path(&path) || (package == "zaino-daemon" && path == "arena.rs") {
+                continue;
+            }
+            let source = fs::read_to_string(&file)?;
+            let mut lines = source
+                .lines()
+                .take(production_line_count(&source))
+                .peekable();
+            while let Some(line) = lines.next() {
+                assert!(
+                    !line.contains("Command::new(")
+                        || lines.peek().is_some_and(
+                            |next| next.trim() == r#".env_remove("ZAINO_RELAY_TOKEN")"#
+                        ),
+                    "strip Relay token in {package}/{path}"
+                );
+            }
         }
     }
     Ok(())

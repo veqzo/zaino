@@ -492,9 +492,161 @@ async fn refusals_are_logged_without_tokens_or_floods() -> anyhow::Result<()> {
         );
     }
     tokio::task::yield_now().await;
+    assert!(
+        connect_client(
+            &url,
+            Some("synthetic-secret"),
+            zaino_relay::DaemonId::from_public_key([2; 32])
+        )
+        .await
+        .is_err()
+    );
     let text = String::from_utf8(log.0.lock().unwrap().clone())?;
     assert!(text.contains("access denied"), "{text:?}");
+    assert!(text.contains("unknown daemon"));
     assert!(!text.contains("secret"));
     assert!(text.lines().count() <= 2);
     Ok(())
+}
+
+#[tokio::test]
+async fn detach_flushes_queued_records_before_websocket_close() -> anyhow::Result<()> {
+    use zaino_protocol::relay::{Event, encode};
+    let url = server(None).await?;
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let (mut client, _) = connect_async(&url).await?;
+    let mut hello = vec![0];
+    hello.extend(daemon.id().bytes());
+    client.send(Message::binary(hello)).await?;
+    let Some(Ok(Message::Binary(address))) = client.next().await else {
+        anyhow::bail!("missing Client address");
+    };
+    let id = u64::from_be_bytes(address.as_ref().try_into()?);
+    assert_eq!(daemon.recv_event().await?, Event::Attached(id));
+    // Keep the Relay on this runtime thread until the whole burst is ready.
+    for value in (0..8).rev() {
+        daemon.send(id, &[value]).await?;
+    }
+    daemon.send(0, &encode(id, &[0])).await?;
+    assert_eq!(daemon.recv_event().await?, Event::Detached(id));
+    for value in (0..8).rev() {
+        assert_eq!(
+            client.next().await.transpose()?,
+            Some(Message::binary(encode(id, &[value])))
+        );
+    }
+    assert!(matches!(
+        client.next().await.transpose()?,
+        Some(Message::Close(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_clients_have_independent_downlinks() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let mut a = connect_client(&url, None, daemon.id()).await?;
+    let mut b = connect_client(&url, None, daemon.id()).await?;
+    for _ in 0..120 {
+        for client in [&a, &b] {
+            daemon.send(client.client_id(), &vec![7; 65536]).await?;
+        }
+    }
+    for client in [&mut a, &mut b] {
+        for _ in 0..120 {
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), client.recv())
+                    .await??
+                    .1
+                    .len(),
+                65536
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn foreign_uplinks_cannot_disconnect_slow_daemon() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let mut healthy = connect_client(&url, None, daemon.id()).await?;
+    let mut peers = Vec::new();
+    for _ in 0..3 {
+        let mut peer = connect_client(&url, None, daemon.id()).await?;
+        for _ in 0..120 {
+            if peer.send(peer.client_id(), &vec![7; 65536]).await.is_err() {
+                break;
+            }
+        }
+        peers.push(peer);
+    }
+    healthy.send(healthy.client_id(), b"live").await?;
+    loop {
+        let (id, data) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), daemon.recv()).await??;
+        if id == healthy.client_id() {
+            assert_eq!(data, b"live");
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stalled_daemon_memory_limit() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let mut peers = Vec::new();
+    let record = vec![3; 65536];
+    for n in 0..48 {
+        let daemon = connect_daemon(&url, None, &identity(&[n; 32])?).await?;
+        let mut client = connect_client(&url, None, daemon.id()).await?;
+        for _ in 0..128 {
+            if client.send(client.client_id(), &record).await.is_err() {
+                break;
+            }
+        }
+        peers.push((daemon, client));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let peak = status
+        .lines()
+        .find(|line| line.starts_with("VmHWM:"))
+        .unwrap();
+    assert!(peak.split_whitespace().nth(1).unwrap().parse::<usize>()? < 256 * 1024);
+    Ok(())
+}
+
+async fn incomplete_message_closes(registered: bool) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    let url = server(None).await?;
+    let daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let (mut client, _) = connect_async(&url).await?;
+    if registered {
+        let mut hello = vec![0];
+        hello.extend(daemon.id().bytes());
+        client.send(Message::binary(hello)).await?;
+        assert!(matches!(client.next().await, Some(Ok(Message::Binary(_)))));
+    }
+    let mut fragments = [0, 128, 1, 2, 3, 4].repeat(24000);
+    fragments[0] = 2;
+    drop(client.get_mut().write_all(&fragments).await);
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), client.next()).await?,
+        None | Some(Err(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_hello_is_bounded() -> anyhow::Result<()> {
+    incomplete_message_closes(false).await
+}
+
+#[tokio::test]
+async fn incomplete_record_is_bounded() -> anyhow::Result<()> {
+    incomplete_message_closes(true).await
 }

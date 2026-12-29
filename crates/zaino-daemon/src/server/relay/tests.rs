@@ -217,8 +217,17 @@ async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
     assert!(open(a.private.clone(), None).await.is_err());
     let relay = serve().await?;
     pause(32).await;
-    let mut alice = open(a.private.clone(), None).await?;
-    let mut bob = open(b.private.clone(), None).await?;
+    let mut silent = Vec::new();
+    for _ in 0..32 {
+        silent.push(zaino_relay::connect_client(&url, None, first.daemon_id).await?);
+    }
+    let mut alice = open(a.private.clone(), None)
+        .await
+        .context("Alice after silent handshakes")?;
+    drop(silent);
+    let mut bob = open(b.private.clone(), None)
+        .await
+        .context("Bob after silent disconnects")?;
     initialize(&mut alice).await?;
     let data = paths.data_dir().to_owned();
     assert_eq!(list(&data)?.len(), 2);
@@ -246,8 +255,12 @@ async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
     assert!(bob.receive().await.is_err());
     let (server, _jobs) = start().await?;
     pause(2).await;
-    let mut alice = open(a.private, None).await?;
-    let mut bob = open(b.private, None).await?;
+    let mut alice = open(a.private, None)
+        .await
+        .context("Alice after Daemon restart")?;
+    let mut bob = open(b.private, None)
+        .await
+        .context("Bob after Daemon restart")?;
     initialize(&mut alice).await?;
     initialize(&mut bob).await?;
     server.shutdown().await;

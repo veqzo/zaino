@@ -301,6 +301,38 @@ fn revoke_invalidates_unused_invitation() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn refused_reconnect_tells_client_to_pair_again() -> Result<()> {
+    use crate::server::{ServeConfig, start_server, test_paths};
+    let dir = tempfile::tempdir()?;
+    let server = start_server(ServeConfig {
+        paths: test_paths(dir.path())?,
+        bind_addr: "127.0.0.1:0".parse()?,
+        env_role: None,
+        shutdown: CancellationToken::new(),
+    })
+    .await?;
+    let listener = zaino_relay::bind("127.0.0.1:0".parse()?)?;
+    let url = format!("ws://{}", listener.local_addr()?);
+    let transport = start(dir.path(), Some(url.clone().into()))
+        .await?
+        .context("Relay disabled")?;
+    let relay = tokio::spawn(zaino_relay::serve(listener, transport.token.clone()));
+    let token = transport.token.as_deref();
+    let daemon = connect_daemon(&url, token, &identity(&transport.registration)?).await?;
+    let id = daemon.id();
+    let pin = transport.keys.lock().unwrap().public();
+    let key = noise::generate_keypair()?;
+    let (connected, _) = tokio::sync::watch::channel(None);
+    let error = tokio::select! {
+        () = transport.session(daemon, server.relay_state.clone(), &connected) => anyhow::bail!("Daemon disconnected"),
+        result = zaino_relay::open(&url, token, id, &pin, &key.private, None) => result.err().context("unexpected access")?,
+    };
+    relay.abort();
+    assert_eq!(error.to_string(), "Daemon refused this Client. Pair again.");
+    Ok(())
+}
+
 #[test]
 fn revoke_blocks_reconnect_on_persistence_failure() -> Result<()> {
     let dir = tempfile::tempdir()?;

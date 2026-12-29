@@ -504,11 +504,9 @@ impl Peer {
                 .map_err(|_| anyhow::anyhow!("pairing unavailable"))?;
             let mut failure = None;
             let mut peer = None;
-            let mut denied_reconnect = false;
             let result = daemon.accept(&finish, |key, secret| match keys.authorize(key, secret) {
                 Ok(ok) => {
                     peer = Some(*key);
-                    denied_reconnect = !ok && secret.is_none();
                     ok
                 }
                 Err(err) => {
@@ -519,14 +517,11 @@ impl Peer {
             if let Some(err) = failure {
                 return Err(err);
             }
-            if let Some(route) = client_routes(&keys.routes)?.get_mut(&id) {
-                route.key = peer;
-                if denied_reconnect {
-                    route.stop.cancel();
-                }
-            }
             let channel = result?;
             let key = peer.context("missing Client key")?;
+            if let Some(route) = client_routes(&keys.routes)?.get_mut(&id) {
+                route.key = Some(key);
+            }
             Ok((channel, key, keys.connection(key, &shutdown)))
         })
         .await?

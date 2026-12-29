@@ -96,8 +96,8 @@ fn route(
 
 impl Transport {
     async fn supervise(self, state: ServerState) -> Result<()> {
-        let (connected,current)=tokio::sync::watch::channel(None);
-        tokio::select!{
+        let (connected, current) = tokio::sync::watch::channel(None);
+        tokio::select! {
             result=self.reconnect(state.clone(),connected)=>result,
             ()=async {
                 // CLI requests arrive as files without an in-process wakeup, even during backoff.
@@ -111,7 +111,11 @@ impl Transport {
         }
     }
 
-    async fn reconnect(&self,state:ServerState,connected:tokio::sync::watch::Sender<Option<zaino_relay::DaemonId>>)->Result<()> {
+    async fn reconnect(
+        &self,
+        state: ServerState,
+        connected: tokio::sync::watch::Sender<Option<zaino_relay::DaemonId>>,
+    ) -> Result<()> {
         let key = identity(&self.registration)?;
         let mut window = Duration::from_secs(1);
         loop {

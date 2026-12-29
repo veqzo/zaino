@@ -174,7 +174,11 @@ impl Keys {
         Ok(secret)
     }
     pub(super) fn authorize(&mut self, key: &[u8; 32], secret: Option<&[u8]>) -> Result<bool> {
-        if self.active.get(key).is_some_and(super::CancellationToken::is_cancelled) {
+        if self
+            .active
+            .get(key)
+            .is_some_and(super::CancellationToken::is_cancelled)
+        {
             return Ok(false);
         }
         let Some(secret) = secret else {

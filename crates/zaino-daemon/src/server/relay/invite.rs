@@ -76,7 +76,7 @@ async fn process_request(
             RelayAction::Pair => (|| {
                 let pairing = Pairing {
                     relay_url,
-                    daemon_id: id.ok_or_else(||anyhow::anyhow!("Relay disconnected"))?,
+                    daemon_id: id.ok_or_else(|| anyhow::anyhow!("Relay disconnected"))?,
                     daemon_pubkey: keys.public(),
                     one_time_secret: keys.issue()?,
                 };

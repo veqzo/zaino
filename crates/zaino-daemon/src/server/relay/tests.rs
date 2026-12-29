@@ -247,6 +247,7 @@ async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
     expect_closed(&mut alice).await?;
     expect_marker(&mut bob, AFTER_REVOKE).await?;
     assert_eq!(server.connection_ids().len(), 1);
+    initialize(&mut bob).await?;
     assert_eq!(list(paths.data_dir())?.len(), 1);
     assert!(open(a.private.clone(), None).await.is_err());
     let mut alice = open(a.private.clone(), Some(invite().await?.one_time_secret)).await?;

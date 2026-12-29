@@ -309,3 +309,52 @@ fn revoke_blocks_reconnect_on_persistence_failure() -> Result<()> {
     assert_eq!(std::fs::read(file)?, b"broken");
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn pairing_commit_survives_deadline_and_eviction() -> Result<()> {
+    use crate::server::{ServeConfig, start_server, test_paths};
+    let dir = tempfile::tempdir()?;
+    let server = start_server(ServeConfig {
+        paths: test_paths(dir.path())?,
+        bind_addr: "127.0.0.1:0".parse()?,
+        env_role: None,
+        shutdown: CancellationToken::new(),
+    })
+    .await?;
+    let mut keys = Keys::load(dir.path())?;
+    let secret = keys.issue()?;
+    let private = keys.private();
+    let client = noise::generate_keypair()?;
+    let (client, hello) = noise::Client::start(&client.private, &keys.public())?;
+    let keys = Arc::new(Mutex::new(keys));
+    let (input, rx) = mpsc::channel(1);
+    let (out, mut output) = mpsc::channel(2);
+    let (evict, eviction) = tokio::sync::oneshot::channel();
+    let peer = Peer { id: 1, rx, out };
+    let task = tokio::spawn(peer.run(private, keys.clone(), server.relay_state.clone(), eviction));
+    input.send(hello).await?;
+    let (_, reply) = output.recv().await.context("missing Noise reply")?;
+    let (mut channel, finish) = client.finish(&reply, Some(&secret))?;
+    let (ready, locked) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let blocker = tokio::task::spawn_blocking(move || {
+        let _guard = keys.lock().unwrap();
+        ready.send(()).unwrap();
+        wait.recv().unwrap();
+    });
+    locked.await?;
+    input.send(finish).await?;
+    drop(input.reserve().await?);
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::task::yield_now().await;
+    let protected = evict.send(()).is_err();
+    release.send(())?;
+    blocker.await?;
+    let (_, confirmation) = output.recv().await.context("missing decision")?;
+    channel.verify_confirmation(&confirmation)?;
+    assert!(protected);
+    drop(input);
+    task.await?;
+    server.shutdown().await;
+    Ok(())
+}

@@ -501,11 +501,26 @@ async fn refusals_are_logged_without_tokens_or_floods() -> anyhow::Result<()> {
         .await
         .is_err()
     );
+    let mut daemon = connect_daemon(&url, Some("synthetic-secret"), &identity(&[3; 32])?).await?;
+    let slow = connect_client(&url, Some("synthetic-secret"), daemon.id()).await?;
+    for _ in 0..256 {
+        daemon.send(slow.client_id(), &vec![42; 65536]).await?;
+    }
+    assert!(matches!(
+        daemon.recv_event().await?,
+        zaino_protocol::relay::Event::Attached(_)
+    ));
+    assert!(matches!(
+        daemon.recv_event().await?,
+        zaino_protocol::relay::Event::Detached(_)
+    ));
+    tokio::task::yield_now().await;
     let text = String::from_utf8(log.0.lock().unwrap().clone())?;
     assert!(text.contains("access denied"), "{text:?}");
     assert!(text.contains("unknown daemon"));
     assert!(!text.contains("secret"));
-    assert!(text.lines().count() <= 2);
+    assert!(text.contains("record budget full"), "{text}");
+    assert!(text.lines().count() <= 3);
     Ok(())
 }
 
@@ -649,4 +664,63 @@ async fn incomplete_hello_is_bounded() -> anyhow::Result<()> {
 #[tokio::test]
 async fn incomplete_record_is_bounded() -> anyhow::Result<()> {
     incomplete_message_closes(true).await
+}
+
+#[tokio::test]
+async fn reconnecting_clients_cannot_spend_another_daemons_reserve() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let mut honest = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let mut client = connect_client(&url, None, honest.id()).await?;
+    let stalled = [
+        connect_daemon(&url, None, &identity(&[2; 32])?).await?,
+        connect_daemon(&url, None, &identity(&[3; 32])?).await?,
+    ];
+    let payload = vec![1; 65528];
+    for n in 0..240 {
+        let mut peer = connect_client(&url, None, stalled[n % 2].id()).await?;
+        for _ in 0..8 {
+            if peer.send(peer.client_id(), &payload).await.is_err() {
+                break;
+            }
+        }
+        drop(peer);
+        if n % 10 == 9 {
+            client.send(client.client_id(), b"live").await?;
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), honest.recv())
+                    .await??
+                    .1,
+                b"live"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_control_traffic_preserves_record_allowance() -> anyhow::Result<()> {
+    let clock = hold_time_during_io();
+    let url = server(None).await?;
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let (mut client, _) = connect_async(&url).await?;
+    let mut hello = vec![0];
+    hello.extend(daemon.id().bytes());
+    client.send(Message::binary(hello)).await?;
+    let mut record = client.next().await.unwrap()?.into_data().to_vec();
+    for _ in 0..6 {
+        for _ in 0..190 {
+            client.send(Message::Pong(vec![0; 125].into())).await?;
+        }
+        client.send(Message::Ping(vec![1].into())).await?;
+        assert!(matches!(
+            client.next().await.transpose()?,
+            Some(Message::Pong(_))
+        ));
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    }
+    record.resize(65544, 42);
+    client.send(Message::binary(record)).await?;
+    assert_eq!(daemon.recv().await?.1.len(), 65536);
+    clock.abort();
+    Ok(())
 }

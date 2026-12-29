@@ -24,18 +24,19 @@ mod tests;
 
 // A 1 MiB frame takes 17 Noise records. The Client can pipeline it behind
 // the XK finish while the Daemon is still persisting the new key.
-const LIMIT: usize = 32;
+const LIMIT: usize = 128;
 type Outbound = mpsc::Sender<(ClientId, Vec<u8>)>;
 type Shared = Arc<Mutex<Keys>>;
 
 struct Transport {
-    socket: Box<Connection>,
+    token: Option<String>,
+    registration: [u8; 32],
     url: String,
     keys: Shared,
     private: [u8; 32],
 }
-async fn start(dir: &Path) -> Result<Option<Transport>> {
-    let Some(url) = std::env::var_os("ZAINO_RELAY_URL") else {
+async fn start(dir: &Path, address: Option<std::ffi::OsString>) -> Result<Option<Transport>> {
+    let Some(url) = address else {
         return Ok(None);
     };
     let url = url.into_string().ok().context("invalid Relay URL")?;
@@ -45,9 +46,9 @@ async fn start(dir: &Path) -> Result<Option<Transport>> {
         .transpose()?;
     let dir = dir.to_owned();
     let keys = tokio::task::spawn_blocking(move || Keys::load(&dir)).await??;
-    let socket = connect_daemon(&url, token.as_deref(), &identity(&keys.registration())?).await?;
     Ok(Some(Transport {
-        socket: Box::new(socket),
+        token,
+        registration: keys.registration(),
         url,
         private: keys.private(),
         keys: Arc::new(Mutex::new(keys)),
@@ -78,9 +79,44 @@ fn route(
 }
 
 impl Transport {
-    async fn run(mut self, state: ServerState) -> Result<()> {
-        let mut routes = HashMap::new();
+    async fn supervise(self, state: ServerState) -> Result<()> {
+        let key = identity(&self.registration)?;
+        let mut window = Duration::from_secs(1);
+        loop {
+            let connected = tokio::select! {
+                () = state.shutdown.cancelled() => return Ok(()),
+                result = Box::pin(connect_daemon(&self.url,self.token.as_deref(),&key)) => result,
+            };
+            if let Ok(socket) = connected {
+                window = Duration::from_secs(1);
+                self.session(socket, state.clone()).await;
+            } else {
+                tracing::error!("Relay startup failed, retrying");
+            }
+            tokio::select! {
+                () = state.shutdown.cancelled() => return Ok(()),
+                () = tokio::time::sleep(zaino_relay::retry_delay(window)) => {}
+            }
+            window = (window * 2).min(Duration::from_secs(30));
+        }
+    }
+
+    async fn session(&self, socket: Connection, state: ServerState) {
         let mut jobs = tokio::task::JoinSet::new();
+        if self.run(Box::new(socket), state, &mut jobs).await.is_err() {
+            tracing::warn!("Relay disconnected");
+        }
+        // Let each connection cancel its requests and finish cleanup on EOF.
+        while jobs.join_next().await.is_some() {}
+    }
+
+    async fn run(
+        &self,
+        mut socket: Box<Connection>,
+        state: ServerState,
+        jobs: &mut tokio::task::JoinSet<()>,
+    ) -> Result<()> {
+        let mut routes = HashMap::new();
         let (out, mut writes) = mpsc::channel::<(ClientId, Vec<u8>)>(64);
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
@@ -88,12 +124,12 @@ impl Transport {
                 () = state.shutdown.cancelled() => return Ok(()),
                 Some(result) = jobs.join_next() => { result?; },
                 _ = tick.tick() => {
-                    invite::respond(state.paths.data_dir(), self.keys.clone(), &self.url, self.socket.id()).await;
+                    invite::respond(state.paths.data_dir(), self.keys.clone(), &self.url, socket.id()).await;
                 }
                 Some((id, data)) = writes.recv() => {
-                    timeout(super::WRITE_TIMEOUT, self.socket.send(id, &data)).await??;
+                    timeout(super::WRITE_TIMEOUT, socket.send(id, &data)).await??;
                 }
-                event = self.socket.recv_event() => match event? {
+                event = socket.recv_event() => match event? {
                     Event::Attached(id) => {
                         if routes.len() >= super::MAX_CONCURRENT_CONNECTIONS || routes.contains_key(&id) {
                             continue;
@@ -222,15 +258,22 @@ impl Channel for Encrypted {
 }
 
 pub(super) fn spawn(state: &ServerState, conn_tasks: &mut tokio::task::JoinSet<()>) {
+    spawn_at(state, conn_tasks, std::env::var_os("ZAINO_RELAY_URL"));
+}
+fn spawn_at(
+    state: &ServerState,
+    conn_tasks: &mut tokio::task::JoinSet<()>,
+    address: Option<std::ffi::OsString>,
+) {
     let state = state.clone();
     conn_tasks.spawn(async move {
         let started = tokio::select! {
             () = state.shutdown.cancelled() => return,
-            result = Box::pin(start(state.paths.data_dir())) => result,
+            result = Box::pin(start(state.paths.data_dir(),address)) => result,
         };
         match started {
             Ok(Some(relay)) => {
-                if relay.run(state).await.is_err() {
+                if relay.supervise(state).await.is_err() {
                     tracing::warn!("Relay disconnected");
                 }
             }

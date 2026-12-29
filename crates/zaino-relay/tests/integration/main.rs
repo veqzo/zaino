@@ -188,3 +188,72 @@ fn compose_publishes_the_listener_on_loopback() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+// Paused Tokio time otherwise jumps to the next timeout while waiting for TCP.
+fn hold_time_during_io() -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_reader_survives_burst_and_relay_restart_closes_routes() -> anyhow::Result<()> {
+    let clock = hold_time_during_io();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}", listener.local_addr()?);
+    let server = tokio::spawn(serve(listener, None));
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let mut slow = connect_client(&url, None, daemon.id()).await?;
+    let mut fast = connect_client(&url, None, daemon.id()).await?;
+    for n in 0..128 {
+        daemon.send(slow.client_id(), &vec![n; 65536]).await?;
+    }
+    daemon.send(fast.client_id(), &[9]).await?;
+    assert_eq!(fast.recv().await?.1, [9]);
+    for n in 0..128 {
+        assert_eq!(slow.recv().await?.1[0], n);
+    }
+    server.abort();
+    clock.abort();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), daemon.recv())
+            .await?
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_drops_unresponsive_control_route() -> anyhow::Result<()> {
+    let clock = hold_time_during_io();
+    let url = server(None).await?;
+    let daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let client = connect_client(&url, None, daemon.id()).await?;
+    let mut other = connect_client(&url, None, daemon.id()).await?;
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+    let _replacement = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    clock.abort();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), other.recv())
+            .await?
+            .is_err()
+    );
+    drop(client);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_relay_expires_in_eight_seconds() -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}", listener.local_addr()?);
+    let start = tokio::time::Instant::now();
+    assert!(
+        connect_daemon(&url, None, &identity(&[1; 32])?)
+            .await
+            .is_err()
+    );
+    assert!(start.elapsed() <= std::time::Duration::from_millis(8001));
+    Ok(())
+}

@@ -183,6 +183,11 @@ impl ZainoShell {
             return;
         }
         let delay = self.reconnect_backoff.next_delay();
+        let delay = if matches!(self.remote, Some(RemoteTransport::Relay { .. })) {
+            zaino_relay::retry_delay(delay)
+        } else {
+            delay
+        };
         self.connection.set_retry_pending(true);
         self.connection.publish(cx);
         let timer = cx.background_executor().timer(delay);

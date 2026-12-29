@@ -52,11 +52,6 @@ pub(super) async fn respond(dir: &Path, keys: Arc<Mutex<Keys>>, url: &str, id: O
 }
 
 fn clean_responses(dir: &Path) -> Result<()> {
-    // The CLI holds this lock until it consumes the response or times out.
-    let lock = crate::lock_file::open_lock_file(&dir.join("relay-pair.lock"))?;
-    if lock.try_lock().is_err() {
-        return Ok(());
-    }
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if let Some(name) = entry.file_name().to_str()
@@ -64,7 +59,15 @@ fn clean_responses(dir: &Path) -> Result<()> {
             && nonce.parse::<u64>().is_ok_and(|n| n.to_string() == nonce)
             && entry.file_type()?.is_file()
         {
-            std::fs::remove_file(entry.path())?;
+            // The CLI uses try_lock. Idle scans must not compete with new requests.
+            let lock = crate::lock_file::open_lock_file(&dir.join("relay-pair.lock"))?;
+            if lock.try_lock().is_err() {
+                return Ok(());
+            }
+            match std::fs::remove_file(entry.path()) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                result => result?,
+            }
         }
     }
     Ok(())

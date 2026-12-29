@@ -368,20 +368,7 @@ impl SettingsPage {
         else {
             return false;
         };
-        let removed = settings.daemons.remove(index);
-        if let crate::model::settings::RemoteTransport::Relay { target, .. } = removed.transport
-            && let Some(path) = self.settings_path.clone()
-        {
-            let cleanup = self.rt.spawn_blocking(move || target.remove_token(&path));
-            cx.spawn(async move |this, cx| {
-                if !matches!(cleanup.await, Ok(Ok(()))) {
-                    drop(this.update(cx, |_, cx| {
-                        Self::emit_toast("Cannot remove Relay token.", true, cx);
-                    }));
-                }
-            })
-            .detach();
-        }
+        settings.daemons.remove(index);
         self.model.set_client_settings(settings);
         self.model.clear_status();
         self.persist_client_settings(cx);

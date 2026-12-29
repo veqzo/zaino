@@ -156,7 +156,7 @@ fn private_key(path: &Path) -> Result<[u8; 32]> {
 }
 
 impl Target {
-    fn token_name(&self) -> String {
+    pub(super) fn token_name(&self) -> String {
         URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}:{}", self.id, self.relay_url)))
     }
 
@@ -281,4 +281,34 @@ mod tests {
         assert!(std::fs::read(&path)?.eq(&bytes));
         Ok(())
     }
+}
+
+#[test]
+fn remove_token_after_save() -> anyhow::Result<()> {
+    use super::{ClientSettings, RemoteDaemon, RemoteTransport};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.json");
+    let target = Target {
+        id: "synthetic".into(),
+        relay_url: "wss://example.invalid".into(),
+        daemon_pubkey: [0; 32],
+    };
+    let token = dir.path().join("relay").join(target.token_name());
+    fs::create_dir(dir.path().join("relay"))?;
+    fs::write(&token, b"synthetic")?;
+    let mut settings = ClientSettings::default();
+    settings.daemons.push(RemoteDaemon {
+        transport: RemoteTransport::Relay {
+            target,
+            editor: EditorSettings::default(),
+        },
+        label: String::new(),
+    });
+    settings.save_to_path(&path)?;
+    settings.daemons.clear();
+    assert!(settings.save_to_path(dir.path()).is_err());
+    assert!(token.exists());
+    settings.save_to_path(&path)?;
+    assert!(!token.exists());
+    Ok(())
 }

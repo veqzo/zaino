@@ -238,15 +238,22 @@ impl Peer {
             _ = &mut evicted => return,
             result = timeout(
                 super::HANDSHAKE_TIMEOUT,
-                self.handshake(private, keys.clone(), state.shutdown.clone()),
+                self.read_finish(private),
             ) => result,
         };
-        // Closing the receiver makes admission and eviction mutually exclusive.
+        // A blocking authorization cannot be cancelled. Exclude eviction before
+        // starting it so its decision cannot race a refusal.
         evicted.close();
         if evicted.try_recv().is_ok() {
             return;
         }
-        let Ok(Ok((mut channel, key, shutdown))) = handshake else {
+        let decision = match handshake {
+            Ok(Ok((daemon, finish))) => {
+                Self::authorize(daemon, finish, keys.clone(), state.shutdown.clone()).await
+            }
+            _ => Err(anyhow::anyhow!("incomplete Noise handshake")),
+        };
+        let Ok((mut channel, key, shutdown)) = decision else {
             // A refusal is advisory. Only an authenticated confirmation enables RPC.
             drop(self.out.send((self.id, vec![0])).await);
             return;
@@ -269,12 +276,7 @@ impl Peer {
         ))
         .await;
     }
-    async fn handshake(
-        &mut self,
-        private: [u8; 32],
-        keys: Shared,
-        shutdown: CancellationToken,
-    ) -> Result<(noise::Channel, [u8; 32], CancellationToken)> {
+    async fn read_finish(&mut self, private: [u8; 32]) -> Result<(noise::Daemon, Vec<u8>)> {
         let mut daemon = noise::Daemon::new(&private)?;
         let hello = self.rx.recv().await.context("detached")?;
         let reply = daemon.hello(&hello)?;
@@ -285,32 +287,40 @@ impl Peer {
                 self.out.send((self.id, daemon.hello(&hello)?)).await?;
                 continue;
             }
-            return tokio::task::spawn_blocking(move || {
-                let mut keys = keys
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("pairing unavailable"))?;
-                let mut failure = None;
-                let mut peer = None;
-                let result =
-                    daemon.accept(&finish, |key, secret| match keys.authorize(key, secret) {
-                        Ok(ok) => {
-                            peer = Some(*key);
-                            ok
-                        }
-                        Err(err) => {
-                            failure = Some(err);
-                            false
-                        }
-                    });
-                if let Some(err) = failure {
-                    return Err(err);
-                }
-                let channel = result?;
-                let key = peer.context("missing Client key")?;
-                Ok((channel, key, keys.connection(key, &shutdown)))
-            })
-            .await?;
+            return Ok((daemon, finish));
         }
+    }
+
+    async fn authorize(
+        daemon: noise::Daemon,
+        finish: Vec<u8>,
+        keys: Shared,
+        shutdown: CancellationToken,
+    ) -> Result<(noise::Channel, [u8; 32], CancellationToken)> {
+        tokio::task::spawn_blocking(move || {
+            let mut keys = keys
+                .lock()
+                .map_err(|_| anyhow::anyhow!("pairing unavailable"))?;
+            let mut failure = None;
+            let mut peer = None;
+            let result = daemon.accept(&finish, |key, secret| match keys.authorize(key, secret) {
+                Ok(ok) => {
+                    peer = Some(*key);
+                    ok
+                }
+                Err(err) => {
+                    failure = Some(err);
+                    false
+                }
+            });
+            if let Some(err) = failure {
+                return Err(err);
+            }
+            let channel = result?;
+            let key = peer.context("missing Client key")?;
+            Ok((channel, key, keys.connection(key, &shutdown)))
+        })
+        .await?
     }
 }
 

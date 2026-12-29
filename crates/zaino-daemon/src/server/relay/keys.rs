@@ -61,6 +61,7 @@ pub(crate) fn list(dir: &Path) -> Result<Vec<PairedClient>> {
 }
 
 pub(super) struct Keys {
+    pub(super) routes: super::ClientRoutes,
     active: super::HashMap<[u8; 32], super::CancellationToken>,
     identity: Identity,
     file: PathBuf,
@@ -112,6 +113,7 @@ impl Keys {
         noise::Daemon::new(&identity.private)?.hello(&hello)?;
         let clients = read(&file)?;
         Ok(Self {
+            routes: super::ClientRoutes::default(),
             active: super::HashMap::new(),
             identity,
             file,
@@ -129,7 +131,7 @@ impl Keys {
             .or_insert_with(|| shutdown.child_token())
             .child_token()
     }
-    pub(super) fn revoke(&mut self, id: &str) -> Result<()> {
+    pub(super) fn revoke(&mut self, id: &str) -> Result<Vec<super::ClientId>> {
         let mut clients = self.clients.clone();
         let index = clients
             .iter()
@@ -139,9 +141,16 @@ impl Keys {
         self.pending = None;
         // Keep a cancelled token until persistence succeeds so a failed revoke can be retried.
         self.active.entry(*removed.key()).or_default().cancel();
+        let mut ids = Vec::new();
+        for (&id, route) in super::client_routes(&self.routes)?.iter() {
+            if route.key.as_ref() == Some(removed.key()) {
+                route.stop.cancel();
+                ids.push(id);
+            }
+        }
         self.replace(clients)?;
         self.active.remove(removed.key());
-        Ok(())
+        Ok(ids)
     }
     fn replace(&mut self, clients: Vec<Entry>) -> Result<()> {
         ensure!(

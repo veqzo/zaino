@@ -38,19 +38,40 @@ mod tests;
 // A 1 MiB frame takes 17 Noise records. The Client can pipeline it behind
 // the XK finish while the Daemon is still persisting the new key.
 const LIMIT: usize = 128;
+#[derive(Default)]
+struct ClientRoute {
+    key: Option<[u8; 32]>,
+    stop: CancellationToken,
+}
+type ClientRoutes = Arc<Mutex<HashMap<ClientId, ClientRoute>>>;
+
+fn client_routes(
+    clients: &ClientRoutes,
+) -> Result<std::sync::MutexGuard<'_, HashMap<ClientId, ClientRoute>>> {
+    clients
+        .lock()
+        .map_err(|_| anyhow::anyhow!("routes unavailable"))
+}
+type Connected = tokio::sync::watch::Sender<Option<(zaino_relay::DaemonId, Outbound)>>;
 type Outbound = mpsc::Sender<Write>;
 
 enum Write {
     Control(ClientId, Vec<u8>),
-    Record(ClientId, Vec<u8>, CancellationToken),
+    Record(ClientId, Vec<u8>, CancellationToken, &'static str),
     Abort(ClientId),
+    Revoke(Vec<ClientId>, tokio::sync::oneshot::Sender<()>),
 }
 
 async fn next_write(writes: &mut mpsc::Receiver<Write>) -> Option<Write> {
     while let Some(write) = writes.recv().await {
-        if let Write::Record(_, _, stop) = &write
+        if let Write::Record(id, _, stop, path) = &write
             && stop.is_cancelled()
         {
+            tracing::debug!(
+                client_id = id,
+                path,
+                "dropped revoked or cancelled queued Relay record"
+            );
             continue;
         }
         return Some(write);
@@ -60,7 +81,48 @@ async fn next_write(writes: &mut mpsc::Receiver<Write>) -> Option<Write> {
 
 type Shared = Arc<Mutex<Keys>>;
 
+#[derive(Default)]
+struct WriteGate(tokio::sync::Mutex<()>);
+
+impl WriteGate {
+    async fn send(
+        &self,
+        id: ClientId,
+        path: &'static str,
+        stop: Option<&CancellationToken>,
+        send: impl Future<Output = Result<(), zaino_relay::Error>>,
+    ) -> Result<()> {
+        let _guard = self.0.lock().await;
+        if stop.is_some_and(CancellationToken::is_cancelled) {
+            tracing::debug!(
+                client_id = id,
+                path,
+                "dropped revoked or cancelled Relay write"
+            );
+            return Ok(());
+        }
+        tracing::debug!(client_id = id, path, "attempting Relay write");
+        timeout(super::WRITE_TIMEOUT, send).await??;
+        Ok(())
+    }
+
+    async fn revoke(&self, keys: Shared, client: String, out: Option<Outbound>) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let guard = self.0.lock().await;
+        let ids = tokio::task::spawn_blocking(move || {
+            keys.lock()
+                .map_err(|_| anyhow::anyhow!("pairing unavailable"))?
+                .revoke(&client)
+        })
+        .await??;
+        drop(guard);
+        invite::confirm(out, ids, deadline).await
+    }
+}
+
 struct Transport {
+    gate: WriteGate,
+    clients: ClientRoutes,
     token: Option<String>,
     registration: [u8; 32],
     url: String,
@@ -82,8 +144,10 @@ async fn start(dir: &Path, address: Option<std::ffi::OsString>) -> Result<Option
     let dir = dir.to_owned();
     let keys = tokio::task::spawn_blocking(move || Keys::load(&dir)).await??;
     Ok(Some(Transport {
+        gate: WriteGate::default(),
         token,
         registration: keys.registration(),
+        clients: keys.routes.clone(),
         url,
         private: keys.private(),
         keys: Arc::new(Mutex::new(keys)),
@@ -139,7 +203,80 @@ impl Pending {
     }
 }
 
+#[derive(Default)]
+struct Receipts(Vec<(Vec<ClientId>, tokio::sync::oneshot::Sender<()>)>);
+
+impl Receipts {
+    fn confirm(&mut self, id: ClientId) {
+        for (ids, _) in &mut self.0 {
+            ids.retain(|&target| target != id);
+        }
+        for (_, done) in self.0.extract_if(.., |(ids, _)| ids.is_empty()) {
+            if done.send(()).is_err() {
+                tracing::debug!("Relay confirmation arrived after deadline");
+            }
+        }
+    }
+}
+
 impl Transport {
+    async fn dispatch(
+        &self,
+        socket: &mut Connection,
+        routes: &mut Routes,
+        receipts: &mut Receipts,
+        write: Write,
+    ) -> Result<()> {
+        match write {
+            Write::Control(id, data) => {
+                let path = if id == 0 {
+                    "detach"
+                } else if data == [0] {
+                    "refusal"
+                } else {
+                    "handshake"
+                };
+                let stop = if id == 0 {
+                    None
+                } else {
+                    let Some(stop) = client_routes(&self.clients)?
+                        .get(&id)
+                        .map(|route| route.stop.clone())
+                    else {
+                        return Ok(());
+                    };
+                    Some(stop)
+                };
+                self.gate
+                    .send(id, path, stop.as_ref(), socket.send(id, &data))
+                    .await?;
+            }
+            Write::Record(id, data, stop, path) => {
+                self.gate
+                    .send(id, path, Some(&stop), socket.send(id, &data))
+                    .await?;
+            }
+            Write::Revoke(mut ids, done) => {
+                // This command shares the socket writer with every record. Its
+                // receipt cannot overtake a send already in progress.
+                if ids.is_empty() {
+                    ids.push(0);
+                }
+                for &id in &ids {
+                    routes.remove(&id);
+                    timeout(super::WRITE_TIMEOUT, socket.abort_client(id)).await??;
+                }
+                receipts.0.retain(|(_, done)| !done.is_closed());
+                receipts.0.push((ids, done));
+            }
+            Write::Abort(id) => {
+                routes.remove(&id);
+                timeout(super::WRITE_TIMEOUT, socket.abort_client(id)).await??;
+            }
+        }
+        Ok(())
+    }
+
     async fn supervise(self, state: ServerState) -> Result<()> {
         let (connected, current) = tokio::sync::watch::channel(None);
         tokio::select! {
@@ -149,18 +286,14 @@ impl Transport {
                 let mut tick=tokio::time::interval(Duration::from_millis(250));
                 loop {
                     tick.tick().await;
-                    let id=*current.borrow();
-                    invite::respond(state.paths.data_dir(),self.keys.clone(),&self.url,id).await;
+                    let id=current.borrow().clone();
+                    invite::respond(state.paths.data_dir(),&self,id).await;
                 }
             }=>Ok(()),
         }
     }
 
-    async fn reconnect(
-        &self,
-        state: ServerState,
-        connected: tokio::sync::watch::Sender<Option<zaino_relay::DaemonId>>,
-    ) -> Result<()> {
+    async fn reconnect(&self, state: ServerState, connected: Connected) -> Result<()> {
         let key = identity(&self.registration)?;
         let mut window = Duration::from_secs(1);
         loop {
@@ -170,8 +303,7 @@ impl Transport {
             };
             if let Ok(socket) = attempt {
                 window = Duration::from_secs(1);
-                connected.send_replace(Some(socket.id()));
-                self.session(socket, state.clone()).await;
+                self.session(socket, state.clone(), &connected).await;
                 connected.send_replace(None);
             } else {
                 tracing::error!("Relay startup failed, retrying");
@@ -184,9 +316,13 @@ impl Transport {
         }
     }
 
-    async fn session(&self, socket: Connection, state: ServerState) {
+    async fn session(&self, socket: Connection, state: ServerState, connected: &Connected) {
         let mut jobs = tokio::task::JoinSet::new();
-        if self.run(Box::new(socket), state, &mut jobs).await.is_err() {
+        if self
+            .run(Box::new(socket), state, &mut jobs, connected)
+            .await
+            .is_err()
+        {
             tracing::warn!("Relay disconnected");
         }
         // Let each connection cancel its requests and finish cleanup on EOF.
@@ -198,30 +334,33 @@ impl Transport {
         mut socket: Box<Connection>,
         state: ServerState,
         jobs: &mut tokio::task::JoinSet<ClientId>,
+        connected: &Connected,
     ) -> Result<()> {
         let mut routes = HashMap::new();
         let mut pending = Pending::default();
         let (out, mut writes) = mpsc::channel(64);
+        let mut receipts = Receipts::default();
+        // A previous session may have lost its final detach or abort reply.
+        let previous: Vec<_> = client_routes(&self.clients)?.keys().copied().collect();
+        for id in previous {
+            timeout(super::WRITE_TIMEOUT, socket.abort_client(id)).await??;
+        }
+        connected.send_replace(Some((socket.id(), out.clone())));
         loop {
             tokio::select! {
                 () = state.shutdown.cancelled() => return Ok(()),
                 Some(result) = jobs.join_next() => { routes.remove(&result?); },
-                Some(write) = next_write(&mut writes) => match write {
-                    Write::Control(id, data) | Write::Record(id, data, _) => {
-                        timeout(super::WRITE_TIMEOUT, socket.send(id, &data)).await??;
-                    }
-                    Write::Abort(id) => {
-                        routes.remove(&id);
-                        timeout(super::WRITE_TIMEOUT, socket.abort_client(id)).await??;
-                    }
+                Some(write) = next_write(&mut writes) => {
+                    self.dispatch(&mut socket, &mut routes, &mut receipts, write).await?;
                 },
                 event = socket.recv_event() => match event? {
                     Event::Attached(id) => {
                         let Some(evicted) = pending.admit(&mut routes,id) else {
-                            timeout(super::WRITE_TIMEOUT, socket.send(0, &zaino_protocol::relay::encode(id, &[0]))).await??;
+                            self.gate.send(id,"busy",None,socket.send(0, &zaino_protocol::relay::encode(id, &[0]))).await?;
                             continue;
                         };
                         let (tx, rx) = mpsc::channel(LIMIT);
+                        client_routes(&self.clients)?.insert(id,ClientRoute::default());
                         routes.insert(id, tx);
                         let peer = Peer { id, rx, out: out.clone() };
                         let task=peer.run(self.private, self.keys.clone(), state.clone(),evicted);
@@ -232,7 +371,14 @@ impl Transport {
                             id
                         });
                     }
-                    Event::Detached(id) => { routes.remove(&id); }
+                    Event::Detached(id) => {
+                        routes.remove(&id);
+                        client_routes(&self.clients)?.remove(&id);
+                    }
+                    Event::Aborted(id) => {
+                        client_routes(&self.clients)?.remove(&id);
+                        receipts.confirm(id);
+                    }
                     Event::Record(id, data) => {
                         if let Err(mpsc::error::TrySendError::Full(_)) = route(&mut routes,id,data)
                         {
@@ -274,7 +420,14 @@ impl Peer {
         }
         let decision = match handshake {
             Ok(Ok((daemon, finish))) => {
-                Self::authorize(daemon, finish, keys.clone(), state.shutdown.clone()).await
+                Self::authorize(
+                    self.id,
+                    daemon,
+                    finish,
+                    keys.clone(),
+                    state.shutdown.clone(),
+                )
+                .await
             }
             _ => Err(anyhow::anyhow!("incomplete Noise handshake")),
         };
@@ -286,7 +439,10 @@ impl Peer {
         let Ok(confirmation) = channel.confirmation() else {
             return;
         };
-        if !self.send_record(confirmation, &shutdown).await {
+        if !self
+            .send_record(confirmation, &shutdown, "confirmation")
+            .await
+        {
             if shutdown.is_cancelled() {
                 drop(self.out.send(Write::Abort(self.id)).await);
             }
@@ -305,11 +461,16 @@ impl Peer {
         ))
         .await;
     }
-    async fn send_record(&self, record: Vec<u8>, stop: &CancellationToken) -> bool {
+    async fn send_record(
+        &self,
+        record: Vec<u8>,
+        stop: &CancellationToken,
+        path: &'static str,
+    ) -> bool {
         tokio::select! {
             biased;
-            () = stop.cancelled() => false,
-            result = timeout(super::WRITE_TIMEOUT, self.out.send(Write::Record(self.id, record, stop.clone()))) => matches!(result, Ok(Ok(()))),
+            () = stop.cancelled() => { tracing::debug!(client_id=self.id,path,"dropped revoked or cancelled Relay record before enqueue"); false },
+            result = timeout(super::WRITE_TIMEOUT, self.out.send(Write::Record(self.id, record, stop.clone(),path))) => matches!(result, Ok(Ok(()))),
         }
     }
 
@@ -331,6 +492,7 @@ impl Peer {
     }
 
     async fn authorize(
+        id: ClientId,
         daemon: noise::Daemon,
         finish: Vec<u8>,
         keys: Shared,
@@ -342,9 +504,11 @@ impl Peer {
                 .map_err(|_| anyhow::anyhow!("pairing unavailable"))?;
             let mut failure = None;
             let mut peer = None;
+            let mut denied_reconnect = false;
             let result = daemon.accept(&finish, |key, secret| match keys.authorize(key, secret) {
                 Ok(ok) => {
                     peer = Some(*key);
+                    denied_reconnect = !ok && secret.is_none();
                     ok
                 }
                 Err(err) => {
@@ -354,6 +518,12 @@ impl Peer {
             });
             if let Some(err) = failure {
                 return Err(err);
+            }
+            if let Some(route) = client_routes(&keys.routes)?.get_mut(&id) {
+                route.key = peer;
+                if denied_reconnect {
+                    route.stop.cancel();
+                }
             }
             let channel = result?;
             let key = peer.context("missing Client key")?;
@@ -370,11 +540,19 @@ struct Encrypted {
 }
 impl FrameWriter for Encrypted {
     async fn write_frame(&mut self, frame: Frame) -> bool {
+        self.write_records(frame, "reply").await
+    }
+    async fn write_notification(&mut self, frame: Frame) -> bool {
+        self.write_records(frame, "notification").await
+    }
+}
+impl Encrypted {
+    async fn write_records(&mut self, frame: Frame, path: &'static str) -> bool {
         let Ok(records) = self.channel.send(&frame) else {
             return false;
         };
         for record in records {
-            if !self.peer.send_record(record, &self.shutdown).await {
+            if !self.peer.send_record(record, &self.shutdown, path).await {
                 return false;
             }
         }
@@ -396,7 +574,12 @@ impl Channel for Encrypted {
     }
     async fn close(&mut self) {
         // A refusal ends the remote record stream on a graceful disconnect.
-        if !self.peer.send_record(vec![0], &self.shutdown).await && self.shutdown.is_cancelled() {
+        if !self
+            .peer
+            .send_record(vec![0], &self.shutdown, "close")
+            .await
+            && self.shutdown.is_cancelled()
+        {
             drop(self.peer.out.send(Write::Abort(self.peer.id)).await);
         }
     }

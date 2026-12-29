@@ -53,6 +53,7 @@ macro_rules! ensure {
     };
 }
 mod client;
+mod socket;
 pub use client::{Client, Pairing, open, validate_endpoint, validate_url};
 use futures_util::{SinkExt, StreamExt};
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -116,6 +117,8 @@ const ABORT_ROUTE: &[u8] = &[2];
 
 impl Connection {
     /// Discard both queues and disconnect a revoked Client without a graceful drain.
+    /// Wait for the matching `Event::Aborted` before reporting completion.
+    /// Zero requests confirmation when there are no known routes for a key.
     pub async fn abort_client(&mut self, client: ClientId) -> Result<()> {
         self.send(0, &encode(client, ABORT_ROUTE)).await
     }
@@ -338,20 +341,12 @@ struct Route {
     downlink: Direction,
     burst: Arc<Semaphore>,
     tx: mpsc::Sender<Queued>,
-    detach: Option<(ClientId, mpsc::OwnedPermit<Queued>)>,
     finish: Option<tokio::sync::oneshot::Sender<Result<()>>>,
-}
-
-impl Drop for Route {
-    fn drop(&mut self) {
-        if let Some((id, permit)) = self.detach.take() {
-            permit.send(Queued::control(&Event::Detached(id)));
-        }
-    }
 }
 
 #[derive(Clone)]
 struct Routes {
+    sockets: Arc<socket::Sockets>,
     burst: Arc<Semaphore>,
     peers: Arc<Mutex<HashMap<(DaemonId, ClientId), Route>>>,
 }
@@ -421,6 +416,7 @@ pub async fn serve_at(listener: TcpListener, token: Option<String>, url: &str) -
     validate_url(url)?;
     let token = token.map(Arc::<str>::from);
     let routes = Routes {
+        sockets: Arc::default(),
         peers: Arc::default(),
         burst: Arc::new(Semaphore::new(96 * 1024 * 1024)),
     };
@@ -469,20 +465,13 @@ pub async fn serve_at(listener: TcpListener, token: Option<String>, url: &str) -
     }
 }
 
-type LimitedSocket = WebSocketStream<
-    tokio::io::Join<
-        tokio::io::Take<tokio::net::tcp::OwnedReadHalf>,
-        tokio::net::tcp::OwnedWriteHalf,
-    >,
->;
+type LimitedSocket = WebSocketStream<socket::Limited>;
 type Registered = (LimitedSocket, DaemonId, ClientId);
 const READ_LIMIT: u64 = 128 * 1024;
 
 async fn register(stream: TcpStream, token: Option<Arc<str>>, url: &str) -> Result<Registered> {
     timeout(Duration::from_secs(3), async {
-        use tokio::io::AsyncReadExt as _;
-        let (reader, writer) = stream.into_split();
-        let stream = tokio::io::join(reader.take(READ_LIMIT), writer);
+        let stream = socket::Limited::new(stream);
         let config = WebSocketConfig::default()
             .read_buffer_size(8192)
             .max_frame_size(Some(65544))
@@ -510,7 +499,7 @@ async fn register(stream: TcpStream, token: Option<Arc<str>>, url: &str) -> Resu
         } else {
             getrandom::u64()? | 1
         };
-        socket.get_mut().reader_mut().set_limit(READ_LIMIT);
+        socket.get_mut().0.set_limit(READ_LIMIT);
         Ok::<_, Error>((socket, id, client))
     })
     .await?
@@ -518,13 +507,18 @@ async fn register(stream: TcpStream, token: Option<Arc<str>>, url: &str) -> Resu
 
 async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(if client == 0 { 64 * 130 } else { 128 });
+    let mut closing = None;
     let (lifetime, removed) = tokio::sync::oneshot::channel();
     {
         let mut map = routes.peers.lock().await;
 
         ensure!(!map.contains_key(&(id, client)));
-        let (burst, detach, marker) = if client == 0 {
-            (Arc::new(Semaphore::new(24 * 1024 * 1024)), None, None)
+        let (burst, marker) = if client == 0 {
+            ensure!(
+                !routes.sockets.has_clients(id).await,
+                "previous daemon disconnecting"
+            );
+            (Arc::new(Semaphore::new(24 * 1024 * 1024)), None)
         } else {
             ensure!(
                 map.keys()
@@ -548,7 +542,8 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
             daemon
                 .try_send(Queued::control(&Event::Attached(client)))
                 .map_err(|_| Error::Protocol("daemon busy"))?;
-            (owner.burst.clone(), Some((client, permit)), Some(marker))
+            closing = Some((routes.sockets.register((id, client)).await?, permit));
+            (owner.burst.clone(), Some(marker))
         };
         map.insert(
             (id, client),
@@ -559,13 +554,41 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
                 downlink: Direction::new(),
                 burst,
                 tx,
-                detach,
                 finish: Some(lifetime),
             },
         );
     }
 
-    let result = tokio::select! {
+    if let Some((mut abort, detach)) = closing {
+        let (receipt, result) = tokio::select! {
+            biased;
+            receipt = abort.recv() => (receipt,Ok(())),
+            result = transfer(&mut socket,&routes,id,client,&mut rx,removed) => (None,result),
+        };
+        routes.peers.lock().await.remove(&(id, client));
+        drop(rx);
+        routes
+            .sockets
+            .close((id, client), socket, abort, receipt, detach)
+            .await;
+        return result;
+    }
+    let result = forward(&mut socket, &routes, id, client, &mut rx).await;
+    let mut peers = routes.peers.lock().await;
+    routes.sockets.disconnect(id).await;
+    peers.retain(|(peer, _), _| *peer != id);
+    result
+}
+
+async fn transfer(
+    socket: &mut LimitedSocket,
+    routes: &Routes,
+    id: DaemonId,
+    client: ClientId,
+    rx: &mut mpsc::Receiver<Queued>,
+    removed: tokio::sync::oneshot::Receiver<Result<()>>,
+) -> Result<()> {
+    tokio::select! {
         biased;
         finish = removed => {
             if let Ok(decision) = finish {
@@ -577,16 +600,10 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
                     socket.send(Message::Close(None)).await
                 }).await??;
             }
-            return Ok(());
+            Ok(())
         }
-        result = forward(&mut socket, &routes, id, client, &mut rx) => result,
-    };
-    let mut map = routes.peers.lock().await;
-    map.remove(&(id, client));
-    if client == 0 {
-        map.retain(|(peer, _), _| *peer != id);
+        result = forward(socket, routes, id, client, rx) => result,
     }
-    result
 }
 
 #[derive(Default)]
@@ -642,7 +659,7 @@ async fn forward(
                     controls.record()?;
                     // Masked control frames have a two-byte header and a four-byte mask.
                     // Refund only this frame, never an interleaved unfinished record.
-                    let reader = socket.get_mut().reader_mut();
+                    let reader = &mut socket.get_mut().0;
                     reader.set_limit((reader.limit() + 6 + payload.len() as u64).min(READ_LIMIT));
                     continue;
                 }
@@ -652,7 +669,7 @@ async fn forward(
                 }
                 count += 1;
                 ensure!(client == 0 || count <= 128, "rate exceeded");
-                socket.get_mut().reader_mut().set_limit(READ_LIMIT);
+                socket.get_mut().0.set_limit(READ_LIMIT);
                 route(routes, id, client, msg).await?;
             }
         }
@@ -678,9 +695,15 @@ async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) ->
     let (address, body) = decode(data).ok_or(Error::Protocol("invalid envelope"))?;
     if client == 0 && address == 0 {
         if let Some((target, ABORT_ROUTE)) = decode(body) {
-            ensure!(target != 0);
-            // Dropping the finish sender interrupts forward without flushing its socket.
-            routes.peers.lock().await.remove(&(id, target));
+            if target != 0 {
+                timeout(DEADLINE, routes.sockets.abort((id, target))).await??;
+            }
+            let map = routes.peers.lock().await;
+            let daemon = map.get(&(id, 0)).ok_or(Error::Protocol("unknown daemon"))?;
+            daemon
+                .tx
+                .try_send(Queued::control(&Event::Aborted(target)))
+                .map_err(|_| Error::Protocol("daemon busy"))?;
             return Ok(());
         }
         let Some(Event::Detached(target)) = Event::from_frame(data) else {

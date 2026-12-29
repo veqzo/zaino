@@ -360,7 +360,8 @@ async fn pairing_commit_survives_deadline_and_eviction() -> Result<()> {
     let protected = evict.send(()).is_err();
     release.send(())?;
     blocker.await?;
-    let Some(Write::Record(1, confirmation, _)) = next_write(&mut output).await else {
+    let Some(Write::Record(1, confirmation, _, "confirmation")) = next_write(&mut output).await
+    else {
         anyhow::bail!("missing decision")
     };
     channel.verify_confirmation(&confirmation)?;
@@ -381,12 +382,99 @@ async fn revocation_discards_queued_and_blocked_records() -> Result<()> {
     let (out, mut writes) = mpsc::channel(1);
     let (_, rx) = mpsc::channel(1);
     let peer = Peer { id: 1, rx, out };
-    assert!(peer.send_record(vec![1], &stop).await);
-    let mut blocked = Box::pin(peer.send_record(vec![2], &stop));
+    assert!(peer.send_record(vec![1], &stop, "notification").await);
+    let mut blocked = Box::pin(peer.send_record(vec![2], &stop, "notification"));
     assert!(futures_util::poll!(&mut blocked).is_pending());
     keys.revoke(&list(dir.path())?[0].id)?;
     assert!(!blocked.await);
     drop(peer);
     assert!(next_write(&mut writes).await.is_none());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn revoke_waits_for_blocked_transport_and_relay_receipt() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut keys = Keys::load(dir.path())?;
+    let secret = keys.issue()?;
+    assert!(keys.authorize(&[3; 32], Some(&secret))?);
+    let stop = keys.connection([3; 32], &CancellationToken::new());
+    keys.routes.lock().unwrap().insert(
+        7,
+        ClientRoute {
+            key: Some([3; 32]),
+            ..ClientRoute::default()
+        },
+    );
+    let (out, mut writes) = mpsc::channel(2);
+    let (_, rx) = mpsc::channel(1);
+    let peer = Peer {
+        id: 7,
+        rx,
+        out: out.clone(),
+    };
+    let gate = WriteGate::default();
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    let mut write = Box::pin(gate.send(7, "noise", Some(&stop), async {
+        blocked.await.unwrap();
+        Ok(())
+    }));
+    assert!(futures_util::poll!(&mut write).is_pending());
+    assert!(peer.send_record(vec![2], &stop, "notification").await);
+    let client = list(dir.path())?[0].id.clone();
+    let mut revoke = Box::pin(gate.revoke(Arc::new(Mutex::new(keys)), client, Some(out)));
+    assert!(futures_util::poll!(&mut revoke).is_pending());
+    assert!(!stop.is_cancelled());
+    release.send(()).unwrap();
+    write.await?;
+    let task = async {
+        stop.cancelled().await;
+        let Some(Write::Revoke(ids, done)) = next_write(&mut writes).await else {
+            anyhow::bail!("queued record escaped")
+        };
+        assert_eq!(ids, [7]);
+        anyhow::Ok(done)
+    };
+    let done = tokio::select! {
+        result=&mut revoke => anyhow::bail!("early acknowledgment: {result:?}"),
+        result=task=>result?,
+    };
+    assert!(futures_util::poll!(&mut revoke).is_pending());
+    let mut receipts = Receipts(vec![(vec![7], done)]);
+    receipts.confirm(8);
+    assert!(futures_util::poll!(&mut revoke).is_pending());
+    receipts.confirm(7);
+    revoke.await?;
+    gate.send(7, "noise", Some(&stop), async {
+        Err(zaino_relay::Error::Protocol("write after acknowledgment"))
+    })
+    .await?;
+    assert!(!peer.send_record(vec![0], &stop, "close").await);
+    drop(peer);
+    assert!(next_write(&mut writes).await.is_none());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_relay_receipt_never_restores_a_revoked_key() -> Result<()> {
+    for online in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let mut keys = Keys::load(dir.path())?;
+        let secret = keys.issue()?;
+        assert!(keys.authorize(&[3; 32], Some(&secret))?);
+        let id = list(dir.path())?[0].id.clone();
+        let (out, _held) = mpsc::channel(1);
+        let error = WriteGate::default()
+            .revoke(Arc::new(Mutex::new(keys)), id, online.then_some(out))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(if online { "timed out" } else { "disconnected" })
+        );
+        assert!(list(dir.path())?.is_empty());
+        assert!(!Keys::load(dir.path())?.authorize(&[3; 32], None)?);
+    }
     Ok(())
 }

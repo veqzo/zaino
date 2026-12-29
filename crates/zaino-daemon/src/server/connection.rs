@@ -72,6 +72,9 @@ pub(super) async fn handle_connection(
 
 pub(super) trait FrameWriter {
     async fn write_frame(&mut self, frame: Frame) -> bool;
+    async fn write_notification(&mut self, frame: Frame) -> bool {
+        self.write_frame(frame).await
+    }
 }
 
 pub(super) enum Incoming<T> {
@@ -299,7 +302,7 @@ async fn send_notifications<S: FrameWriter>(
         if lists || notif.method != NOTIFY_LISTS_CHANGED {
             match notif.frame(adapt) {
                 Ok(frame) => {
-                    if !socket.write_frame(frame).await {
+                    if !socket.write_notification(frame).await {
                         return false;
                     }
                 }

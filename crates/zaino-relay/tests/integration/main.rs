@@ -415,6 +415,11 @@ async fn revocation_closes_only_the_target_route() -> anyhow::Result<()> {
     assert_eq!(daemon.recv_event().await?, Event::Attached(id));
     daemon.abort_client(id).await?;
     assert_eq!(daemon.recv_event().await?, Event::Detached(id));
+    assert_eq!(daemon.recv_event().await?, Event::Aborted(id));
+    daemon.abort_client(id).await?;
+    assert_eq!(daemon.recv_event().await?, Event::Aborted(id));
+    daemon.abort_client(0).await?;
+    assert_eq!(daemon.recv_event().await?, Event::Aborted(0));
     assert!(client.recv().await.is_err());
     Ok(())
 }

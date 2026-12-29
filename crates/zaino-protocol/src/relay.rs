@@ -56,6 +56,8 @@ pub enum Event {
     Attached(ClientId),
     /// A Client route has ended.
     Detached(ClientId),
+    /// The Relay processed an abort and no longer owns this Client socket.
+    Aborted(ClientId),
     /// An opaque record from a Client.
     Record(ClientId, Vec<u8>),
 }
@@ -70,6 +72,7 @@ impl Event {
         }
         let (id, kind) = decode(body)?;
         match kind {
+            [3] => Some(Self::Aborted(id)),
             [1] => Some(Self::Attached(id)),
             [0] => Some(Self::Detached(id)),
             _ => None,
@@ -80,6 +83,7 @@ impl Event {
     #[must_use]
     pub fn frame(&self) -> Vec<u8> {
         match self {
+            Self::Aborted(id) => encode(0, &encode(*id, &[3])),
             Self::Attached(id) => encode(0, &encode(*id, &[1])),
             Self::Detached(id) => encode(0, &encode(*id, &[0])),
             Self::Record(id, body) => encode(*id, body),

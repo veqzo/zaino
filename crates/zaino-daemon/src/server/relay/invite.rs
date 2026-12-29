@@ -1,11 +1,7 @@
-use super::{Duration, Keys};
+use super::Duration;
 use anyhow::{Result, bail};
 use qrcode::render::unicode::Dense1x2;
-use std::{
-    io::Write,
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::{io::Write, path::Path};
 use zaino_protocol::relay::RelayAction;
 use zaino_relay::{DaemonId, Pairing};
 
@@ -45,8 +41,12 @@ pub(crate) fn request(dir: &Path, action: RelayAction) -> Result<Option<String>>
     bail!("no response from Relay-enabled Daemon")
 }
 
-pub(super) async fn respond(dir: &Path, keys: Arc<Mutex<Keys>>, url: &str, id: Option<DaemonId>) {
-    if process_request(dir, keys, url, id).await.is_err() {
+pub(super) async fn respond(
+    dir: &Path,
+    transport: &super::Transport,
+    connected: Option<(DaemonId, super::Outbound)>,
+) {
+    if process_request(dir, transport, connected).await.is_err() {
         tracing::warn!("Relay pairing request failed");
     }
 }
@@ -75,9 +75,8 @@ fn clean_responses(dir: &Path) -> Result<()> {
 
 async fn process_request(
     dir: &Path,
-    keys: Arc<Mutex<Keys>>,
-    url: &str,
-    id: Option<DaemonId>,
+    transport: &super::Transport,
+    connected: Option<(DaemonId, super::Outbound)>,
 ) -> Result<()> {
     let request = dir.join(REQUEST);
     let root = dir.to_owned();
@@ -89,15 +88,21 @@ async fn process_request(
     tokio::fs::remove_file(request).await?;
     let (nonce, action): (u64, RelayAction) = serde_json::from_slice(&bytes)?;
     let response = dir.join(format!("relay-pair-{nonce}"));
-    let relay_url = url.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let mut keys = keys
-            .lock()
-            .map_err(|_| anyhow::anyhow!("pairing unavailable"))?;
-        let result = match action {
-            RelayAction::List => Ok(None),
-            RelayAction::Revoke { client } => keys.revoke(&client).map(|()| None),
-            RelayAction::Pair => (|| {
+    let relay_url = transport.url.clone();
+    let keys = transport.keys.clone();
+    let (id, out) = connected.unzip();
+    let result = match action {
+        RelayAction::List => Ok(None),
+        RelayAction::Revoke { client } => transport
+            .gate
+            .revoke(keys, client, out)
+            .await
+            .map(|()| None),
+        RelayAction::Pair => {
+            tokio::task::spawn_blocking(move || {
+                let mut keys = keys
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("pairing unavailable"))?;
                 let pairing = Pairing {
                     relay_url,
                     daemon_id: id.ok_or_else(|| anyhow::anyhow!("Relay disconnected"))?,
@@ -105,10 +110,32 @@ async fn process_request(
                     one_time_secret: keys.issue()?,
                 };
                 anyhow::Ok(Some(pairing.uri()?))
-            })(),
+            })
+            .await?
         }
-        .map_err(|e| e.to_string());
-        super::keys::save(&response, &serde_json::to_vec(&result)?)
+    }
+    .map_err(|e| e.to_string());
+    tokio::task::spawn_blocking(move || super::keys::save(&response, &serde_json::to_vec(&result)?))
+        .await?
+}
+
+pub(super) async fn confirm(
+    out: Option<super::Outbound>,
+    ids: Vec<super::ClientId>,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    let Some(out) = out else {
+        bail!("key revoked but Relay disconnected")
+    };
+    let (done, receipt) = tokio::sync::oneshot::channel();
+    match tokio::time::timeout_at(deadline, async {
+        out.send(super::Write::Revoke(ids, done)).await.ok()?;
+        receipt.await.ok()
     })
-    .await?
+    .await
+    {
+        Ok(Some(())) => Ok(()),
+        Ok(None) => bail!("key revoked but Relay disconnected before confirmation"),
+        Err(_) => bail!("key revoked but Relay confirmation timed out"),
+    }
 }

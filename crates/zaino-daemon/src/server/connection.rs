@@ -260,17 +260,28 @@ async fn finish_request<S: FrameWriter>(
         return false;
     };
     if let Some(resp) = resp {
-        let sent = send_response(socket, method.as_deref(), &resp).await;
-        // Flush the acknowledgment before cancellation closes this socket.
-        if stop {
-            state.shutdown.cancel();
-        }
+        let response = send_response(socket, method.as_deref(), &resp);
+        let sent = if stop {
+            stop_after(response, &state.shutdown).await
+        } else {
+            response.await
+        };
         if !sent {
             return false;
         }
     }
     requests.holds_notifications()
         || send_notifications(socket, held, requests.client.as_ref()).await
+}
+
+/// An accepted stop takes effect even when revocation drops this connection mid-write.
+async fn stop_after<T>(
+    acknowledgment: impl std::future::Future<Output = T>,
+    shutdown: &CancellationToken,
+) -> T {
+    // Flush the acknowledgment before cancellation closes this socket.
+    let _stop = shutdown.clone().drop_guard();
+    acknowledgment.await
 }
 
 /// Returns `false` when the socket is gone.
@@ -614,4 +625,19 @@ fn parse_request(raw: &str) -> Result<JsonRpcRequest, Box<JsonRpcResponse>> {
             JsonRpcError::invalid_request(format!("invalid JSON-RPC 2.0 request: {err}")),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CancellationToken, stop_after};
+
+    #[tokio::test]
+    async fn accepted_stop_survives_a_dropped_acknowledgment() {
+        let shutdown = CancellationToken::new();
+        let mut stop = Box::pin(stop_after(std::future::pending::<()>(), &shutdown));
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        assert!(!shutdown.is_cancelled());
+        drop(stop);
+        assert!(shutdown.is_cancelled());
+    }
 }

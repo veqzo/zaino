@@ -329,10 +329,14 @@ async fn relay_limits_attachments_per_daemon() -> anyhow::Result<()> {
 async fn relay_limits_unregistered_connections() -> anyhow::Result<()> {
     let url = server(None).await?;
     let mut peers = Vec::new();
-    for _ in 0..16 {
+    for _ in 0..64 {
         peers.push(connect_async(&url).await?);
     }
-    assert!(connect_async(&url).await.is_err());
+    let _daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), peers[0].0.next()).await?,
+        None | Some(Err(_))
+    ));
     Ok(())
 }
 

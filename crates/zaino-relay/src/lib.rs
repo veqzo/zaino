@@ -254,34 +254,57 @@ pub async fn serve(listener: TcpListener, token: Option<String>) -> Result<()> {
         peers: Arc::default(),
         records: Arc::new(Semaphore::new(4096)),
     };
-    let registrations = Arc::new(Semaphore::new(16));
+    let mut pending = std::collections::VecDeque::new();
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         #[expect(
             clippy::disallowed_methods,
             reason = "retry_accept delays retries after listener errors."
         )]
-        let (stream, _) = retry_accept(|| listener.accept()).await?;
-        let routes = routes.clone();
-        let token = token.clone();
-        while tasks.try_join_next().is_some() {}
+        let accept = retry_accept(|| listener.accept());
+        tokio::pin!(accept);
+        let (stream, _) = loop {
+            tokio::select! {
+                biased;
+                Some(_) = tasks.join_next() => {}
+                result = next_registration(&mut pending) => {
+                    if let Ok(registered) = result && tasks.len() < 96 {
+                        tasks.spawn(handle(registered, routes.clone()));
+                    }
+                }
+                accepted = &mut accept => break accepted?,
+            }
+        };
         if tasks.len() >= 96 {
             continue;
         }
-        let Ok(registration) = registrations.clone().try_acquire_owned() else {
-            continue;
-        };
-        tasks.spawn(async move { handle(stream, routes, token, registration).await });
+        if pending.len() == 64 {
+            pending.pop_front();
+        }
+        pending.push_back(Box::pin(register(stream, token.clone())));
     }
 }
 
-async fn handle(
-    stream: TcpStream,
-    routes: Routes,
-    token: Option<Arc<str>>,
-    registration: OwnedSemaphorePermit,
-) -> Result<()> {
-    let (mut socket, id, client) = timeout(DEADLINE, async {
+type Registered = (WebSocketStream<TcpStream>, DaemonId, ClientId);
+
+async fn next_registration<F: Future<Output = Result<Registered>>>(
+    pending: &mut std::collections::VecDeque<std::pin::Pin<Box<F>>>,
+) -> Result<Registered> {
+    use std::task::Poll;
+    std::future::poll_fn(|cx| {
+        for (index, task) in pending.iter_mut().enumerate() {
+            if let Poll::Ready(result) = task.as_mut().poll(cx) {
+                pending.remove(index);
+                return Poll::Ready(result);
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn register(stream: TcpStream, token: Option<Arc<str>>) -> Result<Registered> {
+    timeout(Duration::from_secs(3), async {
         let config = WebSocketConfig::default()
             .max_frame_size(Some(65544))
             .max_message_size(Some(65544));
@@ -310,7 +333,10 @@ async fn handle(
         };
         Ok::<_, Error>((socket, id, client))
     })
-    .await??;
+    .await?
+}
+
+async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<()> {
     let (tx, rx) = mpsc::channel(if client == 0 { 512 } else { 256 });
     let (lifetime, removed) = tokio::sync::oneshot::channel();
     {
@@ -350,7 +376,7 @@ async fn handle(
             },
         );
     }
-    drop(registration);
+
     let result = tokio::select! {
         biased;
         _ = removed => return Ok(()),

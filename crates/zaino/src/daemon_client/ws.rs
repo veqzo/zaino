@@ -513,7 +513,15 @@ impl DaemonClient for WsDaemonClient {
             let params = InitializeParams {
                 protocol_version: ProtocolVersion::CURRENT,
                 nonce: Some(nonce),
-                client_name: zaino_protocol::ClientName::new("zaino"),
+                client_name: {
+                    let host = gethostname::gethostname();
+                    let name = zaino_protocol::ClientName::new(&host.to_string_lossy());
+                    if name.as_str().trim().is_empty() {
+                        zaino_protocol::ClientName::new("zaino")
+                    } else {
+                        name
+                    }
+                },
                 client_version: env!("CARGO_PKG_VERSION").to_owned(),
                 capabilities: ClientCapabilities {
                     session_progress: true,
@@ -1130,7 +1138,7 @@ mod start_limit_tests {
 
 #[cfg(test)]
 #[tokio::test]
-async fn relay_queue_refuses_new_request_and_keeps_first() {
+async fn relay_queue_refuses_new_request_and_keeps_first() -> anyhow::Result<()> {
     let (tx, mut rx) = mpsc::channel(1);
     let client = WsDaemonClient {
         endpoint: "relay:test".into(),
@@ -1147,8 +1155,19 @@ async fn relay_queue_refuses_new_request_and_keeps_first() {
         futures_util::poll!(&mut second),
         Poll::Ready(Err(DaemonClientError::QueueFull))
     ));
-    assert!(matches!(
-        rx.recv().await,
-        Some(OutboundCommand::Request { id: 1, .. })
-    ));
+    let Some(OutboundCommand::Request { id: 1, frame, .. }) = rx.recv().await else {
+        anyhow::bail!("missing initialize")
+    };
+    let request: Value = serde_json::from_str(&frame.into_string())?;
+    let host = gethostname::gethostname();
+    let name = zaino_protocol::ClientName::new(&host.to_string_lossy());
+    assert_eq!(
+        request["params"]["client_name"],
+        if name.as_str().trim().is_empty() {
+            "zaino"
+        } else {
+            name.as_str()
+        }
+    );
+    Ok(())
 }

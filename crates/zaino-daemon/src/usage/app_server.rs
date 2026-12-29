@@ -549,7 +549,7 @@ fn spawn_app_server(
     reader: &AppServerUsageReader,
     working_dir: &Path,
 ) -> Option<AppServerChild> {
-    let mut command = Command::new(program);
+    let mut command = crate::arena::async_child(program);
     command.args(leading_args);
     command.args(reader.args);
     strip_secret_env(&mut command);

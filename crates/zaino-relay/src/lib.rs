@@ -159,6 +159,7 @@ impl Connection {
 async fn binary<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
 ) -> Result<Vec<u8>> {
+    let mut controls = Controls::default();
     loop {
         match socket
             .next()
@@ -166,7 +167,7 @@ async fn binary<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             .ok_or(Error::Protocol("route closed"))??
         {
             Message::Binary(data) => return Ok(data.to_vec()),
-            Message::Ping(_) | Message::Pong(_) => {}
+            Message::Ping(_) | Message::Pong(_) => controls.record()?,
             _ => return Err(Error::Protocol("expected binary message")),
         }
     }
@@ -185,6 +186,15 @@ pub async fn connect_daemon(
 pub async fn connect_client(url: &str, token: Option<&str>, id: DaemonId) -> Result<Connection> {
     timeout(DEADLINE, connect(url, token, id, None)).await?
 }
+fn registration_proof(url: &str, challenge: &[u8]) -> Vec<u8> {
+    [
+        b"zaino/relay/registration/v1\0".as_slice(),
+        url.as_bytes(),
+        challenge,
+    ]
+    .concat()
+}
+
 async fn connect(
     url: &str,
     token: Option<&str>,
@@ -201,7 +211,11 @@ async fn connect(
         let challenge = binary(&mut socket).await?;
         ensure!(challenge.len() == 32);
         socket
-            .send(Message::binary(key.sign(&challenge).as_ref().to_vec()))
+            .send(Message::binary(
+                key.sign(&registration_proof(url, &challenge))
+                    .as_ref()
+                    .to_vec(),
+            ))
             .await?;
     }
     let client = u64::from_be_bytes(binary(&mut socket).await?.as_slice().try_into()?);
@@ -228,6 +242,7 @@ impl Queued {
 }
 
 struct Route {
+    records: Arc<Semaphore>,
     tx: mpsc::Sender<Queued>,
     detach: Option<(ClientId, mpsc::OwnedPermit<Queued>)>,
     _lifetime: tokio::sync::oneshot::Sender<()>,
@@ -244,44 +259,114 @@ impl Drop for Route {
 #[derive(Clone)]
 struct Routes {
     peers: Arc<Mutex<HashMap<(DaemonId, ClientId), Route>>>,
-    records: Arc<Semaphore>,
+}
+
+#[derive(Default)]
+struct Reports {
+    last: Option<Instant>,
+    suppressed: u64,
+}
+
+impl Reports {
+    fn record(&mut self, reason: &'static str) {
+        if self
+            .last
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(5))
+        {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return;
+        }
+        tracing::warn!(
+            reason,
+            suppressed = self.suppressed,
+            "Relay connection ended"
+        );
+        self.last = Some(Instant::now());
+        self.suppressed = 0;
+    }
+}
+
+fn reason(error: &Error) -> &'static str {
+    match error {
+        Error::Protocol(message) => message,
+        Error::Timeout(_) => "deadline exceeded",
+        _ => "transport or registration failure",
+    }
 }
 
 /// Serve connections with bounded registration and forwarding.
 pub async fn serve(listener: TcpListener, token: Option<String>) -> Result<()> {
+    let url = format!("ws://{}", listener.local_addr()?);
+    serve_at(listener, token, &url).await
+}
+
+/// Serve at an operator-provided public URL, including behind a TLS proxy.
+pub async fn serve_at(listener: TcpListener, token: Option<String>, url: &str) -> Result<()> {
+    validate_url(url)?;
     let token = token.map(Arc::<str>::from);
     let routes = Routes {
         peers: Arc::default(),
-        records: Arc::new(Semaphore::new(4096)),
     };
-    let registrations = Arc::new(Semaphore::new(16));
+    let mut reports = Reports::default();
+    let mut pending = std::collections::VecDeque::new();
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         #[expect(
             clippy::disallowed_methods,
             reason = "retry_accept delays retries after listener errors."
         )]
-        let (stream, _) = retry_accept(|| listener.accept()).await?;
-        let routes = routes.clone();
-        let token = token.clone();
-        while tasks.try_join_next().is_some() {}
+        let accept = retry_accept(|| listener.accept());
+        tokio::pin!(accept);
+        let (stream, _) = loop {
+            tokio::select! {
+                biased;
+                Some(outcome) = tasks.join_next() => reports.record(match outcome {
+                    Ok(Err(error)) => reason(&error),
+                    Ok(Ok(())) => "route removed",
+                    Err(_) => "task stopped",
+                }),
+                result = next_registration(&mut pending) => {
+                    match result {
+                        Ok(registered) if tasks.len() < 96 => { tasks.spawn(handle(registered,routes.clone())); }
+                        Ok(_) => reports.record("connection limit"),
+                        Err(error) => reports.record(reason(&error)),
+                    }
+                }
+                accepted = &mut accept => break accepted?,
+            }
+        };
         if tasks.len() >= 96 {
+            reports.record("connection limit");
             continue;
         }
-        let Ok(registration) = registrations.clone().try_acquire_owned() else {
-            continue;
-        };
-        tasks.spawn(async move { handle(stream, routes, token, registration).await });
+        if pending.len() == 64 {
+            reports.record("pending handshake evicted");
+            pending.pop_front();
+        }
+        pending.push_back(Box::pin(register(stream, token.clone(), url)));
     }
 }
 
-async fn handle(
-    stream: TcpStream,
-    routes: Routes,
-    token: Option<Arc<str>>,
-    registration: OwnedSemaphorePermit,
-) -> Result<()> {
-    let (mut socket, id, client) = timeout(DEADLINE, async {
+type Registered = (WebSocketStream<TcpStream>, DaemonId, ClientId);
+
+async fn next_registration<F: Future<Output = Result<Registered>>>(
+    pending: &mut std::collections::VecDeque<std::pin::Pin<Box<F>>>,
+) -> Result<Registered> {
+    use std::task::Poll;
+    std::future::poll_fn(|cx| {
+        for (index, task) in pending.iter_mut().enumerate() {
+            if let Poll::Ready(result) = task.as_mut().poll(cx) {
+                pending.remove(index);
+                return Poll::Ready(result);
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn register(stream: TcpStream, token: Option<Arc<str>>, url: &str) -> Result<Registered> {
+    timeout(Duration::from_secs(3), async {
         let config = WebSocketConfig::default()
             .max_frame_size(Some(65544))
             .max_message_size(Some(65544));
@@ -302,7 +387,7 @@ async fn handle(
             socket.send(Message::binary(challenge.to_vec())).await?;
             let proof = binary(&mut socket).await?;
             ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, id.0)
-                .verify(&challenge, &proof)
+                .verify(&registration_proof(url, &challenge), &proof)
                 .map_err(|_| Error::Protocol("registration denied"))?;
             0
         } else {
@@ -310,15 +395,18 @@ async fn handle(
         };
         Ok::<_, Error>((socket, id, client))
     })
-    .await??;
+    .await?
+}
+
+async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<()> {
     let (tx, rx) = mpsc::channel(if client == 0 { 512 } else { 256 });
     let (lifetime, removed) = tokio::sync::oneshot::channel();
     {
         let mut map = routes.peers.lock().await;
 
         ensure!(!map.contains_key(&(id, client)));
-        let detach = if client == 0 {
-            None
+        let (records, detach) = if client == 0 {
+            (Arc::new(Semaphore::new(128)), None)
         } else {
             ensure!(
                 map.keys()
@@ -327,10 +415,8 @@ async fn handle(
                     < 64,
                 "daemon busy"
             );
-            let daemon = &map
-                .get(&(id, 0))
-                .ok_or(Error::Protocol("unknown daemon"))?
-                .tx;
+            let owner = map.get(&(id, 0)).ok_or(Error::Protocol("unknown daemon"))?;
+            let daemon = &owner.tx;
             // Keep space for detach even if incoming records fill the queue.
             let permit = daemon
                 .clone()
@@ -339,18 +425,19 @@ async fn handle(
             daemon
                 .try_send(Queued::control(&Event::Attached(client)))
                 .map_err(|_| Error::Protocol("daemon busy"))?;
-            Some((client, permit))
+            (owner.records.clone(), Some((client, permit)))
         };
         map.insert(
             (id, client),
             Route {
+                records,
                 tx,
                 detach,
                 _lifetime: lifetime,
             },
         );
     }
-    drop(registration);
+
     let result = tokio::select! {
         biased;
         _ = removed => return Ok(()),
@@ -364,6 +451,27 @@ async fn handle(
     result
 }
 
+#[derive(Default)]
+struct Controls {
+    window: Option<Instant>,
+    count: usize,
+}
+
+impl Controls {
+    fn record(&mut self) -> Result<()> {
+        if self
+            .window
+            .is_none_or(|start| start.elapsed() >= Duration::from_secs(1))
+        {
+            self.window = Some(Instant::now());
+            self.count = 0;
+        }
+        self.count += 1;
+        ensure!(self.count <= 256, "control rate exceeded");
+        Ok(())
+    }
+}
+
 async fn forward(
     socket: &mut WebSocketStream<TcpStream>,
     routes: &Routes,
@@ -371,6 +479,7 @@ async fn forward(
     client: ClientId,
     mut rx: mpsc::Receiver<Queued>,
 ) -> Result<()> {
+    let mut controls = Controls::default();
     let mut window = Instant::now();
     let mut count = 0;
     let mut last_read = Instant::now();
@@ -391,7 +500,7 @@ async fn forward(
             incoming = socket.next(), if client != 0 || count < 512 => {
                 last_read = Instant::now();
                 let msg = incoming.ok_or(Error::Protocol("closed"))??;
-                if matches!(msg, Message::Ping(_) | Message::Pong(_)) { continue; }
+                if matches!(msg, Message::Ping(_) | Message::Pong(_)) { controls.record()?; continue; }
                 if window.elapsed() >= Duration::from_secs(1) {
                     window = Instant::now();
                     count = 0;
@@ -409,12 +518,20 @@ async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) ->
         return Err(Error::Protocol("expected binary message"));
     };
     let (address, _) = decode(data).ok_or(Error::Protocol("invalid envelope"))?;
+    if client == 0 && address == 0 {
+        let Some(Event::Detached(target)) = Event::from_frame(data) else {
+            return Err(Error::Protocol("invalid control"));
+        };
+        ensure!(target != 0);
+        routes.peers.lock().await.remove(&(id, target));
+        return Ok(());
+    }
     ensure!(address != 0 && (client == 0 || client == address));
     let target = if client == 0 { address } else { 0 };
     let mut map = routes.peers.lock().await;
     ensure!(map.contains_key(&(id, client)));
     if let Some(peer) = map.get(&(id, target))
-        && routes
+        && peer
             .records
             .clone()
             .try_acquire_owned()

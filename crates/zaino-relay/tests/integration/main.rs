@@ -177,6 +177,15 @@ fn compose_publishes_the_listener_on_loopback() -> anyhow::Result<()> {
     let compose: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(include_str!("../../../../compose.relay.yaml"))?;
     let relay = &compose["services"]["relay"];
+    assert_eq!(relay["pids_limit"], 128);
+    assert_eq!(relay["cpus"], 2);
+    assert_eq!(relay["ulimits"]["nofile"]["hard"], 512);
+    for line in include_str!("../../Dockerfile")
+        .lines()
+        .filter(|s| s.starts_with("FROM "))
+    {
+        assert!(line.contains("@sha256:"));
+    }
     let port = "${ZAINO_RELAY_PORT:-8080}";
     assert_eq!(
         relay["ports"][0].as_str(),
@@ -320,10 +329,14 @@ async fn relay_limits_attachments_per_daemon() -> anyhow::Result<()> {
 async fn relay_limits_unregistered_connections() -> anyhow::Result<()> {
     let url = server(None).await?;
     let mut peers = Vec::new();
-    for _ in 0..16 {
+    for _ in 0..64 {
         peers.push(connect_async(&url).await?);
     }
-    assert!(connect_async(&url).await.is_err());
+    let _daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), peers[0].0.next()).await?,
+        None | Some(Err(_))
+    ));
     Ok(())
 }
 
@@ -360,5 +373,128 @@ async fn relay_excludes_control_frames_from_record_limit() -> anyhow::Result<()>
             .1,
         [42]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn relay_bounds_control_frames() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let (mut client, _) = connect_async(&url).await?;
+    let mut hello = vec![0];
+    hello.extend(daemon.id().bytes());
+    client.send(Message::binary(hello)).await?;
+    let mut record = client.next().await.unwrap()?.into_data().to_vec();
+    record.push(42);
+    for _ in 0..257 {
+        if client
+            .send(Message::Pong(tokio_tungstenite::tungstenite::Bytes::new()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    drop(client.send(Message::binary(record)).await);
+    assert!(matches!(
+        daemon.recv_event().await?,
+        zaino_protocol::relay::Event::Attached(_)
+    ));
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), daemon.recv_event()).await??,
+        zaino_protocol::relay::Event::Detached(_)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn relay_honors_daemon_detach() -> anyhow::Result<()> {
+    use zaino_protocol::relay::Event;
+    let (mut daemon, mut client) = pair().await?;
+    let id = client.client_id();
+    assert_eq!(daemon.recv_event().await?, Event::Attached(id));
+    daemon
+        .send(0, &zaino_protocol::relay::encode(id, &[0]))
+        .await?;
+    assert_eq!(daemon.recv_event().await?, Event::Detached(id));
+    assert!(client.recv().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn tenant_backlog_is_bounded() -> anyhow::Result<()> {
+    use zaino_protocol::relay::Event;
+    let url = server(None).await?;
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let mut other = connect_daemon(&url, None, &identity(&[2; 32])?).await?;
+    let mut healthy = connect_client(&url, None, other.id()).await?;
+    let slow = connect_client(&url, None, daemon.id()).await?;
+    let record = vec![1; 65536];
+    for _ in 0..256 {
+        daemon.send(slow.client_id(), &record).await?;
+    }
+    other.send(healthy.client_id(), b"live").await?;
+    assert_eq!(healthy.recv().await?.1, b"live");
+    assert_eq!(
+        daemon.recv_event().await?,
+        Event::Attached(slow.client_id())
+    );
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), daemon.recv_event()).await??,
+        Event::Detached(slow.client_id())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bare_signature_is_refused() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let key = identity(&[1; 32])?;
+    let (mut socket, _) = connect_async(&url).await?;
+    let mut claim = vec![1];
+    claim.extend(key.public_key().as_ref());
+    socket.send(Message::binary(claim)).await?;
+    let challenge = socket.next().await.unwrap()?.into_data();
+    socket
+        .send(Message::binary(key.sign(&challenge).as_ref().to_vec()))
+        .await?;
+    assert!(!matches!(socket.next().await, Some(Ok(Message::Binary(_)))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn refusals_are_logged_without_tokens_or_floods() -> anyhow::Result<()> {
+    #[derive(Clone, Default)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Capture::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let url = server(Some("synthetic-secret".into())).await?;
+    for _ in 0..16 {
+        assert!(
+            connect_daemon(&url, Some("bad-secret"), &identity(&[1; 32])?)
+                .await
+                .is_err()
+        );
+    }
+    tokio::task::yield_now().await;
+    let text = String::from_utf8(log.0.lock().unwrap().clone())?;
+    assert!(text.contains("access denied"), "{text:?}");
+    assert!(!text.contains("secret"));
+    assert!(text.lines().count() <= 2);
     Ok(())
 }

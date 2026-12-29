@@ -6,12 +6,19 @@ services:
       dockerfile: crates/zaino-relay/Dockerfile
     environment:
       ZAINO_RELAY_BIND: "0.0.0.0:${ZAINO_RELAY_PORT:-8080}"
+      ZAINO_RELAY_PUBLIC_URL: ${ZAINO_RELAY_PUBLIC_URL:-ws://127.0.0.1:${ZAINO_RELAY_PORT:-8080}}
       ZAINO_RELAY_TOKEN: ${ZAINO_RELAY_TOKEN:-}
     ports:
       - "127.0.0.1:${ZAINO_RELAY_PORT:-8080}:${ZAINO_RELAY_PORT:-8080}"
     networks: [relay]
     restart: unless-stopped
     mem_limit: 512m
+    pids_limit: 128
+    cpus: 2
+    ulimits:
+      nofile:
+        soft: 512
+        hard: 512
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

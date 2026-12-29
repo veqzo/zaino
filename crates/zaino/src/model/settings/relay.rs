@@ -38,6 +38,27 @@ impl EditorSettings {
 }
 
 impl super::ClientSettings {
+    pub(super) fn remove_obsolete_tokens(
+        &self,
+        previous: Option<Self>,
+        path: &Path,
+    ) -> Result<(), super::ClientSettingsError> {
+        use super::{ClientSettingsError, RemoteTransport};
+        if let Some(previous) = previous {
+            for daemon in previous.daemons {
+                if let RemoteTransport::Relay { target, .. } = daemon.transport
+                    && !self.daemons.iter().any(|entry| matches!(&entry.transport,
+                        RemoteTransport::Relay {target: kept,..} if kept.token_name() == target.token_name()))
+                {
+                    target.remove_token(path).map_err(|source| ClientSettingsError::Write {
+                        path: path.to_owned(), source
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn relay_editor(&self, daemon: &str) -> Option<&EditorSettings> {
         self.daemons
             .iter()
@@ -281,4 +302,34 @@ mod tests {
         assert!(std::fs::read(&path)?.eq(&bytes));
         Ok(())
     }
+}
+
+#[test]
+fn remove_token_after_save() -> anyhow::Result<()> {
+    use super::{ClientSettings, RemoteDaemon, RemoteTransport};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.json");
+    let target = Target {
+        id: "synthetic".into(),
+        relay_url: "wss://example.invalid".into(),
+        daemon_pubkey: [0; 32],
+    };
+    let token = dir.path().join("relay").join(target.token_name());
+    fs::create_dir(dir.path().join("relay"))?;
+    fs::write(&token, b"synthetic")?;
+    let mut settings = ClientSettings::default();
+    settings.daemons.push(RemoteDaemon {
+        transport: RemoteTransport::Relay {
+            target,
+            editor: EditorSettings::default(),
+        },
+        label: String::new(),
+    });
+    settings.save_to_path(&path)?;
+    settings.daemons.clear();
+    assert!(settings.save_to_path(dir.path()).is_err());
+    assert!(token.exists());
+    settings.save_to_path(&path)?;
+    assert!(!token.exists());
+    Ok(())
 }

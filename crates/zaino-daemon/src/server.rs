@@ -639,7 +639,7 @@ async fn the_head_timer_follows_a_branch_switch_only_for_a_connected_client() ->
     let registry = paths.data_dir().join("workspaces.json");
     let repo = dir.path().join("repo");
     let git = |args: &[&str]| -> anyhow::Result<()> {
-        let status = std::process::Command::new("git")
+        let status = crate::arena::child("git")
             .arg("-C")
             .arg(&repo)
             .args(args)

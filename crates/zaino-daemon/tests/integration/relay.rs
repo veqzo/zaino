@@ -37,6 +37,8 @@ async fn relay_pair_and_reconnect() -> Result<()> {
     let request = dir.path().join("data/relay-pair.request");
     std::fs::create_dir_all(dir.path().join("data"))?;
     std::fs::write(&request, b"bad")?;
+    let stale = dir.path().join("data/relay-pair-123");
+    std::fs::write(&stale, b"synthetic")?;
     let _daemon = Child(
         command()
             .args(["serve", "--bind", "127.0.0.1:0"])
@@ -57,22 +59,11 @@ async fn relay_pair_and_reconnect() -> Result<()> {
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("██"));
     let uri = String::from_utf8(output.stdout)?;
+    assert!(!stale.exists());
     assert!(!uri.contains(token));
     let pairing = Pairing::parse(uri.trim())?;
     assert_eq!(pairing.relay_url, url);
-    let mut refused = Vec::new();
-    for _ in 0..33 {
-        let mut peer = zaino_relay::connect_client(&url, Some(token), pairing.daemon_id).await?;
-        peer.send(peer.client_id(), b"bad hello").await?;
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), peer.recv())
-                .await??
-                .1,
-            [0]
-        );
-        refused.push(peer);
-    }
-    drop(refused);
+    check_refusals(&pairing, token).await?;
     let key = noise::generate_keypair()?;
     for secret in [Some(&pairing.one_time_secret), None] {
         let mut client = zaino_relay::open(
@@ -165,6 +156,30 @@ async fn relay_pair_and_reconnect() -> Result<()> {
     assert!(String::from_utf8_lossy(&failed.stderr).contains("paired_clients.json"));
     assert_eq!(std::fs::read(file)?, b"[broken");
     relay.abort();
+    Ok(())
+}
+
+async fn check_refusals(pairing: &Pairing, token: &str) -> Result<()> {
+    let url = &pairing.relay_url;
+    let mut refused = Vec::new();
+    for _ in 0..33 {
+        let mut peer = zaino_relay::connect_client(url, Some(token), pairing.daemon_id).await?;
+        peer.send(peer.client_id(), b"bad hello").await?;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), peer.recv())
+                .await??
+                .1,
+            [0]
+        );
+        refused.push(peer);
+    }
+    for mut peer in refused {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), peer.recv())
+                .await?
+                .is_err()
+        );
+    }
     Ok(())
 }
 

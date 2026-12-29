@@ -394,7 +394,7 @@ impl AcpClient {
         let executable = program.as_deref().unwrap_or(spec.program.as_path());
         #[cfg(windows)]
         check_windows_command(executable, &spec.args)?;
-        let mut cmd = Command::new(executable);
+        let mut cmd = crate::arena::child(executable);
         cmd.args(&spec.args)
             .current_dir(cwd)
             .envs(&spec.env)

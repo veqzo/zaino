@@ -166,13 +166,19 @@ impl Transport {
                 event = socket.recv_event() => match event? {
                     Event::Attached(id) => {
                         if routes.len() >= super::MAX_CONCURRENT_CONNECTIONS || routes.contains_key(&id) {
+                            timeout(super::WRITE_TIMEOUT, socket.send(0, &zaino_protocol::relay::encode(id, &[0]))).await??;
                             continue;
                         }
                         let (tx, rx) = mpsc::channel(LIMIT);
                         routes.insert(id, tx);
                         let peer = Peer { id, rx, out: out.clone() };
                         let task=peer.run(self.private, self.keys.clone(), state.clone());
-                        jobs.spawn(async move { task.await; id });
+                        let close = out.clone();
+                        jobs.spawn(async move {
+                            task.await;
+                            drop(close.send((0, zaino_protocol::relay::encode(id, &[0]))).await);
+                            id
+                        });
                     }
                     Event::Detached(id) => { routes.remove(&id); }
                     Event::Record(id, data) => {

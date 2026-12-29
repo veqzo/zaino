@@ -2229,3 +2229,27 @@ fn settings_reject_drift_and_disabled_lints() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn daemon_children_use_token_free_commands() -> anyhow::Result<()> {
+    let root = workspace_root().join("crates/zaino-daemon/src");
+    let mut files = Vec::new();
+    collect_rs_files(&root, &mut files)?;
+    for file in files {
+        let path = file
+            .strip_prefix(&root)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if is_test_only_path(&path) || path == "arena.rs" {
+            continue;
+        }
+        let source = fs::read_to_string(&file)?;
+        for line in source.lines().take(production_line_count(&source)) {
+            assert!(
+                !line.contains("Command::new("),
+                "use arena child constructors in {path}"
+            );
+        }
+    }
+    Ok(())
+}

@@ -33,13 +33,15 @@ pub(crate) enum EditorError {
         #[source]
         source: std::io::Error,
     },
-    /// Opening a URL editor target failed.
-    #[error("failed to open editor URL: {source}")]
-    OpenUrl {
-        /// Underlying OS error.
-        #[source]
-        source: std::io::Error,
-    },
+}
+
+/// Result of one editor action; URL targets are opened by the UI with `open_url`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EditorLaunch {
+    /// A subprocess was started to open the file.
+    Opened,
+    /// The UI must open this URL with the platform opener.
+    Url(String),
 }
 
 /// Splits `template` into argv tokens, then substitutes placeholders inside each token.
@@ -406,15 +408,15 @@ impl Editor {
         Ok(url)
     }
 
-    pub(crate) fn open(&self, resolved: &str, line: Option<u32>) -> Result<(), String> {
+    pub(crate) fn open(&self, resolved: &str, line: Option<u32>) -> Result<EditorLaunch, String> {
         match self.mode {
             EditorMode::Disabled(reason) => Err(reason.to_owned()),
-            EditorMode::Url => {
-                let url = self.url_for(resolved, line).map_err(str::to_owned)?;
-                open::that_detached(&url)
-                    .map_err(|source| EditorError::OpenUrl { source }.to_string())
-            }
+            EditorMode::Url => self
+                .url_for(resolved, line)
+                .map(EditorLaunch::Url)
+                .map_err(str::to_owned),
             EditorMode::Command => launch(&self.template, resolved, line, self.host.as_deref())
+                .map(|()| EditorLaunch::Opened)
                 .map_err(|err| err.to_string()),
         }
     }
@@ -423,10 +425,12 @@ impl Editor {
         &self,
         store: PathBuf,
         relative: String,
-    ) -> Result<(), String> {
+    ) -> Result<EditorLaunch, String> {
         // Only a native local Store can be checked against the Client filesystem.
         if !self.remote && self.paths.is_none() {
-            return launch_store_file(&self.template, store, relative).await;
+            return launch_store_file(&self.template, store, relative)
+                .await
+                .map(|()| EditorLaunch::Opened);
         }
         let relative = StoreRelativePath::parse(&relative).ok_or("Invalid Store file path")?;
         let path = self.file(&store.to_string_lossy(), relative.as_str())?;
@@ -481,8 +485,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        Arc, BTreeMap, ClientSettings, Editor, EditorError, build_argv, launch, launch_store_file,
-        store_file_path,
+        Arc, BTreeMap, ClientSettings, Editor, EditorError, EditorLaunch, build_argv, launch,
+        launch_store_file, store_file_path,
     };
     use crate::model::settings::relay::{self, EditorSettings};
     use crate::model::settings::{RemoteDaemon, RemoteTransport};
@@ -545,10 +549,10 @@ mod tests {
         let remote = Editor::new(&settings, Some(daemon), None);
         assert_eq!(remote.path("/repo/a b").as_deref(), Ok("/repo/a b"));
         assert_eq!(
-            remote
-                .url_for("/repo/a#b/%2e%2e/file.rs", Some(7))
-                .as_deref(),
-            Ok("https://vscode.dev/tunnel/dev/repo/a%23b/%252e%252e/file.rs?line=7")
+            remote.open("/repo/a#b/%2e%2e/file.rs", Some(7)),
+            Ok(EditorLaunch::Url(
+                "https://vscode.dev/tunnel/dev/repo/a%23b/%252e%252e/file.rs?line=7".into()
+            ))
         );
     }
 

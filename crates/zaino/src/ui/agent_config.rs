@@ -463,7 +463,13 @@ impl AgentConfigFiles {
             drop(this.update(cx, |view, cx| {
                 view.editor_busy = false;
                 match outcome {
-                    Ok(Ok(())) => view.model.set_message("Opened in external editor"),
+                    Ok(Ok(crate::editor::EditorLaunch::Opened)) => {
+                        view.model.set_message("Opened in external editor");
+                    }
+                    Ok(Ok(crate::editor::EditorLaunch::Url(url))) => {
+                        cx.open_url(&url);
+                        view.model.set_message("Opened in external editor");
+                    }
                     Ok(Err(err)) => {
                         cx.emit(crate::ui::EditorFailure(err.clone()));
                         view.model.set_error(err);

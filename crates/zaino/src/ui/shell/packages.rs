@@ -140,7 +140,7 @@ impl SkillPackagesPage {
         self.spawn_packages_op(
             cx,
             future,
-            move |view_model, result| {
+            move |view_model, result, _cx| {
                 view_model.apply_load_result(generation, result);
             },
             move |view_model| view_model.fail_load(generation),
@@ -156,7 +156,7 @@ impl SkillPackagesPage {
     ) where
         T: Send + 'static,
         Fut: Future<Output = T> + Send + 'static,
-        Apply: FnOnce(&mut SkillPackagesViewModel, T) + 'static,
+        Apply: FnOnce(&mut SkillPackagesViewModel, T, &mut Context<Self>) + 'static,
         Lost: FnOnce(&mut SkillPackagesViewModel) + 'static,
     {
         let runtime = Arc::clone(&self.runtime);
@@ -170,7 +170,7 @@ impl SkillPackagesPage {
             drop(this.update(cx, |page, cx| {
                 let toast_id = page.model.toast_id();
                 match outcome {
-                    Ok(result) => apply(&mut page.model, result),
+                    Ok(result) => apply(&mut page.model, result, cx),
                     Err(_) => on_lost(&mut page.model),
                 }
                 if page.model.toast_id() != toast_id
@@ -248,7 +248,7 @@ impl SkillPackagesPage {
         self.spawn_packages_op(
             cx,
             future,
-            move |view_model, result| {
+            move |view_model, result, _cx| {
                 view_model.apply_discover_result(generation, result);
             },
             move |view_model| view_model.fail_discover(generation),
@@ -273,7 +273,7 @@ impl SkillPackagesPage {
         self.spawn_packages_op(
             cx,
             future,
-            |view_model, result| {
+            |view_model, result, _cx| {
                 view_model.apply_install_result(result);
             },
             SkillPackagesViewModel::fail_install,
@@ -292,7 +292,7 @@ impl SkillPackagesPage {
         self.spawn_packages_op(
             cx,
             future,
-            |view_model, result| {
+            |view_model, result, _cx| {
                 view_model.apply_check_updates_result(result);
             },
             SkillPackagesViewModel::fail_check_updates,
@@ -316,7 +316,7 @@ impl SkillPackagesPage {
         self.spawn_packages_op(
             cx,
             future,
-            move |view_model, result| {
+            move |view_model, result, _cx| {
                 view_model.apply_update_result(&apply_name, result, false);
             },
             move |view_model| view_model.fail_update(&lost_name),
@@ -340,7 +340,7 @@ impl SkillPackagesPage {
         self.spawn_packages_op(
             cx,
             future,
-            move |view_model, result| {
+            move |view_model, result, _cx| {
                 view_model.apply_update_result(&apply_name, result, true);
             },
             move |view_model| view_model.fail_update(&lost_name),
@@ -364,7 +364,7 @@ impl SkillPackagesPage {
         self.spawn_packages_op(
             cx,
             future,
-            move |view_model, result| {
+            move |view_model, result, _cx| {
                 view_model.apply_remove_result(&apply_name, result);
             },
             move |view_model| view_model.fail_remove(&lost_name),
@@ -405,7 +405,15 @@ impl SkillPackagesPage {
         self.spawn_packages_op(
             cx,
             future,
-            move |view_model, result| {
+            move |view_model, result, cx| {
+                let result = match result {
+                    Ok(crate::editor::EditorLaunch::Url(url)) => {
+                        cx.open_url(&url);
+                        Ok(())
+                    }
+                    Ok(crate::editor::EditorLaunch::Opened) => Ok(()),
+                    Err(err) => Err(err),
+                };
                 view_model.apply_editor_result(&file, result);
             },
             SkillPackagesViewModel::fail_editor_launch,

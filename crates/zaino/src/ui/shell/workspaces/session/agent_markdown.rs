@@ -424,7 +424,13 @@ impl ZainoShell {
         cx.spawn(async move |this, cx| {
             let result = job.await;
             drop(this.update(cx, |shell, cx| match result {
-                Ok(Ok(())) => shell.show_toast(opened, false, cx),
+                Ok(Ok(crate::editor::EditorLaunch::Opened)) => {
+                    shell.show_toast(opened, false, cx);
+                }
+                Ok(Ok(crate::editor::EditorLaunch::Url(url))) => {
+                    cx.open_url(&url);
+                    shell.show_toast(opened, false, cx);
+                }
                 Ok(Err(e)) => shell.show_toast(e, true, cx),
                 Err(e) => shell.show_toast(e.to_string(), true, cx),
             }));

@@ -48,6 +48,27 @@ impl super::ClientSettings {
                 _ => None,
             })
     }
+
+    pub(crate) fn set_relay_editor(&mut self, daemon: &str, editor: EditorSettings) -> bool {
+        let Some(entry) = self
+            .daemons
+            .iter_mut()
+            .find(|entry| entry.transport.id() == daemon)
+        else {
+            return false;
+        };
+        let super::RemoteTransport::Relay {
+            editor: current, ..
+        } = &mut entry.transport
+        else {
+            return false;
+        };
+        if *current == editor {
+            return false;
+        }
+        *current = editor;
+        true
+    }
 }
 
 pub(crate) fn validate_url_template(template: &str) -> Result<(), &'static str> {

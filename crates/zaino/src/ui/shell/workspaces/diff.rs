@@ -1417,28 +1417,6 @@ fn separator_view(hunk: &Hunk, sticky: bool) -> Div {
 }
 
 impl ZainoShell {
-    fn open_changed_file(
-        &mut self,
-        editor: crate::editor::Editor,
-        full: String,
-        name: String,
-        line: u32,
-        cx: &mut Context<Self>,
-    ) {
-        let job = self
-            .tokio_rt
-            .spawn_blocking(move || editor.open(&full, Some(line)));
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            drop(this.update(cx, |shell, cx| match result {
-                Ok(Ok(())) => shell.show_toast(format!("Opened {name} in editor"), false, cx),
-                Ok(Err(e)) => shell.show_toast(e, true, cx),
-                Err(e) => shell.show_toast(e.to_string(), true, cx),
-            }));
-        })
-        .detach();
-    }
-
     pub(super) fn render_diff(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let drawer = &self.workspace_shell.drawer;
         let body = div()

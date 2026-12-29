@@ -199,7 +199,13 @@ impl EffectiveConfigView {
             let outcome = task.await;
             drop(this.update(cx, |view, cx| {
                 match outcome {
-                    Ok(Ok(())) => view.model.finish_action("Opened in external editor"),
+                    Ok(Ok(crate::editor::EditorLaunch::Opened)) => {
+                        view.model.finish_action("Opened in external editor");
+                    }
+                    Ok(Ok(crate::editor::EditorLaunch::Url(url))) => {
+                        cx.open_url(&url);
+                        view.model.finish_action("Opened in external editor");
+                    }
                     Ok(Err(err)) => {
                         cx.emit(crate::ui::EditorFailure(err.clone()));
                         view.model.fail_action(err);

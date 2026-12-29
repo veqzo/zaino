@@ -47,6 +47,13 @@ pub(super) async fn handle_initialize(
 
     let paths = state.paths.clone();
     let machine = run_blocking(move || Ok(resolve_optional_machine(&paths))).await?;
+    if let Some(peer) = state.relay_peer.clone() {
+        run_blocking(move || {
+            peer.rename(parsed.client_name)
+                .map_err(|e| JsonRpcError::domain_error(e.to_string()))
+        })
+        .await?;
+    }
     *client = Some(parsed.capabilities);
 
     to_json(&InitializeResult {

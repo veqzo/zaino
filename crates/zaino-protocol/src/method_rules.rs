@@ -185,7 +185,7 @@ impl Method {
             | Self::UsageGet
             | Self::UsageRefresh
             | Self::RtkStatus => MethodRule::quick(self.as_str(), RepeatRule::Read),
-            Self::SessionUpload | Self::WorkspaceCreateWorktree | Self::WorkspaceRunScript => {
+            Self::RelayManage | Self::SessionUpload | Self::WorkspaceCreateWorktree | Self::WorkspaceRunScript => {
                 MethodRule::quick(self.as_str(), RepeatRule::NeedsId)
             }
             // Archive waits behind a running Workspace script.

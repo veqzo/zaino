@@ -1,5 +1,38 @@
 //! Binary Relay routing envelope. The connection binds the Daemon address.
 
+/// Change the Relay invitation or allow-list.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RelayAction {
+    /// Read the current allow-list.
+    List,
+    /// Replace the pending invitation.
+    Pair,
+    /// Disconnect a paired Client and remove its key.
+    Revoke {
+        /// Encoded public key from the Client list.
+        client: String,
+    },
+}
+
+/// Relay Settings after an action.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct RelaySettings {
+    /// Current paired Clients.
+    pub clients: Vec<PairedClient>,
+    /// One-time URI returned only to the caller that requested it.
+    pub uri: Option<String>,
+}
+
+/// A paired Client identified by its encoded public key.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct PairedClient {
+    /// Stable identifier for revocation.
+    pub id: String,
+    /// Last name supplied during initialization.
+    pub name: crate::ClientName,
+}
+
 /// Zero identifies the Daemon. Other values identify individual Client connections.
 pub type ClientId = u64;
 

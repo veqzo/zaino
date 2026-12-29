@@ -5,31 +5,39 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
+use zaino_protocol::relay::RelayAction;
 use zaino_relay::{DaemonId, Pairing};
 
 const REQUEST: &str = "relay-pair.request";
 
 pub(crate) fn pair(dir: &Path, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
+    let uri =
+        request(dir, RelayAction::Pair)?.ok_or_else(|| anyhow::anyhow!("missing invitation"))?;
+    writeln!(out, "{uri}")?;
+    use qrcode::render::unicode::Dense1x2;
+    let qr = qrcode::QrCode::new(&uri)?
+        .render::<Dense1x2>()
+        .dark_color(Dense1x2::Light)
+        .light_color(Dense1x2::Dark)
+        .build();
+    writeln!(err, "{qr}")?;
+    Ok(())
+}
+
+pub(crate) fn request(dir: &Path, action: RelayAction) -> Result<Option<String>> {
     let lock = crate::lock_file::open_lock_file(&dir.join("relay-pair.lock"))?;
     lock.try_lock()?;
     let nonce = getrandom::u64()?;
     let response = dir.join(format!("relay-pair-{nonce}"));
     let request = dir.join(REQUEST);
-    super::keys::save(&request, &nonce.to_be_bytes())?;
+    super::keys::save(&request, &serde_json::to_vec(&(nonce, action))?)?;
     let started = tokio::time::Instant::now();
     while started.elapsed() < Duration::from_secs(10) {
         if response.try_exists()? {
             let uri = std::fs::read_to_string(&response)?;
             std::fs::remove_file(response)?;
-            writeln!(out, "{uri}")?;
-            use qrcode::render::unicode::Dense1x2;
-            let qr = qrcode::QrCode::new(&uri)?
-                .render::<Dense1x2>()
-                .dark_color(Dense1x2::Light)
-                .light_color(Dense1x2::Dark)
-                .build();
-            writeln!(err, "{qr}")?;
-            return Ok(());
+            return serde_json::from_str::<Result<Option<String>, String>>(&uri)?
+                .map_err(anyhow::Error::msg);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -55,20 +63,28 @@ async fn process_request(
         result => result?,
     };
     tokio::fs::remove_file(request).await?;
-    let nonce = u64::from_be_bytes(bytes.as_slice().try_into()?);
+    let (nonce, action): (u64, RelayAction) = serde_json::from_slice(&bytes)?;
     let response = dir.join(format!("relay-pair-{nonce}"));
     let relay_url = url.to_owned();
     tokio::task::spawn_blocking(move || {
         let mut keys = keys
             .lock()
             .map_err(|_| anyhow::anyhow!("pairing unavailable"))?;
-        let pairing = Pairing {
-            relay_url,
-            daemon_id: id,
-            daemon_pubkey: keys.public(),
-            one_time_secret: keys.issue()?,
-        };
-        super::keys::save(&response, pairing.uri()?.as_bytes())
+        let result = match action {
+            RelayAction::List => Ok(None),
+            RelayAction::Revoke { client } => keys.revoke(&client).map(|()| None),
+            RelayAction::Pair => (|| {
+                let pairing = Pairing {
+                    relay_url,
+                    daemon_id: id,
+                    daemon_pubkey: keys.public(),
+                    one_time_secret: keys.issue()?,
+                };
+                pairing.uri().map(Some)
+            })(),
+        }
+        .map_err(|e| e.to_string());
+        super::keys::save(&response, &serde_json::to_vec(&result)?)
     })
     .await?
 }

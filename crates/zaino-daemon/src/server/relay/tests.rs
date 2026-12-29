@@ -250,7 +250,8 @@ async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
     expect_closed(&mut alice).await?;
     expect_closed(&mut bob).await?;
     let (server, _jobs) = start().await?;
-    pause(2).await;
+    // An invitation requires a registered Daemon. The paused clock can outrun key loading.
+    assert!(invite().await?.daemon_id == first.daemon_id);
     let mut alice = open(a.private, None)
         .await
         .context("Alice after Daemon restart")?;

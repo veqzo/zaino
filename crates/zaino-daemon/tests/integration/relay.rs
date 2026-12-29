@@ -291,3 +291,36 @@ async fn list_sessions_repeatedly(client: &mut zaino_relay::Client) -> Result<()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn relay_offline_revoke() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = dir.path().join("store");
+    zaino_config::init_store(&zaino_config::StoreRoot::new(store.clone()))?;
+    let data = dir.path().join("data");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}", listener.local_addr()?);
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
+        cmd.env("ZAINO_HOME", dir.path())
+            .env("ZAINO_DATA_DIR", &data)
+            .env("ZAINO_CONFIG_DIR", dir.path().join("config"))
+            .env("ZAINO_STORE_DIR", &store)
+            .env("ZAINO_RELAY_URL", &url);
+        cmd
+    };
+    let _daemon = Child(
+        command()
+            .args(["serve", "--bind", "127.0.0.1:0"])
+            .stdin(Stdio::piped())
+            .spawn()?,
+    );
+    let _silent = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
+    let result = command().args(["relay", "revoke", "unknown"]).output()?;
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("unknown paired Client"),
+        "{:?}",
+        result.stderr
+    );
+    Ok(())
+}

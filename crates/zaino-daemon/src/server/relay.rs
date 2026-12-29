@@ -96,6 +96,22 @@ fn route(
 
 impl Transport {
     async fn supervise(self, state: ServerState) -> Result<()> {
+        let (connected,current)=tokio::sync::watch::channel(None);
+        tokio::select!{
+            result=self.reconnect(state.clone(),connected)=>result,
+            ()=async {
+                // CLI requests arrive as files without an in-process wakeup, even during backoff.
+                let mut tick=tokio::time::interval(Duration::from_millis(250));
+                loop {
+                    tick.tick().await;
+                    let id=*current.borrow();
+                    invite::respond(state.paths.data_dir(),self.keys.clone(),&self.url,id).await;
+                }
+            }=>Ok(()),
+        }
+    }
+
+    async fn reconnect(&self,state:ServerState,connected:tokio::sync::watch::Sender<Option<zaino_relay::DaemonId>>)->Result<()> {
         let key = identity(&self.registration)?;
         let mut window = Duration::from_secs(1);
         loop {
@@ -105,7 +121,9 @@ impl Transport {
             };
             if let Ok(socket) = connected {
                 window = Duration::from_secs(1);
+                connected.send_replace(Some(socket.id()));
                 self.session(socket, state.clone()).await;
+                connected.send_replace(None);
             } else {
                 tracing::error!("Relay startup failed, retrying");
             }
@@ -134,14 +152,10 @@ impl Transport {
     ) -> Result<()> {
         let mut routes = HashMap::new();
         let (out, mut writes) = mpsc::channel::<(ClientId, Vec<u8>)>(64);
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
             tokio::select! {
                 () = state.shutdown.cancelled() => return Ok(()),
                 Some(result) = jobs.join_next() => { routes.remove(&result?); },
-                _ = tick.tick() => {
-                    invite::respond(state.paths.data_dir(), self.keys.clone(), &self.url, socket.id()).await;
-                }
                 Some((id, data)) = writes.recv() => {
                     timeout(super::WRITE_TIMEOUT, socket.send(id, &data)).await??;
                 }

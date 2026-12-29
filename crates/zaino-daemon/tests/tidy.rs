@@ -2348,7 +2348,7 @@ fn tcp_accept_check_rejects_direct_accept_and_allows_retry_helpers() -> anyhow::
         [".accept()"]
     );
 
-    let allowed = r#"
+    let allowed = r"
         async fn accept_with_retry(listener: &TcpListener) {
             let _ = listener.accept().await;
         }
@@ -2361,7 +2361,7 @@ fn tcp_accept_check_rejects_direct_accept_and_allows_retry_helpers() -> anyhow::
                 let _ = socket.accept().await;
             }
         }
-    "#;
+    ";
     assert_eq!(
         tcp_accept_calls("zaino-relay/src/lib.rs", allowed, &ACCEPT_SITES)?,
         Vec::<String>::new()

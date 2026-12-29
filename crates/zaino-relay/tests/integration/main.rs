@@ -420,3 +420,28 @@ async fn relay_honors_daemon_detach() -> anyhow::Result<()> {
     assert!(client.recv().await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn tenant_backlog_is_bounded() -> anyhow::Result<()> {
+    use zaino_protocol::relay::Event;
+    let url = server(None).await?;
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let mut other = connect_daemon(&url, None, &identity(&[2; 32])?).await?;
+    let mut healthy = connect_client(&url, None, other.id()).await?;
+    let slow = connect_client(&url, None, daemon.id()).await?;
+    let record = vec![1; 65536];
+    for _ in 0..256 {
+        daemon.send(slow.client_id(), &record).await?;
+    }
+    other.send(healthy.client_id(), b"live").await?;
+    assert_eq!(healthy.recv().await?.1, b"live");
+    assert_eq!(
+        daemon.recv_event().await?,
+        Event::Attached(slow.client_id())
+    );
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), daemon.recv_event()).await??,
+        Event::Detached(slow.client_id())
+    );
+    Ok(())
+}

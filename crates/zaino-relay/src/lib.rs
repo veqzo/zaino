@@ -229,6 +229,7 @@ impl Queued {
 }
 
 struct Route {
+    records: Arc<Semaphore>,
     tx: mpsc::Sender<Queued>,
     detach: Option<(ClientId, mpsc::OwnedPermit<Queued>)>,
     _lifetime: tokio::sync::oneshot::Sender<()>,
@@ -245,7 +246,6 @@ impl Drop for Route {
 #[derive(Clone)]
 struct Routes {
     peers: Arc<Mutex<HashMap<(DaemonId, ClientId), Route>>>,
-    records: Arc<Semaphore>,
 }
 
 /// Serve connections with bounded registration and forwarding.
@@ -253,7 +253,6 @@ pub async fn serve(listener: TcpListener, token: Option<String>) -> Result<()> {
     let token = token.map(Arc::<str>::from);
     let routes = Routes {
         peers: Arc::default(),
-        records: Arc::new(Semaphore::new(4096)),
     };
     let mut pending = std::collections::VecDeque::new();
     let mut tasks = tokio::task::JoinSet::new();
@@ -344,8 +343,8 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
         let mut map = routes.peers.lock().await;
 
         ensure!(!map.contains_key(&(id, client)));
-        let detach = if client == 0 {
-            None
+        let (records, detach) = if client == 0 {
+            (Arc::new(Semaphore::new(128)), None)
         } else {
             ensure!(
                 map.keys()
@@ -354,10 +353,8 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
                     < 64,
                 "daemon busy"
             );
-            let daemon = &map
-                .get(&(id, 0))
-                .ok_or(Error::Protocol("unknown daemon"))?
-                .tx;
+            let owner = map.get(&(id, 0)).ok_or(Error::Protocol("unknown daemon"))?;
+            let daemon = &owner.tx;
             // Keep space for detach even if incoming records fill the queue.
             let permit = daemon
                 .clone()
@@ -366,11 +363,12 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
             daemon
                 .try_send(Queued::control(&Event::Attached(client)))
                 .map_err(|_| Error::Protocol("daemon busy"))?;
-            Some((client, permit))
+            (owner.records.clone(), Some((client, permit)))
         };
         map.insert(
             (id, client),
             Route {
+                records,
                 tx,
                 detach,
                 _lifetime: lifetime,
@@ -471,7 +469,7 @@ async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) ->
     let mut map = routes.peers.lock().await;
     ensure!(map.contains_key(&(id, client)));
     if let Some(peer) = map.get(&(id, target))
-        && routes
+        && peer
             .records
             .clone()
             .try_acquire_owned()

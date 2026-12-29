@@ -186,6 +186,15 @@ pub async fn connect_daemon(
 pub async fn connect_client(url: &str, token: Option<&str>, id: DaemonId) -> Result<Connection> {
     timeout(DEADLINE, connect(url, token, id, None)).await?
 }
+fn registration_proof(url: &str, challenge: &[u8]) -> Vec<u8> {
+    [
+        b"zaino/relay/registration/v1\0".as_slice(),
+        url.as_bytes(),
+        challenge,
+    ]
+    .concat()
+}
+
 async fn connect(
     url: &str,
     token: Option<&str>,
@@ -202,7 +211,11 @@ async fn connect(
         let challenge = binary(&mut socket).await?;
         ensure!(challenge.len() == 32);
         socket
-            .send(Message::binary(key.sign(&challenge).as_ref().to_vec()))
+            .send(Message::binary(
+                key.sign(&registration_proof(url, &challenge))
+                    .as_ref()
+                    .to_vec(),
+            ))
             .await?;
     }
     let client = u64::from_be_bytes(binary(&mut socket).await?.as_slice().try_into()?);
@@ -250,6 +263,13 @@ struct Routes {
 
 /// Serve connections with bounded registration and forwarding.
 pub async fn serve(listener: TcpListener, token: Option<String>) -> Result<()> {
+    let url = format!("ws://{}", listener.local_addr()?);
+    serve_at(listener, token, &url).await
+}
+
+/// Serve at an operator-provided public URL, including behind a TLS proxy.
+pub async fn serve_at(listener: TcpListener, token: Option<String>, url: &str) -> Result<()> {
+    validate_url(url)?;
     let token = token.map(Arc::<str>::from);
     let routes = Routes {
         peers: Arc::default(),
@@ -281,7 +301,7 @@ pub async fn serve(listener: TcpListener, token: Option<String>) -> Result<()> {
         if pending.len() == 64 {
             pending.pop_front();
         }
-        pending.push_back(Box::pin(register(stream, token.clone())));
+        pending.push_back(Box::pin(register(stream, token.clone(), url)));
     }
 }
 
@@ -303,7 +323,7 @@ async fn next_registration<F: Future<Output = Result<Registered>>>(
     .await
 }
 
-async fn register(stream: TcpStream, token: Option<Arc<str>>) -> Result<Registered> {
+async fn register(stream: TcpStream, token: Option<Arc<str>>, url: &str) -> Result<Registered> {
     timeout(Duration::from_secs(3), async {
         let config = WebSocketConfig::default()
             .max_frame_size(Some(65544))
@@ -325,7 +345,7 @@ async fn register(stream: TcpStream, token: Option<Arc<str>>) -> Result<Register
             socket.send(Message::binary(challenge.to_vec())).await?;
             let proof = binary(&mut socket).await?;
             ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, id.0)
-                .verify(&challenge, &proof)
+                .verify(&registration_proof(url, &challenge), &proof)
                 .map_err(|_| Error::Protocol("registration denied"))?;
             0
         } else {

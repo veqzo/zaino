@@ -16,6 +16,7 @@ async fn main() -> Result<()> {
         })
         .transpose()?
         .filter(|s| !s.is_empty());
-    zaino_relay::serve(TcpListener::bind(address).await?, token).await?;
+    let public = env::var("ZAINO_RELAY_PUBLIC_URL").context("missing ZAINO_RELAY_PUBLIC_URL")?;
+    zaino_relay::serve_at(TcpListener::bind(address).await?, token, &public).await?;
     Ok(())
 }

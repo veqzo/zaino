@@ -445,3 +445,19 @@ async fn tenant_backlog_is_bounded() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn bare_signature_is_refused() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let key = identity(&[1; 32])?;
+    let (mut socket, _) = connect_async(&url).await?;
+    let mut claim = vec![1];
+    claim.extend(key.public_key().as_ref());
+    socket.send(Message::binary(claim)).await?;
+    let challenge = socket.next().await.unwrap()?.into_data();
+    socket
+        .send(Message::binary(key.sign(&challenge).as_ref().to_vec()))
+        .await?;
+    assert!(!matches!(socket.next().await, Some(Ok(Message::Binary(_)))));
+    Ok(())
+}

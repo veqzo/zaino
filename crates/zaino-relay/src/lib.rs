@@ -458,6 +458,14 @@ async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) ->
         return Err(Error::Protocol("expected binary message"));
     };
     let (address, _) = decode(data).ok_or(Error::Protocol("invalid envelope"))?;
+    if client == 0 && address == 0 {
+        let Some(Event::Detached(target)) = Event::from_frame(data) else {
+            return Err(Error::Protocol("invalid control"));
+        };
+        ensure!(target != 0);
+        routes.peers.lock().await.remove(&(id, target));
+        return Ok(());
+    }
     ensure!(address != 0 && (client == 0 || client == address));
     let target = if client == 0 { address } else { 0 };
     let mut map = routes.peers.lock().await;

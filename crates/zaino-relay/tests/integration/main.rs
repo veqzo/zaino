@@ -406,3 +406,17 @@ async fn relay_bounds_control_frames() -> anyhow::Result<()> {
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn relay_honors_daemon_detach() -> anyhow::Result<()> {
+    use zaino_protocol::relay::Event;
+    let (mut daemon, mut client) = pair().await?;
+    let id = client.client_id();
+    assert_eq!(daemon.recv_event().await?, Event::Attached(id));
+    daemon
+        .send(0, &zaino_protocol::relay::encode(id, &[0]))
+        .await?;
+    assert_eq!(daemon.recv_event().await?, Event::Detached(id));
+    assert!(client.recv().await.is_err());
+    Ok(())
+}

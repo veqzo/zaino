@@ -300,7 +300,23 @@ impl Queued {
             Self::Ready(message, _permit) => Some(message),
             Self::Upload(client) => {
                 let mut map = routes.peers.lock().await;
-                let (message, _permit) = map.get_mut(&(id, client))?.uploads.pop_front()?;
+                let daemon = map.get(&(id, 0))?.tx.clone();
+                let source = map.get_mut(&(id, client))?;
+                let (message, _permit) = source.uploads.pop_front()?;
+                // Only this receiver can have a marker in flight. Admission leaves
+                // one spare slot while we wait for the route lock after a pop.
+                let Ok(marker) = daemon.try_reserve_owned() else {
+                    finish_route(
+                        map.remove(&(id, client)),
+                        Err(Error::Protocol("route queue full")),
+                    );
+                    return None;
+                };
+                if source.uploads.is_empty() {
+                    source.marker = Some(marker);
+                } else {
+                    marker.send(Self::Upload(client));
+                }
                 Some(message)
             }
         }
@@ -310,6 +326,7 @@ impl Queued {
 struct Route {
     // The Daemon queue carries only markers. Detach drops all unsent payloads here.
     uploads: std::collections::VecDeque<(Message, RecordPermit)>,
+    marker: Option<mpsc::OwnedPermit<Queued>>,
     uplink: Direction,
     downlink: Direction,
     burst: Arc<Semaphore>,
@@ -367,6 +384,23 @@ fn reason(error: &Error) -> &'static str {
         Error::Timeout(_) => "deadline exceeded",
         _ => "transport or registration failure",
     }
+}
+
+/// Bind the standalone Relay with bounded TCP queues before accepting traffic.
+pub fn bind(address: std::net::SocketAddr) -> std::io::Result<TcpListener> {
+    use tokio::net::TcpSocket;
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    // Linux doubles both requests and inherits them during the TCP handshake.
+    socket.set_recv_buffer_size(128 * 1024)?;
+    socket.set_send_buffer_size(128 * 1024)?;
+    socket.bind(address)?;
+    socket.listen(32)
 }
 
 /// Serve connections with bounded registration and forwarding.
@@ -486,8 +520,8 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
         let mut map = routes.peers.lock().await;
 
         ensure!(!map.contains_key(&(id, client)));
-        let (burst, detach) = if client == 0 {
-            (Arc::new(Semaphore::new(24 * 1024 * 1024)), None)
+        let (burst, detach, marker) = if client == 0 {
+            (Arc::new(Semaphore::new(24 * 1024 * 1024)), None, None)
         } else {
             ensure!(
                 map.keys()
@@ -498,7 +532,12 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
             );
             let owner = map.get(&(id, 0)).ok_or(Error::Protocol("unknown daemon"))?;
             let daemon = &owner.tx;
-            // Keep space for detach even if incoming records fill the queue.
+            // Attached, one upload marker, Detached, and the receiver's spare.
+            ensure!(daemon.capacity() >= 4, "daemon busy");
+            let marker = daemon
+                .clone()
+                .try_reserve_owned()
+                .map_err(|_| Error::Protocol("daemon busy"))?;
             let permit = daemon
                 .clone()
                 .try_reserve_owned()
@@ -506,12 +545,13 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
             daemon
                 .try_send(Queued::control(&Event::Attached(client)))
                 .map_err(|_| Error::Protocol("daemon busy"))?;
-            (owner.burst.clone(), Some((client, permit)))
+            (owner.burst.clone(), Some((client, permit)), Some(marker))
         };
         map.insert(
             (id, client),
             Route {
                 uploads: std::collections::VecDeque::new(),
+                marker,
                 uplink: Direction::new(),
                 downlink: Direction::new(),
                 burst,
@@ -639,14 +679,13 @@ async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) ->
         return Ok(());
     }
     ensure!(address != 0 && (client == 0 || client == address));
-    let target = if client == 0 { address } else { 0 };
     let mut map = routes.peers.lock().await;
     // Detach can win the lock after a Client read becomes ready.
     if !map.contains_key(&(id, client)) {
         return Ok(());
     }
     let owner = address;
-    let Some(route) = map.get(&(id, owner)) else {
+    let Some(route) = map.get_mut(&(id, owner)) else {
         return Ok(());
     };
     let budget = if client == 0 {
@@ -662,16 +701,15 @@ async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) ->
         }
     };
     let message = Message::binary(data.to_vec());
-    let queued = if client == 0 {
-        Queued::Ready(message, Some(slot))
-    } else {
-        if let Some(source) = map.get_mut(&(id, client)) {
-            source.uploads.push_back((message, slot));
+    if client != 0 {
+        route.uploads.push_back((message, slot));
+        if let Some(marker) = route.marker.take() {
+            marker.send(Queued::Upload(client));
         }
-        Queued::Upload(client)
-    };
-    if let Some(peer) = map.get(&(id, target))
-        && peer.tx.try_send(queued).is_err()
+    } else if route
+        .tx
+        .try_send(Queued::Ready(message, Some(slot)))
+        .is_err()
     {
         finish_route(
             map.remove(&(id, owner)),

@@ -1,11 +1,10 @@
 use futures_util::{SinkExt, StreamExt};
 use ring::signature::KeyPair;
-use tokio::net::TcpListener;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use zaino_relay::{connect_client, connect_daemon, identity, serve};
 
-async fn server(token: Option<String>) -> anyhow::Result<String> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+fn server(token: Option<String>) -> anyhow::Result<String> {
+    let listener = zaino_relay::bind("127.0.0.1:0".parse()?)?;
     let url = format!("ws://{}", listener.local_addr()?);
     tokio::spawn(serve(listener, token));
     Ok(url)
@@ -13,7 +12,7 @@ async fn server(token: Option<String>) -> anyhow::Result<String> {
 
 #[tokio::test]
 async fn routes_only_to_addressed_peer() -> anyhow::Result<()> {
-    let url = server(None).await?;
+    let url = server(None)?;
     let first_key = identity(&[1; 32])?;
     let second_key = identity(&[2; 32])?;
     let mut first = connect_daemon(&url, None, &first_key).await?;
@@ -37,7 +36,7 @@ async fn routes_only_to_addressed_peer() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn foreign_key_cannot_claim_known_id() -> anyhow::Result<()> {
-    let url = server(None).await?;
+    let url = server(None)?;
     let owner = identity(&[1; 32])?;
     let foreign = identity(&[2; 32])?;
     let (mut ws, _) = connect_async(&url).await?;
@@ -61,7 +60,7 @@ async fn foreign_key_cannot_claim_known_id() -> anyhow::Result<()> {
 #[tokio::test]
 async fn token_required_for_both_roles() -> anyhow::Result<()> {
     let token = Some("synthetic");
-    let url = server(token.map(String::from)).await?;
+    let url = server(token.map(String::from))?;
     let key = identity(&[1; 32])?;
     for bad in [None, Some("incorrect")] {
         assert!(connect_daemon(&url, bad, &key).await.is_err());
@@ -75,7 +74,7 @@ async fn token_required_for_both_roles() -> anyhow::Result<()> {
 }
 
 async fn pair() -> anyhow::Result<(zaino_relay::Connection, zaino_relay::Connection)> {
-    let url = server(None).await?;
+    let url = server(None)?;
     let daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
     let client = connect_client(&url, None, daemon.id()).await?;
     Ok((daemon, client))
@@ -112,7 +111,7 @@ async fn rate_boundary() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn secure_connection_refuses_plaintext_endpoint() -> anyhow::Result<()> {
-    let url = server(None).await?.replacen("ws://", "wss://", 1);
+    let url = server(None)?.replacen("ws://", "wss://", 1);
     assert!(
         connect_daemon(&url, None, &identity(&[1; 32])?)
             .await
@@ -123,7 +122,7 @@ async fn secure_connection_refuses_plaintext_endpoint() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn daemon_delays_record_513_without_disconnect() -> anyhow::Result<()> {
-    let url = server(None).await?;
+    let url = server(None)?;
     let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
     let mut first = connect_client(&url, None, daemon.id()).await?;
     let mut second = connect_client(&url, None, daemon.id()).await?;
@@ -142,7 +141,7 @@ async fn daemon_delays_record_513_without_disconnect() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn slow_client_does_not_close_other_routes() -> anyhow::Result<()> {
-    let url = server(None).await?;
+    let url = server(None)?;
     let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
     let slow = connect_client(&url, None, daemon.id()).await?;
     let mut fast = connect_client(&url, None, daemon.id()).await?;
@@ -177,6 +176,7 @@ fn compose_publishes_the_listener_on_loopback() -> anyhow::Result<()> {
     let compose: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(include_str!("../../../../compose.relay.yaml"))?;
     let relay = &compose["services"]["relay"];
+    assert!(include_str!("../../Dockerfile").contains("ENV MALLOC_ARENA_MAX=2"));
     assert_eq!(relay["pids_limit"], 128);
     assert_eq!(relay["cpus"], 2);
     assert_eq!(relay["ulimits"]["nofile"]["hard"], 512);
@@ -210,7 +210,7 @@ fn hold_time_during_io() -> tokio::task::JoinHandle<()> {
 #[tokio::test(start_paused = true)]
 async fn slow_reader_survives_burst_and_relay_restart_closes_routes() -> anyhow::Result<()> {
     let clock = hold_time_during_io();
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = zaino_relay::bind("127.0.0.1:0".parse()?)?;
     let url = format!("ws://{}", listener.local_addr()?);
     let server = tokio::spawn(serve(listener, None));
     let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
@@ -237,7 +237,7 @@ async fn slow_reader_survives_burst_and_relay_restart_closes_routes() -> anyhow:
 #[tokio::test(start_paused = true)]
 async fn relay_drops_unresponsive_control_route() -> anyhow::Result<()> {
     let clock = hold_time_during_io();
-    let url = server(None).await?;
+    let url = server(None)?;
     let daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
     let client = connect_client(&url, None, daemon.id()).await?;
     let mut other = connect_client(&url, None, daemon.id()).await?;
@@ -255,7 +255,7 @@ async fn relay_drops_unresponsive_control_route() -> anyhow::Result<()> {
 
 #[tokio::test(start_paused = true)]
 async fn silent_relay_expires_in_eight_seconds() -> anyhow::Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = zaino_relay::bind("127.0.0.1:0".parse()?)?;
     let url = format!("ws://{}", listener.local_addr()?);
     let start = tokio::time::Instant::now();
     assert!(
@@ -313,7 +313,7 @@ fn token_policy_preserves_loopback_tls_and_token_free_endpoints() -> anyhow::Res
 
 #[tokio::test]
 async fn relay_limits_attachments_per_daemon() -> anyhow::Result<()> {
-    let url = server(None).await?;
+    let url = server(None)?;
     let daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
     let mut peers = Vec::new();
     for _ in 0..64 {
@@ -327,7 +327,7 @@ async fn relay_limits_attachments_per_daemon() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn relay_limits_unregistered_connections() -> anyhow::Result<()> {
-    let url = server(None).await?;
+    let url = server(None)?;
     let mut peers = Vec::new();
     for _ in 0..64 {
         peers.push(connect_async(&url).await?);
@@ -342,7 +342,7 @@ async fn relay_limits_unregistered_connections() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn relay_limits_total_connections() -> anyhow::Result<()> {
-    let url = server(None).await?;
+    let url = server(None)?;
     let mut peers = Vec::new();
     for n in 0..96 {
         peers.push(connect_daemon(&url, None, &identity(&[n; 32])?).await?);
@@ -353,7 +353,7 @@ async fn relay_limits_total_connections() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn relay_excludes_control_frames_from_record_limit() -> anyhow::Result<()> {
-    let url = server(None).await?;
+    let url = server(None)?;
     let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
     let (mut client, _) = connect_async(&url).await?;
     let mut hello = vec![0];
@@ -378,7 +378,7 @@ async fn relay_excludes_control_frames_from_record_limit() -> anyhow::Result<()>
 
 #[tokio::test]
 async fn relay_bounds_control_frames() -> anyhow::Result<()> {
-    let url = server(None).await?;
+    let url = server(None)?;
     let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
     let (mut client, _) = connect_async(&url).await?;
     let mut hello = vec![0];
@@ -424,7 +424,7 @@ async fn relay_honors_daemon_detach() -> anyhow::Result<()> {
 #[tokio::test]
 async fn tenant_backlog_is_bounded() -> anyhow::Result<()> {
     use zaino_protocol::relay::Event;
-    let url = server(None).await?;
+    let url = server(None)?;
     let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
     let mut other = connect_daemon(&url, None, &identity(&[2; 32])?).await?;
     let mut healthy = connect_client(&url, None, other.id()).await?;
@@ -448,7 +448,7 @@ async fn tenant_backlog_is_bounded() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn bare_signature_is_refused() -> anyhow::Result<()> {
-    let url = server(None).await?;
+    let url = server(None)?;
     let key = identity(&[1; 32])?;
     let (mut socket, _) = connect_async(&url).await?;
     let mut claim = vec![1];
@@ -483,7 +483,7 @@ async fn refusals_are_logged_without_tokens_or_floods() -> anyhow::Result<()> {
         .with_writer(move || writer.clone())
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
-    let url = server(Some("synthetic-secret".into())).await?;
+    let url = server(Some("synthetic-secret".into()))?;
     for _ in 0..16 {
         assert!(
             connect_daemon(&url, Some("bad-secret"), &identity(&[1; 32])?)
@@ -527,7 +527,7 @@ async fn refusals_are_logged_without_tokens_or_floods() -> anyhow::Result<()> {
 #[tokio::test]
 async fn detach_flushes_queued_records_before_websocket_close() -> anyhow::Result<()> {
     use zaino_protocol::relay::{Event, encode};
-    let url = server(None).await?;
+    let url = server(None)?;
     let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
     let (mut client, _) = connect_async(&url).await?;
     let mut hello = vec![0];
@@ -559,7 +559,7 @@ async fn detach_flushes_queued_records_before_websocket_close() -> anyhow::Resul
 
 #[tokio::test]
 async fn stalled_clients_have_independent_downlinks() -> anyhow::Result<()> {
-    let url = server(None).await?;
+    let url = server(None)?;
     let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
     let mut a = connect_client(&url, None, daemon.id()).await?;
     let mut b = connect_client(&url, None, daemon.id()).await?;
@@ -584,7 +584,7 @@ async fn stalled_clients_have_independent_downlinks() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn foreign_uplinks_cannot_disconnect_slow_daemon() -> anyhow::Result<()> {
-    let url = server(None).await?;
+    let url = server(None)?;
     let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
     let mut healthy = connect_client(&url, None, daemon.id()).await?;
     let mut peers = Vec::new();
@@ -612,7 +612,7 @@ async fn foreign_uplinks_cannot_disconnect_slow_daemon() -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn stalled_daemon_memory_limit() -> anyhow::Result<()> {
-    let url = server(None).await?;
+    let url = server(None)?;
     let mut peers = Vec::new();
     let record = vec![3; 65536];
     for n in 0..48 {
@@ -637,7 +637,7 @@ async fn stalled_daemon_memory_limit() -> anyhow::Result<()> {
 
 async fn incomplete_message_closes(registered: bool) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt as _;
-    let url = server(None).await?;
+    let url = server(None)?;
     let daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
     let (mut client, _) = connect_async(&url).await?;
     if registered {
@@ -668,7 +668,7 @@ async fn incomplete_record_is_bounded() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn reconnecting_clients_cannot_spend_another_daemons_reserve() -> anyhow::Result<()> {
-    let url = server(None).await?;
+    let url = server(None)?;
     let mut honest = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
     let mut client = connect_client(&url, None, honest.id()).await?;
     let stalled = [
@@ -700,7 +700,7 @@ async fn reconnecting_clients_cannot_spend_another_daemons_reserve() -> anyhow::
 #[tokio::test(start_paused = true)]
 async fn idle_control_traffic_preserves_record_allowance() -> anyhow::Result<()> {
     let clock = hold_time_during_io();
-    let url = server(None).await?;
+    let url = server(None)?;
     let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
     let (mut client, _) = connect_async(&url).await?;
     let mut hello = vec![0];
@@ -722,5 +722,65 @@ async fn idle_control_traffic_preserves_record_allowance() -> anyhow::Result<()>
     client.send(Message::binary(record)).await?;
     assert_eq!(daemon.recv().await?.1.len(), 65536);
     clock.abort();
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn accepted_socket_inherits_bounded_buffers() -> anyhow::Result<()> {
+    let listener = zaino_relay::bind("127.0.0.1:0".parse()?)?;
+    let _peer = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The test accepts exactly one local socket."
+    )]
+    let (stream, _) = listener.accept().await?;
+    let socket = tokio::net::TcpSocket::from_std_stream(stream.into_std()?);
+    for bytes in [socket.send_buffer_size()?, socket.recv_buffer_size()?] {
+        assert!((1..=256 * 1024).contains(&bytes), "{bytes}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconnects_preserve_upload_slots_on_a_blocked_daemon() -> anyhow::Result<()> {
+    use zaino_protocol::relay::Event;
+    let url = server(None)?;
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let mut honest = connect_client(&url, None, daemon.id()).await?;
+    let mut stalled = connect_client(&url, None, daemon.id()).await?;
+    for _ in 0..120 {
+        stalled.send(stalled.client_id(), &vec![42; 65536]).await?;
+    }
+    for _ in 0..90 {
+        let mut peer = connect_client(&url, None, daemon.id()).await?;
+        for _ in 0..120 {
+            peer.send(peer.client_id(), b"x").await?;
+        }
+    }
+    let mut fresh = connect_client(&url, None, daemon.id()).await?;
+    for client in [&mut honest, &mut fresh] {
+        client.send(client.client_id(), b"one").await?;
+        client.send(client.client_id(), b"two").await?;
+    }
+    let mut received = std::collections::HashMap::new();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while received.len() < 2
+            || received
+                .values()
+                .any(|items: &Vec<Vec<u8>>| items.len() < 2)
+        {
+            if let Event::Record(id, record) = daemon.recv_event().await?
+                && (id == honest.client_id() || id == fresh.client_id())
+            {
+                received.entry(id).or_default().push(record);
+            }
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    for records in received.values() {
+        assert_eq!(records, &[b"one", b"two"]);
+    }
     Ok(())
 }

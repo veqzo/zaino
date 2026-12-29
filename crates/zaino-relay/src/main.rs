@@ -1,7 +1,6 @@
 //! Standalone Relay process.
 use anyhow::{Context, Result};
 use std::{env, net::SocketAddr};
-use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -17,6 +16,6 @@ async fn main() -> Result<()> {
         .transpose()?
         .filter(|s| !s.is_empty());
     let public = env::var("ZAINO_RELAY_PUBLIC_URL").context("missing ZAINO_RELAY_PUBLIC_URL")?;
-    zaino_relay::serve_at(TcpListener::bind(address).await?, token, &public).await?;
+    zaino_relay::serve_at(zaino_relay::bind(address)?, token, &public).await?;
     Ok(())
 }

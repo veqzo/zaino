@@ -197,7 +197,7 @@ fn workspace_manifests_respect_architecture() -> anyhow::Result<()> {
 fn external_dependency_allowed(name: &str, kind: &str, package: &str) -> bool {
     match package {
         "gpui" | "gpui_platform" | "gpui_renderer_wgpu" => name == "zaino",
-        "tokio" | "tokio-util" | "tokio-tungstenite" if kind == "dependencies" => {
+        "tokio" | "tokio-util" | "tokio-tungstenite" | "anyhow" if kind == "dependencies" => {
             matches!(name, "zaino" | "zaino-daemon" | "zaino-relay")
         }
         _ => true,
@@ -216,7 +216,7 @@ fn desktop_and_runtime_dependencies_stay_at_the_edges() {
             assert!(!external_dependency_allowed("zaino-daemon", kind, package));
         }
     }
-    for package in ["tokio", "tokio-util", "tokio-tungstenite"] {
+    for package in ["tokio", "tokio-util", "tokio-tungstenite", "anyhow"] {
         assert!(external_dependency_allowed(
             "zaino-daemon",
             "dependencies",
@@ -2522,5 +2522,155 @@ fn architecture_crate_map_check_rejects_missing_dependency_and_stale_row() -> an
     // Planted stale crate row not in DEPENDENCY_DIRECTIONS.
     let extra_row = format!("{valid}| `zaino-old` | None | Removed crate |\n");
     assert!(check_architecture_crate_map(&extra_row, &expected).is_err());
+    Ok(())
+}
+
+#[derive(Default)]
+struct AnyhowReferences {
+    violations: Vec<String>,
+}
+
+impl AnyhowReferences {
+    fn check_use_tree(&mut self, tree: &syn::UseTree) {
+        match tree {
+            syn::UseTree::Path(path) if path.ident == "anyhow" => {
+                self.violations.push("use anyhow::...".to_owned());
+            }
+            syn::UseTree::Name(name) if name.ident == "anyhow" => {
+                self.violations.push("use anyhow".to_owned());
+            }
+            syn::UseTree::Rename(rename) if rename.ident == "anyhow" => {
+                self.violations.push("use anyhow as ...".to_owned());
+            }
+            syn::UseTree::Group(group) => {
+                for item in &group.items {
+                    self.check_use_tree(item);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for AnyhowReferences {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, item);
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, item);
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        visit::visit_impl_item_fn(self, item);
+    }
+
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        self.check_use_tree(&item.tree);
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        if path
+            .segments
+            .first()
+            .is_some_and(|segment| segment.ident == "anyhow")
+        {
+            self.violations.push(path_segments(path).join("::"));
+        }
+        visit::visit_path(self, path);
+    }
+}
+
+fn library_anyhow_references(src: &str) -> syn::Result<Vec<String>> {
+    let file = syn::parse_file(src)?;
+    let mut checker = AnyhowReferences::default();
+    checker.visit_file(&file);
+    Ok(checker.violations)
+}
+
+#[test]
+fn library_anyhow_check_rejects_imports_types_and_macros_and_allows_tests() -> anyhow::Result<()> {
+    let forbidden = r#"
+        use anyhow::Result;
+        pub fn serve() -> anyhow::Result<()> {
+            anyhow::bail!("boom")
+        }
+    "#;
+    assert_eq!(
+        library_anyhow_references(forbidden)?,
+        ["use anyhow::...", "anyhow::Result", "anyhow::bail"]
+    );
+
+    let allowed = r#"
+        pub fn serve() -> Result<(), Error> {
+            Ok(())
+        }
+        #[cfg(test)]
+        mod tests {
+            use anyhow::Result;
+            #[test]
+            fn fixture() -> Result<()> {
+                let _ = anyhow::anyhow!("ok in tests");
+                Ok(())
+            }
+        }
+    "#;
+    assert_eq!(library_anyhow_references(allowed)?, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn library_modules_do_not_use_anyhow() -> anyhow::Result<()> {
+    let crates_dir = workspace_root().join("crates");
+    let mut violations = Vec::new();
+    for package in [
+        "zaino-protocol",
+        "zaino-config",
+        "zaino-harness",
+        "zaino-relay",
+    ] {
+        let src = crates_dir.join(package).join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_rs_files(&src, &mut files)?;
+        files.sort();
+        for file in files {
+            let relative = file
+                .strip_prefix(&src)
+                .context("source under crate src/")?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if relative == "main.rs" || is_test_only_path(&relative) {
+                continue;
+            }
+            let contents = fs::read_to_string(&file).expect("read Rust source");
+            let found = library_anyhow_references(&contents)
+                .with_context(|| format!("parse {}", file.display()))?;
+            violations.extend(
+                found
+                    .into_iter()
+                    .map(|found| format!("{package}/src/{relative}: {found}")),
+            );
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "use thiserror instead of anyhow in library modules:\n{}",
+        violations.join("\n")
+    );
     Ok(())
 }

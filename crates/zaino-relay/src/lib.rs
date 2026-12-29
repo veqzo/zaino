@@ -520,6 +520,9 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
             );
             (Arc::new(Semaphore::new(24 * 1024 * 1024)), None)
         } else {
+            // Every exit must discard unsent bytes before Detached. If the OS
+            // cannot guarantee that, refuse this Client before announcing it.
+            socket.get_ref().0.get_ref().set_zero_linger()?;
             ensure!(
                 map.keys()
                     .filter(|(peer, address)| *peer == id && *address != 0)
@@ -563,7 +566,7 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
         let (receipt, result) = tokio::select! {
             biased;
             receipt = abort.recv() => (receipt,Ok(())),
-            result = transfer(&mut socket,&routes,id,client,&mut rx,removed) => (None,result),
+            result = socket::transfer(&mut socket,&routes,id,client,&mut rx,removed) => (None,result),
         };
         routes.peers.lock().await.remove(&(id, client));
         drop(rx);
@@ -578,32 +581,6 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
     routes.sockets.disconnect(id).await;
     peers.retain(|(peer, _), _| *peer != id);
     result
-}
-
-async fn transfer(
-    socket: &mut LimitedSocket,
-    routes: &Routes,
-    id: DaemonId,
-    client: ClientId,
-    rx: &mut mpsc::Receiver<Queued>,
-    removed: tokio::sync::oneshot::Receiver<Result<()>>,
-) -> Result<()> {
-    tokio::select! {
-        biased;
-        finish = removed => {
-            if let Ok(decision) = finish {
-                decision?;
-                timeout(DEADLINE, async {
-                    while let Some(record) = rx.recv().await {
-                        if let Queued::Ready(message, _permit) = record { socket.send(message).await?; }
-                    }
-                    socket.send(Message::Close(None)).await
-                }).await??;
-            }
-            Ok(())
-        }
-        result = forward(socket, routes, id, client, rx) => result,
-    }
 }
 
 #[derive(Default)]

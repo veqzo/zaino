@@ -1,4 +1,6 @@
 use super::{ClientId, DaemonId, Error, HashMap, Mutex, Result, TcpStream};
+use super::{DEADLINE, LimitedSocket, Message, Queued, Routes, forward, mpsc, timeout};
+use futures_util::{SinkExt, StreamExt};
 use std::{
     io,
     pin::Pin,
@@ -43,10 +45,42 @@ impl AsyncWrite for Limited {
     }
 }
 
+pub(super) async fn transfer(
+    socket: &mut LimitedSocket,
+    routes: &Routes,
+    id: DaemonId,
+    client: ClientId,
+    rx: &mut mpsc::Receiver<Queued>,
+    removed: oneshot::Receiver<Result<()>>,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        finish = removed => {
+            if let Ok(decision) = finish {
+                decision?;
+                timeout(DEADLINE, async {
+                    while let Some(record) = rx.recv().await {
+                        if let Queued::Ready(message, _permit) = record { socket.send(message).await?; }
+                    }
+                    socket.send(Message::Close(None)).await?;
+                    while let Some(message) = socket.next().await {
+                        if matches!(message?, Message::Close(_)) {
+                            break;
+                        }
+                    }
+                    Ok::<_, Error>(())
+                }).await??;
+            }
+            Ok(())
+        }
+        result = forward(socket, routes, id, client, rx) => result,
+    }
+}
+
 type Address = (DaemonId, ClientId);
-type Receipt = oneshot::Sender<io::Result<()>>;
+type Receipt = oneshot::Sender<()>;
 #[derive(Default)]
-pub(super) struct Sockets(Mutex<HashMap<Address, super::mpsc::Sender<Receipt>>>);
+pub(super) struct Sockets(Mutex<HashMap<Address, mpsc::Sender<Receipt>>>);
 
 impl Sockets {
     pub(super) async fn has_clients(&self, id: DaemonId) -> bool {
@@ -62,13 +96,10 @@ impl Sockets {
         }
     }
 
-    pub(super) async fn register(
-        &self,
-        address: Address,
-    ) -> Result<super::mpsc::Receiver<Receipt>> {
+    pub(super) async fn register(&self, address: Address) -> Result<mpsc::Receiver<Receipt>> {
         let mut sockets = self.0.lock().await;
         ensure!(!sockets.contains_key(&address));
-        let (tx, rx) = super::mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(1);
         sockets.insert(address, tx);
         Ok(rx)
     }
@@ -83,36 +114,31 @@ impl Sockets {
             .try_send(tx)
             .map_err(|_| Error::Protocol("abort failed"))?;
         drop(sockets);
-        rx.await
-            .map_err(|_| Error::Protocol("abort interrupted"))??;
-        Ok(())
+        rx.await.map_err(|_| Error::Protocol("abort interrupted"))
     }
 
     pub(super) async fn close(
         &self,
         address: Address,
-        socket: super::LimitedSocket,
-        mut abort: super::mpsc::Receiver<Receipt>,
+        socket: LimitedSocket,
+        mut abort: mpsc::Receiver<Receipt>,
         receipt: Option<Receipt>,
-        detach: super::mpsc::OwnedPermit<super::Queued>,
+        detach: mpsc::OwnedPermit<Queued>,
     ) {
         let mut sockets = self.0.lock().await;
-        sockets.remove(&address);
         let receipt = receipt.or_else(|| abort.try_recv().ok());
-        let reset = receipt
-            .as_ref()
-            .map(|_| socket.get_ref().0.get_ref().set_zero_linger());
         drop(socket);
-        detach.send(super::Queued::control(&super::Event::Detached(address.1)));
-        if let Some((receipt, reset)) = receipt.zip(reset) {
-            drop(receipt.send(reset));
+        sockets.remove(&address);
+        detach.send(Queued::control(&super::Event::Detached(address.1)));
+        if let Some(receipt) = receipt {
+            let _sent = receipt.send(());
         }
     }
 }
 
 #[tokio::test]
 async fn abort_interrupts_a_draining_route() -> anyhow::Result<()> {
-    use super::{Routes, Semaphore, accept_with_retry, handle};
+    use super::{Semaphore, accept_with_retry, handle};
     use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
     let listener = super::bind("127.0.0.1:0".parse()?)?;
     let id = DaemonId([1; 32]);

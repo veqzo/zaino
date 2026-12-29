@@ -408,6 +408,45 @@ async fn relay_bounds_control_frames() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn revocation_after_detach_discards_unread_backlog() -> anyhow::Result<()> {
+    use zaino_protocol::relay::{Event, encode};
+    let listener = zaino_relay::bind("127.0.0.1:0".parse()?)?;
+    let addr = listener.local_addr()?;
+    let url = format!("ws://{addr}");
+    tokio::spawn(serve(listener, None));
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    // Fit the backlog in the Relay send buffer but not the Client receive window.
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.set_recv_buffer_size(4096)?;
+    let (mut client, _) =
+        tokio_tungstenite::client_async(&url, socket.connect(addr).await?).await?;
+    let mut hello = vec![0];
+    hello.extend(daemon.id().bytes());
+    client.send(Message::binary(hello)).await?;
+    let address = client.next().await.unwrap()?.into_data();
+    let id = u64::from_be_bytes(address.as_ref().try_into()?);
+    assert_eq!(daemon.recv_event().await?, Event::Attached(id));
+    let record = vec![42; 4096];
+    for _ in 0..16 {
+        daemon.send(id, &record).await?;
+    }
+    daemon.send(0, &encode(id, &[0])).await?;
+    assert_eq!(daemon.recv_event().await?, Event::Detached(id));
+    daemon.abort_client(id).await?;
+    assert_eq!(daemon.recv_event().await?, Event::Aborted(id));
+    let mut received = 0;
+    while let Some(Ok(Message::Binary(data))) = client.next().await {
+        assert_eq!(data, encode(id, &record));
+        received += 1;
+    }
+    assert!(
+        received < 16,
+        "received the entire backlog after revocation"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn revocation_closes_only_the_target_route() -> anyhow::Result<()> {
     use zaino_protocol::relay::Event;
     let (mut daemon, mut client) = pair().await?;

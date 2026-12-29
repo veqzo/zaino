@@ -498,3 +498,36 @@ async fn refusals_are_logged_without_tokens_or_floods() -> anyhow::Result<()> {
     assert!(text.lines().count() <= 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn detach_flushes_queued_records_before_websocket_close() -> anyhow::Result<()> {
+    use zaino_protocol::relay::{Event, encode};
+    let url = server(None).await?;
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let (mut client, _) = connect_async(&url).await?;
+    let mut hello = vec![0];
+    hello.extend(daemon.id().bytes());
+    client.send(Message::binary(hello)).await?;
+    let Some(Ok(Message::Binary(address))) = client.next().await else {
+        anyhow::bail!("missing Client address");
+    };
+    let id = u64::from_be_bytes(address.as_ref().try_into()?);
+    assert_eq!(daemon.recv_event().await?, Event::Attached(id));
+    // Keep the Relay on this runtime thread until the whole burst is ready.
+    for value in (0..8).rev() {
+        daemon.send(id, &[value]).await?;
+    }
+    daemon.send(0, &encode(id, &[0])).await?;
+    assert_eq!(daemon.recv_event().await?, Event::Detached(id));
+    for value in (0..8).rev() {
+        assert_eq!(
+            client.next().await.transpose()?,
+            Some(Message::binary(encode(id, &[value])))
+        );
+    }
+    assert!(matches!(
+        client.next().await.transpose()?,
+        Some(Message::Close(_))
+    ));
+    Ok(())
+}

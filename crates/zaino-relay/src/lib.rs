@@ -245,7 +245,7 @@ struct Route {
     records: Arc<Semaphore>,
     tx: mpsc::Sender<Queued>,
     detach: Option<(ClientId, mpsc::OwnedPermit<Queued>)>,
-    _lifetime: tokio::sync::oneshot::Sender<()>,
+    finish: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Drop for Route {
@@ -399,7 +399,7 @@ async fn register(stream: TcpStream, token: Option<Arc<str>>, url: &str) -> Resu
 }
 
 async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<()> {
-    let (tx, rx) = mpsc::channel(if client == 0 { 512 } else { 256 });
+    let (tx, mut rx) = mpsc::channel(if client == 0 { 512 } else { 256 });
     let (lifetime, removed) = tokio::sync::oneshot::channel();
     {
         let mut map = routes.peers.lock().await;
@@ -433,15 +433,25 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
                 records,
                 tx,
                 detach,
-                _lifetime: lifetime,
+                finish: Some(lifetime),
             },
         );
     }
 
     let result = tokio::select! {
         biased;
-        _ = removed => return Ok(()),
-        result = forward(&mut socket, &routes, id, client, rx) => result,
+        finish = removed => {
+            if finish.is_ok() {
+                timeout(DEADLINE, async {
+                    while let Some(record) = rx.recv().await {
+                        socket.send(record.message).await?;
+                    }
+                    socket.send(Message::Close(None)).await
+                }).await??;
+            }
+            return Ok(());
+        }
+        result = forward(&mut socket, &routes, id, client, &mut rx) => result,
     };
     let mut map = routes.peers.lock().await;
     map.remove(&(id, client));
@@ -477,7 +487,7 @@ async fn forward(
     routes: &Routes,
     id: DaemonId,
     client: ClientId,
-    mut rx: mpsc::Receiver<Queued>,
+    rx: &mut mpsc::Receiver<Queued>,
 ) -> Result<()> {
     let mut controls = Controls::default();
     let mut window = Instant::now();
@@ -492,7 +502,7 @@ async fn forward(
         tokio::select! {
             () = tokio::time::sleep_until(last_read + IDLE) => return Err(Error::Protocol("idle route")),
             _ = ping.tick() => timeout(DEADLINE, socket.send(Message::Ping(tokio_tungstenite::tungstenite::Bytes::new()))).await??,
-            out = rx.recv() => timeout(DEADLINE, socket.send(out.ok_or(Error::Protocol("detached"))?.message)).await??,
+            Some(out) = rx.recv() => timeout(DEADLINE, socket.send(out.message)).await??,
             () = tokio::time::sleep_until(window + Duration::from_secs(1)), if client == 0 && count >= 512 => {
                 window = Instant::now();
                 count = 0;
@@ -523,13 +533,20 @@ async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) ->
             return Err(Error::Protocol("invalid control"));
         };
         ensure!(target != 0);
-        routes.peers.lock().await.remove(&(id, target));
+        if let Some(mut peer) = routes.peers.lock().await.remove(&(id, target))
+            && let Some(finish) = peer.finish.take()
+        {
+            let _already_closed = finish.send(()).is_err();
+        }
         return Ok(());
     }
     ensure!(address != 0 && (client == 0 || client == address));
     let target = if client == 0 { address } else { 0 };
     let mut map = routes.peers.lock().await;
-    ensure!(map.contains_key(&(id, client)));
+    // Detach can win the lock after a Client read becomes ready.
+    if !map.contains_key(&(id, client)) {
+        return Ok(());
+    }
     if let Some(peer) = map.get(&(id, target))
         && peer
             .records

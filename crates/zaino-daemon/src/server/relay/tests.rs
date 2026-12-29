@@ -141,14 +141,7 @@ async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
         anyhow::Ok((server, jobs))
     };
     let (server, mut jobs) = start().await?;
-    let clock = tokio::spawn(async {
-        loop {
-            for _ in 0..100 {
-                tokio::task::yield_now().await;
-            }
-            tokio::time::advance(Duration::from_millis(10)).await;
-        }
-    });
+    let clock = tokio::spawn(advance_relay_clock());
     let pause = |secs| tokio::time::sleep(Duration::from_secs(secs));
     pause(4).await;
     assert!(jobs.try_join_next().is_none());
@@ -212,7 +205,7 @@ async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
     relay.abort();
     assert!(relay.await.is_err());
     tokio::time::advance(Duration::from_secs(3600)).await;
-    assert!(bob.receive().await.is_err());
+    expect_closed(&mut bob).await?;
     pause(5).await;
     assert!(open(a.private.clone(), None).await.is_err());
     let relay = serve().await?;
@@ -231,6 +224,18 @@ async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
     initialize(&mut alice).await?;
     let data = paths.data_dir().to_owned();
     assert_eq!(list(&data)?.len(), 2);
+    initialize(&mut bob).await?;
+    let broadcast = |method| {
+        server
+            .relay_state
+            .notifications
+            .send(zaino_protocol::JsonRpcNotification::new(
+                method,
+                serde_json::Value::Null,
+            ))
+    };
+    broadcast("before.revoke")?;
+    expect_marker(&mut bob, "before.revoke").await?;
     tokio::task::spawn_blocking(move || {
         request(
             &data,
@@ -238,21 +243,18 @@ async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
         )
     })
     .await??;
-    assert!(
-        timeout(Duration::from_secs(2), alice.receive())
-            .await?
-            .is_err()
-    );
+    broadcast(AFTER_REVOKE)?;
+    expect_closed(&mut alice).await?;
+    expect_marker(&mut bob, AFTER_REVOKE).await?;
     assert_eq!(server.connection_ids().len(), 1);
-    initialize(&mut bob).await?;
     assert_eq!(list(paths.data_dir())?.len(), 1);
     assert!(open(a.private.clone(), None).await.is_err());
     let mut alice = open(a.private.clone(), Some(invite().await?.one_time_secret)).await?;
     initialize(&mut alice).await?;
     server.shutdown().await;
     jobs.join_next().await.context("missing transport")??;
-    assert!(alice.receive().await.is_err());
-    assert!(bob.receive().await.is_err());
+    expect_closed(&mut alice).await?;
+    expect_closed(&mut bob).await?;
     let (server, _jobs) = start().await?;
     pause(2).await;
     let mut alice = open(a.private, None)
@@ -269,6 +271,63 @@ async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
     Ok(())
 }
 
+async fn advance_relay_clock() {
+    loop {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_millis(10)).await;
+    }
+}
+
+const AFTER_REVOKE: &str = "after.revoke";
+
+fn notification_method(frame: &serde_json::Value) -> Result<&str> {
+    frame
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .filter(|_| frame.get("id").is_none())
+        .with_context(|| format!("unexpected Relay frame: {frame}"))
+}
+
+async fn expect_marker(client: &mut zaino_relay::Client, method: &str) -> Result<()> {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let frame = serde_json::from_slice(&client.receive().await?)?;
+            if notification_method(&frame)? == method {
+                return anyhow::Ok(());
+            }
+        }
+    })
+    .await
+    .with_context(|| format!("missing marker {method}"))?
+}
+
+async fn expect_closed(client: &mut zaino_relay::Client) -> Result<()> {
+    // Notifications already on the wire can precede the disconnect.
+    timeout(Duration::from_secs(2), async {
+        loop {
+            match client.receive().await {
+                Ok(bytes) => {
+                    let frame = serde_json::from_slice(&bytes)?;
+                    anyhow::ensure!(
+                        notification_method(&frame)? != AFTER_REVOKE,
+                        "revoked Client received {frame}"
+                    );
+                }
+                Err(
+                    zaino_relay::Error::Protocol("route closed")
+                    | zaino_relay::Error::Socket(_)
+                    | zaino_relay::Error::Io(_),
+                ) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    })
+    .await
+    .context("Relay connection did not close within two seconds")?
+}
+
 async fn initialize(client: &mut zaino_relay::Client) -> Result<()> {
     use zaino_protocol::{METHOD_INITIALIZE, PROTOCOL_VERSION};
     let frame = Frame::encode(
@@ -276,9 +335,14 @@ async fn initialize(client: &mut zaino_relay::Client) -> Result<()> {
         METHOD_INITIALIZE,
     )?;
     client.send(&frame).await?;
-    let reply: serde_json::Value = serde_json::from_slice(&client.receive().await?)?;
-    assert!(reply.get("result").is_some());
-    Ok(())
+    loop {
+        let reply: serde_json::Value = serde_json::from_slice(&client.receive().await?)?;
+        if reply["id"] == 1 {
+            assert!(reply.get("result").is_some(), "initialize failed: {reply}");
+            return Ok(());
+        }
+        notification_method(&reply)?;
+    }
 }
 
 #[test]

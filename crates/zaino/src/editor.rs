@@ -611,8 +611,11 @@ mod tests {
         );
         assert_eq!(local.path("/tmp/a b").as_deref(), Ok("/tmp/a b"));
         assert_eq!(
-            local.file("/tmp/store", "rules/a.md").as_deref(),
-            Ok("/tmp/store/rules/a.md")
+            local
+                .file("/tmp/store", "rules/a.md")
+                .as_deref()
+                .map(std::path::Path::new),
+            Ok(std::path::Path::new("/tmp/store/rules/a.md"))
         );
 
         let ssh = Editor::new(&settings, Some("me@old-host".into()), None);

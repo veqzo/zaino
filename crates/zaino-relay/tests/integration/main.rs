@@ -177,6 +177,15 @@ fn compose_publishes_the_listener_on_loopback() -> anyhow::Result<()> {
     let compose: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(include_str!("../../../../compose.relay.yaml"))?;
     let relay = &compose["services"]["relay"];
+    assert_eq!(relay["pids_limit"], 128);
+    assert_eq!(relay["cpus"], 2);
+    assert_eq!(relay["ulimits"]["nofile"]["hard"], 512);
+    for line in include_str!("../../Dockerfile")
+        .lines()
+        .filter(|s| s.starts_with("FROM "))
+    {
+        assert!(line.contains("@sha256:"));
+    }
     let port = "${ZAINO_RELAY_PORT:-8080}";
     assert_eq!(
         relay["ports"][0].as_str(),

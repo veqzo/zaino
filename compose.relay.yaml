@@ -12,6 +12,12 @@ services:
     networks: [relay]
     restart: unless-stopped
     mem_limit: 512m
+    pids_limit: 128
+    cpus: 2
+    ulimits:
+      nofile:
+        soft: 512
+        hard: 512
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

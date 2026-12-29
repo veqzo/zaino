@@ -87,7 +87,7 @@ The Client accesses the Store through the Daemon's wire API. The synchronous cor
 
 ### Relay connections
 
-Run `docker compose -f compose.relay.yaml up --build` to publish the Relay on loopback. Set `ZAINO_RELAY_PORT` to change the default port (8080). Forward WebSocket upgrades from a host TLS proxy to that loopback port. For the standalone binary set `ZAINO_RELAY_BIND` to the listening socket address. An empty or absent `ZAINO_RELAY_TOKEN` permits public access. Use WSS outside loopback because the registration message carries the token.
+Run `docker compose -f compose.relay.yaml up --build` to publish the Relay on loopback. Set `ZAINO_RELAY_PORT` to change the default port (8080). Forward WebSocket upgrades from a host TLS proxy to that loopback port. For the standalone binary set `ZAINO_RELAY_BIND` to the listening socket address. An empty or absent `ZAINO_RELAY_TOKEN` permits public access. Use WSS outside loopback because the registration message carries the token. Compose limits the Relay to 512 MiB, two CPUs, 128 tasks and 512 open files. Limit concurrent connections per source IP at the TLS proxy (for example, eight).
 
 The Daemon stores independent random Noise and registration secrets in `relay_identity.json`. `zaino_relay::identity` derives the Ed25519 signing seed from the registration secret with HMAC-SHA256 and a fixed domain label. The registration public key is the 32-byte `daemon_id`. Keep the Noise public key separate for end-to-end authentication. The Relay keeps no key file. It checks a signature over a fresh random challenge before reserving the address.
 

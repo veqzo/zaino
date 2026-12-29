@@ -492,8 +492,18 @@ async fn refusals_are_logged_without_tokens_or_floods() -> anyhow::Result<()> {
         );
     }
     tokio::task::yield_now().await;
+    assert!(
+        connect_client(
+            &url,
+            Some("synthetic-secret"),
+            zaino_relay::DaemonId::from_public_key([2; 32])
+        )
+        .await
+        .is_err()
+    );
     let text = String::from_utf8(log.0.lock().unwrap().clone())?;
     assert!(text.contains("access denied"), "{text:?}");
+    assert!(text.contains("unknown daemon"));
     assert!(!text.contains("secret"));
     assert!(text.lines().count() <= 2);
     Ok(())

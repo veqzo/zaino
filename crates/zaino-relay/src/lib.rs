@@ -309,27 +309,31 @@ struct Routes {
 }
 
 #[derive(Default)]
-struct Reports {
+struct Reports(HashMap<&'static str, Report>);
+
+#[derive(Default)]
+struct Report {
     last: Option<Instant>,
     suppressed: u64,
 }
 
 impl Reports {
     fn record(&mut self, reason: &'static str) {
-        if self
+        let report = self.0.entry(reason).or_default();
+        if report
             .last
             .is_some_and(|last| last.elapsed() < Duration::from_secs(5))
         {
-            self.suppressed = self.suppressed.saturating_add(1);
+            report.suppressed = report.suppressed.saturating_add(1);
             return;
         }
         tracing::warn!(
             reason,
-            suppressed = self.suppressed,
+            suppressed = report.suppressed,
             "Relay connection ended"
         );
-        self.last = Some(Instant::now());
-        self.suppressed = 0;
+        report.last = Some(Instant::now());
+        report.suppressed = 0;
     }
 }
 

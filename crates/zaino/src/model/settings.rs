@@ -164,19 +164,7 @@ impl ClientSettings {
     pub fn save_to_path(&self, path: &Path) -> Result<(), ClientSettingsError> {
         let previous = Self::load_from_path(path).ok();
         save_client_json(self, path)?;
-        if let Some(previous) = previous {
-            for daemon in previous.daemons {
-                if let RemoteTransport::Relay { target, .. } = daemon.transport
-                    && !self.daemons.iter().any(|entry| matches!(&entry.transport,
-                        RemoteTransport::Relay {target: kept,..} if kept.token_name() == target.token_name()))
-                {
-                    target.remove_token(path).map_err(|source| ClientSettingsError::Write {
-                        path: path.to_owned(), source
-                    })?;
-                }
-            }
-        }
-        Ok(())
+        self.remove_obsolete_tokens(previous, path)
     }
 }
 

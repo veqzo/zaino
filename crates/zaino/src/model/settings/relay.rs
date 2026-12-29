@@ -38,6 +38,27 @@ impl EditorSettings {
 }
 
 impl super::ClientSettings {
+    pub(super) fn remove_obsolete_tokens(
+        &self,
+        previous: Option<Self>,
+        path: &Path,
+    ) -> Result<(), super::ClientSettingsError> {
+        use super::{ClientSettingsError, RemoteTransport};
+        if let Some(previous) = previous {
+            for daemon in previous.daemons {
+                if let RemoteTransport::Relay { target, .. } = daemon.transport
+                    && !self.daemons.iter().any(|entry| matches!(&entry.transport,
+                        RemoteTransport::Relay {target: kept,..} if kept.token_name() == target.token_name()))
+                {
+                    target.remove_token(path).map_err(|source| ClientSettingsError::Write {
+                        path: path.to_owned(), source
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn relay_editor(&self, daemon: &str) -> Option<&EditorSettings> {
         self.daemons
             .iter()
@@ -156,7 +177,7 @@ fn private_key(path: &Path) -> Result<[u8; 32]> {
 }
 
 impl Target {
-    pub(super) fn token_name(&self) -> String {
+    fn token_name(&self) -> String {
         URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}:{}", self.id, self.relay_url)))
     }
 

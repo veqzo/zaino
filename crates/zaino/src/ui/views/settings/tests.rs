@@ -13,6 +13,15 @@ use crate::test_support;
 
 #[gpui::test]
 fn relay_settings_manage_clients(app: &mut TestAppContext) {
+    manage_relay_clients(app, false);
+}
+
+#[gpui::test]
+fn relay_settings_refresh_after_unconfirmed_revoke(app: &mut TestAppContext) {
+    manage_relay_clients(app, true);
+}
+
+fn manage_relay_clients(app: &mut TestAppContext, lose_confirmation: bool) {
     let rt = Arc::new(
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -21,7 +30,9 @@ fn relay_settings_manage_clients(app: &mut TestAppContext) {
     );
     let (_, mut view) = app.add_window_view(|_, cx| {
         let mut page = SettingsPage::in_memory(rt.clone(), cx);
-        page.client = Some(Arc::new(crate::daemon_client::MockDaemonClient::new()));
+        let mut client = crate::daemon_client::MockDaemonClient::new();
+        client.lose_revoke_confirmation = lose_confirmation;
+        page.client = Some(Arc::new(client));
         page.section = Section::Daemon(0);
         page
     });
@@ -32,6 +43,10 @@ fn relay_settings_manage_clients(app: &mut TestAppContext) {
         rt.block_on(tokio::task::yield_now());
         view.run_until_parked_with_frame();
         if action == "relay-revoke-0" {
+            if lose_confirmation {
+                rt.block_on(tokio::task::yield_now());
+                view.run_until_parked_with_frame();
+            }
             assert!(view.drawn_bounds("relay-revoke-0").is_none());
         }
     }

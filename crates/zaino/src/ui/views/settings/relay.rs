@@ -24,6 +24,7 @@ impl SettingsPage {
         self.relay.busy = true;
         self.relay.invitation = None;
         cx.notify();
+        let revoking = matches!(action, RelayAction::Revoke { .. });
         let task = self.rt.spawn(async move {
             let response = client
                 .relay_manage(action)
@@ -59,7 +60,12 @@ impl SettingsPage {
                         page.relay.clients = Some(clients);
                         page.relay.invitation = invitation;
                     }
-                    Err(message) => Self::emit_toast(message, true, cx),
+                    Err(message) => {
+                        Self::emit_toast(message, true, cx);
+                        if revoking {
+                            page.manage_relay(RelayAction::List, cx);
+                        }
+                    }
                 }
                 cx.notify();
             }));

@@ -338,6 +338,24 @@ async fn taken_unreaped_leader_group_is_signalled() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn cancellation_joins_an_existing_exit_wait() -> anyhow::Result<()> {
+    let spec = AcpLaunchSpec {
+        program: "sh".into(),
+        args: vec!["-c".to_owned(), "exec sleep 60".to_owned()],
+        env: std::collections::BTreeMap::new(),
+        remove_env: Vec::new(),
+    };
+    let (client, _incoming) = AcpClient::spawn(&spec, Path::new("."), None, None)?;
+    let mut wait = Box::pin(client.wait_exit());
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    drop(wait);
+    let status = tokio::time::timeout(Duration::from_secs(5), client.kill_and_reap()).await?;
+    assert!(status.is_some_and(|exit| !exit.success()));
+    assert!(!alive(i32::try_from(client.process.pid)?));
+    Ok(())
+}
+
+#[tokio::test]
 async fn stdout_close_stops_live_process() -> anyhow::Result<()> {
     let spec = AcpLaunchSpec {
         program: std::path::PathBuf::from("sh"),

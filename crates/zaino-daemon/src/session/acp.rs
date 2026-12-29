@@ -611,6 +611,8 @@ struct AcpProcessState {
     reaped: bool,
 }
 
+type Reaper = tokio::task::JoinHandle<std::io::Result<ExitStatus>>;
+
 /// Tracks the ACP leader child and its Unix process-group PID.
 ///
 /// The process group may be signalled while the leader is alive or unreaped,
@@ -618,6 +620,7 @@ struct AcpProcessState {
 /// Once the leader is reaped its PID may be reused, so signals are refused. The
 /// reap, the reaped flag and the signal share the state lock.
 struct AcpProcess {
+    reaper: tokio::sync::Mutex<Option<Reaper>>,
     state: Arc<StdMutex<AcpProcessState>>,
     #[cfg(unix)]
     pid: u32,

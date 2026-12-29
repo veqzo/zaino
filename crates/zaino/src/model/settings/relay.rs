@@ -67,17 +67,7 @@ impl super::ClientSettings {
     }
     fn persist_tokens(&self, path: &Path) -> std::io::Result<()> {
         let dir = path.with_file_name("relay");
-        if !dir.try_exists()? {
-            if !self
-                .daemons
-                .iter()
-                .any(|entry| matches!(entry.transport, super::RemoteTransport::Relay { .. }))
-            {
-                return Ok(());
-            }
-            fs::create_dir_all(&dir)?;
-        }
-        if !dir.symlink_metadata()?.is_dir() {
+        if dir.try_exists()? && !dir.symlink_metadata()?.is_dir() {
             return Err(std::io::Error::other("invalid Relay directory"));
         }
         let mut active = std::collections::HashSet::new();
@@ -90,19 +80,26 @@ impl super::ClientSettings {
                     .lock()
                     .map_err(|_| std::io::Error::other("Relay token unavailable"))?;
                 if let Some(token) = pending.as_ref() {
-                    save(&dir.join(&name), token.as_bytes())?;
+                    if !token.is_empty() {
+                        fs::create_dir_all(&dir)?;
+                    }
+                    if dir.try_exists()? {
+                        save(&dir.join(&name), token.as_bytes())?;
+                    }
                     *pending = None;
                 }
                 active.insert(name);
             }
         }
+        if !dir.try_exists()? {
+            return Ok(());
+        }
         for item in fs::read_dir(dir)? {
             let item = item?;
             if let Some(name) = item.file_name().to_str()
                 && !active.contains(name)
-                && let Some(hash) = name.strip_prefix("token-")
                 && URL_SAFE_NO_PAD
-                    .decode(hash)
+                    .decode(name)
                     .is_ok_and(|hash| hash.len() == 32)
                 && item.file_type()?.is_file()
             {
@@ -234,9 +231,7 @@ fn private_key(path: &Path) -> Result<[u8; 32]> {
 
 impl Target {
     fn token_name(&self) -> String {
-        let hash =
-            URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}:{}", self.id, self.relay_url)));
-        format!("token-{hash}")
+        URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}:{}", self.id, self.relay_url)))
     }
 
     pub(crate) async fn open(self, invitation: Option<Invitation>) -> Result<zaino_relay::Client> {

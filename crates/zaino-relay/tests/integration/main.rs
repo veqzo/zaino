@@ -681,3 +681,31 @@ async fn reconnecting_clients_cannot_spend_another_daemons_reserve() -> anyhow::
     }
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn idle_control_traffic_preserves_record_allowance() -> anyhow::Result<()> {
+    let clock = hold_time_during_io();
+    let url = server(None).await?;
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let (mut client, _) = connect_async(&url).await?;
+    let mut hello = vec![0];
+    hello.extend(daemon.id().bytes());
+    client.send(Message::binary(hello)).await?;
+    let mut record = client.next().await.unwrap()?.into_data().to_vec();
+    for _ in 0..6 {
+        for _ in 0..190 {
+            client.send(Message::Pong(vec![0; 125].into())).await?;
+        }
+        client.send(Message::Ping(vec![1].into())).await?;
+        assert!(matches!(
+            client.next().await.transpose()?,
+            Some(Message::Pong(_))
+        ));
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    }
+    record.resize(65544, 42);
+    client.send(Message::binary(record)).await?;
+    assert_eq!(daemon.recv().await?.1.len(), 65536);
+    clock.abort();
+    Ok(())
+}

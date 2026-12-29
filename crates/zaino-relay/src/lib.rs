@@ -581,7 +581,14 @@ async fn forward(
             incoming = socket.next(), if client != 0 || count < 512 => {
                 last_read = Instant::now();
                 let msg = incoming.ok_or(Error::Protocol("closed"))??;
-                if matches!(msg, Message::Ping(_) | Message::Pong(_)) { controls.record()?; continue; }
+                if let Message::Ping(payload) | Message::Pong(payload) = &msg {
+                    controls.record()?;
+                    // Masked control frames have a two-byte header and a four-byte mask.
+                    // Refund only this frame, never an interleaved unfinished record.
+                    let reader = socket.get_mut().reader_mut();
+                    reader.set_limit((reader.limit() + 6 + payload.len() as u64).min(READ_LIMIT));
+                    continue;
+                }
                 if window.elapsed() >= Duration::from_secs(1) {
                     window = Instant::now();
                     count = 0;

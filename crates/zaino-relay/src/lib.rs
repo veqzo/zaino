@@ -227,9 +227,52 @@ async fn connect(
     })
 }
 
+struct RecordPermit {
+    _record: OwnedSemaphorePermit,
+    _local: OwnedSemaphorePermit,
+    _global: OwnedSemaphorePermit,
+}
+
+struct Direction {
+    records: Arc<Semaphore>,
+    reserved: Arc<Semaphore>,
+}
+
+impl Direction {
+    fn new() -> Self {
+        Self {
+            records: Arc::new(Semaphore::new(128)),
+            reserved: Arc::new(Semaphore::new(512 * 1024)),
+        }
+    }
+
+    fn reserve(
+        &self,
+        routes: &Routes,
+        address: &Arc<Semaphore>,
+        size: usize,
+    ) -> Option<RecordPermit> {
+        let bytes = u32::try_from(size).ok()?;
+        let record = self.records.clone().try_acquire_owned().ok()?;
+        let (local, pool) = if let Ok(slot) = self.reserved.clone().try_acquire_many_owned(bytes) {
+            (slot, &routes.reserved)
+        } else {
+            (
+                address.clone().try_acquire_many_owned(bytes).ok()?,
+                &routes.burst,
+            )
+        };
+        Some(RecordPermit {
+            _record: record,
+            _local: local,
+            _global: pool.clone().try_acquire_many_owned(bytes).ok()?,
+        })
+    }
+}
+
 struct Queued {
     message: Message,
-    _slot: Option<OwnedSemaphorePermit>,
+    _slot: Option<RecordPermit>,
 }
 
 impl Queued {
@@ -242,8 +285,9 @@ impl Queued {
 }
 
 struct Route {
-    uplink: Arc<Semaphore>,
-    downlink: Arc<Semaphore>,
+    uplink: Direction,
+    downlink: Direction,
+    burst: Arc<Semaphore>,
     tx: mpsc::Sender<Queued>,
     detach: Option<(ClientId, mpsc::OwnedPermit<Queued>)>,
     finish: Option<tokio::sync::oneshot::Sender<()>>,
@@ -259,6 +303,8 @@ impl Drop for Route {
 
 #[derive(Clone)]
 struct Routes {
+    reserved: Arc<Semaphore>,
+    burst: Arc<Semaphore>,
     peers: Arc<Mutex<HashMap<(DaemonId, ClientId), Route>>>,
 }
 
@@ -307,6 +353,8 @@ pub async fn serve_at(listener: TcpListener, token: Option<String>, url: &str) -
     let token = token.map(Arc::<str>::from);
     let routes = Routes {
         peers: Arc::default(),
+        reserved: Arc::new(Semaphore::new(96 * 1024 * 1024)),
+        burst: Arc::new(Semaphore::new(96 * 1024 * 1024)),
     };
     let mut reports = Reports::default();
     let mut pending = std::collections::VecDeque::new();
@@ -406,8 +454,8 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
         let mut map = routes.peers.lock().await;
 
         ensure!(!map.contains_key(&(id, client)));
-        let detach = if client == 0 {
-            None
+        let (burst, detach) = if client == 0 {
+            (Arc::new(Semaphore::new(24 * 1024 * 1024)), None)
         } else {
             ensure!(
                 map.keys()
@@ -426,13 +474,14 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
             daemon
                 .try_send(Queued::control(&Event::Attached(client)))
                 .map_err(|_| Error::Protocol("daemon busy"))?;
-            Some((client, permit))
+            (owner.burst.clone(), Some((client, permit)))
         };
         map.insert(
             (id, client),
             Route {
-                uplink: Arc::new(Semaphore::new(128)),
-                downlink: Arc::new(Semaphore::new(128)),
+                uplink: Direction::new(),
+                downlink: Direction::new(),
+                burst,
                 tx,
                 detach,
                 finish: Some(lifetime),
@@ -559,14 +608,16 @@ async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) ->
         &route.uplink
     };
     if let Some(peer) = map.get(&(id, target))
-        && budget.clone().try_acquire_owned().ok().is_none_or(|slot| {
-            peer.tx
-                .try_send(Queued {
-                    message: msg,
-                    _slot: Some(slot),
-                })
-                .is_err()
-        })
+        && budget
+            .reserve(routes, &route.burst, data.len())
+            .is_none_or(|slot| {
+                peer.tx
+                    .try_send(Queued {
+                        message: Message::binary(data.to_vec()),
+                        _slot: Some(slot),
+                    })
+                    .is_err()
+            })
     {
         map.remove(&(id, owner));
     }

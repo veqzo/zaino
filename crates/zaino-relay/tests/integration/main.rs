@@ -583,3 +583,29 @@ async fn foreign_uplinks_cannot_disconnect_slow_daemon() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stalled_daemon_memory_limit() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let mut peers = Vec::new();
+    let record = vec![3; 65536];
+    for n in 0..48 {
+        let daemon = connect_daemon(&url, None, &identity(&[n; 32])?).await?;
+        let mut client = connect_client(&url, None, daemon.id()).await?;
+        for _ in 0..128 {
+            if client.send(client.client_id(), &record).await.is_err() {
+                break;
+            }
+        }
+        peers.push((daemon, client));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let peak = status
+        .lines()
+        .find(|line| line.starts_with("VmHWM:"))
+        .unwrap();
+    assert!(peak.split_whitespace().nth(1).unwrap().parse::<usize>()? < 256 * 1024);
+    Ok(())
+}

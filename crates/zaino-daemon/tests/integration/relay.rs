@@ -91,7 +91,7 @@ async fn relay_pair_and_reconnect() -> Result<()> {
             .split_once('\t')
             .context("missing Client")?;
         assert_eq!(name, "test");
-        assert!(!id.is_empty());
+        assert_ne!(id, "");
         if secret.is_some() {
             let stranger = noise::generate_keypair()?;
             for (pin, reason) in [(pairing.daemon_pubkey, "expired"), ([42; 32], "key")] {
@@ -123,13 +123,9 @@ async fn relay_pair_and_reconnect() -> Result<()> {
                 String::from_utf8_lossy(&revoked.stderr)
             );
             assert_closed(&mut client).await?;
-            assert!(
-                command()
-                    .args(["relay", "list"])
-                    .output()?
-                    .stdout
-                    .is_empty()
-            );
+            let remaining = command().args(["relay", "list"]).output()?;
+            assert!(remaining.status.success());
+            assert_eq!(remaining.stdout, b"");
             assert!(
                 tokio::time::timeout(
                     Duration::from_secs(3),
@@ -191,6 +187,13 @@ async fn revoke_second_client(
     Ok(())
 }
 
+struct Clock;
+impl zaino_config::RetryClock for Clock {
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
 async fn failed_acknowledgement(
     mut command: Command,
     dir: &std::path::Path,
@@ -211,12 +214,12 @@ async fn failed_acknowledgement(
     .await?;
     // Refuse the CLI acknowledgement after the allow-list commit.
     std::fs::create_dir(dir.join("data/relay-pair-42"))?;
-    let pending = dir.join("data/pending");
-    std::fs::write(
-        &pending,
-        serde_json::to_vec(&json!([42,{"action":"revoke","client":id}]))?,
+    zaino_config::write_bytes_atomic_nofollow(
+        &dir.join("data/relay-pair.request"),
+        &serde_json::to_vec(&json!([42,{"action":"revoke","client":id}]))?,
+        zaino_config::FilePermissions::UserOnly,
+        &Clock,
     )?;
-    std::fs::rename(pending, dir.join("data/relay-pair.request"))?;
     assert_closed(&mut paired).await?;
 
     Ok(())

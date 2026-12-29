@@ -27,9 +27,7 @@ fn relay_settings_manage_clients(app: &mut TestAppContext) {
     });
     view.run_until_parked_with_frame();
     for action in ["relay-list", "relay-revoke-0", "relay-pair", "relay-copy"] {
-        let bounds = view
-            .drawn_bounds(action)
-            .unwrap_or_else(|| panic!("missing {action}"));
+        let bounds = view.drawn_bounds(action).expect(action);
         view.simulate_click(bounds.center(), gpui::Modifiers::default());
         rt.block_on(tokio::task::yield_now());
         view.run_until_parked_with_frame();

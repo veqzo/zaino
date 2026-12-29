@@ -1,5 +1,6 @@
 use super::{Duration, Keys};
 use anyhow::{Result, bail};
+use qrcode::render::unicode::Dense1x2;
 use std::{
     io::Write,
     path::Path,
@@ -14,7 +15,6 @@ pub(crate) fn pair(dir: &Path, out: &mut dyn Write, err: &mut dyn Write) -> Resu
     let uri =
         request(dir, RelayAction::Pair)?.ok_or_else(|| anyhow::anyhow!("missing invitation"))?;
     writeln!(out, "{uri}")?;
-    use qrcode::render::unicode::Dense1x2;
     let qr = qrcode::QrCode::new(&uri)?
         .render::<Dense1x2>()
         .dark_color(Dense1x2::Light)

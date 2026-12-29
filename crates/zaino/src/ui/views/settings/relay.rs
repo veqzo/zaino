@@ -118,7 +118,7 @@ impl SettingsPage {
                             )
                             .debug_selector(move || format!("relay-revoke-{index}"))
                             .on_click(cx.listener(move |page, _, _, cx| {
-                                page.manage_relay(RelayAction::Revoke { client: id.clone() }, cx)
+                                page.manage_relay(RelayAction::Revoke { client: id.clone() }, cx);
                             }))
                             .child("Revoke"),
                         ),
@@ -147,7 +147,7 @@ impl SettingsPage {
                                 cx.write_clipboard(
                                     gpui::ClipboardKind::Standard,
                                     gpui::ClipboardItem::new_string(text.clone()),
-                                )
+                                );
                             }
                         })
                         .child("Copy URI"),

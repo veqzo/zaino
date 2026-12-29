@@ -611,6 +611,16 @@ impl DaemonClient for WsDaemonClient {
         Box::pin(async move { self.call::<(), _>(METHOD_SYNC_RUN, None).await })
     }
 
+    fn relay_manage(
+        &self,
+        action: zaino_protocol::relay::RelayAction,
+    ) -> ClientFuture<'_, zaino_protocol::relay::RelaySettings> {
+        Box::pin(async move {
+            self.call(zaino_protocol::METHOD_RELAY_MANAGE, Some(&action))
+                .await
+        })
+    }
+
     fn settings_get(&self) -> ClientFuture<'_, SettingsGetResult> {
         Box::pin(async move { self.call::<(), _>(METHOD_SETTINGS_GET, None).await })
     }

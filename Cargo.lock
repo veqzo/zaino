@@ -7356,6 +7356,7 @@ dependencies = [
  "nix",
  "process-wrap",
  "pulldown-cmark",
+ "qrcode",
  "raw-window-handle",
  "serde",
  "serde_json",

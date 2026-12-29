@@ -116,3 +116,138 @@ fn control_and_direction_marks_are_removed() {
         "onetwo"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
+    use crate::server::{ServeConfig, start_server, test_paths};
+    use tokio::net::TcpListener;
+    let dir = tempfile::tempdir()?;
+    let paths = test_paths(dir.path())?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let url = format!("ws://{addr}");
+    drop(listener);
+    let start = || async {
+        let server = start_server(ServeConfig {
+            paths: paths.clone(),
+            bind_addr: "127.0.0.1:0".parse()?,
+            env_role: None,
+            shutdown: tokio_util::sync::CancellationToken::new(),
+        })
+        .await?;
+        let mut jobs = tokio::task::JoinSet::new();
+        spawn_at(&server.relay_state, &mut jobs, Some(url.clone().into()));
+        anyhow::Ok((server, jobs))
+    };
+    let (server, mut jobs) = start().await?;
+    let clock = tokio::spawn(async {
+        loop {
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(Duration::from_millis(10)).await;
+        }
+    });
+    let pause = |secs| tokio::time::sleep(Duration::from_secs(secs));
+    pause(4).await;
+    assert!(jobs.try_join_next().is_none());
+    let serve = || async {
+        anyhow::Ok(tokio::spawn(zaino_relay::serve(
+            TcpListener::bind(addr).await?,
+            None,
+        )))
+    };
+    let relay = serve().await?;
+
+    let invite = || async {
+        let data = paths.data_dir().to_owned();
+        let uri = tokio::task::spawn_blocking(move || {
+            request(&data, zaino_protocol::relay::RelayAction::Pair)
+        })
+        .await??
+        .context("missing invitation")?;
+        zaino_relay::Pairing::parse(&uri)
+    };
+    let a = noise::generate_keypair()?;
+    let b = noise::generate_keypair()?;
+    let first = invite().await?;
+    let open = |key: Vec<u8>, secret: Option<[u8; 32]>| {
+        let pair = &first;
+        async move {
+            zaino_relay::open(
+                &pair.relay_url,
+                None,
+                pair.daemon_id,
+                &pair.daemon_pubkey,
+                &key,
+                secret.as_ref(),
+            )
+            .await
+        }
+    };
+    let alice = open(a.private.clone(), Some(first.one_time_secret)).await?;
+    let alice_id = list(paths.data_dir())?.pop().context("missing Alice")?.id;
+    let mut bob = open(b.private.clone(), Some(invite().await?.one_time_secret)).await?;
+    assert_eq!(server.connection_ids().len(), 2);
+    drop(alice);
+    pause(1).await;
+    assert_eq!(server.connection_ids().len(), 1);
+    initialize(&mut bob).await?;
+    relay.abort();
+    assert!(relay.await.is_err());
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    assert!(bob.receive().await.is_err());
+    pause(5).await;
+    assert!(open(a.private.clone(), None).await.is_err());
+    let relay = serve().await?;
+    pause(32).await;
+    let mut alice = open(a.private.clone(), None).await?;
+    let mut bob = open(b.private.clone(), None).await?;
+    initialize(&mut alice).await?;
+    let data = paths.data_dir().to_owned();
+    assert_eq!(list(&data)?.len(), 2);
+    tokio::task::spawn_blocking(move || {
+        request(
+            &data,
+            zaino_protocol::relay::RelayAction::Revoke { client: alice_id },
+        )
+    })
+    .await??;
+    assert!(
+        timeout(Duration::from_secs(2), alice.receive())
+            .await?
+            .is_err()
+    );
+    assert_eq!(server.connection_ids().len(), 1);
+    initialize(&mut bob).await?;
+    assert_eq!(list(paths.data_dir())?.len(), 1);
+    assert!(open(a.private.clone(), None).await.is_err());
+    let mut alice = open(a.private.clone(), Some(invite().await?.one_time_secret)).await?;
+    initialize(&mut alice).await?;
+    server.shutdown().await;
+    jobs.join_next().await.context("missing transport")??;
+    assert!(alice.receive().await.is_err());
+    assert!(bob.receive().await.is_err());
+    let (server, _jobs) = start().await?;
+    pause(2).await;
+    let mut alice = open(a.private, None).await?;
+    let mut bob = open(b.private, None).await?;
+    initialize(&mut alice).await?;
+    initialize(&mut bob).await?;
+    server.shutdown().await;
+    relay.abort();
+    clock.abort();
+    Ok(())
+}
+
+async fn initialize(client: &mut zaino_relay::Client) -> Result<()> {
+    use zaino_protocol::{METHOD_INITIALIZE, PROTOCOL_VERSION};
+    let frame = Frame::encode(
+        &serde_json::json!({"jsonrpc":"2.0","id":1,"method":METHOD_INITIALIZE,"params":{"protocol_version":PROTOCOL_VERSION,"nonce":([42_u8;32]),"client_name":"test","client_version":"1","capabilities":{"live_notifications":true}}}),
+        METHOD_INITIALIZE,
+    )?;
+    client.send(&frame).await?;
+    let reply: serde_json::Value = serde_json::from_slice(&client.receive().await?)?;
+    assert!(reply.get("result").is_some());
+    Ok(())
+}

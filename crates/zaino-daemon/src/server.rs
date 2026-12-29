@@ -291,6 +291,8 @@ pub struct ServeConfig {
 
 /// Running WebSocket server handle.
 pub struct ServeHandle {
+    #[cfg(test)]
+    relay_state: ServerState,
     connections: Connections,
     /// Actual bound socket address (useful when binding to port `0`).
     pub local_addr: SocketAddr,

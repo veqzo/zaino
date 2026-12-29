@@ -168,7 +168,7 @@ pub(super) async fn start_with_github(
 
     let agent_server = tokio::spawn(orchestration::serve(mcp, endpoint, state.clone()));
     #[cfg(test)]
-    let agent_task = agent_server.abort_handle();
+    let (agent_task, relay_state) = (agent_server.abort_handle(), state.clone());
     let task = tokio::spawn(async move {
         let github = reader.map(|config| {
             let sessions = Arc::clone(&sessions);
@@ -234,6 +234,8 @@ pub(super) async fn start_with_github(
     );
 
     Ok(ServeHandle {
+        #[cfg(test)]
+        relay_state,
         connections,
         local_addr,
         token_path,

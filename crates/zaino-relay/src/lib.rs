@@ -1,7 +1,7 @@
 //! Relay server and connection API for opaque Noise records.
 mod client;
 use anyhow::{Context, Result, ensure};
-pub use client::{Client, Pairing, open, validate_url};
+pub use client::{Client, Pairing, open, validate_endpoint, validate_url};
 use futures_util::{SinkExt, StreamExt};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use rustls as _; // Enable the ring provider for standalone WSS connections.
@@ -9,7 +9,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Mutex, mpsc},
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, accept_async_with_config, connect_async, tungstenite::Message,
@@ -17,7 +17,16 @@ use tokio_tungstenite::{
 };
 use zaino_protocol::relay::{ClientId, Event, decode, encode};
 
-const DEADLINE: Duration = Duration::from_secs(10);
+const DEADLINE: Duration = Duration::from_secs(8);
+const IDLE: Duration = Duration::from_secs(30);
+const PING: Duration = Duration::from_secs(10);
+
+/// Spread Relay retries over the upper half of the current backoff window.
+#[must_use]
+pub fn retry_delay(window: Duration) -> Duration {
+    let fraction = getrandom::u32().unwrap_or(u32::MAX);
+    window / 2 + (window / 2).mul_f64(f64::from(fraction) / f64::from(u32::MAX))
+}
 /// Public registration key, encoded as raw bytes in pairing metadata.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct DaemonId([u8; 32]);
@@ -48,6 +57,7 @@ pub struct Connection {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     id: DaemonId,
     client: ClientId,
+    last_read: Instant,
 }
 
 impl Connection {
@@ -78,7 +88,19 @@ impl Connection {
     }
     /// Receive the next lifecycle event or opaque record in route order.
     pub async fn recv_event(&mut self) -> Result<Event> {
-        Event::from_frame(&binary(&mut self.socket).await?).context("invalid envelope")
+        loop {
+            let msg = timeout_at(self.last_read + IDLE, self.socket.next())
+                .await?
+                .context("route closed")??;
+            self.last_read = Instant::now();
+            match msg {
+                Message::Binary(data) => {
+                    return Event::from_frame(&data).context("invalid envelope");
+                }
+                Message::Ping(_) | Message::Pong(_) => {}
+                _ => anyhow::bail!("route closed"),
+            }
+        }
     }
 }
 
@@ -113,6 +135,7 @@ async fn connect(
     id: DaemonId,
     key: Option<&Ed25519KeyPair>,
 ) -> Result<Connection> {
+    validate_endpoint(url, token)?;
     let (mut socket, _) = connect_async(url).await?;
     let mut hello = vec![u8::from(key.is_some())];
     hello.extend(id.0);
@@ -126,7 +149,12 @@ async fn connect(
             .await?;
     }
     let client = u64::from_be_bytes(binary(&mut socket).await?.as_slice().try_into()?);
-    Ok(Connection { socket, id, client })
+    Ok(Connection {
+        socket,
+        id,
+        client,
+        last_read: Instant::now(),
+    })
 }
 
 struct Route {
@@ -149,6 +177,7 @@ type Routes = Arc<Mutex<HashMap<(DaemonId, ClientId), Route>>>;
 pub async fn serve(listener: TcpListener, token: Option<String>) -> Result<()> {
     let token = token.map(Arc::<str>::from);
     let routes = Routes::default();
+    let mut tasks = tokio::task::JoinSet::new();
     loop {
         #[expect(
             clippy::disallowed_methods,
@@ -157,7 +186,8 @@ pub async fn serve(listener: TcpListener, token: Option<String>) -> Result<()> {
         let (stream, _) = listener.accept().await?;
         let routes = routes.clone();
         let token = token.clone();
-        tokio::spawn(async move { handle(stream, routes, token).await });
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move { handle(stream, routes, token).await });
     }
 }
 
@@ -192,7 +222,7 @@ async fn handle(stream: TcpStream, routes: Routes, token: Option<Arc<str>>) -> R
         Ok::<_, anyhow::Error>((socket, id, client))
     })
     .await??;
-    let (tx, rx) = mpsc::channel(if client == 0 { 512 } else { 32 });
+    let (tx, rx) = mpsc::channel(if client == 0 { 512 } else { 256 });
     let (lifetime, removed) = tokio::sync::oneshot::channel();
     {
         let mut map = routes.lock().await;
@@ -241,22 +271,28 @@ async fn forward(
     client: ClientId,
     mut rx: mpsc::Receiver<Message>,
 ) -> Result<()> {
-    let mut window = tokio::time::Instant::now();
+    let mut window = Instant::now();
     let mut count = 0;
+    let mut last_read = Instant::now();
+    let mut ping = tokio::time::interval_at(last_read + PING, PING);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     socket
         .send(Message::binary(client.to_be_bytes().to_vec()))
         .await?;
     loop {
         tokio::select! {
+            () = tokio::time::sleep_until(last_read + IDLE) => anyhow::bail!("idle route"),
+            _ = ping.tick() => timeout(DEADLINE, socket.send(Message::Ping(tokio_tungstenite::tungstenite::Bytes::new()))).await??,
             out = rx.recv() => timeout(DEADLINE, socket.send(out.context("detached")?)).await??,
             () = tokio::time::sleep_until(window + Duration::from_secs(1)), if client == 0 && count >= 512 => {
-                window = tokio::time::Instant::now();
+                window = Instant::now();
                 count = 0;
             }
             incoming = socket.next(), if client != 0 || count < 512 => {
+                last_read = Instant::now();
                 let msg = incoming.context("closed")??;
                 if window.elapsed() >= Duration::from_secs(1) {
-                    window = tokio::time::Instant::now();
+                    window = Instant::now();
                     count = 0;
                 }
                 count += 1;

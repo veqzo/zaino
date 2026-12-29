@@ -332,6 +332,7 @@ async fn forward(
             incoming = socket.next(), if client != 0 || count < 512 => {
                 last_read = Instant::now();
                 let msg = incoming.context("closed")??;
+                if matches!(msg, Message::Ping(_) | Message::Pong(_)) { continue; }
                 if window.elapsed() >= Duration::from_secs(1) {
                     window = Instant::now();
                     count = 0;
@@ -345,9 +346,6 @@ async fn forward(
 }
 
 async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) -> Result<()> {
-    if matches!(msg, Message::Ping(_) | Message::Pong(_)) {
-        return Ok(());
-    }
     let Message::Binary(data) = &msg else {
         anyhow::bail!("expected binary message")
     };

@@ -336,3 +336,27 @@ async fn relay_limits_total_connections() -> anyhow::Result<()> {
     }
     assert!(connect_async(&url).await.is_err());
     Ok(())
+}
+
+#[tokio::test]
+async fn relay_excludes_control_frames_from_record_limit() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let (mut client, _) = connect_async(&url).await?;
+    let mut hello = vec![0];
+    hello.extend(daemon.id().bytes());
+    client.send(Message::binary(hello)).await?;
+    let mut record = client.next().await.unwrap()?.into_data().to_vec();
+    record.push(42);
+    for _ in 0..128 {
+        client.send(Message::Pong(Default::default())).await?;
+    }
+    client.send(Message::binary(record)).await?;
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), daemon.recv())
+            .await??
+            .1,
+        [42]
+    );
+    Ok(())
+}

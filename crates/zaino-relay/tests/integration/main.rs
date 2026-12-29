@@ -461,3 +461,40 @@ async fn bare_signature_is_refused() -> anyhow::Result<()> {
     assert!(!matches!(socket.next().await, Some(Ok(Message::Binary(_)))));
     Ok(())
 }
+
+#[tokio::test]
+async fn refusals_are_logged_without_tokens_or_floods() -> anyhow::Result<()> {
+    #[derive(Clone, Default)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Capture::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let url = server(Some("synthetic-secret".into())).await?;
+    for _ in 0..16 {
+        assert!(
+            connect_daemon(&url, Some("bad-secret"), &identity(&[1; 32])?)
+                .await
+                .is_err()
+        );
+    }
+    tokio::task::yield_now().await;
+    let text = String::from_utf8(log.0.lock().unwrap().clone())?;
+    assert!(text.contains("access denied"), "{text:?}");
+    assert!(!text.contains("secret"));
+    assert!(text.lines().count() <= 2);
+    Ok(())
+}

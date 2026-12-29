@@ -261,6 +261,39 @@ struct Routes {
     peers: Arc<Mutex<HashMap<(DaemonId, ClientId), Route>>>,
 }
 
+#[derive(Default)]
+struct Reports {
+    last: Option<Instant>,
+    suppressed: u64,
+}
+
+impl Reports {
+    fn record(&mut self, reason: &'static str) {
+        if self
+            .last
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(5))
+        {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return;
+        }
+        tracing::warn!(
+            reason,
+            suppressed = self.suppressed,
+            "Relay connection ended"
+        );
+        self.last = Some(Instant::now());
+        self.suppressed = 0;
+    }
+}
+
+fn reason(error: &Error) -> &'static str {
+    match error {
+        Error::Protocol(message) => message,
+        Error::Timeout(_) => "deadline exceeded",
+        _ => "transport or registration failure",
+    }
+}
+
 /// Serve connections with bounded registration and forwarding.
 pub async fn serve(listener: TcpListener, token: Option<String>) -> Result<()> {
     let url = format!("ws://{}", listener.local_addr()?);
@@ -274,6 +307,7 @@ pub async fn serve_at(listener: TcpListener, token: Option<String>, url: &str) -
     let routes = Routes {
         peers: Arc::default(),
     };
+    let mut reports = Reports::default();
     let mut pending = std::collections::VecDeque::new();
     let mut tasks = tokio::task::JoinSet::new();
     loop {
@@ -286,19 +320,27 @@ pub async fn serve_at(listener: TcpListener, token: Option<String>, url: &str) -
         let (stream, _) = loop {
             tokio::select! {
                 biased;
-                Some(_) = tasks.join_next() => {}
+                Some(outcome) = tasks.join_next() => reports.record(match outcome {
+                    Ok(Err(error)) => reason(&error),
+                    Ok(Ok(())) => "route removed",
+                    Err(_) => "task stopped",
+                }),
                 result = next_registration(&mut pending) => {
-                    if let Ok(registered) = result && tasks.len() < 96 {
-                        tasks.spawn(handle(registered, routes.clone()));
+                    match result {
+                        Ok(registered) if tasks.len() < 96 => { tasks.spawn(handle(registered,routes.clone())); }
+                        Ok(_) => reports.record("connection limit"),
+                        Err(error) => reports.record(reason(&error)),
                     }
                 }
                 accepted = &mut accept => break accepted?,
             }
         };
         if tasks.len() >= 96 {
+            reports.record("connection limit");
             continue;
         }
         if pending.len() == 64 {
+            reports.record("pending handshake evicted");
             pending.pop_front();
         }
         pending.push_back(Box::pin(register(stream, token.clone(), url)));

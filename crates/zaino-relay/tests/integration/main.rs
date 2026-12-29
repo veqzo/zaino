@@ -501,11 +501,26 @@ async fn refusals_are_logged_without_tokens_or_floods() -> anyhow::Result<()> {
         .await
         .is_err()
     );
+    let mut daemon = connect_daemon(&url, Some("synthetic-secret"), &identity(&[3; 32])?).await?;
+    let slow = connect_client(&url, Some("synthetic-secret"), daemon.id()).await?;
+    for _ in 0..256 {
+        daemon.send(slow.client_id(), &vec![42; 65536]).await?;
+    }
+    assert!(matches!(
+        daemon.recv_event().await?,
+        zaino_protocol::relay::Event::Attached(_)
+    ));
+    assert!(matches!(
+        daemon.recv_event().await?,
+        zaino_protocol::relay::Event::Detached(_)
+    ));
+    tokio::task::yield_now().await;
     let text = String::from_utf8(log.0.lock().unwrap().clone())?;
     assert!(text.contains("access denied"), "{text:?}");
     assert!(text.contains("unknown daemon"));
     assert!(!text.contains("secret"));
-    assert!(text.lines().count() <= 2);
+    assert!(text.contains("record budget full"), "{text}");
+    assert!(text.lines().count() <= 3);
     Ok(())
 }
 

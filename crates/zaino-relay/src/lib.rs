@@ -251,20 +251,33 @@ impl Direction {
         routes: &Routes,
         address: &Arc<Semaphore>,
         size: usize,
-    ) -> Option<RecordPermit> {
-        let bytes = u32::try_from(size).ok()?;
-        let record = self.records.clone().try_acquire_owned().ok()?;
+    ) -> Result<RecordPermit> {
+        let bytes = u32::try_from(size).map_err(|_| Error::Protocol("invalid record size"))?;
+        let record = self
+            .records
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Protocol("record budget full"))?;
         // At most 96 connection tasks own two 512 KiB reserves each.
         let (local, global) = if let Ok(slot) = self.reserved.clone().try_acquire_many_owned(bytes)
         {
             (slot, None)
         } else {
             (
-                address.clone().try_acquire_many_owned(bytes).ok()?,
-                Some(routes.burst.clone().try_acquire_many_owned(bytes).ok()?),
+                address
+                    .clone()
+                    .try_acquire_many_owned(bytes)
+                    .map_err(|_| Error::Protocol("address byte budget full"))?,
+                Some(
+                    routes
+                        .burst
+                        .clone()
+                        .try_acquire_many_owned(bytes)
+                        .map_err(|_| Error::Protocol("global byte budget full"))?,
+                ),
             )
         };
-        Some(RecordPermit {
+        Ok(RecordPermit {
             _record: record,
             _local: local,
             _global: global,
@@ -302,7 +315,7 @@ struct Route {
     burst: Arc<Semaphore>,
     tx: mpsc::Sender<Queued>,
     detach: Option<(ClientId, mpsc::OwnedPermit<Queued>)>,
-    finish: Option<tokio::sync::oneshot::Sender<()>>,
+    finish: Option<tokio::sync::oneshot::Sender<Result<()>>>,
 }
 
 impl Drop for Route {
@@ -512,7 +525,8 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
     let result = tokio::select! {
         biased;
         finish = removed => {
-            if finish.is_ok() {
+            if let Ok(decision) = finish {
+                decision?;
                 timeout(DEADLINE, async {
                     while let Some(record) = rx.recv().await {
                         if let Queued::Ready(message, _permit) = record { socket.send(message).await?; }
@@ -602,6 +616,15 @@ async fn forward(
     }
 }
 
+// Report overload through the removed Client task so the Daemon stays connected.
+fn finish_route(route: Option<Route>, decision: Result<()>) {
+    if let Some(mut peer) = route
+        && let Some(finish) = peer.finish.take()
+    {
+        drop(finish.send(decision));
+    }
+}
+
 async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) -> Result<()> {
     let Message::Binary(data) = &msg else {
         return Err(Error::Protocol("expected binary message"));
@@ -612,11 +635,7 @@ async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) ->
             return Err(Error::Protocol("invalid control"));
         };
         ensure!(target != 0);
-        if let Some(mut peer) = routes.peers.lock().await.remove(&(id, target))
-            && let Some(finish) = peer.finish.take()
-        {
-            let _already_closed = finish.send(()).is_err();
-        }
+        finish_route(routes.peers.lock().await.remove(&(id, target)), Ok(()));
         return Ok(());
     }
     ensure!(address != 0 && (client == 0 || client == address));
@@ -635,9 +654,12 @@ async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) ->
     } else {
         &route.uplink
     };
-    let Some(slot) = budget.reserve(routes, &route.burst, data.len()) else {
-        map.remove(&(id, owner));
-        return Ok(());
+    let slot = match budget.reserve(routes, &route.burst, data.len()) {
+        Ok(slot) => slot,
+        Err(reason) => {
+            finish_route(map.remove(&(id, owner)), Err(reason));
+            return Ok(());
+        }
     };
     let message = Message::binary(data.to_vec());
     let queued = if client == 0 {
@@ -651,7 +673,10 @@ async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) ->
     if let Some(peer) = map.get(&(id, target))
         && peer.tx.try_send(queued).is_err()
     {
-        map.remove(&(id, owner));
+        finish_route(
+            map.remove(&(id, owner)),
+            Err(Error::Protocol("route queue full")),
+        );
     }
     Ok(())
 }

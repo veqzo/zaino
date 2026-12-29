@@ -672,8 +672,15 @@ async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) ->
     let (address, body) = decode(data).ok_or(Error::Protocol("invalid envelope"))?;
     if client == 0 && address == 0 {
         if let Some((target, ABORT_ROUTE)) = decode(body) {
-            if target != 0 {
-                timeout(DEADLINE, routes.sockets.abort((id, target))).await??;
+            if target != 0
+                && !matches!(
+                    timeout(DEADLINE, routes.sockets.abort((id, target))).await,
+                    Ok(Ok(()))
+                )
+            {
+                // The caller has a confirmation deadline. Never acknowledge
+                // an uncertain close or disconnect unrelated Clients.
+                return Ok(());
             }
             let map = routes.peers.lock().await;
             let daemon = map.get(&(id, 0)).ok_or(Error::Protocol("unknown daemon"))?;

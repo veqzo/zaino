@@ -137,6 +137,38 @@ impl Sockets {
 }
 
 #[tokio::test]
+async fn interrupted_abort_keeps_daemon_connected_without_confirming() -> anyhow::Result<()> {
+    use super::{Event, Semaphore, accept_with_retry, handle};
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::protocol::Role};
+    let listener = super::bind("127.0.0.1:0".parse()?)?;
+    let id = DaemonId([1; 32]);
+    let routes = Routes {
+        peers: std::sync::Arc::default(),
+        sockets: std::sync::Arc::default(),
+        burst: std::sync::Arc::new(Semaphore::new(1024)),
+    };
+    let stream = TcpStream::connect(listener.local_addr()?).await?;
+    let (server, _) = accept_with_retry(&listener).await?;
+    let socket = WebSocketStream::from_raw_socket(Limited::new(server), Role::Server, None).await;
+    let owner = tokio::spawn(handle((socket, id, 0), routes.clone()));
+    let mut socket =
+        WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(stream), Role::Client, None).await;
+    socket.next().await.unwrap()?;
+    drop(routes.sockets.register((id, 7)).await?);
+    let mut daemon = super::Connection {
+        socket,
+        id,
+        client: 0,
+        last_read: super::Instant::now(),
+    };
+    daemon.abort_client(7).await?;
+    daemon.abort_client(0).await?;
+    assert_eq!(daemon.recv_event().await?, Event::Aborted(0));
+    owner.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn abort_interrupts_a_draining_route() -> anyhow::Result<()> {
     use super::{Semaphore, accept_with_retry, handle};
     use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};

@@ -130,7 +130,7 @@ impl Transport {
         &self,
         mut socket: Box<Connection>,
         state: ServerState,
-        jobs: &mut tokio::task::JoinSet<()>,
+        jobs: &mut tokio::task::JoinSet<ClientId>,
     ) -> Result<()> {
         let mut routes = HashMap::new();
         let (out, mut writes) = mpsc::channel::<(ClientId, Vec<u8>)>(64);
@@ -138,7 +138,7 @@ impl Transport {
         loop {
             tokio::select! {
                 () = state.shutdown.cancelled() => return Ok(()),
-                Some(result) = jobs.join_next() => { result?; },
+                Some(result) = jobs.join_next() => { routes.remove(&result?); },
                 _ = tick.tick() => {
                     invite::respond(state.paths.data_dir(), self.keys.clone(), &self.url, socket.id()).await;
                 }
@@ -153,7 +153,8 @@ impl Transport {
                         let (tx, rx) = mpsc::channel(LIMIT);
                         routes.insert(id, tx);
                         let peer = Peer { id, rx, out: out.clone() };
-                        jobs.spawn(peer.run(self.private, self.keys.clone(), state.clone()));
+                        let task=peer.run(self.private, self.keys.clone(), state.clone());
+                        jobs.spawn(async move { task.await; id });
                     }
                     Event::Detached(id) => { routes.remove(&id); }
                     Event::Record(id, data) => {

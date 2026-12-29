@@ -650,3 +650,34 @@ async fn incomplete_hello_is_bounded() -> anyhow::Result<()> {
 async fn incomplete_record_is_bounded() -> anyhow::Result<()> {
     incomplete_message_closes(true).await
 }
+
+#[tokio::test]
+async fn reconnecting_clients_cannot_spend_another_daemons_reserve() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let mut honest = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let mut client = connect_client(&url, None, honest.id()).await?;
+    let stalled = [
+        connect_daemon(&url, None, &identity(&[2; 32])?).await?,
+        connect_daemon(&url, None, &identity(&[3; 32])?).await?,
+    ];
+    let payload = vec![1; 65528];
+    for n in 0..240 {
+        let mut peer = connect_client(&url, None, stalled[n % 2].id()).await?;
+        for _ in 0..8 {
+            if peer.send(peer.client_id(), &payload).await.is_err() {
+                break;
+            }
+        }
+        drop(peer);
+        if n % 10 == 9 {
+            client.send(client.client_id(), b"live").await?;
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), honest.recv())
+                    .await??
+                    .1,
+                b"live"
+            );
+        }
+    }
+    Ok(())
+}

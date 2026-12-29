@@ -230,7 +230,7 @@ async fn connect(
 struct RecordPermit {
     _record: OwnedSemaphorePermit,
     _local: OwnedSemaphorePermit,
-    _global: OwnedSemaphorePermit,
+    _global: Option<OwnedSemaphorePermit>,
 }
 
 struct Direction {
@@ -254,37 +254,49 @@ impl Direction {
     ) -> Option<RecordPermit> {
         let bytes = u32::try_from(size).ok()?;
         let record = self.records.clone().try_acquire_owned().ok()?;
-        let (local, pool) = if let Ok(slot) = self.reserved.clone().try_acquire_many_owned(bytes) {
-            (slot, &routes.reserved)
+        // At most 96 connection tasks own two 512 KiB reserves each.
+        let (local, global) = if let Ok(slot) = self.reserved.clone().try_acquire_many_owned(bytes)
+        {
+            (slot, None)
         } else {
             (
                 address.clone().try_acquire_many_owned(bytes).ok()?,
-                &routes.burst,
+                Some(routes.burst.clone().try_acquire_many_owned(bytes).ok()?),
             )
         };
         Some(RecordPermit {
             _record: record,
             _local: local,
-            _global: pool.clone().try_acquire_many_owned(bytes).ok()?,
+            _global: global,
         })
     }
 }
 
-struct Queued {
-    message: Message,
-    _slot: Option<RecordPermit>,
+enum Queued {
+    Ready(Message, Option<RecordPermit>),
+    Upload(ClientId),
 }
 
 impl Queued {
     fn control(event: &Event) -> Self {
-        Self {
-            message: Message::binary(event.frame()),
-            _slot: None,
+        Self::Ready(Message::binary(event.frame()), None)
+    }
+
+    async fn message(self, routes: &Routes, id: DaemonId) -> Option<Message> {
+        match self {
+            Self::Ready(message, _permit) => Some(message),
+            Self::Upload(client) => {
+                let mut map = routes.peers.lock().await;
+                let (message, _permit) = map.get_mut(&(id, client))?.uploads.pop_front()?;
+                Some(message)
+            }
         }
     }
 }
 
 struct Route {
+    // The Daemon queue carries only markers. Detach drops all unsent payloads here.
+    uploads: std::collections::VecDeque<(Message, RecordPermit)>,
     uplink: Direction,
     downlink: Direction,
     burst: Arc<Semaphore>,
@@ -303,7 +315,6 @@ impl Drop for Route {
 
 #[derive(Clone)]
 struct Routes {
-    reserved: Arc<Semaphore>,
     burst: Arc<Semaphore>,
     peers: Arc<Mutex<HashMap<(DaemonId, ClientId), Route>>>,
 }
@@ -357,7 +368,6 @@ pub async fn serve_at(listener: TcpListener, token: Option<String>, url: &str) -
     let token = token.map(Arc::<str>::from);
     let routes = Routes {
         peers: Arc::default(),
-        reserved: Arc::new(Semaphore::new(96 * 1024 * 1024)),
         burst: Arc::new(Semaphore::new(96 * 1024 * 1024)),
     };
     let mut reports = Reports::default();
@@ -488,6 +498,7 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
         map.insert(
             (id, client),
             Route {
+                uploads: std::collections::VecDeque::new(),
                 uplink: Direction::new(),
                 downlink: Direction::new(),
                 burst,
@@ -504,7 +515,7 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
             if finish.is_ok() {
                 timeout(DEADLINE, async {
                     while let Some(record) = rx.recv().await {
-                        socket.send(record.message).await?;
+                        if let Queued::Ready(message, _permit) = record { socket.send(message).await?; }
                     }
                     socket.send(Message::Close(None)).await
                 }).await??;
@@ -562,7 +573,7 @@ async fn forward(
         tokio::select! {
             () = tokio::time::sleep_until(last_read + IDLE) => return Err(Error::Protocol("idle route")),
             _ = ping.tick() => timeout(DEADLINE, socket.send(Message::Ping(tokio_tungstenite::tungstenite::Bytes::new()))).await??,
-            Some(out) = rx.recv() => timeout(DEADLINE, socket.send(out.message)).await??,
+            Some(out) = rx.recv() => if let Some(message) = out.message(routes,id).await { timeout(DEADLINE, socket.send(message)).await??; },
             () = tokio::time::sleep_until(window + Duration::from_secs(1)), if client == 0 && count >= 512 => {
                 window = Instant::now();
                 count = 0;
@@ -617,17 +628,21 @@ async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) ->
     } else {
         &route.uplink
     };
+    let Some(slot) = budget.reserve(routes, &route.burst, data.len()) else {
+        map.remove(&(id, owner));
+        return Ok(());
+    };
+    let message = Message::binary(data.to_vec());
+    let queued = if client == 0 {
+        Queued::Ready(message, Some(slot))
+    } else {
+        if let Some(source) = map.get_mut(&(id, client)) {
+            source.uploads.push_back((message, slot));
+        }
+        Queued::Upload(client)
+    };
     if let Some(peer) = map.get(&(id, target))
-        && budget
-            .reserve(routes, &route.burst, data.len())
-            .is_none_or(|slot| {
-                peer.tx
-                    .try_send(Queued {
-                        message: Message::binary(data.to_vec()),
-                        _slot: Some(slot),
-                    })
-                    .is_err()
-            })
+        && peer.tx.try_send(queued).is_err()
     {
         map.remove(&(id, owner));
     }

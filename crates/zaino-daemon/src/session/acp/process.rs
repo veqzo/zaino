@@ -404,6 +404,7 @@ impl AcpClient {
         for var in &spec.remove_env {
             cmd.env_remove(var);
         }
+        cmd.env_remove("ZAINO_RELAY_TOKEN");
         crate::arena::restore(&mut cmd);
 
         #[cfg(unix)]

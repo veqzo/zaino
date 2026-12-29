@@ -473,6 +473,7 @@ async fn send_usage_request(
 }
 
 pub(super) fn strip_secret_env(command: &mut Command) {
+    command.env_remove("ZAINO_RELAY_TOKEN");
     for harness in Harness::ALL {
         for var in harness.secret_env_vars() {
             command.env_remove(var);

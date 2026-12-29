@@ -356,3 +356,29 @@ async fn stdout_close_stops_live_process() -> anyhow::Result<()> {
     assert!(!alive(pid), "process survived stdout close");
     Ok(())
 }
+
+#[tokio::test]
+async fn relay_token_absent_in_harness() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let spec = AcpLaunchSpec {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            "if test -n \"$ZAINO_RELAY_TOKEN\"; then touch leaked; fi; touch ran".into(),
+        ],
+        env: [("ZAINO_RELAY_TOKEN".into(), "synthetic".into())].into(),
+        remove_env: Vec::new(),
+    };
+    let (_client, mut incoming) = AcpClient::spawn(&spec, dir.path(), None, None)?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(msg) = incoming.recv().await {
+            if matches!(msg, AcpIncoming::Exited) {
+                break;
+            }
+        }
+    })
+    .await?;
+    assert!(dir.path().join("ran").exists());
+    assert!(!dir.path().join("leaked").exists());
+    Ok(())
+}

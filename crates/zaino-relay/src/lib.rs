@@ -242,7 +242,8 @@ impl Queued {
 }
 
 struct Route {
-    records: Arc<Semaphore>,
+    uplink: Arc<Semaphore>,
+    downlink: Arc<Semaphore>,
     tx: mpsc::Sender<Queued>,
     detach: Option<(ClientId, mpsc::OwnedPermit<Queued>)>,
     finish: Option<tokio::sync::oneshot::Sender<()>>,
@@ -399,14 +400,14 @@ async fn register(stream: TcpStream, token: Option<Arc<str>>, url: &str) -> Resu
 }
 
 async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<()> {
-    let (tx, mut rx) = mpsc::channel(if client == 0 { 512 } else { 256 });
+    let (tx, mut rx) = mpsc::channel(if client == 0 { 64 * 130 } else { 128 });
     let (lifetime, removed) = tokio::sync::oneshot::channel();
     {
         let mut map = routes.peers.lock().await;
 
         ensure!(!map.contains_key(&(id, client)));
-        let (records, detach) = if client == 0 {
-            (Arc::new(Semaphore::new(128)), None)
+        let detach = if client == 0 {
+            None
         } else {
             ensure!(
                 map.keys()
@@ -425,12 +426,13 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
             daemon
                 .try_send(Queued::control(&Event::Attached(client)))
                 .map_err(|_| Error::Protocol("daemon busy"))?;
-            (owner.records.clone(), Some((client, permit)))
+            Some((client, permit))
         };
         map.insert(
             (id, client),
             Route {
-                records,
+                uplink: Arc::new(Semaphore::new(128)),
+                downlink: Arc::new(Semaphore::new(128)),
                 tx,
                 detach,
                 finish: Some(lifetime),
@@ -547,23 +549,26 @@ async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) ->
     if !map.contains_key(&(id, client)) {
         return Ok(());
     }
+    let owner = address;
+    let Some(route) = map.get(&(id, owner)) else {
+        return Ok(());
+    };
+    let budget = if client == 0 {
+        &route.downlink
+    } else {
+        &route.uplink
+    };
     if let Some(peer) = map.get(&(id, target))
-        && peer
-            .records
-            .clone()
-            .try_acquire_owned()
-            .ok()
-            .is_none_or(|slot| {
-                peer.tx
-                    .try_send(Queued {
-                        message: msg,
-                        _slot: Some(slot),
-                    })
-                    .is_err()
-            })
+        && budget.clone().try_acquire_owned().ok().is_none_or(|slot| {
+            peer.tx
+                .try_send(Queued {
+                    message: msg,
+                    _slot: Some(slot),
+                })
+                .is_err()
+        })
     {
-        ensure!(target != 0, "daemon queue full");
-        map.remove(&(id, target));
+        map.remove(&(id, owner));
     }
     Ok(())
 }

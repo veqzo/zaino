@@ -531,3 +531,55 @@ async fn detach_flushes_queued_records_before_websocket_close() -> anyhow::Resul
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn stalled_clients_have_independent_downlinks() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let mut a = connect_client(&url, None, daemon.id()).await?;
+    let mut b = connect_client(&url, None, daemon.id()).await?;
+    for _ in 0..120 {
+        for client in [&a, &b] {
+            daemon.send(client.client_id(), &vec![7; 65536]).await?;
+        }
+    }
+    for client in [&mut a, &mut b] {
+        for _ in 0..120 {
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), client.recv())
+                    .await??
+                    .1
+                    .len(),
+                65536
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn foreign_uplinks_cannot_disconnect_slow_daemon() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let mut healthy = connect_client(&url, None, daemon.id()).await?;
+    let mut peers = Vec::new();
+    for _ in 0..3 {
+        let mut peer = connect_client(&url, None, daemon.id()).await?;
+        for _ in 0..120 {
+            if peer.send(peer.client_id(), &vec![7; 65536]).await.is_err() {
+                break;
+            }
+        }
+        peers.push(peer);
+    }
+    healthy.send(healthy.client_id(), b"live").await?;
+    loop {
+        let (id, data) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), daemon.recv()).await??;
+        if id == healthy.client_id() {
+            assert_eq!(data, b"live");
+            break;
+        }
+    }
+    Ok(())
+}

@@ -94,6 +94,32 @@ fn route(
     result
 }
 
+#[derive(Default)]
+struct Pending(std::collections::VecDeque<(ClientId, tokio::sync::oneshot::Sender<()>)>);
+
+impl Pending {
+    fn admit(
+        &mut self,
+        routes: &mut Routes,
+        id: ClientId,
+    ) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        if routes.contains_key(&id) {
+            return None;
+        }
+        self.0
+            .retain(|(peer, signal)| routes.contains_key(peer) && !signal.is_closed());
+        while routes.len() >= super::MAX_CONCURRENT_CONNECTIONS {
+            let (oldest, signal) = self.0.pop_front()?;
+            if signal.send(()).is_ok() {
+                routes.remove(&oldest);
+            }
+        }
+        let (signal, evicted) = tokio::sync::oneshot::channel();
+        self.0.push_back((id, signal));
+        Some(evicted)
+    }
+}
+
 impl Transport {
     async fn supervise(self, state: ServerState) -> Result<()> {
         let (connected, current) = tokio::sync::watch::channel(None);
@@ -155,6 +181,7 @@ impl Transport {
         jobs: &mut tokio::task::JoinSet<ClientId>,
     ) -> Result<()> {
         let mut routes = HashMap::new();
+        let mut pending = Pending::default();
         let (out, mut writes) = mpsc::channel::<(ClientId, Vec<u8>)>(64);
         loop {
             tokio::select! {
@@ -165,14 +192,14 @@ impl Transport {
                 }
                 event = socket.recv_event() => match event? {
                     Event::Attached(id) => {
-                        if routes.len() >= super::MAX_CONCURRENT_CONNECTIONS || routes.contains_key(&id) {
+                        let Some(evicted) = pending.admit(&mut routes,id) else {
                             timeout(super::WRITE_TIMEOUT, socket.send(0, &zaino_protocol::relay::encode(id, &[0]))).await??;
                             continue;
-                        }
+                        };
                         let (tx, rx) = mpsc::channel(LIMIT);
                         routes.insert(id, tx);
                         let peer = Peer { id, rx, out: out.clone() };
-                        let task=peer.run(self.private, self.keys.clone(), state.clone());
+                        let task=peer.run(self.private, self.keys.clone(), state.clone(),evicted);
                         let close = out.clone();
                         jobs.spawn(async move {
                             task.await;
@@ -199,13 +226,27 @@ struct Peer {
     out: Outbound,
 }
 impl Peer {
-    async fn run(mut self, private: [u8; 32], keys: Shared, mut state: ServerState) {
-        let Ok(Ok((mut channel, key, shutdown))) = timeout(
-            super::HANDSHAKE_TIMEOUT,
-            self.handshake(private, keys.clone(), state.shutdown.clone()),
-        )
-        .await
-        else {
+    async fn run(
+        mut self,
+        private: [u8; 32],
+        keys: Shared,
+        mut state: ServerState,
+        mut evicted: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let handshake = tokio::select! {
+            biased;
+            _ = &mut evicted => return,
+            result = timeout(
+                super::HANDSHAKE_TIMEOUT,
+                self.handshake(private, keys.clone(), state.shutdown.clone()),
+            ) => result,
+        };
+        // Closing the receiver makes admission and eviction mutually exclusive.
+        evicted.close();
+        if evicted.try_recv().is_ok() {
+            return;
+        }
+        let Ok(Ok((mut channel, key, shutdown))) = handshake else {
             // A refusal is advisory. Only an authenticated confirmation enables RPC.
             drop(self.out.send((self.id, vec![0])).await);
             return;

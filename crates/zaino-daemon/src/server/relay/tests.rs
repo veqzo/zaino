@@ -217,7 +217,12 @@ async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
     assert!(open(a.private.clone(), None).await.is_err());
     let relay = serve().await?;
     pause(32).await;
+    let mut silent = Vec::new();
+    for _ in 0..32 {
+        silent.push(zaino_relay::connect_client(&url, None, first.daemon_id).await?);
+    }
     let mut alice = open(a.private.clone(), None).await?;
+    drop(silent);
     let mut bob = open(b.private.clone(), None).await?;
     initialize(&mut alice).await?;
     let data = paths.data_dir().to_owned();

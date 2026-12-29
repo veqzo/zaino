@@ -159,6 +159,7 @@ impl Connection {
 async fn binary<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
 ) -> Result<Vec<u8>> {
+    let mut controls = Controls::default();
     loop {
         match socket
             .next()
@@ -166,7 +167,7 @@ async fn binary<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             .ok_or(Error::Protocol("route closed"))??
         {
             Message::Binary(data) => return Ok(data.to_vec()),
-            Message::Ping(_) | Message::Pong(_) => {}
+            Message::Ping(_) | Message::Pong(_) => controls.record()?,
             _ => return Err(Error::Protocol("expected binary message")),
         }
     }
@@ -390,6 +391,27 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
     result
 }
 
+#[derive(Default)]
+struct Controls {
+    window: Option<Instant>,
+    count: usize,
+}
+
+impl Controls {
+    fn record(&mut self) -> Result<()> {
+        if self
+            .window
+            .is_none_or(|start| start.elapsed() >= Duration::from_secs(1))
+        {
+            self.window = Some(Instant::now());
+            self.count = 0;
+        }
+        self.count += 1;
+        ensure!(self.count <= 256, "control rate exceeded");
+        Ok(())
+    }
+}
+
 async fn forward(
     socket: &mut WebSocketStream<TcpStream>,
     routes: &Routes,
@@ -397,6 +419,7 @@ async fn forward(
     client: ClientId,
     mut rx: mpsc::Receiver<Queued>,
 ) -> Result<()> {
+    let mut controls = Controls::default();
     let mut window = Instant::now();
     let mut count = 0;
     let mut last_read = Instant::now();
@@ -417,7 +440,7 @@ async fn forward(
             incoming = socket.next(), if client != 0 || count < 512 => {
                 last_read = Instant::now();
                 let msg = incoming.ok_or(Error::Protocol("closed"))??;
-                if matches!(msg, Message::Ping(_) | Message::Pong(_)) { continue; }
+                if matches!(msg, Message::Ping(_) | Message::Pong(_)) { controls.record()?; continue; }
                 if window.elapsed() >= Duration::from_secs(1) {
                     window = Instant::now();
                     count = 0;

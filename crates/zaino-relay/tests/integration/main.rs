@@ -375,3 +375,34 @@ async fn relay_excludes_control_frames_from_record_limit() -> anyhow::Result<()>
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn relay_bounds_control_frames() -> anyhow::Result<()> {
+    let url = server(None).await?;
+    let mut daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
+    let (mut client, _) = connect_async(&url).await?;
+    let mut hello = vec![0];
+    hello.extend(daemon.id().bytes());
+    client.send(Message::binary(hello)).await?;
+    let mut record = client.next().await.unwrap()?.into_data().to_vec();
+    record.push(42);
+    for _ in 0..257 {
+        if client
+            .send(Message::Pong(Default::default()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    drop(client.send(Message::binary(record)).await);
+    assert!(matches!(
+        daemon.recv_event().await?,
+        zaino_protocol::relay::Event::Attached(_)
+    ));
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), daemon.recv_event()).await??,
+        zaino_protocol::relay::Event::Detached(_)
+    ));
+    Ok(())
+}

@@ -252,3 +252,32 @@ async fn initialize(client: &mut zaino_relay::Client) -> Result<()> {
     assert!(reply.get("result").is_some());
     Ok(())
 }
+
+#[test]
+fn revoke_invalidates_unused_invitation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut keys = Keys::load(dir.path())?;
+    let secret = keys.issue()?;
+    assert!(keys.authorize(&[3; 32], Some(&secret))?);
+    let next = keys.issue()?;
+    keys.revoke(&list(dir.path())?[0].id)?;
+    assert!(!keys.authorize(&[3; 32], Some(&next))?);
+    Ok(())
+}
+
+#[test]
+fn revoke_blocks_reconnect_on_persistence_failure() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut keys = Keys::load(dir.path())?;
+    let secret = keys.issue()?;
+    assert!(keys.authorize(&[3; 32], Some(&secret))?);
+    let active = keys.connection([3; 32], &CancellationToken::new());
+    let id = list(dir.path())?[0].id.clone();
+    let file = dir.path().join("paired_clients.json");
+    std::fs::write(&file, b"broken")?;
+    assert!(keys.revoke(&id).is_err());
+    assert!(active.is_cancelled());
+    assert!(!keys.authorize(&[3; 32], None)?);
+    assert_eq!(std::fs::read(file)?, b"broken");
+    Ok(())
+}

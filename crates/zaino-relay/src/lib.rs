@@ -423,11 +423,7 @@ pub async fn serve_at(listener: TcpListener, token: Option<String>, url: &str) -
     let mut pending = tokio::task::JoinSet::new();
     let mut tasks = tokio::task::JoinSet::new();
     loop {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "retry_accept delays retries after listener errors."
-        )]
-        let accept = retry_accept(|| listener.accept());
+        let accept = accept_with_retry(&listener);
         tokio::pin!(accept);
         let (stream, _) = loop {
             tokio::select! {
@@ -717,6 +713,16 @@ async fn route(routes: &Routes, id: DaemonId, client: ClientId, msg: Message) ->
         );
     }
     Ok(())
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "accept_with_retry is the one helper that retries a failed Relay accept"
+)]
+async fn accept_with_retry(
+    listener: &TcpListener,
+) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+    retry_accept(|| listener.accept()).await
 }
 
 async fn retry_accept<T, F: Future<Output = std::io::Result<T>>>(

@@ -20,6 +20,11 @@ const MESSAGE_TEXT_SITES: [(&str, &str); 2] = [
     ("zaino-daemon/src/server/connection.rs", "into_message"),
     ("zaino/src/daemon_client/ws.rs", "into_message"),
 ];
+/// The only functions that call zero-argument `TcpListener::accept` directly inside a retry loop.
+const ACCEPT_SITES: [(&str, &str); 2] = [
+    ("zaino-daemon/src/server.rs", "accept_with_retry"),
+    ("zaino-relay/src/lib.rs", "accept_with_retry"),
+];
 const DEPENDENCY_DIRECTIONS: [(&str, &[&str]); 6] = [
     ("zaino-protocol", &[]),
     ("zaino-relay", &["zaino-protocol"]),
@@ -2260,5 +2265,145 @@ fn daemon_children_use_token_free_commands() -> anyhow::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+struct TcpAcceptCalls<'a> {
+    path: &'a str,
+    allowed: &'a [(&'a str, &'a str)],
+    functions: Vec<String>,
+    violations: Vec<String>,
+}
+
+impl TcpAcceptCalls<'_> {
+    fn allowed_site(&self) -> bool {
+        let Some(function) = self.functions.last() else {
+            return false;
+        };
+        self.allowed
+            .iter()
+            .any(|&(path, name)| path == self.path && name == function)
+    }
+}
+
+impl<'ast> Visit<'ast> for TcpAcceptCalls<'_> {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, item);
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        self.functions.push(item.sig.ident.to_string());
+        visit::visit_item_fn(self, item);
+        self.functions.pop();
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        self.functions.push(item.sig.ident.to_string());
+        visit::visit_impl_item_fn(self, item);
+        self.functions.pop();
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if call.method == "accept" && call.args.is_empty() && !self.allowed_site() {
+            self.violations.push(".accept()".to_owned());
+        }
+        visit::visit_expr_method_call(self, call);
+    }
+}
+
+fn tcp_accept_calls(path: &str, src: &str, allowed: &[(&str, &str)]) -> syn::Result<Vec<String>> {
+    let file = syn::parse_file(src)?;
+    let mut checker = TcpAcceptCalls {
+        path,
+        allowed,
+        functions: Vec::new(),
+        violations: Vec::new(),
+    };
+    checker.visit_file(&file);
+    Ok(checker.violations)
+}
+
+#[test]
+fn tcp_accept_check_rejects_direct_accept_and_allows_retry_helpers() -> anyhow::Result<()> {
+    let bypassed = r#"
+        async fn serve(listener: TcpListener) {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "An accept error terminates serve instead of retrying in a busy loop."
+            )]
+            let _ = listener.accept().await;
+        }
+    "#;
+    assert_eq!(
+        tcp_accept_calls("zaino-relay/src/lib.rs", bypassed, &ACCEPT_SITES)?,
+        [".accept()"]
+    );
+
+    let allowed = r#"
+        async fn accept_with_retry(listener: &TcpListener) {
+            let _ = listener.accept().await;
+        }
+        fn handshake(daemon: &mut Noise) {
+            let _ = daemon.accept(&finish, |_| true);
+        }
+        #[cfg(test)]
+        mod tests {
+            async fn fixture(socket: TcpListener) {
+                let _ = socket.accept().await;
+            }
+        }
+    "#;
+    assert_eq!(
+        tcp_accept_calls("zaino-relay/src/lib.rs", allowed, &ACCEPT_SITES)?,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+#[test]
+fn tcp_accept_is_only_called_by_retry_helpers() -> anyhow::Result<()> {
+    let crates_dir = workspace_root().join("crates");
+    let mut violations = Vec::new();
+    for member in fs::read_dir(&crates_dir).expect("walk crates/") {
+        let src = member.expect("read crate entry").path().join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_rs_files(&src, &mut files)?;
+        files.sort();
+        for file in files {
+            let relative = file
+                .strip_prefix(&crates_dir)
+                .context("source under crates/")?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_test_only_path(&relative) {
+                continue;
+            }
+            let contents = fs::read_to_string(&file).expect("read Rust source");
+            let found = tcp_accept_calls(&relative, &contents, &ACCEPT_SITES)
+                .with_context(|| format!("parse {}", file.display()))?;
+            violations.extend(
+                found
+                    .into_iter()
+                    .map(|found| format!("{relative}: {found}")),
+            );
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "call TcpListener::accept only through an allowlisted accept_with_retry helper:\n{}",
+        violations.join("\n")
+    );
     Ok(())
 }

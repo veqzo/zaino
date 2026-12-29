@@ -320,7 +320,7 @@ where
             command: RelayCommand::Pair,
         } => {
             let paths = DaemonPaths::resolve_from_env()?;
-            crate::server::relay::pair(paths.data_dir(), out).map_err(ServerError::Relay)?;
+            crate::server::relay::pair(paths.data_dir(), out, err).map_err(ServerError::Relay)?;
             Ok(())
         }
         Command::Bridge => {

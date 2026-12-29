@@ -9,7 +9,7 @@ use zaino_relay::{DaemonId, Pairing};
 
 const REQUEST: &str = "relay-pair.request";
 
-pub(crate) fn pair(dir: &Path, out: &mut dyn Write) -> Result<()> {
+pub(crate) fn pair(dir: &Path, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
     let lock = crate::lock_file::open_lock_file(&dir.join("relay-pair.lock"))?;
     lock.try_lock()?;
     let nonce = getrandom::u64()?;
@@ -22,6 +22,13 @@ pub(crate) fn pair(dir: &Path, out: &mut dyn Write) -> Result<()> {
             let uri = std::fs::read_to_string(&response)?;
             std::fs::remove_file(response)?;
             writeln!(out, "{uri}")?;
+            use qrcode::render::unicode::Dense1x2;
+            let qr = qrcode::QrCode::new(&uri)?
+                .render::<Dense1x2>()
+                .dark_color(Dense1x2::Light)
+                .light_color(Dense1x2::Dark)
+                .build();
+            writeln!(err, "{qr}")?;
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(50));

@@ -55,6 +55,7 @@ async fn relay_pair_and_reconnect() -> Result<()> {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("██"));
     let uri = String::from_utf8(output.stdout)?;
     assert!(!uri.contains(token));
     let pairing = Pairing::parse(uri.trim())?;

@@ -1,6 +1,36 @@
 use super::*;
 
 impl ZainoShell {
+    fn open_changed_file(
+        &mut self,
+        editor: crate::editor::Editor,
+        full: String,
+        name: String,
+        line: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let job = self
+            .tokio_rt
+            .spawn_blocking(move || editor.open(&full, Some(line)));
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            drop(this.update(cx, |shell, cx| match result {
+                Ok(Ok(crate::editor::EditorLaunch::Opened)) => {
+                    shell.show_toast(format!("Opened {name} in editor"), false, cx);
+                }
+                Ok(Ok(crate::editor::EditorLaunch::Url(url))) => {
+                    cx.open_url(&url);
+                    shell.show_toast(format!("Opened {name} in editor"), false, cx);
+                }
+                Ok(Err(e)) => shell.show_toast(e, true, cx),
+                Err(e) => shell.show_toast(e.to_string(), true, cx),
+            }));
+        })
+        .detach();
+    }
+}
+
+impl ZainoShell {
     pub(super) fn diff_header(
         &self,
         file: &FileDiff,

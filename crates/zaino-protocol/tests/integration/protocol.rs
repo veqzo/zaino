@@ -160,7 +160,7 @@ fn jsonrpc_envelopes_and_phase1_schemas_round_trip() {
     let init_params = InitializeParams {
         protocol_version: ProtocolVersion::CURRENT,
         nonce: Some([42; 32]),
-        client_name: "zaino".to_owned(),
+        client_name: zaino_protocol::ClientName::new("zaino"),
         client_version: "0.1.0".to_owned(),
         capabilities: ClientCapabilities {
             session_progress: true,
@@ -302,4 +302,12 @@ fn workspace_missing_is_optional_for_old_peers() -> Result<(), serde_json::Error
     assert_eq!(wire["missing"], true);
     assert_eq!(serde_json::from_value::<OldWorkspace>(wire)?.id, "ws-1");
     Ok(())
+}
+
+#[test]
+fn client_names_strip_invisible_formatting() {
+    assert_eq!(
+        zaino_protocol::ClientName::new("a\u{200b}b\u{2060}c\u{feff}").as_str(),
+        "abc"
+    );
 }

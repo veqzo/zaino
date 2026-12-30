@@ -61,6 +61,44 @@ pub(super) async fn run_ws_loop<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
     }
 }
 
+pub(super) async fn run_relay_loop(
+    mut socket: zaino_relay::Client,
+    mut rx: mpsc::Receiver<OutboundCommand>,
+    notifications: broadcast::Sender<DaemonNotification>,
+) {
+    let mut pending = Pending::new();
+    let reason = loop {
+        tokio::select! {
+            command = rx.recv() => {
+                let frame = match command {
+                    Some(OutboundCommand::Request { id, frame, reply }) => {
+                        pending.insert(id, reply);
+                        frame
+                    }
+                    Some(OutboundCommand::Cancel { id, stop }) => {
+                        drop(pending.remove(&id));
+                        let Some(frame) = stop else { continue; };
+                        frame
+                    }
+                    Some(OutboundCommand::Shutdown) | None => return,
+                };
+                if !matches!(tokio::time::timeout(WRITE_TIMEOUT, socket.send(&frame)).await, Ok(Ok(()))) {
+                    break "Relay write failed";
+                }
+            }
+            result = socket.receive() => {
+                let Ok(bytes) = result else { break "Relay connection closed"; };
+                let Ok(text) = std::str::from_utf8(&bytes) else { break "Invalid Relay response"; };
+                handle_text_frame(text, &mut pending, &notifications);
+            }
+        }
+    };
+    finish_requests(pending, Some(reason));
+    drop(notifications.send(DaemonNotification::ConnectionClosed {
+        reason: reason.into(),
+    }));
+}
+
 async fn send_command<S>(
     sink: &mut S,
     pending: &mut Pending,

@@ -109,6 +109,8 @@ pub struct MockDaemonClient {
     suggest_calls: AtomicUsize,
     sync_status: Mutex<SyncStatusResult>,
     sync_run: Mutex<MockSyncRun>,
+    relay_revoked: AtomicBool,
+    pub(crate) lose_revoke_confirmation: bool,
     settings: Mutex<SettingsGetResult>,
     last_settings_update: Mutex<Option<SettingsUpdateParams>>,
     fail_initialize: Mutex<Option<String>>,
@@ -264,6 +266,8 @@ impl MockDaemonClient {
                 pending_approvals: Vec::new(),
                 message: "mock sync complete".to_owned(),
             })),
+            relay_revoked: AtomicBool::new(false),
+            lose_revoke_confirmation: false,
             settings: Mutex::new(SettingsGetResult {
                 machine: Some("mock-machine".to_owned()),
                 remote: None,
@@ -1406,6 +1410,38 @@ impl DaemonClient for MockDaemonClient {
                     data,
                 }),
             }
+        })
+    }
+
+    fn relay_manage(
+        &self,
+        action: zaino_protocol::relay::RelayAction,
+    ) -> ClientFuture<'_, zaino_protocol::relay::RelaySettings> {
+        use zaino_protocol::relay::{PairedClient, RelayAction, RelaySettings};
+        Box::pin(async move {
+            let uri = match action {
+                RelayAction::List => None,
+                RelayAction::Pair => Some("zaino://synthetic-invitation".into()),
+                RelayAction::Revoke { client } => {
+                    self.relay_revoked
+                        .store(client == "synthetic", Ordering::SeqCst);
+                    if self.lose_revoke_confirmation {
+                        return Err(DaemonClientError::Transport {
+                            detail: "Relay confirmation missing".into(),
+                        });
+                    }
+                    None
+                }
+            };
+            let clients = if self.relay_revoked.load(Ordering::SeqCst) {
+                vec![]
+            } else {
+                vec![PairedClient {
+                    id: "synthetic".into(),
+                    name: zaino_protocol::ClientName::new("Laptop"),
+                }]
+            };
+            Ok(RelaySettings { clients, uri })
         })
     }
 

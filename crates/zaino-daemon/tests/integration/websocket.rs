@@ -36,6 +36,27 @@ use zaino_protocol::{
 type WsClient = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[tokio::test]
+async fn close_one_connection_keeps_the_other_client_attached() -> anyhow::Result<()> {
+    let harness = TestHarness::start().await?;
+    let mut first = harness.connect().await?;
+    initialize_client(&mut first, 1).await?;
+    let id = harness
+        .handle
+        .connection_ids()
+        .pop()
+        .context("first connection")?;
+    let mut second = harness.connect().await?;
+    initialize_client(&mut second, 1).await?;
+    assert_eq!(harness.handle.connection_ids().len(), 2);
+    harness.handle.close_connection(id);
+    let close = tokio::time::timeout(Duration::from_secs(5), first.next()).await?;
+    assert!(matches!(close, Some(Ok(Message::Close(_)))));
+    let status = send_rpc(&mut second, 2, METHOD_DAEMON_STATUS, None).await?;
+    assert_eq!(status["result"]["machine"], "ws-test");
+    Ok(())
+}
+
+#[tokio::test]
 async fn bridge_authenticates_on_the_daemon_machine() -> anyhow::Result<()> {
     use std::process::Stdio;
     use tokio_tungstenite::tungstenite::protocol::Role;
@@ -4438,8 +4459,79 @@ async fn start_cli_daemon_with_bind(
     bind_env: Option<&str>,
     container_paths: Option<&str>,
 ) -> anyhow::Result<(tokio::process::Child, SocketAddr)> {
+    start_cli_with_relay(home, logs, args, bind_env, container_paths, None).await
+}
+
+#[tokio::test]
+async fn relay_start_failure_keeps_local_rpc_available() -> anyhow::Result<()> {
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let url = format!("ws://{addr}");
+    for damaged in [
+        None,
+        Some("relay_identity.json"),
+        Some("paired_clients.json"),
+    ] {
+        let home = TempDir::new()?;
+        let data = home.path().join("data");
+        std::fs::create_dir(&data)?;
+        if let Some(name) = damaged {
+            std::fs::write(data.join(name), b"broken")?;
+        }
+        let logs = tempfile::NamedTempFile::new()?;
+        let (mut child, local) = start_cli_with_relay(
+            home.path(),
+            &logs,
+            &[],
+            Some("127.0.0.1:0"),
+            None,
+            Some(&url),
+        )
+        .await?;
+        let token = std::fs::read_to_string(data.join("auth-token"))?;
+        let mut ws = connect_with_token(&format!("ws://{local}"), token.trim()).await?;
+        assert_eq!(
+            initialize_client(&mut ws, 1).await?["result"]["machine"],
+            "audit"
+        );
+        wait_for_relay_error(&logs).await?;
+        if let Some(name) = damaged {
+            assert_eq!(std::fs::read(data.join(name))?, b"broken");
+        }
+        child.kill().await?;
+    }
+    Ok(())
+}
+
+async fn wait_for_relay_error(logs: &tempfile::NamedTempFile) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let output = std::fs::read_to_string(logs.path())?;
+            assert!(!output.contains("synthetic-relay-token"));
+            if output.contains("Relay startup failed") {
+                return Ok::<_, std::io::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+async fn start_cli_with_relay(
+    home: &Path,
+    logs: &tempfile::NamedTempFile,
+    args: &[&str],
+    bind_env: Option<&str>,
+    container_paths: Option<&str>,
+    relay: Option<&str>,
+) -> anyhow::Result<(tokio::process::Child, SocketAddr)> {
     let data = home.join("data");
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
+    if let Some(url) = relay {
+        command
+            .env("ZAINO_RELAY_URL", url)
+            .env("ZAINO_RELAY_TOKEN", "synthetic-relay-token");
+    }
     command
         .arg("serve")
         .args(args)

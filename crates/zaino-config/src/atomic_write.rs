@@ -406,6 +406,7 @@ fn run_windows_acl_tool(
         .ok_or_else(|| std::io::Error::other("missing SystemRoot"))?;
     let executable = PathBuf::from(root).join("System32").join(program);
     let mut child = Command::new(executable)
+        .env_remove("ZAINO_RELAY_TOKEN")
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())

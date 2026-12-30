@@ -1,6 +1,6 @@
 //! Phase 1 RPC method names, parameter schemas, result schemas, and live notifications.
 
-use crate::HarnessKind;
+use crate::{ClientName, HarnessKind};
 use serde::{Deserialize, Serialize};
 
 use crate::ProtocolVersion;
@@ -61,6 +61,7 @@ methods! {
     PackagesRemove => METHOD_PACKAGES_REMOVE,
     SyncStatus => METHOD_SYNC_STATUS,
     SyncRun => METHOD_SYNC_RUN,
+    RelayManage => METHOD_RELAY_MANAGE,
     SettingsGet => METHOD_SETTINGS_GET,
     SettingsUpdate => METHOD_SETTINGS_UPDATE,
     WorkspaceAdd => METHOD_WORKSPACE_ADD,
@@ -139,6 +140,8 @@ pub const METHOD_PACKAGES_REMOVE: &str = "packages.remove";
 pub const METHOD_SYNC_STATUS: &str = "sync.status";
 /// Method name for running Store git sync and regenerating native files.
 pub const METHOD_SYNC_RUN: &str = "sync.run";
+/// Manage Relay clients and invitations.
+pub const METHOD_RELAY_MANAGE: &str = "relay.manage";
 /// Method name for reading Machine-local Daemon settings.
 pub const METHOD_SETTINGS_GET: &str = "settings.get";
 /// Method name for updating Machine-local Daemon settings.
@@ -271,7 +274,7 @@ pub struct InitializeParams {
     /// Fresh Client challenge. Absent only when decoding an older Client request.
     pub nonce: Option<[u8; 32]>,
     /// Human-readable Client name (e.g. `"zaino"`).
-    pub client_name: String,
+    pub client_name: ClientName,
     /// Client semantic version.
     pub client_version: String,
     /// Optional capability flags advertised by the Client.

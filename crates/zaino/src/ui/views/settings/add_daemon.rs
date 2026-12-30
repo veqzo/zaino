@@ -8,12 +8,14 @@ use gpui::{
 };
 use tokio::sync::oneshot;
 
+mod relay;
+mod remove;
 use super::SettingsPage;
 pub(crate) use crate::daemon_client::ssh::SshProbeFn;
 use crate::daemon_client::ssh::{
     default_ssh_probe, format_probe_success, ssh_destination_host, validate_ssh_destination,
 };
-use crate::model::settings::RemoteDaemon;
+use crate::model::settings::{RemoteDaemon, RemoteTransport};
 use crate::theme::{colors, unit};
 use crate::ui::components::{Activation, Button, Dialog, DialogKind, button};
 use crate::ui::text_input::text_field;
@@ -47,6 +49,7 @@ enum ProbeRun {
 
 pub(super) struct AddDaemonState {
     pub(super) destination: String,
+    relay: Option<relay::Fields>,
     pub(super) name: String,
     name_edited: bool,
     pub(super) status: ProbeStatus,
@@ -68,9 +71,24 @@ impl Drop for AddDaemonState {
 }
 
 impl AddDaemonState {
+    pub(super) fn transport(&self) -> RemoteTransport {
+        if let Some(fields) = &self.relay
+            && let Ok((target, _)) = fields.parse()
+        {
+            return RemoteTransport::Relay {
+                target,
+                editor: fields.editor_settings(),
+            };
+        }
+        RemoteTransport::SshBridge {
+            destination: self.destination.trim().to_owned(),
+        }
+    }
+
     fn new(return_focus: Option<FocusHandle>, cx: &mut Context<SettingsPage>) -> Self {
         Self {
             destination: String::new(),
+            relay: None,
             name: String::new(),
             name_edited: false,
             status: ProbeStatus::Idle,
@@ -95,9 +113,9 @@ impl AddDaemonState {
     }
 
     pub(super) fn can_submit(&self) -> bool {
-        !matches!(&self.status, ProbeStatus::Error(msg) if msg == ALREADY_ADDED_MESSAGE)
+        !matches!(&self.status, ProbeStatus::Error(msg) if msg == ALREADY_ADDED_MESSAGE || (self.relay.is_some() && self.probe==ProbeRun::NotRun))
             && !self.name.trim().is_empty()
-            && validate_ssh_destination(self.destination.trim()).is_ok()
+            && self.valid_destination()
     }
 }
 
@@ -255,7 +273,7 @@ impl SettingsPage {
             .client_settings()
             .daemons
             .iter()
-            .any(|entry| entry.destination == destination)
+            .any(|entry| entry.transport.id() == destination)
     }
 
     pub(super) fn set_add_daemon_destination(&mut self, raw: String, cx: &mut Context<Self>) {
@@ -317,7 +335,9 @@ impl SettingsPage {
         let Some(state) = &self.add_daemon else {
             return;
         };
-        let destination = state.destination.trim().to_owned();
+        if state.relay.is_some() && start != ProbeStart::Submit {
+            return;
+        }
         let ready = match state.status {
             ProbeStatus::Idle => state.probe == ProbeRun::NotRun,
             ProbeStatus::Error(_) => {
@@ -325,11 +345,7 @@ impl SettingsPage {
             }
             _ => false,
         };
-        if !ready
-            || destination.is_empty()
-            || validate_ssh_destination(&destination).is_err()
-            || self.daemon_exists(&destination)
-        {
+        if !ready || !state.valid_destination() || self.daemon_exists(state.transport().id()) {
             return;
         }
         let Some(state) = &mut self.add_daemon else {
@@ -341,17 +357,34 @@ impl SettingsPage {
         };
         state.status = ProbeStatus::Connecting;
         let seq = state.probe_seq;
-        let probe = self
-            .ssh_probe
-            .clone()
-            .unwrap_or_else(|| Arc::new(default_ssh_probe));
+        let target = state.transport();
+        let invitation = state
+            .relay
+            .as_ref()
+            .and_then(|fields| fields.parse().ok())
+            .map(|(_, i)| i);
+        let ssh_probe = self.ssh_probe.clone();
         let rt = Arc::clone(&self.rt);
         let task = cx.spawn_in(window, async move |this, cx| {
             let (tx, rx) = oneshot::channel();
-            let dest = destination.clone();
             let abort = rt
                 .spawn(async move {
-                    let result = probe(dest).await;
+                    let result = match target {
+                        RemoteTransport::SshBridge { destination } => {
+                            let probe = ssh_probe.unwrap_or_else(|| Arc::new(default_ssh_probe));
+                            probe(destination)
+                                .await
+                                .map_err(|err| err.message().to_owned())
+                        }
+                        RemoteTransport::Relay { target, .. } => {
+                            crate::daemon_client::ws::WsDaemonClient::connect_relay(
+                                target, invitation,
+                            )
+                            .await
+                            .map(|(_, init)| init)
+                            .map_err(|err| err.to_string())
+                        }
+                    };
                     drop(tx.send(result));
                 })
                 .abort_handle();
@@ -391,7 +424,7 @@ impl SettingsPage {
                     state.probe = ProbeRun::Tested;
                     state.status = match outcome {
                         Ok(init) => ProbeStatus::Found(format_probe_success(&init)),
-                        Err(err) => ProbeStatus::Error(err.message().to_owned()),
+                        Err(err) => ProbeStatus::Error(err),
                     };
                     cx.notify();
                     auto
@@ -433,7 +466,7 @@ impl SettingsPage {
             return;
         }
         let entry = RemoteDaemon {
-            destination: state.destination.trim().to_owned(),
+            transport: state.transport(),
             label: state.name.trim().to_owned(),
         };
         if self.add_remote_daemon(entry, cx).is_err() {
@@ -544,19 +577,24 @@ impl SettingsPage {
                     .text_color(colors::TEXT.to_hsla())
                     .child("Add Daemon"),
             )
-            .child(dialog_input_field(
-                "add-daemon-destination",
-                "SSH destination",
-                &destination,
-                "me@build-server",
-                &dest_focus,
-                move |text, _, cx| {
-                    let text = text.to_owned();
-                    page_dest.update(cx, |page, cx| {
-                        page.set_add_daemon_destination(text, cx);
-                    });
-                },
-            ))
+            .capture_key_down(cx.listener(Self::transport_key))
+            .child(self.transport_switch(cx))
+            .children(self.relay_inputs(cx))
+            .when_enabled(self.add_daemon.as_ref()?.relay.is_none(), |body| {
+                body.child(dialog_input_field(
+                    "add-daemon-destination",
+                    "SSH destination",
+                    &destination,
+                    "me@build-server",
+                    &dest_focus,
+                    move |text, _, cx| {
+                        let text = text.to_owned();
+                        page_dest.update(cx, |page, cx| {
+                            page.set_add_daemon_destination(text, cx);
+                        });
+                    },
+                ))
+            })
             .child(dialog_input_field(
                 "add-daemon-name",
                 "Name in Zaino",
@@ -570,7 +608,10 @@ impl SettingsPage {
                     });
                 },
             ))
-            .child(render_probe_status(&status))
+            .child(render_probe_status(
+                &status,
+                self.add_daemon.as_ref()?.relay.is_some(),
+            ))
             .child(
                 div()
                     .flex()
@@ -629,83 +670,6 @@ impl SettingsPage {
             })),
         })
     }
-
-    pub(super) fn render_remove_daemon_dialog(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Dialog> {
-        let (name, focus, focus_pending) = {
-            let confirm = self.remove_confirm.as_mut()?;
-            let pending = confirm.focus_pending;
-            confirm.focus_pending = false;
-            (confirm.name.clone(), confirm.focus.clone(), pending)
-        };
-        if focus_pending {
-            window.focus(&focus, cx);
-        }
-        let page_scrim = cx.weak_entity();
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(unit(16.))
-            .track_focus(&focus)
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(unit(6.))
-                    .child(
-                        div()
-                            .text_size(unit(18.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(colors::TEXT.to_hsla())
-                            .child(format!("Remove {name}?")),
-                    )
-                    .child(
-                        div()
-                            .text_size(unit(13.))
-                            .text_color(colors::TEXT_3.to_hsla())
-                            .child("This disconnects this Client and removes the Daemon from your Client settings. Nothing is changed on the other Machine."),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(unit(8.))
-                    .child(
-                        button("remove-daemon-cancel", Button::Quiet, true, window, cx)
-                            .debug_selector(|| "remove-daemon-cancel".into())
-                            .on_click(cx.listener(|page, _, _, cx| {
-                                page.cancel_remove_daemon(cx);
-                            }))
-                            .child("Cancel"),
-                    )
-                    .child(
-                        button("remove-daemon-confirm", Button::Primary, true, window, cx)
-                            .debug_selector(|| "remove-daemon-confirm".into())
-                            .on_click(cx.listener(|page, _, _, cx| {
-                                page.confirm_remove_daemon(cx);
-                            }))
-                            .child("Remove"),
-                    ),
-            );
-        Some(Dialog {
-            kind: DialogKind::RemoveDaemon,
-            cancel: Box::new(cx.listener(|page, (), _, cx| page.cancel_remove_daemon(cx))),
-            activation: Activation::Buttons,
-            width: REMOVE_DIALOG_WIDTH,
-            body,
-            on_scrim: Some(Box::new(move |_, _, cx| {
-                drop(page_scrim.update(cx, SettingsPage::cancel_remove_daemon));
-            })),
-        })
-    }
 }
 
 trait WhenEnabled: Sized {
@@ -755,14 +719,18 @@ fn dialog_input_field(
         ))
 }
 
-fn render_probe_status(status: &ProbeStatus) -> Div {
+fn render_probe_status(status: &ProbeStatus, relay: bool) -> Div {
     let (dot, text_color, text, slug) = match status {
         ProbeStatus::Idle => {
             return div()
                 .debug_selector(|| "add-daemon-status-hint".into())
                 .text_size(unit(12.))
                 .text_color(colors::TEXT_MUTED.to_hsla())
-                .child("Zaino tests the connection when you leave this field.");
+                .child(if relay {
+                    "Add Daemon uses the pairing secret once."
+                } else {
+                    "Zaino tests the connection when you leave this field."
+                });
         }
         ProbeStatus::Connecting => (
             colors::IDLE,

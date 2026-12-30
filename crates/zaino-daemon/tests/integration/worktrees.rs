@@ -2911,14 +2911,10 @@ async fn archive_with_an_open_file_deletes_nothing_and_finishes_later() -> anyho
 /// The Daemon stopped after the rename: Git still lists the worktree, so
 /// nothing is deleted yet and every check of the archive applies again.
 #[tokio::test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Integration test simulates an interrupted worktree archive"
-)]
 async fn archive_interrupted_after_the_rename_checks_the_worktree_again() -> anyhow::Result<()> {
     let managed = Managed::create().await?;
     std::fs::write(managed.checkout.join("untracked"), "untracked")?;
-    std::fs::rename(&managed.checkout, managed.staged())?;
+    rename_dir_for_test(&managed.checkout, &managed.staged()).await?;
     let mut managed = managed.restart(mark_removing).await?;
     let refused = managed.archive(false).await?;
     assert!(
@@ -2932,13 +2928,9 @@ async fn archive_interrupted_after_the_rename_checks_the_worktree_again() -> any
 }
 
 #[tokio::test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Integration test simulates an interrupted worktree archive"
-)]
 async fn archive_interrupted_while_deleting_finishes() -> anyhow::Result<()> {
     let managed = Managed::create().await?;
-    std::fs::rename(&managed.checkout, managed.staged())?;
+    rename_dir_for_test(&managed.checkout, &managed.staged()).await?;
     git(&managed.source, &["worktree", "prune", "--expire", "now"])?;
     std::fs::remove_file(managed.staged().join(".git"))?;
     let mut managed = managed.restart(mark_removing).await?;

@@ -232,7 +232,7 @@ fn stream(
 
 #[cfg(not(windows))]
 fn shell_command(script: &str) -> Command {
-    let mut command = Command::new("/bin/sh");
+    let mut command = crate::arena::child("/bin/sh");
     command.args(["-c", script]);
     command
 }
@@ -242,7 +242,7 @@ fn shell_command(script: &str) -> Command {
     use std::os::windows::process::CommandExt as _;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut command = Command::new("cmd.exe");
+    let mut command = crate::arena::child("cmd.exe");
     command
         .creation_flags(CREATE_NO_WINDOW)
         .args(["/D", "/S", "/C"])

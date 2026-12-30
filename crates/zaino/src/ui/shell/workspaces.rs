@@ -181,6 +181,7 @@ impl ZainoShell {
                         match restored {
                             Ok(Ok(layout)) => {
                                 workspace.model.replace(Workspaces::with_layout(layout));
+                                cx.notify();
                             }
                             Ok(Err(err)) => {
                                 tracing::warn!(%err, "could not restore Workspace tabs");

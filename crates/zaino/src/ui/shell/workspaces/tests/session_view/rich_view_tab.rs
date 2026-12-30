@@ -191,6 +191,7 @@ async fn restored_view_tab_reads_second_history_page(app: &mut TestAppContext) {
         .await
         .unwrap();
     let held = fixture.client.hold_session_list();
+    let (release_layout, held_layout) = tokio::sync::oneshot::channel();
     fixture.view.background_executor().allow_parking();
     let init = fixture.client.initialize().await.unwrap();
     let client = fixture.client.clone();
@@ -201,8 +202,14 @@ async fn restored_view_tab_reads_second_history_page(app: &mut TestAppContext) {
             .replace(crate::model::workspaces::Workspaces::default());
         shell.workspace_shell.path = Some(path.clone());
         shell.workspace_shell.loaded = false;
+        shell.workspace_shell.layout_load = Some(held_layout);
         shell.attach_daemon(client.clone(), init.clone(), None, cx);
     });
+    fixture.view.run_until_parked_with_frame();
+    // Finish reconnect redraws before the cached tab bar gets its layout.
+    fixture.runtime.block_on(tokio::task::yield_now());
+    fixture.advance(0);
+    release_layout.send(()).unwrap();
     fixture.wait("tab-label-1");
     fixture.click("tab-label-1");
     held.send(Ok(sessions)).unwrap();

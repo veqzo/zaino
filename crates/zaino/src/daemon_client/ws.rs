@@ -1,6 +1,7 @@
 //! Authenticated localhost WebSocket [`DaemonClient`] implementation.
 
 mod connection;
+mod requests;
 use super::cancel_frame;
 use connection::run_ws_loop;
 
@@ -17,6 +18,7 @@ use std::time::Duration;
 
 use tokio::io::AsyncReadExt as _;
 
+use super::ssh::SshProcess;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -151,18 +153,19 @@ enum OutboundCommand {
     Shutdown,
 }
 
-pub(crate) struct SshProcess {
-    pub(crate) stop: oneshot::Sender<()>,
-    pub(crate) worker: tokio::task::JoinHandle<()>,
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) pid: Option<u32>,
+pub(crate) enum RemoteCleanup {
+    SshBridge(SshProcess),
+    Relay(tokio::task::JoinHandle<()>),
 }
 
-impl SshProcess {
+impl RemoteCleanup {
     pub(crate) async fn stop(self) {
-        drop(self.stop);
-        if let Err(err) = self.worker.await {
-            tracing::warn!(%err,"SSH cleanup task stopped");
+        match self {
+            Self::SshBridge(process) => process.stop().await,
+            Self::Relay(worker) => {
+                worker.abort();
+                drop(worker.await);
+            }
         }
     }
 }
@@ -257,7 +260,7 @@ pub struct WsDaemonClient {
     endpoint: String,
     // The remote Bridge checks the proof before it forwards initialize.
     auth: Option<DaemonAuth>,
-    pub(crate) ssh: Option<SshProcess>,
+    pub(crate) cleanup: Option<RemoteCleanup>,
     next_id: AtomicI64,
     tx: mpsc::Sender<OutboundCommand>,
     notifications: broadcast::Sender<DaemonNotification>,
@@ -275,13 +278,16 @@ impl fmt::Debug for WsDaemonClient {
 impl WsDaemonClient {
     /// Returns the OS process ID of the spawned SSH child, if this client uses SSH.
     pub fn ssh_child_pid(&self) -> Option<u32> {
-        self.ssh.as_ref().and_then(|ssh| ssh.pid)
+        self.cleanup.as_ref().and_then(|cleanup| match cleanup {
+            RemoteCleanup::SshBridge(ssh) => ssh.pid,
+            RemoteCleanup::Relay(_) => None,
+        })
     }
 }
 
 impl Drop for WsDaemonClient {
     fn drop(&mut self) {
-        drop(self.ssh.take());
+        drop(self.cleanup.take());
         // Let the I/O loop send a close frame and release the socket. It exits on Shutdown,
         // or when the channel closes after this sender drops.
         drop(self.tx.try_send(OutboundCommand::Shutdown));
@@ -478,7 +484,7 @@ impl WsDaemonClient {
         let client = Self {
             endpoint,
             auth,
-            ssh,
+            cleanup: ssh.map(RemoteCleanup::SshBridge),
             next_id: AtomicI64::new(1),
             tx,
             notifications: notif_tx,
@@ -486,72 +492,6 @@ impl WsDaemonClient {
 
         let init = client.initialize().await?;
         Ok((client, init))
-    }
-
-    async fn call<P, R>(&self, method: &str, params: Option<&P>) -> Result<R, DaemonClientError>
-    where
-        P: Serialize + Sync,
-        R: DeserializeOwned,
-    {
-        let rule = zaino_protocol::method_rule(method).ok_or_else(|| {
-            DaemonClientError::UnknownMethod {
-                method: method.to_owned(),
-            }
-        })?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let params_val = params.map(serde_json::to_value).transpose()?;
-        let req = JsonRpcRequest {
-            jsonrpc: JSONRPC_VERSION.to_owned(),
-            id: Some(RequestId::Number(id)),
-            method: method.to_owned(),
-            params: params_val,
-        };
-        let frame =
-            Frame::encode(&req, method).map_err(|err| DaemonClientError::RequestTooLarge {
-                method: err.method,
-                size: err.bytes,
-                limit: err.limit,
-            })?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-
-        self.tx
-            .send(OutboundCommand::Request {
-                id,
-                frame,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| DaemonClientError::Transport {
-                detail: "WebSocket client loop is closed".to_owned(),
-            })?;
-
-        let limit = rule.client_timeout();
-        let value = if let Ok(reply) = tokio::time::timeout(limit, reply_rx).await {
-            reply.map_err(|_| DaemonClientError::Transport {
-                detail: "WebSocket connection closed before RPC response".to_owned(),
-            })??
-        } else {
-            // Only a start is stopped on the Daemon. Other work may still finish.
-            let stop = if method == METHOD_SESSION_CREATE {
-                match cancel_frame(id) {
-                    Ok(frame) => Some(frame),
-                    Err(err) => {
-                        tracing::warn!(error = %err, id, "failed to build request cancel frame");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            if let Err(err) = self.tx.try_send(OutboundCommand::Cancel { id, stop }) {
-                tracing::debug!(error = %err, id, "failed to cancel timed-out RPC");
-            }
-            return Err(DaemonClientError::Timeout {
-                operation: method.to_owned(),
-            });
-        };
-
-        Ok(serde_json::from_value(value)?)
     }
 }
 
@@ -573,7 +513,15 @@ impl DaemonClient for WsDaemonClient {
             let params = InitializeParams {
                 protocol_version: ProtocolVersion::CURRENT,
                 nonce: Some(nonce),
-                client_name: "zaino".to_owned(),
+                client_name: {
+                    let host = gethostname::gethostname();
+                    let name = zaino_protocol::ClientName::new(&host.to_string_lossy());
+                    if name.as_str().trim().is_empty() {
+                        zaino_protocol::ClientName::new("zaino")
+                    } else {
+                        name
+                    }
+                },
                 client_version: env!("CARGO_PKG_VERSION").to_owned(),
                 capabilities: ClientCapabilities {
                     session_progress: true,
@@ -669,6 +617,16 @@ impl DaemonClient for WsDaemonClient {
 
     fn sync_run(&self) -> ClientFuture<'_, SyncRunResult> {
         Box::pin(async move { self.call::<(), _>(METHOD_SYNC_RUN, None).await })
+    }
+
+    fn relay_manage(
+        &self,
+        action: zaino_protocol::relay::RelayAction,
+    ) -> ClientFuture<'_, zaino_protocol::relay::RelaySettings> {
+        Box::pin(async move {
+            self.call(zaino_protocol::METHOD_RELAY_MANAGE, Some(&action))
+                .await
+        })
     }
 
     fn settings_get(&self) -> ClientFuture<'_, SettingsGetResult> {
@@ -1047,7 +1005,7 @@ mod start_limit_tests {
         let client = WsDaemonClient {
             endpoint: String::new(),
             auth: None,
-            ssh: None,
+            cleanup: None,
             next_id: AtomicI64::new(1),
             tx,
             notifications,
@@ -1095,7 +1053,7 @@ mod start_limit_tests {
         let client = WsDaemonClient {
             endpoint: String::new(),
             auth: None,
-            ssh: None,
+            cleanup: None,
             next_id: AtomicI64::new(1),
             tx,
             notifications,
@@ -1176,4 +1134,40 @@ mod start_limit_tests {
         drop(client);
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn relay_queue_refuses_new_request_and_keeps_first() -> anyhow::Result<()> {
+    let (tx, mut rx) = mpsc::channel(1);
+    let client = WsDaemonClient {
+        endpoint: "relay:test".into(),
+        auth: None,
+        cleanup: None,
+        next_id: AtomicI64::new(1),
+        tx,
+        notifications: broadcast::channel(1).0,
+    };
+    let mut first = client.initialize();
+    assert!(futures_util::poll!(&mut first).is_pending());
+    let mut second = client.initialize();
+    assert!(matches!(
+        futures_util::poll!(&mut second),
+        Poll::Ready(Err(DaemonClientError::QueueFull))
+    ));
+    let Some(OutboundCommand::Request { id: 1, frame, .. }) = rx.recv().await else {
+        anyhow::bail!("missing initialize")
+    };
+    let request: Value = serde_json::from_str(&frame.into_string())?;
+    let host = gethostname::gethostname();
+    let name = zaino_protocol::ClientName::new(&host.to_string_lossy());
+    assert_eq!(
+        request["params"]["client_name"],
+        if name.as_str().trim().is_empty() {
+            "zaino"
+        } else {
+            name.as_str()
+        }
+    );
+    Ok(())
 }

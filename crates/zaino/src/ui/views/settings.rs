@@ -28,6 +28,7 @@ mod client_settings;
 use client_settings::General;
 mod daemon;
 mod draft;
+mod relay;
 mod render;
 mod rtk;
 mod scripts;
@@ -100,6 +101,8 @@ pub(crate) struct SettingsFocus {
     workspace_path: FocusHandle,
     custom_template: FocusHandle,
     remote_template: FocusHandle,
+    relay_ssh_destination: FocusHandle,
+    relay_editor_url: FocusHandle,
 }
 
 impl SettingsFocus {
@@ -113,6 +116,8 @@ impl SettingsFocus {
             workspace_path: cx.focus_handle().tab_stop(true),
             custom_template: cx.focus_handle().tab_stop(true),
             remote_template: cx.focus_handle().tab_stop(true),
+            relay_ssh_destination: cx.focus_handle().tab_stop(true),
+            relay_editor_url: cx.focus_handle().tab_stop(true),
         }
     }
 
@@ -164,6 +169,7 @@ pub(crate) struct SettingsPage {
     client: Option<Arc<dyn DaemonClient>>,
     settings_path: Option<PathBuf>,
     client_settings_writable: bool,
+    relay: relay::Panel,
     busy: bool,
     daemon: DaemonId,
     workspace_add_seq: u64,
@@ -184,6 +190,7 @@ pub(crate) struct SettingsPage {
     add_daemon: Option<add_daemon::AddDaemonState>,
     remove_confirm: Option<add_daemon::RemoveDaemonConfirm>,
     ssh_probe: Option<add_daemon::SshProbeFn>,
+    relay_editor: Option<daemon::RelayEditorDraft>,
     shell_hosts_dialogs: bool,
     pill_clearance: f32,
 }
@@ -285,6 +292,7 @@ impl SettingsPage {
             client: None,
             settings_path,
             client_settings_writable: false,
+            relay: relay::Panel::default(),
             busy: false,
             daemon: DaemonId::default(),
             workspace_add_seq: 0,
@@ -304,6 +312,7 @@ impl SettingsPage {
             add_daemon: None,
             remove_confirm: None,
             ssh_probe: None,
+            relay_editor: None,
             shell_hosts_dialogs: false,
             pill_clearance: 0.,
         }
@@ -322,6 +331,7 @@ impl SettingsPage {
         self.archive_seq = self.archive_seq.wrapping_add(1);
         self.archive_feedback = None;
         self.script_runs.clear();
+        self.relay = relay::Panel::default();
         self.client = Some(client);
         self.run_rtk(RtkAction::Status, cx);
         self.reload(cx);

@@ -128,7 +128,7 @@ fn error_details_are_bounded_and_remove_control_characters() {
 }
 
 fn spawn_group_leader(script: &str) -> std::io::Result<Child> {
-    Command::new("sh")
+    std::process::Command::new("sh")
         .args(["-c", script])
         .process_group(0)
         .stdin(Stdio::null())
@@ -338,6 +338,53 @@ async fn taken_unreaped_leader_group_is_signalled() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn cancellation_joins_an_existing_exit_wait() -> anyhow::Result<()> {
+    let spec = AcpLaunchSpec {
+        program: "sh".into(),
+        args: vec!["-c".to_owned(), "exec sleep 60".to_owned()],
+        env: std::collections::BTreeMap::new(),
+        remove_env: Vec::new(),
+    };
+    let (client, _incoming) = AcpClient::spawn(&spec, Path::new("."), None, None)?;
+    let mut wait = Box::pin(client.wait_exit());
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    drop(wait);
+    let status = tokio::time::timeout(Duration::from_secs(5), client.kill_and_reap()).await?;
+    assert!(status.is_some_and(|exit| !exit.success()));
+    assert!(!alive(i32::try_from(client.process.pid)?));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_leaves_a_stalled_reaper_for_a_later_join() -> anyhow::Result<()> {
+    let spec = AcpLaunchSpec {
+        program: "sh".into(),
+        args: vec!["-c".to_owned(), "exec sleep 60".to_owned()],
+        env: std::collections::BTreeMap::new(),
+        remove_env: Vec::new(),
+    };
+    let (client, _incoming) = AcpClient::spawn(&spec, Path::new("."), None, None)?;
+    let mut wait = Box::pin(client.process.wait_leader());
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    drop(wait);
+    let (release, stalled) = tokio::sync::oneshot::channel();
+    {
+        let mut slot = client.process.reaper.lock().await;
+        let reaper = slot.take().context("missing exit watcher")?;
+        *slot = Some(tokio::spawn(async move {
+            drop(stalled.await);
+            reaper.await?
+        }));
+    }
+    let status = tokio::time::timeout(Duration::from_secs(5), client.kill_and_reap()).await?;
+    assert!(status.is_none());
+    release.send(()).expect("reaper still waiting");
+    let exit = client.process.wait_leader().await.context("lost reaper")?;
+    assert!(!exit.success());
+    Ok(())
+}
+
+#[tokio::test]
 async fn stdout_close_stops_live_process() -> anyhow::Result<()> {
     let spec = AcpLaunchSpec {
         program: std::path::PathBuf::from("sh"),
@@ -354,5 +401,31 @@ async fn stdout_close_stops_live_process() -> anyhow::Result<()> {
     let (status, _) = tokio::time::timeout(Duration::from_secs(5), client.wait_exit()).await?;
     assert!(status.is_some_and(|status| !status.success()), "{status:?}");
     assert!(!alive(pid), "process survived stdout close");
+    Ok(())
+}
+
+#[tokio::test]
+async fn relay_token_absent_in_harness() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let spec = AcpLaunchSpec {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            "if test -n \"$ZAINO_RELAY_TOKEN\"; then touch leaked; fi; touch ran".into(),
+        ],
+        env: [("ZAINO_RELAY_TOKEN".into(), "synthetic".into())].into(),
+        remove_env: Vec::new(),
+    };
+    let (_client, mut incoming) = AcpClient::spawn(&spec, dir.path(), None, None)?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(msg) = incoming.recv().await {
+            if matches!(msg, AcpIncoming::Exited) {
+                break;
+            }
+        }
+    })
+    .await?;
+    assert!(dir.path().join("ran").exists());
+    assert!(!dir.path().join("leaked").exists());
     Ok(())
 }

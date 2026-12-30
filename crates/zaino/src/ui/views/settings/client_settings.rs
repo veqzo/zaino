@@ -337,7 +337,7 @@ impl SettingsPage {
         if settings
             .daemons
             .iter()
-            .any(|existing| existing.destination == entry.destination)
+            .any(|existing| existing.transport.id() == entry.transport.id())
         {
             return Err("Daemon is already added");
         }
@@ -361,13 +361,14 @@ impl SettingsPage {
             return local.update(cx, |page, cx| page.remove_remote_daemon(destination, cx));
         }
         let mut settings = self.model.client_settings().clone();
-        let before = settings.daemons.len();
-        settings
+        let Some(index) = settings
             .daemons
-            .retain(|existing| existing.destination != destination);
-        if settings.daemons.len() == before {
+            .iter()
+            .position(|existing| existing.transport.id() == destination)
+        else {
             return false;
-        }
+        };
+        settings.daemons.remove(index);
         self.model.set_client_settings(settings);
         self.model.clear_status();
         self.persist_client_settings(cx);

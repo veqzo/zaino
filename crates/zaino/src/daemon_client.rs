@@ -110,6 +110,9 @@ pub enum DaemonNotification {
 /// Errors returned by [`DaemonClient`] implementations.
 #[derive(Debug, Error)]
 pub enum DaemonClientError {
+    /// The bounded outbound queue cannot accept another request.
+    #[error("Daemon request queue is full")]
+    QueueFull,
     /// Failed to read the Daemon auth token file.
     #[error("failed to read Daemon auth token `{path}`: {source}")]
     ReadToken {
@@ -281,6 +284,12 @@ pub trait DaemonClient: Send + Sync {
 
     /// Runs Store git sync via `sync.run`.
     fn sync_run(&self) -> ClientFuture<'_, SyncRunResult>;
+
+    /// Manage paired Relay Clients on this Daemon.
+    fn relay_manage(
+        &self,
+        action: zaino_protocol::relay::RelayAction,
+    ) -> ClientFuture<'_, zaino_protocol::relay::RelaySettings>;
 
     /// Reads Machine-local Daemon settings via `settings.get`.
     fn settings_get(&self) -> ClientFuture<'_, SettingsGetResult>;

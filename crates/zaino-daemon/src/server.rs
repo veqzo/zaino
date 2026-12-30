@@ -2,6 +2,9 @@
 
 mod auth;
 mod connection;
+mod connections;
+pub use connections::ConnectionId;
+use connections::Connections;
 mod display;
 pub(crate) use display::tool_definitions as display_tools;
 mod handlers;
@@ -203,6 +206,9 @@ async fn accept_with_retry_accepts_an_open_listener_and_stops_on_shutdown() {
 /// Errors produced when starting or running the Daemon WebSocket server.
 #[derive(Debug, Error)]
 pub enum ServerError {
+    /// Relay registration or local identity failed.
+    #[error("Relay startup failed: {0}")]
+    Relay(anyhow::Error),
     /// The container path map cannot identify a host directory.
     #[error("invalid ZAINO_HOST_PATHS: expected comma-separated /container=/host pairs")]
     InvalidHostPaths,
@@ -285,6 +291,9 @@ pub struct ServeConfig {
 
 /// Running WebSocket server handle.
 pub struct ServeHandle {
+    #[cfg(test)]
+    relay_state: ServerState,
+    connections: Connections,
     /// Actual bound socket address (useful when binding to port `0`).
     pub local_addr: SocketAddr,
     /// Path to the user-only authentication token file.
@@ -301,6 +310,17 @@ pub struct ServeHandle {
 }
 
 impl ServeHandle {
+    /// Returns a snapshot of authenticated connections.
+    #[must_use]
+    pub fn connection_ids(&self) -> Vec<ConnectionId> {
+        self.connections.ids()
+    }
+
+    /// Requests disconnection of one Client. Stale IDs have no effect.
+    pub fn close_connection(&self, id: ConnectionId) {
+        self.connections.close(id);
+    }
+
     /// Registers a test-only Harness adapter (such as `"fake"`) on the running server.
     #[cfg(feature = "test-support")]
     pub fn register_test_harness(&self, adapter: Arc<dyn crate::SessionHarnessAdapter>) {
@@ -619,7 +639,7 @@ async fn the_head_timer_follows_a_branch_switch_only_for_a_connected_client() ->
     let registry = paths.data_dir().join("workspaces.json");
     let repo = dir.path().join("repo");
     let git = |args: &[&str]| -> anyhow::Result<()> {
-        let status = std::process::Command::new("git")
+        let status = crate::arena::child("git")
             .arg("-C")
             .arg(&repo)
             .args(args)
@@ -748,36 +768,11 @@ async fn test_client(
 #[cfg(test)]
 #[tokio::test]
 async fn send_response_refuses_oversized_frame_with_method_and_size() -> anyhow::Result<()> {
-    struct Capture(Vec<Message>);
-    impl Sink<Message> for Capture {
-        type Error = std::convert::Infallible;
-        fn poll_ready(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-
-        fn start_send(
-            mut self: std::pin::Pin<&mut Self>,
-            item: Message,
-        ) -> Result<(), Self::Error> {
-            self.0.push(item);
-            Ok(())
-        }
-
-        fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-
-        fn poll_close(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            std::task::Poll::Ready(Ok(()))
+    struct Capture(Vec<Frame>);
+    impl connection::FrameWriter for Capture {
+        fn write_frame(&mut self, frame: Frame) -> impl Future<Output = bool> {
+            self.0.push(frame);
+            std::future::ready(true)
         }
     }
 
@@ -788,7 +783,7 @@ async fn send_response_refuses_oversized_frame_with_method_and_size() -> anyhow:
 
     assert!(send_response(&mut sink, Some("session.list"), &resp).await);
     assert_eq!(sink.0.len(), 1);
-    let text = sink.0[0].to_text()?;
+    let text = sink.0[0].as_str();
     assert!(text.len() <= MAX_FRAME_SIZE_BYTES);
     let parsed: serde_json::Value = serde_json::from_str(text)?;
     let message = parsed["error"]["message"]
@@ -798,3 +793,4 @@ async fn send_response_refuses_oversized_frame_with_method_and_size() -> anyhow:
     assert!(message.contains(&expected_size.to_string()), "{message}");
     Ok(())
 }
+pub(crate) mod relay;

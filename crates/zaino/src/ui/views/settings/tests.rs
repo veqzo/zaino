@@ -1,4 +1,5 @@
 use crate::ui::test_frames::DrawnBounds as _;
+use gpui::Platform as _;
 use gpui::TestBackgroundExecutorExt as _;
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,55 @@ use super::workspaces::{confirmation_explanation, delete_explanation};
 use super::*;
 use crate::model::settings::CLIENT_SETTINGS_FILE;
 use crate::test_support;
+
+#[gpui::test]
+fn relay_settings_manage_clients(app: &mut TestAppContext) {
+    manage_relay_clients(app, false);
+}
+
+#[gpui::test]
+fn relay_settings_refresh_after_unconfirmed_revoke(app: &mut TestAppContext) {
+    manage_relay_clients(app, true);
+}
+
+fn manage_relay_clients(app: &mut TestAppContext, lose_confirmation: bool) {
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let (_, mut view) = app.add_window_view(|_, cx| {
+        let mut page = SettingsPage::in_memory(rt.clone(), cx);
+        let mut client = crate::daemon_client::MockDaemonClient::new();
+        client.lose_revoke_confirmation = lose_confirmation;
+        page.client = Some(Arc::new(client));
+        page.section = Section::Daemon(0);
+        page
+    });
+    view.run_until_parked_with_frame();
+    for action in ["relay-list", "relay-revoke-0", "relay-pair", "relay-copy"] {
+        let bounds = view.drawn_bounds(action).expect(action);
+        view.simulate_click(bounds.center(), gpui::Modifiers::default());
+        rt.block_on(tokio::task::yield_now());
+        view.run_until_parked_with_frame();
+        if action == "relay-revoke-0" {
+            if lose_confirmation {
+                rt.block_on(tokio::task::yield_now());
+                view.run_until_parked_with_frame();
+            }
+            assert!(view.drawn_bounds("relay-revoke-0").is_none());
+        }
+    }
+    assert!(view.drawn_bounds("relay-qr").is_some());
+    assert_eq!(
+        view.platform()
+            .read_clipboard(gpui::ClipboardKind::Standard)
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("zaino://synthetic-invitation")
+    );
+}
 
 #[gpui::test]
 fn settings_sections_group_controls(app: &mut TestAppContext) {
@@ -364,6 +414,7 @@ async fn settings_save_completion_starts_the_queued_write(app: &mut TestAppConte
     let path = tmp.path().join(CLIENT_SETTINGS_FILE);
     let page = app.update(|cx| {
         cx.new(|cx| SettingsPage {
+            relay: relay::Panel::default(),
             section: Section::General,
             local: None,
             compact: false,
@@ -392,6 +443,7 @@ async fn settings_save_completion_starts_the_queued_write(app: &mut TestAppConte
             add_daemon: None,
             remove_confirm: None,
             ssh_probe: None,
+            relay_editor: None,
             shell_hosts_dialogs: false,
             pill_clearance: 0.,
             script_runs: Vec::new(),
@@ -454,6 +506,7 @@ fn focused_machine_field(
         let mut model = SettingsViewModel::new(ClientSettings::default());
         model.set_machine(value);
         SettingsPage {
+            relay: relay::Panel::default(),
             section: Section::Daemon(0),
             local: None,
             compact: false,
@@ -482,6 +535,7 @@ fn focused_machine_field(
             add_daemon: None,
             remove_confirm: None,
             ssh_probe: None,
+            relay_editor: None,
             shell_hosts_dialogs: false,
             pill_clearance: 0.,
             script_runs: Vec::new(),

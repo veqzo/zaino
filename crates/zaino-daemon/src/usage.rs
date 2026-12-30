@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::AsyncReadExt as _;
-use tokio::process::Command;
 use tokio::sync::{Mutex, RwLock, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -320,7 +319,7 @@ impl UsageManager {
             .paths
             .programs()
             .resolve(harness, zaino_harness::ProgramPurpose::Usage)?;
-        let mut command = Command::new(program.command());
+        let mut command = crate::arena::async_child(program.command());
         command.args(program.leading_args());
         strip_secret_env(&mut command);
         // HOME and USERPROFILE stay inherited. Usage is account-level, and the login lives under the
@@ -547,3 +546,16 @@ fn wire_window(window: UsageWindow) -> UsageWindowDto {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn relay_token_absent_in_usage_processes() {
+    let mut command = crate::arena::async_child("unused");
+    command.env("ZAINO_RELAY_TOKEN", "synthetic");
+    strip_secret_env(&mut command);
+    assert!(
+        !command
+            .as_std()
+            .get_envs()
+            .any(|(name, value)| name == "ZAINO_RELAY_TOKEN" && value.is_some())
+    );
+}

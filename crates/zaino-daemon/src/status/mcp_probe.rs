@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, ErrorKind, Read as _, Write as _};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -203,7 +203,7 @@ fn probe_stdio_tools_list_with_limits(
         return Err("MCP probe cancelled".to_owned());
     }
     let deadline = Instant::now() + timeout;
-    let mut cmd = Command::new(command);
+    let mut cmd = crate::arena::child(command);
     cmd.args(args)
         .env_clear()
         .stdin(Stdio::piped())
@@ -221,7 +221,7 @@ fn probe_stdio_tools_list_with_limits(
             cmd.env(key, value);
         }
     }
-    cmd.envs(env);
+    cmd.envs(env).env_remove("ZAINO_RELAY_TOKEN");
 
     let mut guard = ChildGuard::spawn(&mut cmd).map_err(|err| {
         let shown = std::path::Path::new(command)

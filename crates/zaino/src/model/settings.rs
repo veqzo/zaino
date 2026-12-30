@@ -18,6 +18,7 @@ use zaino_protocol::{
 use crate::daemon_client::{DaemonClient, DaemonClientError};
 
 mod editor;
+pub(crate) mod relay;
 pub(crate) use editor::EditorPreset;
 
 /// Environment override for the Client settings directory (used by tests and portable builds).
@@ -27,8 +28,43 @@ pub(crate) const CLIENT_SETTINGS_FILE: &str = "client-settings.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RemoteDaemon {
-    pub(crate) destination: String,
+    #[serde(flatten, deserialize_with = "load_transport")]
+    pub(crate) transport: RemoteTransport,
     pub(crate) label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "transport", rename_all = "snake_case")]
+pub(crate) enum RemoteTransport {
+    SshBridge {
+        destination: String,
+    },
+    Relay {
+        #[serde(flatten)]
+        target: relay::Target,
+        #[serde(flatten)]
+        editor: relay::EditorSettings,
+    },
+}
+
+impl RemoteTransport {
+    pub(crate) fn id(&self) -> &str {
+        match self {
+            Self::SshBridge { destination } => destination,
+            Self::Relay { target, .. } => &target.id,
+        }
+    }
+}
+
+fn load_transport<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<RemoteTransport, D::Error> {
+    let mut fields = serde_json::Map::deserialize(deserializer)?;
+    // Before transport selection, all saved remote entries used the SSH Bridge.
+    fields
+        .entry("transport")
+        .or_insert_with(|| "ssh_bridge".into());
+    serde_json::from_value(fields.into()).map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,7 +162,8 @@ impl ClientSettings {
 
     /// Writes settings atomically, creating the parent directory when needed.
     pub fn save_to_path(&self, path: &Path) -> Result<(), ClientSettingsError> {
-        save_client_json(self, path)
+        save_client_json(self, path)?;
+        self.sync_tokens(path)
     }
 }
 
@@ -962,8 +999,12 @@ mod tests {
         settings.reduce_motion = true;
         settings.save_to_path(&path).unwrap();
         let loaded = ClientSettings::load_from_path(&path).unwrap();
+        assert_eq!(
+            serde_json::to_value(&loaded.daemons[0]).unwrap()["transport"],
+            "ssh_bridge"
+        );
         assert_eq!(loaded.daemons[0].label, "Build");
-        assert_eq!(loaded.daemons[0].destination, "a@host");
+        assert_eq!(loaded.daemons[0].transport.id(), "a@host");
     }
 
     #[tokio::test]

@@ -20,14 +20,25 @@ const MESSAGE_TEXT_SITES: [(&str, &str); 2] = [
     ("zaino-daemon/src/server/connection.rs", "into_message"),
     ("zaino/src/daemon_client/ws.rs", "into_message"),
 ];
-const DEPENDENCY_DIRECTIONS: [(&str, &[&str]); 5] = [
+/// The only functions that call zero-argument `TcpListener::accept` directly inside a retry loop.
+const ACCEPT_SITES: [(&str, &str); 2] = [
+    ("zaino-daemon/src/server.rs", "accept_with_retry"),
+    ("zaino-relay/src/lib.rs", "accept_with_retry"),
+];
+const DEPENDENCY_DIRECTIONS: [(&str, &[&str]); 6] = [
     ("zaino-protocol", &[]),
+    ("zaino-relay", &["zaino-protocol"]),
     ("zaino-config", &[]),
     ("zaino-harness", &["zaino-config", "zaino-protocol"]),
-    ("zaino", &["zaino-protocol", "zaino-config"]),
+    ("zaino", &["zaino-protocol", "zaino-config", "zaino-relay"]),
     (
         "zaino-daemon",
-        &["zaino-protocol", "zaino-config", "zaino-harness"],
+        &[
+            "zaino-protocol",
+            "zaino-config",
+            "zaino-harness",
+            "zaino-relay",
+        ],
     ),
 ];
 
@@ -186,8 +197,8 @@ fn workspace_manifests_respect_architecture() -> anyhow::Result<()> {
 fn external_dependency_allowed(name: &str, kind: &str, package: &str) -> bool {
     match package {
         "gpui" | "gpui_platform" | "gpui_renderer_wgpu" => name == "zaino",
-        "tokio" | "tokio-util" | "tokio-tungstenite" if kind == "dependencies" => {
-            matches!(name, "zaino" | "zaino-daemon")
+        "tokio" | "tokio-util" | "tokio-tungstenite" | "anyhow" if kind == "dependencies" => {
+            matches!(name, "zaino" | "zaino-daemon" | "zaino-relay")
         }
         _ => true,
     }
@@ -205,7 +216,7 @@ fn desktop_and_runtime_dependencies_stay_at_the_edges() {
             assert!(!external_dependency_allowed("zaino-daemon", kind, package));
         }
     }
-    for package in ["tokio", "tokio-util", "tokio-tungstenite"] {
+    for package in ["tokio", "tokio-util", "tokio-tungstenite", "anyhow"] {
         assert!(external_dependency_allowed(
             "zaino-daemon",
             "dependencies",
@@ -1423,12 +1434,13 @@ fn views_shell_guard_catches_paths_imports_reexports_and_stale_allowlist() -> an
     Ok(())
 }
 
-const SIZE_CEILINGS: [(&str, usize); 5] = [
+const SIZE_CEILINGS: [(&str, usize); 6] = [
     ("zaino-config", 800),
     ("zaino-harness", 800),
     ("zaino-daemon", 800),
     ("zaino", 800),
     ("zaino-protocol", 1000),
+    ("zaino-relay", 800),
 ];
 const SIZE_SPLIT_GUIDANCE: &str = "extract a cohesive submodule with a narrow pub(crate) API; do not create *_helpers.rs, *_part2.rs, or thin pass-through wrappers; prefer flat module files foo/bar.rs";
 
@@ -1979,6 +1991,7 @@ const LINE_CAPS: &[(&str, usize)] = &[
     ("zaino-config", 0),
     ("zaino-harness", 1),
     ("zaino-protocol", 0),
+    ("zaino-relay", 0),
 ];
 const SPLIT_ADVICE: &str = "extract a focused function or a GPUI RenderOnce component";
 
@@ -2218,6 +2231,446 @@ fn settings_reject_drift_and_disabled_lints() -> anyhow::Result<()> {
             &client
         )
         .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn daemon_children_use_token_free_commands() -> anyhow::Result<()> {
+    for package in ["zaino-daemon", "zaino-config", "zaino-harness"] {
+        let root = workspace_root().join("crates").join(package).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&root, &mut files)?;
+        for file in files {
+            let path = file
+                .strip_prefix(&root)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_test_only_path(&path) || (package == "zaino-daemon" && path == "arena.rs") {
+                continue;
+            }
+            let source = fs::read_to_string(&file)?;
+            let mut lines = source
+                .lines()
+                .take(production_line_count(&source))
+                .peekable();
+            while let Some(line) = lines.next() {
+                assert!(
+                    !line.contains("Command::new(")
+                        || lines.peek().is_some_and(
+                            |next| next.trim() == r#".env_remove("ZAINO_RELAY_TOKEN")"#
+                        ),
+                    "strip Relay token in {package}/{path}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+struct TcpAcceptCalls<'a> {
+    path: &'a str,
+    allowed: &'a [(&'a str, &'a str)],
+    functions: Vec<String>,
+    violations: Vec<String>,
+}
+
+impl TcpAcceptCalls<'_> {
+    fn allowed_site(&self) -> bool {
+        let Some(function) = self.functions.last() else {
+            return false;
+        };
+        self.allowed
+            .iter()
+            .any(|&(path, name)| path == self.path && name == function)
+    }
+}
+
+impl<'ast> Visit<'ast> for TcpAcceptCalls<'_> {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, item);
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        self.functions.push(item.sig.ident.to_string());
+        visit::visit_item_fn(self, item);
+        self.functions.pop();
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        self.functions.push(item.sig.ident.to_string());
+        visit::visit_impl_item_fn(self, item);
+        self.functions.pop();
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if call.method == "accept" && call.args.is_empty() && !self.allowed_site() {
+            self.violations.push(".accept()".to_owned());
+        }
+        visit::visit_expr_method_call(self, call);
+    }
+}
+
+fn tcp_accept_calls(path: &str, src: &str, allowed: &[(&str, &str)]) -> syn::Result<Vec<String>> {
+    let file = syn::parse_file(src)?;
+    let mut checker = TcpAcceptCalls {
+        path,
+        allowed,
+        functions: Vec::new(),
+        violations: Vec::new(),
+    };
+    checker.visit_file(&file);
+    Ok(checker.violations)
+}
+
+#[test]
+fn tcp_accept_check_rejects_direct_accept_and_allows_retry_helpers() -> anyhow::Result<()> {
+    let bypassed = r#"
+        async fn serve(listener: TcpListener) {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "An accept error terminates serve instead of retrying in a busy loop."
+            )]
+            let _ = listener.accept().await;
+        }
+    "#;
+    assert_eq!(
+        tcp_accept_calls("zaino-relay/src/lib.rs", bypassed, &ACCEPT_SITES)?,
+        [".accept()"]
+    );
+
+    let allowed = r"
+        async fn accept_with_retry(listener: &TcpListener) {
+            let _ = listener.accept().await;
+        }
+        fn handshake(daemon: &mut Noise) {
+            let _ = daemon.accept(&finish, |_| true);
+        }
+        #[cfg(test)]
+        mod tests {
+            async fn fixture(socket: TcpListener) {
+                let _ = socket.accept().await;
+            }
+        }
+    ";
+    assert_eq!(
+        tcp_accept_calls("zaino-relay/src/lib.rs", allowed, &ACCEPT_SITES)?,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+#[test]
+fn tcp_accept_is_only_called_by_retry_helpers() -> anyhow::Result<()> {
+    let crates_dir = workspace_root().join("crates");
+    let mut violations = Vec::new();
+    for member in fs::read_dir(&crates_dir).expect("walk crates/") {
+        let src = member.expect("read crate entry").path().join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_rs_files(&src, &mut files)?;
+        files.sort();
+        for file in files {
+            let relative = file
+                .strip_prefix(&crates_dir)
+                .context("source under crates/")?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_test_only_path(&relative) {
+                continue;
+            }
+            let contents = fs::read_to_string(&file).expect("read Rust source");
+            let found = tcp_accept_calls(&relative, &contents, &ACCEPT_SITES)
+                .with_context(|| format!("parse {}", file.display()))?;
+            violations.extend(
+                found
+                    .into_iter()
+                    .map(|found| format!("{relative}: {found}")),
+            );
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "call TcpListener::accept only through an allowlisted accept_with_retry helper:\n{}",
+        violations.join("\n")
+    );
+    Ok(())
+}
+
+fn strip_parentheticals(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut depth = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn backtick_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut parts = text.split('`');
+    let _ = parts.next();
+    while let Some(token) = parts.next() {
+        tokens.push(token.trim().to_owned());
+        let _ = parts.next();
+    }
+    tokens
+}
+
+fn parse_architecture_crate_map(doc: &str) -> anyhow::Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut lines = doc
+        .lines()
+        .skip_while(|line| line.trim() != "## Crate Map and Dependency Direction");
+    anyhow::ensure!(
+        lines.next().is_some(),
+        "missing `## Crate Map and Dependency Direction` section in ARCHITECTURE.md"
+    );
+    let mut table = lines
+        .skip_while(|line| !line.trim_start().starts_with('|'))
+        .take_while(|line| line.trim_start().starts_with('|'));
+    anyhow::ensure!(table.next().is_some(), "missing crate map table header");
+    anyhow::ensure!(table.next().is_some(), "missing crate map table separator");
+
+    let mut map = BTreeMap::new();
+    for row in table {
+        let cells: Vec<&str> = row.trim().trim_matches('|').split('|').collect();
+        anyhow::ensure!(cells.len() >= 2, "malformed crate map row: {row}");
+        let crate_tokens = backtick_tokens(cells[0]);
+        anyhow::ensure!(
+            crate_tokens.len() == 1,
+            "expected one backtick crate name in row: {row}"
+        );
+        let crate_name = crate_tokens[0].clone();
+        let deps_cell = strip_parentheticals(cells[1]);
+        let deps = if deps_cell.trim().eq_ignore_ascii_case("none") {
+            BTreeSet::new()
+        } else {
+            backtick_tokens(&deps_cell).into_iter().collect()
+        };
+        anyhow::ensure!(
+            map.insert(crate_name.clone(), deps).is_none(),
+            "duplicate crate row in ARCHITECTURE.md: {crate_name}"
+        );
+    }
+    Ok(map)
+}
+
+fn check_architecture_crate_map(doc: &str, expected: &[(&str, &[&str])]) -> anyhow::Result<()> {
+    let actual = parse_architecture_crate_map(doc)?;
+    let expected_map: BTreeMap<String, BTreeSet<String>> = expected
+        .iter()
+        .map(|(name, deps)| {
+            (
+                (*name).to_owned(),
+                deps.iter().map(|dep| (*dep).to_owned()).collect(),
+            )
+        })
+        .collect();
+    anyhow::ensure!(
+        actual == expected_map,
+        "ARCHITECTURE.md crate map drifted from DEPENDENCY_DIRECTIONS:\nactual:   {actual:?}\nexpected: {expected_map:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn architecture_crate_map_matches_dependency_directions() -> anyhow::Result<()> {
+    let doc = fs::read_to_string(workspace_root().join("ARCHITECTURE.md"))?;
+    check_architecture_crate_map(&doc, &DEPENDENCY_DIRECTIONS)
+}
+
+#[test]
+fn architecture_crate_map_check_rejects_missing_dependency_and_stale_row() -> anyhow::Result<()> {
+    let valid = "\
+## Crate Map and Dependency Direction
+
+| Crate | Workspace dependencies | Responsibility |
+| --- | --- | --- |
+| `zaino-protocol` | None | Wire types |
+| `zaino-relay` | `zaino-protocol` | Relay |
+| `zaino-harness` | `zaino-protocol` (only `HarnessKind`) | Adapters |
+| `zaino-daemon` | `zaino-protocol`, `zaino-relay` | Daemon |
+";
+    let expected: [(&str, &[&str]); 4] = [
+        ("zaino-protocol", &[]),
+        ("zaino-relay", &["zaino-protocol"]),
+        ("zaino-harness", &["zaino-protocol"]),
+        ("zaino-daemon", &["zaino-protocol", "zaino-relay"]),
+    ];
+    check_architecture_crate_map(valid, &expected)?;
+
+    // Planted mistake from #490 before 7eae7536: zaino-daemon omits zaino-relay.
+    let missing_dep = valid.replace("`zaino-protocol`, `zaino-relay`", "`zaino-protocol`");
+    assert!(check_architecture_crate_map(&missing_dep, &expected).is_err());
+
+    // Planted stale crate row not in DEPENDENCY_DIRECTIONS.
+    let extra_row = format!("{valid}| `zaino-old` | None | Removed crate |\n");
+    assert!(check_architecture_crate_map(&extra_row, &expected).is_err());
+    Ok(())
+}
+
+#[derive(Default)]
+struct AnyhowReferences {
+    violations: Vec<String>,
+}
+
+impl AnyhowReferences {
+    fn check_use_tree(&mut self, tree: &syn::UseTree) {
+        match tree {
+            syn::UseTree::Path(path) if path.ident == "anyhow" => {
+                self.violations.push("use anyhow::...".to_owned());
+            }
+            syn::UseTree::Name(name) if name.ident == "anyhow" => {
+                self.violations.push("use anyhow".to_owned());
+            }
+            syn::UseTree::Rename(rename) if rename.ident == "anyhow" => {
+                self.violations.push("use anyhow as ...".to_owned());
+            }
+            syn::UseTree::Group(group) => {
+                for item in &group.items {
+                    self.check_use_tree(item);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for AnyhowReferences {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, item);
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, item);
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        visit::visit_impl_item_fn(self, item);
+    }
+
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        if is_test_item(&item.attrs) {
+            return;
+        }
+        self.check_use_tree(&item.tree);
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        if path
+            .segments
+            .first()
+            .is_some_and(|segment| segment.ident == "anyhow")
+        {
+            self.violations.push(path_segments(path).join("::"));
+        }
+        visit::visit_path(self, path);
+    }
+}
+
+fn library_anyhow_references(src: &str) -> syn::Result<Vec<String>> {
+    let file = syn::parse_file(src)?;
+    let mut checker = AnyhowReferences::default();
+    checker.visit_file(&file);
+    Ok(checker.violations)
+}
+
+#[test]
+fn library_anyhow_check_rejects_imports_types_and_macros_and_allows_tests() -> anyhow::Result<()> {
+    let forbidden = r#"
+        use anyhow::Result;
+        pub fn serve() -> anyhow::Result<()> {
+            anyhow::bail!("boom")
+        }
+    "#;
+    assert_eq!(
+        library_anyhow_references(forbidden)?,
+        ["use anyhow::...", "anyhow::Result", "anyhow::bail"]
+    );
+
+    let allowed = r#"
+        pub fn serve() -> Result<(), Error> {
+            Ok(())
+        }
+        #[cfg(test)]
+        mod tests {
+            use anyhow::Result;
+            #[test]
+            fn fixture() -> Result<()> {
+                let _ = anyhow::anyhow!("ok in tests");
+                Ok(())
+            }
+        }
+    "#;
+    assert_eq!(library_anyhow_references(allowed)?, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn library_modules_do_not_use_anyhow() -> anyhow::Result<()> {
+    let crates_dir = workspace_root().join("crates");
+    let mut violations = Vec::new();
+    for package in [
+        "zaino-protocol",
+        "zaino-config",
+        "zaino-harness",
+        "zaino-relay",
+    ] {
+        let src = crates_dir.join(package).join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_rs_files(&src, &mut files)?;
+        files.sort();
+        for file in files {
+            let relative = file
+                .strip_prefix(&src)
+                .context("source under crate src/")?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if relative == "main.rs" || is_test_only_path(&relative) {
+                continue;
+            }
+            let contents = fs::read_to_string(&file).expect("read Rust source");
+            let found = library_anyhow_references(&contents)
+                .with_context(|| format!("parse {}", file.display()))?;
+            violations.extend(
+                found
+                    .into_iter()
+                    .map(|found| format!("{package}/src/{relative}: {found}")),
+            );
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "use thiserror instead of anyhow in library modules:\n{}",
+        violations.join("\n")
     );
     Ok(())
 }

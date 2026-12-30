@@ -1,9 +1,13 @@
 use super::*;
+
+const REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
 impl AcpProcess {
     pub(super) fn new(child: Child) -> Self {
         #[cfg(unix)]
         let pid = child.id();
         Self {
+            reaper: tokio::sync::Mutex::new(None),
             state: Arc::new(StdMutex::new(AcpProcessState {
                 child: Some(child),
                 #[cfg(unix)]
@@ -24,25 +28,18 @@ impl AcpProcess {
 
     /// Waits for the leader and reaps it.
     pub(super) async fn wait_leader(&self) -> Option<ExitStatus> {
-        let child = self.take_child()?;
-        let state = Arc::clone(&self.state);
-        #[cfg(any(
-            windows,
-            target_os = "linux",
-            target_os = "android",
-            target_os = "freebsd"
-        ))]
-        let waiter = tokio::task::spawn_blocking(move || {
-            let mut child = child;
-            reap(&mut child, &state)
-        });
-        // A task, so a dropped caller does not lose the unreaped child.
-        #[cfg(all(
-            unix,
-            not(any(target_os = "linux", target_os = "android", target_os = "freebsd"))
-        ))]
-        let waiter = tokio::spawn(reap_on_sigchld(child, state));
-        match waiter.await {
+        self.join_reaper(false).await
+    }
+
+    async fn join_reaper(&self, kill: bool) -> Option<ExitStatus> {
+        // Keep the handle if a caller drops its wait, so cancellation can still join it.
+        let mut reaper = self.reaper.lock().await;
+        if reaper.is_none() {
+            *reaper = Some(self.spawn_reaper(self.take_child()?, kill));
+        }
+        let result = reaper.as_mut()?.await;
+        *reaper = None;
+        match result {
             Ok(Ok(status)) => Some(status),
             Ok(Err(err)) => {
                 tracing::debug!(error = %err, "failed to wait on ACP child");
@@ -53,6 +50,27 @@ impl AcpProcess {
                 None
             }
         }
+    }
+
+    fn spawn_reaper(&self, mut child: Child, kill: bool) -> Reaper {
+        if kill && let Err(err) = child.kill() {
+            tracing::debug!(?err, "failed to kill ACP child");
+        }
+        let state = Arc::clone(&self.state);
+        #[cfg(any(
+            windows,
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd"
+        ))]
+        let waiter = tokio::task::spawn_blocking(move || reap(&mut child, &state));
+        // A task, so a dropped caller does not lose the unreaped child.
+        #[cfg(all(
+            unix,
+            not(any(target_os = "linux", target_os = "android", target_os = "freebsd"))
+        ))]
+        let waiter = tokio::spawn(reap_on_sigchld(child, state));
+        waiter
     }
 
     #[cfg(unix)]
@@ -394,7 +412,7 @@ impl AcpClient {
         let executable = program.as_deref().unwrap_or(spec.program.as_path());
         #[cfg(windows)]
         check_windows_command(executable, &spec.args)?;
-        let mut cmd = Command::new(executable);
+        let mut cmd = crate::arena::child(executable);
         cmd.args(&spec.args)
             .current_dir(cwd)
             .envs(&spec.env)
@@ -404,6 +422,7 @@ impl AcpClient {
         for var in &spec.remove_env {
             cmd.env_remove(var);
         }
+        cmd.env_remove("ZAINO_RELAY_TOKEN");
         crate::arena::restore(&mut cmd);
 
         #[cfg(unix)]
@@ -579,7 +598,7 @@ impl AcpClient {
         (status, tail)
     }
 
-    /// Kills and reaps the ACP subprocess and its process tree.
+    /// Stops the process tree and leaves a slow reaper available for a later join.
     pub(crate) async fn kill_and_reap(&self) -> Option<ExitStatus> {
         // Closing the job first terminates every descendant the Session started,
         // including when the direct child was already reaped.
@@ -587,25 +606,16 @@ impl AcpClient {
         self.close_job();
         #[cfg(unix)]
         self.process.kill_process_group();
-        let mut child = self.process.take_child()?;
-        let state = Arc::clone(&self.process.state);
-        tokio::task::spawn_blocking(move || {
-            if let Err(err) = child.kill() {
-                tracing::debug!(?err, "failed to kill ACP child");
-            }
-            match reap(&mut child, &state) {
-                Ok(status) => Some(status),
-                Err(err) => {
-                    tracing::debug!(error = %err, "failed to wait on ACP child");
-                    None
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|err| {
-            tracing::debug!(error = %err, "ACP kill task failed");
+        if let Ok(status) = tokio::time::timeout(REAP_TIMEOUT, self.process.join_reaper(true)).await
+        {
+            status
+        } else {
+            tracing::warn!(
+                timeout_ms = REAP_TIMEOUT.as_millis(),
+                "ACP cancellation timed out waiting for the child reaper"
+            );
             None
-        })
+        }
     }
 }
 

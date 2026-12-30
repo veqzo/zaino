@@ -34,11 +34,7 @@ async fn accept_connections(
             drop(permit);
             break;
         };
-        let conn_state = ServerState {
-            completions: state.completions.connection(),
-            uploads: Arc::default(),
-            ..state.clone()
-        };
+        let conn_state = state.clone();
         let conn_shutdown = shutdown.child_token();
         conn_tasks.spawn(async move {
             let _permit = permit;
@@ -84,6 +80,12 @@ async fn bind_listener(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), Se
     Ok((mcp, endpoint))
 }
 
+fn load_workspaces(config: &ServeConfig) -> Result<Arc<WorkspaceManager>, ServerError> {
+    WorkspaceManager::load_or_new(config.paths.data_dir())
+        .map(Arc::new)
+        .map_err(|err| ServerError::StateLoad(err.to_string()))
+}
+
 pub(super) async fn start_with_github(
     config: ServeConfig,
     ping_interval: Duration,
@@ -106,27 +108,20 @@ pub(super) async fn start_with_github(
     #[cfg(test)]
     let agent_notifications = notif_tx.clone();
     let harnesses = Arc::new(HarnessRegistry::with_builtins());
-    let workspaces = Arc::new(
-        WorkspaceManager::load_or_new(config.paths.data_dir())
-            .map_err(|err| ServerError::StateLoad(err.to_string()))?,
-    );
+    let workspaces = load_workspaces(&config)?;
     let workspaces_done = started.elapsed();
     let usage = Arc::new(crate::usage::UsageManager::new(
         config.paths.clone(),
         notif_tx.clone(),
     ));
-    let sessions = Arc::new(
-        SessionManager::new(
-            endpoint,
-            config.paths.clone(),
-            config.env_role.clone(),
-            notif_tx.clone(),
-            Arc::clone(&harnesses),
-            Arc::clone(&workspaces),
-            Arc::clone(&usage),
-        )
-        .map_err(|err| ServerError::StateLoad(err.to_string()))?,
-    );
+    let sessions = start_sessions(
+        endpoint,
+        &config,
+        &notif_tx,
+        &harnesses,
+        &workspaces,
+        &usage,
+    )?;
     let sessions_new_done = started.elapsed();
     let run_shutdown = config.shutdown.clone();
     let load_started = Instant::now();
@@ -138,7 +133,10 @@ pub(super) async fn start_with_github(
     };
     let workspace_jobs = Arc::new(handlers::workspace::WorkspaceJobs::default());
     let mut usage_tasks = usage.start_pollers(&run_shutdown);
+    let connections = super::Connections::default();
     let state = ServerState {
+        relay_peer: None,
+        connections: connections.clone(),
         completions: handlers::completion::Completions::default(),
         uploads: Arc::default(),
         orchestration: Arc::default(),
@@ -170,7 +168,7 @@ pub(super) async fn start_with_github(
 
     let agent_server = tokio::spawn(orchestration::serve(mcp, endpoint, state.clone()));
     #[cfg(test)]
-    let agent_task = agent_server.abort_handle();
+    let (agent_task, relay_state) = (agent_server.abort_handle(), state.clone());
     let task = tokio::spawn(async move {
         let github = reader.map(|config| {
             let sessions = Arc::clone(&sessions);
@@ -179,6 +177,7 @@ pub(super) async fn start_with_github(
         });
         let delivery = tokio::spawn(sessions.clone().forward_results());
         let mut conn_tasks = tokio::task::JoinSet::new();
+        super::relay::spawn(&state, &mut conn_tasks);
         accept_connections(
             &listener,
             local_addr,
@@ -235,6 +234,9 @@ pub(super) async fn start_with_github(
     );
 
     Ok(ServeHandle {
+        #[cfg(test)]
+        relay_state,
+        connections,
         local_addr,
         token_path,
         shutdown: config.shutdown,
@@ -246,4 +248,27 @@ pub(super) async fn start_with_github(
         notifications: agent_notifications,
         task,
     })
+}
+
+fn start_sessions(
+    endpoint: SocketAddr,
+    config: &ServeConfig,
+    notif_tx: &Notifier,
+    harnesses: &Arc<HarnessRegistry>,
+    workspaces: &Arc<WorkspaceManager>,
+    usage: &Arc<crate::usage::UsageManager>,
+) -> Result<Arc<SessionManager>, ServerError> {
+    let sessions = Arc::new(
+        SessionManager::new(
+            endpoint,
+            config.paths.clone(),
+            config.env_role.clone(),
+            notif_tx.clone(),
+            Arc::clone(harnesses),
+            Arc::clone(workspaces),
+            Arc::clone(usage),
+        )
+        .map_err(|err| ServerError::StateLoad(err.to_string()))?,
+    );
+    Ok(sessions)
 }

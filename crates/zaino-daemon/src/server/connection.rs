@@ -61,105 +61,162 @@ pub(super) async fn handle_connection(
         return;
     };
 
-    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+    let channel = WebSocket {
+        socket: ws_stream,
+        read_timeout,
+        deadline: Instant::now() + read_timeout,
+        heartbeat: tokio::time::interval_at(Instant::now() + ping_interval, ping_interval),
+    };
+    Box::pin(serve(channel, state, shutdown)).await;
+}
+
+pub(super) trait FrameWriter {
+    async fn write_frame(&mut self, frame: Frame) -> bool;
+    async fn write_notification(&mut self, frame: Frame) -> bool {
+        self.write_frame(frame).await
+    }
+}
+
+pub(super) enum Incoming<T> {
+    Text(String),
+    Control(T),
+}
+
+pub(super) trait Channel: FrameWriter {
+    type Control;
+    /// Must be cancellation-safe. Control writes run outside the select.
+    async fn next_frame(&mut self) -> Option<Incoming<Self::Control>>;
+    async fn control(&mut self, event: Self::Control) -> bool;
+    async fn close(&mut self);
+}
+
+struct WebSocket {
+    socket: tokio_tungstenite::WebSocketStream<TcpStream>,
+    read_timeout: Duration,
+    deadline: Instant,
+    heartbeat: tokio::time::Interval,
+}
+
+enum Control {
+    Send(Message),
+    RejectBinary,
+}
+
+impl FrameWriter for WebSocket {
+    async fn write_frame(&mut self, frame: Frame) -> bool {
+        self.socket.write_frame(frame).await
+    }
+}
+
+impl Channel for WebSocket {
+    type Control = Control;
+
+    async fn next_frame(&mut self) -> Option<Incoming<Control>> {
+        loop {
+            let message = tokio::select! {
+                () = tokio::time::sleep_until(self.deadline) => return None,
+                _ = self.heartbeat.tick() => return Some(Incoming::Control(Control::Send(Message::Ping(Vec::new().into())))),
+                result = self.socket.next() => result?.inspect_err(|err| tracing::debug!(?err, "WebSocket read error")).ok()?,
+            };
+            self.deadline = Instant::now() + self.read_timeout;
+            match message {
+                Message::Text(text) => return Some(Incoming::Text(text.to_string())),
+                Message::Ping(payload) => {
+                    return Some(Incoming::Control(Control::Send(Message::Pong(payload))));
+                }
+                Message::Binary(_) => return Some(Incoming::Control(Control::RejectBinary)),
+                Message::Close(_) => return None,
+                Message::Pong(_) | Message::Frame(_) => {}
+            }
+        }
+    }
+
+    async fn control(&mut self, event: Control) -> bool {
+        match event {
+            Control::Send(message) => send_message(&mut self.socket, message).await,
+            Control::RejectBinary => {
+                let resp = JsonRpcResponse::err(
+                    None,
+                    JsonRpcError::invalid_request("binary WebSocket frames are not supported"),
+                );
+                send_response(self, None, &resp).await
+            }
+        }
+    }
+
+    async fn close(&mut self) {
+        close_socket(&mut self.socket).await;
+    }
+}
+
+/// Serves one authenticated Client with its own cancellation token.
+pub(super) async fn serve(
+    mut channel: impl Channel,
+    state: ServerState,
+    shutdown: CancellationToken,
+) {
+    let _registration = state.connections.register(&shutdown);
+    let state = ServerState {
+        completions: state.completions.connection(),
+        uploads: std::sync::Arc::default(),
+        ..state
+    };
     let mut notif_rx = state.notifications.subscribe();
     let _usage_demand = state.usage.demand();
     let _connected = state.notifications.connected_client();
     let visibility = state.sessions.client_visibility().await;
     let mut requests = Requests::new(&state, visibility, shutdown.child_token());
     let mut held = VecDeque::new();
-    let read_deadline = tokio::time::sleep(read_timeout);
-    tokio::pin!(read_deadline);
-    // A healthy Client can stay connected without sending RPC requests.
-    let mut heartbeat = tokio::time::interval_at(Instant::now() + ping_interval, ping_interval);
 
     loop {
+        let step = async {
+            tokio::select! {
+                incoming = channel.next_frame() => handle_incoming(incoming, &mut channel, &mut requests).await,
+                Some(finished) = requests.tasks.join_next_with_id(), if !requests.tasks.is_empty() => {
+                    finish_request(finished, &state, &mut requests, &mut channel, &mut held).await
+                }
+                notif_res = notif_rx.recv() => {
+                    forward_notification(notif_res, &requests, &mut channel, &mut held).await
+                }
+            }
+        };
         let connected = tokio::select! {
+            biased;
             () = shutdown.cancelled() => break,
-            () = &mut read_deadline => break,
-            _ = heartbeat.tick() => {
-                send_message(&mut ws_tx, Message::Ping(Vec::new().into())).await
-            }
-            maybe_msg = ws_rx.next() => {
-                receive_frame(maybe_msg, read_deadline.as_mut(), read_timeout, &mut requests, &mut ws_tx).await
-            }
-            Some(finished) = requests.tasks.join_next_with_id(), if !requests.tasks.is_empty() => {
-                finish_request(finished, &state, &mut requests, &mut ws_tx, &mut held).await
-            }
-            notif_res = notif_rx.recv() => {
-                forward_notification(notif_res, &requests, &mut ws_tx, &mut held).await
-            }
+            connected = step => connected,
         };
         if !connected {
             break;
         }
     }
     requests.connection.cancel();
-    close_socket(&mut ws_tx).await;
+    channel.close().await;
     // Keep the mutation guard until each worker has finished cleanup.
     while requests.tasks.join_next().await.is_some() {}
 }
 
-async fn receive_frame<S: Sink<Message> + Unpin>(
-    maybe_msg: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
-    mut read_deadline: std::pin::Pin<&mut tokio::time::Sleep>,
-    read_timeout: Duration,
+async fn handle_incoming<C: Channel>(
+    incoming: Option<Incoming<C::Control>>,
+    channel: &mut C,
     requests: &mut Requests,
-    socket: &mut S,
 ) -> bool {
-    let Some(msg_res) = maybe_msg else {
-        return false;
-    };
-    let msg = match msg_res {
-        Ok(m) => m,
-        Err(err) => {
-            tracing::debug!(?err, "WebSocket read error");
-            return false;
-        }
-    };
-    read_deadline.as_mut().reset(Instant::now() + read_timeout);
-    handle_message(msg, requests, socket).await
-}
-
-async fn handle_message<S: Sink<Message> + Unpin>(
-    msg: Message,
-    requests: &mut Requests,
-    socket: &mut S,
-) -> bool {
-    match msg {
-        Message::Text(text) => match requests.receive(text.as_ref()).await {
-            Received::Started => {}
+    match incoming {
+        None => false,
+        Some(Incoming::Control(event)) => channel.control(event).await,
+        Some(Incoming::Text(text)) => match requests.receive(&text).await {
+            Received::Started => true,
             Received::Answer(method, resp) => {
-                if !send_response(socket, method.as_deref(), &resp).await {
-                    return false;
-                }
+                send_response(channel, method.as_deref(), &resp).await
             }
             Received::Overload => {
-                tracing::debug!("WebSocket request queue full");
-                return false;
+                tracing::debug!("Client request queue full");
+                false
             }
         },
-        Message::Binary(_) => {
-            let resp = JsonRpcResponse::err(
-                None,
-                JsonRpcError::invalid_request("binary WebSocket frames are not supported"),
-            );
-            if !send_response(socket, None, &resp).await {
-                return false;
-            }
-        }
-        Message::Ping(payload) => {
-            if !send_message(socket, Message::Pong(payload)).await {
-                return false;
-            }
-        }
-        Message::Pong(_) | Message::Frame(_) => {}
-        Message::Close(_) => return false,
     }
-    true
 }
 
-async fn forward_notification<S: Sink<Message> + Unpin>(
+async fn forward_notification<S: FrameWriter>(
     notif_res: Result<Outgoing, broadcast::error::RecvError>,
     requests: &Requests,
     socket: &mut S,
@@ -195,7 +252,7 @@ async fn forward_notification<S: Sink<Message> + Unpin>(
     true
 }
 
-async fn finish_request<S: Sink<Message> + Unpin>(
+async fn finish_request<S: FrameWriter>(
     finished: Result<(Id, Outcome), tokio::task::JoinError>,
     state: &ServerState,
     requests: &mut Requests,
@@ -206,11 +263,12 @@ async fn finish_request<S: Sink<Message> + Unpin>(
         return false;
     };
     if let Some(resp) = resp {
-        let sent = send_response(socket, method.as_deref(), &resp).await;
-        // Flush the acknowledgment before cancellation closes this socket.
-        if stop {
-            state.shutdown.cancel();
-        }
+        let response = send_response(socket, method.as_deref(), &resp);
+        let sent = if stop {
+            stop_after(response, &state.shutdown).await
+        } else {
+            response.await
+        };
         if !sent {
             return false;
         }
@@ -219,8 +277,18 @@ async fn finish_request<S: Sink<Message> + Unpin>(
         || send_notifications(socket, held, requests.client.as_ref()).await
 }
 
+/// An accepted stop takes effect even when revocation drops this connection mid-write.
+async fn stop_after<T>(
+    acknowledgment: impl std::future::Future<Output = T>,
+    shutdown: &CancellationToken,
+) -> T {
+    // Flush the acknowledgment before cancellation closes this socket.
+    let _stop = shutdown.clone().drop_guard();
+    acknowledgment.await
+}
+
 /// Returns `false` when the socket is gone.
-async fn send_notifications<S: Sink<Message> + Unpin>(
+async fn send_notifications<S: FrameWriter>(
     socket: &mut S,
     held: &mut VecDeque<Outgoing>,
     client: Option<&zaino_protocol::ClientCapabilities>,
@@ -234,7 +302,7 @@ async fn send_notifications<S: Sink<Message> + Unpin>(
         if lists || notif.method != NOTIFY_LISTS_CHANGED {
             match notif.frame(adapt) {
                 Ok(frame) => {
-                    if !send_frame(socket, frame).await {
+                    if !socket.write_notification(frame).await {
                         return false;
                     }
                 }
@@ -471,7 +539,7 @@ fn into_message(frame: Frame) -> Message {
     Message::Text(frame.into_string().into())
 }
 
-pub(super) async fn send_response<S: Sink<Message> + Unpin>(
+pub(super) async fn send_response<S: FrameWriter>(
     socket: &mut S,
     method: Option<&str>,
     resp: &JsonRpcResponse,
@@ -497,7 +565,7 @@ pub(super) async fn send_response<S: Sink<Message> + Unpin>(
             frame
         }
     };
-    send_frame(socket, frame).await
+    socket.write_frame(frame).await
 }
 
 async fn send_message<S: Sink<Message> + Unpin>(socket: &mut S, message: Message) -> bool {
@@ -506,8 +574,10 @@ async fn send_message<S: Sink<Message> + Unpin>(socket: &mut S, message: Message
         .is_ok_and(|result| result.is_ok())
 }
 
-async fn send_frame<S: Sink<Message> + Unpin>(socket: &mut S, frame: Frame) -> bool {
-    send_message(socket, into_message(frame)).await
+impl<S: Sink<Message> + Unpin> FrameWriter for S {
+    async fn write_frame(&mut self, frame: Frame) -> bool {
+        send_message(self, into_message(frame)).await
+    }
 }
 
 async fn close_socket<S: Sink<Message> + Unpin>(socket: &mut S) {
@@ -558,4 +628,19 @@ fn parse_request(raw: &str) -> Result<JsonRpcRequest, Box<JsonRpcResponse>> {
             JsonRpcError::invalid_request(format!("invalid JSON-RPC 2.0 request: {err}")),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CancellationToken, stop_after};
+
+    #[tokio::test]
+    async fn accepted_stop_survives_a_dropped_acknowledgment() {
+        let shutdown = CancellationToken::new();
+        let mut stop = Box::pin(stop_after(std::future::pending::<()>(), &shutdown));
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        assert!(!shutdown.is_cancelled());
+        drop(stop);
+        assert!(shutdown.is_cancelled());
+    }
 }

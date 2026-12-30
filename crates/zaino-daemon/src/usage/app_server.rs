@@ -473,6 +473,7 @@ async fn send_usage_request(
 }
 
 pub(super) fn strip_secret_env(command: &mut Command) {
+    command.env_remove("ZAINO_RELAY_TOKEN");
     for harness in Harness::ALL {
         for var in harness.secret_env_vars() {
             command.env_remove(var);
@@ -548,7 +549,7 @@ fn spawn_app_server(
     reader: &AppServerUsageReader,
     working_dir: &Path,
 ) -> Option<AppServerChild> {
-    let mut command = Command::new(program);
+    let mut command = crate::arena::async_child(program);
     command.args(leading_args);
     command.args(reader.args);
     strip_secret_env(&mut command);

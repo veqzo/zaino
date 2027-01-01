@@ -805,6 +805,29 @@ fn session_uses_private_role_files_and_shared_login() -> Result<(), Box<dyn std:
 }
 
 #[test]
+fn prompt_limit_data_is_distinct_from_unrelated_errors() {
+    for data in [
+        json!({"type":"provider.rate-limit"}),
+        json!({"type":"provider.quota"}),
+        json!({"status":429}),
+        json!({"error":{"type":"provider.quota"}}),
+    ] {
+        assert!(
+            Harness::OpenCode.limit_signal(-32000, &data).is_some(),
+            "{data}"
+        );
+    }
+    for data in [json!({"status":503}), json!({"message":"quota"})] {
+        assert!(Harness::OpenCode.limit_signal(-32000, &data).is_none());
+    }
+    assert!(
+        Harness::OpenCode
+            .limit_signal(0, &json!({"status":429}))
+            .is_none()
+    );
+}
+
+#[test]
 fn retry_limit_has_no_reset() -> Result<(), Box<dyn std::error::Error>> {
     for error in [json!({"type":"provider.rate-limit"}), json!({"status":429})] {
         let update = json!({"_meta":{"opencode/retry":{"error":error,"nextRetryAt":1234}}});

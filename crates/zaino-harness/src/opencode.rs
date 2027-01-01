@@ -240,7 +240,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     limit_signal: session::limit_signal,
     auth_error_message: |_, _| None,
     turn_failure: |_| None,
-    normalize_acp_update: |_| {},
+    normalize_acp_update: session::normalize_acp_update,
     cleanup_boundaries,
     project_layout: crate::ProjectLayout::Repository {
         instructions: &[ROOT_INSTRUCTION_NAME],

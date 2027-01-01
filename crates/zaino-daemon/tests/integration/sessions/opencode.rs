@@ -4,6 +4,64 @@ use crate::structured_generate::daemon_cmd;
 use anyhow::Context as _;
 use serde_json::json;
 use zaino_protocol::{METHOD_SESSION_CREATE, METHOD_SESSION_PROMPT, METHOD_WORKSPACE_ADD};
+
+#[tokio::test]
+async fn opencode_retry_is_visible_and_turn_continues() -> anyhow::Result<()> {
+    let test = SessionTestHarness::start().await?;
+    let repo = test.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    let updates = test.tmp.path().join("updates.json");
+    write_file(
+        &updates,
+        r#"[{"_meta":{"opencode/retry":{"error":{"status":429}}}}]"#,
+    )?;
+    configure_fake_program(
+        test.tmp.path(),
+        "opencode",
+        &["--turn-updates".into(), updates.display().to_string()],
+    )?;
+    let test = test.restart().await?;
+    let mut ws = test.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(&mut ws, 2, METHOD_WORKSPACE_ADD, Some(json!({"path":repo}))).await?;
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({
+            "workspace_id": added["result"]["workspace"]["id"], "harness":"opencode"
+        })),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "{created}");
+    let mut observer = test.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let prompted = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({
+            "session_id":created["result"]["session"]["id"], "text":"provider_retry"
+        })),
+    )
+    .await?;
+    assert!(prompted["error"].is_null(), "{prompted}");
+    let (_, events) =
+        super::wait_for_event(&mut observer, |ev| ev["event"]["kind"] == "turn_completed").await?;
+    let messages: Vec<_> = events
+        .iter()
+        .filter(|ev| ev["event"]["kind"] == "agent_message_chunk")
+        .filter_map(|ev| ev["event"]["text"].as_str())
+        .collect();
+    assert_eq!(messages, ["Retrying…\n", "echo:provider_retry"]);
+    let usage = send_rpc(&mut ws, 5, "usage.get", None).await?;
+    assert_eq!(
+        usage["result"]["harnesses"]["opencode"]["status"],
+        "limited"
+    );
+    Ok(())
+}
+
 /// Reruns `test` in a child process that has synthetic `OpenCode` overrides, because
 /// the in-process Daemon passes its own environment to the agent.
 fn rerun_with_config_overrides(test: &str) -> anyhow::Result<bool> {

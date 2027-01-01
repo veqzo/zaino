@@ -3046,6 +3046,78 @@ async fn archive_refuses_a_folder_without_git_data_that_holds_another_worktree()
     Ok(())
 }
 
+async fn register_inner(managed: &mut Managed, path: &Path) -> anyhow::Result<()> {
+    init_git_repo(path)?;
+    std::fs::write(path.join("draft"), "keep")?;
+    let added = send_rpc(
+        &mut managed.ws,
+        4,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": path})),
+    )
+    .await?;
+    assert_eq!(added["result"]["workspace"]["name"], "inner", "{added}");
+    Ok(())
+}
+
+async fn assert_inner_protected(mut managed: Managed, root: &Path) -> anyhow::Result<()> {
+    let registry = managed.harness.tmp.path().join("data/workspaces.json");
+    let before = std::fs::read(&registry)?;
+    for force in [false, true] {
+        let refused = managed.archive(force).await?;
+        assert!(
+            error_text(&refused).contains("Workspace inner"),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read(&registry)?, before);
+        assert!(managed.git_lists_checkout()?);
+        assert!(root.join("tracked").is_file());
+        assert!(root.join("inner/.git").is_dir());
+        assert_eq!(std::fs::read_to_string(root.join("inner/draft"))?, "keep");
+    }
+    managed.harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_refuses_an_ignored_registered_repository() -> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    let root = managed.checkout.clone();
+    std::fs::write(root.join(".gitignore"), "inner/\n")?;
+    git(&root, &["add", ".gitignore"])?;
+    commit(&root)?;
+    register_inner(&mut managed, &root.join("inner")).await?;
+    git(&root, &["check-ignore", "inner/draft"])?;
+    assert_inner_protected(managed, &root).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Replace a registered directory with a symlink after registration"
+)]
+async fn archive_refuses_a_registered_alias_into_the_checkout() -> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    let root = managed.checkout.clone();
+    let alias = managed.harness.tmp.path().join("inner");
+    register_inner(&mut managed, &alias).await?;
+    let inner = root.join("inner");
+    std::fs::rename(&alias, &inner)?;
+    std::os::unix::fs::symlink(&inner, &alias)?;
+    assert_inner_protected(managed, &root).await
+}
+
+#[tokio::test]
+async fn archive_refuses_a_registered_repository_in_staged_files() -> anyhow::Result<()> {
+    let managed = Managed::create().await?;
+    let staged = managed.staged();
+    rename_dir_for_test(&managed.checkout, &staged).await?;
+    let mut managed = managed.restart(mark_removing).await?;
+    register_inner(&mut managed, &staged.join("inner")).await?;
+    assert_inner_protected(managed, &staged).await
+}
+
 #[tokio::test]
 async fn archive_refuses_a_checkout_that_holds_an_ignored_nested_worktree() -> anyhow::Result<()> {
     let mut managed = Managed::create().await?;
@@ -3431,6 +3503,58 @@ async fn archive_requires_confirmation_for_git_warnings() -> anyhow::Result<()> 
     let archived = managed.archive(true).await?;
     assert!(archived["error"].is_null(), "{archived}");
     managed.assert_archived().await
+}
+
+#[tokio::test]
+async fn archive_accepts_sparse_omissions_but_preserves_edits() -> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    git(
+        &managed.checkout,
+        &["sparse-checkout", "set", "--no-cone", "!/tracked"],
+    )?;
+    let tracked = managed.checkout.join("tracked");
+    assert!(!tracked.try_exists()?);
+    std::fs::write(&tracked, "sparse edit")?;
+    let refused = managed.archive(false).await?;
+    assert!(
+        error_text(&refused).contains("uncommitted changes; confirmation required"),
+        "{refused}"
+    );
+    assert_eq!(std::fs::read_to_string(&tracked)?, "sparse edit");
+
+    std::fs::remove_file(tracked)?;
+    let archived = managed.archive(false).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}
+
+#[tokio::test]
+async fn archive_checks_flagged_files_without_changing_the_index() -> anyhow::Result<()> {
+    for flag in ["--skip-worktree", "--assume-unchanged"] {
+        let mut managed = Managed::create().await?;
+        git(&managed.checkout, &["update-index", flag, "tracked"])?;
+        let gitdir = std::fs::read_to_string(managed.checkout.join(".git"))?;
+        let admin = Path::new(gitdir.trim().strip_prefix("gitdir: ").context("gitdir")?);
+        let index = admin.join("index");
+        let before = std::fs::read(&index)?;
+        let tracked = managed.checkout.join("tracked");
+        let original = std::fs::read(&tracked)?;
+        std::fs::write(&tracked, "hidden edit")?;
+
+        let refused = managed.archive(false).await?;
+        assert!(
+            error_text(&refused).contains("uncommitted changes; confirmation required"),
+            "{flag} {refused}"
+        );
+        assert_eq!(std::fs::read_to_string(&tracked)?, "hidden edit");
+        assert_eq!(std::fs::read(index)?, before);
+
+        std::fs::write(tracked, original)?;
+        let archived = managed.archive(false).await?;
+        assert!(archived["error"].is_null(), "{flag} {archived}");
+        managed.assert_archived().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

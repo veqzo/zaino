@@ -39,6 +39,9 @@ impl Extensions {
                 "runs",
                 "pause_reason",
                 "created_by",
+                "title",
+                "pr_state",
+                "last_error",
             ],
         );
         let config = &mut item["config"];
@@ -129,4 +132,20 @@ pub(super) fn encode(registry: &Registry) -> serde_json::Result<Vec<u8>> {
         }
     }
     serde_json::to_vec(&file)
+}
+
+impl Registry {
+    pub(super) async fn save(&self, path: std::path::PathBuf) -> anyhow::Result<()> {
+        let snapshot = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let bytes = encode(&snapshot)?;
+            crate::generate::atomic_write::write_bytes_atomic_nofollow(
+                &path,
+                &bytes,
+                zaino_harness::FilePermissions::UserOnly,
+            )
+        })
+        .await??;
+        Ok(())
+    }
 }

@@ -1749,6 +1749,9 @@ impl DaemonClient for MockDaemonClient {
                 runs: 0,
                 pause_reason: None,
                 created_by: None,
+                title: None,
+                pr_state: None,
+                last_error: None,
             };
             guard.heartbeats.push(item.clone());
             Ok(item)
@@ -1799,6 +1802,9 @@ impl DaemonClient for MockDaemonClient {
                 runs: 0,
                 pause_reason: None,
                 created_by: None,
+                title: None,
+                pr_state: None,
+                last_error: None,
             };
             guard.schedules.push(item.clone());
             Ok(item)
@@ -1849,6 +1855,9 @@ impl DaemonClient for MockDaemonClient {
                 runs: 0,
                 pause_reason: None,
                 created_by: None,
+                title: None,
+                pr_state: None,
+                last_error: None,
             };
             guard.pr_watches.push(item.clone());
             Ok(item)

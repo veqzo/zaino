@@ -36,6 +36,20 @@ async fn rpc(ws: &mut WsClient, method: &str, params: Value) -> anyhow::Result<V
     Ok(reply["result"].clone())
 }
 
+async fn completed_history(ws: &mut WsClient, id: Value) -> anyhow::Result<Value> {
+    tokio::time::timeout(WATCHDOG, async {
+        loop {
+            let history = rpc(ws, METHOD_HEARTBEAT_HISTORY, id.clone()).await?;
+            if history.as_array().is_some_and(|runs| {
+                !runs.is_empty() && runs.iter().all(|r| r["outcome"] != "pending")
+            }) {
+                return Ok(history);
+            }
+        }
+    })
+    .await?
+}
+
 async fn create(
     ws: &mut WsClient,
     session: &Value,
@@ -121,7 +135,7 @@ async fn cron_survives_downtime_without_catch_up_and_stops_at_cap() -> anyhow::R
     clock.send(START + 60)?;
     wait_for_event(&mut ws, |e| e["event"]["text"] == "echo:check CI").await?;
     wait_for_event(&mut ws, |e| e["event"]["state"] == "idle").await?;
-    let history = rpc(&mut ws, METHOD_HEARTBEAT_HISTORY, id.clone()).await?;
+    let history = completed_history(&mut ws, id.clone()).await?;
     assert_eq!(
         history,
         json!([{"scheduled_at":START+60,"outcome":"submitted"}])
@@ -141,11 +155,12 @@ async fn cron_survives_downtime_without_catch_up_and_stops_at_cap() -> anyhow::R
     );
     clock.send(START + 360)?;
     wait_for_event(&mut ws, |e| e["event"]["text"] == "echo:check CI").await?;
+    completed_history(&mut ws, id.clone()).await?;
     clock.send(START + 420)?;
     let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
     assert_eq!(list[0]["runs"], 2);
     assert_eq!(list[0]["pause_reason"], "run cap reached");
-    assert_eq!(list[0]["next_run"], START + 480);
+    assert_eq!(list[0]["next_run"], START + 420);
     assert_eq!(
         rpc(&mut ws, METHOD_HEARTBEAT_HISTORY, id)
             .await?
@@ -233,7 +248,7 @@ async fn one_shot_and_busy_skip() -> anyhow::Result<()> {
     .await?;
     clock.send(START + 60)?;
     assert_eq!(
-        rpc(&mut ws, METHOD_HEARTBEAT_HISTORY, id).await?,
+        completed_history(&mut ws, id).await?,
         json!([{"scheduled_at":START+60,"outcome":"skipped_busy"}])
     );
     let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
@@ -263,8 +278,10 @@ async fn paused_ticks_and_unavailable_sessions() -> anyhow::Result<()> {
         json!({"session_id":session}),
     )
     .await?;
-    create(&mut ws, &json!("missing"), cron, 1).await?;
+    let missing = create(&mut ws, &json!("missing"), cron, 1).await?;
     clock.send(START + 120)?;
+    completed_history(&mut ws, id.clone()).await?;
+    completed_history(&mut ws, missing).await?;
     let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
     assert_eq!(list[0]["pause_reason"], "Session archived");
     assert_eq!(list[1]["pause_reason"], "Session missing");
@@ -277,6 +294,32 @@ async fn paused_ticks_and_unavailable_sessions() -> anyhow::Result<()> {
             .len(),
         1
     );
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn paused_schedules_stay_unchanged_until_resume_skips_elapsed_ticks() -> anyhow::Result<()> {
+    let (clock, h, mut ws, session) = fixture("echo").await?;
+    let once = create(&mut ws, &session, json!({"at":START+1}), 1).await?;
+    let cron = create(&mut ws, &session, json!({"cron":"* * * * *"}), 2).await?;
+    for id in [&once, &cron] {
+        rpc(&mut ws, METHOD_HEARTBEAT_PAUSE, id.clone()).await?;
+    }
+    let path = h.tmp.path().join("data/heartbeats.json");
+    let before = std::fs::read(&path)?;
+    clock.send(START + 130)?;
+    let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
+    assert_eq!(list[1]["next_run"], START + 60);
+    assert_eq!(std::fs::read(path)?, before);
+    let elapsed = rpc(&mut ws, METHOD_HEARTBEAT_RESUME, once.clone()).await?;
+    assert!(elapsed["next_run"].is_null());
+    assert_eq!(elapsed["pause_reason"], "one-shot elapsed");
+    let resumed = rpc(&mut ws, METHOD_HEARTBEAT_RESUME, cron.clone()).await?;
+    assert_eq!(resumed["next_run"], START + 180);
+    for id in [once, cron] {
+        assert_eq!(rpc(&mut ws, METHOD_HEARTBEAT_HISTORY, id).await?, json!([]));
+    }
     h.handle.shutdown().await;
     Ok(())
 }

@@ -3434,6 +3434,29 @@ async fn archive_requires_confirmation_for_git_warnings() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
+async fn archive_accepts_sparse_omissions_but_preserves_edits() -> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    git(
+        &managed.checkout,
+        &["sparse-checkout", "set", "--no-cone", "!/tracked"],
+    )?;
+    let tracked = managed.checkout.join("tracked");
+    assert!(!tracked.try_exists()?);
+    std::fs::write(&tracked, "sparse edit")?;
+    let refused = managed.archive(false).await?;
+    assert!(
+        error_text(&refused).contains("uncommitted changes; confirmation required"),
+        "{refused}"
+    );
+    assert_eq!(std::fs::read_to_string(&tracked)?, "sparse edit");
+
+    std::fs::remove_file(tracked)?;
+    let archived = managed.archive(false).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}
+
+#[tokio::test]
 async fn archive_checks_flagged_files_without_changing_the_index() -> anyhow::Result<()> {
     for flag in ["--skip-worktree", "--assume-unchanged"] {
         let mut managed = Managed::create().await?;

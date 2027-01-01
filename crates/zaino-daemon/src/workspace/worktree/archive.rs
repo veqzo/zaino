@@ -4,8 +4,25 @@ use super::{
     verify_and_resolve_common_dir, with_isolated_checkout,
 };
 use anyhow::{Context, ensure};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+
+fn has_private_changes(entries: &[u8], status: &[u8]) -> bool {
+    let skipped: HashSet<_> = entries
+        .split(|byte| *byte == 0)
+        .filter(|entry| matches!(entry.first(), Some(b'S' | b's')))
+        .filter_map(|entry| entry.splitn(2, |byte| *byte == b'\t').nth(1))
+        .collect();
+    // A sparse checkout omits skipped paths that the private index expects.
+    status.split(|byte| *byte == 0).any(|record| {
+        !record.is_empty()
+            && !record
+                .strip_prefix(b" D ")
+                .is_some_and(|path| skipped.contains(path))
+    })
+}
+
 fn check_checkout(programs: &ProgramTable, repo: &IsolatedCheckout, force: bool) -> Result<()> {
     let entries = repo
         .run(
@@ -30,6 +47,8 @@ fn check_checkout(programs: &ProgramTable, repo: &IsolatedCheckout, force: bool)
                 &[
                     "status",
                     "--porcelain=v1",
+                    "-z",
+                    "--no-renames",
                     "--untracked-files=all",
                     "--ignore-submodules=dirty",
                 ],
@@ -43,7 +62,8 @@ fn check_checkout(programs: &ProgramTable, repo: &IsolatedCheckout, force: bool)
     }
     // Keep staged changes from the real index. Only a clean result can hide
     // edits that require a second comparison against an unflagged HEAD.
-    if flagged && result.stdout.is_empty() && result.stderr.is_empty() {
+    let mut dirty = !result.stdout.is_empty();
+    if flagged && !dirty && result.stderr.is_empty() {
         let private = IsolatedCheckout {
             directory: repo.directory.clone(),
             worktree: repo.worktree.clone(),
@@ -57,12 +77,13 @@ fn check_checkout(programs: &ProgramTable, repo: &IsolatedCheckout, force: bool)
         )?;
         ensure!(read.stderr.is_empty(), "Cannot build private Git index");
         result = status(&private)?;
+        dirty = has_private_changes(&entries.stdout, &result.stdout);
     }
     let mut reasons = Vec::new();
     if submodules {
         reasons.push("contains submodules".to_owned());
     }
-    if !result.stdout.is_empty() {
+    if dirty {
         reasons.push("has uncommitted changes".to_owned());
     }
     for output in [entries, result] {

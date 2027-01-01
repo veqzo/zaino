@@ -28,6 +28,7 @@ impl TriggerCommand {
 
 #[derive(Debug, clap::Args)]
 pub(super) struct WakeArgs {
+    /// Use stdin by default. Command-line prompts can appear in process lists and shell history.
     #[arg(long)]
     prompt: Option<String>,
     /// Five fields in Daemon local time.
@@ -57,7 +58,7 @@ impl WakeArgs {
 
 #[derive(Debug, clap::Subcommand)]
 pub(super) enum HeartbeatCommand {
-    /// Wake a Session. Read the prompt from stdin if --prompt is absent.
+    /// Read the prompt from stdin to wake a Session.
     Create {
         session_id: String,
         #[command(flatten)]
@@ -110,7 +111,7 @@ impl HeartbeatCommand {
 }
 #[derive(Debug, clap::Subcommand)]
 pub(super) enum ScheduleCommand {
-    /// Start a Session in a new worktree. Read the prompt from stdin if --prompt is absent.
+    /// Read the prompt from stdin to start a Session in a new worktree.
     Create {
         workspace_id: String,
         role: String,
@@ -220,5 +221,17 @@ async fn call(
             }
             return Ok(response["result"].take());
         }
+    }
+}
+
+#[test]
+fn create_help_leads_with_stdin() {
+    use clap::Parser;
+    for command in ["heartbeat", "schedule"] {
+        let help = super::Cli::try_parse_from(["zaino-daemon", command, "create", "--help"])
+            .expect_err("help")
+            .to_string();
+        assert!(help.starts_with("Read the prompt from stdin"), "{help}");
+        assert!(help.contains("--prompt"));
     }
 }

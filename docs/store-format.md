@@ -152,7 +152,18 @@ The Daemon stores Heartbeats, Schedules, saved prompts, run history and exhauste
 
 A Schedule stores the source Workspace ID and Role. At each run the Daemon reads the active Lineup. A Usage reset trigger watches the Harness assigned at creation. Up to ten Schedules can be active, including Schedules waiting for automatic resume after a Usage limit. Manual pause releases a slot.
 
-Use `zaino-daemon schedule create <workspace-id> <role> --cron '0 9 * * *' --prompt 'Review recent changes'`. Use `--at <unix-seconds>` or `--on-usage-limit-reset` instead of `--cron` for other triggers. Use `--keep-workspace` to disable automatic archive. The CLI also accepts `schedule list` and `schedule pause|resume|delete|history <id>`. The corresponding WebSocket methods use the `schedule.` prefix.
+Read the prompt from stdin for both commands. For example, in a POSIX shell, redirect a local file.
+
+```sh
+zaino-daemon heartbeat create "$session_id" --cron '0 9 * * *' < prompt.txt
+zaino-daemon schedule create "$workspace_id" "$role" --cron '0 9 * * *' < prompt.txt
+```
+
+The optional `--prompt` argument can expose the text in shell history and process lists. Each prompt can contain up to 32 KiB. The Daemon accepts up to 50 Heartbeats with 1 to 1000 runs each. Each trigger keeps the last 100 history entries.
+
+Use `--at <unix-seconds>` or `--on-usage-limit-reset` instead of `--cron` for other triggers. Use `--keep-workspace` to disable automatic archive. The CLI also accepts `schedule list` and `schedule pause|resume|delete|history <id>`. The corresponding WebSocket methods use the `schedule.` prefix.
+
+A Schedule waits for child turns and result delivery before stopping the Harness processes. Five retained worktrees pause that Schedule. Archive a retained worktree before resuming. If the Daemon cannot load `heartbeats.json`, trigger requests fail until you repair the file and restart the Daemon.
 
 A run uses a new branch from the source HEAD. Automatic archive retains the branch. It keeps the checkout if the branch has commits outside the source HEAD, if the checkout has local files or changes, or if Git cannot verify it. History records the archive decision. A stop during delivery can leave a pending history entry and a registered worktree. Restart skips elapsed clock ticks.
 

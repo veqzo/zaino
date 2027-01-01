@@ -25,6 +25,30 @@ pub(crate) enum PendingResult {
 pub(super) struct Unattended {
     pub(super) run: Run,
     pub(super) denied: bool,
+    pub(super) limited: bool,
+}
+
+impl Unattended {
+    pub(super) fn new(run: Run) -> Self {
+        Self {
+            run,
+            denied: false,
+            limited: false,
+        }
+    }
+}
+
+impl SessionRecord {
+    pub(super) fn limit_origin(&mut self, notifications: &Notifier) -> Option<Run> {
+        self.active_turn.as_ref()?;
+        let context = self.unattended.as_mut()?;
+        if std::mem::replace(&mut context.limited, true) {
+            return None;
+        }
+        let run = context.run.clone();
+        notify(self, notifications, "Unattended turn reached a Usage limit");
+        Some(run)
+    }
 }
 
 impl SessionManager {
@@ -75,7 +99,7 @@ impl SessionManager {
         };
         // Keep the origin until the next admission. ACP can send a permission
         // request just after the prompt response, when active_turn is gone.
-        guard.unattended = run.cloned().map(|run| Unattended { run, denied: false });
+        guard.unattended = run.cloned().map(Unattended::new);
 
         Ok(mode)
     }
@@ -144,7 +168,17 @@ impl SessionManager {
         {
             tracing::error!("Heartbeat engine unavailable for denial");
         }
-        notify(record, &self.notifications, reason);
+        notify(
+            record,
+            &self.notifications,
+            match reason {
+                DenialReason::UnsafeHarness => "Harness cannot guarantee unattended approvals",
+                DenialReason::AskingModeUnavailable => "Harness refused asking mode",
+                DenialReason::InteractivePermissionRequired => {
+                    "Unattended turn denied interactive permission"
+                }
+            },
+        );
     }
 }
 
@@ -170,7 +204,7 @@ pub(super) async fn restore_mode(
     }
 }
 
-fn notify(record: &mut SessionRecord, notifications: &Notifier, reason: DenialReason) {
+fn notify(record: &mut SessionRecord, notifications: &Notifier, message: &str) {
     let notice = SessionAttention {
         session_id: record.dto.id.clone(),
         seq: record.dto.latest_seq + 1,
@@ -180,15 +214,5 @@ fn notify(record: &mut SessionRecord, notifications: &Notifier, reason: DenialRe
         NOTIFY_SESSION_ATTENTION,
         serde_json::json!(notice),
     ));
-    warn_session(
-        record,
-        notifications,
-        match reason {
-            DenialReason::UnsafeHarness => "Harness cannot guarantee unattended approvals",
-            DenialReason::AskingModeUnavailable => "Harness refused asking mode",
-            DenialReason::InteractivePermissionRequired => {
-                "Unattended turn denied interactive permission"
-            }
-        },
-    );
+    warn_session(record, notifications, message);
 }

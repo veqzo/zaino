@@ -125,7 +125,8 @@ impl SessionManager {
             && let Some(harness) = record.harness
             && let Some(signal) = harness.limit_signal(0, update)
         {
-            self.usage.observe_limit(harness, signal).await;
+            let run = record.limit_origin(&self.notifications);
+            self.usage.turn_limit(harness, signal, run).await;
         }
         if update["sessionUpdate"] == "config_option_update" {
             if params["sessionId"].as_str() == record.agent_session_id.as_deref()

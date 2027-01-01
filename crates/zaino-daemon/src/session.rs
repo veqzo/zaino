@@ -702,7 +702,10 @@ fn set_state(
         }
         _ => None,
     };
-    if !record.unattended.as_ref().is_some_and(|run| run.denied)
+    if !record
+        .unattended
+        .as_ref()
+        .is_some_and(|run| run.denied || run.limited)
         && record.dto.state != state
         && let Some(kind) = attention
     {

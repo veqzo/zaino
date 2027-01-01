@@ -328,9 +328,10 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
 
     let args: Vec<_> = std::env::args_os().collect();
-    if let Some(output) = args
-        .windows(2)
-        .find_map(|pair| (pair[0] == "--usage-response").then_some(&pair[1]))
+    if args.iter().any(|arg| arg == "/usage")
+        && let Some(output) = args
+            .windows(2)
+            .find_map(|pair| (pair[0] == "--usage-response").then_some(&pair[1]))
     {
         return fake_usage_command(&args, output);
     }

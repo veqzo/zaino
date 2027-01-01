@@ -148,7 +148,7 @@ The same directory holds the Workspace registry, `workspaces.json`. Its optional
 
 ### Machine-local Heartbeats
 
-The Daemon stores Heartbeat schedules, saved prompts and run history in `heartbeats.json` in its OS data directory. Only the current user can access the file. It never syncs with the Store.
+The Daemon stores Heartbeat schedules, saved prompts, run history and exhausted Usage windows in `heartbeats.json` in its OS data directory. Only the current user can access the file. It never syncs with the Store.
 
 ### Machine-local model catalog
 

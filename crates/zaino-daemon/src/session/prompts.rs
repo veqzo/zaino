@@ -221,10 +221,9 @@ impl PromptCompletion {
                         },
                         _ => None,
                     };
-                    if let Some(limit) = limit
-                        && let Some(harness) = guard.harness
-                    {
-                        usage.observe_limit(harness, limit).await;
+                    if let (Some(limit), Some(harness)) = (limit, guard.harness) {
+                        let run = guard.limit_origin(notifications);
+                        usage.turn_limit(harness, limit, run).await;
                     }
                     set_state(
                         &mut guard,

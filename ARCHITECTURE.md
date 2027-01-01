@@ -262,9 +262,18 @@ An ACP turn error can add a limit hit before the next read. A read that was
 already in flight keeps the newer turn error. A cancelled manual refresh
 reaps the usage process and keeps the previous observation.
 
+An `on_usage_limit_reset` Heartbeat watches its Session's Harness. The Daemon
+records exhausted windows with the Heartbeats. A fresh read must show capacity
+in each exhausted window after any reported reset time. A limit without a
+window ID requires a fresh read with capacity in all reported windows. The
+Daemon saves the resulting wake-up before delivery. A reset also resumes
+Heartbeats paused by that limit, skipping missed clock ticks. Manual pauses
+remain in effect.
+
 Claude Code polls every five minutes with `CLAUDE_CODE_OAUTH_TOKEN` from the
 Daemon environment or its local secret configuration. It polls only while a
-Client is connected or a turn runs. A new Client or turn starts a read at once
+Client is connected, a turn runs or a Heartbeat waits for a reset.
+A new Client or turn starts a read at once
 when the last one is older than the interval. `[usage.claude]` in the
 Daemon's `daemon.toml` can set `base_url` and `poll_interval_seconds`. The
 Daemon adds `/api/oauth/usage` to the base URL. Custom URLs require HTTPS or a

@@ -229,6 +229,28 @@ async fn unknown_usage_appears_in_lineups_table_and_not_on_the_line(app: &mut Te
 }
 
 #[gpui::test]
+async fn usage_reset_clears_expired_limit(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = Arc::new(MockDaemonClient::new());
+    let mut entry = snapshot(UsageStatus::Limited, 100.0);
+    entry.observed_at_epoch_ms = Some(1000);
+    entry
+        .windows
+        .first_mut()
+        .expect("five hour")
+        .resets_at_epoch_seconds = Some(2);
+    client.set_usage(multi_usage(vec![(HarnessKind::Claude, entry)]));
+    let mut view = start(app, &rt, &client).await;
+    open_lineups(&mut view, &rt);
+    wait_for(&mut view, &rt, "weekly usage did not render", |view| {
+        view.drawn_bounds("usage-table-claude-week-1%").is_some()
+    });
+    assert!(view.drawn_bounds("usage-limited-claude").is_none());
+    assert!(view.drawn_bounds("usage-table-claude-5h-0%").is_some());
+    assert!(view.drawn_bounds("usage-line-claude-5h-0%").is_some());
+}
+
+#[gpui::test]
 async fn usage_line_shows_both_values_and_only_harnesses_with_data(app: &mut TestAppContext) {
     let rt = runtime();
     let client = Arc::new(MockDaemonClient::new());

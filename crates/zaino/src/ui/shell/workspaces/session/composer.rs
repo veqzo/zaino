@@ -8,9 +8,9 @@ use zaino_protocol::{
     PromptId, PromptMode, SessionCancelParams, SessionDto, SessionPromptParams, SessionStateKind,
 };
 
+use super::ZainoShell;
 use super::motion_enabled;
 use super::timeline::HarnessCommand;
-use super::{ZainoShell, harness_display_name};
 use crate::assets::IconName;
 use crate::model::progress::SessionProgressView;
 use crate::theme::{colors, unit};
@@ -44,6 +44,8 @@ pub(super) struct Draft {
     path_undo: Vec<Vec<zaino_protocol::PromptPath>>,
     path_redo: Vec<Vec<zaino_protocol::PromptPath>>,
     suggestions: Vec<completion::CompletionItem>,
+    completion_selection: usize,
+    completion_error: Option<String>,
     fragment: std::ops::Range<usize>,
     query: Option<tokio::task::AbortHandle>,
 }
@@ -54,6 +56,12 @@ impl Draft {
             task.abort();
         }
         self.suggestions.clear();
+        self.completion_selection = 0;
+        self.completion_error = None;
+    }
+
+    pub(super) fn has_completion_menu(&self) -> bool {
+        !self.suggestions.is_empty() || self.completion_error.is_some()
     }
 
     #[cfg(test)]
@@ -221,46 +229,7 @@ impl ZainoShell {
         };
         let active = turn_active(session.state);
         let id = session.id.clone();
-        let change_shell = cx.weak_entity();
-        let change_id = id.clone();
-        let submit_shell = cx.weak_entity();
-        let submit_id = id.clone();
-        let dismiss_id = id.clone();
-        let field = session_composer_field(
-            div()
-                .id("session-composer")
-                .capture_key_down(|event, _, cx| {
-                    if event.is_held
-                        && event.keystroke.key == "enter"
-                        && !event.keystroke.modifiers.shift
-                    {
-                        cx.stop_propagation();
-                    }
-                })
-                .on_key_down(
-                    cx.listener(move |shell, event: &gpui::KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "escape" {
-                            shell.dismiss_completion(&dismiss_id, window, cx);
-                            cx.stop_propagation();
-                        }
-                    }),
-                )
-                .debug_selector(|| "session-composer".into())
-                .track_focus(focus)
-                .w_full()
-                .min_w(unit(0.0))
-                .text_size(unit(13.0)),
-            &draft.text,
-            focus,
-            move |text, caret, origin, _, cx| {
-                drop(change_shell.update(cx, |shell, cx| {
-                    shell.edit_prompt_with_origin(&change_id, text, caret, origin, cx);
-                }));
-            },
-            move |_, cx| {
-                drop(submit_shell.update(cx, |shell, cx| shell.send_prompt(&submit_id, cx)));
-            },
-        );
+        let field = Self::composer_field(&id, draft, focus, cx);
         let cancelling = draft.cancelling;
         let enabled = !draft.sending && !draft.text.trim().is_empty();
         let action = if active {
@@ -338,6 +307,67 @@ impl ZainoShell {
                         .child(action),
                 ),
             )
+    }
+
+    fn composer_field(
+        id: &str,
+        draft: &Draft,
+        focus: &gpui::FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let change_shell = cx.weak_entity();
+        let change_id = id.to_owned();
+        let submit_shell = cx.weak_entity();
+        let submit_id = id.to_owned();
+        let dismiss_id = id.to_owned();
+        let completion_id = id.to_owned();
+        let focus_next_id = id.to_owned();
+        session_composer_field(
+            div()
+                .id("session-composer")
+                .on_action(cx.listener(
+                    move |shell, _: &crate::ui::shell::FocusNext, window, cx| {
+                        if !shell.accept_completion(&focus_next_id, window, cx) {
+                            window.focus_next(cx);
+                        }
+                    },
+                ))
+                .capture_key_down(cx.listener(
+                    move |shell, event: &gpui::KeyDownEvent, window, cx| {
+                        let key = &event.keystroke;
+                        if event.is_held && key.key == "enter" && !key.modifiers.shift {
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if shell.handle_completion_key(&completion_id, key, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    },
+                ))
+                .on_key_down(
+                    cx.listener(move |shell, event: &gpui::KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            shell.dismiss_completion(&dismiss_id, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
+                .debug_selector(|| "session-composer".into())
+                .track_focus(focus)
+                .w_full()
+                .min_w(unit(0.0))
+                .text_size(unit(13.0)),
+            &draft.text,
+            focus,
+            move |text, caret, origin, _, cx| {
+                drop(change_shell.update(cx, |shell, cx| {
+                    shell.edit_prompt_with_origin(&change_id, text, caret, origin, cx);
+                }));
+            },
+            move |_, cx| {
+                drop(submit_shell.update(cx, |shell, cx| shell.send_prompt(&submit_id, cx)));
+            },
+        )
     }
 
     fn follow_up_choices(
@@ -505,94 +535,15 @@ impl ZainoShell {
             let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
                 return;
             };
-            let resize = !draft.suggestions.is_empty()
+            let resize = draft.has_completion_menu()
                 || draft.text.split('\n').take(5).count() != text.split('\n').take(5).count();
             draft.edit(text, caret, origin);
             (draft.fragment.clone(), resize)
         };
         self.notify_composer(resize, cx);
-        if let Some(query) = text[fragment.clone()].strip_prefix('/') {
-            let Some(session) = self.workspace_shell.model.session(id) else {
-                return;
-            };
-            let harness_commands = if self.connection.is_connected() {
-                self.workspace_shell
-                    .sessions
-                    .timelines
-                    .get(id)
-                    .map_or([].as_slice(), |timeline| timeline.commands.as_slice())
-            } else {
-                &[]
-            };
-            let harness_label = harness_display_name(&session.harness);
-            let suggestions = completion::matching_commands(query, harness_commands, harness_label)
-                .into_iter()
-                .map(completion::CompletionItem::Command)
-                .collect();
-            if let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) {
-                draft.suggestions = suggestions;
-                self.notify_composer(true, cx);
-            }
-            return;
-        }
-        let Some(query) = text[fragment].strip_prefix('@') else {
-            return;
-        };
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let Some(session) = self.workspace_shell.model.session(id) else {
-            return;
-        };
-        self.workspace_shell.sessions.completion_workspace = Some(session.workspace_id.clone());
-        let params = zaino_protocol::CompletePathsParams {
-            workspace_id: session.workspace_id.clone(),
-            query: Some(query.into()),
-        };
-        let task = self.tokio_rt.spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            client.complete_paths(params).await
-        });
-        let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
-            return;
-        };
-        draft.query = Some(task.abort_handle());
-        let id = id.to_owned();
-        cx.spawn(async move |this, cx| {
-            let task_id = task.id();
-            let Ok(Ok(reply)) = task.await else { return };
-            drop(this.update(cx, |shell, cx| {
-                if let Some(draft) = shell.workspace_shell.sessions.drafts.get_mut(&id)
-                    && draft
-                        .query
-                        .as_ref()
-                        .is_some_and(|handle| handle.id() == task_id)
-                {
-                    draft.suggestions = reply
-                        .paths
-                        .into_iter()
-                        .map(completion::CompletionItem::Path)
-                        .collect();
-                    shell.notify_composer(true, cx);
-                }
-            }));
-        })
-        .detach();
+        self.refresh_completion(id, text, fragment, cx);
     }
 
-    fn dismiss_completion(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id)
-            && !draft.suggestions.is_empty()
-        {
-            draft.stop_completion();
-            if let Some(focus) = &draft.focus {
-                window.focus(focus, cx);
-                // Keeps focus in the composer; the clicked element still gets the click.
-                window.prevent_default();
-            }
-            cx.notify();
-        }
-    }
     fn send_prompt(&mut self, id: &str, cx: &mut Context<Self>) {
         self.send_with_mode(id, PromptMode::Immediate, cx);
     }

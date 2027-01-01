@@ -106,6 +106,7 @@ pub struct MockDaemonClient {
     effective_calls: Mutex<Vec<EffectiveComputeParams>>,
     suggestions: Mutex<DirectoriesSuggestResult>,
     workspace_paths: Mutex<Vec<String>>,
+    fail_complete_paths: Mutex<Option<String>>,
     suggest_calls: AtomicUsize,
     sync_status: Mutex<SyncStatusResult>,
     sync_run: Mutex<MockSyncRun>,
@@ -245,6 +246,7 @@ impl MockDaemonClient {
             }),
             effective_calls: Mutex::new(Vec::new()),
             workspace_paths: Mutex::default(),
+            fail_complete_paths: Mutex::default(),
             suggestions: Mutex::new(DirectoriesSuggestResult {
                 directories: Vec::new(),
             }),
@@ -375,6 +377,12 @@ impl MockDaemonClient {
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn set_workspace_paths(&self, paths: Vec<String>) {
         *self.workspace_paths.lock().expect("mock lock") = paths;
+    }
+
+    /// Makes `complete.paths` fail with `reason`.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_complete_paths_error(&self, reason: Option<String>) {
+        *self.fail_complete_paths.lock().expect("mock lock") = reason;
     }
 
     /// Marks the folder of a Workspace as gone or back.
@@ -2086,6 +2094,16 @@ impl DaemonClient for MockDaemonClient {
         params: zaino_protocol::CompletePathsParams,
     ) -> ClientFuture<'_, zaino_protocol::CompletePathsResult> {
         Box::pin(async move {
+            if let Some(reason) = self
+                .fail_complete_paths
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".into(),
+                })?
+                .clone()
+            {
+                return Err(DaemonClientError::Transport { detail: reason });
+            }
             let paths = self
                 .workspace_paths
                 .lock()

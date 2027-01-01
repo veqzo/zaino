@@ -156,8 +156,7 @@ impl SessionManager {
             Ok(started) => started,
             Err(err) => {
                 // The config directory goes when `launch` drops, after its users.
-                agent.abort().await;
-                return Err(err);
+                return Err(agent.abort_start(err).await);
             }
         };
 

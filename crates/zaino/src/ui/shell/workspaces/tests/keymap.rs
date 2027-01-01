@@ -300,6 +300,23 @@ async fn invalid_keymap_entry_keeps_default(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn shortcut_collision_is_reported(app: &mut TestAppContext) {
+    let mut fixture = Fixture::with_config(app, Some(r#"{"shortcuts":{"search":"secondary-n"}}"#))
+        .await
+        .unwrap();
+
+    fixture.wait_until("shortcut collision report", |fixture| {
+        fixture.shell.read_with(&fixture.view, |shell, cx| {
+            shell.toast_view.read(cx).text().is_some_and(|text| {
+                text.contains("collision")
+                    && text.contains("new_session")
+                    && text.contains("search")
+            })
+        })
+    });
+}
+
+#[gpui::test]
 async fn default_keymap_matches_current_shortcuts(app: &mut TestAppContext) {
     let mut fixture = Fixture::with_config(app, None).await.unwrap();
 

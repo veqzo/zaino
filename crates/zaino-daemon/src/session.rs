@@ -154,6 +154,9 @@ pub(crate) enum SessionError {
     /// Underlying ACP transport error.
     #[error("{0}")]
     Acp(#[from] AcpError),
+    /// The agent closed the startup connection and left diagnostics.
+    #[error("{source}{stderr}")]
+    StartupExit { source: AcpError, stderr: String },
     /// Session configuration could not be prepared or removed.
     #[error("Session config: {0}")]
     Config(#[source] anyhow::Error),
@@ -653,6 +656,18 @@ impl StartedAgent {
                 }
                 Err(err.into())
             }
+        }
+    }
+
+    async fn abort_start(self, error: SessionError) -> SessionError {
+        let acp = Arc::clone(&self.acp);
+        self.abort().await;
+        match error {
+            SessionError::Acp(source @ AcpError::Closed { .. }) => SessionError::StartupExit {
+                source,
+                stderr: acp.finish_stderr().await,
+            },
+            other => other,
         }
     }
 

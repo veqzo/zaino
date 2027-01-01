@@ -419,7 +419,11 @@ fn write_schedule_request_preview(out: &mut dyn Write, req: &ScheduleRequest) ->
         "  Content hash: {}",
         escape_terminal_text(&req.content_hash)
     )?;
-    writeln!(out, "  Prompt: {}", escape_terminal_text(&req.config.prompt))?;
+    writeln!(
+        out,
+        "  Prompt: {}",
+        escape_terminal_text(&req.config.prompt)
+    )?;
     Ok(())
 }
 

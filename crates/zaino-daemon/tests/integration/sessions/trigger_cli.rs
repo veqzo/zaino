@@ -3,35 +3,69 @@ use super::*;
 async fn cli(h: &SessionTestHarness, args: &[&str]) -> anyhow::Result<std::process::Output> {
     let root = h.tmp.path();
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
-    command.kill_on_drop(true).env("ZAINO_HOME", root)
+    command
+        .kill_on_drop(true)
+        .env("ZAINO_HOME", root)
         .env("ZAINO_STORE_DIR", root.join(".zaino"))
         .env("ZAINO_CONFIG_DIR", root.join("config"))
         .env("ZAINO_DATA_DIR", root.join("data"))
         .env("ZAINO_BIND", h.handle.local_addr.to_string())
-        .env("TZ","Asia/Tokyo")
+        .env("TZ", "Asia/Tokyo")
         .args(args);
     let output = tokio::time::timeout(WATCHDOG, command.output()).await??;
-    for bytes in [&output.stdout,&output.stderr] {
-        anyhow::ensure!(!String::from_utf8_lossy(bytes).contains(&h.token),"token disclosed");
+    for bytes in [&output.stdout, &output.stderr] {
+        anyhow::ensure!(
+            !String::from_utf8_lossy(bytes).contains(&h.token),
+            "token disclosed"
+        );
     }
     Ok(output)
 }
 
-async fn success(h:&SessionTestHarness, args:&[&str])->anyhow::Result<Value>{
-    let output=cli(h,args).await?;
-    anyhow::ensure!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
+async fn success(h: &SessionTestHarness, args: &[&str]) -> anyhow::Result<Value> {
+    let output = cli(h, args).await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
 #[tokio::test]
 async fn heartbeat_cli_replaces_config() -> anyhow::Result<()> {
-    let (_clock,h,_ws,session)=heartbeats::fixture("echo").await?;
-    let session=session.as_str().context("session")?;
-    let item=success(&h,&["heartbeat","create",session,"--cron","* * * * *","--prompt","old"]).await?;
-    let id=item["id"].as_str().context("id")?;
-    let updated=success(&h,&["heartbeat","update",id,session,"--cron","0 9 * * *","--prompt","new"]).await?;
-    assert_eq!(updated["id"],id);
-    assert_eq!(updated["config"]["prompt"],"new");
+    let (_clock, h, _ws, session) = heartbeats::fixture("echo").await?;
+    let session = session.as_str().context("session")?;
+    let item = success(
+        &h,
+        &[
+            "heartbeat",
+            "create",
+            session,
+            "--cron",
+            "* * * * *",
+            "--prompt",
+            "old",
+        ],
+    )
+    .await?;
+    let id = item["id"].as_str().context("id")?;
+    let updated = success(
+        &h,
+        &[
+            "heartbeat",
+            "update",
+            id,
+            session,
+            "--cron",
+            "0 9 * * *",
+            "--prompt",
+            "new",
+        ],
+    )
+    .await?;
+    assert_eq!(updated["id"], id);
+    assert_eq!(updated["config"]["prompt"], "new");
     h.handle.shutdown().await;
     Ok(())
 }
@@ -112,13 +146,30 @@ async fn pr_watch_cli_replaces_config() -> anyhow::Result<()> {
     let session = session.as_str().context("session")?;
     let item = success(
         &h,
-        &["pr-watch", "create", session, "owner/repo", "12", "--max-runs", "5"],
+        &[
+            "pr-watch",
+            "create",
+            session,
+            "owner/repo",
+            "12",
+            "--max-runs",
+            "5",
+        ],
     )
     .await?;
     let id = item["id"].as_str().context("id")?;
     let updated = success(
         &h,
-        &["pr-watch", "update", id, session, "owner/other", "34", "--max-runs", "8"],
+        &[
+            "pr-watch",
+            "update",
+            id,
+            session,
+            "owner/other",
+            "34",
+            "--max-runs",
+            "8",
+        ],
     )
     .await?;
     assert_eq!(updated["id"], id);
@@ -248,7 +299,12 @@ async fn cli_manages_schedule_requests_and_requires_yes_without_tty() -> anyhow:
         Some(clock.subscribe()),
     )
     .await?;
-    register_fake_harness(&h.handle, "model_mode", None, vec!["--advertise-modes".into()]);
+    register_fake_harness(
+        &h.handle,
+        "model_mode",
+        None,
+        vec!["--advertise-modes".into()],
+    );
 
     let listed = success(&h, &["schedule", "request", "list"]).await?;
     assert_eq!(listed.as_array().context("requests")?.len(), 2);
@@ -294,7 +350,10 @@ async fn cli_manages_schedule_requests_and_requires_yes_without_tty() -> anyhow:
 
     let denied = success(&h, &["schedule", "request", "deny", "2"]).await?;
     assert_eq!(denied["id"], "2");
-    assert_eq!(success(&h, &["schedule", "request", "list"]).await?, json!([]));
+    assert_eq!(
+        success(&h, &["schedule", "request", "list"]).await?,
+        json!([])
+    );
 
     h.handle.shutdown().await;
     Ok(())

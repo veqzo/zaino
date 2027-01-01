@@ -1,6 +1,6 @@
 //! Drain untrusted Harness diagnostics independently of ACP traffic.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _};
@@ -20,8 +20,7 @@ impl Tail {
     pub(super) fn start(
         pipe: std::process::ChildStderr,
         secrets: Option<SecretMap>,
-        env: &BTreeMap<String, String>,
-        authorization: Option<&str>,
+        launch: SecretMap,
     ) -> Self {
         let known = secrets.unwrap_or_else(|| {
             let mut vars = SecretMap::new();
@@ -32,14 +31,6 @@ impl Tail {
             }
             vars
         });
-        // Keep overrides separate so shadowed config values remain protected.
-        let mut launch = SecretMap::from_map(env.clone());
-        if let Some(token) = authorization
-            .and_then(|auth| auth.strip_prefix("Bearer "))
-            .filter(|token| !token.is_empty())
-        {
-            launch.insert_env("ZAINO_SESSION_MCP_TOKEN".to_owned(), token.to_owned());
-        }
         Self(Mutex::new(tokio::spawn(async move {
             let Ok(pipe) = tokio::process::ChildStderr::from_std(pipe) else {
                 return String::new();
@@ -137,15 +128,17 @@ async fn drain(mut pipe: impl AsyncRead + Unpin, known: &SecretMap, launch: &Sec
 }
 
 fn sanitize(text: &str, known: &SecretMap, launch: &SecretMap) -> String {
-    let text = strip_ansi(text);
+    let stripped = strip_ansi(text);
     // Launch values come from the configuration, so their names do not matter.
-    if known.contains_private_value_line_in(&text)
-        || launch.contains_value_line_in(&text)
-        || is_secret_text(&text)
-    {
+    let sensitive = |line: &str| {
+        known.contains_private_value_line_in(line)
+            || launch.contains_value_line_in(line)
+            || is_secret_text(line)
+    };
+    if sensitive(text) || (text != stripped && sensitive(&stripped)) {
         return "\n[redacted]".to_owned();
     }
-    format!("\n{}", text.escape_debug())
+    format!("\n{}", stripped.escape_debug())
 }
 
 fn strip_ansi(text: &str) -> String {
@@ -176,7 +169,10 @@ fn strip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut 
             chars.next();
             skip_osc(chars);
         }
-        '\u{20}'..='\u{7e}' => {
+        '\u{30}'..='\u{7e}' => {
+            chars.next();
+        }
+        '\u{20}'..='\u{2f}' => {
             chars.next();
             while chars
                 .peek()
@@ -218,6 +214,7 @@ fn skip_osc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[tokio::test]
     async fn bounds_escaped_lines_and_discards_partial_credentials() {
@@ -278,6 +275,19 @@ mod tests {
             drain(input.as_bytes(), &known, &launch).await,
             "\nport 8080 step 1\nxs3cr3tx\n[redacted]"
         );
+    }
+
+    #[test]
+    fn protects_raw_and_stripped_values_at_escape_boundaries() {
+        let known = SecretMap::new();
+        let launch = SecretMap::from_map(BTreeMap::from([
+            ("LONG".into(), "fixture-token".into()),
+            ("SHORT".into(), "sample".into()),
+        ]));
+        for line in ["\x1b7fixture-token", "\x1b[fixture-token", "sample\x1b[0m"] {
+            assert_eq!(sanitize(line, &known, &launch), "\n[redacted]");
+        }
+        assert_eq!(sanitize("\x1b7samples", &known, &launch), "\nsamples");
     }
 
     #[tokio::test]

@@ -326,7 +326,7 @@ async fn refused_reconnect_tells_client_to_pair_again() -> Result<()> {
     let key = noise::generate_keypair()?;
     let (connected, _) = tokio::sync::watch::channel(None);
     let error = tokio::select! {
-        () = transport.session(daemon, server.relay_state.clone(), &connected) => anyhow::bail!("Daemon disconnected"),
+        _ = transport.session(daemon, server.relay_state.clone(), &connected) => anyhow::bail!("Daemon disconnected"),
         result = zaino_relay::open(&url, token, id, &pin, &key.private, None) => result.err().context("unexpected access")?,
     };
     relay.abort();

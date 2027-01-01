@@ -143,6 +143,11 @@ impl Sockets {
         loop {
             let mut map = peers.lock().await;
             if let Some(owner) = map.get_mut(&(id, 0)) {
+                if owner.tx.is_closed() {
+                    self.disconnect(id).await;
+                    map.retain(|(daemon, _), _| *daemon != id);
+                    continue;
+                }
                 if let Some(stop) = owner.finish.take() {
                     drop(stop.send(Ok(())));
                 }
@@ -151,13 +156,13 @@ impl Sockets {
                 previous.closed().await;
                 continue;
             }
-            let closing = self
-                .0
-                .lock()
-                .await
+            let mut sockets = self.0.lock().await;
+            sockets.retain(|(daemon, _), socket| *daemon != id || !socket.is_closed());
+            let closing = sockets
                 .iter()
                 .find(|((daemon, _), _)| *daemon == id)
                 .map(|(_, socket)| socket.clone());
+            drop(sockets);
             let Some(closing) = closing else { return map };
             drop(map);
             closing.closed().await;

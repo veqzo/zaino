@@ -15,7 +15,7 @@ pub const METHOD_HEARTBEAT_DELETE: &str = "heartbeat.delete";
 pub const METHOD_HEARTBEAT_HISTORY: &str = "heartbeat.history";
 
 /// Rule for a wake-up.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimeTrigger {
     /// Five fields, evaluated in Daemon local time.
@@ -27,7 +27,7 @@ pub enum TimeTrigger {
 }
 
 /// Parameters for heartbeat.create.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeartbeatCreate {
     /// Existing Session to wake.
@@ -41,14 +41,14 @@ pub struct HeartbeatCreate {
 }
 
 /// Parameters for pause, resume, delete and history.
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeartbeatId {
     /// Daemon-assigned identifier.
     pub id: String,
 }
 
 /// Create, pause, resume and delete return one item. List returns an array.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Heartbeat<T = HeartbeatCreate> {
     /// Daemon-assigned identifier.
     pub id: String,
@@ -63,7 +63,7 @@ pub struct Heartbeat<T = HeartbeatCreate> {
 }
 
 /// One entry in the history array.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeartbeatRun {
     /// Scheduled time of this attempt.
     pub scheduled_at: i64,
@@ -78,7 +78,7 @@ pub struct HeartbeatRun {
 }
 
 /// Fail-closed unattended permission decisions.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DenialReason {
     /// Native approvals can bypass the Daemon.
@@ -90,7 +90,7 @@ pub enum DenialReason {
 }
 
 /// Delivery status.
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunOutcome {
     /// Reserved before delivery. A crash can leave delivery uncertain.
@@ -123,7 +123,7 @@ pub const METHOD_SCHEDULE_DELETE: &str = "schedule.delete";
 pub const METHOD_SCHEDULE_HISTORY: &str = "schedule.history";
 
 /// Configuration for schedule.create.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleCreate {
     /// Source Git Workspace.
@@ -146,7 +146,7 @@ fn archive_by_default() -> bool {
 pub type Schedule = Heartbeat<ScheduleCreate>;
 
 /// Resources and cleanup decision for one run.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleResult {
     /// Managed checkout.
     pub workspace_id: String,
@@ -175,7 +175,7 @@ pub const METHOD_PR_WATCH_DELETE: &str = "pr_watch.delete";
 pub const METHOD_PR_WATCH_HISTORY: &str = "pr_watch.history";
 
 /// Configuration for `pr_watch.create`.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrWatchCreate {
     /// Existing Session to wake.

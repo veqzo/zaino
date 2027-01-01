@@ -2,6 +2,7 @@
 
 mod connection;
 mod requests;
+mod triggers;
 use super::cancel_frame;
 use connection::run_ws_loop;
 
@@ -888,6 +889,49 @@ impl DaemonClient for WsDaemonClient {
                 .await?;
             Ok(())
         })
+    }
+
+    fn heartbeat_list(&self) -> ClientFuture<'_, Vec<zaino_protocol::Heartbeat>> {
+        self.call_heartbeat_list()
+    }
+    fn heartbeat_create(
+        &self,
+        p: zaino_protocol::HeartbeatCreate,
+    ) -> ClientFuture<'_, zaino_protocol::Heartbeat> {
+        self.call_heartbeat_create(p)
+    }
+    fn schedule_list(&self) -> ClientFuture<'_, Vec<zaino_protocol::Schedule>> {
+        self.call_schedule_list()
+    }
+    fn schedule_create(
+        &self,
+        p: zaino_protocol::ScheduleCreate,
+    ) -> ClientFuture<'_, zaino_protocol::Schedule> {
+        self.call_schedule_create(p)
+    }
+    fn pr_watch_list(&self) -> ClientFuture<'_, Vec<zaino_protocol::PrWatch>> {
+        self.call_pr_watch_list()
+    }
+    fn pr_watch_create(
+        &self,
+        p: zaino_protocol::PrWatchCreate,
+    ) -> ClientFuture<'_, zaino_protocol::PrWatch> {
+        self.call_pr_watch_create(p)
+    }
+    fn trigger_action(
+        &self,
+        k: super::TriggerKind,
+        id: String,
+        a: super::TriggerAction,
+    ) -> ClientFuture<'_, ()> {
+        self.call_trigger_action(k, id, a)
+    }
+    fn trigger_history(
+        &self,
+        k: super::TriggerKind,
+        id: String,
+    ) -> ClientFuture<'_, Vec<zaino_protocol::HeartbeatRun>> {
+        self.call_trigger_history(k, id)
     }
 
     fn subscribe_notifications(&self) -> broadcast::Receiver<DaemonNotification> {

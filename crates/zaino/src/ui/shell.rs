@@ -23,6 +23,7 @@ mod sync_popover;
 mod ticket_pin;
 mod ticket_popover;
 mod toast;
+pub(crate) mod triggers;
 mod usage;
 mod window_actions;
 mod workspaces;
@@ -210,6 +211,7 @@ pub struct ZainoShell {
     renders: usize,
     sidebar_focus: SidebarFocus,
     packages: Entity<SkillPackagesPage>,
+    triggers: Entity<triggers::TriggersPage>,
     retry_focus: FocusHandle,
     retry_focus_pending: bool,
     mode_highlight: SlidingHighlight,
@@ -305,29 +307,13 @@ impl ZainoShell {
     /// The page views that talk to the Daemon follow the shell connection.
     fn set_client(&mut self, client: Option<Arc<dyn DaemonClient>>, cx: &mut Context<Self>) {
         self.packages
-            .update(cx, |page, _| page.client.clone_from(&client));
+            .update(cx, |p, _| p.client.clone_from(&client));
+        self.triggers
+            .update(cx, |p, _| p.client.clone_from(&client));
         self.client = client;
         if self.notices.activation.is_some() {
             self.report_focus();
         }
-    }
-
-    fn handle_packages_event(
-        &mut self,
-        page: &Entity<SkillPackagesPage>,
-        event: &packages::PackagesEvent,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            packages::PackagesEvent::Changed => {
-                page.read(cx).model.apply_sidebar_hint(&mut self.state);
-            }
-            packages::PackagesEvent::Toast { text, is_error } => {
-                self.show_toast(text.clone(), *is_error, cx);
-            }
-            packages::PackagesEvent::OpenSkill(path) => self.state.open_store_file(path),
-        }
-        cx.notify();
     }
 
     /// Wires a connected client into the shell and every child view.
@@ -383,8 +369,10 @@ impl ZainoShell {
         } else if self.state.route == NavRoute::Workspace {
             self.state.navigate(NavRoute::default());
         }
-        if self.state.route == NavRoute::SkillPackages {
-            self.reload_skill_packages(cx);
+        match self.state.route {
+            NavRoute::SkillPackages => self.reload_skill_packages(cx),
+            NavRoute::Triggers => self.reload_triggers(cx),
+            _ => {}
         }
         if self.state.route == NavRoute::Lineups || self.usage.observed.is_some() {
             self.update_lineups(None, cx);
@@ -901,6 +889,7 @@ impl ZainoShell {
         if self.connection.is_connected() {
             match item {
                 SidebarItem::SkillPackages => self.reload_skill_packages(cx),
+                SidebarItem::Triggers => self.reload_triggers(cx),
                 SidebarItem::Lineups => self.update_lineups(None, cx),
                 _ => {}
             }
@@ -1147,6 +1136,7 @@ impl ZainoShell {
             NavRoute::Settings => "settings".to_owned(),
             NavRoute::Lineups => "lineups".to_owned(),
             NavRoute::SkillPackages => "packages".to_owned(),
+            NavRoute::Triggers => "triggers".to_owned(),
             NavRoute::Workspace => match self.workspace_shell.model.active() {
                 Some(Tab::Session(session)) => format!("session-{session}"),
                 Some(Tab::NewSession) => "new-session".to_owned(),
@@ -1186,6 +1176,7 @@ impl ZainoShell {
                 NavRoute::Workspace => self.render_workspace_content(window, cx, now),
                 NavRoute::Lineups => self.render_lineups(window, cx, now),
                 NavRoute::SkillPackages => cached_page(self.packages.clone()),
+                NavRoute::Triggers => cached_page(self.triggers.clone()),
             },
         };
         let island = self.island_view.clone().cached(overlay_style());

@@ -103,6 +103,24 @@ impl ZainoShell {
     pub(super) fn reload_skill_packages(&mut self, cx: &mut Context<Self>) {
         self.packages.update(cx, SkillPackagesPage::reload);
     }
+
+    pub(super) fn handle_packages_event(
+        &mut self,
+        page: &Entity<SkillPackagesPage>,
+        event: &PackagesEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            PackagesEvent::Changed => {
+                page.read(cx).model.apply_sidebar_hint(&mut self.state);
+            }
+            PackagesEvent::Toast { text, is_error } => {
+                self.show_toast(text.clone(), *is_error, cx);
+            }
+            PackagesEvent::OpenSkill(path) => self.state.open_store_file(path),
+        }
+        cx.notify();
+    }
 }
 
 impl SkillPackagesPage {
@@ -472,8 +490,9 @@ mod tests {
         press(app, "tab", Some(SidebarItem::AgentConfig));
         press(app, "tab", Some(SidebarItem::SkillPackages));
         press(app, "tab", Some(SidebarItem::Lineups));
+        press(app, "tab", Some(SidebarItem::Triggers));
         press(app, "tab", Some(SidebarItem::SyncRow));
-        press(app, "shift-tab", Some(SidebarItem::Lineups));
+        press(app, "shift-tab", Some(SidebarItem::Triggers));
         press(app, "tab tab", Some(SidebarItem::Settings));
         press(app, "tab", None);
         app.simulate_keystrokes(window.into(), "enter");

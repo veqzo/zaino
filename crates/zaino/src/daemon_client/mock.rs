@@ -173,6 +173,25 @@ pub struct MockDaemonClient {
     settings_update_calls: AtomicUsize,
     restart_calls: AtomicUsize,
     shutdown_calls: AtomicUsize,
+    triggers: Mutex<MockTriggers>,
+}
+
+#[derive(Debug, Default)]
+struct MockTriggers {
+    next_id: u64,
+    heartbeats: Vec<zaino_protocol::Heartbeat>,
+    schedules: Vec<zaino_protocol::Schedule>,
+    pr_watches: Vec<zaino_protocol::PrWatch>,
+    histories: HashMap<(super::TriggerKind, String), Vec<zaino_protocol::HeartbeatRun>>,
+    create_error: Option<String>,
+    list_error: Option<String>,
+}
+
+impl MockTriggers {
+    fn alloc_id(&mut self) -> String {
+        self.next_id += 1;
+        self.next_id.to_string()
+    }
 }
 
 impl Default for MockDaemonClient {
@@ -187,6 +206,53 @@ impl MockDaemonClient {
         self.focus_reports
             .lock()
             .map_or_else(|_| Vec::new(), |reports| reports.clone())
+    }
+
+    /// Replaces the Heartbeats returned by `heartbeat.list`.
+    pub fn set_heartbeats(&self, items: Vec<zaino_protocol::Heartbeat>) {
+        if let Ok(mut guard) = self.triggers.lock() {
+            guard.heartbeats = items;
+        }
+    }
+
+    /// Replaces the Schedules returned by `schedule.list`.
+    pub fn set_schedules(&self, items: Vec<zaino_protocol::Schedule>) {
+        if let Ok(mut guard) = self.triggers.lock() {
+            guard.schedules = items;
+        }
+    }
+
+    /// Replaces the PR Watches returned by `pr_watch.list`.
+    pub fn set_pr_watches(&self, items: Vec<zaino_protocol::PrWatch>) {
+        if let Ok(mut guard) = self.triggers.lock() {
+            guard.pr_watches = items;
+        }
+    }
+
+    /// Sets the run history returned for a trigger.
+    pub fn set_trigger_history(
+        &self,
+        kind: super::TriggerKind,
+        id: &str,
+        history: Vec<zaino_protocol::HeartbeatRun>,
+    ) {
+        if let Ok(mut guard) = self.triggers.lock() {
+            guard.histories.insert((kind, id.to_owned()), history);
+        }
+    }
+
+    /// Makes subsequent trigger creation RPCs fail with the given message.
+    pub fn set_trigger_create_error(&self, error: Option<String>) {
+        if let Ok(mut guard) = self.triggers.lock() {
+            guard.create_error = error;
+        }
+    }
+
+    /// Makes subsequent trigger list RPCs fail with the given message.
+    pub fn set_trigger_list_error(&self, error: Option<String>) {
+        if let Ok(mut guard) = self.triggers.lock() {
+            guard.list_error = error;
+        }
     }
 
     /// Creates a healthy mock client with empty Store entries and unconfigured sync.
@@ -358,6 +424,7 @@ impl MockDaemonClient {
             }),
             usage: Mutex::new(UsageGetResult::default()),
             usage_after_refresh: Mutex::new(UsageGetResult::default()),
+            triggers: Mutex::default(),
             shutdown_calls: AtomicUsize::new(0),
         }
     }
@@ -1625,6 +1692,235 @@ impl DaemonClient for MockDaemonClient {
 
     fn subscribe_notifications(&self) -> broadcast::Receiver<DaemonNotification> {
         self.notifications.subscribe()
+    }
+
+    fn heartbeat_list(&self) -> ClientFuture<'_, Vec<zaino_protocol::Heartbeat>> {
+        Box::pin(async move {
+            let guard = self
+                .triggers
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            if let Some(message) = &guard.list_error {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: message.clone(),
+                    data: None,
+                });
+            }
+            Ok(guard.heartbeats.clone())
+        })
+    }
+
+    fn heartbeat_create(
+        &self,
+        params: zaino_protocol::HeartbeatCreate,
+    ) -> ClientFuture<'_, zaino_protocol::Heartbeat> {
+        Box::pin(async move {
+            let mut guard = self
+                .triggers
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            if let Some(message) = &guard.create_error {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: message.clone(),
+                    data: None,
+                });
+            }
+            let item = zaino_protocol::Heartbeat {
+                id: guard.alloc_id(),
+                config: params,
+                next_run: Some(1_800_000_000),
+                runs: 0,
+                pause_reason: None,
+            };
+            guard.heartbeats.push(item.clone());
+            Ok(item)
+        })
+    }
+
+    fn schedule_list(&self) -> ClientFuture<'_, Vec<zaino_protocol::Schedule>> {
+        Box::pin(async move {
+            let guard = self
+                .triggers
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            if let Some(message) = &guard.list_error {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: message.clone(),
+                    data: None,
+                });
+            }
+            Ok(guard.schedules.clone())
+        })
+    }
+
+    fn schedule_create(
+        &self,
+        params: zaino_protocol::ScheduleCreate,
+    ) -> ClientFuture<'_, zaino_protocol::Schedule> {
+        Box::pin(async move {
+            let mut guard = self
+                .triggers
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            if let Some(message) = &guard.create_error {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: message.clone(),
+                    data: None,
+                });
+            }
+            let item = zaino_protocol::Schedule {
+                id: guard.alloc_id(),
+                config: params,
+                next_run: Some(1_800_000_000),
+                runs: 0,
+                pause_reason: None,
+            };
+            guard.schedules.push(item.clone());
+            Ok(item)
+        })
+    }
+
+    fn pr_watch_list(&self) -> ClientFuture<'_, Vec<zaino_protocol::PrWatch>> {
+        Box::pin(async move {
+            let guard = self
+                .triggers
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            if let Some(message) = &guard.list_error {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: message.clone(),
+                    data: None,
+                });
+            }
+            Ok(guard.pr_watches.clone())
+        })
+    }
+
+    fn pr_watch_create(
+        &self,
+        params: zaino_protocol::PrWatchCreate,
+    ) -> ClientFuture<'_, zaino_protocol::PrWatch> {
+        Box::pin(async move {
+            let mut guard = self
+                .triggers
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            if let Some(message) = &guard.create_error {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: message.clone(),
+                    data: None,
+                });
+            }
+            let item = zaino_protocol::PrWatch {
+                id: guard.alloc_id(),
+                config: params,
+                next_run: Some(1_800_000_000),
+                runs: 0,
+                pause_reason: None,
+            };
+            guard.pr_watches.push(item.clone());
+            Ok(item)
+        })
+    }
+
+    fn trigger_action(
+        &self,
+        kind: super::TriggerKind,
+        id: String,
+        action: super::TriggerAction,
+    ) -> ClientFuture<'_, ()> {
+        use super::{TriggerAction, TriggerKind};
+        Box::pin(async move {
+            let mut guard = self
+                .triggers
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            match (kind, action) {
+                (TriggerKind::Heartbeat, TriggerAction::Delete) => {
+                    guard.heartbeats.retain(|e| e.id != id);
+                    guard.histories.remove(&(kind, id));
+                }
+                (TriggerKind::Schedule, TriggerAction::Delete) => {
+                    guard.schedules.retain(|e| e.id != id);
+                    guard.histories.remove(&(kind, id));
+                }
+                (TriggerKind::PrWatch, TriggerAction::Delete) => {
+                    guard.pr_watches.retain(|e| e.id != id);
+                    guard.histories.remove(&(kind, id));
+                }
+                (TriggerKind::Heartbeat, TriggerAction::Pause) => {
+                    if let Some(e) = guard.heartbeats.iter_mut().find(|e| e.id == id) {
+                        e.pause_reason = Some("manual".to_owned());
+                    }
+                }
+                (TriggerKind::Heartbeat, TriggerAction::Resume) => {
+                    if let Some(e) = guard.heartbeats.iter_mut().find(|e| e.id == id) {
+                        e.pause_reason = None;
+                    }
+                }
+                (TriggerKind::Schedule, TriggerAction::Pause) => {
+                    if let Some(e) = guard.schedules.iter_mut().find(|e| e.id == id) {
+                        e.pause_reason = Some("manual".to_owned());
+                    }
+                }
+                (TriggerKind::Schedule, TriggerAction::Resume) => {
+                    if let Some(e) = guard.schedules.iter_mut().find(|e| e.id == id) {
+                        e.pause_reason = None;
+                    }
+                }
+                (TriggerKind::PrWatch, TriggerAction::Pause) => {
+                    if let Some(e) = guard.pr_watches.iter_mut().find(|e| e.id == id) {
+                        e.pause_reason = Some("manual".to_owned());
+                    }
+                }
+                (TriggerKind::PrWatch, TriggerAction::Resume) => {
+                    if let Some(e) = guard.pr_watches.iter_mut().find(|e| e.id == id) {
+                        e.pause_reason = None;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn trigger_history(
+        &self,
+        kind: super::TriggerKind,
+        id: String,
+    ) -> ClientFuture<'_, Vec<zaino_protocol::HeartbeatRun>> {
+        Box::pin(async move {
+            let guard = self
+                .triggers
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            Ok(guard
+                .histories
+                .get(&(kind, id))
+                .cloned()
+                .unwrap_or_default())
+        })
     }
 
     fn workspace_add(&self, params: WorkspaceAddParams) -> ClientFuture<'_, WorkspaceAddResult> {

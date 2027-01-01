@@ -12,16 +12,7 @@ use super::{Registry, Reply, SessionManager, Target};
 pub(super) const MAX_SCHEDULE_REQUESTS: usize = 10;
 
 pub(super) fn request_hash(config: &ScheduleCreate, repo: &str) -> Result<String, Error> {
-    let payload = json!({
-        "workspace_id": config.workspace_id,
-        "repo": repo,
-        "role": config.role,
-        "prompt": config.prompt,
-        "trigger": config.trigger,
-        "timezone": config.timezone,
-        "auto_archive": config.auto_archive,
-        "mode": config.mode,
-    });
+    let payload = json!({ "config": config, "repo": repo });
     zaino_config::canonical_json_hash(&payload)
         .map_err(|_| Error::internal_error("cannot hash Schedule request"))
 }
@@ -291,6 +282,7 @@ mod tests {
                     prompt: "audit".into(),
                     trigger: zaino_protocol::TimeTrigger::Cron("* * * * *".into()),
                     auto_archive: true,
+                    max_runs: None,
                 },
                 "/repo".into(),
                 "s1".into(),
@@ -306,6 +298,21 @@ mod tests {
             rewritten["schedule_requests"][0]["state"],
             SCHEDULE_REQUEST_WAITING
         );
+        Ok(())
+    }
+
+    #[test]
+    fn request_hash_covers_every_config_field() -> anyhow::Result<()> {
+        let config: ScheduleCreate = serde_json::from_value(json!({
+            "workspace_id": "ws1", "role": "lead", "prompt": "audit",
+            "trigger": {"cron": "* * * * *"}
+        }))?;
+        let capped = ScheduleCreate {
+            max_runs: Some(1),
+            ..config.clone()
+        };
+        let hash = |config| request_hash(config, "/repo").map_err(|e| anyhow::anyhow!(e.message));
+        assert_ne!(hash(&config)?, hash(&capped)?);
         Ok(())
     }
 }

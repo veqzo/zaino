@@ -364,6 +364,16 @@ async fn usage_limit_pauses_cron_and_notifies_until_reset_or_resume() -> anyhow:
     );
     let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
     assert_eq!(list[0]["pause_reason"], "Usage limit");
+    assert_eq!(
+        list[0]["usage_wait"],
+        json!({"harness":"agy","state":"reset","resets_at_epoch_seconds":null})
+    );
+    reading(&h, &mut ws, Some(0.0), START + 120).await?;
+    let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
+    assert_eq!(
+        list[0]["usage_wait"],
+        json!({"harness":"agy","state":"reset","resets_at_epoch_seconds":START+120})
+    );
     clock.send(START + 125)?;
     reading(&h, &mut ws, Some(1.0), START + 300).await?;
     let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
@@ -374,6 +384,144 @@ async fn usage_limit_pauses_cron_and_notifies_until_reset_or_resume() -> anyhow:
     collect_until_state(&mut ws, "error").await?;
     let resumed = rpc(&mut ws, METHOD_HEARTBEAT_RESUME, id).await?;
     assert!(resumed["pause_reason"].is_null());
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reset_wait_tracks_only_the_session_harness() -> anyhow::Result<()> {
+    let (clock, h, mut ws, session) = usage_fixture(false).await?;
+    register_fake_harness(&h.handle, "echo", None, vec![]);
+    let source = rpc(&mut ws, METHOD_SESSION_GET, json!({"session_id":session})).await?;
+    let other = rpc(
+        &mut ws,
+        METHOD_SESSION_CREATE,
+        json!({
+            "workspace_id":source["session"]["workspace_id"], "harness":"fake"
+        }),
+    )
+    .await?;
+    let id = create(&mut ws, &session, json!({"cron":"* * * * *"}), 3).await?;
+    create(
+        &mut ws,
+        &other["session"]["id"],
+        json!("on_usage_limit_reset"),
+        3,
+    )
+    .await?;
+    reading(&h, &mut ws, Some(0.0), START + 60).await?;
+    let mut observer = h.connect().await?;
+    initialize_v3(&mut observer, 2).await?;
+    let config = json!({"session_id":session,"trigger":"on_usage_limit_reset","prompt":"check CI","max_runs":3});
+    rpc(
+        &mut ws,
+        "heartbeat.update",
+        json!({"id":id["id"],"config":config}),
+    )
+    .await?;
+    let notice = tokio::time::timeout(WATCHDOG, trigger_notice(&mut observer)).await??;
+    assert_eq!(notice["method"], "trigger.updated");
+    let list = rpc(&mut observer, METHOD_HEARTBEAT_LIST, json!({})).await?;
+    assert_eq!(
+        list[0]["usage_wait"],
+        json!({"state":"reset","harness":"agy","resets_at_epoch_seconds":START+60})
+    );
+    let waiting = json!({"state":"limit","harness":"fake"});
+    assert_eq!(list[1]["usage_wait"], waiting);
+    clock.send(START + 61)?;
+    reading(&h, &mut ws, Some(1.0), START + 120).await?;
+    let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
+    assert_eq!(list[1]["usage_wait"], waiting);
+    assert_eq!(list[1]["runs"], 0);
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_reset_wait_survives_restart_and_rewrite() -> anyhow::Result<()> {
+    let (clock, h, ws, session) = usage_fixture(false).await?;
+    drop(ws);
+    h.handle.shutdown().await;
+    let path = h.tmp.path().join("data/heartbeats.json");
+    let legacy = json!({
+        "last_id":1, "future":42,
+        "exhausted":{"agy":{"windows":{"pro":START+120},"anonymous":null,"source":"future"}},
+        "entries":[{"paused_for":"agy","history":[],"future":true,"item":{
+            "id":"1","next_run":START+60,"runs":1,"pause_reason":"Usage limit","future":[1],
+            "config":{"session_id":session,"trigger":{"cron":"* * * * *"},"prompt":"check CI","max_runs":4}
+        }}]
+    });
+    std::fs::write(&path, serde_json::to_vec(&legacy)?)?;
+    let (h, mut ws) = usage_server(h.tmp, false, &clock).await?;
+    let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
+    assert_eq!(
+        list[0]["usage_wait"],
+        json!({"state":"reset","harness":"agy","resets_at_epoch_seconds":START+120})
+    );
+    rpc(&mut ws, METHOD_HEARTBEAT_RESUME, json!({"id":"1"})).await?;
+    h.handle.shutdown().await;
+    let saved: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    for pointer in [
+        "/future",
+        "/entries/0/future",
+        "/entries/0/item/future",
+        "/exhausted/agy/source",
+    ] {
+        assert_eq!(saved.pointer(pointer), legacy.pointer(pointer), "{pointer}");
+    }
+    Ok(())
+}
+
+async fn disconnect(h: &SessionTestHarness, ws: WsClient) -> anyhow::Result<()> {
+    drop(ws);
+    tokio::time::timeout(WATCHDOG, async {
+        while !h.handle.connection_ids().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn usage_pause_and_reset_need_no_connected_client() -> anyhow::Result<()> {
+    use zaino_harness::Harness;
+    let (clock, h, mut ws, session) = usage_fixture(true).await?;
+    create(&mut ws, &session, json!({"cron":"* * * * *"}), 4).await?;
+    disconnect(&h, ws).await?;
+    clock.send(START + 60)?;
+    tokio::time::timeout(WATCHDOG, async {
+        while !h.handle.test_usage_limited(Harness::Agy).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    h.handle.shutdown().await;
+    let (h, mut ws) = usage_server(h.tmp, false, &clock).await?;
+    let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
+    assert_eq!(list[0]["pause_reason"], "Usage limit");
+    assert_eq!(
+        list[0]["usage_wait"],
+        json!({"state":"reset","harness":"agy","resets_at_epoch_seconds":null})
+    );
+    disconnect(&h, ws).await?;
+    clock.send(START + 125)?;
+    h.handle.test_usage_read(
+        Harness::Agy,
+        vec![zaino_protocol::UsageWindowDto {
+            id: "pro".into(),
+            label: "Pro".into(),
+            duration_seconds: None,
+            used_percent: Some(0.0),
+            resets_at_epoch_seconds: None,
+        }],
+    )?;
+    h.handle.shutdown().await;
+    let (h, mut ws) = usage_server(h.tmp, false, &clock).await?;
+    let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
+    assert!(list[0]["pause_reason"].is_null());
+    assert!(list[0]["usage_wait"].is_null());
+    assert_eq!(list[0]["next_run"], START + 180);
     h.handle.shutdown().await;
     Ok(())
 }

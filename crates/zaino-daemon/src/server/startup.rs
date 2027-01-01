@@ -164,7 +164,7 @@ pub(super) async fn start_with_github(
         mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
         workspaces,
         sessions: Arc::clone(&sessions),
-        usage,
+        usage: Arc::clone(&usage),
     };
 
     let watchers = start_watchers(&state, heads, head_intervals).await;
@@ -242,7 +242,7 @@ pub(super) async fn start_with_github(
         token_path,
         shutdown: config.shutdown,
         #[cfg(feature = "test-support")]
-        harnesses,
+        test: super::TestSupport { harnesses, usage },
         #[cfg(test)]
         agent_task,
         #[cfg(test)]

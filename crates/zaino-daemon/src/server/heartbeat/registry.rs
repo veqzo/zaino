@@ -309,6 +309,7 @@ impl Registry {
             next_run,
             runs: 0,
             pause_reason: None,
+            usage_wait: None,
             created_by,
             title: initial_title,
             pr_state,
@@ -459,7 +460,10 @@ impl Registry {
                 self.entries
                     .iter()
                     .filter(|e| e.item.config.schedule() == schedule && e.watch.is_some() == watch)
-                    .map(|e| &e.item)
+                    .map(|entry| Heartbeat {
+                        usage_wait: self.usage_wait(entry),
+                        ..entry.item.clone()
+                    })
                     .collect::<Vec<_>>(),
             );
         }

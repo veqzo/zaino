@@ -323,7 +323,8 @@ missing token clears it. agy has no account read.
 
 agy uses its existing native login when a Client requests
 `usage.refresh`. The Daemon sends that request through the external-program
-table and does not schedule agy reads.
+table. The Daemon never runs the agy usage command on its own, so it
+detects an agy reset only after a refresh.
 
 ## Shared Harness logins
 

@@ -466,3 +466,24 @@ async fn paused_schedules_stay_unchanged_until_resume_skips_elapsed_ticks() -> a
 }
 
 mod schedules;
+
+#[tokio::test]
+async fn damaged_registry_disables_only_triggers() -> anyhow::Result<()> {
+    let (clock, h, _, _) = fixture("echo").await?;
+    h.handle.shutdown().await;
+    let path = h.tmp.path().join("data/heartbeats.json");
+    std::fs::write(&path, b"{bad")?;
+    let h = server(h.tmp, false, &clock).await?;
+    let (h, mut ws, _) = create_fake(h, "echo", Vec::new()).await?;
+    for method in [METHOD_HEARTBEAT_LIST, "schedule.list"] {
+        let reply = send_rpc(&mut ws, 42, method, Some(json!({}))).await?;
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("heartbeats.json"))
+        );
+    }
+    h.handle.shutdown().await;
+    assert_eq!(std::fs::read(path)?, b"{bad");
+    Ok(())
+}

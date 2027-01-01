@@ -1482,7 +1482,9 @@ mod tests {
         request.cap_reached = Some(10);
         mock.set_schedule_requests(vec![request]);
         let (window, rt) = open_triggers_shell(app, mock).await;
-        wait_for(app, window, &rt, |m| m.snapshot.schedule_requests.len() == 1);
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.schedule_requests.len() == 1
+        });
         let mut view = VisualTestContext::from_window(window.into(), app);
         assert!(view.debug_bounds("schedule-request-cap").is_some());
     }

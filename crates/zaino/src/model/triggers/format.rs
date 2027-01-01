@@ -191,17 +191,23 @@ pub(crate) fn usage_wait_harness_name(wait: Option<&UsageWait>) -> Option<String
     Some(display.to_owned())
 }
 
-/// Formats a Schedule request header time with full zone (§18.5).
+/// Formats a Schedule request header time with the zone it is shown in (§18.5).
+///
+/// A cron rule without a zone runs in the local time of the Daemon.
 pub(crate) fn format_request_time(
     trigger: &TimeTrigger,
     trigger_tz: Option<&str>,
     client_tz: &str,
 ) -> String {
-    let eff_zone = effective_zone(trigger_tz, client_tz);
-    let (base, _) = format_trigger_time(trigger, Some(client_tz), client_tz, None);
-    let with_at = insert_at_before_time(&base);
-    let capitalized = capitalize_first(&with_at);
-    format!("{capitalized} ({eff_zone})")
+    let own_zone = trigger_tz.filter(|zone| !zone.trim().is_empty());
+    let shown_zone = own_zone.unwrap_or(client_tz);
+    let (base, _) = format_trigger_time(trigger, Some(shown_zone), shown_zone, None);
+    let label = match (own_zone, trigger) {
+        (None, TimeTrigger::Cron(_)) => "Daemon local time",
+        _ => shown_zone,
+    };
+    let capitalized = capitalize_first(&insert_at_before_time(&base));
+    format!("{capitalized} ({label})")
 }
 
 fn insert_at_before_time(label: &str) -> String {
@@ -684,7 +690,8 @@ pub(crate) fn format_run(
         && !schedule.archive.trim().is_empty()
         && schedule.archive != "archived"
     {
-        reason = Some(format!("Workspace kept: {}", schedule.archive));
+        let kept = format!("Workspace kept: {}", schedule.archive);
+        reason = Some(reason.map_or_else(|| kept.clone(), |why| format!("{why} {kept}")));
     }
     let resolved_session = run
         .schedule
@@ -719,28 +726,10 @@ pub(crate) const fn denial_reason_text(reason: DenialReason) -> &'static str {
     }
 }
 
-/// Escapes hidden control, bidi, and zero-width format characters for safe display (§18.5 / §4.13).
-pub(crate) fn escape_hidden_chars(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        if ch == '\n' || ch == '\t' {
-            out.push(ch);
-        } else if ch.is_control()
-            || matches!(
-                ch,
-                '\u{200B}'..='\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2060}'..='\u{2069}'
-                    | '\u{FEFF}'
-            )
-        {
-            use std::fmt::Write as _;
-            write!(out, "\\u{{{:X}}}", ch as u32).unwrap_or_default();
-        } else {
-            out.push(ch);
-        }
-    }
-    out
+/// Makes a prompt safe to approve: hidden characters show as escapes and padding cannot move
+/// text out of view (§18.5 / §4.13).
+pub(crate) fn visible_prompt(prompt: &str) -> String {
+    zaino_protocol::permission_text(prompt)
 }
 
 #[cfg(test)]
@@ -1047,8 +1036,8 @@ mod tests {
         assert_eq!(view.reason.as_deref(), Some("The Session was busy."));
         assert_eq!(view.session_id.as_deref(), Some("sess-1"));
 
-        assert_eq!(escape_hidden_chars("hi\u{202E}there"), "hi\\u{202E}there");
-        assert_eq!(escape_hidden_chars("line1\nline2"), "line1\nline2");
+        assert_eq!(visible_prompt("hi\u{202E}there"), "hi\\u{202e}there");
+        assert_eq!(visible_prompt("line1\nline2"), "line1\nline2");
     }
 
     #[test]
@@ -1122,5 +1111,59 @@ mod tests {
                 "{reason}"
             );
         }
+    }
+
+    #[test]
+    fn a_request_time_names_the_zone_it_is_shown_in() {
+        // 2027-01-15 08:00 UTC.
+        let once = TimeTrigger::At(1_800_000_000);
+        assert_eq!(
+            format_request_time(&once, Some("Asia/Tokyo"), "UTC"),
+            "Once, Jan 15, 17:00 (Asia/Tokyo)"
+        );
+        assert_eq!(
+            format_request_time(&once, None, "Europe/Berlin"),
+            "Once, Jan 15, 09:00 (Europe/Berlin)"
+        );
+        assert_eq!(
+            format_request_time(
+                &TimeTrigger::Cron("0 2 * * *".into()),
+                None,
+                "Europe/Berlin"
+            ),
+            "Daily at 02:00 (Daemon local time)"
+        );
+    }
+
+    #[test]
+    fn a_request_prompt_cannot_push_text_out_of_view() {
+        let padded = format!("ls{}rm{}-rf", "\n".repeat(200), " ".repeat(200));
+        assert_eq!(visible_prompt(&padded), "ls\n\\n{199}\nrm\\x20{200}-rf");
+    }
+
+    #[test]
+    fn a_kept_workspace_does_not_replace_the_failure_reason() {
+        let mut run = HeartbeatRun {
+            scheduled_at: 1_800_000_000,
+            outcome: RunOutcome::Failed,
+            schedule: Some(zaino_protocol::ScheduleResult {
+                workspace_id: "ws-1".into(),
+                session_id: None,
+                archive: "uncommitted changes".into(),
+            }),
+            reason: None,
+            cancelled_reason: None,
+            failure_reason: Some("The setup script needs approval.".into()),
+        };
+        assert_eq!(
+            format_run(&run, "UTC", None).reason.as_deref(),
+            Some("The setup script needs approval. Workspace kept: uncommitted changes")
+        );
+        run.failure_reason = None;
+        run.outcome = RunOutcome::Submitted;
+        assert_eq!(
+            format_run(&run, "UTC", None).reason.as_deref(),
+            Some("Workspace kept: uncommitted changes")
+        );
     }
 }

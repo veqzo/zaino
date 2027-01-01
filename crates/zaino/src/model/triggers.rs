@@ -13,9 +13,8 @@ use crate::daemon_client::{DaemonClient, DaemonClientError, TriggerKind};
 
 pub(crate) use self::format::{
     COMMON_TIMEZONES, RunTone, TriggerDot, TriggerSortBucket, TriggerStateView,
-    detect_client_timezone, escape_hidden_chars, format_request_time, format_run,
-    format_trigger_time, heartbeat_state, pr_watch_state, pr_watch_time_text, schedule_state,
-    trigger_time_tooltip,
+    detect_client_timezone, format_request_time, format_run, format_trigger_time, heartbeat_state,
+    pr_watch_state, pr_watch_time_text, schedule_state, trigger_time_tooltip, visible_prompt,
 };
 
 /// Snapshot of all three trigger lists and pending Schedule requests from the Daemon.

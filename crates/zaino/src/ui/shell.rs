@@ -1167,8 +1167,8 @@ impl ZainoShell {
     ) -> gpui::Div {
         let connection = (*self.connection).clone();
         // Loaded trigger rows outlive the connection (`DESIGN.md` §18.2).
-        let keeps_triggers = self.state.route == NavRoute::Triggers
-            && !self.triggers.read(cx).model.is_empty();
+        let keeps_triggers =
+            self.state.route == NavRoute::Triggers && !self.triggers.read(cx).model.is_empty();
         let content = match connection {
             _ if keeps_triggers => cached_page(self.triggers.clone()),
             ConnectionState::Connecting | ConnectionState::Retrying => div()

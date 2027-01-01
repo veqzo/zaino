@@ -9,7 +9,7 @@ use gpui::{
 };
 use zaino_protocol::ScheduleRequest;
 
-use crate::model::triggers::{TriggersViewModel, escape_hidden_chars, format_request_time};
+use crate::model::triggers::{TriggersViewModel, format_request_time, visible_prompt};
 use crate::theme::{colors, layout, tabular_figures, unit};
 use crate::ui::components::{Button, button};
 
@@ -136,7 +136,7 @@ fn render_request_card(
     };
     let meta = format!("{ws_name} · {} · {archive_text}", req.config.role);
     let (asker_name, asker_exists) = model.session_title(&req.requested_by);
-    let prompt_safe = escape_hidden_chars(&req.config.prompt);
+    let prompt_safe = visible_prompt(&req.config.prompt);
     let busy = model.busy_request.as_deref() == Some(req.id.as_str());
     let approve_enabled = connected && !busy && guard_ready && req.cap_reached.is_none();
     let deny_enabled = connected && !busy;

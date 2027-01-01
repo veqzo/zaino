@@ -110,6 +110,12 @@ impl Binding {
         if !is_known_key(&key.key) {
             return Err(format!("unknown key `{}`", key.key));
         }
+        let printable = key.key.chars().count() == 1 || key.key == "space";
+        let has_shortcut_modifier =
+            key.modifiers.control || key.modifiers.alt || key.modifiers.platform;
+        if printable && !has_shortcut_modifier {
+            return Err("a printable key needs Ctrl, Alt or Cmd".to_owned());
+        }
         Ok(Self {
             source: key.unparse(os),
             key,
@@ -206,6 +212,32 @@ fn key_label(key: &str, macos: bool) -> String {
     }
 }
 
+fn collision_issues(bindings: &BTreeMap<Action, Vec<Binding>>) -> Vec<String> {
+    let mut issues = Vec::new();
+    let mut seen: Vec<(&Binding, Action)> = Vec::new();
+    for action in Action::ALL {
+        let Some(action_bindings) = bindings.get(&action) else {
+            continue;
+        };
+        for binding in action_bindings {
+            if let Some((_, other)) = seen
+                .iter()
+                .find(|(seen, other)| *other != action && seen.key == binding.key)
+            {
+                issues.push(format!(
+                    "shortcut collision: `{}` is used by both `{}` and `{}`",
+                    binding.source,
+                    other.id(),
+                    action.id()
+                ));
+            } else {
+                seen.push((binding, action));
+            }
+        }
+    }
+    issues
+}
+
 /// Resolved Client keybindings and the override entries that were rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Keymap {
@@ -255,6 +287,7 @@ impl Keymap {
                 }
             }
         }
+        issues.extend(collision_issues(&bindings));
         Self {
             bindings,
             issues,
@@ -289,5 +322,50 @@ impl Keymap {
     /// User override entries that were rejected.
     pub(crate) fn issues(&self) -> &[String] {
         &self.issues
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action, Keymap};
+    use gpui::{Keystroke, Modifiers, OperatingSystem};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn unmodified_printable_override_is_rejected() {
+        let overrides = BTreeMap::from([("toggle_panel".to_owned(), "x".to_owned())]);
+        let keymap = Keymap::resolve(&overrides, OperatingSystem::Windows, false);
+        assert!(
+            keymap
+                .issues()
+                .iter()
+                .any(|issue| issue.contains("toggle_panel") && issue.contains("printable")),
+            "{:?}",
+            keymap.issues()
+        );
+        let typed = Keystroke {
+            modifiers: Modifiers::default(),
+            key: "x".into(),
+            key_char: Some("x".into()),
+        };
+        assert!(!keymap.matches(Action::TogglePanel, &typed));
+    }
+
+    #[test]
+    fn collision_between_overrides_is_reported() {
+        let overrides = BTreeMap::from([
+            ("new_session".to_owned(), "secondary-shift-n".to_owned()),
+            ("search".to_owned(), "secondary-shift-n".to_owned()),
+        ]);
+        let keymap = Keymap::resolve(&overrides, OperatingSystem::Linux, false);
+        assert!(
+            keymap.issues().iter().any(|issue| {
+                issue.contains("collision")
+                    && issue.contains("new_session")
+                    && issue.contains("search")
+            }),
+            "{:?}",
+            keymap.issues()
+        );
     }
 }

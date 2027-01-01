@@ -217,18 +217,37 @@ impl PaletteView {
         if needle.is_empty() {
             return self.grouped_entries(sessions);
         }
-        self.action_entries()
+        let actions = self.action_entries().into_iter().filter(|entry| {
+            entry.title.to_lowercase().contains(&needle)
+                || entry.category.to_lowercase().contains(&needle)
+        });
+        let sessions = sessions
             .into_iter()
-            .filter(|entry| {
-                entry.title.to_lowercase().contains(&needle)
-                    || entry.category.to_lowercase().contains(&needle)
-            })
-            .chain(
-                sessions
-                    .into_iter()
-                    .map(|session| Self::session_entry(session, None)),
-            )
-            .take(MAX_RESULTS)
-            .collect()
+            .map(|session| Self::session_entry(session, None));
+        interleave_results(actions, sessions)
     }
+}
+
+fn interleave_results(
+    actions: impl Iterator<Item = PaletteEntry>,
+    sessions: impl Iterator<Item = PaletteEntry>,
+) -> Vec<PaletteEntry> {
+    let mut actions = actions.peekable();
+    let mut sessions = sessions.peekable();
+    let mut results = Vec::with_capacity(MAX_RESULTS);
+    while results.len() < MAX_RESULTS {
+        if let Some(action) = actions.next() {
+            results.push(action);
+            if results.len() == MAX_RESULTS {
+                break;
+            }
+        }
+        if let Some(session) = sessions.next() {
+            results.push(session);
+        }
+        if actions.peek().is_none() && sessions.peek().is_none() {
+            break;
+        }
+    }
+    results
 }

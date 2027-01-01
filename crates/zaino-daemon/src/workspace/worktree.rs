@@ -794,6 +794,7 @@ fn with_isolated_checkout(
         config.push_str("repositoryformatversion = 1\n[extensions]\nobjectformat = sha256\n");
     }
     fs::write(directory.join("config"), config)?;
+    copy_info_exclude(common, directory)?;
     let repo = IsolatedCheckout {
         directory: directory.to_owned(),
         worktree: path.to_owned(),
@@ -801,6 +802,23 @@ fn with_isolated_checkout(
         index: git_dir(programs, path)?.join("index"),
     };
     operation(&repo)
+}
+
+// Without it, locally ignored files count as uncommitted changes.
+fn copy_info_exclude(common: &Path, private: &Path) -> Result<()> {
+    let source = common.join("info/exclude");
+    match fs::metadata(&source) {
+        // Reading a pipe or a device could block the Daemon.
+        Ok(metadata) if !metadata.is_file() => {}
+        Ok(_) => {
+            fs::create_dir(private.join("info"))?;
+            fs::copy(&source, private.join("info/exclude"))
+                .context("Cannot read Git exclude file")?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Cannot inspect Git exclude file"),
+    }
+    Ok(())
 }
 
 // Retain platform-specific checkout semantics. Both halves of each entry

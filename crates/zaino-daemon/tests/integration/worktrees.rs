@@ -3347,6 +3347,35 @@ async fn a_replaced_git_directory_is_watched_again() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn archive_honors_info_exclude_but_no_other_repository_ignore_setting() -> anyhow::Result<()>
+{
+    let mut managed = Managed::create().await?;
+    let info = managed.source.join(".git/info");
+    std::fs::create_dir_all(&info)?;
+    std::fs::write(info.join("exclude"), "local-only\n")?;
+    let excludes = managed.harness.tmp.path().join("excludes");
+    std::fs::write(&excludes, "config-only\n")?;
+    git(
+        &managed.source,
+        &["config", "core.excludesFile", &shell_path(&excludes)],
+    )?;
+    std::fs::write(managed.checkout.join("local-only"), "ignored")?;
+    let config_only = managed.checkout.join("config-only");
+    std::fs::write(&config_only, "not ignored by Zaino")?;
+
+    let refused = managed.archive(false).await?;
+    assert!(
+        error_text(&refused).contains("uncommitted changes"),
+        "{refused}"
+    );
+
+    std::fs::remove_file(config_only)?;
+    let archived = managed.archive(false).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}
+
+#[tokio::test]
 #[cfg(unix)]
 async fn archive_requires_confirmation_for_git_warnings() -> anyhow::Result<()> {
     let mut managed = Managed::create().await?;

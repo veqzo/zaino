@@ -2,7 +2,9 @@ use crate::session::{Run, SessionManager};
 use crate::usage::{UsageEvent, UsageManager};
 mod clock;
 mod delivery;
+mod events;
 use delivery::{Delivery, deliver};
+use events::{Completion, Event, next_event};
 mod handle;
 mod notices;
 mod pr_watch;
@@ -225,39 +227,6 @@ struct SelfBudget {
     remaining: u32,
 }
 
-type Completion = Result<(tokio::task::Id, Delivery), tokio::task::JoinError>;
-
-enum Event {
-    Stop,
-    Denied(Run, DenialReason),
-    Delivered(Completion),
-    Timer,
-    Polled(pr_watch::Poll),
-    Usage(UsageEvent),
-    Command(Request),
-}
-
-async fn next_event(
-    shutdown: &CancellationToken,
-    denials: &mut mpsc::UnboundedReceiver<(Run, DenialReason)>,
-    usage: &mut mpsc::UnboundedReceiver<UsageEvent>,
-    tasks: &mut JoinSet<Delivery>,
-    polls: &mut FuturesUnordered<impl Future<Output = pr_watch::Poll>>,
-    timer: impl Future<Output = ()>,
-    rx: &mut mpsc::Receiver<Request>,
-) -> Event {
-    tokio::select! {
-        biased;
-        () = shutdown.cancelled() => Event::Stop,
-        Some(event) = usage.recv() => Event::Usage(event),
-        Some((run, reason)) = denials.recv() => Event::Denied(run, reason),
-        Some(result) = tasks.join_next_with_id(), if !tasks.is_empty() => Event::Delivered(result),
-        Some(result) = polls.next(), if !polls.is_empty() => Event::Polled(result),
-        () = timer => Event::Timer,
-        request = rx.recv() => request.map_or(Event::Stop, Event::Command),
-    }
-}
-
 struct Engine<C> {
     result_wakes: result_wakes::ResultWakes,
     clock: C,
@@ -273,12 +242,17 @@ impl<C: Clock> Engine<C> {
         &mut self,
         operation: Operation,
         running: &mut HashMap<tokio::task::Id, ActiveRun>,
+        recovering: &HashSet<String>,
         poll_cancels: &mut HashMap<String, CancellationToken>,
     ) -> Reply {
         let now = self.clock.now();
         let mut updated = self.registry.clone();
-        let active_ids: HashSet<String> =
-            running.values().map(|a| a.run.heartbeat.clone()).collect();
+        let active_ids: HashSet<String> = running
+            .values()
+            .map(|a| &a.run.heartbeat)
+            .chain(recovering)
+            .cloned()
+            .collect();
         let updating = matches!(operation, Operation::Update(..));
         let mut deleted: Option<String> = None;
         let ctx = requests::CommandContext {
@@ -644,7 +618,8 @@ impl<C: Clock> Engine<C> {
         let mut polls = FuturesUnordered::new();
         let mut poll_cancels = HashMap::<String, CancellationToken>::new();
         let mut running = HashMap::<tokio::task::Id, ActiveRun>::new();
-        let mut dirty = self.recover_on_start(&shutdown).await;
+        let mut dirty = false;
+        let (mut recovery, mut recovering) = self.start_recovery();
         let mut retry = None;
         let mut demand = None;
         while !shutdown.is_cancelled() {
@@ -667,6 +642,7 @@ impl<C: Clock> Engine<C> {
                 .enumerate()
                 .filter(|(_, e)| {
                     e.active()
+                        && !recovering.contains(&e.item.id)
                         && e.watch.as_ref().is_none_or(|w| {
                             !w.polling && !running.values().any(|r| r.run.heartbeat == e.item.id)
                         })
@@ -710,16 +686,18 @@ impl<C: Clock> Engine<C> {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
-            let event = next_event(
-                &shutdown,
-                &mut denials,
-                &mut usage_events,
-                &mut tasks,
-                &mut polls,
-                self.wait(retry, wake_at),
-                &mut rx,
-            )
-            .await;
+            let event = tokio::select! {
+                Some(recovered) = recovery.next() => Event::Recovered(recovered),
+                event = next_event(
+                    &shutdown,
+                    &mut denials,
+                    &mut usage_events,
+                    &mut tasks,
+                    &mut polls,
+                    self.wait(retry, wake_at),
+                    &mut rx,
+                ) => event,
+            };
             match event {
                 Event::Stop => break,
                 Event::Usage(event) => {
@@ -732,9 +710,18 @@ impl<C: Clock> Engine<C> {
                     dirty |= self.registry.polled(result, self.clock.now());
                 }
                 Event::Timer => retry = None,
+                Event::Recovered(recovered) => {
+                    recovering.clear();
+                    dirty |= self.finish_recovery(recovered);
+                }
                 Event::Command(request) => {
                     let result = self
-                        .command(request.operation, &mut running, &mut poll_cancels)
+                        .command(
+                            request.operation,
+                            &mut running,
+                            &recovering,
+                            &mut poll_cancels,
+                        )
                         .await;
                     drop(request.reply.send(result));
                 }
@@ -1383,6 +1370,79 @@ mod tests {
         let rewritten: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         assert_eq!(rewritten["future_root"], json!({ "enabled": true }));
         assert_eq!(rewritten["entries"][0]["future_entry"], "keep-me");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_does_not_block_a_session_archive() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = crate::DaemonPaths::resolve(&crate::PathOverrides {
+            home_dir: Some(tmp.path().to_owned()),
+            config_dir: Some(tmp.path().join("config")),
+            ..Default::default()
+        })?;
+        std::fs::create_dir_all(paths.data_dir())?;
+        std::fs::write(
+            paths.data_dir().join("workspaces.json"),
+            serde_json::to_vec(&json!({
+                "by_id": {"ws": {"id": "ws", "name": "schedule-1-60", "path": tmp.path(), "created_at_ms": 0}},
+                "by_path": {},
+                "next_seq": 1,
+                "managed_worktrees": {"ws": tmp.path()},
+                "common_dirs": {}
+            }))?,
+        )?;
+        let registry = paths.data_dir().join("heartbeats.json");
+        std::fs::write(
+            &registry,
+            serde_json::to_vec(&json!({
+                "last_id": 1,
+                "entries": [{
+                    "item": {
+                        "id": "1",
+                        "config": {"workspace_id": "source", "role": "lead", "prompt": "audit",
+                            "trigger": {"cron": "* * * * *"}},
+                        "next_run": 2_000_000_000,
+                        "runs": 1,
+                        "pause_reason": null
+                    },
+                    "history": [{"scheduled_at": 60, "outcome": "pending"}]
+                }]
+            }))?,
+        )?;
+        let notifications = crate::notify::Notifier::default();
+        let workspaces = Arc::new(crate::workspace::WorkspaceManager::load_or_new(
+            paths.data_dir(),
+        )?);
+        let usage = Arc::new(UsageManager::new(paths.clone(), notifications.clone()));
+        let sessions = Arc::new(SessionManager::new(
+            ([127, 0, 0, 1], 0).into(),
+            paths,
+            None,
+            notifications.clone(),
+            Arc::new(crate::session::adapter::HarnessRegistry::with_builtins()),
+            workspaces.clone(),
+            usage.clone(),
+        )?);
+        sessions.load_persisted().await?;
+        // An archive holds a Session lock that recovery also needs, then calls the engine.
+        let held = workspaces.lifecycle.write().await;
+        let shutdown = CancellationToken::new();
+        let (_clock, rx) = watch::channel(100);
+        let (handle, task) = start(
+            rx,
+            crate::programs::TriggerLimits::default(),
+            registry,
+            usage,
+            sessions,
+            notifications,
+            shutdown.clone(),
+        )
+        .await?;
+        timeout(Duration::from_secs(5), handle.archive("other")).await??;
+        drop(held);
+        shutdown.cancel();
+        task.await?;
         Ok(())
     }
 }

@@ -58,6 +58,7 @@ pub(crate) struct ServerState {
     pub(super) completions: completion::Completions,
     pub(super) orchestration: Arc<super::orchestration::Tools>,
     pub(crate) container_paths: Option<Arc<std::collections::BTreeMap<String, String>>>,
+    pub(super) heartbeats: super::heartbeat::Handle,
     pub(crate) usage: Arc<crate::usage::UsageManager>,
     pub(crate) auth: DaemonAuth,
     pub(crate) paths: DaemonPaths,
@@ -162,6 +163,12 @@ pub(crate) async fn dispatch_request(
         Method::LineupList => lineup::list(state, req.params).await,
         Method::LineupActivate => lineup::activate(state, req.params).await,
         Method::LineupUpdate => lineup::update(state, req.params).await,
+        Method::HeartbeatCreate
+        | Method::HeartbeatList
+        | Method::HeartbeatPause
+        | Method::HeartbeatResume
+        | Method::HeartbeatDelete
+        | Method::HeartbeatHistory => state.heartbeats.request(method, req.params).await,
         Method::UsageGet => match reject_unexpected_params(req.params) {
             Ok(()) => to_json(&state.usage.get().await),
             Err(error) => Err(error),
@@ -243,14 +250,16 @@ async fn handle_usage_refresh(
     to_json(&state.usage.refresh(params.harness, cancellation).await?)
 }
 
-fn parse_required_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, JsonRpcError> {
+pub(super) fn parse_required_params<T: DeserializeOwned>(
+    params: Option<Value>,
+) -> Result<T, JsonRpcError> {
     let Some(val) = params else {
         return Err(JsonRpcError::invalid_params("missing required params"));
     };
     serde_json::from_value(val).map_err(|err| JsonRpcError::invalid_params(err.to_string()))
 }
 
-fn reject_unexpected_params(params: Option<Value>) -> Result<(), JsonRpcError> {
+pub(super) fn reject_unexpected_params(params: Option<Value>) -> Result<(), JsonRpcError> {
     match params {
         None | Some(Value::Null) => Ok(()),
         Some(Value::Object(map)) if map.is_empty() => Ok(()),

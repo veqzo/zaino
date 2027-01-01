@@ -1,0 +1,216 @@
+use super::*;
+use tokio::sync::watch;
+use zaino_protocol::heartbeat::*;
+
+const START: i64 = 1_800_000_000;
+
+async fn server(
+    tmp: TempDir,
+    init: bool,
+    clock: &watch::Sender<i64>,
+) -> anyhow::Result<SessionTestHarness> {
+    SessionTestHarness::start_with_options(
+        tmp,
+        init,
+        None,
+        None,
+        None,
+        None,
+        Some(clock.subscribe()),
+    )
+    .await
+}
+
+async fn fixture(
+    scenario: &str,
+) -> anyhow::Result<(watch::Sender<i64>, SessionTestHarness, WsClient, Value)> {
+    let (clock, _) = watch::channel(START);
+    let harness = server(TempDir::new()?, true, &clock).await?;
+    let (harness, ws, session) = create_fake(harness, scenario, Vec::new()).await?;
+    Ok((clock, harness, ws, session["id"].clone()))
+}
+
+async fn rpc(ws: &mut WsClient, method: &str, params: Value) -> anyhow::Result<Value> {
+    let reply = send_rpc(ws, 42, method, Some(params)).await?;
+    anyhow::ensure!(reply["error"].is_null(), "{reply}");
+    Ok(reply["result"].clone())
+}
+
+async fn create(
+    ws: &mut WsClient,
+    session: &Value,
+    trigger: Value,
+    max_runs: u32,
+) -> anyhow::Result<Value> {
+    let item = rpc(
+        ws,
+        METHOD_HEARTBEAT_CREATE,
+        json!({"session_id":session,"prompt":"check CI","trigger":trigger,"max_runs":max_runs}),
+    )
+    .await?;
+    Ok(json!({"id":item["id"]}))
+}
+
+#[tokio::test]
+async fn cli_creates_one_shot_over_authenticated_websocket() -> anyhow::Result<()> {
+    let (clock, h, mut ws, session) = fixture("echo").await?;
+    let root = h.tmp.path();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
+    command
+        .kill_on_drop(true)
+        .env("ZAINO_HOME", root)
+        .env("ZAINO_STORE_DIR", root.join(".zaino"))
+        .env("ZAINO_CONFIG_DIR", root.join("config"))
+        .env("ZAINO_DATA_DIR", root.join("data"))
+        .env("ZAINO_BIND", h.handle.local_addr.to_string())
+        .args([
+            "heartbeat",
+            "create",
+            session.as_str().context("Session ID")?,
+            "--at",
+        ])
+        .arg((START + 5).to_string())
+        .args(["--prompt", "from CLI"]);
+    let result = tokio::time::timeout(WATCHDOG, command.output()).await??;
+    anyhow::ensure!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let created: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(created["next_run"], START + 5);
+    clock.send(START + 5)?;
+    wait_for_event(&mut ws, |e| e["event"]["text"] == "echo:from CLI").await?;
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn refuses_subminute_cron_past_time_and_zero_cap() -> anyhow::Result<()> {
+    let (_clock, h, mut ws, session) = fixture("echo").await?;
+    for (trigger, cap) in [
+        (json!({"cron": "* * * * * *"}), 1),
+        (json!({"at": START}), 1),
+        (json!({"cron": "* * * * *"}), 0),
+    ] {
+        let params =
+            json!({"session_id":session,"prompt":"check CI","trigger":trigger,"max_runs":cap});
+        let response = send_rpc(&mut ws, 42, METHOD_HEARTBEAT_CREATE, Some(params)).await?;
+        assert_eq!(response["error"]["code"], INVALID_PARAMS);
+    }
+    assert_eq!(
+        rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?,
+        json!([])
+    );
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cron_survives_downtime_without_catch_up_and_stops_at_cap() -> anyhow::Result<()> {
+    let (clock, h, mut ws, session) = fixture("echo").await?;
+    let id = create(&mut ws, &session, json!({"cron":"* * * * *"}), 2).await?;
+    let file = h.tmp.path().join("data/heartbeats.json");
+    assert!(file.is_file());
+    assert!(!h.tmp.path().join(".zaino/heartbeats.json").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(file)?.permissions().mode() & 0o777, 0o600);
+    }
+    clock.send(START + 60)?;
+    wait_for_event(&mut ws, |e| e["event"]["text"] == "echo:check CI").await?;
+    wait_for_event(&mut ws, |e| e["event"]["state"] == "idle").await?;
+    let history = rpc(&mut ws, METHOD_HEARTBEAT_HISTORY, id.clone()).await?;
+    assert_eq!(
+        history,
+        json!([{"scheduled_at":START+60,"outcome":"submitted"}])
+    );
+    drop(ws);
+    h.handle.shutdown().await;
+    clock.send_replace(START + 301);
+    let h = server(h.tmp, false, &clock).await?;
+    register_fake_harness(&h.handle, "echo", None, Vec::new());
+    let mut ws = h.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
+    assert_eq!(list[0]["next_run"], START + 360);
+    assert_eq!(
+        rpc(&mut ws, METHOD_HEARTBEAT_HISTORY, id.clone()).await?,
+        history
+    );
+    clock.send(START + 360)?;
+    wait_for_event(&mut ws, |e| e["event"]["text"] == "echo:check CI").await?;
+    clock.send(START + 420)?;
+    let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
+    assert_eq!(list[0]["runs"], 2);
+    assert_eq!(list[0]["pause_reason"], "run cap reached");
+    assert_eq!(list[0]["next_run"], START + 480);
+    assert_eq!(
+        rpc(&mut ws, METHOD_HEARTBEAT_HISTORY, id)
+            .await?
+            .as_array()
+            .context("history")?
+            .len(),
+        2
+    );
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_shot_and_busy_skip() -> anyhow::Result<()> {
+    let (clock, h, mut ws, session) = fixture("permission_allow_deny").await?;
+    create(&mut ws, &session, json!({"at":START+1}), 3).await?;
+    let id = create(&mut ws, &session, json!({"cron":"* * * * *"}), 1).await?;
+    clock.send(START + 1)?;
+    wait_for_event(&mut ws, |e| e["event"]["kind"] == "permission_requested").await?;
+    clock.send(START + 60)?;
+    assert_eq!(
+        rpc(&mut ws, METHOD_HEARTBEAT_HISTORY, id).await?,
+        json!([{"scheduled_at":START+60,"outcome":"skipped_busy"}])
+    );
+    let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
+    assert!(list[0]["next_run"].is_null());
+    assert_eq!(list[0]["runs"], 1);
+    assert_eq!(list[1]["runs"], 0);
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn paused_ticks_and_unavailable_sessions() -> anyhow::Result<()> {
+    let (clock, h, mut ws, session) = fixture("echo").await?;
+    let cron = json!({"cron":"* * * * *"});
+    let id = create(&mut ws, &session, cron.clone(), 1).await?;
+    rpc(&mut ws, METHOD_HEARTBEAT_PAUSE, id.clone()).await?;
+    clock.send(START + 60)?;
+    let resumed = rpc(&mut ws, METHOD_HEARTBEAT_RESUME, id.clone()).await?;
+    assert_eq!(resumed["next_run"], START + 120);
+    assert_eq!(
+        rpc(&mut ws, METHOD_HEARTBEAT_HISTORY, id.clone()).await?,
+        json!([])
+    );
+    rpc(
+        &mut ws,
+        METHOD_SESSION_ARCHIVE,
+        json!({"session_id":session}),
+    )
+    .await?;
+    create(&mut ws, &json!("missing"), cron, 1).await?;
+    clock.send(START + 120)?;
+    let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
+    assert_eq!(list[0]["pause_reason"], "Session archived");
+    assert_eq!(list[1]["pause_reason"], "Session missing");
+    rpc(&mut ws, METHOD_HEARTBEAT_DELETE, id).await?;
+    assert_eq!(
+        rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({}))
+            .await?
+            .as_array()
+            .context("list")?
+            .len(),
+        1
+    );
+    h.handle.shutdown().await;
+    Ok(())
+}

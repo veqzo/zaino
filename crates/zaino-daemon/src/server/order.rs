@@ -15,6 +15,7 @@ enum Lane {
     Workspaces,
     Rtk,
     Shown,
+    Heartbeats,
     Session(String),
 }
 
@@ -76,6 +77,11 @@ fn rule(method: Method, params: Option<&Value>) -> Rule {
         Method::SessionCreate | Method::EffectiveCompute => {
             follows(vec![Lane::Store, Lane::Workspaces])
         }
+        Method::HeartbeatCreate
+        | Method::HeartbeatPause
+        | Method::HeartbeatResume
+        | Method::HeartbeatDelete => changes(Lane::Heartbeats),
+        Method::HeartbeatList | Method::HeartbeatHistory => follows(vec![Lane::Heartbeats]),
         Method::RtkInstall => changes(Lane::Rtk),
         Method::RtkWire => Rule {
             follows: vec![Lane::Rtk],
@@ -101,7 +107,7 @@ fn rule(method: Method, params: Option<&Value>) -> Rule {
         }
         Method::SessionProgressShown => changes(Lane::Shown),
         Method::DaemonShutdown | Method::DaemonRestart => Rule {
-            follows: vec![Lane::Store, Lane::Workspaces, Lane::Rtk],
+            follows: vec![Lane::Store, Lane::Workspaces, Lane::Rtk, Lane::Heartbeats],
             follows_sessions: true,
             ..Rule::default()
         },

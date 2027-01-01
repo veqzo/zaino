@@ -61,7 +61,7 @@ pub use server::{
 #[cfg(feature = "test-support")]
 pub use server::{
     start_server_for_github_test, start_server_for_github_test_with_timers,
-    start_server_with_head_intervals,
+    start_server_with_clock, start_server_with_head_intervals,
 };
 pub use status::{
     ConfigCategory, EffectiveConfigReport, EffectiveConfigRequest, EffectiveConfigRow, ItemSource,

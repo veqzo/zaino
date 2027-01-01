@@ -93,6 +93,7 @@ pub(super) async fn start_with_github(
     reader: Option<crate::session::github::ReaderConfig>,
     heads: HeadSource,
     head_intervals: head_watcher::HeadIntervals,
+    clock: impl super::heartbeat::Clock,
 ) -> Result<ServeHandle, ServerError> {
     let started = Instant::now();
     let container_paths = container_paths()?.map(Arc::new);
@@ -122,6 +123,14 @@ pub(super) async fn start_with_github(
         &workspaces,
         &usage,
     )?;
+    let (heartbeats, heartbeat_task) = super::heartbeat::start(
+        clock,
+        config.paths.data_dir().join("heartbeats.json"),
+        sessions.clone(),
+        config.shutdown.clone(),
+    )
+    .await
+    .map_err(|e| ServerError::StateLoad(e.to_string()))?;
     let sessions_new_done = started.elapsed();
     let run_shutdown = config.shutdown.clone();
     let load_started = Instant::now();
@@ -135,6 +144,7 @@ pub(super) async fn start_with_github(
     let mut usage_tasks = usage.start_pollers(&run_shutdown);
     let connections = super::Connections::default();
     let state = ServerState {
+        heartbeats,
         relay_peer: None,
         connections: connections.clone(),
         completions: handlers::completion::Completions::default(),
@@ -154,15 +164,7 @@ pub(super) async fn start_with_github(
         usage,
     };
 
-    let head_task = head_watcher::spawn(
-        Arc::clone(&state.workspaces),
-        config.paths.programs().clone(),
-        notif_tx.clone(),
-        run_shutdown.clone(),
-        heads,
-        head_intervals,
-    );
-    let watcher_task = spawn_watcher(config.paths, notif_tx, run_shutdown.clone()).await;
+    let watchers = start_watchers(&state, heads, head_intervals).await;
     let shutdown = run_shutdown.clone();
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
@@ -188,6 +190,7 @@ pub(super) async fn start_with_github(
             (ping_interval, read_timeout),
         )
         .await;
+        heartbeat_task.await.map_err(ServerError::Task)?;
         workspace_jobs.shutdown().await;
         let agent_result = agent_server
             .await
@@ -199,12 +202,7 @@ pub(super) async fn start_with_github(
         }
         sessions.shutdown_all().await;
         while usage_tasks.join_next().await.is_some() {}
-        if let Err(err) = head_task.await {
-            tracing::debug!(?err, "Git HEAD watcher ended with join error");
-        }
-        if let Err(err) = watcher_task.await {
-            tracing::debug!(?err, "watcher task ended with join error");
-        }
+        watchers.join().await;
         tokio::task::spawn_blocking(move || remove_token(cleanup_path, token_lock))
             .await
             .map_err(ServerError::Task)??;
@@ -248,6 +246,50 @@ pub(super) async fn start_with_github(
         notifications: agent_notifications,
         task,
     })
+}
+
+struct Watchers {
+    head_task: tokio::task::JoinHandle<()>,
+    watcher_task: tokio::task::JoinHandle<()>,
+}
+impl Watchers {
+    async fn join(self) {
+        let Self {
+            head_task,
+            watcher_task,
+        } = self;
+        if let Err(err) = head_task.await {
+            tracing::debug!(?err, "Git HEAD watcher ended with join error");
+        }
+        if let Err(err) = watcher_task.await {
+            tracing::debug!(?err, "watcher task ended with join error");
+        }
+    }
+}
+
+async fn start_watchers(
+    state: &ServerState,
+    heads: HeadSource,
+    head_intervals: head_watcher::HeadIntervals,
+) -> Watchers {
+    let head_task = head_watcher::spawn(
+        Arc::clone(&state.workspaces),
+        state.paths.programs().clone(),
+        state.notifications.clone(),
+        state.shutdown.clone(),
+        heads,
+        head_intervals,
+    );
+    let watcher_task = spawn_watcher(
+        state.paths.clone(),
+        state.notifications.clone(),
+        state.shutdown.clone(),
+    )
+    .await;
+    Watchers {
+        head_task,
+        watcher_task,
+    }
 }
 
 fn start_sessions(

@@ -5420,3 +5420,4 @@ async fn changed_queued_attachment_fails_before_submission() -> anyhow::Result<(
     harness.handle.shutdown().await;
     Ok(())
 }
+mod trigger_cli;

@@ -91,9 +91,8 @@ jobs:
           tool: cargo-nextest@0.9.154
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: v3-${{ matrix.os }}-${{ matrix.suite }}
+          shared-key: v4-${{ matrix.os }}-${{ matrix.suite }}
           cache-bin: false
-          cache-workspace-crates: true
       - run: node scripts/check.mjs --ci ${{ matrix.suite }}
 
   policy:
@@ -145,9 +144,8 @@ jobs:
         run: rustup component add llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: v3-policy-${{ matrix.suite }}
+          shared-key: v4-policy-${{ matrix.suite }}
           cache-bin: false
-          cache-workspace-crates: true
           cache-targets: ${{ matrix.suite != 'dependencies' }}
           workspaces: . -> ${{ matrix.target || 'target' }}
       - if: matrix.suite == 'dependencies'

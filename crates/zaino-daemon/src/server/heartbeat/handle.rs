@@ -1,0 +1,127 @@
+use super::{
+    Arc, Error, Handle, HeartbeatCreate, Method, Operation, Reply, Request, ScheduleCreate,
+    SessionManager, Target, TimeTrigger, Value, oneshot,
+};
+use crate::server::handlers::parse_required_params;
+
+impl Handle {
+    pub(in crate::server) async fn request(&self, method: Method, params: Option<Value>) -> Reply {
+        self.send(Operation::Request(method, params)).await
+    }
+
+    pub(in crate::server) async fn create(
+        &self,
+        sessions: &SessionManager,
+        params: Option<Value>,
+    ) -> Reply {
+        self.available()?;
+        let config: HeartbeatCreate = parse_required_params(params)?;
+        let target = if matches!(config.trigger, TimeTrigger::OnUsageLimitReset) {
+            Some(
+                sessions
+                    .get(&config.session_id)
+                    .await
+                    .map_err(|_| Error::invalid_params("unknown Session"))?
+                    .harness,
+            )
+        } else {
+            None
+        };
+        self.send(Operation::Create(Target::Session(config), target))
+            .await
+    }
+
+    pub(in crate::server) async fn create_self(
+        &self,
+        caller: &zaino_protocol::SessionDto,
+        mut args: Value,
+    ) -> Reply {
+        let fields = args
+            .as_object_mut()
+            .ok_or_else(|| Error::invalid_params("expected arguments"))?;
+        if fields
+            .insert("session_id".into(), Value::String(caller.id.clone()))
+            .is_some()
+        {
+            return Err(Error::invalid_params("Session is implicit"));
+        }
+        fields.entry("max_runs").or_insert(Value::from(10));
+        let config: HeartbeatCreate = parse_required_params(Some(args))?;
+        let target = matches!(config.trigger, TimeTrigger::OnUsageLimitReset)
+            .then(|| caller.harness.clone());
+        self.send(Operation::CreateSelf(config, target)).await
+    }
+
+    pub(in crate::server) async fn request_schedule(
+        &self,
+        sessions: &Arc<SessionManager>,
+        caller: &zaino_protocol::SessionDto,
+        mut input: Value,
+    ) -> Result<Value, String> {
+        self.available().map_err(|e| e.message)?;
+        let fields = input.as_object_mut().ok_or("Expected Schedule arguments")?;
+        if fields
+            .insert(
+                "workspace_id".into(),
+                Value::String(caller.workspace_id.clone()),
+            )
+            .is_some()
+        {
+            return Err("Workspace is implicit".into());
+        }
+        let config: ScheduleCreate =
+            serde_json::from_value(input).map_err(|_| "Invalid Schedule")?;
+        Target::Schedule(config.clone())
+            .validate()
+            .map_err(|e| e.message)?;
+        let proposed = serde_json::to_value(config).map_err(|_| "Invalid Schedule")?;
+        sessions
+            .approve_schedule(&caller.id, format!("Create Schedule? {proposed}"))
+            .await?;
+        Ok(proposed)
+    }
+
+    pub(in crate::server) async fn delete_self(&self, caller: &str, args: &Value) -> Reply {
+        let id = args["id"]
+            .as_str()
+            .filter(|_| args.as_object().is_some_and(|fields| fields.len() == 1))
+            .ok_or_else(|| Error::invalid_params("Expected only a Heartbeat id"))?;
+        self.send(Operation::DeleteSelf(caller.to_owned(), id.to_owned()))
+            .await
+    }
+
+    pub(in crate::server) async fn schedule(
+        &self,
+        sessions: &SessionManager,
+        params: Option<Value>,
+    ) -> Reply {
+        self.available()?;
+        let config: ScheduleCreate = parse_required_params(params)?;
+        let harness = sessions.schedule_harness(&config).await.ok_or_else(|| {
+            Error::invalid_params("expected a registered Workspace and a Role in the active Lineup")
+        })?;
+        let target = matches!(config.trigger, TimeTrigger::OnUsageLimitReset).then_some(harness);
+        self.send(Operation::Create(Target::Schedule(config), target))
+            .await
+    }
+
+    fn available(&self) -> Result<(), Error> {
+        if self.0.is_closed() {
+            return Err(Error::internal_error(
+                "Triggers disabled. Check heartbeats.json and restart the Daemon",
+            ));
+        }
+        Ok(())
+    }
+    async fn send(&self, operation: Operation) -> Reply {
+        let unavailable = || {
+            Error::internal_error("Triggers disabled. Check heartbeats.json and restart the Daemon")
+        };
+        let (reply, rx) = oneshot::channel();
+        self.0
+            .send(Request { operation, reply })
+            .await
+            .map_err(|_| unavailable())?;
+        rx.await.map_err(|_| unavailable())?
+    }
+}

@@ -145,6 +145,9 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             json!({"tools": super::display::tool_definitions()})
         }
         Some("tools/list") => json!({"tools": [
+            tool("create_heartbeat","Wake this Session. The first max_runs sets a shared budget (default 10) across replacements.",&["prompt","trigger"],&["max_runs"]),
+            tool("delete_heartbeat","Delete this Session's self-Heartbeat.",&["id"],&[]),
+            tool("create_schedule","Request one-time user approval for a Schedule in this Workspace.",&["role","prompt","trigger"],&["auto_archive"]),
             tool("create_session","Start a Session with an active Lineup Role and prompt. Defaults to your Workspace.",&["role","prompt"],&["workspace_id"]),
             tool("get_session","Read Session state and last completed result.",&["session_id"],&[]),
             tool("send_prompt","Send another prompt to a child Session.",&["session_id","prompt"],&[]),
@@ -219,7 +222,11 @@ fn tool(name: &str, description: &str, required: &[&str], optional: &[&str]) -> 
         .map(|key| {
             (
                 (*key).to_owned(),
-                if matches!(*key, "force" | "archive_workspace") {
+                if *key == "trigger" {
+                    json!({"oneOf":[{"const":"on_usage_limit_reset"},{"type":"object","properties":{"at":{"type":"integer","description":"Unix seconds"}},"required":["at"],"additionalProperties":false},{"type":"object","properties":{"cron":{"type":"string","description":"Five fields in Daemon local time"}},"required":["cron"],"additionalProperties":false}]})
+                } else if *key == "max_runs" {
+                    json!({"type":"integer","minimum":1,"maximum":1000,"default":10})
+                } else if matches!(*key, "force" | "archive_workspace" | "auto_archive") {
                     json!({"type":"boolean"})
                 } else {
                     json!({"type":"string","minLength":1})
@@ -359,11 +366,12 @@ async fn check_tool_access(
 ) -> Result<(), String> {
     let args = &params["arguments"];
     if let Some(origin) = run
-        && args["force"] == true
-        && matches!(
-            params["name"].as_str(),
-            Some("archive_workspace" | "archive_session")
-        )
+        && (params["name"] == "create_schedule"
+            || (args["force"] == true
+                && matches!(
+                    params["name"].as_str(),
+                    Some("archive_workspace" | "archive_session")
+                )))
     {
         state.sessions.deny_tool(&caller.id, origin).await;
         return Err(UNATTENDED_DENIAL.into());
@@ -374,6 +382,36 @@ async fn check_tool_access(
         return Err("Unknown child Session".into());
     }
     Ok(())
+}
+
+async fn trigger_tool(
+    state: &ServerState,
+    caller: &zaino_protocol::SessionDto,
+    name: &str,
+    args: &Value,
+    auth: &str,
+) -> Result<Value, String> {
+    let result = match name {
+        "create_heartbeat" => state.heartbeats.create_self(caller, args.clone()).await,
+        "delete_heartbeat" => state.heartbeats.delete_self(&caller.id, args).await,
+        "create_schedule" => {
+            let approved = state
+                .heartbeats
+                .request_schedule(&state.sessions, caller, args.clone())
+                .await?;
+            state
+                .sessions
+                .caller(auth)
+                .await
+                .ok_or("Session is no longer live")?;
+            state
+                .heartbeats
+                .schedule(&state.sessions, Some(approved))
+                .await
+        }
+        _ => return Err("Unknown trigger tool".into()),
+    };
+    result.map_err(|e| e.message)
 }
 
 async fn execute(
@@ -398,6 +436,9 @@ async fn execute(
     let args = &params["arguments"];
     check_tool_access(state, caller, params, run.as_ref()).await?;
     Ok(match params["name"].as_str() {
+        Some(name @ ("create_heartbeat" | "delete_heartbeat" | "create_schedule")) => {
+            return trigger_tool(state, caller, name, args, auth).await;
+        }
         Some("archive_workspace") => {
             let parsed = serde_json::from_value(args.clone())
                 .map_err(|_| "Invalid Workspace archive arguments")?;

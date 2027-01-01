@@ -5,6 +5,7 @@ use crate::{
     session::{SessionError, SessionManager},
 };
 mod clock;
+mod handle;
 mod registry;
 use clock::next_time;
 pub(super) use clock::{Clock, SystemClock};
@@ -110,72 +111,28 @@ struct Request {
     reply: oneshot::Sender<Reply>,
 }
 enum Operation {
+    CreateSelf(HeartbeatCreate, Option<String>),
+    DeleteSelf(String, String),
     Create(Target, Option<String>),
     Request(Method, Option<Value>),
 }
 #[derive(Clone)]
 pub(super) struct Handle(mpsc::Sender<Request>);
-impl Handle {
-    pub(super) async fn request(&self, method: Method, params: Option<Value>) -> Reply {
-        self.send(Operation::Request(method, params)).await
-    }
-
-    pub(super) async fn create(&self, sessions: &SessionManager, params: Option<Value>) -> Reply {
-        self.available()?;
-        let config: HeartbeatCreate = super::handlers::parse_required_params(params)?;
-        let target = if matches!(config.trigger, TimeTrigger::OnUsageLimitReset) {
-            Some(
-                sessions
-                    .get(&config.session_id)
-                    .await
-                    .map_err(|_| Error::invalid_params("unknown Session"))?
-                    .harness,
-            )
-        } else {
-            None
-        };
-        self.send(Operation::Create(Target::Session(config), target))
-            .await
-    }
-
-    pub(super) async fn schedule(&self, sessions: &SessionManager, params: Option<Value>) -> Reply {
-        self.available()?;
-        let config: ScheduleCreate = super::handlers::parse_required_params(params)?;
-        let harness = sessions.schedule_harness(&config).await.ok_or_else(|| {
-            Error::invalid_params("expected a registered Workspace and a Role in the active Lineup")
-        })?;
-        let target = matches!(config.trigger, TimeTrigger::OnUsageLimitReset).then_some(harness);
-        self.send(Operation::Create(Target::Schedule(config), target))
-            .await
-    }
-
-    fn available(&self) -> Result<(), Error> {
-        if self.0.is_closed() {
-            return Err(Error::internal_error(
-                "Triggers disabled. Check heartbeats.json and restart the Daemon",
-            ));
-        }
-        Ok(())
-    }
-    async fn send(&self, operation: Operation) -> Reply {
-        let unavailable = || {
-            Error::internal_error("Triggers disabled. Check heartbeats.json and restart the Daemon")
-        };
-        let (reply, rx) = oneshot::channel();
-        self.0
-            .send(Request { operation, reply })
-            .await
-            .map_err(|_| unavailable())?;
-        rx.await.map_err(|_| unavailable())?
-    }
-}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Registry {
     #[serde(default)]
+    budgets: HashMap<String, SelfBudget>,
+    #[serde(default)]
     exhausted: HashMap<String, Exhaustion>,
     last_id: u64,
     entries: Vec<Entry>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SelfBudget {
+    heartbeat_id: String,
+    remaining: u32,
 }
 
 const USAGE_PAUSE: &str = "Usage limit";
@@ -475,6 +432,21 @@ impl<C: Clock> Engine<C> {
         let mut updated = self.registry.clone();
         let now = self.clock.now();
         let reply = match operation {
+            Operation::CreateSelf(config, target) => updated.create_self(config, target, now)?,
+            Operation::DeleteSelf(session, id) => {
+                if updated
+                    .budgets
+                    .get(&session)
+                    .is_none_or(|budget| budget.heartbeat_id != id)
+                {
+                    return Err(Error::invalid_params("unknown self-Heartbeat"));
+                }
+                updated.apply(
+                    Method::HeartbeatDelete,
+                    Some(serde_json::json!({"id":id})),
+                    now,
+                )?
+            }
             Operation::Create(config, target) => updated.create(config, target, now)?,
             Operation::Request(method, params) => {
                 let reply = updated.apply(method, params, now)?;
@@ -512,6 +484,15 @@ impl<C: Clock> Engine<C> {
             .map_err(|_| anyhow::anyhow!("invalid Heartbeat time"))?;
         if !busy {
             entry.item.runs += 1;
+            if let Target::Session(config) = &entry.item.config
+                && let Some(budget) = updated.budgets.get_mut(&config.session_id)
+                && budget.heartbeat_id == entry.item.id
+            {
+                budget.remaining = budget
+                    .remaining
+                    .checked_sub(1)
+                    .ok_or_else(|| anyhow::anyhow!("self-Heartbeat budget exhausted"))?;
+            }
         }
         entry.history.push(HeartbeatRun {
             scheduled_at,

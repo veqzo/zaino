@@ -643,7 +643,13 @@ impl StartedAgent {
         let relay =
             CredentialRelay::start(std::mem::take(&mut launch.credential_links), RELAY_RETRY);
         let discovery = registry.register(launch.authorization.as_deref(), launch.orchestration);
-        match AcpClient::spawn(&launch.spec, cwd, launch.secrets.take(), harness) {
+        match AcpClient::spawn(
+            &launch.spec,
+            cwd,
+            launch.secrets.take(),
+            launch.authorization.as_deref(),
+            harness,
+        ) {
             Ok((acp, in_rx)) => Ok(Self {
                 acp: Arc::new(acp),
                 relay,

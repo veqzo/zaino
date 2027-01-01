@@ -21,6 +21,7 @@ impl Tail {
         pipe: std::process::ChildStderr,
         secrets: Option<SecretMap>,
         env: &BTreeMap<String, String>,
+        authorization: Option<&str>,
     ) -> Self {
         let known = secrets.unwrap_or_else(|| {
             let mut vars = SecretMap::new();
@@ -32,7 +33,13 @@ impl Tail {
             vars
         });
         // Keep overrides separate so shadowed config values remain protected.
-        let launch = SecretMap::from_map(env.clone());
+        let mut launch = SecretMap::from_map(env.clone());
+        if let Some(token) = authorization
+            .and_then(|auth| auth.strip_prefix("Bearer "))
+            .filter(|token| !token.is_empty())
+        {
+            launch.insert_env("ZAINO_SESSION_MCP_TOKEN".to_owned(), token.to_owned());
+        }
         Self(Mutex::new(tokio::spawn(async move {
             let Ok(pipe) = tokio::process::ChildStderr::from_std(pipe) else {
                 return String::new();
@@ -130,14 +137,82 @@ async fn drain(mut pipe: impl AsyncRead + Unpin, known: &SecretMap, launch: &Sec
 }
 
 fn sanitize(text: &str, known: &SecretMap, launch: &SecretMap) -> String {
+    let text = strip_ansi(text);
     // Launch values come from the configuration, so their names do not matter.
-    if known.contains_private_value_line_in(text)
-        || launch.contains_value_line_in(text)
-        || is_secret_text(text)
+    if known.contains_private_value_line_in(&text)
+        || launch.contains_value_line_in(&text)
+        || is_secret_text(&text)
     {
         return "\n[redacted]".to_owned();
     }
     format!("\n{}", text.escape_debug())
+}
+
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\u{1b}' => strip_escape(&mut chars, &mut out),
+            '\u{9b}' => skip_csi(&mut chars),
+            '\u{9d}' => skip_osc(&mut chars),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn strip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut String) {
+    let Some(&next) = chars.peek() else {
+        out.push('\u{1b}');
+        return;
+    };
+    match next {
+        '[' => {
+            chars.next();
+            skip_csi(chars);
+        }
+        ']' => {
+            chars.next();
+            skip_osc(chars);
+        }
+        '\u{20}'..='\u{7e}' => {
+            chars.next();
+            while chars
+                .peek()
+                .is_some_and(|ch| ('\u{20}'..='\u{2f}').contains(ch))
+            {
+                chars.next();
+            }
+            if chars
+                .peek()
+                .is_some_and(|ch| ('\u{30}'..='\u{7e}').contains(ch))
+            {
+                chars.next();
+            }
+        }
+        _ => out.push('\u{1b}'),
+    }
+}
+
+fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    for ch in chars.by_ref() {
+        if ('\u{40}'..='\u{7e}').contains(&ch) {
+            break;
+        }
+    }
+}
+
+fn skip_osc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '\u{07}' | '\u{9c}') {
+            break;
+        }
+        if ch == '\u{1b}' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -202,6 +277,18 @@ mod tests {
         assert_eq!(
             drain(input.as_bytes(), &known, &launch).await,
             "\nport 8080 step 1\nxs3cr3tx\n[redacted]"
+        );
+    }
+
+    #[tokio::test]
+    async fn strips_ansi_sequences_before_redaction_checks() {
+        let known = SecretMap::new();
+        let launch =
+            SecretMap::from_map(BTreeMap::from([("PLAIN".to_owned(), "s3cr3t".to_owned())]));
+        let input = "\x1b[31ms3cr3t\x1b[0m\ns3\x1b[32mcr3t\nplain \x1b[1mbold\x1b[0m";
+        assert_eq!(
+            drain(input.as_bytes(), &known, &launch).await,
+            "\n[redacted]\n[redacted]\nplain bold"
         );
     }
 }

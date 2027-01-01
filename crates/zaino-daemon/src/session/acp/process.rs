@@ -403,6 +403,7 @@ impl AcpClient {
         spec: &AcpLaunchSpec,
         cwd: &Path,
         secrets: Option<zaino_config::SecretMap>,
+        authorization: Option<&str>,
         harness: Option<Harness>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<AcpIncoming>), AcpError> {
         // Resolve command scripts ourselves: Windows lookup uses PATHEXT, and `Command`
@@ -471,7 +472,7 @@ impl AcpClient {
             })?;
         let stderr = child.stderr.take().ok_or(AcpError::MissingPipe)?;
         let process = AcpProcess::new(child);
-        let stderr = stderr::Tail::start(stderr, secrets.clone(), &spec.env);
+        let stderr = stderr::Tail::start(stderr, secrets.clone(), &spec.env, authorization);
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {

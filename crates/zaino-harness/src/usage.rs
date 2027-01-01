@@ -72,6 +72,8 @@ pub struct AppServerUsageReader {
     pub program: &'static str,
     /// Fixed arguments placed after any Daemon override arguments.
     pub args: &'static [&'static str],
+    /// Returns the checked native home binding, or refuses startup if config is unsafe.
+    pub checked_home: fn(&std::path::Path) -> Option<(&'static str, std::path::PathBuf)>,
     /// JSON-RPC method used to read current rate limits.
     pub read_method: &'static str,
     /// Builds the JSON-RPC parameters sent with each `read_method` request.

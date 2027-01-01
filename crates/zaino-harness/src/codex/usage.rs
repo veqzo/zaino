@@ -17,6 +17,7 @@ const AUTH_FILE_NAME: &str = "auth.json";
 pub(super) const READER: AppServerUsageReader = AppServerUsageReader {
     program: "codex",
     args: &["app-server", "--stdio"],
+    checked_home,
     read_method: "account/rateLimits/read",
     read_params,
     update_method: "account/rateLimits/updated",
@@ -34,6 +35,21 @@ pub(super) fn source(login: &ResolvedLogin<'_>) -> UsageSource {
             UsageSource::Unsupported(UnsupportedReason::LoginMode)
         }
     }
+}
+
+fn checked_home(home: &Path) -> Option<(&'static str, PathBuf)> {
+    let root = std::path::absolute(super::root_dir(home)).ok()?;
+    match std::fs::read(root.join(super::CONFIG_FILE_NAME)) {
+        Ok(bytes) => {
+            let config = super::config::parse_toml_object(&bytes).ok()?;
+            if config.contains_key("chatgpt_base_url") {
+                return None;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    Some(("CODEX_HOME", root))
 }
 
 fn read_params() -> Value {
@@ -253,6 +269,23 @@ mod tests {
             UsageSource::AppServer(reader) => reader,
             _ => unreachable!("codex usage source is AppServer"),
         }
+    }
+
+    #[test]
+    fn probe_refuses_a_configured_login_endpoint() -> std::io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().join(".codex");
+        std::fs::create_dir(&root)?;
+        let check = reader().checked_home;
+        assert_eq!(check(home.path()), Some(("CODEX_HOME", root.clone())));
+        let config = root.join("config.toml");
+        std::fs::write(&config, "chatgpt_base_url = 'https://probe.invalid'")?;
+        assert!(check(home.path()).is_none());
+        std::fs::write(&config, "chatgpt_base_url =")?;
+        assert!(check(home.path()).is_none());
+        std::fs::write(&config, "model = 'synthetic'")?;
+        assert_eq!(check(home.path()), Some(("CODEX_HOME", root)));
+        Ok(())
     }
 
     #[test]

@@ -100,9 +100,11 @@ fn launch_session(
     launch
         .env
         .insert("CODEX_CONFIG".to_owned(), codex_config_json);
-    // Prevent silent fallback to API-key billing in subscription Sessions.
-    launch.remove_env.push("OPENAI_API_KEY".to_owned());
-    launch.remove_env.push("CODEX_API_KEY".to_owned());
+    launch.remove_env.extend(
+        super::SHARED_LOGIN_REMOVE_ENV
+            .iter()
+            .map(|name| (*name).to_owned()),
+    );
 
     let mut used_names = config_mcp_names;
     let orchestration_name = pick_unique_name(

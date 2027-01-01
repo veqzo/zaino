@@ -1250,9 +1250,14 @@ async fn usage_command_strips_other_harness_secret_env_vars() -> anyhow::Result<
     let mut command = tokio::process::Command::new(node_program());
     command
         .arg("-e")
-        .arg("process.stdout.write(process.argv[1] in process.env ? 'present' : 'absent')")
+        .arg("process.stdout.write(process.argv.slice(1).some(k => k in process.env) ? 'present' : 'absent')")
         .arg(var);
     command.env(var, "synthetic-secret-sentinel");
+    for harness in Harness::ALL {
+        for name in harness.secret_env_vars() {
+            command.arg(name).env(name, TOKEN);
+        }
+    }
     strip_secret_env(&mut command);
     let output = command.output().await?;
     assert!(output.status.success());
@@ -1366,6 +1371,7 @@ fn fake_classify_error(error: &serde_json::Value) -> UsageErrorKind {
 fn fake_app_server_reader() -> AppServerUsageReader {
     AppServerUsageReader {
         program: "fake-app-server",
+        checked_home: |home| Some(("TEST_HOME", home.to_owned())),
         args: &[],
         read_method: "account/rateLimits/read",
         read_params: fake_read_params,

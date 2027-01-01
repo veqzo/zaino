@@ -426,8 +426,11 @@ async fn revocation_after_detach_discards_unread_backlog() -> anyhow::Result<()>
     let address = client.next().await.unwrap()?.into_data();
     let id = u64::from_be_bytes(address.as_ref().try_into()?);
     assert_eq!(daemon.recv_event().await?, Event::Attached(id));
-    let record = vec![42; 4096];
-    for _ in 0..16 {
+    // Exceed the Client receive window across Linux, Windows, and macOS loopback
+    // while staying inside the Relay's 512 KiB / 128-record client reserve.
+    let count = 64;
+    let record = vec![42; 6144];
+    for _ in 0..count {
         daemon.send(id, &record).await?;
     }
     daemon.send(0, &encode(id, &[0])).await?;
@@ -440,7 +443,7 @@ async fn revocation_after_detach_discards_unread_backlog() -> anyhow::Result<()>
         received += 1;
     }
     assert!(
-        received < 16,
+        received < count,
         "received the entire backlog after revocation"
     );
     Ok(())

@@ -49,7 +49,7 @@ async fn close_one_connection_keeps_the_other_client_attached() -> anyhow::Resul
     initialize_client(&mut second, 1).await?;
     assert_eq!(harness.handle.connection_ids().len(), 2);
     harness.handle.close_connection(id);
-    let close = tokio::time::timeout(Duration::from_secs(5), first.next()).await?;
+    let close = wait_for_close_ignoring_usage_changed(&mut first, Duration::from_secs(5)).await?;
     assert!(matches!(close, Some(Ok(Message::Close(_)))));
     let status = send_rpc(&mut second, 2, METHOD_DAEMON_STATUS, None).await?;
     assert_eq!(status["result"]["machine"], "ws-test");
@@ -286,7 +286,7 @@ async fn sync_cancels_git_helpers_on_disconnect_and_shutdown() -> anyhow::Result
         } else {
             ws.send(Message::Close(None)).await?;
         }
-        let closed = tokio::time::timeout(Duration::from_secs(3), ws.next()).await?;
+        let closed = wait_for_close_ignoring_usage_changed(&mut ws, Duration::from_secs(3)).await?;
         assert!(matches!(closed, Some(Ok(Message::Close(_)))), "{closed:?}");
         wait_for_sync_unlock(&lock).await?;
         drop(lock);
@@ -1774,12 +1774,40 @@ async fn wait_for_sync_unlock(lock: &std::fs::File) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn is_usage_changed_notification(message: &Message) -> bool {
+    let Message::Text(text) = message else {
+        return false;
+    };
+    serde_json::from_str::<Value>(text).is_ok_and(|value| {
+        value.get("id").is_none()
+            && value.get("method").and_then(Value::as_str)
+                == Some(zaino_protocol::NOTIFY_USAGE_CHANGED)
+    })
+}
+
+async fn wait_for_close_ignoring_usage_changed(
+    ws: &mut WsClient,
+    limit: Duration,
+) -> anyhow::Result<Option<Result<Message, tokio_tungstenite::tungstenite::Error>>> {
+    tokio::time::timeout(limit, async {
+        loop {
+            match ws.next().await {
+                Some(Ok(message)) if is_usage_changed_notification(&message) => {}
+                other => break other,
+            }
+        }
+    })
+    .await
+    .map_err(Into::into)
+}
+
 async fn check_probe_disconnect(ws: &mut WsClient, stop: ProbeStop) -> anyhow::Result<()> {
     let drained = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             match ws.next().await {
                 None | Some(Ok(Message::Close(_))) => break Ok(()),
                 Some(Ok(Message::Pong(_))) if stop == ProbeStop::Disconnect => {}
+                Some(Ok(message)) if is_usage_changed_notification(&message) => {}
                 Some(Ok(message)) => {
                     break Err(anyhow::anyhow!(
                         "{stop:?}: expected connection close before {message:?}"

@@ -13,7 +13,7 @@ use crate::model::triggers::{TriggersViewModel, escape_hidden_chars, format_requ
 use crate::theme::{colors, layout, tabular_figures, unit};
 use crate::ui::components::{Button, button};
 
-use super::{TriggersEvent, TriggersPage};
+use super::{TriggerNotice, TriggerNoticeTarget, TriggersEvent, TriggersPage};
 
 pub(super) const APPROVE_GUARD: Duration = Duration::from_millis(500);
 
@@ -40,7 +40,13 @@ pub(super) fn notify_new_pauses(
             } else {
                 format!("Heartbeat stopped: {}", st.text)
             };
-            cx.emit(TriggersEvent::Notify(msg));
+            cx.emit(TriggersEvent::Notify(TriggerNotice {
+                message: msg,
+                target: TriggerNoticeTarget::Trigger(crate::model::triggers::TriggerKey::new(
+                    crate::daemon_client::TriggerKind::Heartbeat,
+                    &hb.id,
+                )),
+            }));
         }
     }
     for schedule in &model.snapshot.schedules {
@@ -64,7 +70,13 @@ pub(super) fn notify_new_pauses(
             } else {
                 format!("Schedule stopped: {}", st.text)
             };
-            cx.emit(TriggersEvent::Notify(msg));
+            cx.emit(TriggersEvent::Notify(TriggerNotice {
+                message: msg,
+                target: TriggerNoticeTarget::Trigger(crate::model::triggers::TriggerKey::new(
+                    crate::daemon_client::TriggerKind::Schedule,
+                    &schedule.id,
+                )),
+            }));
         }
     }
     for watch in &model.snapshot.pr_watches {
@@ -83,10 +95,13 @@ pub(super) fn notify_new_pauses(
                 now_secs,
                 &model.client_timezone,
             );
-            cx.emit(TriggersEvent::Notify(format!(
-                "PR Watch stopped: {}",
-                st.text
-            )));
+            cx.emit(TriggersEvent::Notify(TriggerNotice {
+                message: format!("PR Watch stopped: {}", st.text),
+                target: TriggerNoticeTarget::Trigger(crate::model::triggers::TriggerKey::new(
+                    crate::daemon_client::TriggerKind::PrWatch,
+                    &watch.id,
+                )),
+            }));
         }
     }
 }

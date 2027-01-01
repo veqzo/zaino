@@ -1,6 +1,8 @@
 //! Shell integration and GPUI tests for the Triggers page (`#519`).
 
-pub(crate) use crate::ui::views::triggers::{TriggersEvent, TriggersPage};
+pub(crate) use crate::ui::views::triggers::{
+    TriggerNotice, TriggerNoticeTarget, TriggersEvent, TriggersPage,
+};
 
 use super::ZainoShell;
 
@@ -748,12 +750,12 @@ mod tests {
         let mock = Arc::new(MockDaemonClient::new());
         sample_triggers(&mock);
         let (window, rt) = open_triggers_shell(app, mock.clone()).await;
-        let received = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let received = Arc::new(std::sync::Mutex::new(Vec::<TriggerNotice>::new()));
         let sink_buf = received.clone();
         window
             .update(app, |shell, _, _| {
-                shell.notices.sink = Box::new(move |msg| {
-                    sink_buf.lock().expect("lock").push(msg);
+                shell.notices.trigger_sink = Box::new(move |notice| {
+                    sink_buf.lock().expect("lock").push(notice);
                 });
             })
             .expect("install notice sink");
@@ -821,17 +823,35 @@ mod tests {
         });
         let notices = received.lock().expect("lock").clone();
         assert!(
-            notices
-                .iter()
-                .any(|n| n.contains("Schedule needs approval")),
+            notices.iter().any(|n| {
+                n.message.contains("Schedule needs approval")
+                    && n.target == TriggerNoticeTarget::ScheduleRequest("req-n1".into())
+            }),
             "expected Schedule request notification, got {notices:?}"
         );
+        let pause_target =
+            TriggerNoticeTarget::Trigger(TriggerKey::new(TriggerKind::Schedule, "2"));
         assert!(
-            notices
-                .iter()
-                .any(|n| n.contains("Schedule paused") && n.contains("Usage limit")),
+            notices.iter().any(|n| {
+                n.message.contains("Schedule paused")
+                    && n.message.contains("Usage limit")
+                    && n.target == pause_target
+            }),
             "expected Schedule Usage limit pause notification, got {notices:?}"
         );
+        // Simulate clicking the pause notification from another route.
+        window
+            .update(app, |shell, window, cx| {
+                shell.activate_sidebar(SidebarItem::Lineups, window, cx);
+                assert_eq!(shell.state.route, NavRoute::Lineups);
+                shell.handle_trigger_notice_click(pause_target, window, cx);
+                assert_eq!(shell.state.route, NavRoute::Triggers);
+                assert_eq!(
+                    shell.triggers.read(cx).model.expanded,
+                    Some(TriggerKey::new(TriggerKind::Schedule, "2"))
+                );
+            })
+            .expect("route notification click");
     }
 
     #[gpui::test]
@@ -1101,60 +1121,63 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[expect(clippy::disallowed_methods, reason = "Live screenshot capture timeout")]
+    fn settle_capture(
+        app: &mut TestAppContext,
+        window: gpui::WindowHandle<ZainoShell>,
+        runtime: &Runtime,
+        ms: u64,
+    ) -> anyhow::Result<()> {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < until {
+            app.run_until_parked_with_frame();
+            runtime
+                .block_on(async { tokio::time::sleep(std::time::Duration::from_millis(5)).await });
+        }
+        window.update(app, |_, window, cx| {
+            crate::ui::full_redraw(window);
+            cx.notify();
+        })?;
+        app.run_until_parked_with_frame();
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn save_capture_png(
+        app: &mut TestAppContext,
+        window: gpui::WindowHandle<ZainoShell>,
+        path: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        let image = app
+            .capture_screenshot(window.into())
+            .context("cannot render Triggers view")?;
+        let img_size = image.size();
+        let mut pixels = image.into_bytes();
+        pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|pixel| pixel.swap(0, 2));
+        let rgba = image::RgbaImage::from_raw(
+            img_size.width.0.try_into()?,
+            img_size.height.0.try_into()?,
+            pixels,
+        )
+        .context("screenshot buffer size mismatch")?;
+        rgba.save(path)?;
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     #[ignore = "#519 requires a headless renderer"]
-    #[expect(clippy::disallowed_methods, reason = "Live screenshot capture timeout")]
     fn capture_triggers_view() -> anyhow::Result<()> {
         use crate::assets::{BundledFonts, ZainoAssets, register_bundled_fonts};
         use crate::ui::title_bar::TitleBarOs;
         use anyhow::Context as _;
         use gpui::{AppContext as _, TestBackgroundExecutorExt as _, px, size};
         use std::path::Path;
-        use std::time::{Duration, Instant};
-
-        fn settle(
-            app: &mut TestAppContext,
-            window: gpui::WindowHandle<ZainoShell>,
-            runtime: &Runtime,
-            ms: u64,
-        ) -> anyhow::Result<()> {
-            let until = Instant::now() + Duration::from_millis(ms);
-            while Instant::now() < until {
-                app.run_until_parked_with_frame();
-                runtime.block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
-            }
-            window.update(app, |_, window, cx| {
-                crate::ui::full_redraw(window);
-                cx.notify();
-            })?;
-            app.run_until_parked_with_frame();
-            Ok(())
-        }
-
-        fn save_png(
-            app: &mut TestAppContext,
-            window: gpui::WindowHandle<ZainoShell>,
-            path: &Path,
-        ) -> anyhow::Result<()> {
-            let image = app
-                .capture_screenshot(window.into())
-                .context("cannot render Triggers view")?;
-            let img_size = image.size();
-            let mut pixels = image.into_bytes();
-            pixels
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .for_each(|pixel| pixel.swap(0, 2));
-            let rgba = image::RgbaImage::from_raw(
-                img_size.width.0.try_into()?,
-                img_size.height.0.try_into()?,
-                pixels,
-            )
-            .context("screenshot buffer size mismatch")?;
-            rgba.save(path)?;
-            Ok(())
-        }
 
         let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/screenshots");
         std::fs::create_dir_all(&output)?;
@@ -1213,8 +1236,8 @@ mod tests {
             shell.activate_sidebar(SidebarItem::Triggers, window, cx);
             cx.notify();
         })?;
-        settle(&mut app, window, &runtime, 400)?;
-        save_png(&mut app, window, &output.join("529-triggers-page.png"))?;
+        settle_capture(&mut app, window, &runtime, 400)?;
+        save_capture_png(&mut app, window, &output.join("529-triggers-page.png"))?;
 
         // 2. Details (expanded run history)
         window.update(&mut app, |shell, _, cx| {
@@ -1223,8 +1246,8 @@ mod tests {
             });
             cx.notify();
         })?;
-        settle(&mut app, window, &runtime, 300)?;
-        save_png(&mut app, window, &output.join("529-triggers-details.png"))?;
+        settle_capture(&mut app, window, &runtime, 300)?;
+        save_capture_png(&mut app, window, &output.join("529-triggers-details.png"))?;
 
         // 3. Schedule request card
         client.set_schedule_requests(vec![zaino_protocol::ScheduleRequest {
@@ -1249,8 +1272,8 @@ mod tests {
             shell.reload_triggers(cx);
             cx.notify();
         })?;
-        settle(&mut app, window, &runtime, 300)?;
-        save_png(&mut app, window, &output.join("529-triggers-request.png"))?;
+        settle_capture(&mut app, window, &runtime, 300)?;
+        save_capture_png(&mut app, window, &output.join("529-triggers-request.png"))?;
 
         // 4. Create dialog
         window.update(&mut app, |shell, window, cx| {
@@ -1259,8 +1282,8 @@ mod tests {
             });
             cx.notify();
         })?;
-        settle(&mut app, window, &runtime, 250)?;
-        save_png(&mut app, window, &output.join("529-triggers-dialog.png"))?;
+        settle_capture(&mut app, window, &runtime, 250)?;
+        save_capture_png(&mut app, window, &output.join("529-triggers-dialog.png"))?;
 
         // 5. Composer trigger pill popover (on Session view)
         window.update(&mut app, |shell, _, cx| {
@@ -1272,8 +1295,8 @@ mod tests {
             shell.trigger_pill_open = true;
             cx.notify();
         })?;
-        settle(&mut app, window, &runtime, 300)?;
-        save_png(&mut app, window, &output.join("529-triggers-popover.png"))?;
+        settle_capture(&mut app, window, &runtime, 300)?;
+        save_capture_png(&mut app, window, &output.join("529-triggers-popover.png"))?;
 
         // 6. Empty state
         client.set_heartbeats(vec![]);
@@ -1286,8 +1309,8 @@ mod tests {
             shell.reload_triggers(cx);
             cx.notify();
         })?;
-        settle(&mut app, window, &runtime, 300)?;
-        save_png(&mut app, window, &output.join("529-triggers-empty.png"))?;
+        settle_capture(&mut app, window, &runtime, 300)?;
+        save_capture_png(&mut app, window, &output.join("529-triggers-empty.png"))?;
         Ok(())
     }
 }

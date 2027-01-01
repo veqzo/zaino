@@ -29,12 +29,26 @@ use crate::theme::{colors, unit};
 
 const COLUMN_MAX_WIDTH: f32 = 900.0;
 
+/// Target opened when the user clicks a trigger desktop notification (§18.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TriggerNoticeTarget {
+    Trigger(TriggerKey),
+    ScheduleRequest(String),
+}
+
+/// Desktop notification payload for a trigger event (§18.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TriggerNotice {
+    pub(crate) message: String,
+    pub(crate) target: TriggerNoticeTarget,
+}
+
 /// Events emitted by [`TriggersPage`] to the owning shell.
 pub(crate) enum TriggersEvent {
     Toast { text: String, is_error: bool },
     OpenSession(String),
     WaitingCountChanged,
-    Notify(String),
+    Notify(TriggerNotice),
 }
 
 /// Cached GPUI view for Heartbeats, Schedules, and PR Watches (§18).
@@ -78,6 +92,20 @@ impl TriggersPage {
         self.changed_request_notice = None;
         cx.emit(TriggersEvent::WaitingCountChanged);
         cx.notify();
+    }
+
+    pub(crate) fn reveal_target(&mut self, target: TriggerNoticeTarget, cx: &mut Context<Self>) {
+        match target {
+            TriggerNoticeTarget::Trigger(key) => {
+                self.model.expanded = Some(key.clone());
+                self.load_history(key, cx);
+                cx.notify();
+            }
+            TriggerNoticeTarget::ScheduleRequest(_) => {
+                self.model.expanded = None;
+                self.reload(cx);
+            }
+        }
     }
 
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
@@ -124,7 +152,10 @@ impl TriggersPage {
         for req in &self.model.snapshot.schedule_requests {
             let entry = self.request_shown_at.get(&req.id);
             if entry.is_none() {
-                cx.emit(TriggersEvent::Notify("Schedule needs approval".to_owned()));
+                cx.emit(TriggersEvent::Notify(TriggerNotice {
+                    message: "Schedule needs approval".to_owned(),
+                    target: TriggerNoticeTarget::ScheduleRequest(req.id.clone()),
+                }));
             }
             if entry.is_none_or(|(hash, _)| hash != &req.content_hash) {
                 self.request_shown_at

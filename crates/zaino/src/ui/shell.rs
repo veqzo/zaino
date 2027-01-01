@@ -1436,6 +1436,7 @@ impl ZainoShell {
         if self.notices.activation.is_none() {
             self.notices.active = window.is_window_active();
             self.report_focus();
+            self.start_trigger_notice_listener(window, cx);
             self.notices.activation =
                 Some(cx.observe_window_activation(window, |shell, window, _| {
                     shell.notices.active = window.is_window_active();

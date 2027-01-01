@@ -7533,6 +7533,7 @@ dependencies = [
  "iana-time-zone",
  "image",
  "nix",
+ "notify-rust",
  "process-wrap",
  "pulldown-cmark",
  "qrcode",

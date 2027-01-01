@@ -541,8 +541,8 @@ fn subscribe_triggers(shell: &ZainoShell, cx: &mut Context<ZainoShell>) {
                 shell.publish_sidebar_model(cx);
                 cx.notify();
             }
-            triggers::TriggersEvent::Notify(message) => {
-                (shell.notices.sink)(message.clone());
+            triggers::TriggersEvent::Notify(notice) => {
+                (shell.notices.trigger_sink)(notice.clone());
             }
         },
     )

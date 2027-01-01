@@ -1,10 +1,18 @@
+use super::triggers::{TriggerNotice, TriggerNoticeTarget};
 use super::{NavRoute, Tab, ZainoShell, daemons};
-use gpui::Context;
+use gpui::{Context, Window};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::{Semaphore, mpsc};
 use zaino_protocol::{AttentionKind, SessionAttention};
+
+const MAX_CLICK_WAITERS: usize = 8;
+const CLICK_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(super) struct Notices {
     pub(super) sink: Box<dyn Fn(String)>,
+    pub(super) trigger_sink: Box<dyn Fn(TriggerNotice)>,
+    pub(super) click_rx: Option<mpsc::Receiver<TriggerNoticeTarget>>,
     pub(super) active: bool,
     pub(super) activation: Option<gpui::Subscription>,
     pub(super) last_input: Option<Instant>,
@@ -14,10 +22,19 @@ pub(super) struct Notices {
 
 impl Notices {
     pub(super) fn new(runtime: tokio::runtime::Handle) -> Self {
+        let session_rt = runtime.clone();
+        let (click_tx, click_rx) = mpsc::channel(32);
+        let permits = Arc::new(Semaphore::new(MAX_CLICK_WAITERS));
         Self {
             sink: Box::new(move |message| {
-                drop(runtime.spawn(show(message)));
+                drop(session_rt.spawn(show(message)));
             }),
+            trigger_sink: Box::new(move |notice| {
+                let tx = click_tx.clone();
+                let sem = permits.clone();
+                drop(runtime.spawn(show_trigger_notice(notice, tx, sem)));
+            }),
+            click_rx: Some(click_rx),
             active: false,
             activation: None,
             last_input: None,
@@ -28,6 +45,44 @@ impl Notices {
 }
 
 impl ZainoShell {
+    pub(super) fn start_trigger_notice_listener(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut click_rx) = self.notices.click_rx.take() else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(target) =
+                futures_util::future::poll_fn(|cx| click_rx.poll_recv(cx)).await
+            {
+                if this
+                    .update_in(cx, |shell, window, cx| {
+                        shell.handle_trigger_notice_click(target, window, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn handle_trigger_notice_click(
+        &mut self,
+        target: TriggerNoticeTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.activate_window();
+        self.activate_sidebar(crate::model::SidebarItem::Triggers, window, cx);
+        self.triggers.update(cx, |page, cx| {
+            page.reveal_target(target, cx);
+        });
+    }
+
     pub(super) fn report_focus(&self) {
         let Some(client) = self.client.clone() else {
             return;
@@ -202,4 +257,77 @@ async fn show(message: String) {
     {
         drop(child.kill().await);
     }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+async fn show_trigger_notice(
+    notice: TriggerNotice,
+    click_tx: mpsc::Sender<TriggerNoticeTarget>,
+    permits: Arc<Semaphore>,
+) {
+    let Ok(_permit) = permits.try_acquire_owned() else {
+        tracing::debug!("trigger notification waiter limit reached");
+        return;
+    };
+    let handle = match notify_rust::Notification::new()
+        .summary("Zaino")
+        .body(&notice.message)
+        .action("default", "Open")
+        .show_async()
+        .await
+    {
+        Ok(handle) => handle,
+        Err(error) => {
+            tracing::debug!(%error, "failed to show trigger notification");
+            return;
+        }
+    };
+    let target = notice.target;
+    let wait = handle.wait_for_action_async(move |action| {
+        if action == "default" {
+            drop(click_tx.try_send(target));
+        }
+    });
+    if tokio::time::timeout(CLICK_TIMEOUT, wait).await.is_err() {
+        tracing::debug!("trigger notification click wait timed out");
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+async fn show_trigger_notice(
+    notice: TriggerNotice,
+    click_tx: mpsc::Sender<TriggerNoticeTarget>,
+    permits: Arc<Semaphore>,
+) {
+    let Ok(permit) = permits.try_acquire_owned() else {
+        tracing::debug!("trigger notification waiter limit reached");
+        return;
+    };
+    drop(tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let handle = match notify_rust::Notification::new()
+            .summary("Zaino")
+            .body(&notice.message)
+            .show()
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                tracing::debug!(%error, "failed to show trigger notification");
+                return;
+            }
+        };
+        handle.wait_for_action(|action| {
+            if action == "default" {
+                drop(click_tx.try_send(notice.target));
+            }
+        });
+    }));
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+async fn show_trigger_notice(
+    _: TriggerNotice,
+    _: mpsc::Sender<TriggerNoticeTarget>,
+    _: Arc<Semaphore>,
+) {
 }

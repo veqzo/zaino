@@ -21,7 +21,7 @@ pub(crate) struct ApprovalRequired;
 
 #[expect(clippy::disallowed_methods, reason = "Workspace script timeout")]
 pub(crate) fn run_script(
-    mcp: Option<&crate::paths::DaemonPaths>,
+    mcp: Option<(&crate::paths::DaemonPaths, bool)>,
     cwd: &Path,
     script: WorkspaceScript,
     cancellation: &CancellationToken,
@@ -47,7 +47,7 @@ pub(crate) fn run_script(
     };
     ensure!(!command.trim().is_empty(), "Workspace script is empty");
     ensure!(!cancellation.is_cancelled(), "Workspace script cancelled");
-    if let Some(paths) = mcp {
+    if let Some((paths, unattended)) = mcp {
         let name = match script {
             WorkspaceScript::Setup => "setup",
             WorkspaceScript::Check => "check",
@@ -57,6 +57,7 @@ pub(crate) fn run_script(
             cwd.to_str().context("invalid Workspace path")?,
             name,
             &command,
+            !unattended,
         )? {
             return Err(ApprovalRequired.into());
         }

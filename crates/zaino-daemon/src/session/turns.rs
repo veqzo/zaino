@@ -225,8 +225,8 @@ impl SessionManager {
     }
 
     async fn pump_messages(
-        &self,
-        entry: &SessionEntry,
+        self: &Arc<Self>,
+        entry: &Arc<SessionEntry>,
         acp: &Arc<AcpClient>,
         in_rx: &mut mpsc::UnboundedReceiver<AcpIncoming>,
         session_id: &str,
@@ -310,8 +310,8 @@ impl SessionManager {
     }
 
     async fn commit_updates(
-        &self,
-        entry: &SessionEntry,
+        self: &Arc<Self>,
+        entry: &Arc<SessionEntry>,
         acp: &Arc<AcpClient>,
         in_rx: &mut mpsc::UnboundedReceiver<AcpIncoming>,
         notice: &mut Option<zaino_harness::TurnFailure>,
@@ -331,6 +331,23 @@ impl SessionManager {
         let mut catalog_changed = false;
         for count in 1.. {
             catalog_changed |= self.apply_update(&mut guard, notice, &params).await;
+            if guard.active_turn.is_some()
+                && let Some(asking) = guard.unattended.as_ref().and_then(|c| c.asking)
+                && guard
+                    .dto
+                    .mode
+                    .as_ref()
+                    .is_none_or(|m| m.current_id != asking)
+            {
+                self.deny(
+                    &mut guard,
+                    zaino_protocol::DenialReason::AskingModeUnavailable,
+                );
+                let id = guard.dto.id.clone();
+                if self.cancel_active(entry, &mut guard, &id).is_err() {
+                    tracing::warn!("Failed to cancel unattended turn after mode change");
+                }
+            }
             if count == MAX_BATCH {
                 break;
             }

@@ -826,3 +826,42 @@ fn orchestration_child_result_escapes_unicode_angle_lookalikes() {
         );
     }
 }
+
+#[tokio::test]
+async fn schedule_waits_for_descendant_and_delivery_receipt() -> anyhow::Result<()> {
+    use std::sync::Arc;
+    let (manager, _tmp, mut child) = persisted_fixture().await?;
+    child.parent_id = Some("sess-1".into());
+    child.dto.id = "sess-2".into();
+    child.active_turn = Some(super::ActiveTurn::default());
+    let entry = Arc::new(super::SessionEntry {
+        attachments: tokio::sync::Mutex::default(),
+        calls: Arc::new(tokio::sync::Semaphore::new(super::MAX_CALLS)),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        record: tokio::sync::Mutex::new(child),
+        lifecycle: tokio::sync::Mutex::default(),
+    });
+    manager
+        .sessions
+        .write()
+        .await
+        .insert("sess-2".into(), entry.clone());
+    let ids = manager.session_tree("sess-1").await;
+    assert_eq!(ids, ["sess-1", "sess-2"]);
+    let entries = [
+        manager.lookup(&ids[0]).await?,
+        manager.lookup(&ids[1]).await?,
+    ];
+    assert!(super::schedule::schedule_busy(&entries).await);
+    {
+        let mut record = entry.record.lock().await;
+        record.active_turn = None;
+        record
+            .pending_results
+            .push_back(super::PendingResult::Interactive(1));
+    }
+    assert!(super::schedule::schedule_busy(&entries).await);
+    entry.record.lock().await.pending_results.clear();
+    assert!(!super::schedule::schedule_busy(&entries).await);
+    Ok(())
+}

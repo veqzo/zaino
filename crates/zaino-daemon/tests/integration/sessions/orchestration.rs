@@ -2123,3 +2123,67 @@ async fn mcp_cleanup_unsafe_checkout() -> anyhow::Result<()> {
     assert!(path.join("README.md").exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn unattended_tools_require_existing_approval() -> anyhow::Result<()> {
+    let (clock, rx) = tokio::sync::watch::channel(1_800_000_000);
+    let (daemon, mut ws, parent, server) = lead_with_clock(&[], Some(rx)).await?;
+    daemon.handle.register_test_harness(Arc::new(ScriptedLead));
+    let repo = daemon.tmp.path().join("repo");
+    let file = repo.join("zaino.toml");
+    std::fs::write(
+        &file,
+        "[scripts]\ncheck='echo approved'\nsetup='echo setup'\n",
+    )?;
+    for args in [
+        vec!["add", "zaino.toml"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "fixture",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()?
+                .status
+                .success()
+        );
+    }
+    refused(&server, "run_check", json!({})).await?;
+    approve(&mut ws, "check").await?;
+    let item=send_rpc(&mut ws,10,"heartbeat.create",Some(json!({"session_id":parent["id"],"prompt":"wait for child","trigger":{"at":1_800_000_001},"max_runs":1}))).await?;
+    clock.send(1_800_000_001)?;
+    wait_for_event(&mut ws, |e| e["event"]["text"] == "holding open").await?;
+    assert_eq!(call(&server, "run_check", json!({})).await?["exit_code"], 0);
+    std::fs::write(file, "[scripts]\ncheck='echo changed'\n")?;
+    for (name, args) in [
+        ("run_check", json!({})),
+        ("create_workspace", json!({"branch":"feature"})),
+        ("archive_session", json!({"force":true})),
+        ("archive_workspace", json!({"force":true})),
+    ] {
+        assert!(refused(&server, name, args).await?.contains("Unattended"));
+    }
+    let list = send_rpc(&mut ws, 20, "config.approve", Some(json!({"ids":[]}))).await?;
+    assert_eq!(list["result"]["pending_approvals"], json!([]));
+    let history = send_rpc(
+        &mut ws,
+        21,
+        "heartbeat.history",
+        Some(json!({"id":item["result"]["id"]})),
+    )
+    .await?;
+    assert_eq!(
+        history["result"][0]["reason"],
+        "interactive_permission_required"
+    );
+    daemon.handle.shutdown().await;
+    Ok(())
+}

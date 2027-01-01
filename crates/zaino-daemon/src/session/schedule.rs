@@ -7,6 +7,22 @@ use zaino_protocol::{
 };
 
 impl SessionManager {
+    pub(crate) fn retained_limit(&self, id: &str) -> bool {
+        let prefix = format!("schedule-{id}-");
+        self.workspaces.list().map_or(true, |workspaces| {
+            workspaces
+                .iter()
+                .filter(|w| {
+                    w.managed_worktree
+                        && w.name
+                            .strip_prefix(&prefix)
+                            .is_some_and(|at| at.parse::<i64>().is_ok())
+                })
+                .count()
+                >= 5
+        })
+    }
+
     pub(crate) async fn schedule_harness(&self, config: &ScheduleCreate) -> Option<String> {
         self.workspaces.get(&config.workspace_id).ok()?;
         let paths = self.paths.clone();
@@ -75,62 +91,95 @@ impl SessionManager {
             Ok(session) => self.wake(&session.id, config.prompt, run).await,
             Err(error) => Err(error),
         };
-        let (outcome, reason) = match result {
-            Ok(session) => self.wait_for_schedule(&session.id).await,
+        self.finish_schedule(
+            &config.workspace_id,
+            config.auto_archive,
+            workspace.id,
+            &branch,
+            session_id,
+            result,
+        )
+        .await
+    }
+
+    async fn finish_schedule(
+        &self,
+        source: &str,
+        auto_archive: bool,
+        workspace_id: String,
+        branch: &str,
+        session_id: Option<String>,
+        result: Result<zaino_protocol::SessionDto, SessionError>,
+    ) -> (RunOutcome, Option<DenialReason>, Option<ScheduleResult>) {
+        let (mut outcome, mut reason) = match result {
+            Ok(_) => (RunOutcome::Submitted, None),
             Err(SessionError::UnattendedRefused(reason)) => (RunOutcome::Refused, Some(reason)),
             Err(_) => (RunOutcome::Failed, None),
         };
-        let archive = if config.auto_archive || !matches!(outcome, RunOutcome::Submitted) {
-            match self
-                .archive_schedule(
-                    &config.workspace_id,
-                    &workspace.id,
-                    &branch,
-                    session_id.as_deref(),
-                )
+        let mut events = self.notifications.subscribe();
+        let archive = loop {
+            let workspace_guard = self.workspaces.lifecycle.write().await;
+            let tree_guard = self.tree.lock().await;
+            let tree = match &session_id {
+                Some(id) => self.session_tree(id).await,
+                None => Vec::new(),
+            };
+            let entries = {
+                let sessions = self.sessions.read().await;
+                tree.iter()
+                    .filter_map(|id| sessions.get(id).cloned())
+                    .collect::<Vec<_>>()
+            };
+            let mut guards = Vec::new();
+            for entry in &entries {
+                guards.push(entry.lifecycle.lock().await);
+            }
+            // Block new MCP calls between the idle check and process shutdown.
+            let permits = if schedule_busy(&entries).await {
+                None
+            } else {
+                entries
+                    .iter()
+                    .flat_map(|entry| (0..super::MAX_CALLS).map(move |_| entry.calls.try_acquire()))
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()
+            };
+            if permits.is_none() {
+                drop(permits);
+                drop(guards);
+                drop(tree_guard);
+                drop(workspace_guard);
+                // A receipt can clear without a Session event.
+                let _event =
+                    tokio::time::timeout(std::time::Duration::from_secs(1), events.recv()).await;
+                continue;
+            }
+            for entry in entries.iter().rev() {
+                if stop_schedule_agent(entry).await && reason.is_none() {
+                    outcome = RunOutcome::Refused;
+                    reason = Some(DenialReason::InteractivePermissionRequired);
+                }
+            }
+            if !auto_archive && matches!(outcome, RunOutcome::Submitted) {
+                break "disabled";
+            }
+            break match self
+                .archive_schedule(source, &workspace_id, branch, &tree)
                 .await
             {
                 Ok(()) => "archived",
                 Err(reason) => reason,
-            }
-        } else {
-            "disabled"
+            };
         };
         (
             outcome,
             reason,
             Some(ScheduleResult {
-                workspace_id: workspace.id,
+                workspace_id,
                 session_id,
                 archive: archive.into(),
             }),
         )
-    }
-
-    async fn wait_for_schedule(&self, id: &str) -> (RunOutcome, Option<DenialReason>) {
-        let Ok(entry) = self.lookup(id).await else {
-            return (RunOutcome::Failed, None);
-        };
-        let mut events = self.notifications.subscribe();
-        loop {
-            let record = entry.record.lock().await;
-            if record.active_turn.is_none() {
-                if record.unattended.as_ref().is_some_and(|run| run.denied) {
-                    return (
-                        RunOutcome::Refused,
-                        Some(DenialReason::InteractivePermissionRequired),
-                    );
-                }
-                return (RunOutcome::Submitted, None);
-            }
-            drop(record);
-            if matches!(
-                events.recv().await,
-                Err(tokio::sync::broadcast::error::RecvError::Closed)
-            ) {
-                return (RunOutcome::Failed, None);
-            }
-        }
     }
 
     async fn archive_schedule(
@@ -138,9 +187,8 @@ impl SessionManager {
         source: &str,
         id: &str,
         branch: &str,
-        session: Option<&str>,
+        tree: &[String],
     ) -> Result<(), &'static str> {
-        let _guard = self.workspaces.lifecycle.write().await;
         let sessions = self
             .list(SessionListParams {
                 workspace_id: Some(id.into()),
@@ -149,7 +197,7 @@ impl SessionManager {
             .await
             .map_err(|_| "Session lookup failed")?;
         if sessions.iter().any(|s| {
-            Some(s.id.as_str()) != session
+            !tree.contains(&s.id)
                 || !matches!(s.state, SessionStateKind::Idle | SessionStateKind::Error)
         }) {
             return Err("Workspace in use");
@@ -165,8 +213,8 @@ impl SessionManager {
             })
         };
         check(false).await.map_err(|_| "archive check failed")??;
-        if let Some(id) = session {
-            self.archive(id)
+        if let Some(id) = tree.first() {
+            self.archive_tree(id, tree, true)
                 .await
                 .map_err(|_| "Session archive failed")?;
         }
@@ -175,6 +223,37 @@ impl SessionManager {
         self.notifications.lists_changed();
         Ok(())
     }
+}
+
+async fn stop_schedule_agent(entry: &super::SessionEntry) -> bool {
+    let (acp, relay, denied) = {
+        let mut record = entry.record.lock().await;
+        (
+            record.acp.take(),
+            record.relay.take(),
+            record.unattended.as_ref().is_some_and(|run| run.denied),
+        )
+    };
+    if let Some(acp) = acp {
+        acp.kill_and_reap().await;
+    }
+    if let Some(relay) = relay {
+        relay.stop().await;
+    }
+    denied
+}
+
+pub(super) async fn schedule_busy(entries: &[Arc<super::SessionEntry>]) -> bool {
+    for entry in entries {
+        let record = entry.record.lock().await;
+        if record.active_turn.is_some()
+            || !record.pending_results.is_empty()
+            || !record.queue.is_empty()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn archive_reason(error: &anyhow::Error) -> &'static str {

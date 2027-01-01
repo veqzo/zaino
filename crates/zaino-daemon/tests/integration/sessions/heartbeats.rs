@@ -330,6 +330,8 @@ async fn unattended_turn_forces_asking_mode_and_restores_user_choice() -> anyhow
     })
     .await?;
     wait_for_event(&mut ws, |e| e["event"]["state"] == "idle").await?;
+    let idle = rpc(&mut ws, METHOD_SESSION_GET, json!({"session_id":session})).await?;
+    assert_eq!(idle["session"]["mode"]["current_id"], "default");
     let mut observer = h.connect().await?;
     initialize_v3(&mut observer, 1).await?;
     rpc(
@@ -466,3 +468,58 @@ async fn paused_schedules_stay_unchanged_until_resume_skips_elapsed_ticks() -> a
 }
 
 mod schedules;
+
+#[tokio::test]
+async fn damaged_registry_disables_only_triggers() -> anyhow::Result<()> {
+    let (clock, h, _, _) = fixture("echo").await?;
+    h.handle.shutdown().await;
+    let path = h.tmp.path().join("data/heartbeats.json");
+    std::fs::write(&path, b"{bad")?;
+    let h = server(h.tmp, false, &clock).await?;
+    let (h, mut ws, _) = create_fake(h, "echo", Vec::new()).await?;
+    for method in [METHOD_HEARTBEAT_LIST, "schedule.list"] {
+        let reply = send_rpc(&mut ws, 42, method, Some(json!({}))).await?;
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("heartbeats.json"))
+        );
+    }
+    h.handle.shutdown().await;
+    assert_eq!(std::fs::read(path)?, b"{bad");
+    Ok(())
+}
+
+#[tokio::test]
+async fn wrong_mode_refuses_prompt_or_cancels_active_turn() -> anyhow::Result<()> {
+    for scenario in ["wrong_mode", "leave_asking"] {
+        let (clock, h, mut ws, session) = fixture(scenario).await?;
+        let id = create(&mut ws, &session, json!({"at":START+1}), 1).await?;
+        clock.send(START + 1)?;
+        wait_for_event(&mut ws, |e| {
+            e["event"]["update"]["message"] == "Harness refused asking mode"
+        })
+        .await?;
+        if scenario == "leave_asking" {
+            wait_for_event(&mut ws, |e| e["event"]["state"] == "idle").await?;
+        }
+        let history = completed_history(&mut ws, id).await?;
+        assert_eq!(history[0]["reason"], "asking_mode_unavailable");
+        let replay = rpc(
+            &mut ws,
+            METHOD_SESSION_SUBSCRIBE,
+            json!({"session_id":session}),
+        )
+        .await?;
+        assert_eq!(
+            replay["events"]
+                .as_array()
+                .context("events")?
+                .iter()
+                .any(|e| e["event"]["kind"] == "prompt_submitted"),
+            scenario == "leave_asking"
+        );
+        h.handle.shutdown().await;
+    }
+    Ok(())
+}

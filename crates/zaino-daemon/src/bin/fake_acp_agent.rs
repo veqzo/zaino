@@ -706,6 +706,15 @@ impl Agent<'_> {
         Ok(None)
     }
 
+    fn report_plan_mode(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        send_session_update(
+            &mut self.stdout,
+            &self.session_id,
+            &json!({"sessionUpdate":"current_mode_update","currentModeId":"plan"}),
+        )?;
+        Ok(())
+    }
+
     fn set_selection(
         &mut self,
         id: Option<Value>,
@@ -724,7 +733,9 @@ impl Agent<'_> {
         });
         let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
         if accepted {
-            if self.bad_behavior == Some(BadBehavior::ReportsDifferentSelection) {
+            if self.scenario == "wrong_mode" {
+                self.report_plan_mode()?;
+            } else if self.bad_behavior == Some(BadBehavior::ReportsDifferentSelection) {
                 let update = if method == "session/set_model" {
                     json!({
                         "sessionUpdate": "current_model_update",
@@ -1025,10 +1036,14 @@ impl Agent<'_> {
             "steering" => self.steering_turn()?,
             "images" if prompt_text == "hold" => self.slow_reply(None)?,
             "slow_reply" => self.slow_reply(attachment.filter(|_| prompt_text == "review"))?,
-            "hold_open" | "orchestration"
-                if (self.scenario == "hold_open" && !(self.ignore_cancel && self.loaded))
+            "hold_open" | "orchestration" | "leave_asking"
+                if self.scenario == "leave_asking"
+                    || (self.scenario == "hold_open" && !(self.ignore_cancel && self.loaded))
                     || matches!(prompt_text, "wait for child" | "fail after child") =>
             {
+                if self.scenario == "leave_asking" {
+                    self.report_plan_mode()?;
+                }
                 send_update(&mut self.stdout, &self.session_id, "holding open")?;
                 while let Ok(Some(next_msg)) = self.rx.recv() {
                     if next_msg.get("method").and_then(Value::as_str) == Some("session/cancel") {

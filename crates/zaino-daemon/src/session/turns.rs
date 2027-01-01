@@ -397,14 +397,10 @@ impl SessionManager {
         guard: &mut SessionRecord,
     ) {
         if guard.active_turn.is_some()
-            && let Some(asking) = guard.unattended.as_ref().and_then(|c| c.asking)
-            && guard
-                .dto
-                .mode
-                .as_ref()
-                .is_none_or(|m| m.current_id != asking)
+            && let Some(context) = &guard.unattended
+            && guard.dto.mode.as_ref().map(|m| m.current_id.as_str()) != context.required.as_deref()
         {
-            self.deny(guard, zaino_protocol::DenialReason::AskingModeUnavailable);
+            self.deny(guard, zaino_protocol::DenialReason::ModeUnavailable);
             let id = guard.dto.id.clone();
             if self.cancel_active(entry, guard, &id).is_err() {
                 tracing::warn!("Failed to cancel unattended turn after mode change");

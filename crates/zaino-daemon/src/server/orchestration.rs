@@ -391,6 +391,9 @@ async fn trigger_tool(
     args: &Value,
     auth: &str,
 ) -> Result<Value, String> {
+    if matches!(name, "create_heartbeat" | "create_schedule") && args.get("mode").is_some() {
+        return Err("Only users can set the trigger mode".into());
+    }
     let result = match name {
         "create_heartbeat" => {
             state

@@ -64,6 +64,9 @@ impl WakeArgs {
 pub(super) enum HeartbeatCommand {
     /// Read the prompt from stdin to wake a Session.
     Create {
+        /// Harness mode ID for unattended turns.
+        #[arg(long)]
+        mode: Option<String>,
         session_id: String,
         #[command(flatten)]
         wake: WakeArgs,
@@ -89,6 +92,7 @@ impl HeartbeatCommand {
     pub(super) fn run(self, out: &mut dyn Write) -> Result<()> {
         let (method, params) = match self {
             Self::Create {
+                mode,
                 session_id,
                 wake,
                 max_runs,
@@ -97,6 +101,7 @@ impl HeartbeatCommand {
                 (
                     Method::HeartbeatCreate,
                     serde_json::to_value(HeartbeatCreate {
+                        mode,
                         session_id,
                         prompt,
                         trigger,
@@ -117,6 +122,9 @@ impl HeartbeatCommand {
 pub(super) enum ScheduleCommand {
     /// Read the prompt from stdin to start a Session in a new worktree.
     Create {
+        /// Harness mode ID for unattended turns.
+        #[arg(long)]
+        mode: Option<String>,
         workspace_id: String,
         role: String,
         #[command(flatten)]
@@ -144,6 +152,7 @@ impl ScheduleCommand {
     pub(super) fn run(self, out: &mut dyn Write) -> Result<()> {
         let (method, params) = match self {
             Self::Create {
+                mode,
                 workspace_id,
                 wake,
                 role,
@@ -153,6 +162,7 @@ impl ScheduleCommand {
                 (
                     Method::ScheduleCreate,
                     serde_json::to_value(ScheduleCreate {
+                        mode,
                         workspace_id,
                         prompt,
                         trigger,
@@ -174,6 +184,9 @@ impl ScheduleCommand {
 pub(super) enum PrWatchCommand {
     /// Watch OWNER/REPO and pull request NUMBER for a Session.
     Create {
+        /// Harness mode ID for unattended turns.
+        #[arg(long)]
+        mode: Option<String>,
         session_id: String,
         repo: String,
         number: u64,
@@ -199,6 +212,7 @@ impl PrWatchCommand {
     pub(super) fn run(self, out: &mut dyn Write) -> Result<()> {
         let (method, params) = match self {
             Self::Create {
+                mode,
                 session_id,
                 repo,
                 number,
@@ -206,6 +220,7 @@ impl PrWatchCommand {
             } => (
                 Method::PrWatchCreate,
                 serde_json::to_value(zaino_protocol::PrWatchCreate {
+                    mode,
                     session_id,
                     repo,
                     number,

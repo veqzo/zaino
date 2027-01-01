@@ -150,6 +150,12 @@ The same directory holds the Workspace registry, `workspaces.json`. Its optional
 
 The Daemon stores Heartbeats, PR Watches, Schedules, saved prompts, run history and exhausted Usage windows in `heartbeats.json` in its OS data directory. Only the current user can access the file. It never syncs with the Store.
 
+All three create commands accept `--mode <id>`. The optional `config.mode` field holds a Harness mode ID of up to 256 UTF-8 bytes. Blank IDs and control characters are invalid. Records without this field use the Harness asking mode. If the Harness has no asking mode, the Session keeps the user's mode. The Daemon refuses a run if the Harness cannot use the required mode.
+
+The Daemon denies permission requests. Repository rules and hooks still apply. A mode that skips prompts runs every command. A PR Watch prompt includes text from other people.
+
+Before switching modes, the Daemon saves the user's mode in the optional `restore_mode` field in the Session's `meta.json`. A failed restore blocks the next interactive prompt and keeps the saved mode for retry. Pending child results can include the trigger Session ID (`run.root`) and mode (`run.mode`). Older receipts without these fields use the default.
+
 A Schedule stores the source Workspace ID and Role. At each run the Daemon reads the active Lineup. A Usage reset trigger watches the Harness assigned at creation. Up to ten Schedules can be active, including Schedules waiting for automatic resume after a Usage limit. Manual pause releases a slot.
 
 Read the prompt from stdin for both commands. For example, in a POSIX shell, redirect a local file.

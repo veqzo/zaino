@@ -73,6 +73,7 @@ pub(crate) enum CreateTriggerRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CreateTriggerForm {
     pub(crate) kind: TriggerKind,
+    pub(crate) mode: String,
     pub(crate) target_id: String,
     pub(crate) role: String,
     pub(crate) repo: String,
@@ -90,6 +91,7 @@ impl CreateTriggerForm {
     pub(crate) fn new(kind: TriggerKind) -> Self {
         Self {
             kind,
+            mode: String::new(),
             target_id: String::new(),
             role: "implementer".to_owned(),
             repo: String::new(),
@@ -106,6 +108,8 @@ impl CreateTriggerForm {
 
     pub(crate) fn build_request(&self) -> Result<CreateTriggerRequest, String> {
         let target = self.target_id.trim();
+        let mode = (!self.mode.is_empty()).then(|| self.mode.clone());
+        zaino_protocol::heartbeat::validate_trigger_mode(mode.as_deref())?;
         match self.kind {
             TriggerKind::Heartbeat => {
                 if target.is_empty() {
@@ -118,6 +122,7 @@ impl CreateTriggerForm {
                 let max_runs = parse_positive_u32(&self.max_runs, "max runs")?;
                 let trigger = self.parse_time_trigger()?;
                 Ok(CreateTriggerRequest::Heartbeat(HeartbeatCreate {
+                    mode,
                     session_id: target.to_owned(),
                     prompt: prompt.to_owned(),
                     trigger,
@@ -138,6 +143,7 @@ impl CreateTriggerForm {
                 }
                 let trigger = self.parse_time_trigger()?;
                 Ok(CreateTriggerRequest::Schedule(ScheduleCreate {
+                    mode,
                     workspace_id: target.to_owned(),
                     role: role.to_owned(),
                     prompt: prompt.to_owned(),
@@ -162,6 +168,7 @@ impl CreateTriggerForm {
                     .ok_or_else(|| "Enter a valid PR number.".to_owned())?;
                 let max_runs = parse_positive_u32(&self.max_runs, "max runs")?;
                 Ok(CreateTriggerRequest::PrWatch(PrWatchCreate {
+                    mode,
                     session_id: target.to_owned(),
                     repo: repo.to_owned(),
                     number,
@@ -206,6 +213,7 @@ fn parse_positive_u32(raw: &str, label: &str) -> Result<u32, String> {
 /// View model owned by [`crate::ui::shell::triggers::TriggersPage`].
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TriggersViewModel {
+    pub(crate) session_modes: BTreeMap<String, Vec<zaino_protocol::SessionSelectionOption>>,
     pub(crate) snapshot: TriggersSnapshot,
     pub(crate) loading: bool,
     pub(crate) load_error: Option<String>,
@@ -289,8 +297,7 @@ impl TriggersViewModel {
 /// Exact Daemon refusal text for a [`DenialReason`] (`unattended.rs`).
 pub(crate) const fn denial_reason_text(reason: DenialReason) -> &'static str {
     match reason {
-        DenialReason::UnsafeHarness => "Harness cannot guarantee unattended approvals",
-        DenialReason::AskingModeUnavailable => "Harness refused asking mode",
+        DenialReason::ModeUnavailable => "Harness did not offer, accept or keep the required mode",
         DenialReason::InteractivePermissionRequired => {
             "Unattended turn denied interactive permission"
         }
@@ -367,12 +374,14 @@ mod tests {
         let mut hb = CreateTriggerForm::new(TriggerKind::Heartbeat);
         assert!(hb.build_request().is_err());
         hb.target_id = "sess-1".into();
+        hb.mode = "plan".into();
         hb.prompt = "Check CI".into();
         hb.rule_value = "*/5 * * * *".into();
         hb.max_runs = "5".into();
         assert_eq!(
             hb.build_request(),
             Ok(CreateTriggerRequest::Heartbeat(HeartbeatCreate {
+                mode: Some("plan".into()),
                 session_id: "sess-1".into(),
                 prompt: "Check CI".into(),
                 trigger: TimeTrigger::Cron("*/5 * * * *".into()),
@@ -388,6 +397,7 @@ mod tests {
         assert_eq!(
             sched.build_request(),
             Ok(CreateTriggerRequest::Schedule(ScheduleCreate {
+                mode: None,
                 workspace_id: "ws-1".into(),
                 role: "reviewer".into(),
                 prompt: "Nightly triage".into(),
@@ -404,6 +414,7 @@ mod tests {
         assert_eq!(
             watch.build_request(),
             Ok(CreateTriggerRequest::PrWatch(PrWatchCreate {
+                mode: None,
                 session_id: "sess-2".into(),
                 repo: "veqzo/zaino".into(),
                 number: 519,
@@ -418,12 +429,8 @@ mod tests {
     #[test]
     fn maps_denial_reasons_to_daemon_text() {
         assert_eq!(
-            denial_reason_text(DenialReason::UnsafeHarness),
-            "Harness cannot guarantee unattended approvals"
-        );
-        assert_eq!(
-            denial_reason_text(DenialReason::AskingModeUnavailable),
-            "Harness refused asking mode"
+            denial_reason_text(DenialReason::ModeUnavailable),
+            "Harness did not offer, accept or keep the required mode"
         );
         assert_eq!(
             denial_reason_text(DenialReason::InteractivePermissionRequired),

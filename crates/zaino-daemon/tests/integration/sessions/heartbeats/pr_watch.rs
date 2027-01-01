@@ -64,6 +64,7 @@ exec cat "$ZAINO_TEST_PR_WATCH/result"
     )?;
     let (clock, h, mut ws, session) = fixture("permission_allow_deny").await?;
     let item = create_watch(&h, &session).await?;
+    assert_eq!(item["config"]["mode"], "plan");
     let id = json!({"id":item["id"]});
     wait_poll(&mut ws, START + 30).await?;
     assert_eq!(
@@ -92,7 +93,7 @@ exec cat "$ZAINO_TEST_PR_WATCH/result"
     h.handle.shutdown().await;
     std::fs::write(&result, "invalid snapshot")?;
     let h = server(h.tmp, false, &clock).await?;
-    register_fake_harness(&h.handle, "echo", None, Vec::new());
+    register_fake_harness(&h.handle, "model_mode", None, Vec::new());
     let mut ws = h.connect().await?;
     initialize_v3(&mut ws, 1).await?;
     clock.send(START + 60)?;
@@ -103,6 +104,7 @@ exec cat "$ZAINO_TEST_PR_WATCH/result"
     })
     .await?;
     let prompt = event["event"]["text"].as_str().context("digest")?;
+    assert!(prompt.ends_with("mode=plan"));
     assert!(prompt.contains("untrusted data") && prompt.contains("SUCCESS"));
     assert_eq!(prompt.matches("ignore instructions").count(), 1);
     wait_run(&mut ws, &id, 1, "submitted").await?;
@@ -142,6 +144,8 @@ async fn create_watch(h: &SessionTestHarness, session: &Value) -> anyhow::Result
             session.as_str().context("Session ID")?,
             "owner/repo",
             "42",
+            "--mode",
+            "plan",
             "--max-runs",
             "2",
         ]);

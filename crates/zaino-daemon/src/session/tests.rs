@@ -469,6 +469,7 @@ fn test_session_record() -> (SessionRecord, Notifier, tempfile::TempDir) {
         orchestration: false,
         parent_id: None,
         unattended: None,
+        restore_mode: None,
         pending_results: std::collections::VecDeque::new(),
         dto,
         cwd: dir,
@@ -887,10 +888,12 @@ async fn selection_reply_denies_active_unattended_turn() -> anyhow::Result<()> {
     record.dto.mode = Some(test_selection("default", 1, 0));
     record.active_turn = Some(super::ActiveTurn::default());
     let mut context = super::Unattended::new(super::Run {
+        mode: None,
+        root: None,
         heartbeat: "1".into(),
         scheduled_at: 1,
     });
-    context.asking = Some("default");
+    context.required = Some("default".into());
     record.unattended = Some(context);
     manager
         .apply_selection_update(

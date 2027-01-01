@@ -54,6 +54,10 @@ pub(super) fn render_section(kind: TriggerKind, rows: Vec<Div>, empty: &'static 
     section
 }
 
+fn mode_label(mode: Option<&str>) -> String {
+    mode.map_or_else(|| "Default mode".into(), |id| format!("Mode {id}"))
+}
+
 pub(super) fn render_heartbeat_row(
     item: &Heartbeat,
     model: &TriggersViewModel,
@@ -64,7 +68,11 @@ pub(super) fn render_heartbeat_row(
     render_trigger_card(
         TriggerKind::Heartbeat,
         &item.id,
-        &format!("Session {}", item.config.session_id),
+        &format!(
+            "Session {} · {}",
+            item.config.session_id,
+            mode_label(item.config.mode.as_deref())
+        ),
         &format!(
             "{} · {}",
             format_time_trigger(&item.config.trigger),
@@ -96,7 +104,12 @@ pub(super) fn render_schedule_row(
     render_trigger_card(
         TriggerKind::Schedule,
         &item.id,
-        &format!("{} · {}", item.config.workspace_id, item.config.role),
+        &format!(
+            "{} · {} · {}",
+            item.config.workspace_id,
+            item.config.role,
+            mode_label(item.config.mode.as_deref())
+        ),
         &format!(
             "{} · {archive} · {}",
             format_time_trigger(&item.config.trigger),
@@ -124,7 +137,11 @@ pub(super) fn render_pr_watch_row(
         TriggerKind::PrWatch,
         &item.id,
         &format!("{}#{}", item.config.repo, item.config.number),
-        &format!("Session {}", item.config.session_id),
+        &format!(
+            "Session {} · {}",
+            item.config.session_id,
+            mode_label(item.config.mode.as_deref())
+        ),
         item.next_run,
         item.pause_reason.as_deref(),
         item.created_by.as_deref(),
@@ -525,4 +542,10 @@ fn render_history_entry(run: &HeartbeatRun, fonts: &FontFamilies) -> Div {
         );
     }
     row
+}
+#[cfg(test)]
+#[test]
+fn row_distinguishes_explicit_mode_from_default() {
+    assert_eq!(mode_label(Some("plan")), "Mode plan");
+    assert_eq!(mode_label(None), "Default mode");
 }

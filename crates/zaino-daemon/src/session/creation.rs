@@ -139,13 +139,6 @@ impl SessionManager {
             }
         })?;
 
-        if run.is_some() && parent_id.is_none() && adapter.unattended_mode().is_none() {
-            return Err(SessionError::UnattendedRefused(
-                zaino_protocol::DenialReason::UnsafeHarness,
-            ));
-        }
-        self.check_child_permissions(parent_id.as_deref(), run.as_ref(), adapter.as_ref())
-            .await?;
         let cwd = PathBuf::from(&workspace.path);
         let seq_num = self.next_session_seq.fetch_add(1, Ordering::Relaxed);
         let session_id = format!("sess-{seq_num}");
@@ -201,6 +194,7 @@ impl SessionManager {
             harness,
             parent_id,
             unattended: run.map(super::Unattended::new),
+            restore_mode: None,
             pending_results: std::collections::VecDeque::new(),
             login_mode: launch.login_mode,
             orchestration: launch.orchestration,

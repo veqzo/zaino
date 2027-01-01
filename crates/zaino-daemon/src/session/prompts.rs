@@ -296,6 +296,7 @@ impl SessionManager {
                 return Ok(record.dto.clone());
             }
             if !paths.is_empty()
+                || record.unattended.is_some()
                 || record.dto.archived
                 || record
                     .active_turn
@@ -480,9 +481,9 @@ impl SessionManager {
         let mut retried = false;
         let (dto_snapshot, turn_id, acp, agent_session_id) = loop {
             let _lifecycle = entry.lifecycle.lock().await;
-            let (acp, agent_session_id, mode) =
-                self.ensure_live_agent(session_id, &entry, run).await?;
-            self.force_asking_mode(&entry, &acp, &agent_session_id, mode)
+            let (acp, agent_session_id) = self.ensure_live_agent(session_id, &entry, run).await?;
+            let mode = self
+                .prepare_mode(&entry, &acp, &agent_session_id, run)
                 .await?;
             #[cfg(any(test, feature = "test-support"))]
             if let Err(err) = wait_for_test_admission_gate(self.paths.data_dir()).await {
@@ -513,7 +514,7 @@ impl SessionManager {
                 continue;
             }
 
-            self.verify_prompt_mode(&mut guard, mode)?;
+            self.verify_prompt_mode(&mut guard, mode, run.is_some())?;
             self.record_prompt(&mut guard, source, &text, &mut paths)?;
             let turn_id = self.next_turn_seq.fetch_add(1, Ordering::Relaxed);
             guard.active_turn = Some(ActiveTurn {
@@ -610,12 +611,11 @@ impl SessionManager {
         session_id: &str,
         entry: &Arc<SessionEntry>,
         run: Option<&super::Run>,
-    ) -> Result<(Arc<AcpClient>, String, Option<&'static str>), SessionError> {
-        let mode;
+    ) -> Result<(Arc<AcpClient>, String), SessionError> {
         let (harness_id, cwd, agent_session_id, role, enabled) = {
             let mut guard = entry.record.lock().await;
             check_admission(&guard.dto, session_id)?;
-            mode = self.admit_permissions(&mut guard, run)?;
+            Self::admit_permissions(&mut guard, run)?;
             let Some(agent_session_id) = guard.agent_session_id.clone() else {
                 return Err(SessionError::ReadOnly {
                     id: session_id.to_owned(),
@@ -624,7 +624,7 @@ impl SessionManager {
             };
 
             if let Some(acp) = guard.acp.clone() {
-                return Ok((acp, agent_session_id, mode));
+                return Ok((acp, agent_session_id));
             }
 
             (
@@ -731,7 +731,7 @@ impl SessionManager {
         if let Some(discovery) = agent.discovery {
             spawn_missing_tools_warning(Arc::clone(entry), self.notifications.clone(), discovery);
         }
-        Ok((acp, agent_session_id, mode))
+        Ok((acp, agent_session_id))
     }
 }
 
@@ -740,7 +740,9 @@ fn stored_selections(guard: &super::SessionRecord) -> Vec<(SelectionKind, String
     if let Some(selection) = &guard.dto.model {
         stored.push((SelectionKind::Model, selection.current_id.clone()));
     }
-    if let Some(selection) = &guard.dto.mode {
+    if let Some(mode) = &guard.restore_mode {
+        stored.push((SelectionKind::Mode, mode.clone()));
+    } else if let Some(selection) = &guard.dto.mode {
         stored.push((SelectionKind::Mode, selection.current_id.clone()));
     }
     stored

@@ -134,8 +134,6 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     usage_program: None,
     default_login_mode: crate::LoginMode::Private,
     steering: true,
-    // The private settings override does not exclude project permissions or hooks.
-    unattended: false,
     asking_mode: Some("default"),
     secret_env_vars: &[session::LOGIN_VAR],
     account_reader: Some(usage::ACCOUNT_READER),

@@ -466,7 +466,8 @@ fn serve(args: &[std::ffi::OsString]) -> Result<ExitCode, Box<dyn std::error::Er
             "session/set_model" | "session/set_mode"
                 if method == "session/set_mode"
                     && params.is_some_and(|p| p["modeId"] == "default")
-                    || agent.scenario == "model_mode"
+                    || agent.args.iter().any(|arg| arg == "--advertise-modes")
+                    || matches!(agent.scenario.as_str(), "model_mode" | "orchestration")
                     || agent.bad_behavior == Some(BadBehavior::ReportsDifferentSelection) =>
             {
                 agent.set_selection(id, method, params)?
@@ -550,6 +551,17 @@ impl Agent<'_> {
         Ok(())
     }
 
+    fn advertise_modes(&self, result: &mut Value) {
+        if self.args.iter().any(|arg| arg == "--advertise-modes")
+            || matches!(
+                self.scenario.as_str(),
+                "orchestration" | "wrong_mode" | "leave_asking"
+            )
+        {
+            result["modes"] = mode_selection(&self.current_mode);
+        }
+    }
+
     fn load_options(&self) -> Value {
         let mut result = json!({});
         match self.scenario.as_str() {
@@ -594,6 +606,7 @@ impl Agent<'_> {
                 }
             }
         }
+        self.advertise_modes(&mut result);
         result
     }
 
@@ -664,6 +677,7 @@ impl Agent<'_> {
         }
         if let Some(req_id) = id {
             let mut result = json!({"sessionId": self.session_id});
+            self.advertise_modes(&mut result);
             if self.scenario == "config_options" {
                 result["configOptions"] = config_options("fast");
             }
@@ -1446,6 +1460,9 @@ impl Agent<'_> {
     fn echo(&mut self, prompt_text: &str) -> Result<&'static str, Box<dyn std::error::Error>> {
         Ok({
             let reply = match self.scenario.as_str() {
+                "orchestration" if self.args.iter().any(|arg| arg == "--echo-mode") => {
+                    format!("echo:{prompt_text} mode={}", self.current_mode)
+                }
                 "model_mode" => format!(
                     "echo:{prompt_text} model={} mode={}",
                     self.current_model, self.current_mode

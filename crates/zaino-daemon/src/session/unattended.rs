@@ -12,7 +12,18 @@ use zaino_protocol::{
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Run {
     pub(crate) heartbeat: String,
+    #[serde(default)]
+    pub(crate) root: Option<String>,
+    #[serde(default)]
+    pub(crate) mode: Option<String>,
     pub(crate) scheduled_at: i64,
+}
+
+impl Run {
+    fn wake_session(mut self, session_id: &str) -> PromptSource {
+        self.root = Some(session_id.to_owned());
+        PromptSource::Wake(self)
+    }
 }
 
 // Keep reading pre-automation delivery receipts as bare sequence numbers.
@@ -25,8 +36,7 @@ pub(crate) enum PendingResult {
 
 pub(super) struct Unattended {
     pub(super) run: Run,
-    pub(super) restore: Option<String>,
-    pub(super) asking: Option<&'static str>,
+    pub(super) required: Option<String>,
     pub(super) denied: bool,
     pub(super) limited: bool,
 }
@@ -35,8 +45,7 @@ impl Unattended {
     pub(super) fn new(run: Run) -> Self {
         Self {
             run,
-            restore: None,
-            asking: None,
+            required: None,
             denied: false,
             limited: false,
         }
@@ -63,7 +72,8 @@ impl SessionManager {
         text: String,
         run: Run,
     ) -> Result<SessionDto, SessionError> {
-        self.submit(session_id, text, PromptSource::Wake(run)).await
+        self.submit(session_id, text, run.wake_session(session_id))
+            .await
     }
 
     pub(crate) async fn wake_tracked(
@@ -76,7 +86,7 @@ impl SessionManager {
         let (_, task) = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(SessionError::StartCancelled),
-            result = self.submit_inner(session_id, text, PromptSource::Wake(run), Some(cancel.clone())) => result?,
+            result = self.submit_inner(session_id, text, run.wake_session(session_id), Some(cancel.clone())) => result?,
         };
         let Some(task) = task else {
             return Ok(false);
@@ -97,119 +107,135 @@ impl SessionManager {
     }
 
     pub(super) fn admit_permissions(
-        &self,
         guard: &mut SessionRecord,
         run: Option<&Run>,
-    ) -> Result<Option<&'static str>, SessionError> {
-        if run.is_some() && !guard.queue.is_empty() {
-            return Err(SessionError::Busy {
-                id: guard.dto.id.clone(),
-                state: guard.dto.state,
-            });
-        }
-        let mode = if let Some(run) = run {
-            let Some(mode) = self
-                .harnesses
-                .resolve(&guard.dto.harness)
-                .and_then(|a| a.unattended_mode())
-            else {
-                self.report_denial(guard, run, zaino_protocol::DenialReason::UnsafeHarness);
-                return Err(SessionError::UnattendedRefused(
-                    zaino_protocol::DenialReason::UnsafeHarness,
-                ));
-            };
-            Some(mode)
-        } else {
-            None
-        };
-        // Keep the origin until the next admission. ACP can send a permission
-        // request just after the prompt response, when active_turn is gone.
+    ) -> Result<(), SessionError> {
         if let Some(run) = run {
-            let mut context = Unattended::new(run.clone());
-            context.asking = mode;
-            context.restore = guard
-                .unattended
-                .as_ref()
-                .and_then(|c| c.restore.clone())
-                .or_else(|| {
-                    guard
-                        .dto
-                        .mode
-                        .as_ref()
-                        .filter(|m| Some(m.current_id.as_str()) != mode)
-                        .map(|m| m.current_id.clone())
+            if !guard.queue.is_empty() {
+                return Err(SessionError::Busy {
+                    id: guard.dto.id.clone(),
+                    state: guard.dto.state,
                 });
-            guard.unattended = Some(context);
+            }
+            // Keep the origin until interactive admission, including late ACP permissions.
+            guard.unattended = Some(Unattended::new(run.clone()));
         }
-
-        Ok(mode)
+        Ok(())
     }
 
-    pub(super) async fn force_asking_mode(
+    fn mode_error(
+        &self,
+        record: &mut SessionRecord,
+        unattended: bool,
+        error: SessionError,
+    ) -> SessionError {
+        if !unattended {
+            return error;
+        }
+        self.deny(record, DenialReason::ModeUnavailable);
+        SessionError::UnattendedRefused(DenialReason::ModeUnavailable)
+    }
+
+    pub(super) async fn prepare_mode(
         &self,
         entry: &super::SessionEntry,
         acp: &super::AcpClient,
         agent_session_id: &str,
-        mode: Option<&str>,
-    ) -> Result<(), SessionError> {
+        run: Option<&Run>,
+    ) -> Result<Option<String>, SessionError> {
         let kind = SelectionKind::Mode;
         let (target, reports, config) = {
-            let record = entry.record.lock().await;
-            let target = mode
-                .map(str::to_owned)
-                .or_else(|| record.unattended.as_ref()?.restore.clone());
+            let mut record = entry.record.lock().await;
+            let user = record
+                .restore_mode
+                .clone()
+                .or_else(|| record.dto.mode.as_ref().map(|m| m.current_id.clone()));
+            let forced = run.and_then(|run| {
+                run.mode
+                    .as_deref()
+                    .filter(|_| run.root.as_ref() == Some(&record.dto.id))
+                    .or_else(|| self.harnesses.resolve(&record.dto.harness)?.asking_mode())
+            });
+            let target = if run.is_some() {
+                forced.map(str::to_owned).or_else(|| user.clone())
+            } else {
+                record.restore_mode.clone()
+            };
+            let Some(target) = target else {
+                return Ok(None);
+            };
+            let Some(mode) = record
+                .dto
+                .mode
+                .as_ref()
+                .filter(|m| m.available.iter().any(|o| o.id == target))
+            else {
+                return Err(self.mode_error(
+                    &mut record,
+                    run.is_some(),
+                    SessionError::SelectionNotAdvertised(kind.name()),
+                ));
+            };
+            let keep_current = mode.current_id == target && forced.is_none() && run.is_some();
+            if run.is_some() {
+                if let Some(context) = &mut record.unattended {
+                    context.required = Some(target.clone());
+                }
+                // A crash after the ACP switch must never turn this mode into the user's choice.
+                record.restore_mode = user;
+                record
+                    .store
+                    .save_meta(&record.metadata())
+                    .map_err(|e| SessionError::Config(e.into()))?;
+            }
+            if keep_current {
+                return Ok(Some(target));
+            }
             (
                 target,
                 record.selection_reports.get(&kind).copied().unwrap_or(0),
                 record.config_options.get(&kind).cloned(),
             )
         };
-        let Some(target) = target else { return Ok(()) };
-        let selected = acp
+        if let Err(error) = acp
             .switch_selection(agent_session_id, kind, target.clone(), config, reports)
-            .await;
-        if mode.is_none() {
-            if let Some(reported) = selected?.mode
-                && reported.current_id != target
-            {
-                return Err(SessionError::SelectionMismatch {
-                    kind: kind.name(),
-                    requested: target,
-                    reported: reported.current_id,
-                });
-            }
-        } else if selected.is_err() {
+            .await
+        {
             let mut record = entry.record.lock().await;
-            self.deny(
-                &mut record,
-                zaino_protocol::DenialReason::AskingModeUnavailable,
-            );
-            return Err(SessionError::UnattendedRefused(
-                zaino_protocol::DenialReason::AskingModeUnavailable,
-            ));
+            return Err(self.mode_error(&mut record, run.is_some(), error.into()));
         }
-
-        Ok(())
+        Ok(Some(target))
     }
 
     pub(super) fn verify_prompt_mode(
         &self,
         record: &mut SessionRecord,
-        asking: Option<&str>,
+        target: Option<String>,
+        unattended: bool,
     ) -> Result<(), SessionError> {
-        let Some(asking) = asking else {
+        if let Some(requested) = target {
+            let reported = record
+                .dto
+                .mode
+                .as_ref()
+                .map_or_default(|m| m.current_id.clone());
+            if reported != requested {
+                return Err(self.mode_error(
+                    record,
+                    unattended,
+                    SessionError::SelectionMismatch {
+                        kind: SelectionKind::Mode.name(),
+                        requested,
+                        reported,
+                    },
+                ));
+            }
+        }
+        if !unattended {
             record.unattended = None;
-            return Ok(());
-        };
-        if record
-            .dto
-            .mode
-            .as_ref()
-            .is_none_or(|m| m.current_id != asking)
-        {
-            let reason = DenialReason::AskingModeUnavailable;
-            self.deny(record, reason);
-            return Err(SessionError::UnattendedRefused(reason));
+            if record.restore_mode.take().is_some() {
+                record.save_meta("failed to clear restored mode");
+            }
         }
         Ok(())
     }
@@ -239,25 +265,6 @@ impl SessionManager {
         self.report_denial(record, &run, reason);
     }
 
-    pub(super) async fn check_child_permissions(
-        &self,
-        parent: Option<&str>,
-        run: Option<&Run>,
-        adapter: &dyn super::SessionHarnessAdapter,
-    ) -> Result<(), super::SessionError> {
-        if let (Some(run), Some(parent)) = (run, parent)
-            && adapter.unattended_mode().is_none()
-        {
-            let entry = self.lookup(parent).await?;
-            let mut record = entry.record.lock().await;
-            self.report_denial(&mut record, run, DenialReason::UnsafeHarness);
-            return Err(super::SessionError::UnattendedRefused(
-                DenialReason::UnsafeHarness,
-            ));
-        }
-        Ok(())
-    }
-
     pub(super) fn report_denial(
         &self,
         record: &mut SessionRecord,
@@ -273,8 +280,9 @@ impl SessionManager {
             record,
             &self.notifications,
             match reason {
-                DenialReason::UnsafeHarness => "Harness cannot guarantee unattended approvals",
-                DenialReason::AskingModeUnavailable => "Harness refused asking mode",
+                DenialReason::ModeUnavailable => {
+                    "Harness did not offer, accept or keep the required mode"
+                }
                 DenialReason::InteractivePermissionRequired => {
                     "Unattended turn denied interactive permission"
                 }

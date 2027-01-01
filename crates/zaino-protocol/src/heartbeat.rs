@@ -26,10 +26,23 @@ pub enum TimeTrigger {
     OnUsageLimitReset,
 }
 
+/// Validate a user-supplied trigger mode before saving it.
+pub fn validate_trigger_mode(mode: Option<&str>) -> Result<(), &'static str> {
+    if mode.is_some_and(|id| {
+        id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control)
+    }) {
+        return Err("Enter a nonblank mode ID of at most 256 bytes without control characters.");
+    }
+    Ok(())
+}
+
 /// Parameters for heartbeat.create.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeartbeatCreate {
+    /// Harness mode ID for the trigger Session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     /// Existing Session to wake.
     pub session_id: String,
     /// Saved text sent on each run.
@@ -102,10 +115,8 @@ pub struct HeartbeatRun {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DenialReason {
-    /// Native approvals can bypass the Daemon.
-    UnsafeHarness,
-    /// The Harness did not accept asking mode.
-    AskingModeUnavailable,
+    /// The Harness did not offer, accept or keep the required mode.
+    ModeUnavailable,
     /// A tool requested interactive approval.
     InteractivePermissionRequired,
 }
@@ -147,6 +158,9 @@ pub const METHOD_SCHEDULE_HISTORY: &str = "schedule.history";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleCreate {
+    /// Harness mode ID for the trigger Session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     /// Source Git Workspace.
     pub workspace_id: String,
     /// Role assigned by the active Lineup.
@@ -199,6 +213,9 @@ pub const METHOD_PR_WATCH_HISTORY: &str = "pr_watch.history";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrWatchCreate {
+    /// Harness mode ID for the trigger Session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     /// Existing Session to wake.
     pub session_id: String,
     /// GitHub owner/repository.

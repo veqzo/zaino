@@ -149,6 +149,9 @@ async fn orchestration_tool_list_has_no_workspace_add() -> anyhow::Result<()> {
     assert_ne!(tools.len(), 0);
     for tool in tools {
         let name = tool["name"].as_str().unwrap_or_default();
+        if matches!(name, "create_heartbeat" | "create_schedule") {
+            assert!(tool["inputSchema"]["properties"].get("mode").is_none());
+        }
         assert!(
             !matches!(name, "workspace.add" | "workspace_add" | "add_workspace"),
             "unexpected workspace add tool in MCP list: {name}"
@@ -491,12 +494,66 @@ impl zaino_daemon::SessionHarnessAdapter for ScriptedLead {
     fn config_harness(&self) -> Option<zaino_harness::Harness> {
         Some(zaino_harness::Harness::Agy)
     }
-    fn unattended_mode(&self) -> Option<&'static str> {
-        Some("default")
-    }
     fn launch_spec(&self, _: &Path) -> zaino_harness::AcpLaunchSpec {
         zaino_harness::Harness::Agy.acp_launch_spec()
     }
+}
+
+#[tokio::test]
+async fn mcp_cannot_set_trigger_mode() -> anyhow::Result<()> {
+    let (daemon, _, _, server) = lead().await?;
+    for name in ["create_heartbeat", "create_schedule"] {
+        let args = json!({"mode":"plan","prompt":"audit","trigger":{"at":1_900_000_000}});
+        assert!(refused(&server, name, args).await?.contains("Only users"));
+    }
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn child_result_resumes_trigger_mode_after_restart() -> anyhow::Result<()> {
+    let (clock, rx) = tokio::sync::watch::channel(1_800_000_000);
+    let (daemon, mut ws, parent, server) = lead_with_clock(&["--echo-mode"], Some(rx)).await?;
+    let item = send_rpc(
+        &mut ws,
+        10,
+        "heartbeat.create",
+        Some(json!({
+            "session_id":parent["id"], "mode":"plan", "prompt":"wait for child",
+            "trigger":{"at":1_800_000_001}, "max_runs":1
+        })),
+    )
+    .await?;
+    assert!(item["error"].is_null(), "{item}");
+    clock.send(1_800_000_001)?;
+    wait_for_event(&mut ws, |e| e["event"]["text"] == "holding open").await?;
+    let created = child(&daemon, &mut ws, &server).await?;
+    idle(&server, &created["id"]).await?;
+    let daemon = daemon.restart().await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    forwarded(&mut ws, &parent, "echo:first mode=default").await?;
+    let replay = send_rpc(
+        &mut ws,
+        11,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id":parent["id"]})),
+    )
+    .await?;
+    assert!(
+        replay["result"]["events"]
+            .as_array()
+            .context("events")?
+            .iter()
+            .any(|e| {
+                e["event"]["text"].as_str().is_some_and(|s| {
+                    s.contains("echo:first mode=default") && s.ends_with("mode=plan")
+                })
+            }),
+        "{replay}"
+    );
+    daemon.handle.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -504,42 +561,7 @@ async fn unattended_mcp_child_denies_permission() -> anyhow::Result<()> {
     use zaino_protocol::heartbeat::*;
     let (clock, rx) = tokio::sync::watch::channel(1_800_000_000);
     let (daemon, mut ws, parent, server) = lead_with_clock(&[], Some(rx)).await?;
-    let schedule = |at| json!({"session_id":parent["id"], "prompt":"wait for child", "trigger":{"at":at},"max_runs":1});
-    let refused = send_rpc(
-        &mut ws,
-        10,
-        METHOD_HEARTBEAT_CREATE,
-        Some(schedule(1_800_000_001)),
-    )
-    .await?;
-    clock.send(1_800_000_001)?;
-    wait_for_event(&mut ws, |e| {
-        e["event"]["update"]["message"] == "Harness cannot guarantee unattended approvals"
-    })
-    .await?;
-    let history = send_rpc(
-        &mut ws,
-        11,
-        METHOD_HEARTBEAT_HISTORY,
-        Some(json!({"id":refused["result"]["id"]})),
-    )
-    .await?;
-    assert_eq!(history["result"][0]["reason"], "unsafe_harness");
-    let replay = send_rpc(
-        &mut ws,
-        12,
-        METHOD_SESSION_SUBSCRIBE,
-        Some(json!({"session_id":parent["id"]})),
-    )
-    .await?;
-    assert!(
-        !replay["result"]["events"]
-            .as_array()
-            .context("events")?
-            .iter()
-            .any(|e| e["event"]["kind"] == "prompt_submitted")
-    );
-    daemon.handle.register_test_harness(Arc::new(ScriptedLead));
+    let schedule = |at| json!({"session_id":parent["id"], "mode":"plan", "prompt":"wait for child", "trigger":{"at":at},"max_runs":1});
     let created = send_rpc(
         &mut ws,
         13,
@@ -551,6 +573,16 @@ async fn unattended_mcp_child_denies_permission() -> anyhow::Result<()> {
     wait_for_event(&mut ws, |e| e["event"]["text"] == "holding open").await?;
     let session = child(&daemon, &mut ws, &server).await?;
     idle(&server, &session["id"]).await?;
+    for (id, mode) in [(&parent["id"], "plan"), (&session["id"], "default")] {
+        let reply = send_rpc(
+            &mut ws,
+            15,
+            METHOD_SESSION_GET,
+            Some(json!({"session_id":id})),
+        )
+        .await?;
+        assert_eq!(reply["result"]["session"]["mode"]["current_id"], mode);
+    }
     let mut observer = daemon.connect().await?;
     initialize_v3(&mut observer, 1).await?;
     call(

@@ -3,15 +3,29 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
+import {
+  buildNextestFilter,
+  changedFilesFromGit,
+  loadWorkspaceGraph,
+  selectPlan,
+} from "./select-tests.mjs";
+
 const NEXTEST_VERSION = "0.9.154";
 const FAST_FILTER = "kind(lib) | package(=zaino-protocol)";
 const TIDY_FILTER = "not binary(tidy)";
 const DOCTEST_FENCE_RE = /^[ \t]*\/\/[\/!][ \t]*```/m;
+const SCRIPT_TESTS = [
+  "scripts/measure.test.mjs",
+  "scripts/clean-target.test.mjs",
+  "scripts/select-tests.test.mjs",
+];
 
 const rawArgs = process.argv.slice(2);
 let mode;
 let suite;
 let profile;
+let changedOnly = false;
+let baseRef = null;
 
 for (const arg of rawArgs) {
   if (arg === "--ci" || arg === "--worker" || arg === "--fast") {
@@ -26,11 +40,15 @@ for (const arg of rawArgs) {
       process.exit(1);
     }
     suite = arg;
+  } else if (arg === "--changed") {
+    changedOnly = true;
+  } else if (arg.startsWith("--base=")) {
+    baseRef = arg.slice("--base=".length);
   } else if (arg.startsWith("--profile=")) {
     profile = arg.slice("--profile=".length);
   } else {
     console.error(
-      "Usage: node scripts/check.mjs [--ci|--worker|--fast] [lint|tests|policy] [--profile=<name>]",
+      "Usage: node scripts/check.mjs [--ci|--worker|--fast] [--changed] [--base=<ref>] [lint|tests|policy] [--profile=<name>]",
     );
     process.exit(1);
   }
@@ -63,51 +81,16 @@ function run(env, command, args) {
 
 const cargo = (...args) => run({}, "cargo", args);
 
-function gitLines(args) {
-  const result = spawnSync("git", args, {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "ignore"],
-    env: baseEnv,
-  });
-  if (result.error || result.status !== 0) {
-    return null;
-  }
-  return result.stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-}
-
-function changedPathsSinceBase() {
-  let base = null;
-  for (const ref of ["origin/main", "main"]) {
-    const out = gitLines(["merge-base", "HEAD", ref]);
-    if (out && out.length > 0) {
-      base = out[0];
-      break;
-    }
-  }
-  if (!base) {
-    return null;
-  }
-  const sets = [
-    gitLines(["diff", "--name-only", "--diff-filter=ACMR", `${base}...HEAD`]),
-    gitLines(["diff", "--name-only", "--diff-filter=ACMR"]),
-    gitLines(["diff", "--cached", "--name-only", "--diff-filter=ACMR"]),
-    gitLines(["ls-files", "--others", "--exclude-standard"]),
-  ];
-  if (sets.some((set) => set === null)) {
-    return null;
-  }
-  return [...new Set(sets.flat())];
-}
-
 function checkFormatting() {
-  if (mode === "--ci") {
+  if (mode === "--ci" && !changedOnly) {
     cargo("fmt", "--all", "--check");
     return;
   }
-  const changed = changedPathsSinceBase();
+  const changed = changedFilesFromGit({
+    base: baseRef,
+    includeWorkingTree: mode !== "--ci",
+    env: baseEnv,
+  });
   if (changed === null || changed.includes("rustfmt.toml")) {
     cargo("fmt", "--all", "--check");
     return;
@@ -179,11 +162,27 @@ function resolveTargetDir() {
 const targetDir = resolveTargetDir();
 const exeExt = process.platform === "win32" ? ".exe" : "";
 
+let plan = null;
+if (changedOnly) {
+  const workspaceGraph = loadWorkspaceGraph(baseEnv);
+  const changedFiles = changedFilesFromGit({
+    base: baseRef,
+    includeWorkingTree: mode !== "--ci",
+    env: baseEnv,
+  });
+  plan = selectPlan({ changedFiles, workspaceGraph });
+  console.log(
+    `Selected checks (--changed): ${plan.reason} [full=${plan.fullWorkspace}, crates=${plan.crates.join(",") || "none"}, tidy=${plan.runTidy}, scripts=${plan.runScripts}]`,
+  );
+}
+
 const runsLint = suite === undefined || suite === "lint";
 const runsTests = suite === undefined || suite === "tests";
-const runsTidyEarly = runsTests && (runsLint || mode === "--fast");
+const shouldRunLint = runsLint && (!plan || plan.fullWorkspace || plan.runLint);
+const shouldRunTidy = !plan || plan.fullWorkspace || plan.runTidy;
+const runsTidyEarly = runsTests && shouldRunTidy && (runsLint || mode === "--fast");
 
-if (runsLint) {
+if (shouldRunLint) {
   checkFormatting();
 }
 
@@ -197,44 +196,82 @@ if (runsTidyEarly) {
   cargo(...tidyArgs);
 }
 
-if (runsLint) {
-  cargo("lint");
+if (shouldRunLint) {
+  if (!plan || plan.fullWorkspace) {
+    cargo("lint");
+  } else if (plan.crates.length > 0) {
+    cargo(
+      "clippy",
+      ...plan.crates.flatMap((crate) => ["-p", crate]),
+      "--all-targets",
+      "--all-features",
+      "--locked",
+      "--",
+      "-D",
+      "warnings",
+    );
+  }
+} else if (runsLint && plan) {
+  console.log(`Skipping lint: ${plan.reason}.`);
 }
 
 if (runsTests) {
-  ensureNextest();
-  run({}, process.execPath, ["--test", "scripts/measure.test.mjs", "scripts/clean-target.test.mjs"]);
+  if (!plan || plan.fullWorkspace || plan.runScripts) {
+    run({}, process.execPath, ["--test", ...SCRIPT_TESTS]);
+  }
 
-  // Nextest builds zaino-daemon and fake-acp-agent via CARGO_BIN_EXE_* in the
-  // same feature-unified test build, avoiding a separate non-dev `--bins` pass.
-  const nextestEnv = {};
-  if (mode !== "--fast") {
-    if (baseEnv.ZAINO_DAEMON_BIN === undefined) {
-      nextestEnv.ZAINO_DAEMON_BIN = path.join(targetDir, "debug", `zaino-daemon${exeExt}`);
+  const nextestFilter = plan
+    ? buildNextestFilter(plan, { excludeTidy: runsTidyEarly })
+    : runsTidyEarly
+      ? TIDY_FILTER
+      : null;
+
+  const shouldRunNextest = !plan || plan.fullWorkspace || nextestFilter !== null;
+  if (shouldRunNextest) {
+    ensureNextest();
+
+    // Nextest builds zaino-daemon and fake-acp-agent via CARGO_BIN_EXE_* in the
+    // same feature-unified test build, avoiding a separate non-dev `--bins` pass.
+    const nextestEnv = {};
+    if (mode !== "--fast") {
+      if (baseEnv.ZAINO_DAEMON_BIN === undefined) {
+        nextestEnv.ZAINO_DAEMON_BIN = path.join(targetDir, "debug", `zaino-daemon${exeExt}`);
+      }
+      if (baseEnv.ZAINO_FAKE_ACP_BIN === undefined) {
+        nextestEnv.ZAINO_FAKE_ACP_BIN = path.join(targetDir, "debug", `fake-acp-agent${exeExt}`);
+      }
     }
-    if (baseEnv.ZAINO_FAKE_ACP_BIN === undefined) {
-      nextestEnv.ZAINO_FAKE_ACP_BIN = path.join(targetDir, "debug", `fake-acp-agent${exeExt}`);
+
+    const tidyOnly = plan && !plan.fullWorkspace && plan.crates.length === 0 && !plan.zainoIntegrationOnly && plan.runTidy;
+    const nextestArgs = tidyOnly
+      ? ["nextest", "run", "-p", "zaino-daemon", "--locked", "--test", "tidy"]
+      : ["nextest", "run", "--workspace", "--locked"];
+    if (profile) {
+      nextestArgs.push("--profile", profile);
     }
-  }
+    if (!tidyOnly) {
+      if (mode === "--fast") {
+        const combinedFilter = nextestFilter
+          ? `(${nextestFilter}) & (${FAST_FILTER})`
+          : FAST_FILTER;
+        nextestArgs.push("--max-fail=5", "-E", combinedFilter);
+      } else {
+        nextestArgs.push("--no-fail-fast");
+        if (nextestFilter) {
+          nextestArgs.push("-E", nextestFilter);
+        }
+      }
+    }
+    run(nextestEnv, "cargo", nextestArgs);
 
-  const nextestArgs = ["nextest", "run", "--workspace", "--locked"];
-  if (profile) {
-    nextestArgs.push("--profile", profile);
-  }
-  if (mode === "--fast") {
-    nextestArgs.push("--max-fail=5", "-E", FAST_FILTER);
-  } else if (runsTidyEarly) {
-    nextestArgs.push("--no-fail-fast", "-E", TIDY_FILTER);
+    const cratesDir = path.join(process.cwd(), "crates");
+    if (hasDoctests(cratesDir)) {
+      cargo("test", "--workspace", "--doc", "--locked");
+    } else {
+      console.log("Skipping cargo test --workspace --doc --locked: 0 doctest blocks found in crates/.");
+    }
   } else {
-    nextestArgs.push("--no-fail-fast");
-  }
-  run(nextestEnv, "cargo", nextestArgs);
-
-  const cratesDir = path.join(process.cwd(), "crates");
-  if (hasDoctests(cratesDir)) {
-    cargo("test", "--workspace", "--doc", "--locked");
-  } else {
-    console.log("Skipping cargo test --workspace --doc --locked: 0 doctest blocks found in crates/.");
+    console.log(`Skipping Rust tests: ${plan.reason}.`);
   }
 }
 

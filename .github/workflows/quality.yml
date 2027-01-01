@@ -31,6 +31,7 @@ jobs:
         with:
           persist-credentials: false
           filter: blob:none
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - name: Cache Rust toolchain, CI tools, and Linux packages
         id: env-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -93,7 +94,14 @@ jobs:
         with:
           shared-key: v4-${{ matrix.os }}-${{ matrix.suite }}
           cache-bin: false
-      - run: node scripts/check.mjs --ci ${{ matrix.suite }}
+      - name: Run checks
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            node scripts/check.mjs --ci --changed --base=HEAD~1 ${{ matrix.suite }}
+          else
+            node scripts/check.mjs --ci ${{ matrix.suite }}
+          fi
 
   policy:
     name: policy (${{ matrix.suite }})
@@ -116,6 +124,7 @@ jobs:
         with:
           persist-credentials: false
           filter: blob:none
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - name: Cache Rust toolchain and policy tools
         id: env-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

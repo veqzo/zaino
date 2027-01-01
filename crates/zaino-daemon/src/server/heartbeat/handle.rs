@@ -227,14 +227,17 @@ impl Handle {
     ) -> Reply {
         self.available()?;
         let config: zaino_protocol::PrWatchCreate = parse_required_params(params)?;
+        super::pr_watch::validate(&config)?;
         sessions
             .get(&config.session_id)
             .await
             .map_err(|_| Error::invalid_params("unknown Session"))?;
+        let initial_title = super::pr_watch::check_open(&config).await?;
         self.send(Operation::Create(
             Target::Watch {
                 config,
                 prompt: String::new(),
+                initial_title,
             },
             None,
             created_by,

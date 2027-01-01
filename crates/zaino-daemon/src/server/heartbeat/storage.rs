@@ -39,6 +39,9 @@ impl Extensions {
                 "runs",
                 "pause_reason",
                 "created_by",
+                "title",
+                "pr_state",
+                "last_error",
             ],
         );
         let config = &mut item["config"];
@@ -135,7 +138,6 @@ pub(super) fn retry_after(error: &anyhow::Error) -> tokio::time::Instant {
     tracing::warn!(%error,"Heartbeat update failed, retrying");
     tokio::time::Instant::now() + std::time::Duration::from_secs(1)
 }
-
 impl Registry {
     pub(super) async fn save(&self, path: std::path::PathBuf) -> anyhow::Result<()> {
         let snapshot = self.clone();

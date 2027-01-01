@@ -96,6 +96,15 @@ pub struct Heartbeat<T = HeartbeatCreate> {
     /// Name of the client that created this trigger, when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
+    /// Pull request title for PR Watches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Pull request state for PR Watches (`open`, `merged`, `closed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_state: Option<PrState>,
+    /// Most recent sanitized `gh` error for PR Watches, cleared on success.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<PrWatchError>,
 }
 
 /// Notification broadcast when a Heartbeat, Schedule, or PR Watch is created.
@@ -303,3 +312,47 @@ pub struct PrWatchCreate {
 }
 /// Saved PR Watch and trigger state.
 pub type PrWatch = Heartbeat<PrWatchCreate>;
+
+/// State of a watched pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrState {
+    /// Pull request is open and being watched.
+    Open,
+    /// Pull request was merged; the watch has ended.
+    Merged,
+    /// Pull request was closed without merging; the watch has ended.
+    Closed,
+}
+
+/// Classification of the most recent `gh` error on a PR Watch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrWatchErrorKind {
+    /// The `gh` executable could not be found on `PATH`.
+    MissingGh,
+    /// GitHub authentication is missing or expired.
+    AuthRequired,
+    /// GitHub rate-limited the request.
+    RateLimited,
+    /// Network or DNS failure reaching GitHub.
+    Network,
+    /// The `gh` reply exceeded the size or item limit.
+    TooLarge,
+    /// The `gh` command timed out.
+    Timeout,
+    /// Any other `gh` failure or invalid response.
+    Other,
+}
+
+/// Structured error visible on a PR Watch in `pr_watch.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrWatchError {
+    /// Error class.
+    pub kind: PrWatchErrorKind,
+    /// Sanitized human-readable summary without tokens.
+    pub message: String,
+    /// Unix timestamp of the poll that failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+}

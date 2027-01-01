@@ -1,5 +1,4 @@
-use crate::session::Run;
-use crate::session::SessionManager;
+use crate::session::{Run, SessionManager};
 use crate::usage::{UsageEvent, UsageManager};
 mod clock;
 mod delivery;
@@ -46,6 +45,8 @@ enum Target {
         config: zaino_protocol::PrWatchCreate,
         #[serde(skip)]
         prompt: String,
+        #[serde(skip)]
+        initial_title: Option<String>,
     },
 }
 
@@ -78,8 +79,10 @@ impl Entry {
     }
 
     fn advance(&mut self, now: i64) -> Result<(), Error> {
-        if let Some(state) = &mut self.watch {
-            state.ready = false;
+        if let Some(state) = &mut self.watch
+            && state.advance(&mut self.item, now)
+        {
+            return Ok(());
         }
         self.item.next_run = self.item.config.next(now)?;
         if self.item.next_run.is_none() && self.reset_target.is_none() {
@@ -122,10 +125,9 @@ impl Entry {
         if let Some(cancel) = effective_cancel {
             run.cancelled_reason = Some(cancel.as_str().into());
         }
-        if let Some(state) = &mut self.watch
-            && matches!(run.outcome, RunOutcome::Submitted | RunOutcome::Refused)
-        {
-            state.pending.clear();
+        let mut watch_pause = None;
+        if let Some(state) = &mut self.watch {
+            watch_pause = state.on_finish(&mut self.item, run.outcome);
         }
         let item = &mut self.item;
         if !matches!(run.outcome, RunOutcome::Submitted | RunOutcome::Refused)
@@ -142,6 +144,7 @@ impl Entry {
         let reason = match outcome {
             RunOutcome::Missing => "Session missing",
             RunOutcome::Archived => "Session archived",
+            _ if watch_pause.is_some() => watch_pause.unwrap_or("PR closed"),
             _ if item.runs >= item.config.max_runs() => "run cap reached",
             _ => return,
         };
@@ -265,6 +268,7 @@ impl<C: Clock> Engine<C> {
         &mut self,
         operation: Operation,
         running: &mut HashMap<tokio::task::Id, ActiveRun>,
+        poll_cancels: &mut HashMap<String, CancellationToken>,
     ) -> Reply {
         let now = self.clock.now();
         let mut updated = self.registry.clone();
@@ -377,6 +381,9 @@ impl<C: Clock> Engine<C> {
         self.publish(updated);
         if let Some(id) = deleted {
             self.result_wakes.cancel(&id);
+            if let Some(cancel) = poll_cancels.remove(&id) {
+                cancel.cancel();
+            }
             for active in running.values_mut() {
                 if active.run.heartbeat == id {
                     active.reason.get_or_insert(CancelReason::Deleted);
@@ -629,6 +636,7 @@ impl<C: Clock> Engine<C> {
     ) {
         let mut tasks = JoinSet::new();
         let mut polls = FuturesUnordered::new();
+        let mut poll_cancels = HashMap::<String, CancellationToken>::new();
         let mut running = HashMap::<tokio::task::Id, ActiveRun>::new();
         let mut dirty = false;
         let mut retry = None;
@@ -669,10 +677,12 @@ impl<C: Clock> Engine<C> {
                     && !state.ready
                 {
                     state.polling = true;
+                    let cancel = shutdown.child_token();
+                    poll_cancels.insert(entry.item.id.clone(), cancel.clone());
                     polls.push(pr_watch::poll(
                         entry.item.id.clone(),
                         config.clone(),
-                        shutdown.clone(),
+                        cancel,
                     ));
                     continue;
                 }
@@ -711,10 +721,15 @@ impl<C: Clock> Engine<C> {
                 }
                 Event::Denied(run, reason) => dirty |= self.record_denial(&run, reason),
                 Event::Delivered(result) => dirty |= self.complete(&mut running, result),
-                Event::Polled(result) => dirty |= self.registry.polled(result, self.clock.now()),
+                Event::Polled(result) => {
+                    poll_cancels.remove(&result.0);
+                    dirty |= self.registry.polled(result, self.clock.now());
+                }
                 Event::Timer => retry = None,
                 Event::Command(request) => {
-                    let result = self.command(request.operation, &mut running).await;
+                    let result = self
+                        .command(request.operation, &mut running, &mut poll_cancels)
+                        .await;
                     drop(request.reply.send(result));
                 }
             }
@@ -1065,6 +1080,7 @@ mod tests {
                             max_runs: 2,
                         },
                         prompt: String::new(),
+                        initial_title: None,
                     },
                     None,
                     None,

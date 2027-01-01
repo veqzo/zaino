@@ -67,6 +67,9 @@ mod tests {
             runs: 1,
             pause_reason: None,
             created_by: Some("zaino-cli".into()),
+            title: None,
+            pr_state: None,
+            last_error: None,
         }]);
         mock.set_schedules(vec![Schedule {
             id: "2".into(),
@@ -83,6 +86,9 @@ mod tests {
             runs: 0,
             pause_reason: Some("manual".into()),
             created_by: Some("zaino-client".into()),
+            title: None,
+            pr_state: None,
+            last_error: None,
         }]);
         mock.set_pr_watches(vec![PrWatch {
             id: "3".into(),
@@ -97,6 +103,9 @@ mod tests {
             runs: 2,
             pause_reason: None,
             created_by: None,
+            title: None,
+            pr_state: None,
+            last_error: None,
         }]);
         mock.set_trigger_history(
             TriggerKind::Heartbeat,
@@ -391,6 +400,9 @@ mod tests {
             runs: 0,
             pause_reason: None,
             created_by: Some("other-client".into()),
+            title: None,
+            pr_state: None,
+            last_error: None,
         }]);
         app.update(|cx| {
             window.update(cx, |shell, _, cx| {

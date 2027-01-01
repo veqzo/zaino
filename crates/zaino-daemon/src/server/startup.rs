@@ -125,6 +125,7 @@ pub(super) async fn start_with_github(
     )?;
     let (heartbeats, heartbeat_task) = super::heartbeat::start(
         clock,
+        config.paths.programs().triggers,
         config.paths.data_dir().join("heartbeats.json"),
         usage.clone(),
         sessions.clone(),

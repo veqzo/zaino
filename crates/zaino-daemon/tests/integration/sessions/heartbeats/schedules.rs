@@ -19,7 +19,7 @@ fn commit(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn setup(
+pub(super) async fn setup(
     scenario: &str,
 ) -> anyhow::Result<(watch::Sender<i64>, SessionTestHarness, WsClient, Value)> {
     let (clock, _) = watch::channel(START);

@@ -253,6 +253,35 @@ filters. Opening the model menu requests a list refresh. The Client also
 receives list change notifications. When the cache is empty, users can type an ID or keep the Lineup default. Opening
 the menu never creates a Session.
 
+## Trigger engine
+
+The Daemon serializes trigger commands and clock events in
+[heartbeat.rs](crates/zaino-daemon/src/server/heartbeat.rs). A Heartbeat wakes
+an existing Session. A Schedule creates a Workspace and a Session for a Role.
+A PR Watch polls GitHub through `gh` every 30 seconds. The first snapshot sets
+the baseline. Later changes to reviews and checks form a digest for the
+Session. A busy Session keeps the digest for the next poll. Archiving a
+Session ends its Heartbeats and PR Watches and keeps their history.
+
+The Daemon atomically replaces the user-only `heartbeats.json` in its data
+directory. It saves configurations, next runs, counts, pauses, self-Heartbeat
+budgets, Usage windows, PR Watch fingerprints and pending digests. It reserves
+a run before delivery and retains the last 100 history entries per trigger.
+A restart skips elapsed cron ticks and records an elapsed active one-shot as
+`missed`. Unknown fields survive a rewrite. A damaged file disables triggers.
+
+Heartbeat and Schedule configurations accept an optional IANA `timezone`.
+Cron uses that zone or Daemon local time when absent. One-shot times are Unix
+seconds. Each `*.update` RPC takes an `id` and complete replacement `config`.
+It preserves the ID, count and history. Clients refresh on `trigger.created`,
+`trigger.updated`, `trigger.paused`, `trigger.resumed`, `trigger.deleted`,
+`trigger.run_started` and `trigger.run_ended`.
+
+In `daemon.toml`, the optional `[triggers]` table accepts positive integers.
+`max_active_schedules` defaults to 10 and `max_self_heartbeat_runs` defaults to
+1000. The first self-Heartbeat sets the Session tree budget. Its default is
+10 runs or the configured maximum, whichever is smaller.
+
 ## Usage limits
 
 The Daemon keeps each Harness's latest Usage observation in memory.

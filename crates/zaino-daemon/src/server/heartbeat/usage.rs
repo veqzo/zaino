@@ -6,6 +6,8 @@ const USAGE_PAUSE: &str = "Usage limit";
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(super) struct Exhaustion {
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
     windows: HashMap<String, Option<u64>>,
     anonymous: Option<u64>,
 }

@@ -150,6 +150,9 @@ impl Method {
             | Self::SchedulePause
             | Self::PrWatchPause
             | Self::HeartbeatPause
+            | Self::HeartbeatUpdate
+            | Self::ScheduleUpdate
+            | Self::PrWatchUpdate
             | Self::ScheduleResume
             | Self::PrWatchResume
             | Self::HeartbeatResume

@@ -122,6 +122,7 @@ impl CreateTriggerForm {
                 let max_runs = parse_positive_u32(&self.max_runs, "max runs")?;
                 let trigger = self.parse_time_trigger()?;
                 Ok(CreateTriggerRequest::Heartbeat(HeartbeatCreate {
+                    timezone: None,
                     mode,
                     session_id: target.to_owned(),
                     prompt: prompt.to_owned(),
@@ -143,6 +144,7 @@ impl CreateTriggerForm {
                 }
                 let trigger = self.parse_time_trigger()?;
                 Ok(CreateTriggerRequest::Schedule(ScheduleCreate {
+                    timezone: None,
                     mode,
                     workspace_id: target.to_owned(),
                     role: role.to_owned(),
@@ -307,6 +309,7 @@ pub(crate) const fn denial_reason_text(reason: DenialReason) -> &'static str {
 /// Human-readable label for a [`RunOutcome`].
 pub(crate) const fn outcome_label(outcome: RunOutcome) -> &'static str {
     match outcome {
+        RunOutcome::Missed => "Missed",
         RunOutcome::Pending => "Pending",
         RunOutcome::Submitted => "Submitted",
         RunOutcome::Refused => "Refused",
@@ -381,6 +384,7 @@ mod tests {
         assert_eq!(
             hb.build_request(),
             Ok(CreateTriggerRequest::Heartbeat(HeartbeatCreate {
+                timezone: None,
                 mode: Some("plan".into()),
                 session_id: "sess-1".into(),
                 prompt: "Check CI".into(),
@@ -397,6 +401,7 @@ mod tests {
         assert_eq!(
             sched.build_request(),
             Ok(CreateTriggerRequest::Schedule(ScheduleCreate {
+                timezone: None,
                 mode: None,
                 workspace_id: "ws-1".into(),
                 role: "reviewer".into(),

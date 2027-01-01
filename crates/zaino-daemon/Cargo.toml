@@ -21,6 +21,7 @@ path = "src/bin/fake_acp_agent.rs"
 [dependencies]
 anyhow.workspace = true
 chrono = "0.4.45"
+chrono-tz = "=0.10.4"
 croner = "=3.0.1"
 base64.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }

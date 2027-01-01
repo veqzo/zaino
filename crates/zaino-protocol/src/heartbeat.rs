@@ -18,7 +18,7 @@ pub const METHOD_HEARTBEAT_HISTORY: &str = "heartbeat.history";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimeTrigger {
-    /// Five fields, evaluated in Daemon local time.
+    /// Five fields, evaluated in the configured time zone.
     Cron(String),
     /// Absolute one-shot time.
     At(i64),
@@ -40,6 +40,9 @@ pub fn validate_trigger_mode(mode: Option<&str>) -> Result<(), &'static str> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeartbeatCreate {
+    /// IANA time zone for cron. Defaults to Daemon local time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
     /// Harness mode ID for the trigger Session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
@@ -52,6 +55,23 @@ pub struct HeartbeatCreate {
     /// Maximum number of submitted prompts.
     pub max_runs: u32,
 }
+
+/// Replace a trigger configuration, preserving its identity and history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggerUpdate<T> {
+    /// Daemon-assigned identifier.
+    pub id: String,
+    /// Complete replacement configuration.
+    pub config: T,
+}
+
+/// Replace a Heartbeat configuration.
+pub const METHOD_HEARTBEAT_UPDATE: &str = "heartbeat.update";
+/// Replace a Schedule configuration.
+pub const METHOD_SCHEDULE_UPDATE: &str = "schedule.update";
+/// Replace a PR Watch configuration.
+pub const METHOD_PR_WATCH_UPDATE: &str = "pr_watch.update";
 
 /// Parameters for pause, resume, delete and history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +101,20 @@ pub struct Heartbeat<T = HeartbeatCreate> {
 /// Notification broadcast when a Heartbeat, Schedule, or PR Watch is created.
 pub const NOTIFY_TRIGGER_CREATED: &str = "trigger.created";
 
-/// Payload for [`NOTIFY_TRIGGER_CREATED`].
+/// Trigger updated. Carries the same fields as `trigger.created`.
+pub const NOTIFY_TRIGGER_UPDATED: &str = "trigger.updated";
+/// Trigger paused. Carries the same fields as `trigger.created`.
+pub const NOTIFY_TRIGGER_PAUSED: &str = "trigger.paused";
+/// Trigger resumed. Carries the same fields as `trigger.created`.
+pub const NOTIFY_TRIGGER_RESUMED: &str = "trigger.resumed";
+/// Trigger deleted. Carries the same fields as `trigger.created`.
+pub const NOTIFY_TRIGGER_DELETED: &str = "trigger.deleted";
+/// Trigger run started. Carries the same fields as `trigger.created`.
+pub const NOTIFY_TRIGGER_RUN_STARTED: &str = "trigger.run_started";
+/// Trigger run ended. Carries the same fields as `trigger.created`.
+pub const NOTIFY_TRIGGER_RUN_ENDED: &str = "trigger.run_ended";
+
+/// Identity shared by trigger lifecycle notifications.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriggerCreatedNotification {
     /// Trigger kind: `"heartbeat"`, `"schedule"`, or `"pr_watch"`.
@@ -126,6 +159,8 @@ pub enum DenialReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunOutcome {
+    /// One-shot elapsed while the Daemon was offline.
+    Missed,
     /// Reserved before delivery. A crash can leave delivery uncertain.
     Pending,
     /// Accepted by the Session.
@@ -159,6 +194,9 @@ pub const METHOD_SCHEDULE_HISTORY: &str = "schedule.history";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleCreate {
+    /// IANA time zone for cron. Defaults to Daemon local time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
     /// Harness mode ID for the trigger Session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,

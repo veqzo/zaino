@@ -491,7 +491,10 @@ fn render_history_entry(run: &HeartbeatRun, fonts: &FontFamilies) -> Div {
     let outcome_color = match run.outcome {
         RunOutcome::Submitted => colors::SUCCESS,
         RunOutcome::Refused | RunOutcome::Failed | RunOutcome::Missing => colors::DANGER,
-        RunOutcome::SkippedBusy | RunOutcome::Pending | RunOutcome::Archived => colors::TEXT_MUTED,
+        RunOutcome::Missed
+        | RunOutcome::SkippedBusy
+        | RunOutcome::Pending
+        | RunOutcome::Archived => colors::TEXT_MUTED,
     };
     let mut row = div().flex().flex_col().gap(unit(2.0)).child(
         div()

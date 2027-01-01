@@ -12,6 +12,7 @@ mod handlers;
 mod handshake;
 mod head_watcher;
 mod heartbeat;
+pub(crate) use heartbeat::Handle as TriggerHandle;
 mod orchestration;
 mod order;
 mod signals;

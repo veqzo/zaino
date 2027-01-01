@@ -73,7 +73,16 @@ impl SessionRecord {
     }
 }
 
+pub(super) type Denials = tokio::sync::mpsc::UnboundedSender<(Run, DenialReason)>;
+
 impl SessionManager {
+    pub(super) async fn end_triggers(&self, session_id: &str) -> anyhow::Result<()> {
+        if let Some(triggers) = self.triggers.get() {
+            triggers.archive(session_id).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn submit_wake(
         self: &Arc<Self>,
         session_id: &str,

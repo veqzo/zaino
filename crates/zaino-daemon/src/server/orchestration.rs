@@ -144,7 +144,7 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             json!({"tools": super::display::tool_definitions()})
         }
         Some("tools/list") => json!({"tools": [
-            tool("create_heartbeat","Wake this Session. The first max_runs sets the Session tree budget (default 10) across replacements.",&["prompt","trigger"],&["max_runs"]),
+            heartbeat_tool(state.paths.programs().triggers.self_runs()),
             tool("delete_heartbeat","Delete this Session's self-Heartbeat.",&["id"],&[]),
             tool("create_schedule","Request one-time user approval for a Schedule in this Workspace.",&["role","prompt","trigger"],&["auto_archive"]),
             tool("create_session","Start a Session with an active Lineup Role and prompt. Defaults to your Workspace.",&["role","prompt"],&["workspace_id"]),
@@ -216,6 +216,18 @@ fn rpc(body: &Value) -> Reply {
     response
 }
 
+fn heartbeat_tool(limit: u32) -> Value {
+    let mut definition = tool(
+        "create_heartbeat",
+        "Wake this Session. The first max_runs sets the Session tree budget across replacements.",
+        &["prompt", "trigger"],
+        &["max_runs"],
+    );
+    definition["inputSchema"]["properties"]["max_runs"] =
+        json!({"type":"integer","minimum":1,"maximum":limit,"default":limit.min(10)});
+    definition
+}
+
 fn tool(name: &str, description: &str, required: &[&str], optional: &[&str]) -> Value {
     let properties: serde_json::Map<String, Value> = required
         .iter()
@@ -225,8 +237,6 @@ fn tool(name: &str, description: &str, required: &[&str], optional: &[&str]) -> 
                 (*key).to_owned(),
                 if *key == "trigger" {
                     json!({"oneOf":[{"const":"on_usage_limit_reset"},{"type":"object","properties":{"at":{"type":"integer","description":"Unix seconds"}},"required":["at"],"additionalProperties":false},{"type":"object","properties":{"cron":{"type":"string","description":"Five fields in Daemon local time"}},"required":["cron"],"additionalProperties":false}]})
-                } else if *key == "max_runs" {
-                    json!({"type":"integer","minimum":1,"maximum":1000,"default":10})
                 } else if matches!(*key, "force" | "archive_workspace" | "auto_archive") {
                     json!({"type":"boolean"})
                 } else {
@@ -399,7 +409,12 @@ async fn trigger_tool(
         "create_heartbeat" => {
             state
                 .heartbeats
-                .create_self(&state.sessions, caller, args.clone())
+                .create_self(
+                    state.paths.programs().triggers.self_runs(),
+                    &state.sessions,
+                    caller,
+                    args.clone(),
+                )
                 .await
         }
         "delete_heartbeat" => state.heartbeats.delete_self(&caller.id, args).await,

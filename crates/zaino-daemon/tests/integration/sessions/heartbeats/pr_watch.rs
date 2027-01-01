@@ -65,6 +65,15 @@ exec cat "$ZAINO_TEST_PR_WATCH/result"
     let (clock, h, mut ws, session) = fixture("permission_allow_deny").await?;
     let item = create_watch(&h, &session).await?;
     assert_eq!(item["config"]["mode"], "plan");
+    let mut config = item["config"].clone();
+    config["max_runs"] = json!(4);
+    let changed = rpc(
+        &mut ws,
+        "pr_watch.update",
+        json!({"id":item["id"],"config":config}),
+    )
+    .await?;
+    assert_eq!(changed["config"], config);
     let id = json!({"id":item["id"]});
     wait_poll(&mut ws, START + 30).await?;
     assert_eq!(

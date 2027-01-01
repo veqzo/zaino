@@ -5,6 +5,12 @@ use super::{
 use crate::server::handlers::parse_required_params;
 
 impl Handle {
+    pub(crate) async fn archive(&self, session: &str) -> anyhow::Result<()> {
+        self.send(Operation::Archive(session.to_owned()))
+            .await
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!(e.message))
+    }
     pub(in crate::server) async fn forward_results(self, sessions: Arc<SessionManager>) {
         sessions
             .forward_results(async move |run, cancel| self.result_mode(run, cancel).await)
@@ -32,7 +38,63 @@ impl Handle {
         self.send(Operation::Request(method, params)).await
     }
 
-    pub(in crate::server) async fn create(
+    pub(in crate::server) async fn update(
+        &self,
+        sessions: &SessionManager,
+        method: Method,
+        params: Option<Value>,
+    ) -> Reply {
+        self.available()?;
+        let zaino_protocol::TriggerUpdate { id, config }: zaino_protocol::TriggerUpdate<Target> =
+            parse_required_params(params)?;
+        let reset = matches!(config.trigger(), Some(TimeTrigger::OnUsageLimitReset));
+        let target = match (&config, method) {
+            (Target::Schedule(c), Method::ScheduleUpdate) => {
+                let harness = sessions.schedule_harness(c).await.ok_or_else(|| {
+                    Error::invalid_params(
+                        "expected a registered Workspace and a Role in the active Lineup",
+                    )
+                })?;
+                reset.then_some(harness)
+            }
+            (Target::Session(c), Method::HeartbeatUpdate) if !reset && !c.session_id.is_empty() => {
+                None
+            }
+            (Target::Session(HeartbeatCreate { session_id, .. }), Method::HeartbeatUpdate)
+            | (
+                Target::Watch {
+                    config: zaino_protocol::PrWatchCreate { session_id, .. },
+                    ..
+                },
+                Method::PrWatchUpdate,
+            ) => {
+                let session = sessions
+                    .get(session_id)
+                    .await
+                    .map_err(|_| Error::invalid_params("unknown Session"))?;
+                reset.then_some(session.harness)
+            }
+            _ => return Err(Error::invalid_params("wrong trigger kind")),
+        };
+        self.send(Operation::Update(id, config, target)).await
+    }
+
+    pub(in crate::server) async fn create_trigger(
+        &self,
+        sessions: &SessionManager,
+        method: Method,
+        params: Option<Value>,
+        created_by: Option<String>,
+    ) -> Reply {
+        match method {
+            Method::HeartbeatCreate => self.create(sessions, params, created_by).await,
+            Method::ScheduleCreate => self.schedule(sessions, params, created_by).await,
+            Method::PrWatchCreate => self.watch(sessions, params, created_by).await,
+            _ => Err(Error::invalid_params("unknown trigger kind")),
+        }
+    }
+
+    async fn create(
         &self,
         sessions: &SessionManager,
         params: Option<Value>,
@@ -61,6 +123,7 @@ impl Handle {
 
     pub(in crate::server) async fn create_self(
         &self,
+        limit: u32,
         sessions: &SessionManager,
         caller: &zaino_protocol::SessionDto,
         mut args: Value,
@@ -74,7 +137,9 @@ impl Handle {
         {
             return Err(Error::invalid_params("Session is implicit"));
         }
-        fields.entry("max_runs").or_insert(Value::from(10));
+        fields
+            .entry("max_runs")
+            .or_insert(Value::from(limit.min(10)));
         let config: HeartbeatCreate = parse_required_params(Some(args))?;
         let target = matches!(config.trigger, TimeTrigger::OnUsageLimitReset)
             .then(|| caller.harness.clone());
@@ -149,7 +214,7 @@ impl Handle {
         .await
     }
 
-    pub(in crate::server) async fn watch(
+    async fn watch(
         &self,
         sessions: &SessionManager,
         params: Option<Value>,

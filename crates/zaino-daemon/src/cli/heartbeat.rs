@@ -101,6 +101,7 @@ impl HeartbeatCommand {
                 (
                     Method::HeartbeatCreate,
                     serde_json::to_value(HeartbeatCreate {
+                        timezone: None,
                         mode,
                         session_id,
                         prompt,
@@ -162,6 +163,7 @@ impl ScheduleCommand {
                 (
                     Method::ScheduleCreate,
                     serde_json::to_value(ScheduleCreate {
+                        timezone: None,
                         mode,
                         workspace_id,
                         prompt,

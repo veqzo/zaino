@@ -44,6 +44,14 @@ async fn lead_with_clock(
     extra_args: &[&str],
     clock: Option<tokio::sync::watch::Receiver<i64>>,
 ) -> anyhow::Result<(SessionTestHarness, WsClient, Value, Value)> {
+    lead_with_settings(extra_args, clock, "").await
+}
+
+async fn lead_with_settings(
+    extra_args: &[&str],
+    clock: Option<tokio::sync::watch::Receiver<i64>>,
+    settings: &str,
+) -> anyhow::Result<(SessionTestHarness, WsClient, Value, Value)> {
     let mut args = vec![
         "--scenario",
         "orchestration",
@@ -55,6 +63,13 @@ async fn lead_with_clock(
         agy_fixture_with_args(env!("CARGO_BIN_EXE_fake-acp-agent"), &args).await?;
     if clock.is_some() {
         daemon.handle.shutdown().await;
+        if !settings.is_empty() {
+            let path = daemon.tmp.path().join("config/daemon.toml");
+            std::fs::write(
+                &path,
+                format!("{}\n{settings}", std::fs::read_to_string(&path)?),
+            )?;
+        }
         daemon = SessionTestHarness::start_with_options(
             daemon.tmp, false, None, None, None, None, clock,
         )
@@ -2380,6 +2395,44 @@ async fn child_budget_survives_archive_and_restart() -> anyhow::Result<()> {
     args["max_runs"] = json!(10);
     let item = call(&server_config(daemon.tmp.path())?, "create_heartbeat", args).await?;
     assert_eq!(item["config"]["max_runs"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_trigger_caps_apply_to_schedule_and_self_heartbeat() -> anyhow::Result<()> {
+    let (_clock, rx) = tokio::sync::watch::channel(1_800_000_000);
+    let (daemon, mut ws, parent, server) = lead_with_settings(
+        &[],
+        Some(rx),
+        "[triggers]\nmax_active_schedules=1\nmax_self_heartbeat_runs=3\n",
+    )
+    .await?;
+    let mut args = json!({"prompt":"check","trigger":{"at":1_800_000_100},"max_runs":4});
+    refused(&server, "create_heartbeat", args.clone()).await?;
+    args.as_object_mut()
+        .context("arguments")?
+        .remove("max_runs");
+    assert_eq!(
+        call(&server, "create_heartbeat", args).await?["config"]["max_runs"],
+        3
+    );
+    let home = daemon.tmp.path();
+    std::fs::write(
+        home.join(".zaino/lineups/team.toml"),
+        "[roles.lead]\nharness='agy'\n",
+    )?;
+    std::fs::write(home.join("config/active-lineup.toml"), "id='team'\n")?;
+    let params = json!({"workspace_id":parent["workspace_id"],"role":"lead","trigger":{"cron":"* * * * *"},"prompt":"audit"});
+    let first = send_rpc(&mut ws, 55, "schedule.create", Some(params.clone())).await?;
+    assert!(first["result"]["id"].is_string(), "{first}");
+    let second = send_rpc(&mut ws, 56, "schedule.create", Some(params)).await?;
+    assert!(
+        second["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("cap")),
+        "{second}"
+    );
+    daemon.handle.shutdown().await;
     Ok(())
 }
 

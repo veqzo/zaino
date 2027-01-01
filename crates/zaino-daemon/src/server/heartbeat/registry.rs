@@ -1,10 +1,10 @@
-use super::{Entry, MAX_SCHEDULES, Method, Reply, Value, pr_watch};
+use super::{Entry, Method, Reply, Value, pr_watch};
 use super::{Error, Registry, Target, TimeTrigger, next_time};
 use serde::Serialize;
 use zaino_protocol::{Heartbeat, HeartbeatId};
 pub(super) async fn load_registry(path: &std::path::Path, now: i64) -> anyhow::Result<Registry> {
     let mut registry: Registry = match tokio::fs::symlink_metadata(path).await {
-        Ok(meta) if meta.is_file() => serde_json::from_slice(&tokio::fs::read(path).await?)?,
+        Ok(meta) if meta.is_file() => super::storage::decode(&tokio::fs::read(path).await?)?,
         Ok(_) => anyhow::bail!("expected a regular Heartbeat file"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Registry::default(),
         Err(e) => return Err(e.into()),
@@ -34,7 +34,11 @@ pub(super) async fn load_registry(path: &std::path::Path, now: i64) -> anyhow::R
         entry
             .item
             .config
-            .validate()
+            .validate_limit(if entry.budget_root.is_some() {
+                u32::MAX
+            } else {
+                1000
+            })
             .map_err(|_| anyhow::anyhow!("invalid trigger"))?;
         anyhow::ensure!(
             ids.insert(entry.item.id.clone()) && entry.item.id.parse::<u64>()? <= registry.last_id
@@ -43,8 +47,9 @@ pub(super) async fn load_registry(path: &std::path::Path, now: i64) -> anyhow::R
         if let Some(state) = &entry.watch {
             anyhow::ensure!(state.pending.len() <= super::MAX_PROMPT);
         }
-        if let Some(rule @ TimeTrigger::Cron(_)) = entry.item.config.trigger() {
-            next_time(rule, now).map_err(|_| anyhow::anyhow!("invalid cron"))?;
+        if let Some(rule) = entry.item.config.trigger() {
+            next_time(rule, entry.item.config.timezone(), now)
+                .map_err(|_| anyhow::anyhow!("invalid cron"))?;
         }
         if entry.history.len() > 100 {
             entry.history.drain(..entry.history.len() - 100);
@@ -56,6 +61,21 @@ pub(super) async fn load_registry(path: &std::path::Path, now: i64) -> anyhow::R
         }
         if !entry.active() || entry.reset_target.is_some() {
             continue;
+        }
+        if let Some(TimeTrigger::At(at)) = entry.item.config.trigger()
+            && *at <= now
+            && entry.item.next_run == Some(*at)
+        {
+            entry.history.push(zaino_protocol::HeartbeatRun {
+                scheduled_at: *at,
+                outcome: zaino_protocol::RunOutcome::Missed,
+                schedule: None,
+                reason: None,
+                cancelled_reason: None,
+            });
+            entry
+                .history
+                .drain(..entry.history.len().saturating_sub(100));
         }
         if entry.item.next_run.is_some_and(|at| at <= now)
             || (entry.item.next_run.is_none()
@@ -85,7 +105,7 @@ impl Registry {
         created_by: Option<String>,
         now: i64,
     ) -> super::Reply {
-        Target::Session(config.clone()).validate()?;
+        Target::Session(config.clone()).validate_limit(self.limits.self_runs())?;
         if self
             .entries
             .iter()
@@ -103,7 +123,7 @@ impl Registry {
             return Err(Error::invalid_params("self-Heartbeat run cap reached"));
         }
         config.max_runs = config.max_runs.min(remaining);
-        let item = self.create(
+        let item = self.insert(
             Target::Session(config),
             target,
             created_by,
@@ -113,6 +133,7 @@ impl Registry {
         self.budgets
             .entry(root.clone())
             .or_insert(super::SelfBudget {
+                extra: serde_json::Map::default(),
                 remaining,
                 heartbeat_id: None,
             });
@@ -124,6 +145,44 @@ impl Registry {
 }
 
 impl Target {
+    pub(super) fn schedule(&self) -> bool {
+        matches!(self, Self::Schedule(_))
+    }
+    pub(super) fn max_runs(&self) -> u32 {
+        match self {
+            Self::Session(c) => c.max_runs,
+            Self::Watch { config, .. } => config.max_runs,
+            Self::Schedule(_) => u32::MAX,
+        }
+    }
+    pub(super) fn next(&self, now: i64) -> Result<Option<i64>, Error> {
+        match self.trigger() {
+            Some(rule) => next_time(rule, self.timezone(), now),
+            None => Ok(Some(pr_watch::next_poll(now))),
+        }
+    }
+    pub(super) fn timezone(&self) -> Option<&str> {
+        match self {
+            Self::Session(c) => c.timezone.as_deref(),
+            Self::Schedule(c) => c.timezone.as_deref(),
+            Self::Watch { .. } => None,
+        }
+    }
+    pub(super) fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Session(_) => "heartbeat",
+            Self::Schedule(_) => "schedule",
+            Self::Watch { .. } => "pr_watch",
+        }
+    }
+    pub(super) fn trigger(&self) -> Option<&TimeTrigger> {
+        match self {
+            Self::Session(c) => Some(&c.trigger),
+            Self::Schedule(c) => Some(&c.trigger),
+            Self::Watch { .. } => None,
+        }
+    }
+
     pub(super) fn mode(&self) -> Option<&str> {
         match self {
             Self::Watch { config, .. } => config.mode.as_deref(),
@@ -133,15 +192,19 @@ impl Target {
     }
 
     pub(super) fn validate(&self) -> Result<(), Error> {
+        self.validate_limit(1000)
+    }
+
+    fn validate_limit(&self, limit: u32) -> Result<(), Error> {
         zaino_protocol::heartbeat::validate_trigger_mode(self.mode())
             .map_err(Error::invalid_params)?;
         let prompt = match self {
             Self::Watch { config, .. } => return super::pr_watch::validate(config),
             Self::Session(c) => {
-                if !(1..=1000).contains(&c.max_runs) || c.session_id.trim().is_empty() {
-                    return Err(Error::invalid_params(
-                        "Session and max_runs between 1 and 1000 required",
-                    ));
+                if !(1..=limit).contains(&c.max_runs) || c.session_id.trim().is_empty() {
+                    return Err(Error::invalid_params(format!(
+                        "Session and max_runs between 1 and {limit} required"
+                    )));
                 }
                 &c.prompt
             }
@@ -175,7 +238,7 @@ impl Registry {
                     && (e.active() || e.paused_for.is_some() || running.contains(&e.item.id))
             })
             .count()
-            >= MAX_SCHEDULES
+            >= self.limits.schedules()
         {
             return Err(Error::invalid_params("active Schedule cap reached"));
         }
@@ -191,6 +254,17 @@ impl Registry {
         running: &std::collections::HashSet<String>,
     ) -> Reply {
         config.validate()?;
+        self.insert(config, reset_target, created_by, now, running)
+    }
+
+    fn insert(
+        &mut self,
+        config: Target,
+        reset_target: Option<String>,
+        created_by: Option<String>,
+        now: i64,
+        running: &std::collections::HashSet<String>,
+    ) -> Reply {
         if config.schedule() {
             self.check_capacity(running)?;
         } else if self
@@ -225,6 +299,8 @@ impl Registry {
         };
         let result = encode(&item)?;
         self.entries.push(Entry {
+            extra: serde_json::Map::default(),
+            extensions: super::storage::Extensions::default(),
             budget_root: None,
             watch,
             reset_target,
@@ -233,6 +309,101 @@ impl Registry {
             history: Vec::new(),
         });
         Ok(result)
+    }
+
+    pub(super) fn archive(
+        &mut self,
+        session: &str,
+        running: &std::collections::HashSet<String>,
+    ) -> bool {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            let item = &mut entry.item;
+            let owner = match &item.config {
+                Target::Session(c) => &c.session_id,
+                Target::Watch { config, .. } => &config.session_id,
+                Target::Schedule(_) => continue,
+            };
+            if owner != session || item.pause_reason.as_deref() == Some("Session archived") {
+                continue;
+            }
+            if let Some(scheduled_at) = item.next_run.take()
+                && !running.contains(&item.id)
+                && item.pause_reason.is_none()
+            {
+                entry.history.push(zaino_protocol::HeartbeatRun {
+                    scheduled_at,
+                    outcome: zaino_protocol::RunOutcome::Archived,
+                    schedule: None,
+                    reason: None,
+                    cancelled_reason: None,
+                });
+                entry
+                    .history
+                    .drain(..entry.history.len().saturating_sub(100));
+            }
+            item.pause_reason = Some("Session archived".into());
+            entry.paused_for = None;
+            entry.reset_target = None;
+            changed = true;
+        }
+        changed
+    }
+
+    pub(super) fn update(
+        &mut self,
+        id: &str,
+        config: Target,
+        target: Option<String>,
+        now: i64,
+    ) -> Reply {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.item.id == id && e.item.config.kind_name() == config.kind_name())
+            .ok_or_else(|| Error::invalid_params("unknown trigger"))?;
+        config.validate_limit(if entry.budget_root.is_some() {
+            self.limits.self_runs()
+        } else {
+            1000
+        })?;
+        if entry.item.pause_reason.as_deref() == Some("Session archived") {
+            return Err(Error::invalid_params("Session archived"));
+        }
+        if entry.budget_root.is_some()
+            && !matches!(&config,Target::Session(c) if entry.owned_by(&c.session_id))
+        {
+            return Err(Error::invalid_params("cannot transfer self-Heartbeat"));
+        }
+        if config.max_runs() < entry.item.runs {
+            return Err(Error::invalid_params("max_runs below run count"));
+        }
+        let old = &entry.item.config;
+        if old.trigger() != config.trigger()
+            || old.timezone() != config.timezone()
+            || entry.reset_target != target
+        {
+            let next = config.next(now)?;
+            if next.is_none() && target.is_none() {
+                return Err(Error::invalid_params("time must be in the future"));
+            }
+            entry.item.next_run = next;
+            entry.reset_target = target;
+        }
+        if let (Target::Watch { config: a, .. }, Target::Watch { config: b, .. }) = (old, &config)
+            && (a.repo != b.repo || a.number != b.number || a.session_id != b.session_id)
+        {
+            if entry.watch.as_ref().is_some_and(|s| s.polling) {
+                return Err(Error::invalid_params("PR Watch poll in progress"));
+            }
+            entry.watch = Some(pr_watch::State::default());
+            entry.item.next_run = Some(now);
+        }
+        if config.max_runs() == entry.item.runs && entry.item.pause_reason.is_none() {
+            entry.item.pause_reason = Some("run cap reached".into());
+        }
+        entry.item.config = config;
+        encode(&entry.item)
     }
 
     pub(super) fn apply(
@@ -297,6 +468,9 @@ impl Registry {
                 return encode(self.entries.remove(index).item);
             }
             Method::PrWatchPause | Method::SchedulePause | Method::HeartbeatPause => {
+                if entry.item.pause_reason.as_deref() == Some("Session archived") {
+                    return Err(Error::invalid_params("Session archived"));
+                }
                 entry.paused_for = None;
                 entry.item.pause_reason = Some("manual".into());
             }

@@ -297,6 +297,14 @@ pub(super) fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNot
             decode::<CompletePathsDegradedNotification>(&notif.method, params)
                 .map(DaemonNotification::CompletePathsDegraded)
         }
+        zaino_protocol::NOTIFY_TRIGGER_UPDATED
+        | zaino_protocol::NOTIFY_TRIGGER_PAUSED
+        | zaino_protocol::NOTIFY_TRIGGER_RESUMED
+        | zaino_protocol::NOTIFY_TRIGGER_DELETED
+        | zaino_protocol::NOTIFY_TRIGGER_RUN_STARTED
+        | zaino_protocol::NOTIFY_TRIGGER_RUN_ENDED => {
+            decode(&notif.method, params).map(DaemonNotification::TriggerChanged)
+        }
         zaino_protocol::NOTIFY_TRIGGER_CREATED => {
             decode(&notif.method, params).map(DaemonNotification::TriggerCreated)
         }

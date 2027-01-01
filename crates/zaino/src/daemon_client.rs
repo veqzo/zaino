@@ -144,6 +144,8 @@ pub enum DaemonNotification {
     CompletePathsDegraded(CompletePathsDegradedNotification),
     /// A Heartbeat, Schedule, or PR Watch was created (`trigger.created`).
     TriggerCreated(zaino_protocol::TriggerCreatedNotification),
+    /// A trigger changed or a run started or ended.
+    TriggerChanged(zaino_protocol::TriggerCreatedNotification),
     /// The WebSocket transport closed; the Client must enter the offline state.
     ConnectionClosed {
         /// Reason for the close (never contains auth tokens).

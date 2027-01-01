@@ -5,8 +5,10 @@ mod clock;
 mod delivery;
 use delivery::{Delivery, deliver};
 mod handle;
+mod notices;
 mod pr_watch;
 mod registry;
+mod storage;
 mod usage;
 use clock::next_time;
 pub(super) use clock::{Clock, SystemClock};
@@ -22,12 +24,12 @@ use tokio_util::sync::CancellationToken;
 use usage::Exhaustion;
 use zaino_protocol::{
     DenialReason, Heartbeat, HeartbeatCreate, HeartbeatRun, JsonRpcError as Error,
-    JsonRpcNotification, Method, NOTIFY_TRIGGER_CREATED, RunOutcome, ScheduleCreate, TimeTrigger,
-    TriggerCreatedNotification,
+    JsonRpcNotification, Method, RunOutcome, ScheduleCreate, TimeTrigger,
 };
 
 const RETAINED_LIMIT: &str = "5 retained worktrees. Archive a worktree before resuming";
 const MAX_PROMPT: usize = 32 * 1024;
+#[cfg(test)]
 const MAX_SCHEDULES: usize = 10;
 const RUN_TIMEOUT_SECS: i64 = 2 * 60 * 60;
 
@@ -43,41 +45,13 @@ enum Target {
         prompt: String,
     },
 }
-impl Target {
-    fn schedule(&self) -> bool {
-        matches!(self, Self::Schedule(_))
-    }
-    fn max_runs(&self) -> u32 {
-        match self {
-            Self::Session(c) => c.max_runs,
-            Self::Watch { config, .. } => config.max_runs,
-            Self::Schedule(_) => u32::MAX,
-        }
-    }
-    fn next(&self, now: i64) -> Result<Option<i64>, Error> {
-        match self.trigger() {
-            Some(rule) => next_time(rule, now),
-            None => Ok(Some(pr_watch::next_poll(now))),
-        }
-    }
-    fn kind_name(&self) -> &'static str {
-        match self {
-            Self::Session(_) => "heartbeat",
-            Self::Schedule(_) => "schedule",
-            Self::Watch { .. } => "pr_watch",
-        }
-    }
-    fn trigger(&self) -> Option<&TimeTrigger> {
-        match self {
-            Self::Session(c) => Some(&c.trigger),
-            Self::Schedule(c) => Some(&c.trigger),
-            Self::Watch { .. } => None,
-        }
-    }
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry {
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+    #[serde(skip)]
+    extensions: storage::Extensions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     budget_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,7 +130,10 @@ impl Entry {
         {
             item.runs -= 1;
         }
-        if item.pause_reason.as_deref() == Some("manual") {
+        if matches!(
+            item.pause_reason.as_deref(),
+            Some("manual" | "Session archived")
+        ) {
             return;
         }
         let reason = match outcome {
@@ -176,9 +153,11 @@ struct Request {
     reply: oneshot::Sender<Reply>,
 }
 enum Operation {
+    Archive(String),
     ResultMode(String, i64, std::sync::Weak<CancellationToken>),
     CreateSelf(HeartbeatCreate, Option<String>, String, Option<String>),
     DeleteSelf(String, String),
+    Update(String, Target, Option<String>),
     Create(Target, Option<String>, Option<String>),
     Request(Method, Option<Value>),
 }
@@ -204,10 +183,16 @@ struct ActiveRun {
     reason: Option<CancelReason>,
 }
 #[derive(Clone)]
-pub(super) struct Handle(mpsc::Sender<Request>);
+pub(crate) struct Handle(mpsc::Sender<Request>);
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Registry {
+    #[serde(skip)]
+    notices: Vec<JsonRpcNotification>,
+    #[serde(skip)]
+    limits: crate::programs::TriggerLimits,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     budgets: HashMap<String, SelfBudget>,
     #[serde(default)]
@@ -218,6 +203,8 @@ struct Registry {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct SelfBudget {
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
     // Older registries kept ownership on the budget.
     #[serde(default, skip_serializing)]
     heartbeat_id: Option<String>,
@@ -228,7 +215,7 @@ impl Registry {
     async fn save(&self, path: PathBuf) -> anyhow::Result<()> {
         let snapshot = self.clone();
         tokio::task::spawn_blocking(move || {
-            let bytes = serde_json::to_vec(&snapshot)?;
+            let bytes = storage::encode(&snapshot)?;
             write_bytes_atomic_nofollow(&path, &bytes, zaino_harness::FilePermissions::UserOnly)
         })
         .await??;
@@ -296,9 +283,15 @@ impl<C: Clock> Engine<C> {
         let mut updated = self.registry.clone();
         let active_ids: HashSet<String> =
             running.values().map(|a| a.run.heartbeat.clone()).collect();
-        let mut created: Option<(String, Option<String>)> = None;
+        let updating = matches!(operation, Operation::Update(..));
         let mut deleted: Option<String> = None;
         let reply = match operation {
+            Operation::Archive(session) => {
+                if !updated.archive(&session, &active_ids) {
+                    return Ok(Value::Null);
+                }
+                Value::Null
+            }
             Operation::ResultMode(id, start, cancel) => {
                 let deadline = start.saturating_add(RUN_TIMEOUT_SECS);
                 let eligible = self
@@ -318,9 +311,7 @@ impl<C: Clock> Engine<C> {
                 return Ok(serde_json::json!(mode));
             }
             Operation::CreateSelf(config, target, root, created_by) => {
-                let item = updated.create_self(config, root, target, created_by.clone(), now)?;
-                created = Some(("heartbeat".into(), created_by));
-                item
+                updated.create_self(config, root, target, created_by, now)?
             }
             Operation::DeleteSelf(session, id) => {
                 if !updated
@@ -339,11 +330,14 @@ impl<C: Clock> Engine<C> {
                 deleted = Some(id);
                 item
             }
+            Operation::Update(id, config, target) => {
+                if active_ids.contains(&id) {
+                    return Err(Error::invalid_params("trigger is running"));
+                }
+                updated.update(&id, config, target, now)?
+            }
             Operation::Create(config, target, created_by) => {
-                let kind = config.kind_name().to_owned();
-                let item = updated.create(config, target, created_by.clone(), now, &active_ids)?;
-                created = Some((kind, created_by));
-                item
+                updated.create(config, target, created_by, now, &active_ids)?
             }
             Operation::Request(method, params) => {
                 let reply = updated.apply(method, params, now, &active_ids)?;
@@ -377,7 +371,12 @@ impl<C: Clock> Engine<C> {
             .save(self.path.clone())
             .await
             .map_err(|_| Error::internal_error("cannot save Heartbeats"))?;
-        self.registry = updated;
+        updated.command_notices(
+            &self.registry,
+            updating.then(|| reply["id"].as_str()).flatten(),
+            &active_ids,
+        );
+        self.publish(updated);
         if let Some(id) = deleted {
             for wake in &self.result_wakes {
                 if wake.heartbeat == id
@@ -392,17 +391,6 @@ impl<C: Clock> Engine<C> {
                     active.cancel.cancel();
                 }
             }
-        }
-        if let Some((kind, created_by)) = created
-            && let Some(id) = reply["id"].as_str()
-            && let Some(notifier) = &self.notifications
-            && let Ok(payload) = serde_json::to_value(TriggerCreatedNotification {
-                kind,
-                id: id.to_owned(),
-                created_by,
-            })
-        {
-            drop(notifier.send(JsonRpcNotification::new(NOTIFY_TRIGGER_CREATED, payload)));
         }
         Ok(reply)
     }
@@ -433,7 +421,10 @@ impl<C: Clock> Engine<C> {
             entry.paused_for = None;
             entry.item.pause_reason = Some(reason.into());
             updated.save(self.path.clone()).await?;
-            self.registry = updated;
+            updated
+                .notices
+                .push(updated.entries[index].notice(zaino_protocol::NOTIFY_TRIGGER_PAUSED));
+            self.publish(updated);
             return Ok(false);
         }
         if !busy {
@@ -458,7 +449,18 @@ impl<C: Clock> Engine<C> {
             .drain(..entry.history.len().saturating_sub(100));
         // Reserve the tick and its cap slot before crossing the ACP boundary.
         updated.save(self.path.clone()).await?;
-        self.registry = updated;
+        let entry = &updated.entries[index];
+        updated.notices.push(entry.notice(if busy {
+            zaino_protocol::NOTIFY_TRIGGER_RUN_ENDED
+        } else {
+            zaino_protocol::NOTIFY_TRIGGER_RUN_STARTED
+        }));
+        if entry.item.pause_reason.is_some() {
+            updated
+                .notices
+                .push(entry.notice(zaino_protocol::NOTIFY_TRIGGER_PAUSED));
+        }
+        self.publish(updated);
         Ok(!busy)
     }
 
@@ -500,6 +502,7 @@ impl<C: Clock> Engine<C> {
                 .iter_mut()
                 .find(|e| e.item.id == active.run.heartbeat)
         {
+            let pause = entry.item.pause_reason.clone();
             let reserved = entry.item.runs;
             entry.finish(active.run.scheduled_at, delivery, active.reason);
             if entry.item.runs < reserved
@@ -517,6 +520,14 @@ impl<C: Clock> Engine<C> {
             {
                 entry.paused_for = None;
                 entry.item.pause_reason = Some(RETAINED_LIMIT.into());
+            }
+            self.registry
+                .notices
+                .push(entry.notice(zaino_protocol::NOTIFY_TRIGGER_RUN_ENDED));
+            if pause != entry.item.pause_reason {
+                self.registry
+                    .notices
+                    .push(entry.notice(zaino_protocol::NOTIFY_TRIGGER_PAUSED));
             }
             return true;
         }
@@ -537,6 +548,7 @@ impl<C: Clock> Engine<C> {
         }
         match self.registry.save(self.path.clone()).await {
             Ok(()) => {
+                self.flush_notices();
                 *dirty = false;
                 None
             }
@@ -564,7 +576,10 @@ impl<C: Clock> Engine<C> {
             let mut updated = self.registry.clone();
             updated.entries[index].item.pause_reason = Some(RETAINED_LIMIT.into());
             updated.save(self.path.clone()).await?;
-            self.registry = updated;
+            updated
+                .notices
+                .push(updated.entries[index].notice(zaino_protocol::NOTIFY_TRIGGER_PAUSED));
+            self.publish(updated);
             return Ok(());
         }
         if self.reserve(index, at, busy).await? {
@@ -707,7 +722,9 @@ impl<C: Clock> Engine<C> {
             .await;
             match event {
                 Event::Stop => break,
-                Event::Usage(event) => dirty |= self.registry.observe(event, self.clock.now()),
+                Event::Usage(event) => {
+                    dirty |= self.registry.observe_changes(event, self.clock.now());
+                }
                 Event::Denied(run, reason) => dirty |= self.record_denial(&run, reason),
                 Event::Delivered(result) => dirty |= self.complete(&mut running, result),
                 Event::Polled(result) => dirty |= self.registry.polled(result, self.clock.now()),
@@ -745,13 +762,14 @@ fn retry_after(error: &anyhow::Error) -> tokio::time::Instant {
 
 pub(super) async fn start(
     clock: impl Clock,
+    limits: crate::programs::TriggerLimits,
     path: PathBuf,
     usage: Arc<UsageManager>,
     sessions: Arc<SessionManager>,
     notifications: crate::notify::Notifier,
     shutdown: CancellationToken,
 ) -> anyhow::Result<(Handle, tokio::task::JoinHandle<()>)> {
-    let registry = match load_registry(&path, clock.now()).await {
+    let mut registry = match load_registry(&path, clock.now()).await {
         Ok(registry) => registry,
         Err(error) => {
             tracing::error!(%error, "Triggers disabled. Check heartbeats.json and restart the Daemon");
@@ -759,6 +777,7 @@ pub(super) async fn start(
             return Ok((Handle(tx), tokio::spawn(async {})));
         }
     };
+    registry.limits = limits;
     let (sender, denials) = mpsc::unbounded_channel();
     anyhow::ensure!(
         sessions.denials.set(sender).is_ok(),
@@ -779,6 +798,10 @@ pub(super) async fn start(
         registry,
     };
     let (tx, rx) = mpsc::channel(32);
+    anyhow::ensure!(
+        sessions.triggers.set(Handle(tx.clone())).is_ok(),
+        "trigger listener already started"
+    );
     let task = tokio::spawn(engine.run(
         rx,
         denials,
@@ -807,6 +830,7 @@ mod tests {
                 registry
                     .create(
                         Target::Session(HeartbeatCreate {
+                            timezone: None,
                             mode: None,
                             session_id: "s".into(),
                             prompt: "wake".into(),
@@ -842,6 +866,7 @@ mod tests {
         let (_, mut engine) = engine(tmp.path().join("registry"), vec![cron.clone()]);
         for session in ["root", "child"] {
             let config = HeartbeatCreate {
+                timezone: None,
                 mode: None,
                 session_id: session.into(),
                 prompt: "wake".into(),
@@ -1227,6 +1252,7 @@ mod tests {
         let mut registry = Registry::default();
         let schedule = || {
             Target::Schedule(ScheduleCreate {
+                timezone: None,
                 mode: None,
                 workspace_id: "ws-1".into(),
                 role: "Default".into(),

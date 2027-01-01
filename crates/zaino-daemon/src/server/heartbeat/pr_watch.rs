@@ -38,6 +38,8 @@ pub(super) fn validate(c: &PrWatchCreate) -> Result<(), Error> {
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct State {
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
     seen: Option<BTreeSet<[u8; 32]>>,
     pub(super) pending: String,
     #[serde(skip)]
@@ -125,6 +127,9 @@ impl Registry {
             return false;
         };
         state.polling = false;
+        if entry.item.pause_reason.as_deref() == Some("Session archived") {
+            return false;
+        }
         if let Some(snapshot) = result {
             state.observe(config, &snapshot);
         } else {

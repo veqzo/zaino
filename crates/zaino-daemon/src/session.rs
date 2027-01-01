@@ -342,9 +342,8 @@ pub(crate) struct SessionManager {
     github_enabled: tokio::sync::watch::Sender<bool>,
     ticket_requests: Mutex<ticket_cache::Requests>,
     ticket_bindings_changed: tokio::sync::Notify,
-    pub(crate) denials: std::sync::OnceLock<
-        tokio::sync::mpsc::UnboundedSender<(Run, zaino_protocol::DenialReason)>,
-    >,
+    pub(crate) triggers: std::sync::OnceLock<crate::server::TriggerHandle>,
+    pub(crate) denials: std::sync::OnceLock<unattended::Denials>,
     result_ready: Arc<tokio::sync::Notify>,
     next_session_seq: AtomicU64,
     perm_epoch: String,
@@ -392,6 +391,7 @@ impl SessionManager {
             ),
             ticket_requests: Mutex::default(),
             ticket_bindings_changed: tokio::sync::Notify::new(),
+            triggers: std::sync::OnceLock::new(),
             denials: std::sync::OnceLock::new(),
             result_ready: Arc::default(),
             next_session_seq: AtomicU64::new(1),
@@ -547,6 +547,7 @@ impl SessionManager {
             (guard.acp.take(), guard.relay.take())
         };
 
+        let ended = self.end_triggers(session_id).await;
         if let Some(acp) = acp_to_kill.0 {
             acp.kill_and_reap().await;
         }
@@ -578,6 +579,7 @@ impl SessionManager {
         removed
             .map_err(|error| SessionError::Config(error.into()))?
             .map_err(SessionError::Config)?;
+        ended.map_err(SessionError::Config)?;
         Ok(guard.presented())
     }
 

@@ -28,6 +28,7 @@ impl ZainoShell {
             && matches!(
                 notification,
                 crate::daemon_client::DaemonNotification::TriggerCreated(_)
+                    | crate::daemon_client::DaemonNotification::TriggerChanged(_)
             )
         {
             self.reload_triggers_if_shown(cx);
@@ -55,6 +56,7 @@ mod tests {
         mock.set_heartbeats(vec![Heartbeat {
             id: "1".into(),
             config: HeartbeatCreate {
+                timezone: None,
                 mode: None,
                 session_id: "sess-1".into(),
                 prompt: "Check CI".into(),
@@ -69,6 +71,7 @@ mod tests {
         mock.set_schedules(vec![Schedule {
             id: "2".into(),
             config: ScheduleCreate {
+                timezone: None,
                 mode: None,
                 workspace_id: "ws-1".into(),
                 role: "reviewer".into(),
@@ -377,6 +380,7 @@ mod tests {
         mock.set_heartbeats(vec![Heartbeat {
             id: "9".into(),
             config: HeartbeatCreate {
+                timezone: None,
                 mode: None,
                 session_id: "sess-9".into(),
                 prompt: "Ping".into(),

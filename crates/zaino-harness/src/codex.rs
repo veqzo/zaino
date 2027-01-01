@@ -20,6 +20,18 @@ use crate::{GenerationContext, GenerationPlan, Harness, HarnessGenerationError, 
 const ROOT_INSTRUCTION_NAME: &str = "AGENTS.md";
 const ROOT_OVERRIDE_NAME: &str = "AGENTS.override.md";
 const ROOT_STORE_NAME: &str = "codex.md";
+const SHARED_LOGIN_REMOVE_ENV: &[&str] = &[
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+    "OPENAI_BASE_URL",
+    "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+    "CODEX_REVOKE_TOKEN_URL_OVERRIDE",
+    "CODEX_AUTHAPI_BASE_URL",
+    "OPENAI_IDENTITY_TOKEN_FILE",
+    "OPENAI_FEDERATION_RULE_ID",
+    "OPENAI_IDENTITY_TOKEN_SOURCE",
+];
 const CONFIG_FILE_NAME: &str = "config.toml";
 const HOOKS_FILE_NAME: &str = "hooks.json";
 const RULES_FILE_NAME: &str = "zaino.rules";
@@ -229,7 +241,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     default_login_mode: crate::LoginMode::Shared,
     steering: true,
     asking_mode: Some("read-only"),
-    secret_env_vars: &["OPENAI_API_KEY", "CODEX_API_KEY"],
+    secret_env_vars: SHARED_LOGIN_REMOVE_ENV,
     account_reader: None,
     acp_input_limit: None,
     limit_signal: session::limit_signal,

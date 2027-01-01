@@ -102,12 +102,24 @@ fn assert_dir_contains_no_text(root: &Path, needle: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// Reruns `test` in a child process that has synthetic Codex API keys, because
+const LOGIN_OVERRIDES: [&str; 10] = [
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+    "OPENAI_BASE_URL",
+    "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+    "CODEX_REVOKE_TOKEN_URL_OVERRIDE",
+    "CODEX_AUTHAPI_BASE_URL",
+    "OPENAI_IDENTITY_TOKEN_FILE",
+    "OPENAI_FEDERATION_RULE_ID",
+    "OPENAI_IDENTITY_TOKEN_SOURCE",
+];
+
+/// Reruns `test` in a child process that has synthetic Codex login overrides, because
 /// the in-process Daemon passes its own environment to the agent.
-fn rerun_with_codex_api_keys(test: &str) -> anyhow::Result<bool> {
-    const API_KEYS: [&str; 2] = ["OPENAI_API_KEY", "CODEX_API_KEY"];
+fn rerun_with_codex_login_overrides(test: &str) -> anyhow::Result<bool> {
     const SYNTHETIC: &str = "synthetic-fixture";
-    if API_KEYS
+    if LOGIN_OVERRIDES
         .iter()
         .all(|key| std::env::var_os(key).is_some_and(|value| value == SYNTHETIC))
     {
@@ -115,9 +127,9 @@ fn rerun_with_codex_api_keys(test: &str) -> anyhow::Result<bool> {
     }
     let status = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", test])
-        .envs(API_KEYS.map(|key| (key, SYNTHETIC)))
+        .envs(LOGIN_OVERRIDES.map(|key| (key, SYNTHETIC)))
         .status()?;
-    anyhow::ensure!(status.success(), "Codex API key test failed");
+    anyhow::ensure!(status.success(), "Codex login override test failed");
     Ok(true)
 }
 
@@ -359,7 +371,7 @@ async fn codex_unapproved_role_mcp_refuses_start_records_pending_and_runs_after_
 )]
 async fn codex_daemon_passes_system_prompt_and_mcp_strips_api_keys_keeps_home_unchanged_and_hides_secret()
 -> anyhow::Result<()> {
-    if rerun_with_codex_api_keys(
+    if rerun_with_codex_login_overrides(
         "sessions::codex::codex_daemon_passes_system_prompt_and_mcp_strips_api_keys_keeps_home_unchanged_and_hides_secret",
     )? {
         return Ok(());
@@ -387,7 +399,7 @@ async fn codex_daemon_passes_system_prompt_and_mcp_strips_api_keys_keeps_home_un
     write_file(&codex_home.join("AGENTS.md"), "shared codex agents\n")?;
     write_file(
         &codex_home.join("config.toml"),
-        "[mcp_servers.foreign]\ncommand = \"echo\"\nargs = [\"off\"]\n",
+        "chatgpt_base_url = 'https://session.invalid'\n[mcp_servers.foreign]\ncommand = \"echo\"\nargs = [\"off\"]\n",
     )?;
     let before = snapshot_dir(&codex_home)?;
 
@@ -498,6 +510,9 @@ async fn codex_daemon_passes_system_prompt_and_mcp_strips_api_keys_keeps_home_un
         !env_names.contains(&"CODEX_API_KEY"),
         "CODEX_API_KEY leaked to child env: {env_names:?}"
     );
+    for name in LOGIN_OVERRIDES {
+        assert!(!env_names.contains(&name), "{name} leaked to child env");
+    }
 
     let records = read_rpc_records(&rpc_record)?;
     for method in ["session/new", "session/load"] {

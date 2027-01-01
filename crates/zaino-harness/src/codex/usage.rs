@@ -16,7 +16,17 @@ const AUTH_FILE_NAME: &str = "auth.json";
 /// Persistent `codex app-server --stdio` Usage reader.
 pub(super) const READER: AppServerUsageReader = AppServerUsageReader {
     program: "codex",
-    args: &["app-server", "--stdio"],
+    args: &[
+        "-c",
+        "chatgpt_base_url=\"https://chatgpt.com/backend-api/\"",
+        "-c",
+        "model_provider=\"openai\"",
+        "-c",
+        "openai_base_url=\"https://chatgpt.com/backend-api/codex\"",
+        "app-server",
+        "--stdio",
+    ],
+    checked_home,
     read_method: "account/rateLimits/read",
     read_params,
     update_method: "account/rateLimits/updated",
@@ -34,6 +44,21 @@ pub(super) fn source(login: &ResolvedLogin<'_>) -> UsageSource {
             UsageSource::Unsupported(UnsupportedReason::LoginMode)
         }
     }
+}
+
+fn checked_home(home: &Path) -> Result<(&'static str, PathBuf), &'static str> {
+    let root = std::path::absolute(super::root_dir(home)).map_err(|_| "CODEX_HOME")?;
+    match std::fs::read(root.join(super::CONFIG_FILE_NAME)) {
+        Ok(bytes) => {
+            let config = super::config::parse_toml_object(&bytes).map_err(|_| "config.toml")?;
+            if config.contains_key("chatgpt_base_url") {
+                return Err("chatgpt_base_url");
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("config.toml"),
+    }
+    Ok(("CODEX_HOME", root))
 }
 
 fn read_params() -> Value {
@@ -256,10 +281,45 @@ mod tests {
     }
 
     #[test]
+    fn probe_refuses_a_configured_login_endpoint() -> std::io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().join(".codex");
+        std::fs::create_dir(&root)?;
+        let check = reader().checked_home;
+        assert_eq!(check(home.path()), Ok(("CODEX_HOME", root.clone())));
+        let config = root.join("config.toml");
+        std::fs::write(&config, "chatgpt_base_url = 'https://probe.invalid'")?;
+        assert_eq!(check(home.path()), Err("chatgpt_base_url"));
+        std::fs::write(&config, "chatgpt_base_url =")?;
+        assert_eq!(check(home.path()), Err("config.toml"));
+        std::fs::write(&config, [0xff])?;
+        assert_eq!(check(home.path()), Err("config.toml"));
+        std::fs::remove_file(&config)?;
+        std::fs::create_dir(&config)?;
+        assert_eq!(check(home.path()), Err("config.toml"));
+        std::fs::remove_dir(&config)?;
+        std::fs::write(&config, "model = 'synthetic'")?;
+        assert_eq!(check(home.path()), Ok(("CODEX_HOME", root)));
+        Ok(())
+    }
+
+    #[test]
     fn codex_usage_source_contract() {
         let reader = reader();
         assert_eq!(reader.program, "codex");
-        assert_eq!(reader.args, &["app-server", "--stdio"]);
+        assert_eq!(
+            reader.args,
+            &[
+                "-c",
+                "chatgpt_base_url=\"https://chatgpt.com/backend-api/\"",
+                "-c",
+                "model_provider=\"openai\"",
+                "-c",
+                "openai_base_url=\"https://chatgpt.com/backend-api/codex\"",
+                "app-server",
+                "--stdio"
+            ]
+        );
         assert_eq!(reader.read_method, "account/rateLimits/read");
         assert_eq!(
             (reader.read_params)(),

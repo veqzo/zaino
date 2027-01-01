@@ -54,6 +54,26 @@ fn codex_session_and_usage_slots_report_expected_capabilities() {
     assert_eq!(Harness::Codex.default_login_mode(), LoginMode::Shared);
     assert!(Harness::Codex.secret_env_vars().contains(&"OPENAI_API_KEY"));
     assert!(Harness::Codex.secret_env_vars().contains(&"CODEX_API_KEY"));
+    assert!(
+        Harness::Codex
+            .secret_env_vars()
+            .contains(&"CODEX_ACCESS_TOKEN")
+    );
+    assert!(
+        Harness::Codex
+            .secret_env_vars()
+            .contains(&"OPENAI_BASE_URL")
+    );
+    for name in [
+        "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+        "CODEX_REVOKE_TOKEN_URL_OVERRIDE",
+        "CODEX_AUTHAPI_BASE_URL",
+        "OPENAI_IDENTITY_TOKEN_FILE",
+        "OPENAI_FEDERATION_RULE_ID",
+        "OPENAI_IDENTITY_TOKEN_SOURCE",
+    ] {
+        assert!(Harness::Codex.secret_env_vars().contains(&name));
+    }
     let secrets = SecretMap::new();
     let shared_inputs = LoginInputs {
         home: Path::new("/tmp/home"),

@@ -1,10 +1,9 @@
 use crate::session::Run;
 use crate::usage::{UsageEvent, UsageManager};
-use crate::{
-    generate::atomic_write::write_bytes_atomic_nofollow,
-    session::{SessionError, SessionManager},
-};
+use crate::{generate::atomic_write::write_bytes_atomic_nofollow, session::SessionManager};
 mod clock;
+mod delivery;
+use delivery::{Delivery, deliver};
 mod handle;
 mod pr_watch;
 mod registry;
@@ -23,8 +22,8 @@ use tokio_util::sync::CancellationToken;
 use usage::Exhaustion;
 use zaino_protocol::{
     DenialReason, Heartbeat, HeartbeatCreate, HeartbeatRun, JsonRpcError as Error,
-    JsonRpcNotification, Method, NOTIFY_TRIGGER_CREATED, RunOutcome, ScheduleCreate,
-    ScheduleResult, TimeTrigger, TriggerCreatedNotification,
+    JsonRpcNotification, Method, NOTIFY_TRIGGER_CREATED, RunOutcome, ScheduleCreate, TimeTrigger,
+    TriggerCreatedNotification,
 };
 
 const RETAINED_LIMIT: &str = "5 retained worktrees. Archive a worktree before resuming";
@@ -117,9 +116,15 @@ impl Entry {
     fn finish(
         &mut self,
         scheduled_at: i64,
-        (outcome, reason, schedule): Delivery,
+        delivery: Delivery,
         cancelled_reason: Option<CancelReason>,
     ) {
+        let Delivery {
+            outcome,
+            reason,
+            schedule,
+            cancelled,
+        } = delivery;
         let Some(run) = self
             .history
             .iter_mut()
@@ -129,14 +134,16 @@ impl Entry {
             return;
         };
         run.schedule = schedule;
-        if let Some(cancel) = cancelled_reason {
-            run.cancelled_reason = Some(cancel.as_str().into());
-        }
         if run.reason.is_some() {
             run.outcome = RunOutcome::Refused;
         } else {
             run.outcome = outcome;
             run.reason = reason;
+        }
+        let effective_cancel =
+            cancelled_reason.filter(|_| cancelled && run.outcome == RunOutcome::Failed);
+        if let Some(cancel) = effective_cancel {
+            run.cancelled_reason = Some(cancel.as_str().into());
         }
         if let Some(state) = &mut self.watch
             && matches!(run.outcome, RunOutcome::Submitted | RunOutcome::Refused)
@@ -145,7 +152,7 @@ impl Entry {
         }
         let item = &mut self.item;
         if !matches!(run.outcome, RunOutcome::Submitted | RunOutcome::Refused)
-            && cancelled_reason.is_none()
+            && effective_cancel.is_none()
         {
             item.runs -= 1;
         }
@@ -223,39 +230,6 @@ impl Registry {
         .await??;
         Ok(())
     }
-}
-
-type Delivery = (RunOutcome, Option<DenialReason>, Option<ScheduleResult>);
-
-async fn deliver(
-    sessions: Arc<SessionManager>,
-    config: Target,
-    run: Run,
-    cancel: CancellationToken,
-) -> Delivery {
-    let (session_id, prompt) = match config {
-        Target::Watch { config, prompt } => (config.session_id, prompt),
-        Target::Session(config) => (config.session_id, config.prompt),
-        Target::Schedule(config) => return sessions.run_schedule(config, run, cancel).await,
-    };
-    let mut reason = None;
-    let outcome = tokio::select! {
-        biased;
-        () = cancel.cancelled() => RunOutcome::Failed,
-        result = sessions.wake(&session_id, prompt, run) => match result {
-            Ok(_) => RunOutcome::Submitted,
-            Err(SessionError::UnattendedRefused(denial)) => {
-                reason = Some(denial);
-                RunOutcome::Refused
-            }
-            Err(SessionError::Busy { .. }) => RunOutcome::SkippedBusy,
-            Err(SessionError::NotFound { .. }) => RunOutcome::Missing,
-            Err(SessionError::Archived { .. }) => RunOutcome::Archived,
-            Err(_) => RunOutcome::Failed,
-        }
-    };
-
-    (outcome, reason, None)
 }
 
 type Completion = Result<(tokio::task::Id, Delivery), tokio::task::JoinError>;
@@ -480,7 +454,7 @@ impl<C: Clock> Engine<C> {
     ) -> bool {
         let (id, delivery) = result.unwrap_or_else(|error| {
             tracing::warn!("Heartbeat delivery task failed");
-            (error.id(), (RunOutcome::Failed, None, None))
+            (error.id(), Delivery::plain(RunOutcome::Failed))
         });
         if let Some(active) = running.remove(&id)
             && let Some(entry) = self
@@ -845,7 +819,7 @@ mod tests {
                     reason: None,
                 },
             );
-            assert!(engine.complete(&mut running, Ok((id, (outcome, None, None)))));
+            assert!(engine.complete(&mut running, Ok((id, Delivery::plain(outcome)))));
             assert_eq!(
                 engine.registry.budgets["root"].remaining,
                 u32::from(!matches!(outcome, RunOutcome::Submitted))
@@ -937,7 +911,7 @@ mod tests {
             shutdown.clone(),
             move |_, run, _| {
                 drop(sent.send(run));
-                async { (RunOutcome::Submitted, None, None) }
+                async { Delivery::plain(RunOutcome::Submitted) }
             },
         ));
         let list = timeout(
@@ -983,7 +957,7 @@ mod tests {
                     drop(sent.send((run.heartbeat, dropped)));
                     std::future::pending::<()>().await;
                     drop(guard);
-                    (RunOutcome::Submitted, None, None)
+                    Delivery::plain(RunOutcome::Submitted)
                 }
             },
         ));
@@ -1046,7 +1020,7 @@ mod tests {
             scheduled_at: 0,
         };
         assert!(engine.record_denial(&run, DenialReason::InteractivePermissionRequired));
-        engine.registry.entries[0].finish(0, (RunOutcome::Failed, None, None), None);
+        engine.registry.entries[0].finish(0, Delivery::plain(RunOutcome::Failed), None);
         let entry = &engine.registry.entries[0];
         assert!(matches!(entry.history[0].outcome, RunOutcome::Refused));
         assert_eq!(entry.item.runs, 1);
@@ -1084,7 +1058,7 @@ mod tests {
                 async move {
                     drop(sent.send((run.heartbeat, cancel.clone())));
                     cancel.cancelled().await;
-                    (RunOutcome::Failed, None, None)
+                    Delivery::cancelled()
                 }
             },
         ));
@@ -1142,7 +1116,7 @@ mod tests {
                 async move {
                     assert!(sent.send(()).is_ok());
                     cancel.cancelled().await;
-                    (RunOutcome::Failed, None, None)
+                    Delivery::cancelled()
                 }
             },
         ));
@@ -1259,6 +1233,37 @@ mod tests {
         assert_eq!(loaded.entries.len(), 1);
         assert_eq!(loaded.entries[0].item.created_by, None);
         assert_eq!(loaded.entries[0].history[0].cancelled_reason, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finished_submitted_delivery_keeps_result_without_cancel_reason() -> anyhow::Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let (_, mut engine) = engine(tmp.path().join("registry"), vec![TimeTrigger::At(60)]);
+        assert!(engine.reserve(0, 60, false).await?);
+        let id = tokio::spawn(async {}).id();
+        let mut running = HashMap::new();
+        running.insert(
+            id,
+            ActiveRun {
+                run: Run {
+                    heartbeat: engine.registry.entries[0].item.id.clone(),
+                    scheduled_at: 60,
+                },
+                cancel: CancellationToken::new(),
+                deadline: 60 + RUN_TIMEOUT_SECS,
+                // Deadline fired after the delivery task had already produced `Submitted`.
+                reason: Some(CancelReason::Timeout),
+            },
+        );
+        assert!(engine.complete(
+            &mut running,
+            Ok((id, Delivery::plain(RunOutcome::Submitted))),
+        ));
+        let run = &engine.registry.entries[0].history[0];
+        assert!(matches!(run.outcome, RunOutcome::Submitted));
+        assert_eq!(run.cancelled_reason, None);
         Ok(())
     }
 }

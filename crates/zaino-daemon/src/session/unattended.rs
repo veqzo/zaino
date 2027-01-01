@@ -66,6 +66,26 @@ impl SessionManager {
         self.submit(session_id, text, PromptSource::Wake(run)).await
     }
 
+    pub(crate) async fn wake_tracked(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: String,
+        run: Run,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<bool, SessionError> {
+        let (_, task) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(SessionError::StartCancelled),
+            result = self.submit_inner(session_id, text, PromptSource::Wake(run), Some(cancel.clone())) => result?,
+        };
+        let Some(task) = task else {
+            return Ok(false);
+        };
+        task.await.map_err(|_| SessionError::NotRunning {
+            id: session_id.to_owned(),
+        })
+    }
+
     pub(crate) async fn agent_prompt(
         self: &Arc<Self>,
         session_id: &str,

@@ -264,6 +264,19 @@ async fn schedule_cli_waits_for_usage_reset() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn schedule_refuses_unavailable_mode() -> anyhow::Result<()> {
+    let (clock, h, mut ws, mut params) = setup("model_mode").await?;
+    params["mode"] = json!("missing");
+    let item = rpc(&mut ws, METHOD_SCHEDULE_CREATE, params).await?;
+    clock.send(START + 60)?;
+    let runs = history(&mut ws, &item["id"], 1).await?;
+    assert_eq!(runs[0]["outcome"], "refused", "{runs}");
+    assert_eq!(runs[0]["reason"], "mode_unavailable", "{runs}");
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn schedule_denies_interactive_permission_and_cleans_up() -> anyhow::Result<()> {
     let (clock, h, mut ws, mut params) = setup("permission_allow_deny").await?;
     params["mode"] = json!("plan");

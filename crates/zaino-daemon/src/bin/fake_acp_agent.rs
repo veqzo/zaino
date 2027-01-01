@@ -720,6 +720,15 @@ impl Agent<'_> {
         Ok(None)
     }
 
+    fn withdraw_mode(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        send_session_update(
+            &mut self.stdout,
+            &self.session_id,
+            &json!({"sessionUpdate":"config_option_update", "configOptions":config_options("deep")}),
+        )?;
+        Ok(())
+    }
+
     fn report_plan_mode(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         send_session_update(
             &mut self.stdout,
@@ -738,6 +747,8 @@ impl Agent<'_> {
         let Some(req_id) = id else { return Ok(None) };
         let accepted = params.is_some_and(|params| {
             params["sessionId"] == self.session_id
+                && !(self.scenario == "reject_plan" && params["modeId"] == "plan")
+                && !(self.scenario == "reject_restore" && params["modeId"] == "default")
                 && match method {
                     "session/set_model" => {
                         matches!(params["modelId"].as_str(), Some("fast" | "deep"))
@@ -747,7 +758,9 @@ impl Agent<'_> {
         });
         let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
         if accepted {
-            if self.scenario == "wrong_mode" {
+            if self.scenario == "withdraw_before" {
+                self.withdraw_mode()?;
+            } else if self.scenario == "wrong_mode" {
                 self.report_plan_mode()?;
             } else if self.bad_behavior == Some(BadBehavior::ReportsDifferentSelection) {
                 let update = if method == "session/set_model" {
@@ -1050,11 +1063,14 @@ impl Agent<'_> {
             "steering" => self.steering_turn()?,
             "images" if prompt_text == "hold" => self.slow_reply(None)?,
             "slow_reply" => self.slow_reply(attachment.filter(|_| prompt_text == "review"))?,
-            "hold_open" | "orchestration" | "leave_asking"
-                if self.scenario == "leave_asking"
+            "hold_open" | "orchestration" | "leave_asking" | "withdraw_during"
+                if matches!(self.scenario.as_str(), "leave_asking" | "withdraw_during")
                     || (self.scenario == "hold_open" && !(self.ignore_cancel && self.loaded))
                     || matches!(prompt_text, "wait for child" | "fail after child") =>
             {
+                if self.scenario == "withdraw_during" {
+                    self.withdraw_mode()?;
+                }
                 if self.scenario == "leave_asking" {
                     self.report_plan_mode()?;
                 }

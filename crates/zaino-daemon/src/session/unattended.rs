@@ -55,6 +55,12 @@ impl Unattended {
 }
 
 impl SessionRecord {
+    pub(super) fn has_mode(&self, required: &str) -> bool {
+        self.dto.mode.as_ref().is_some_and(|mode| {
+            mode.current_id == required && mode.available.iter().any(|option| option.id == required)
+        })
+    }
+
     pub(super) fn limit_origin(&mut self, notifications: &Notifier) -> Option<Run> {
         self.active_turn.as_ref()?;
         let context = self.unattended.as_mut()?;
@@ -119,6 +125,10 @@ impl SessionManager {
                     state: guard.dto.state,
                 });
             }
+            // A cold session/load can replace the stored choice with the Harness default.
+            if guard.acp.is_none() && guard.restore_mode.is_none() {
+                guard.restore_mode = guard.dto.mode.as_ref().map(|mode| mode.current_id.clone());
+            }
             // Keep the origin until interactive admission, including late ACP permissions.
             guard.unattended = Some(Unattended::new(run.clone()));
         }
@@ -136,6 +146,48 @@ impl SessionManager {
         }
         self.deny(record, DenialReason::ModeUnavailable);
         SessionError::UnattendedRefused(DenialReason::ModeUnavailable)
+    }
+
+    // The caller holds the lifecycle lock through publication of Idle or Error.
+    pub(super) async fn restore_after_turn(entry: &super::SessionEntry, turn_id: u64) {
+        let kind = SelectionKind::Mode;
+        let (acp, session, target, config, reports) = {
+            let mut record = entry.record.lock().await;
+            let (Some(target), Some(acp), Some(session)) = (
+                record.restore_mode.clone(),
+                record.acp.clone(),
+                record.agent_session_id.clone(),
+            ) else {
+                return;
+            };
+            if record.unattended.is_none() || record.has_mode(&target) {
+                return;
+            }
+            let Some(turn) = record
+                .active_turn
+                .as_mut()
+                .filter(|turn| turn.id == turn_id)
+            else {
+                return;
+            };
+            turn.restoring_mode = true;
+            (
+                acp,
+                session,
+                target,
+                record.config_options.get(&kind).cloned(),
+                record.selection_reports.get(&kind).copied().unwrap_or(0),
+            )
+        };
+        // Keep the durable choice until interactive admission, even across a process exit.
+        if acp
+            .switch_selection(&session, kind, target.clone(), config, reports)
+            .await
+            .is_err()
+            || !entry.record.lock().await.has_mode(&target)
+        {
+            tracing::warn!("Could not restore the Session mode. Will retry before the next prompt");
+        }
     }
 
     pub(super) async fn prepare_mode(
@@ -221,7 +273,7 @@ impl SessionManager {
                 .mode
                 .as_ref()
                 .map_or_default(|m| m.current_id.clone());
-            if reported != requested {
+            if !record.has_mode(&requested) {
                 return Err(self.mode_error(
                     record,
                     unattended,

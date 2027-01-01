@@ -77,7 +77,7 @@ fn bound_field(
 pub(super) fn render_dialog(
     form: &CreateTriggerForm,
     model: &TriggersViewModel,
-    modes: &[zaino_protocol::SessionSelectionOption],
+    session_modes: &[zaino_protocol::SessionSelectionOption],
     focus: &TriggersFocus,
     fonts: &FontFamilies,
     window: &mut Window,
@@ -178,7 +178,7 @@ pub(super) fn render_dialog(
     };
 
     // Collapsible "More options": Maximum runs and Mode
-    card = card.child(more_options_section(form, modes, focus, window, cx));
+    card = card.child(more_options_section(form, session_modes, focus, window, cx));
 
     // One muted line above the buttons (§18.7)
     card = card.child(
@@ -478,59 +478,65 @@ fn when_fields(
         );
 
         if form.zone_picker_open {
-            let mut zones: Vec<String> = vec![model.client_timezone.clone()];
-            for z in COMMON_TIMEZONES {
-                if !zones.iter().any(|existing| existing == z) {
-                    zones.push((*z).to_owned());
-                }
-            }
-            group = group.child(
-                div()
-                    .id("trigger-zone-picker")
-                    .debug_selector(|| "trigger-zone-picker".into())
-                    .p(unit(6.0))
-                    .rounded(unit(10.0))
-                    .bg(colors::BG_POPOVER.to_hsla())
-                    .border_1()
-                    .border_color(colors::BORDER_POPOVER.to_hsla())
-                    .max_h(unit(140.0))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(zones.into_iter().enumerate().map(|(idx, zone)| {
-                        let selected = form.timezone == zone;
-                        let z_assign = zone.clone();
-                        div()
-                            .id(SharedString::from(format!("trigger-zone-opt-{idx}")))
-                            .h(unit(26.0))
-                            .px(unit(8.0))
-                            .rounded(unit(6.0))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .text_size(unit(12.0))
-                            .when(selected, |el| el.bg(colors::BG_SELECTED.to_hsla()))
-                            .text_color(if selected {
-                                colors::TEXT.to_hsla()
-                            } else {
-                                colors::TEXT_2.to_hsla()
-                            })
-                            .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(form) = &mut this.model.create_form {
-                                    form.timezone.clone_from(&z_assign);
-                                    form.zone_picker_open = false;
-                                    cx.notify();
-                                }
-                            }))
-                            .child(zone)
-                    })),
-            );
+            group = group.child(render_zone_picker(form, model, cx));
         }
     }
 
     let _ = window;
     group
+}
+
+fn render_zone_picker(
+    form: &CreateTriggerForm,
+    model: &TriggersViewModel,
+    cx: &mut Context<TriggersPage>,
+) -> gpui::Stateful<Div> {
+    let mut zones: Vec<String> = vec![model.client_timezone.clone()];
+    for z in COMMON_TIMEZONES {
+        if !zones.iter().any(|existing| existing == z) {
+            zones.push((*z).to_owned());
+        }
+    }
+    div()
+        .id("trigger-zone-picker")
+        .debug_selector(|| "trigger-zone-picker".into())
+        .p(unit(6.0))
+        .rounded(unit(10.0))
+        .bg(colors::BG_POPOVER.to_hsla())
+        .border_1()
+        .border_color(colors::BORDER_POPOVER.to_hsla())
+        .max_h(unit(140.0))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .children(zones.into_iter().enumerate().map(|(idx, zone)| {
+            let selected = form.timezone == zone;
+            let z_assign = zone.clone();
+            div()
+                .id(SharedString::from(format!("trigger-zone-opt-{idx}")))
+                .h(unit(26.0))
+                .px(unit(8.0))
+                .rounded(unit(6.0))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .text_size(unit(12.0))
+                .when(selected, |el| el.bg(colors::BG_SELECTED.to_hsla()))
+                .text_color(if selected {
+                    colors::TEXT.to_hsla()
+                } else {
+                    colors::TEXT_2.to_hsla()
+                })
+                .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(form) = &mut this.model.create_form {
+                        form.timezone.clone_from(&z_assign);
+                        form.zone_picker_open = false;
+                        cx.notify();
+                    }
+                }))
+                .child(zone)
+        }))
 }
 
 fn more_options_section(

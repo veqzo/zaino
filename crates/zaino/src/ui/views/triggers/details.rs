@@ -121,16 +121,23 @@ pub(super) fn render_details(
     {
         return details.child(error_line(format!("Could not load runs: {message}")));
     }
-    let Some(runs) = model.histories.get(&key).filter(|r| !r.is_empty()) else {
-        return details.child(
-            div()
-                .text_size(unit(11.5))
-                .text_color(colors::TEXT_MUTED.to_hsla())
-                .child("No runs yet."),
-        );
-    };
+    details.child(render_runs_section(item, &key, model, fonts, cx))
+}
 
-    let show_all_runs = model.history_expanded_all.contains(&key);
+fn render_runs_section(
+    item: &RowItem<'_>,
+    key: &crate::model::triggers::TriggerKey,
+    model: &TriggersViewModel,
+    fonts: &FontFamilies,
+    cx: &mut Context<TriggersPage>,
+) -> Div {
+    let Some(runs) = model.histories.get(key).filter(|r| !r.is_empty()) else {
+        return div()
+            .text_size(unit(11.5))
+            .text_color(colors::TEXT_MUTED.to_hsla())
+            .child("No runs yet.");
+    };
+    let show_all_runs = model.history_expanded_all.contains(key);
     let total = runs.len();
     let limit = if show_all_runs {
         total
@@ -217,5 +224,5 @@ pub(super) fn render_details(
                 .child(format!("Show more ({})", total - limit)),
         );
     }
-    details.child(runs_col)
+    runs_col
 }

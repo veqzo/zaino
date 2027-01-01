@@ -82,6 +82,10 @@ pub(crate) enum CreateTriggerRequest {
 
 /// State of the create / edit trigger dialog (§18.7).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent UI toggles for the trigger dialog form"
+)]
 pub(crate) struct CreateTriggerForm {
     pub(crate) kind: TriggerKind,
     /// When `Some`, submitting updates the existing trigger instead of creating a new one.

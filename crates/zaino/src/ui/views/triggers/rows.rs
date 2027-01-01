@@ -79,7 +79,7 @@ pub(super) fn collect_pr_watch_items<'a>(
     items
 }
 
-fn sort_items<'a>(items: &mut [RowItem<'a>], model: &TriggersViewModel) {
+fn sort_items(items: &mut [RowItem<'_>], model: &TriggersViewModel) {
     items.sort_by(|a, b| {
         a.state.bucket.cmp(&b.state.bucket).then_with(|| {
             if a.state.bucket == TriggerSortBucket::Active {
@@ -414,52 +414,10 @@ fn render_row(
                 }),
         )
         .child(time_el)
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(unit(6.0))
-                .text_size(unit(12.0))
-                .font_features(tabular_figures())
-                .text_color(state_color.to_hsla())
-                .child(item.state.text.clone())
-                .when_some(item.state.secondary.as_ref(), |el, sec| {
-                    el.child(
-                        div()
-                            .text_color(colors::TEXT_MUTED.to_hsla())
-                            .child(sec.clone()),
-                    )
-                }),
-        );
+        .child(render_row_state(item, state_color));
 
     if connected {
-        let menu_sel = key.id.clone();
-        row = row.child(
-            div()
-                .id(SharedString::from(format!(
-                    "trigger-menu-btn-{:?}-{}",
-                    key.kind, key.id
-                )))
-                .debug_selector(move || format!("trigger-menu-{menu_sel}"))
-                .w(unit(28.0))
-                .h(unit(28.0))
-                .rounded(unit(7.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(unit(14.0))
-                .text_color(colors::TEXT_3.to_hsla())
-                .hover(|s| {
-                    s.bg(colors::BG_SELECTED.to_hsla())
-                        .text_color(colors::TEXT.to_hsla())
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_row_menu(menu_key.clone(), cx);
-                    cx.stop_propagation();
-                }))
-                .child("⋯"),
-        );
+        row = row.child(render_row_menu_button(&key, menu_key, cx));
     }
 
     let mut wrapper = div().relative().flex().flex_col().child(row);
@@ -478,6 +436,56 @@ fn render_row(
         wrapper = wrapper.child(render_details(item, model, fonts, window, cx));
     }
     wrapper
+}
+
+fn render_row_state(item: &RowItem<'_>, state_color: crate::theme::ColorToken) -> Div {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(unit(6.0))
+        .text_size(unit(12.0))
+        .font_features(tabular_figures())
+        .text_color(state_color.to_hsla())
+        .child(item.state.text.clone())
+        .when_some(item.state.secondary.as_ref(), |el, sec| {
+            el.child(
+                div()
+                    .text_color(colors::TEXT_MUTED.to_hsla())
+                    .child(sec.clone()),
+            )
+        })
+}
+
+fn render_row_menu_button(
+    key: &TriggerKey,
+    menu_key: TriggerKey,
+    cx: &mut Context<TriggersPage>,
+) -> gpui::Stateful<Div> {
+    let menu_sel = key.id.clone();
+    div()
+        .id(SharedString::from(format!(
+            "trigger-menu-btn-{:?}-{}",
+            key.kind, key.id
+        )))
+        .debug_selector(move || format!("trigger-menu-{menu_sel}"))
+        .w(unit(28.0))
+        .h(unit(28.0))
+        .rounded(unit(7.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(unit(14.0))
+        .text_color(colors::TEXT_3.to_hsla())
+        .hover(|s| {
+            s.bg(colors::BG_SELECTED.to_hsla())
+                .text_color(colors::TEXT.to_hsla())
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.open_row_menu(menu_key.clone(), cx);
+            cx.stop_propagation();
+        }))
+        .child("⋯")
 }
 
 fn render_dot(dot: TriggerDot) -> Div {

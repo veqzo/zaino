@@ -109,7 +109,7 @@ impl TriggersPage {
     }
 
     fn sync_request_timers(&mut self, cx: &mut Context<Self>) {
-        let now = Instant::now();
+        let now = cx.background_executor().now();
         let live_ids: std::collections::BTreeSet<&str> = self
             .model
             .snapshot
@@ -358,7 +358,8 @@ impl TriggersPage {
             return;
         };
         let ready = self.request_shown_at.get(&id).is_some_and(|(hash, seen)| {
-            hash == &content_hash && Instant::now().duration_since(*seen) >= requests::APPROVE_GUARD
+            hash == &content_hash
+                && cx.background_executor().now().duration_since(*seen) >= requests::APPROVE_GUARD
         });
         if !ready || self.model.schedule_cap_reached().is_some() {
             return;
@@ -636,7 +637,7 @@ fn current_epoch_seconds() -> i64 {
 impl Render for TriggersPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::ui::count_render!(crate::ui::redraw_budget::View::Triggers);
-        let now_instant = Instant::now();
+        let now_instant = cx.background_executor().now();
         let now_secs = current_epoch_seconds();
         let connected = self.client.is_some() && self.model.disconnected_daemon.is_none();
         let has_requests = !self.model.snapshot.schedule_requests.is_empty();

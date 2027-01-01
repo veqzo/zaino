@@ -131,6 +131,7 @@ pub(super) fn render_waiting_section(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
     reason = "Renders one Schedule request card with its approval guard state"
 )]
 fn render_request_card(
@@ -162,14 +163,9 @@ fn render_request_card(
     let approve_enabled = connected && !busy && guard_ready && cap_reached.is_none();
     let deny_enabled = connected && !busy;
 
-    let req_id_approve = req.id.clone();
-    let req_hash_approve = req.content_hash.clone();
-    let req_id_deny = req.id.clone();
     let asker_id = req.requested_by.clone();
     let card_id = req.id.clone();
     let selector_id = req.id.clone();
-    let approve_sel = req.id.clone();
-    let deny_sel = req.id.clone();
 
     let card_err = model
         .request_error
@@ -249,58 +245,84 @@ fn render_request_card(
             )
         })
         .when_some(card_err, |el, msg| el.child(super::error_line(msg)))
+        .child(render_request_footer(
+            req,
+            asker_row,
+            is_first,
+            busy,
+            deny_enabled,
+            approve_enabled,
+            window,
+            cx,
+        ))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "Renders the asker link and Deny/Approve buttons for one request card"
+)]
+fn render_request_footer(
+    req: &ScheduleRequest,
+    asker_row: gpui::Stateful<Div>,
+    is_first: bool,
+    busy: bool,
+    deny_enabled: bool,
+    approve_enabled: bool,
+    window: &mut Window,
+    cx: &mut Context<TriggersPage>,
+) -> Div {
+    let req_id_approve = req.id.clone();
+    let req_hash_approve = req.content_hash.clone();
+    let req_id_deny = req.id.clone();
+    let approve_sel = req.id.clone();
+    let deny_sel = req.id.clone();
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(unit(12.0))
+        .child(asker_row)
         .child(
             div()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(unit(12.0))
-                .child(asker_row)
+                .gap(unit(8.0))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(unit(8.0))
-                        .child(
-                            button(
-                                SharedString::from(format!("request-deny-{}", req.id)),
-                                Button::Bordered,
-                                deny_enabled,
-                                window,
-                                cx,
-                            )
-                            .debug_selector(move || format!("request-deny-{deny_sel}"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.deny_request(req_id_deny.clone(), cx);
-                            }))
-                            .child("Deny"),
-                        )
-                        .child(
-                            button(
-                                SharedString::from(format!("request-approve-{}", req.id)),
-                                if is_first {
-                                    Button::Primary
-                                } else {
-                                    Button::Bordered
-                                },
-                                approve_enabled,
-                                window,
-                                cx,
-                            )
-                            .debug_selector(move || format!("request-approve-{approve_sel}"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.approve_request(
-                                    req_id_approve.clone(),
-                                    req_hash_approve.clone(),
-                                    cx,
-                                );
-                            }))
-                            .child(if busy {
-                                "Working…"
-                            } else {
-                                "Approve"
-                            }),
-                        ),
+                    button(
+                        SharedString::from(format!("request-deny-{}", req.id)),
+                        Button::Bordered,
+                        deny_enabled,
+                        window,
+                        cx,
+                    )
+                    .debug_selector(move || format!("request-deny-{deny_sel}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.deny_request(req_id_deny.clone(), cx);
+                    }))
+                    .child("Deny"),
+                )
+                .child(
+                    button(
+                        SharedString::from(format!("request-approve-{}", req.id)),
+                        if is_first {
+                            Button::Primary
+                        } else {
+                            Button::Bordered
+                        },
+                        approve_enabled,
+                        window,
+                        cx,
+                    )
+                    .debug_selector(move || format!("request-approve-{approve_sel}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.approve_request(
+                            req_id_approve.clone(),
+                            req_hash_approve.clone(),
+                            cx,
+                        );
+                    }))
+                    .child(if busy { "Working…" } else { "Approve" }),
                 ),
         )
 }

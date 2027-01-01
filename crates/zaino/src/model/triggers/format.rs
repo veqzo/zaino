@@ -150,15 +150,8 @@ pub(crate) fn format_trigger_time(
     };
     match trigger {
         TimeTrigger::Cron(expr) => {
-            if let Some((text, is_cron)) = format_cron_human(expr) {
-                if is_cron {
-                    (format!("{text}{zone_suffix}"), true)
-                } else {
-                    (format!("{text}{zone_suffix}"), false)
-                }
-            } else {
-                (format!("{expr}{zone_suffix}"), true)
-            }
+            let (text, is_cron) = format_cron_human(expr);
+            (format!("{text}{zone_suffix}"), is_cron)
         }
         TimeTrigger::At(ts) => {
             let tz = parse_tz(trigger_tz, client_tz);
@@ -222,10 +215,10 @@ fn capitalize_first(s: &str) -> String {
 /// Maps common 5-field cron expressions to the §18.3 human labels.
 ///
 /// Returns `(label, is_raw_cron)`.
-fn format_cron_human(expr: &str) -> Option<(String, bool)> {
+fn format_cron_human(expr: &str) -> (String, bool) {
     let fields: Vec<&str> = expr.split_whitespace().collect();
     if fields.len() != 5 {
-        return Some((expr.trim().to_owned(), true));
+        return (expr.trim().to_owned(), true);
     }
     let (min, hour, dom, mon, dow) = (fields[0], fields[1], fields[2], fields[3], fields[4]);
     if dom == "*" && mon == "*" && dow == "*" {
@@ -234,7 +227,7 @@ fn format_cron_human(expr: &str) -> Option<(String, bool)> {
             && let Ok(n) = step.parse::<u32>()
             && n > 0
         {
-            return Some((format!("every {n} min"), false));
+            return (format!("every {n} min"), false);
         }
         if min == "0"
             && let Some(step) = hour.strip_prefix("*/")
@@ -242,13 +235,13 @@ fn format_cron_human(expr: &str) -> Option<(String, bool)> {
             && n > 0
         {
             let unit = if n == 1 { "hour" } else { "hours" };
-            return Some((format!("every {n} {unit}"), false));
+            return (format!("every {n} {unit}"), false);
         }
         if let (Ok(m), Ok(h)) = (min.parse::<u32>(), hour.parse::<u32>())
             && m < 60
             && h < 24
         {
-            return Some((format!("daily {h:02}:{m:02}"), false));
+            return (format!("daily {h:02}:{m:02}"), false);
         }
     }
     if dom == "*"
@@ -258,7 +251,7 @@ fn format_cron_human(expr: &str) -> Option<(String, bool)> {
         && m < 60
         && h < 24
     {
-        return Some((format!("weekdays {h:02}:{m:02}"), false));
+        return (format!("weekdays {h:02}:{m:02}"), false);
     }
     if dom == "*"
         && mon == "*"
@@ -267,9 +260,9 @@ fn format_cron_human(expr: &str) -> Option<(String, bool)> {
         && m < 60
         && h < 24
     {
-        return Some((format!("{day_name} {h:02}:{m:02}"), false));
+        return (format!("{day_name} {h:02}:{m:02}"), false);
     }
-    Some((expr.trim().to_owned(), true))
+    (expr.trim().to_owned(), true)
 }
 
 fn parse_weekday(dow: &str) -> Option<&'static str> {
@@ -441,55 +434,7 @@ fn compute_state_view(
     }
 
     if let Some(reason) = pause_reason {
-        if reason == "manual" {
-            return TriggerStateView {
-                dot: TriggerDot::Muted,
-                text: "Paused".to_owned(),
-                secondary: None,
-                bucket: TriggerSortBucket::Paused,
-                full_reason: None,
-                recovery: None,
-            };
-        }
-        if is_usage_limit_pause(reason) {
-            let text = match usage_wait {
-                Some(UsageWait::Reset {
-                    resets_at_epoch_seconds: Some(ts),
-                    ..
-                }) => {
-                    let secs = i64::try_from(*ts).unwrap_or(i64::MAX);
-                    format!("Usage limit · {}", format_hh_mm(secs, tz))
-                }
-                _ => "Usage limit".to_owned(),
-            };
-            return TriggerStateView {
-                dot: TriggerDot::Warning,
-                text,
-                secondary: None,
-                bucket: TriggerSortBucket::Paused,
-                full_reason: Some(reason.to_owned()),
-                recovery: Some("Wait for the usage limit to reset, or resume manually."),
-            };
-        }
-        if let Some(err) = last_error {
-            let (short, recovery) = pr_watch_error_copy(err);
-            return TriggerStateView {
-                dot: TriggerDot::Danger,
-                text: short.to_owned(),
-                secondary: None,
-                bucket: TriggerSortBucket::Failed,
-                full_reason: Some(err.message.clone()),
-                recovery: Some(recovery),
-            };
-        }
-        return TriggerStateView {
-            dot: TriggerDot::Danger,
-            text: short_pause_reason(reason),
-            secondary: None,
-            bucket: TriggerSortBucket::Failed,
-            full_reason: Some(reason.to_owned()),
-            recovery: None,
-        };
+        return paused_state_view(reason, usage_wait, last_error, tz);
     }
 
     if matches!(latest_run.map(|r| r.outcome), Some(RunOutcome::Pending)) {
@@ -587,6 +532,63 @@ fn compute_state_view(
 pub(crate) fn is_usage_limit_pause(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
     lower.contains("usage limit") || lower.contains("usage_limit")
+}
+
+fn paused_state_view(
+    reason: &str,
+    usage_wait: Option<&UsageWait>,
+    last_error: Option<&PrWatchError>,
+    tz: Tz,
+) -> TriggerStateView {
+    if reason == "manual" {
+        return TriggerStateView {
+            dot: TriggerDot::Muted,
+            text: "Paused".to_owned(),
+            secondary: None,
+            bucket: TriggerSortBucket::Paused,
+            full_reason: None,
+            recovery: None,
+        };
+    }
+    if is_usage_limit_pause(reason) {
+        let text = match usage_wait {
+            Some(UsageWait::Reset {
+                resets_at_epoch_seconds: Some(ts),
+                ..
+            }) => {
+                let secs = i64::try_from(*ts).unwrap_or(i64::MAX);
+                format!("Usage limit · {}", format_hh_mm(secs, tz))
+            }
+            _ => "Usage limit".to_owned(),
+        };
+        return TriggerStateView {
+            dot: TriggerDot::Warning,
+            text,
+            secondary: None,
+            bucket: TriggerSortBucket::Paused,
+            full_reason: Some(reason.to_owned()),
+            recovery: Some("Wait for the usage limit to reset, or resume manually."),
+        };
+    }
+    if let Some(err) = last_error {
+        let (short, recovery) = pr_watch_error_copy(err);
+        return TriggerStateView {
+            dot: TriggerDot::Danger,
+            text: short.to_owned(),
+            secondary: None,
+            bucket: TriggerSortBucket::Failed,
+            full_reason: Some(err.message.clone()),
+            recovery: Some(recovery),
+        };
+    }
+    TriggerStateView {
+        dot: TriggerDot::Danger,
+        text: short_pause_reason(reason),
+        secondary: None,
+        bucket: TriggerSortBucket::Failed,
+        full_reason: Some(reason.to_owned()),
+        recovery: None,
+    }
 }
 
 fn short_pause_reason(reason: &str) -> String {

@@ -76,30 +76,20 @@ impl WakeArgs {
 }
 
 fn local_timezone() -> Option<String> {
-    if let Ok(raw) = std::env::var("TZ") {
-        let candidate = raw.trim().strip_prefix(':').unwrap_or(raw.trim());
-        if !candidate.is_empty() && candidate.parse::<chrono_tz::Tz>().is_ok() {
-            return Some(candidate.to_owned());
-        }
-    }
-    #[cfg(unix)]
-    {
-        if let Ok(target) = std::fs::read_link("/etc/localtime") {
-            let text = target.to_string_lossy();
-            if let Some((_, zone)) = text.split_once("zoneinfo/")
-                && zone.parse::<chrono_tz::Tz>().is_ok()
-            {
-                return Some(zone.to_owned());
-            }
-        }
-        if let Ok(contents) = std::fs::read_to_string("/etc/timezone") {
-            let candidate = contents.trim();
-            if !candidate.is_empty() && candidate.parse::<chrono_tz::Tz>().is_ok() {
-                return Some(candidate.to_owned());
-            }
-        }
-    }
-    None
+    resolve_zone(
+        std::env::var("TZ").ok().as_deref(),
+        iana_time_zone::get_timezone().ok(),
+    )
+}
+
+/// An IANA zone from `TZ` wins. A POSIX rule there is ignored.
+fn resolve_zone(tz_variable: Option<&str>, system: Option<String>) -> Option<String> {
+    let known = |zone: &str| zone.parse::<chrono_tz::Tz>().is_ok();
+    tz_variable
+        .map(|raw| raw.trim().trim_start_matches(':'))
+        .filter(|zone| known(zone))
+        .map(str::to_owned)
+        .or_else(|| system.filter(|zone| known(zone)))
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -337,7 +327,7 @@ impl ScheduleRequestCommand {
             Self::List => send(Method::ScheduleRequestList, json!({}), out),
             Self::Show { id } => {
                 let request = find_schedule_request(&id)?;
-                writeln!(out, "{}", serde_json::to_string(&request)?)?;
+                writeln!(out, "{}", ascii_json(&serde_json::to_value(&request)?))?;
                 Ok(())
             }
             Self::Deny { id } => send(Method::ScheduleRequestDeny, json!({"id": id}), out),
@@ -515,9 +505,26 @@ impl PrWatchCommand {
         send(method, params, out)
     }
 }
+/// JSON with only printable ASCII, so that agent and PR text cannot reorder or
+/// control the terminal. Only JSON strings can hold other characters.
+fn ascii_json(value: &Value) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for ch in value.to_string().chars() {
+        if (' '..'\u{7f}').contains(&ch) {
+            out.push(ch);
+            continue;
+        }
+        for unit in ch.encode_utf16(&mut [0; 2]) {
+            write!(out, "\\u{unit:04x}").unwrap_or_default();
+        }
+    }
+    out
+}
+
 fn send(method: Method, params: Value, out: &mut dyn Write) -> Result<()> {
     let result = request(method, params)?;
-    writeln!(out, "{result}")?;
+    writeln!(out, "{}", ascii_json(&result))?;
     Ok(())
 }
 
@@ -600,5 +607,21 @@ fn create_help_leads_with_stdin() {
             .to_string();
         assert!(help.starts_with("Read the prompt from stdin"), "{help}");
         assert!(help.contains("--prompt"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_system_zone_is_used_without_a_tz_variable() {
+        let system = || Some("Europe/Berlin".to_owned());
+        assert_eq!(resolve_zone(None, system()), system());
+        assert_eq!(resolve_zone(Some("CET-1CEST"), system()), system());
+        assert_eq!(
+            resolve_zone(Some(":Asia/Tokyo"), system()).as_deref(),
+            Some("Asia/Tokyo")
+        );
     }
 }

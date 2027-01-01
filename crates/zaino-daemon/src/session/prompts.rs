@@ -457,13 +457,10 @@ impl SessionManager {
         self: &Arc<Self>,
         session_id: &str,
         text: String,
-        mut source: PromptSource,
+        source: PromptSource,
         cancel: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<(SessionDto, Option<tokio::task::JoinHandle<bool>>), SessionError> {
         let entry = self.lookup(session_id).await?;
-        if let PromptSource::Wake(run) = &mut source {
-            run.root = Some(session_id.to_owned());
-        }
         let prompt_id = source.prompt_id();
         // A damaged log or a missing folder refuses the prompt before a Harness starts.
         // A repeated prompt ID returns the current Session without starting a Harness.

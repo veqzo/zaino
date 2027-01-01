@@ -19,6 +19,13 @@ pub(crate) struct Run {
     pub(crate) scheduled_at: i64,
 }
 
+impl Run {
+    fn wake_session(mut self, session_id: &str) -> PromptSource {
+        self.root = Some(session_id.to_owned());
+        PromptSource::Wake(self)
+    }
+}
+
 // Keep reading pre-automation delivery receipts as bare sequence numbers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -65,7 +72,8 @@ impl SessionManager {
         text: String,
         run: Run,
     ) -> Result<SessionDto, SessionError> {
-        self.submit(session_id, text, PromptSource::Wake(run)).await
+        self.submit(session_id, text, run.wake_session(session_id))
+            .await
     }
 
     pub(crate) async fn wake_tracked(
@@ -78,7 +86,7 @@ impl SessionManager {
         let (_, task) = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(SessionError::StartCancelled),
-            result = self.submit_inner(session_id, text, PromptSource::Wake(run), Some(cancel.clone())) => result?,
+            result = self.submit_inner(session_id, text, run.wake_session(session_id), Some(cancel.clone())) => result?,
         };
         let Some(task) = task else {
             return Ok(false);
@@ -210,8 +218,7 @@ impl SessionManager {
                 .dto
                 .mode
                 .as_ref()
-                .map(|m| m.current_id.clone())
-                .unwrap_or_default();
+                .map_or_default(|m| m.current_id.clone());
             if reported != requested {
                 return Err(self.mode_error(
                     record,

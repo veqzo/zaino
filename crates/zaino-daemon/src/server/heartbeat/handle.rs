@@ -7,7 +7,7 @@ use crate::server::handlers::parse_required_params;
 impl Handle {
     pub(in crate::server) async fn forward_results(self, sessions: Arc<SessionManager>) {
         sessions
-            .forward_results(async |run| self.result_mode(run).await)
+            .forward_results(async move |run| self.result_mode(run).await)
             .await;
     }
 

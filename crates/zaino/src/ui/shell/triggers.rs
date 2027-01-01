@@ -45,7 +45,6 @@ mod tests {
     use crate::ui::shell::ZainoShell;
     use gpui::{TestAppContext, VisualTestContext};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
     use tokio::runtime::Runtime;
     use zaino_protocol::{
         DenialReason, Heartbeat, HeartbeatCreate, HeartbeatRun, PrWatch, PrWatchCreate, RunOutcome,
@@ -474,6 +473,7 @@ mod tests {
         });
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     #[ignore = "#519 requires a headless renderer"]
     #[expect(clippy::disallowed_methods, reason = "Live screenshot capture timeout")]
@@ -483,6 +483,7 @@ mod tests {
         use anyhow::Context as _;
         use gpui::{AppContext as _, TestBackgroundExecutorExt as _, px, size};
         use std::path::Path;
+        use std::time::{Duration, Instant};
 
         let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/screenshots");
         std::fs::create_dir_all(&output)?;

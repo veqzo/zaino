@@ -422,45 +422,10 @@ pub(crate) async fn start_server_with_read_timeout(
     .await
 }
 
-/// Starts a server with Unix seconds controlled by the test.
 #[cfg(feature = "test-support")]
-pub async fn start_server_with_clock(
-    config: ServeConfig,
-    clock: tokio::sync::watch::Receiver<i64>,
-) -> Result<ServeHandle, ServerError> {
-    start_with_github(
-        config,
-        WS_PING_INTERVAL,
-        WS_READ_TIMEOUT,
-        None,
-        HeadSource::NATIVE,
-        head_watcher::HeadIntervals::default(),
-        clock,
-    )
-    .await
-}
-
-/// Starts a server with shortened `HEAD` and folder watch intervals for integration tests.
+mod test_timers;
 #[cfg(feature = "test-support")]
-pub async fn start_server_with_head_intervals(
-    config: ServeConfig,
-    head_interval: Duration,
-    folder_interval: Duration,
-) -> Result<ServeHandle, ServerError> {
-    start_with_github(
-        config,
-        WS_PING_INTERVAL,
-        WS_READ_TIMEOUT,
-        None,
-        HeadSource::NATIVE,
-        head_watcher::HeadIntervals {
-            head: head_interval,
-            folder: folder_interval,
-        },
-        heartbeat::SystemClock,
-    )
-    .await
-}
+pub use test_timers::{start_server_with_clock, start_server_with_head_intervals};
 
 /// Runs Session tests with a private gh search path and a loopback API.
 #[cfg(feature = "test-support")]

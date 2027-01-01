@@ -172,6 +172,9 @@ pub struct HeartbeatRun {
     /// Cancellation reason when a run was stopped before completion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancelled_reason: Option<String>,
+    /// Failure reason when a Schedule run did not start or complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
 }
 
 /// Fail-closed unattended permission decisions.
@@ -241,6 +244,9 @@ pub struct ScheduleCreate {
     /// Archive clean, merged runs by default.
     #[serde(default = "archive_by_default")]
     pub auto_archive: bool,
+    /// Optional maximum number of runs before the Schedule completes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runs: Option<u32>,
 }
 fn archive_by_default() -> bool {
     true

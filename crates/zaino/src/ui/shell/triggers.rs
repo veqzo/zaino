@@ -82,6 +82,7 @@ mod tests {
                 prompt: "Nightly audit".into(),
                 trigger: TimeTrigger::OnUsageLimitReset,
                 auto_archive: true,
+                max_runs: None,
             },
             next_run: None,
             runs: 0,
@@ -119,6 +120,7 @@ mod tests {
                 schedule: None,
                 reason: Some(DenialReason::ModeUnavailable),
                 cancelled_reason: None,
+                failure_reason: None,
             }],
         );
     }

@@ -687,6 +687,239 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    async fn schedule_usage_limit_pause_and_request_emit_notifications(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let (window, rt) = open_triggers_shell(app, mock.clone()).await;
+        let received = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink_buf = received.clone();
+        window
+            .update(app, |shell, _, _| {
+                shell.notices.sink = Box::new(move |msg| {
+                    sink_buf.lock().expect("lock").push(msg);
+                });
+            })
+            .expect("install notice sink");
+        wait_for(app, window, &rt, |m| m.snapshot.schedules.len() == 1);
+
+        // Transition Schedule #2 to a Usage limit pause and add a waiting request.
+        mock.set_schedules(vec![Schedule {
+            id: "2".into(),
+            config: ScheduleCreate {
+                timezone: Some("UTC".into()),
+                mode: None,
+                workspace_id: "ws-1".into(),
+                role: "reviewer".into(),
+                prompt: "Nightly audit".into(),
+                trigger: TimeTrigger::OnUsageLimitReset,
+                auto_archive: true,
+                max_runs: None,
+            },
+            next_run: None,
+            runs: 0,
+            pause_reason: Some("usage limit reached".into()),
+            usage_wait: Some(zaino_protocol::UsageWait::Reset {
+                harness: "claude".into(),
+                resets_at_epoch_seconds: Some(1_800_023_400),
+            }),
+            created_by: None,
+            title: None,
+            pr_state: None,
+            last_error: None,
+        }]);
+        mock.set_schedule_requests(vec![zaino_protocol::ScheduleRequest {
+            id: "req-n1".into(),
+            config: ScheduleCreate {
+                timezone: Some("UTC".into()),
+                mode: None,
+                workspace_id: "ws-1".into(),
+                role: "reviewer".into(),
+                prompt: "Audit nightly".into(),
+                trigger: TimeTrigger::Cron("0 2 * * *".into()),
+                auto_archive: true,
+                max_runs: None,
+            },
+            repo: "/tmp/repo".into(),
+            requested_by: "sess-1".into(),
+            requested_at: 1_800_000_000,
+            content_hash: "h1".into(),
+            state: zaino_protocol::SCHEDULE_REQUEST_WAITING.into(),
+        }]);
+        window
+            .update(app, |shell, _, cx| {
+                shell.apply_daemon_notification(
+                    &crate::daemon_client::DaemonNotification::TriggerChanged(
+                        zaino_protocol::TriggerCreatedNotification {
+                            kind: "schedule".into(),
+                            id: "2".into(),
+                            created_by: None,
+                        },
+                    ),
+                    cx,
+                );
+            })
+            .expect("deliver trigger.changed");
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.schedule_requests.len() == 1
+        });
+        let notices = received.lock().expect("lock").clone();
+        assert!(
+            notices.iter().any(|n| n.contains("Schedule needs approval")),
+            "expected Schedule request notification, got {notices:?}"
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.contains("Schedule paused") && n.contains("Usage limit")),
+            "expected Schedule Usage limit pause notification, got {notices:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn edit_updates_schedule_and_pr_watch(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let (window, rt) = open_triggers_shell(app, mock).await;
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.schedules.len() == 1 && m.snapshot.pr_watches.len() == 1
+        });
+        window
+            .update(app, |shell, window, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.open_edit(&TriggerKey::new(TriggerKind::Schedule, "2"), window, cx);
+                    let form = page.model.create_form.as_mut().expect("schedule edit");
+                    assert_eq!(form.editing_id.as_deref(), Some("2"));
+                    form.prompt = "Updated nightly audit".into();
+                    page.submit_create(cx);
+                });
+            })
+            .expect("edit schedule");
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.schedules[0].config.prompt == "Updated nightly audit"
+        });
+        window
+            .update(app, |shell, window, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.open_edit(&TriggerKey::new(TriggerKind::PrWatch, "3"), window, cx);
+                    let form = page.model.create_form.as_mut().expect("pr watch edit");
+                    assert_eq!(form.editing_id.as_deref(), Some("3"));
+                    form.max_runs = "5".into();
+                    page.submit_create(cx);
+                });
+            })
+            .expect("edit pr watch");
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.pr_watches[0].config.max_runs == 5
+        });
+    }
+
+    #[gpui::test]
+    async fn schedule_request_rejects_stale_hash_and_denies(app: &mut TestAppContext) {
+        use gpui::TestBackgroundExecutorExt as _;
+        let mock = Arc::new(MockDaemonClient::new());
+        mock.set_schedule_requests(vec![zaino_protocol::ScheduleRequest {
+            id: "req-stale".into(),
+            config: ScheduleCreate {
+                timezone: Some("Europe/Berlin".into()),
+                mode: None,
+                workspace_id: "ws-1".into(),
+                role: "reviewer".into(),
+                prompt: "Original prompt".into(),
+                trigger: TimeTrigger::Cron("0 2 * * *".into()),
+                auto_archive: true,
+                max_runs: None,
+            },
+            repo: "/tmp/repo".into(),
+            requested_by: "sess-1".into(),
+            requested_at: 1_800_000_000,
+            content_hash: "hash-v1".into(),
+            state: zaino_protocol::SCHEDULE_REQUEST_WAITING.into(),
+        }]);
+        let (window, rt) = open_triggers_shell(app, mock.clone()).await;
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.schedule_requests.len() == 1
+        });
+        // Wait past the 500 ms guard so the stale hash check runs against the Daemon.
+        app.background_executor()
+            .advance_clock(std::time::Duration::from_millis(600));
+        // Mutate the request on the Daemon side without refreshing the Client yet.
+        mock.set_schedule_requests(vec![zaino_protocol::ScheduleRequest {
+            id: "req-stale".into(),
+            config: ScheduleCreate {
+                timezone: Some("Europe/Berlin".into()),
+                mode: None,
+                workspace_id: "ws-1".into(),
+                role: "reviewer".into(),
+                prompt: "Changed prompt".into(),
+                trigger: TimeTrigger::Cron("0 2 * * *".into()),
+                auto_archive: true,
+                max_runs: None,
+            },
+            repo: "/tmp/repo".into(),
+            requested_by: "sess-1".into(),
+            requested_at: 1_800_000_000,
+            content_hash: "hash-v2".into(),
+            state: zaino_protocol::SCHEDULE_REQUEST_WAITING.into(),
+        }]);
+        window
+            .update(app, |shell, _, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.approve_request("req-stale".into(), "hash-v1".into(), cx);
+                });
+            })
+            .expect("stale approve");
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.schedule_requests.len() == 1
+                && m.snapshot.schedule_requests[0].content_hash == "hash-v2"
+                && m.snapshot.schedules.is_empty()
+        });
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        assert!(view.debug_bounds("schedule-request-changed").is_some());
+        drop(view);
+        window
+            .update(app, |shell, _, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.deny_request("req-stale".into(), cx);
+                });
+            })
+            .expect("deny request");
+        wait_for(app, window, &rt, |m| m.snapshot.schedule_requests.is_empty());
+    }
+
+    #[gpui::test]
+    async fn run_row_opens_existing_session(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let (window, rt) = open_triggers_shell(app, mock).await;
+        wait_for(app, window, &rt, |m| m.snapshot.heartbeats.len() == 1);
+        window
+            .update(app, |shell, _, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.model
+                        .session_titles
+                        .insert("sess-1".into(), "Fix CI".into());
+                    page.toggle_history(TriggerKind::Heartbeat, "1".into(), cx);
+                });
+            })
+            .expect("expand history");
+        wait_for(app, window, &rt, |m| {
+            m.histories
+                .get(&TriggerKey::new(TriggerKind::Heartbeat, "1"))
+                .is_some_and(|runs| !runs.is_empty())
+        });
+        app.run_until_parked_with_frame();
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        assert!(
+            view.debug_bounds("trigger-run-open-1-0").is_some(),
+            "run row for existing Session should be clickable"
+        );
+        let row_bounds = view.debug_bounds("trigger-run-open-1-0").expect("run row");
+        view.simulate_click(row_bounds.center(), gpui::Modifiers::default());
+        drop(view);
+        app.run_until_parked_with_frame();
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     #[ignore = "#519 requires a headless renderer"]

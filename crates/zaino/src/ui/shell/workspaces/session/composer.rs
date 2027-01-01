@@ -462,7 +462,9 @@ impl ZainoShell {
             None
         };
         let trigger_pill_el = {
-            let now_secs = i64::try_from(self.clock.read(cx).millis(now) / 1000).unwrap_or(0);
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
             crate::ui::trigger_pill::summarize_session_triggers(
                 &self.triggers.read(cx).model,
                 &session.id,

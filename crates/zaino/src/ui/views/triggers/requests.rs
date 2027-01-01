@@ -43,6 +43,30 @@ pub(super) fn notify_new_pauses(
             cx.emit(TriggersEvent::Notify(msg));
         }
     }
+    for schedule in &model.snapshot.schedules {
+        let was_paused = prev
+            .schedules
+            .iter()
+            .find(|p| p.id == schedule.id)
+            .and_then(|p| p.pause_reason.as_deref());
+        if schedule.pause_reason.as_deref() != was_paused
+            && let Some(reason) = &schedule.pause_reason
+            && reason != "manual"
+        {
+            let st = crate::model::triggers::schedule_state(
+                schedule,
+                None,
+                now_secs,
+                &model.client_timezone,
+            );
+            let msg = if crate::model::triggers::format::is_usage_limit_pause(reason) {
+                format!("Schedule paused: {}", st.text)
+            } else {
+                format!("Schedule stopped: {}", st.text)
+            };
+            cx.emit(TriggersEvent::Notify(msg));
+        }
+    }
     for watch in &model.snapshot.pr_watches {
         let was_paused = prev
             .pr_watches

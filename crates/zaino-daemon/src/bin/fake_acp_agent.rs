@@ -450,6 +450,10 @@ fn serve(args: &[std::ffi::OsString]) -> Result<ExitCode, Box<dyn std::error::Er
         {
             std::thread::sleep(delay);
         }
+        if agent.scenario.strip_prefix("exit_on_") == Some(method) {
+            write_startup_diagnostics()?;
+            return Ok(ExitCode::FAILURE);
+        }
         if method == "session/new" && fail_start {
             agent.fail_start(id)?;
             continue;
@@ -515,6 +519,17 @@ struct Agent<'a> {
     current_mode: String,
     loaded: bool,
     bad_done: bool,
+}
+
+fn write_startup_diagnostics() -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut stderr = std::io::stderr().lock();
+    writeln!(stderr, "obsolete diagnostic")?;
+    for _ in 0..20 {
+        writeln!(stderr, "retrying")?;
+    }
+    writeln!(stderr, "Bearer synthetic123456789")?;
+    writeln!(stderr, "connection refused")
 }
 
 impl Agent<'_> {

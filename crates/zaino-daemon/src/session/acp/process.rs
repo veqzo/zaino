@@ -591,11 +591,16 @@ impl AcpClient {
         #[cfg(windows)]
         self.close_job();
         let tail = if status.is_some_and(|s| !s.success()) {
-            self.stderr.finish().await
+            self.finish_stderr().await
         } else {
             String::new()
         };
         (status, tail)
+    }
+
+    /// Collects the redacted tail once, after the process stops.
+    pub(crate) async fn finish_stderr(&self) -> String {
+        self.stderr.finish().await
     }
 
     /// Stops the process tree and leaves a slow reaper available for a later join.

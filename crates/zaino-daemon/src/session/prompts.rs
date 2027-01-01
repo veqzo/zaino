@@ -607,10 +607,7 @@ impl SessionManager {
 
         let supports_load_session = match acp.initialize().await {
             Ok(supports) => supports,
-            Err(err) => {
-                agent.abort().await;
-                return Err(err.into());
-            }
+            Err(err) => return Err(agent.abort_start(err.into()).await),
         };
 
         if !supports_load_session {
@@ -639,10 +636,7 @@ impl SessionManager {
             .await
         {
             Ok(advertised) => advertised,
-            Err(err) => {
-                agent.abort().await;
-                return Err(err.into());
-            }
+            Err(err) => return Err(agent.abort_start(err.into()).await),
         };
         let stored_selections = stored_selections(&*entry.record.lock().await);
         let restore_warnings = match acp
@@ -650,10 +644,7 @@ impl SessionManager {
             .await
         {
             Ok(warnings) => warnings,
-            Err(err) => {
-                agent.abort().await;
-                return Err(err.into());
-            }
+            Err(err) => return Err(agent.abort_start(err.into()).await),
         };
         launch.keep_config();
         let in_rx = agent.in_rx;

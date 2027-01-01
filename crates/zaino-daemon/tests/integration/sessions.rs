@@ -2517,6 +2517,60 @@ async fn invalid_permission_request_gets_invalid_params() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
+async fn startup_exit_reports_redacted_stderr() -> anyhow::Result<()> {
+    use std::io::{Read as _, Seek as _};
+
+    let mut capture = tempfile::tempfile()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(std::sync::Mutex::new(capture.try_clone()?))
+        .finish();
+    let _capture_guard = tracing::subscriber::set_default(subscriber);
+    let (harness, mut ws, session) = start_switch_session("echo").await?;
+    for (id, method) in [(4, "initialize"), (5, "session/new")] {
+        register_fake_harness(&harness.handle, &format!("exit_on_{method}"), None, vec![]);
+        let response = send_rpc(
+            &mut ws,
+            id,
+            METHOD_SESSION_CREATE,
+            Some(json!({"workspace_id": session["workspace_id"], "harness": "fake"})),
+        )
+        .await?;
+        assert_startup_error(&response, method)?;
+    }
+    drop(ws);
+    let harness = harness.restart().await?;
+    register_fake_harness(&harness.handle, "exit_on_session/load", None, vec![]);
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let response = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": session["id"], "text": "resume"})),
+    )
+    .await?;
+    assert_startup_error(&response, "session/load")?;
+    harness.handle.shutdown().await;
+    let mut log = String::new();
+    capture.rewind()?;
+    capture.read_to_string(&mut log)?;
+    assert_ne!(log, "");
+    assert!(!log.contains("synthetic123456789"));
+    Ok(())
+}
+
+fn assert_startup_error(response: &Value, method: &str) -> anyhow::Result<()> {
+    let message = response["error"]["message"].as_str().context("RPC error")?;
+    assert!(message.contains(method), "{message}");
+    assert!(message.contains("connection refused"), "{message}");
+    assert!(message.contains("[redacted]"), "{message}");
+    assert!(!message.contains("obsolete diagnostic"));
+    assert!(!response.to_string().contains("synthetic123456789"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn session_agent_crash_sets_error_state_with_exit_status() -> anyhow::Result<()> {
     check_agent_exit("crash").await
 }

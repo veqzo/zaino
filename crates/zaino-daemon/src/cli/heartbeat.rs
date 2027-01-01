@@ -4,7 +4,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{io::Write, time::Duration};
 use zaino_protocol::{
-    Frame, HeartbeatCreate, Method, PROTOCOL_VERSION, ScheduleCreate, TimeTrigger,
+    Frame, HeartbeatCreate, Method, PROTOCOL_VERSION, PrWatchCreate, ScheduleCreate, TimeTrigger,
+    TriggerUpdate,
 };
 
 #[derive(Debug, clap::Subcommand)]
@@ -73,6 +74,18 @@ pub(super) enum HeartbeatCommand {
         #[arg(long, default_value_t = 10)]
         max_runs: u32,
     },
+    /// Replace a Heartbeat configuration, keeping its identity and history.
+    Update {
+        id: String,
+        /// Harness mode ID for unattended turns.
+        #[arg(long)]
+        mode: Option<String>,
+        session_id: String,
+        #[command(flatten)]
+        wake: WakeArgs,
+        #[arg(long, default_value_t = 10)]
+        max_runs: u32,
+    },
     List,
     Pause {
         id: String,
@@ -110,6 +123,29 @@ impl HeartbeatCommand {
                     })?,
                 )
             }
+            Self::Update {
+                id,
+                mode,
+                session_id,
+                wake,
+                max_runs,
+            } => {
+                let (trigger, prompt) = wake.resolve()?;
+                (
+                    Method::HeartbeatUpdate,
+                    serde_json::to_value(TriggerUpdate {
+                        id,
+                        config: HeartbeatCreate {
+                            timezone: None,
+                            mode,
+                            session_id,
+                            prompt,
+                            trigger,
+                            max_runs,
+                        },
+                    })?,
+                )
+            }
             Self::List => (Method::HeartbeatList, json!({})),
             Self::Pause { id } => (Method::HeartbeatPause, json!({"id":id})),
             Self::Resume { id } => (Method::HeartbeatResume, json!({"id":id})),
@@ -123,6 +159,23 @@ impl HeartbeatCommand {
 pub(super) enum ScheduleCommand {
     /// Read the prompt from stdin to start a Session in a new worktree.
     Create {
+        /// Harness mode ID for unattended turns.
+        #[arg(long)]
+        mode: Option<String>,
+        workspace_id: String,
+        role: String,
+        #[command(flatten)]
+        wake: WakeArgs,
+        /// Leave the Session and worktree available after completion.
+        #[arg(long)]
+        keep_workspace: bool,
+        /// Maximum number of runs before the Schedule completes.
+        #[arg(long)]
+        max_runs: Option<u32>,
+    },
+    /// Replace a Schedule configuration, keeping its identity and history.
+    Update {
+        id: String,
         /// Harness mode ID for unattended turns.
         #[arg(long)]
         mode: Option<String>,
@@ -178,6 +231,33 @@ impl ScheduleCommand {
                     })?,
                 )
             }
+            Self::Update {
+                id,
+                mode,
+                workspace_id,
+                wake,
+                role,
+                keep_workspace,
+                max_runs,
+            } => {
+                let (trigger, prompt) = wake.resolve()?;
+                (
+                    Method::ScheduleUpdate,
+                    serde_json::to_value(TriggerUpdate {
+                        id,
+                        config: ScheduleCreate {
+                            timezone: None,
+                            mode,
+                            workspace_id,
+                            prompt,
+                            trigger,
+                            role,
+                            auto_archive: !keep_workspace,
+                            max_runs,
+                        },
+                    })?,
+                )
+            }
             Self::List => (Method::ScheduleList, json!({})),
             Self::Pause { id } => (Method::SchedulePause, json!({"id":id})),
             Self::Resume { id } => (Method::ScheduleResume, json!({"id":id})),
@@ -191,6 +271,18 @@ impl ScheduleCommand {
 pub(super) enum PrWatchCommand {
     /// Watch OWNER/REPO and pull request NUMBER for a Session.
     Create {
+        /// Harness mode ID for unattended turns.
+        #[arg(long)]
+        mode: Option<String>,
+        session_id: String,
+        repo: String,
+        number: u64,
+        #[arg(long, default_value_t = 10)]
+        max_runs: u32,
+    },
+    /// Replace a PR Watch configuration, keeping its identity and history.
+    Update {
+        id: String,
         /// Harness mode ID for unattended turns.
         #[arg(long)]
         mode: Option<String>,
@@ -226,12 +318,32 @@ impl PrWatchCommand {
                 max_runs,
             } => (
                 Method::PrWatchCreate,
-                serde_json::to_value(zaino_protocol::PrWatchCreate {
+                serde_json::to_value(PrWatchCreate {
                     mode,
                     session_id,
                     repo,
                     number,
                     max_runs,
+                })?,
+            ),
+            Self::Update {
+                id,
+                mode,
+                session_id,
+                repo,
+                number,
+                max_runs,
+            } => (
+                Method::PrWatchUpdate,
+                serde_json::to_value(TriggerUpdate {
+                    id,
+                    config: PrWatchCreate {
+                        mode,
+                        session_id,
+                        repo,
+                        number,
+                        max_runs,
+                    },
                 })?,
             ),
             Self::List => (Method::PrWatchList, json!({})),

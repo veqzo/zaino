@@ -273,39 +273,36 @@ async fn show(message: String) {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
+fn is_default_response(action: &notify_rust::NotificationResponse) -> bool {
+    matches!(action, notify_rust::NotificationResponse::Default)
+        || matches!(action, notify_rust::NotificationResponse::Action(id) if id == "default")
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 async fn show_trigger_notice(
     notice: TriggerNotice,
     click_tx: mpsc::Sender<TriggerNoticeTarget>,
     permits: Arc<Semaphore>,
 ) {
     let Ok(_permit) = permits.try_acquire_owned() else {
-        tracing::debug!("trigger notification waiter limit reached");
         return;
     };
-    let handle = match notify_rust::Notification::new()
+    let Ok(handle) = notify_rust::Notification::new()
         .summary("Zaino")
         .body(&notice.message)
         .action("default", "Open")
         .show_async()
         .await
-    {
-        Ok(handle) => handle,
-        Err(error) => {
-            tracing::debug!(%error, "failed to show trigger notification");
-            return;
-        }
+    else {
+        return;
     };
     let target = notice.target;
     let wait = handle.wait_for_action_async(move |action: &notify_rust::NotificationResponse| {
-        if matches!(action, notify_rust::NotificationResponse::Default)
-            || matches!(action, notify_rust::NotificationResponse::Action(id) if id == "default")
-        {
+        if is_default_response(action) {
             drop(click_tx.try_send(target));
         }
     });
-    if tokio::time::timeout(CLICK_TIMEOUT, wait).await.is_err() {
-        tracing::debug!("trigger notification click wait timed out");
-    }
+    drop(tokio::time::timeout(CLICK_TIMEOUT, wait).await);
 }
 
 #[cfg(any(windows, target_os = "macos"))]

@@ -1,0 +1,265 @@
+use super::*;
+
+fn commit(path: &Path) -> anyhow::Result<()> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args([
+            "-c",
+            "user.name=Schedule",
+            "-c",
+            "user.email=schedule@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ])
+        .output()?;
+    anyhow::ensure!(output.status.success(), "{output:?}");
+    Ok(())
+}
+
+async fn setup(
+    scenario: &str,
+) -> anyhow::Result<(watch::Sender<i64>, SessionTestHarness, WsClient, Value)> {
+    let (clock, _) = watch::channel(START);
+    let h = server(TempDir::new()?, true, &clock).await?;
+    register_fake_harness(&h.handle, scenario, None, Vec::new());
+    let home = h.tmp.path();
+    std::fs::write(
+        home.join(".zaino/lineups/team.toml"),
+        "[roles.Default]\nharness='fake'\n",
+    )?;
+    std::fs::write(home.join("config/active-lineup.toml"), "id='team'\n")?;
+    let repo = home.join("source");
+    init_git_repo(&repo)?;
+    commit(&repo)?;
+    let mut ws = h.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let source = rpc(&mut ws, METHOD_WORKSPACE_ADD, json!({"path":repo})).await?;
+    let params = json!({"workspace_id":source["workspace"]["id"],"role":"Default","trigger":{"cron":"* * * * *"},"prompt":"audit"});
+    Ok((clock, h, ws, params))
+}
+
+async fn history(ws: &mut WsClient, id: &Value, count: usize) -> anyhow::Result<Value> {
+    tokio::time::timeout(WATCHDOG, async {
+        loop {
+            let runs = rpc(ws, METHOD_SCHEDULE_HISTORY, json!({"id":id})).await?;
+            if runs
+                .as_array()
+                .is_some_and(|r| r.len() >= count && r.iter().all(|v| v["outcome"] != "pending"))
+            {
+                return Ok(runs);
+            }
+        }
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn schedule_cap_resume_restart_and_clean_archive() -> anyhow::Result<()> {
+    let (clock, h, mut ws, params) = setup("model_mode").await?;
+    let mut schedules = Vec::new();
+    for _ in 0..10 {
+        let item = rpc(&mut ws, METHOD_SCHEDULE_CREATE, params.clone()).await?;
+        schedules.push(json!({"id":item["id"]}));
+    }
+    let full = send_rpc(&mut ws, 81, METHOD_SCHEDULE_CREATE, Some(params.clone())).await?;
+    assert!(full["error"].is_object());
+    let id = schedules.pop().context("Schedule")?;
+    rpc(&mut ws, METHOD_SCHEDULE_PAUSE, id.clone()).await?;
+    let extra = rpc(&mut ws, METHOD_SCHEDULE_CREATE, params).await?;
+    let blocked = send_rpc(&mut ws, 82, METHOD_SCHEDULE_RESUME, Some(id.clone())).await?;
+    assert!(blocked["error"].is_object());
+    schedules.push(json!({"id":extra["id"]}));
+    for other in schedules {
+        rpc(&mut ws, METHOD_SCHEDULE_DELETE, other).await?;
+    }
+    rpc(&mut ws, METHOD_SCHEDULE_RESUME, id.clone()).await?;
+    assert_eq!(
+        rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?,
+        json!([])
+    );
+    drop(ws);
+    h.handle.shutdown().await;
+    clock.send_replace(START + 130);
+    let h = server(h.tmp, false, &clock).await?;
+    register_fake_harness(&h.handle, "model_mode", None, Vec::new());
+    let mut ws = h.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let listed = rpc(&mut ws, METHOD_SCHEDULE_LIST, json!({})).await?;
+    assert_eq!(listed[0]["next_run"], START + 180);
+    clock.send(START + 180)?;
+    let runs = history(&mut ws, &id["id"], 1).await?;
+    assert_eq!(runs[0]["scheduled_at"], START + 180);
+    assert_eq!(runs[0]["schedule"]["archive"], "archived", "{runs}");
+    let session = rpc(
+        &mut ws,
+        METHOD_SESSION_GET,
+        json!({"session_id":runs[0]["schedule"]["session_id"]}),
+    )
+    .await?;
+    assert_eq!(session["session"]["archived"], true);
+    assert_eq!(session["session"]["lineup_id"], "team");
+    assert_eq!(
+        rpc(&mut ws, METHOD_WORKSPACE_LIST, json!({})).await?["workspaces"]
+            .as_array()
+            .context("list")?
+            .len(),
+        1
+    );
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_overlap_and_preserve_work() -> anyhow::Result<()> {
+    for reason in ["uncommitted changes", "unmerged commits", "disabled"] {
+        preserve_checkout(reason).await?;
+    }
+    Ok(())
+}
+
+async fn preserve_checkout(reason: &str) -> anyhow::Result<()> {
+    let (clock, h, mut ws, mut params) = setup("hold_open").await?;
+    if reason == "disabled" {
+        params["auto_archive"] = json!(false);
+    }
+    let item = rpc(&mut ws, METHOD_SCHEDULE_CREATE, params).await?;
+    clock.send(START + 60)?;
+    let (event, _) = wait_for_event(&mut ws, |e| e["event"]["text"] == "holding open").await?;
+    let listed = rpc(&mut ws, METHOD_WORKSPACE_LIST, json!({})).await?;
+    let checkout = listed["workspaces"]
+        .as_array()
+        .context("list")?
+        .iter()
+        .find(|w| w["managed_worktree"] == true)
+        .context("worktree")?;
+    let path = Path::new(checkout["path"].as_str().context("path")?);
+    match reason {
+        "uncommitted changes" => std::fs::write(path.join("draft"), "preserve")?,
+        "unmerged commits" => commit(path)?,
+        _ => {}
+    }
+    clock.send(START + 120)?;
+    tokio::time::timeout(WATCHDOG, async {
+        loop {
+            let runs = rpc(&mut ws, METHOD_SCHEDULE_HISTORY, json!({"id":item["id"]})).await?;
+            if !runs[1].is_null() {
+                assert_eq!(runs[1]["outcome"], "skipped_busy");
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await??;
+    rpc(
+        &mut ws,
+        METHOD_SESSION_CANCEL,
+        json!({"session_id":event["session_id"]}),
+    )
+    .await?;
+    let runs = history(&mut ws, &item["id"], 2).await?;
+    assert_eq!(runs[0]["schedule"]["archive"], reason, "{runs}");
+    assert!(path.join(".git").is_file());
+    if reason == "uncommitted changes" {
+        assert_eq!(std::fs::read(path.join("draft"))?, b"preserve");
+    }
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_checks_current_lineup_before_creating_worktree() -> anyhow::Result<()> {
+    let (clock, h, mut ws, params) = setup("model_mode").await?;
+    let item = rpc(&mut ws, METHOD_SCHEDULE_CREATE, params).await?;
+    std::fs::write(
+        h.tmp.path().join(".zaino/lineups/team.toml"),
+        "[roles.Default]\nharness='agy'\n",
+    )?;
+    clock.send(START + 60)?;
+    let runs = history(&mut ws, &item["id"], 1).await?;
+    assert_eq!(runs[0]["reason"], "unsafe_harness");
+    assert_eq!(
+        rpc(&mut ws, METHOD_WORKSPACE_LIST, json!({})).await?["workspaces"]
+            .as_array()
+            .context("list")?
+            .len(),
+        1
+    );
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_cli_waits_for_usage_reset() -> anyhow::Result<()> {
+    let (clock, h, mut ws, session) = usage_fixture(false).await?;
+    let root = h.tmp.path();
+    commit(&root.join("repo"))?;
+    std::fs::write(
+        root.join(".zaino/lineups/team.toml"),
+        "[roles.Default]\nharness='agy'\n",
+    )?;
+    rpc(&mut ws, "lineup.activate", json!({"id":"team"})).await?;
+    let source = rpc(&mut ws, METHOD_SESSION_GET, json!({"session_id":session})).await?;
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
+    command
+        .kill_on_drop(true)
+        .env("ZAINO_HOME", root)
+        .env("ZAINO_STORE_DIR", root.join(".zaino"))
+        .env("ZAINO_CONFIG_DIR", root.join("config"))
+        .env("ZAINO_DATA_DIR", root.join("data"))
+        .env("ZAINO_BIND", h.handle.local_addr.to_string())
+        .args([
+            "schedule",
+            "create",
+            source["session"]["workspace_id"]
+                .as_str()
+                .context("Workspace")?,
+            "Default",
+            "--on-usage-limit-reset",
+            "--prompt",
+            "audit",
+            "--keep-workspace",
+        ]);
+    let result = tokio::time::timeout(WATCHDOG, command.output()).await??;
+    anyhow::ensure!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let created: Value = serde_json::from_slice(&result.stdout)?;
+    reading(&h, &mut ws, Some(0.0), START + 60).await?;
+    assert_eq!(
+        rpc(
+            &mut ws,
+            METHOD_SCHEDULE_HISTORY,
+            json!({"id":created["id"]})
+        )
+        .await?,
+        json!([])
+    );
+    clock.send(START + 61)?;
+    reading(&h, &mut ws, Some(1.0), START + 120).await?;
+    let runs = history(&mut ws, &created["id"], 1).await?;
+    assert_eq!(runs[0]["outcome"], "submitted", "{runs}");
+    assert_eq!(runs[0]["schedule"]["archive"], "disabled");
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_denies_interactive_permission_and_cleans_up() -> anyhow::Result<()> {
+    let (clock, h, mut ws, mut params) = setup("permission_allow_deny").await?;
+    params["auto_archive"] = json!(false);
+    params["trigger"] = json!({"at":START+1});
+    let item = rpc(&mut ws, METHOD_SCHEDULE_CREATE, params).await?;
+    clock.send(START + 1)?;
+    let runs = history(&mut ws, &item["id"], 1).await?;
+    assert_eq!(
+        runs[0]["reason"], "interactive_permission_required",
+        "{runs}"
+    );
+    assert_eq!(runs[0]["schedule"]["archive"], "archived", "{runs}");
+    h.handle.shutdown().await;
+    Ok(())
+}

@@ -139,6 +139,11 @@ impl SessionManager {
             }
         })?;
 
+        if run.is_some() && parent_id.is_none() && adapter.unattended_mode().is_none() {
+            return Err(SessionError::UnattendedRefused(
+                zaino_protocol::DenialReason::UnsafeHarness,
+            ));
+        }
         self.check_child_permissions(parent_id.as_deref(), run.as_ref(), adapter.as_ref())
             .await?;
         let cwd = PathBuf::from(&workspace.path);

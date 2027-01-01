@@ -49,11 +49,11 @@ pub struct HeartbeatId {
 
 /// Create, pause, resume and delete return one item. List returns an array.
 #[derive(Clone, Serialize, Deserialize)]
-pub struct Heartbeat {
+pub struct Heartbeat<T = HeartbeatCreate> {
     /// Daemon-assigned identifier.
     pub id: String,
     /// Saved configuration.
-    pub config: HeartbeatCreate,
+    pub config: T,
     /// Next tick, absent for a spent one-shot or while waiting for a reset.
     pub next_run: Option<i64>,
     /// Submitted prompts including unresolved attempts after a crash.
@@ -69,6 +69,9 @@ pub struct HeartbeatRun {
     pub scheduled_at: i64,
     /// Result of prompt admission.
     pub outcome: RunOutcome,
+    /// Workspace and Session created for a Schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<ScheduleResult>,
     /// Why an unattended action could not proceed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<DenialReason>,
@@ -104,4 +107,51 @@ pub enum RunOutcome {
     Archived,
     /// Prompt admission failed.
     Failed,
+}
+
+/// Create operation for Schedules.
+pub const METHOD_SCHEDULE_CREATE: &str = "schedule.create";
+/// List operation for Schedules.
+pub const METHOD_SCHEDULE_LIST: &str = "schedule.list";
+/// Pause operation for Schedules.
+pub const METHOD_SCHEDULE_PAUSE: &str = "schedule.pause";
+/// Resume operation for Schedules.
+pub const METHOD_SCHEDULE_RESUME: &str = "schedule.resume";
+/// Delete operation for Schedules.
+pub const METHOD_SCHEDULE_DELETE: &str = "schedule.delete";
+/// History operation for Schedules.
+pub const METHOD_SCHEDULE_HISTORY: &str = "schedule.history";
+
+/// Configuration for schedule.create.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleCreate {
+    /// Source Git Workspace.
+    pub workspace_id: String,
+    /// Role assigned by the active Lineup.
+    pub role: String,
+    /// First prompt.
+    pub prompt: String,
+    /// Launch rule.
+    pub trigger: TimeTrigger,
+    /// Archive clean, merged runs by default.
+    #[serde(default = "archive_by_default")]
+    pub auto_archive: bool,
+}
+fn archive_by_default() -> bool {
+    true
+}
+
+/// Saved Schedule and trigger state.
+pub type Schedule = Heartbeat<ScheduleCreate>;
+
+/// Resources and cleanup decision for one run.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ScheduleResult {
+    /// Managed checkout.
+    pub workspace_id: String,
+    /// Absent if startup failed.
+    pub session_id: Option<String>,
+    /// Archive result or reason the checkout remains.
+    pub archive: String,
 }

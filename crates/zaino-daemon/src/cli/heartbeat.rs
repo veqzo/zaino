@@ -3,24 +3,65 @@ use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{io::Write, time::Duration};
-use zaino_protocol::{Frame, HeartbeatCreate, Method, PROTOCOL_VERSION, TimeTrigger};
+use zaino_protocol::{
+    Frame, HeartbeatCreate, Method, PROTOCOL_VERSION, ScheduleCreate, TimeTrigger,
+};
+
+#[derive(Debug, clap::Subcommand)]
+pub(super) enum TriggerCommand {
+    /// Manage Machine-local Session wake-ups on the running Daemon.
+    #[command(subcommand)]
+    Heartbeat(HeartbeatCommand),
+    /// Manage Schedules on the running Daemon.
+    #[command(subcommand)]
+    Schedule(ScheduleCommand),
+}
+
+impl TriggerCommand {
+    pub(super) fn run(self, out: &mut dyn Write) -> Result<()> {
+        match self {
+            Self::Heartbeat(command) => command.run(out),
+            Self::Schedule(command) => command.run(out),
+        }
+    }
+}
+
+#[derive(Debug, clap::Args)]
+pub(super) struct WakeArgs {
+    #[arg(long)]
+    prompt: Option<String>,
+    /// Five fields in Daemon local time.
+    #[arg(long, required_unless_present_any = ["at","on_usage_limit_reset"], conflicts_with = "at")]
+    cron: Option<String>,
+    /// One-shot Unix timestamp in seconds.
+    #[arg(long)]
+    at: Option<i64>,
+    /// Wake when the Session Harness recovers from a Usage limit.
+    #[arg(long, conflicts_with_all = ["at","cron"])]
+    on_usage_limit_reset: bool,
+}
+impl WakeArgs {
+    fn resolve(self) -> Result<(TimeTrigger, String)> {
+        let trigger = match self.cron {
+            Some(pattern) => TimeTrigger::Cron(pattern),
+            None if self.on_usage_limit_reset => TimeTrigger::OnUsageLimitReset,
+            None => TimeTrigger::At(self.at.context("missing --at")?),
+        };
+        let prompt = match self.prompt {
+            Some(text) => text,
+            None => std::io::read_to_string(std::io::stdin())?,
+        };
+        Ok((trigger, prompt))
+    }
+}
 
 #[derive(Debug, clap::Subcommand)]
 pub(super) enum HeartbeatCommand {
     /// Wake a Session. Read the prompt from stdin if --prompt is absent.
     Create {
         session_id: String,
-        #[arg(long)]
-        prompt: Option<String>,
-        /// Five fields in Daemon local time.
-        #[arg(long, required_unless_present_any = ["at","on_usage_limit_reset"], conflicts_with = "at")]
-        cron: Option<String>,
-        /// One-shot Unix timestamp in seconds.
-        #[arg(long)]
-        at: Option<i64>,
-        /// Wake when the Session Harness recovers from a Usage limit.
-        #[arg(long, conflicts_with_all = ["at","cron"])]
-        on_usage_limit_reset: bool,
+        #[command(flatten)]
+        wake: WakeArgs,
         #[arg(long, default_value_t = 10)]
         max_runs: u32,
     },
@@ -44,21 +85,10 @@ impl HeartbeatCommand {
         let (method, params) = match self {
             Self::Create {
                 session_id,
-                prompt,
-                cron,
-                at,
-                on_usage_limit_reset,
+                wake,
                 max_runs,
             } => {
-                let trigger = match cron {
-                    Some(pattern) => TimeTrigger::Cron(pattern),
-                    None if on_usage_limit_reset => TimeTrigger::OnUsageLimitReset,
-                    None => TimeTrigger::At(at.context("missing --at")?),
-                };
-                let prompt = match prompt {
-                    Some(text) => text,
-                    None => std::io::read_to_string(std::io::stdin())?,
-                };
+                let (trigger, prompt) = wake.resolve()?;
                 (
                     Method::HeartbeatCreate,
                     serde_json::to_value(HeartbeatCreate {
@@ -75,35 +105,95 @@ impl HeartbeatCommand {
             Self::Delete { id } => (Method::HeartbeatDelete, json!({"id":id})),
             Self::History { id } => (Method::HeartbeatHistory, json!({"id":id})),
         };
-        let addr = server::resolve_bind_addr(None, false)?;
-        let auth = bridge::local_auth(addr, &DaemonPaths::resolve_from_env()?.auth_token_path())?;
-        let mut nonce = [0u8; 32];
-        getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("cannot generate challenge"))?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let result = runtime.block_on(async {
-            let request = async {
-                let mut socket = bridge::connect(addr, &auth).await?;
-                let client = json!({
-                    "protocol_version": PROTOCOL_VERSION,
-                    "nonce": nonce,
-                    "client_name": "zaino-cli",
-                    "client_version": env!("CARGO_PKG_VERSION")
-                });
-                let init = call(&mut socket, 1, Method::Initialize, client).await?;
-                let proof = serde_json::from_value(init["daemon_proof"].clone())?;
-                ensure!(
-                    auth.verify_daemon_proof(&nonce, &proof),
-                    "invalid Daemon proof"
-                );
-                call(&mut socket, 2, method, params).await
-            };
-            tokio::time::timeout(Duration::from_secs(30), request).await
-        })??;
-        writeln!(out, "{result}")?;
-        Ok(())
+        send(method, params, out)
     }
+}
+#[derive(Debug, clap::Subcommand)]
+pub(super) enum ScheduleCommand {
+    /// Start a Session in a new worktree. Read the prompt from stdin if --prompt is absent.
+    Create {
+        workspace_id: String,
+        role: String,
+        #[command(flatten)]
+        wake: WakeArgs,
+        /// Leave the Session and worktree available after completion.
+        #[arg(long)]
+        keep_workspace: bool,
+    },
+    List,
+    Pause {
+        id: String,
+    },
+    Resume {
+        id: String,
+    },
+    Delete {
+        id: String,
+    },
+    History {
+        id: String,
+    },
+}
+
+impl ScheduleCommand {
+    pub(super) fn run(self, out: &mut dyn Write) -> Result<()> {
+        let (method, params) = match self {
+            Self::Create {
+                workspace_id,
+                wake,
+                role,
+                keep_workspace,
+            } => {
+                let (trigger, prompt) = wake.resolve()?;
+                (
+                    Method::ScheduleCreate,
+                    serde_json::to_value(ScheduleCreate {
+                        workspace_id,
+                        prompt,
+                        trigger,
+                        role,
+                        auto_archive: !keep_workspace,
+                    })?,
+                )
+            }
+            Self::List => (Method::ScheduleList, json!({})),
+            Self::Pause { id } => (Method::SchedulePause, json!({"id":id})),
+            Self::Resume { id } => (Method::ScheduleResume, json!({"id":id})),
+            Self::Delete { id } => (Method::ScheduleDelete, json!({"id":id})),
+            Self::History { id } => (Method::ScheduleHistory, json!({"id":id})),
+        };
+        send(method, params, out)
+    }
+}
+fn send(method: Method, params: Value, out: &mut dyn Write) -> Result<()> {
+    let addr = server::resolve_bind_addr(None, false)?;
+    let auth = bridge::local_auth(addr, &DaemonPaths::resolve_from_env()?.auth_token_path())?;
+    let mut nonce = [0u8; 32];
+    getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("cannot generate challenge"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async {
+        let request = async {
+            let mut socket = bridge::connect(addr, &auth).await?;
+            let client = json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "nonce": nonce,
+                "client_name": "zaino-cli",
+                "client_version": env!("CARGO_PKG_VERSION")
+            });
+            let init = call(&mut socket, 1, Method::Initialize, client).await?;
+            let proof = serde_json::from_value(init["daemon_proof"].clone())?;
+            ensure!(
+                auth.verify_daemon_proof(&nonce, &proof),
+                "invalid Daemon proof"
+            );
+            call(&mut socket, 2, method, params).await
+        };
+        tokio::time::timeout(Duration::from_secs(30), request).await
+    })??;
+    writeln!(out, "{result}")?;
+    Ok(())
 }
 
 async fn call(

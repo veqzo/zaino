@@ -146,9 +146,15 @@ A successful adoption replaces the Store source atomically and updates the manif
 
 The same directory holds the Workspace registry, `workspaces.json`. Its optional `removing_worktrees` list names the Workspaces whose archive started to remove the checkout (see [Managed Workspaces](../ARCHITECTURE.md#managed-workspaces)). A Daemon keeps fields that it does not know.
 
-### Machine-local Heartbeats
+### Machine-local Heartbeats and Schedules
 
-The Daemon stores Heartbeat schedules, saved prompts, run history and exhausted Usage windows in `heartbeats.json` in its OS data directory. Only the current user can access the file. It never syncs with the Store.
+The Daemon stores Heartbeats, Schedules, saved prompts, run history and exhausted Usage windows in `heartbeats.json` in its OS data directory. Only the current user can access the file. It never syncs with the Store.
+
+A Schedule stores the source Workspace ID and Role. At each run the Daemon reads the active Lineup. A Usage reset trigger watches the Harness assigned at creation. Up to ten Schedules can be active, including Schedules waiting for automatic resume after a Usage limit. Manual pause releases a slot.
+
+Use `zaino-daemon schedule create <workspace-id> <role> --cron '0 9 * * *' --prompt 'Review recent changes'`. Use `--at <unix-seconds>` or `--on-usage-limit-reset` instead of `--cron` for other triggers. Use `--keep-workspace` to disable automatic archive. The CLI also accepts `schedule list` and `schedule pause|resume|delete|history <id>`. The corresponding WebSocket methods use the `schedule.` prefix.
+
+A run uses a new branch from the source HEAD. Automatic archive retains the branch. It keeps the checkout if the branch has commits outside the source HEAD, if the checkout has local files or changes, or if Git cannot verify it. History records the archive decision. A stop during delivery can leave a pending history entry and a registered worktree. Restart skips elapsed clock ticks.
 
 ### Machine-local model catalog
 

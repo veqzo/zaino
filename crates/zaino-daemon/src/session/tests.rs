@@ -42,7 +42,10 @@ fn cancel_answers_pending_and_deferred_permissions() {
     pending.insert(
         "perm-pending".to_owned(),
         PendingPermission {
-            reply: AcpReply::test_reply(9001, tx.clone()),
+            reply: super::permissions::PermissionReply::Harness(AcpReply::test_reply(
+                9001,
+                tx.clone(),
+            )),
             options: Vec::new(),
         },
     );

@@ -386,6 +386,15 @@ and branch before restarting the Daemon. The retry mapping is in memory.
   This includes worktrees created by the Session tree.
 - `send_prompt`, `get_session` and `archive_session` take a direct child's
   `session_id`. The snapshot includes the last completed result.
+- `create_heartbeat` takes a prompt and trigger for the caller. The first
+  creation sets the Session's run budget (default 10, maximum 1000).
+  `delete_heartbeat` takes the ID of the caller's self-Heartbeat. Delete
+  it before replacing it. The registry preserves the remaining budget
+  across deletion and restart. Busy skips do not spend a run.
+- `create_schedule` takes a Role, prompt, trigger and optional `auto_archive`
+  for the caller's Workspace. Each request needs one interactive approval
+  within two minutes. Unattended requests fail immediately. The Daemon
+  checks the shared Schedule cap after approval.
 
 After an MCP prompt finishes, the Daemon submits the child's text to the
 parent in an untrusted block with quoted content. Both the block and the

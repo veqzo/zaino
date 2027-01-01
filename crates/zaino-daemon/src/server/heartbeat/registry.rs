@@ -56,6 +56,45 @@ pub(super) async fn load_registry(path: &std::path::Path, now: i64) -> anyhow::R
     Ok(registry)
 }
 
+impl Registry {
+    pub(super) fn create_self(
+        &mut self,
+        mut config: zaino_protocol::HeartbeatCreate,
+        target: Option<String>,
+        now: i64,
+    ) -> super::Reply {
+        Target::Session(config.clone()).validate()?;
+        let session = config.session_id.clone();
+        let remaining = if let Some(budget) = self.budgets.get(&session) {
+            if self
+                .entries
+                .iter()
+                .any(|entry| entry.item.id == budget.heartbeat_id)
+            {
+                return Err(Error::invalid_params(
+                    "delete existing self-Heartbeat first",
+                ));
+            }
+            if budget.remaining == 0 {
+                return Err(Error::invalid_params("self-Heartbeat run cap reached"));
+            }
+            budget.remaining
+        } else {
+            config.max_runs
+        };
+        config.max_runs = config.max_runs.min(remaining);
+        let item = self.create(Target::Session(config), target, now)?;
+        self.budgets.insert(
+            session,
+            super::SelfBudget {
+                heartbeat_id: self.last_id.to_string(),
+                remaining,
+            },
+        );
+        Ok(item)
+    }
+}
+
 impl Target {
     pub(super) fn validate(&self) -> Result<(), Error> {
         let prompt = match self {

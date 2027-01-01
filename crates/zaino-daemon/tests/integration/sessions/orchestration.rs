@@ -2125,6 +2125,97 @@ async fn mcp_cleanup_unsafe_checkout() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn mcp_trigger_limits() -> anyhow::Result<()> {
+    let (clock, rx) = tokio::sync::watch::channel(1_800_000_000);
+    let (daemon, mut ws, parent, server) = lead_with_clock(&[], Some(rx)).await?;
+    daemon.handle.register_test_harness(Arc::new(ScriptedLead));
+    let other = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_CREATE,
+        Some(json!({
+            "workspace_id":parent["workspace_id"], "harness":"agy","role":"lead"
+        })),
+    )
+    .await?;
+    let other_server = server_config(daemon.tmp.path())?;
+    let mut args = json!({"prompt":"wait for child","trigger":{"at":1_800_000_001}});
+    let default = call(&other_server, "create_heartbeat", args.clone()).await?;
+    assert_eq!(default["config"]["max_runs"], 10);
+    assert_eq!(
+        default["config"]["session_id"],
+        other["result"]["session"]["id"]
+    );
+    let delete = json!({"id":default["id"]});
+    refused(&server, "delete_heartbeat", delete.clone()).await?;
+    call(&other_server, "delete_heartbeat", delete).await?;
+    args["session_id"] = default["config"]["session_id"].clone();
+    refused(&server, "create_heartbeat", args).await?;
+    let mut args =
+        json!({"prompt":"wait for child","trigger":{"at":1_800_000_001},"max_runs":1001});
+    refused(&server, "create_heartbeat", args.clone()).await?;
+    args["max_runs"] = json!(1);
+    let item = call(&server, "create_heartbeat", args.clone()).await?;
+    refused(&server, "create_heartbeat", args.clone()).await?;
+    clock.send(1_800_000_001)?;
+    wait_for_event(&mut ws, |e| e["event"]["text"] == "holding open").await?;
+    call(&server, "delete_heartbeat", json!({"id":item["id"]})).await?;
+    args["max_runs"] = json!(1000);
+    args["trigger"] = json!({"at":1_800_000_002});
+    assert!(
+        refused(&server, "create_heartbeat", args)
+            .await?
+            .contains("cap")
+    );
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_schedule_requires_fresh_approval() -> anyhow::Result<()> {
+    let (_clock, rx) = tokio::sync::watch::channel(1_800_000_000);
+    let (daemon, mut ws, parent, server) = lead_with_clock(&[], Some(rx)).await?;
+    std::fs::write(
+        daemon.tmp.path().join(".zaino/lineups/team.toml"),
+        "[roles.lead]\nharness='agy'\n",
+    )?;
+    let active = send_rpc(&mut ws, 5, "lineup.activate", Some(json!({"id":"team"}))).await?;
+    assert_eq!(active["result"]["active_id"], "team");
+    for (decision, count) in [("deny", 0), ("allow", 1), ("deny", 1)] {
+        let args = json!({"role":"lead","prompt":"audit","trigger":{"cron":"* * * * *"}});
+        let respond = async {
+            let (event, _) =
+                wait_for_event(&mut ws, |e| e["event"]["kind"] == "permission_requested").await?;
+            assert!(
+                event["event"]["title"]
+                    .as_str()
+                    .context("title")?
+                    .contains("audit")
+            );
+            let reply = send_rpc(&mut ws,6,zaino_protocol::METHOD_SESSION_PERMISSION,Some(json!({
+                "session_id":parent["id"],"request_id":event["event"]["request_id"],"decision":decision
+            }))).await?;
+            anyhow::ensure!(reply["error"].is_null(), "{reply}");
+            Ok::<_, anyhow::Error>(())
+        };
+        let request = async {
+            if decision == "allow" {
+                let item = call(&server, "create_schedule", args).await?;
+                assert_eq!(item["config"]["workspace_id"], parent["workspace_id"]);
+            } else {
+                refused(&server, "create_schedule", args).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(respond, request)?;
+        let list = send_rpc(&mut ws, 7, "schedule.list", None).await?;
+        assert_eq!(list["result"].as_array().context("list")?.len(), count);
+    }
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn unattended_tools_require_existing_approval() -> anyhow::Result<()> {
     let (clock, rx) = tokio::sync::watch::channel(1_800_000_000);
     let (daemon, mut ws, parent, server) = lead_with_clock(&[], Some(rx)).await?;
@@ -2164,6 +2255,10 @@ async fn unattended_tools_require_existing_approval() -> anyhow::Result<()> {
     assert_eq!(call(&server, "run_check", json!({})).await?["exit_code"], 0);
     std::fs::write(file, "[scripts]\ncheck='echo changed'\n")?;
     for (name, args) in [
+        (
+            "create_schedule",
+            json!({"role":"lead","prompt":"audit","trigger":{"cron":"* * * * *"}}),
+        ),
         ("run_check", json!({})),
         ("create_workspace", json!({"branch":"feature"})),
         ("archive_session", json!({"force":true})),

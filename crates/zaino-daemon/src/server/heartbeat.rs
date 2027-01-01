@@ -8,6 +8,7 @@ mod handle;
 mod notices;
 mod pr_watch;
 mod registry;
+mod result_wakes;
 mod storage;
 mod usage;
 use clock::next_time;
@@ -256,15 +257,8 @@ async fn next_event(
     }
 }
 
-// Result wakes share the original deadline but do not consume another run or block a tick.
-struct ResultWake {
-    heartbeat: String,
-    deadline: i64,
-    cancel: std::sync::Weak<CancellationToken>,
-}
-
 struct Engine<C> {
-    result_wakes: Vec<ResultWake>,
+    result_wakes: result_wakes::ResultWakes,
     clock: C,
     path: PathBuf,
     registry: Registry,
@@ -301,11 +295,7 @@ impl<C: Clock> Engine<C> {
                     .find(|e| e.item.id == id && e.item.pause_reason.as_deref() != Some("manual"))
                     .filter(|_| (start..deadline).contains(&now));
                 if eligible.is_some() {
-                    self.result_wakes.push(ResultWake {
-                        heartbeat: id,
-                        deadline,
-                        cancel,
-                    });
+                    self.result_wakes.register(id, deadline, cancel);
                 }
                 let mode = eligible.and_then(|e| e.item.config.mode());
                 return Ok(serde_json::json!(mode));
@@ -378,13 +368,7 @@ impl<C: Clock> Engine<C> {
         );
         self.publish(updated);
         if let Some(id) = deleted {
-            for wake in &self.result_wakes {
-                if wake.heartbeat == id
-                    && let Some(cancel) = wake.cancel.upgrade()
-                {
-                    cancel.cancel();
-                }
-            }
+            self.result_wakes.cancel(&id);
             for active in running.values_mut() {
                 if active.run.heartbeat == id {
                     active.reason.get_or_insert(CancelReason::Deleted);
@@ -643,15 +627,7 @@ impl<C: Clock> Engine<C> {
         let mut demand = None;
         while !shutdown.is_cancelled() {
             let now = self.clock.now();
-            self.result_wakes.retain(|wake| {
-                let Some(cancel) = wake.cancel.upgrade() else {
-                    return false;
-                };
-                if wake.deadline <= now {
-                    cancel.cancel();
-                }
-                !cancel.is_cancelled()
-            });
+            self.result_wakes.expire(now);
             for active in running.values_mut() {
                 if active.deadline <= now && active.reason.is_none() {
                     active.reason = Some(CancelReason::Timeout);
@@ -704,7 +680,7 @@ impl<C: Clock> Engine<C> {
                 .values()
                 .filter(|a| a.reason.is_none())
                 .map(|a| a.deadline)
-                .chain(self.result_wakes.iter().map(|wake| wake.deadline))
+                .chain(self.result_wakes.deadlines())
                 .min();
             let wake_at = match (next.map(|(at, _)| at), earliest_deadline) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -789,7 +765,7 @@ pub(super) async fn start(
         "Usage listener already started"
     );
     let engine = Engine {
-        result_wakes: Vec::new(),
+        result_wakes: result_wakes::ResultWakes::default(),
         sessions: Some(sessions.clone()),
         usage: Some(usage),
         notifications: Some(notifications),
@@ -848,7 +824,7 @@ mod tests {
         (
             clock,
             Engine {
-                result_wakes: Vec::new(),
+                result_wakes: result_wakes::ResultWakes::default(),
                 clock: rx,
                 sessions: None,
                 usage: None,

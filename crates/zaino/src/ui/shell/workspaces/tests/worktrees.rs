@@ -406,3 +406,43 @@ async fn delete_dialog_closes_on_escape_and_scrim_and_drops_the_pending_archive(
     });
     assert_eq!(fixture.client.workspace_archive_calls().len(), 1);
 }
+
+#[gpui::test]
+async fn archive_rechecks_confirmed_changes_ui(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    let managed = f
+        .client
+        .add_managed_worktree("/work/root/wt-demo", "wt-demo", "feat/demo");
+    let client = f.client.clone();
+    f.shell.update(&mut f.view, |shell, cx| {
+        shell.workspace_shell.watch = None;
+        shell.watch_workspaces(client, cx);
+    });
+    f.open_settings();
+    f.click(format!("settings-archive-{}", managed.id).leak());
+    for revision in ["first", "later"] {
+        let response = f.client.hold_workspace_archive();
+        response
+            .send(Err(crate::daemon_client::DaemonClientError::Rpc {
+                code: zaino_protocol::DOMAIN_ERROR,
+                message: "worktree has uncommitted changes; confirmation required".into(),
+                data: Some(serde_json::json!({"confirmation": revision})),
+            }))
+            .unwrap();
+        f.shell.update(&mut f.view, |shell, cx| {
+            shell.settings_page.update(
+                cx,
+                crate::ui::views::settings::SettingsPage::archive_hold_completed,
+            );
+        });
+        for _ in 0..5 {
+            f.pump();
+        }
+        f.shell.read_with(&f.view, |shell, cx| {
+            assert!(shell.settings_page.read(cx).archive_confirmation_pending());
+        });
+        f.wait("hold-delete-dialog");
+    }
+    let calls = f.client.workspace_archive_calls();
+    assert_eq!(calls[1].confirmation.as_deref(), Some("first"));
+}

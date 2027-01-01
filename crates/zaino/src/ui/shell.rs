@@ -13,12 +13,12 @@ pub(crate) mod packages;
 mod palette;
 pub(crate) mod quit;
 mod reconnect;
-mod restart;
 #[cfg(all(test, debug_assertions))]
 mod scale_layout;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod screenshots;
 mod setup;
+mod stop_dialog;
 mod sync_popover;
 mod ticket_pin;
 mod ticket_popover;
@@ -226,7 +226,7 @@ pub struct ZainoShell {
     settings_subscription: Option<gpui::Subscription>,
     effective_subscription: Option<gpui::Subscription>,
     restart_pending: bool,
-    restart: Option<restart::Restart>,
+    stop_dialog: Option<stop_dialog::StopDialog>,
     palette_view: gpui::Entity<palette::PaletteView>,
     context_menu_view: gpui::Entity<context_menu::ContextMenuView>,
     toast_view: gpui::Entity<toast::ToastView>,
@@ -1739,7 +1739,7 @@ impl Render for ZainoShell {
             window.focus(&self.root_focus, cx);
         }
         let mut dialogs: Vec<_> = self
-            .restart_dialog(window, cx)
+            .stop_dialog(window, cx)
             .into_iter()
             .chain(daemon_dialogs)
             .chain(self.leave_dialog(window, cx))
@@ -1763,7 +1763,17 @@ impl Render for ZainoShell {
             .flex()
             .font_family(self.fonts.ui.clone())
             .text_color(colors::TEXT.to_hsla())
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.notices.last_input = Some(cx.background_executor().now());
+            }))
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                this.notices.last_input = Some(cx.background_executor().now());
+            }))
+            .on_scroll(cx.listener(|this, _, _, cx| {
+                this.notices.last_input = Some(cx.background_executor().now());
+            }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.notices.last_input = Some(cx.background_executor().now());
                 let key = &event.keystroke;
                 let current = this.settings_page.read(cx).ui_scale();
                 let scale = if this

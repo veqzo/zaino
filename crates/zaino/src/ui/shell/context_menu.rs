@@ -304,7 +304,7 @@ impl ZainoShell {
             }
             ContextAction::Refresh => self.refresh_ticket(session_id, cx),
             ContextAction::Archive => {
-                self.archive_session(session_id, cx);
+                self.request_archive_session(session_id, cx);
             }
         }
     }

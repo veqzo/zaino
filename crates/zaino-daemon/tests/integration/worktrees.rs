@@ -3575,3 +3575,40 @@ async fn client_archive_with_corrupt_index_requires_force() -> anyhow::Result<()
     assert!(archived["error"].is_null(), "{archived}");
     managed.assert_archived().await
 }
+
+#[tokio::test]
+async fn archive_rechecks_confirmed_changes() -> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    let file = managed.checkout.join("pending");
+    std::fs::write(&file, "first")?;
+    let refused = managed.archive(false).await?;
+    assert!(error_text(&refused).contains("confirmation required"));
+    std::fs::write(&file, "later")?;
+    let confirmed = |response: &Value| {
+        json!({
+            "workspace_id": managed.id, "force": true,
+            "confirmation": response["error"]["data"]["confirmation"],
+        })
+    };
+    let retry = send_rpc(
+        &mut managed.ws,
+        100,
+        "workspace.archive",
+        Some(confirmed(&refused)),
+    )
+    .await?;
+    assert!(
+        error_text(&retry).contains("confirmation required"),
+        "{retry}"
+    );
+    assert_eq!(std::fs::read_to_string(file)?, "later");
+    let archived = send_rpc(
+        &mut managed.ws,
+        101,
+        "workspace.archive",
+        Some(confirmed(&retry)),
+    )
+    .await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}

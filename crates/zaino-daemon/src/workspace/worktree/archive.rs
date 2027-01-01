@@ -189,6 +189,49 @@ impl WorkspaceManager {
         Ok(())
     }
 
+    // A Git status alone misses another edit to an already dirty file.
+    // Include ignored files too: removal deletes them with the checkout.
+    pub(crate) fn archive_revision(&self, programs: &ProgramTable, id: &str) -> Result<String> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let (path, common) = self.managed_worktree(id)?;
+        let mut revision = DefaultHasher::new();
+        id.hash(&mut revision);
+        if path.join(".git").try_exists()? {
+            with_isolated_checkout(programs, &path, &common, |repo| {
+                fs::read(repo.directory.join("HEAD"))?.hash(&mut revision);
+                repo.run(
+                    programs,
+                    &["ls-files", "--stage", "-z"],
+                    WorkspaceGitAccess::ReadOnly,
+                )?
+                .stdout
+                .hash(&mut revision);
+                Ok(())
+            })?;
+        }
+        let mut dirs = vec![path];
+        while let Some(dir) = dirs.pop() {
+            let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+            entries.sort_unstable_by_key(fs::DirEntry::file_name);
+            for entry in entries {
+                let meta = entry.metadata()?;
+                entry.path().hash(&mut revision);
+                meta.file_type().hash(&mut revision);
+                meta.len().hash(&mut revision);
+                meta.modified()?.hash(&mut revision);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    (meta.ino(), meta.ctime(), meta.ctime_nsec(), meta.mode()).hash(&mut revision);
+                }
+                if meta.is_dir() && !crate::import::is_store_link(&meta) {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+        Ok(format!("{:016x}", revision.finish()))
+    }
+
     pub(crate) fn check_archive(
         &self,
         programs: &ProgramTable,

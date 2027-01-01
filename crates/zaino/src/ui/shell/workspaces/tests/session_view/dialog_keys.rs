@@ -16,7 +16,7 @@ async fn shared_dialog_keyboard(app: &mut TestAppContext) {
                 match kind {
                     Quit | Leave | RemoveDaemon => press(&mut f, "tab"),
                     AddDaemon | Package => press(&mut f, "shift-tab"),
-                    Restart | Pin | Hold => {}
+                    Archive | Restart | Pin | Hold => {}
                 }
             }
             press(&mut f, key);
@@ -56,6 +56,15 @@ fn open(f: &mut Fixture, kind: DialogKind) -> (&'static str, usize) {
             f.click("ui-scale-125");
             f.click("nav-lineups");
             ("settings-leave-discard", 4)
+        }
+        DialogKind::Archive => {
+            f.client
+                .set_session_state(&f.session_id, SessionStateKind::WaitingForReply);
+            f.advance(3000);
+            f.open_session();
+            open_session_context_menu(f);
+            f.click("context-menu-archive");
+            ("archive-confirm", 2)
         }
         DialogKind::Restart => {
             f.client

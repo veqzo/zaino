@@ -139,7 +139,7 @@ impl ZainoShell {
             settings_subscription: None,
             effective_subscription: None,
             restart_pending: false,
-            restart: None,
+            stop_dialog: None,
             palette_view: views.palette_view,
             context_menu_view: views.context_menu_view,
             toast_view: views.toast_view,

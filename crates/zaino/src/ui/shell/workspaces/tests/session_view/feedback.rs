@@ -42,6 +42,7 @@ async fn archived_session_ignores_late_attention(app: &mut TestAppContext) {
         ));
     }
     f.advance(10);
+    f.advance(500);
     assert_eq!(*messages.borrow(), ["Session needs you"]);
 }
 
@@ -71,16 +72,19 @@ async fn attention_delivery(app: &mut TestAppContext) {
     let current = notice(&f.session_id, NeedsYou, 1);
     f.client.emit_notification(current.clone());
     f.advance(10);
+    f.advance(500);
     assert!(messages.borrow().is_empty());
     let other = "<b>synthetic-secret</b>";
     for (seq, kind) in [(1, Completed), (2, Completed), (3, Error)] {
         f.client.emit_notification(notice(other, kind, seq));
     }
     f.advance(10);
+    f.advance(500);
     assert_eq!(*messages.borrow(), ["Session completed", "Session failed"]);
     f.click("nav-settings");
     f.client.emit_notification(current);
     f.advance(10);
+    f.advance(500);
     assert_eq!(
         *messages.borrow(),
         [
@@ -1006,4 +1010,68 @@ async fn permission_errors_are_cleared_on_resolve_expire_and_archive(app: &mut T
                 .has_permission_error(&session_id, "req-archived")
         })
     });
+}
+
+#[gpui::test]
+async fn archive_active_requires_confirmation(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.client
+        .set_session_state(&f.session_id, SessionStateKind::Running);
+    f.advance(3000);
+    f.open_session();
+    open_session_context_menu(&mut f);
+    f.click("context-menu-archive");
+    f.wait("archive-confirm");
+    f.view.simulate_keystrokes("escape");
+    f.advance(10);
+    f.wait("session-composer");
+    open_session_context_menu(&mut f);
+    f.click("context-menu-archive");
+    f.click("archive-confirm");
+    f.wait("workspace-no-tabs");
+}
+
+#[gpui::test]
+async fn attention_after_inactivity(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    f.view.update(|window, _| window.activate_window());
+    f.wait("session-composer");
+    let messages = capture_attention(&mut f);
+    f.advance(180_001);
+    emit_attention(&f, &f.session_id);
+    f.advance(10);
+    f.advance(1000);
+    assert_eq!(messages.borrow().len(), 1);
+}
+
+fn capture_attention(f: &mut Fixture) -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
+    let messages = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    f.root_shell.update(&mut f.view, |shell, _| {
+        let captured = messages.clone();
+        shell.notices.sink = Box::new(move |message| captured.borrow_mut().push(message));
+    });
+    messages
+}
+
+fn emit_attention(f: &Fixture, id: &str) {
+    f.client.emit_notification(DaemonNotification::Attention(
+        zaino_protocol::SessionAttention {
+            session_id: id.into(),
+            kind: zaino_protocol::AttentionKind::NeedsYou,
+            seq: 10,
+        },
+    ));
+}
+
+#[gpui::test]
+async fn attention_burst(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    let messages = capture_attention(&mut f);
+    for id in ["one", "two", "three"] {
+        emit_attention(&f, id);
+    }
+    f.advance(10);
+    f.advance(1000);
+    assert_eq!(*messages.borrow(), ["3 Sessions need attention"]);
 }

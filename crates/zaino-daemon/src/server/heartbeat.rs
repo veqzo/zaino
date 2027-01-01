@@ -1235,7 +1235,8 @@ mod tests {
                 "history": [{
                     "scheduled_at": 60,
                     "outcome": "failed"
-                }]
+                }, {"scheduled_at": 70, "outcome":"refused", "reason":"unsafe_harness"},
+                {"scheduled_at": 80, "outcome":"refused", "reason":"asking_mode_unavailable"}]
             }]
         });
         std::fs::write(&path, serde_json::to_vec(&legacy)?)?;
@@ -1243,6 +1244,9 @@ mod tests {
         assert_eq!(loaded.entries.len(), 1);
         assert_eq!(loaded.entries[0].item.created_by, None);
         assert_eq!(loaded.entries[0].history[0].cancelled_reason, None);
+        for attempt in &loaded.entries[0].history[1..3] {
+            assert_eq!(attempt.reason, Some(DenialReason::ModeUnavailable));
+        }
         Ok(())
     }
 

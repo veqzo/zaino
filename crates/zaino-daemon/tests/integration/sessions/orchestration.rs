@@ -37,19 +37,15 @@ async fn lead() -> anyhow::Result<(SessionTestHarness, WsClient, Value, Value)> 
 async fn lead_with_args(
     extra_args: &[&str],
 ) -> anyhow::Result<(SessionTestHarness, WsClient, Value, Value)> {
-    let mut args = vec!["--record-launch", "launch-record.json"];
+    let mut args = vec![
+        "--scenario",
+        "orchestration",
+        "--record-launch",
+        "launch-record.json",
+    ];
     args.extend_from_slice(extra_args);
-    let (daemon, _, mut params) =
+    let (daemon, mut ws, mut params) =
         agy_fixture_with_args(env!("CARGO_BIN_EXE_fake-acp-agent"), &args).await?;
-    let settings = daemon.tmp.path().join("config/daemon.toml");
-    let source = std::fs::read_to_string(&settings)?;
-    std::fs::write(
-        settings,
-        source.replace("args = [", "args = ['--scenario', 'orchestration', "),
-    )?;
-    let daemon = daemon.restart().await?;
-    let mut ws = daemon.connect().await?;
-    initialize_v3(&mut ws, 1).await?;
     let home = daemon.tmp.path();
     agy_test_login(home)?;
     std::fs::create_dir_all(home.join(".zaino/roles"))?;
@@ -79,10 +75,17 @@ fn server_config(home: &Path) -> anyhow::Result<Value> {
 }
 
 async fn post(server: &Value, method: &str, params: Value) -> anyhow::Result<reqwest::Response> {
-    Ok(reqwest::Client::builder()
-        .no_proxy()
-        .timeout(WATCHDOG)
-        .build()?
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = if let Some(client) = CLIENT.get() {
+        client
+    } else {
+        let built = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(WATCHDOG)
+            .build()?;
+        CLIENT.get_or_init(|| built)
+    };
+    Ok(client
         .post(server["url"].as_str().context("url")?)
         .header(
             "Authorization",

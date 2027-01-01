@@ -62,6 +62,14 @@ impl SessionTestHarness {
         Self::start_in(tmp, true).await
     }
 
+    async fn start_with_setup<F>(setup: F) -> anyhow::Result<Self>
+    where
+        F: FnOnce(&Path) -> anyhow::Result<()>,
+    {
+        let tmp = TempDir::new()?;
+        Self::start_with_options_and_setup(tmp, true, None, None, None, None, Some(setup)).await
+    }
+
     async fn start_with_head_intervals(
         head_interval: Duration,
         folder_interval: Duration,
@@ -116,6 +124,30 @@ impl SessionTestHarness {
         timer_ms: Option<u64>,
         head_intervals: Option<(Duration, Duration)>,
     ) -> anyhow::Result<Self> {
+        Self::start_with_options_and_setup(
+            tmp,
+            init,
+            api,
+            merge_ms,
+            timer_ms,
+            head_intervals,
+            Option::<fn(&Path) -> anyhow::Result<()>>::None,
+        )
+        .await
+    }
+
+    async fn start_with_options_and_setup<F>(
+        tmp: TempDir,
+        init: bool,
+        api: Option<SocketAddr>,
+        merge_ms: Option<u64>,
+        timer_ms: Option<u64>,
+        head_intervals: Option<(Duration, Duration)>,
+        setup: Option<F>,
+    ) -> anyhow::Result<Self>
+    where
+        F: FnOnce(&Path) -> anyhow::Result<()>,
+    {
         let overrides = PathOverrides {
             home_dir: Some(tmp.path().to_path_buf()),
             store_dir: Some(tmp.path().join(".zaino")),
@@ -135,6 +167,12 @@ impl SessionTestHarness {
                 },
             )?;
         }
+        let paths = if let Some(setup) = setup {
+            setup(tmp.path())?;
+            DaemonPaths::resolve(&overrides)?
+        } else {
+            paths
+        };
 
         let serve_config = ServeConfig {
             paths,
@@ -635,16 +673,17 @@ async fn agy_fixture_with_args(
     args: &[&str],
 ) -> anyhow::Result<(SessionTestHarness, WsClient, Value)> {
     let args = toml::Value::try_from(args)?;
-    let harness = SessionTestHarness::start().await?;
-    let home = harness.tmp.path();
-    let settings = home.join("config/daemon.toml");
-    let existing = std::fs::read_to_string(&settings)?;
     let program = toml::Value::String(program.to_owned());
-    std::fs::write(
-        settings,
-        format!("{existing}\n[programs.agy]\ncommand = {program}\nargs = {args}\n"),
-    )?;
-    let harness = harness.restart().await?;
+    let harness = SessionTestHarness::start_with_setup(|home| {
+        let settings = home.join("config/daemon.toml");
+        let existing = std::fs::read_to_string(&settings)?;
+        std::fs::write(
+            settings,
+            format!("{existing}\n[programs.agy]\ncommand = {program}\nargs = {args}\n"),
+        )?;
+        Ok(())
+    })
+    .await?;
     let repo = harness.tmp.path().join("repo");
     init_git_repo(&repo)?;
     let mut ws = harness.connect().await?;

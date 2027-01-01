@@ -1,43 +1,78 @@
 use super::*;
 use crate::ui::components::DialogKind;
 
-#[gpui::test]
-async fn shared_dialog_keyboard(app: &mut TestAppContext) {
-    use DialogKind::*;
-    for &kind in DialogKind::ALL {
-        for key in ["escape", "enter", "space"] {
-            let mut f = Fixture::new(app).await.unwrap();
-            f.activate();
-            let (selector, count) = open(&mut f, kind);
-            f.wait(selector);
-            if key == "escape" {
-                cycle(&mut f, kind, count);
-            } else {
-                match kind {
-                    Quit | Leave | RemoveDaemon => press(&mut f, "tab"),
-                    AddDaemon | Package => press(&mut f, "shift-tab"),
-                    Restart | Pin | Hold => {}
-                }
-            }
-            press(&mut f, key);
-            match kind {
-                Quit if key != "escape" => {
-                    assert!(f.root_shell.read_with(&f.view, |shell, _| shell.quitting));
-                }
-                Pin if key == "enter" => assert!(f.view.drawn_bounds("ticket-pin-error").is_some()),
-                Hold | Pin if key != "escape" => assert!(
-                    f.view.drawn_bounds(selector).is_some(),
-                    "{kind:?} closed on {key}"
-                ),
-                _ => assert!(
-                    f.view.drawn_bounds(selector).is_none(),
-                    "{key} did not cancel {kind:?}"
-                ),
-            }
-            assert_eq!(f.client.restart_count(), 0);
-        }
-    }
+const COVERED_DIALOG_KINDS: [DialogKind; 8] = [
+    DialogKind::Package,
+    DialogKind::Pin,
+    DialogKind::Restart,
+    DialogKind::Hold,
+    DialogKind::AddDaemon,
+    DialogKind::RemoveDaemon,
+    DialogKind::Leave,
+    DialogKind::Quit,
+];
+
+#[test]
+fn all_dialog_kinds_are_covered() {
+    assert_eq!(COVERED_DIALOG_KINDS, DialogKind::ALL);
 }
+
+async fn check_dialog_keyboard(app: &mut TestAppContext, kind: DialogKind) -> anyhow::Result<()> {
+    use DialogKind::*;
+    for key in ["escape", "enter", "space"] {
+        let mut f = Fixture::new(app).await?;
+        f.activate();
+        let (selector, count) = open(&mut f, kind);
+        f.wait(selector);
+        if key == "escape" {
+            cycle(&mut f, kind, count);
+        } else {
+            match kind {
+                Quit | Leave | RemoveDaemon => press(&mut f, "tab"),
+                AddDaemon | Package => press(&mut f, "shift-tab"),
+                Restart | Pin | Hold => {}
+            }
+        }
+        press(&mut f, key);
+        match kind {
+            Quit if key != "escape" => {
+                assert!(f.root_shell.read_with(&f.view, |shell, _| shell.quitting));
+            }
+            Pin if key == "enter" => assert!(f.view.drawn_bounds("ticket-pin-error").is_some()),
+            Hold | Pin if key != "escape" => assert!(
+                f.view.drawn_bounds(selector).is_some(),
+                "{kind:?} closed on {key}"
+            ),
+            _ => assert!(
+                f.view.drawn_bounds(selector).is_none(),
+                "{key} did not cancel {kind:?}"
+            ),
+        }
+        assert_eq!(f.client.restart_count(), 0);
+    }
+    Ok(())
+}
+
+macro_rules! dialog_keyboard_test {
+    ($name:ident, $kind:expr) => {
+        #[gpui::test]
+        async fn $name(app: &mut TestAppContext) {
+            check_dialog_keyboard(app, $kind).await.unwrap();
+        }
+    };
+}
+
+dialog_keyboard_test!(shared_dialog_keyboard_quit, DialogKind::Quit);
+dialog_keyboard_test!(shared_dialog_keyboard_leave, DialogKind::Leave);
+dialog_keyboard_test!(shared_dialog_keyboard_restart, DialogKind::Restart);
+dialog_keyboard_test!(shared_dialog_keyboard_add_daemon, DialogKind::AddDaemon);
+dialog_keyboard_test!(
+    shared_dialog_keyboard_remove_daemon,
+    DialogKind::RemoveDaemon
+);
+dialog_keyboard_test!(shared_dialog_keyboard_package, DialogKind::Package);
+dialog_keyboard_test!(shared_dialog_keyboard_pin, DialogKind::Pin);
+dialog_keyboard_test!(shared_dialog_keyboard_hold, DialogKind::Hold);
 
 fn open(f: &mut Fixture, kind: DialogKind) -> (&'static str, usize) {
     match kind {

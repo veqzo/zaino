@@ -411,6 +411,9 @@ fn message_text_constructions(
     src: &str,
     allowed: &[(&str, &str)],
 ) -> syn::Result<Vec<String>> {
+    if !src.contains("Message") || !src.contains("Text") {
+        return Ok(Vec::new());
+    }
     let file = syn::parse_file(src)?;
     let mut checker = MessageTextCalls {
         path,
@@ -730,6 +733,23 @@ impl<'ast> Visit<'ast> for GpuiBlockingCalls {
 }
 
 fn gpui_blocking_calls(src: &str) -> syn::Result<Vec<String>> {
+    const NEEDLES: [&str; 12] = [
+        "fs",
+        "process",
+        "sleep",
+        "pulldown_cmark",
+        "serde_yaml",
+        "canonicalize",
+        "metadata",
+        "read_dir",
+        "read_link",
+        "exists",
+        "is_file",
+        "is_dir",
+    ];
+    if !NEEDLES.iter().any(|needle| src.contains(needle)) {
+        return Ok(Vec::new());
+    }
     let mut check = GpuiBlockingCalls::default();
     check.visit_file(&syn::parse_file(src)?);
     Ok(check.violations)
@@ -1239,6 +1259,9 @@ fn valid_harness_imports(source: &str) -> syn::Result<bool> {
         }
     }
 
+    if !source.contains("zaino_protocol") {
+        return Ok(true);
+    }
     let mut imports = Imports { valid: true };
     imports.visit_file(&syn::parse_file(source)?);
     Ok(imports.valid)
@@ -1316,6 +1339,9 @@ impl<'ast> Visit<'ast> for ViewShellPaths {
 }
 
 fn view_shell_references(src: &str) -> syn::Result<Vec<String>> {
+    if !src.contains("ZainoShell") && !src.contains("shell") {
+        return Ok(Vec::new());
+    }
     let mut check = ViewShellPaths::default();
     check.visit_file(&syn::parse_file(src)?);
     Ok(check.violations)
@@ -1521,6 +1547,9 @@ impl<'ast> Visit<'ast> for SelectionFields {
 }
 
 fn selection_fields(source: &str) -> syn::Result<Vec<String>> {
+    if !source.contains("selected") || !source.contains("usize") {
+        return Ok(Vec::new());
+    }
     let mut fields = SelectionFields::default();
     fields.visit_file(&syn::parse_file(source)?);
     Ok(fields.0)
@@ -2125,6 +2154,12 @@ fn check_expectations(
         let count = counts
             .get_mut(name)
             .with_context(|| format!("{path}: unknown crate, define its too_many_lines cap"))?;
+        if !source.contains("too_many_lines")
+            && !source.contains("cognitive_complexity")
+            && !source.contains("excessive_nesting")
+        {
+            continue;
+        }
         let file = syn::parse_file(source).with_context(|| format!("parse {path}"))?;
         let mut check = ExpectationCheck {
             path: &path,
@@ -2321,6 +2356,9 @@ impl<'ast> Visit<'ast> for TcpAcceptCalls<'_> {
 }
 
 fn tcp_accept_calls(path: &str, src: &str, allowed: &[(&str, &str)]) -> syn::Result<Vec<String>> {
+    if !src.contains("accept") {
+        return Ok(Vec::new());
+    }
     let file = syn::parse_file(src)?;
     let mut checker = TcpAcceptCalls {
         path,
@@ -2594,6 +2632,9 @@ impl<'ast> Visit<'ast> for AnyhowReferences {
 }
 
 fn library_anyhow_references(src: &str) -> syn::Result<Vec<String>> {
+    if !src.contains("anyhow") {
+        return Ok(Vec::new());
+    }
     let file = syn::parse_file(src)?;
     let mut checker = AnyhowReferences::default();
     checker.visit_file(&file);

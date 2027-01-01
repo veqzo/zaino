@@ -24,7 +24,7 @@ async fn setup(
 ) -> anyhow::Result<(watch::Sender<i64>, SessionTestHarness, WsClient, Value)> {
     let (clock, _) = watch::channel(START);
     let h = server(TempDir::new()?, true, &clock).await?;
-    register_fake_harness(&h.handle, scenario, None, Vec::new());
+    register_fake_harness(&h.handle, scenario, None, vec!["--advertise-modes".into()]);
     let home = h.tmp.path();
     std::fs::write(
         home.join(".zaino/lineups/team.toml"),
@@ -187,11 +187,11 @@ async fn schedule_checks_current_lineup_before_creating_worktree() -> anyhow::Re
     let item = rpc(&mut ws, METHOD_SCHEDULE_CREATE, params).await?;
     std::fs::write(
         h.tmp.path().join(".zaino/lineups/team.toml"),
-        "[roles.Default]\nharness='agy'\n",
+        "[roles.Other]\nharness='fake'\n",
     )?;
     clock.send(START + 60)?;
     let runs = history(&mut ws, &item["id"], 1).await?;
-    assert_eq!(runs[0]["reason"], "unsafe_harness");
+    assert_eq!(runs[0]["outcome"], "failed");
     assert_eq!(
         rpc(&mut ws, METHOD_WORKSPACE_LIST, json!({})).await?["workspaces"]
             .as_array()
@@ -232,6 +232,8 @@ async fn schedule_cli_waits_for_usage_reset() -> anyhow::Result<()> {
             "--on-usage-limit-reset",
             "--prompt",
             "audit",
+            "--mode",
+            "default",
             "--keep-workspace",
         ]);
     let result = tokio::time::timeout(WATCHDOG, command.output()).await??;
@@ -241,6 +243,7 @@ async fn schedule_cli_waits_for_usage_reset() -> anyhow::Result<()> {
         String::from_utf8_lossy(&result.stderr)
     );
     let created: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(created["config"]["mode"], "default");
     reading(&h, &mut ws, Some(0.0), START + 60).await?;
     assert_eq!(
         rpc(
@@ -263,6 +266,7 @@ async fn schedule_cli_waits_for_usage_reset() -> anyhow::Result<()> {
 #[tokio::test]
 async fn schedule_denies_interactive_permission_and_cleans_up() -> anyhow::Result<()> {
     let (clock, h, mut ws, mut params) = setup("permission_allow_deny").await?;
+    params["mode"] = json!("plan");
     params["auto_archive"] = json!(false);
     params["trigger"] = json!({"at":START+1});
     let item = rpc(&mut ws, METHOD_SCHEDULE_CREATE, params).await?;

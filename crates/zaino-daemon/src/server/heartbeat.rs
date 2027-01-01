@@ -532,6 +532,8 @@ impl<C: Clock> Engine<C> {
         if self.reserve(index, at, busy).await? {
             let item = &self.registry.entries[index].item;
             let run = Run {
+                root: None,
+                mode: item.config.mode().map(str::to_owned),
                 heartbeat: item.id.clone(),
                 scheduled_at: at,
             };
@@ -754,6 +756,7 @@ mod tests {
                 registry
                     .create(
                         Target::Session(HeartbeatCreate {
+                            mode: None,
                             session_id: "s".into(),
                             prompt: "wake".into(),
                             trigger,
@@ -787,6 +790,7 @@ mod tests {
         let (_, mut engine) = engine(tmp.path().join("registry"), vec![cron.clone()]);
         for session in ["root", "child"] {
             let config = HeartbeatCreate {
+                mode: None,
                 session_id: session.into(),
                 prompt: "wake".into(),
                 trigger: cron.clone(),
@@ -811,6 +815,8 @@ mod tests {
                 id,
                 ActiveRun {
                     run: Run {
+                        root: None,
+                        mode: None,
                         heartbeat: engine.registry.entries[2].item.id.clone(),
                         scheduled_at: at,
                     },
@@ -994,6 +1000,7 @@ mod tests {
                 .create(
                     Target::Watch {
                         config: zaino_protocol::PrWatchCreate {
+                            mode: None,
                             session_id: "s".into(),
                             repo: "owner/repo".into(),
                             number: 42,
@@ -1016,6 +1023,8 @@ mod tests {
         state.ready = true;
         assert!(engine.reserve(0, 0, false).await?);
         let run = Run {
+            root: None,
+            mode: None,
             heartbeat: engine.registry.entries[0].item.id.clone(),
             scheduled_at: 0,
         };
@@ -1164,6 +1173,7 @@ mod tests {
         let mut registry = Registry::default();
         let schedule = || {
             Target::Schedule(ScheduleCreate {
+                mode: None,
                 workspace_id: "ws-1".into(),
                 role: "Default".into(),
                 prompt: "audit".into(),
@@ -1248,6 +1258,8 @@ mod tests {
             id,
             ActiveRun {
                 run: Run {
+                    root: None,
+                    mode: None,
                     heartbeat: engine.registry.entries[0].item.id.clone(),
                     scheduled_at: 60,
                 },

@@ -48,22 +48,9 @@ impl SessionManager {
         if cancel.is_cancelled() {
             return (RunOutcome::Failed, None, None, true);
         }
-        let Some(harness) = self.schedule_harness(&config).await else {
+        let Some(_) = self.schedule_harness(&config).await else {
             return (RunOutcome::Failed, None, None, false);
         };
-        if self
-            .harnesses
-            .resolve(&harness)
-            .and_then(|a| a.unattended_mode())
-            .is_none()
-        {
-            return (
-                RunOutcome::Refused,
-                Some(DenialReason::UnsafeHarness),
-                None,
-                false,
-            );
-        }
         let branch = format!("schedule-{}-{}", run.heartbeat, run.scheduled_at);
         let paths = self.paths.clone();
         let workspaces = self.workspaces.clone();

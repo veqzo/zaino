@@ -124,7 +124,17 @@ impl Registry {
 }
 
 impl Target {
+    pub(super) fn mode(&self) -> Option<&str> {
+        match self {
+            Self::Watch { config, .. } => config.mode.as_deref(),
+            Self::Session(c) => c.mode.as_deref(),
+            Self::Schedule(c) => c.mode.as_deref(),
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<(), Error> {
+        zaino_protocol::heartbeat::validate_trigger_mode(self.mode())
+            .map_err(Error::invalid_params)?;
         let prompt = match self {
             Self::Watch { config, .. } => return super::pr_watch::validate(config),
             Self::Session(c) => {

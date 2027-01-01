@@ -241,7 +241,6 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     default_login_mode: crate::LoginMode::Shared,
     steering: true,
     // Shared native rules can grant commands outside the Role policy.
-    unattended: false,
     asking_mode: Some("read-only"),
     secret_env_vars: SHARED_LOGIN_REMOVE_ENV,
     account_reader: None,

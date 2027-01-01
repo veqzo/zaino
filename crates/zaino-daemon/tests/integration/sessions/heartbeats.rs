@@ -22,6 +22,12 @@ async fn usage_fixture(
 ) -> anyhow::Result<(watch::Sender<i64>, SessionTestHarness, WsClient, Value)> {
     let tmp = usage::make_agy_usage_home()?;
     agy_test_login(tmp.path())?;
+    let config = tmp.path().join("config/daemon.toml");
+    let source = std::fs::read_to_string(&config)?;
+    std::fs::write(
+        config,
+        source.replace("args = [", "args = ['--advertise-modes', "),
+    )?;
     if limited {
         let path = tmp.path().join("turn-error.json");
         std::fs::write(
@@ -167,7 +173,8 @@ async fn fixture(
 ) -> anyhow::Result<(watch::Sender<i64>, SessionTestHarness, WsClient, Value)> {
     let (clock, _) = watch::channel(START);
     let harness = server(TempDir::new()?, true, &clock).await?;
-    let (harness, ws, session) = create_fake(harness, scenario, Vec::new()).await?;
+    let (harness, ws, session) =
+        create_fake(harness, scenario, vec!["--advertise-modes".into()]).await?;
     Ok((clock, harness, ws, session["id"].clone()))
 }
 
@@ -225,7 +232,7 @@ async fn cli_creates_one_shot_over_authenticated_websocket() -> anyhow::Result<(
             "--at",
         ])
         .arg((START + 5).to_string())
-        .args(["--prompt", "from CLI"]);
+        .args(["--prompt", "from CLI", "--mode", "default"]);
     let result = tokio::time::timeout(WATCHDOG, command.output()).await??;
     anyhow::ensure!(
         result.status.success(),
@@ -234,6 +241,7 @@ async fn cli_creates_one_shot_over_authenticated_websocket() -> anyhow::Result<(
     );
     let created: Value = serde_json::from_slice(&result.stdout)?;
     assert_eq!(created["next_run"], START + 5);
+    assert_eq!(created["config"]["mode"], "default");
     clock.send(START + 5)?;
     wait_for_event(&mut ws, |e| e["event"]["text"] == "echo:from CLI").await?;
     h.handle.shutdown().await;
@@ -267,6 +275,7 @@ async fn cron_survives_downtime_without_catch_up_and_stops_at_cap() -> anyhow::R
     let id = create(&mut ws, &session, json!({"cron":"* * * * *"}), 2).await?;
     let file = h.tmp.path().join("data/heartbeats.json");
     assert!(file.is_file());
+    assert!(!std::fs::read_to_string(&file)?.contains("\"mode\""));
     assert!(!h.tmp.path().join(".zaino/heartbeats.json").exists());
     #[cfg(unix)]
     {
@@ -285,7 +294,7 @@ async fn cron_survives_downtime_without_catch_up_and_stops_at_cap() -> anyhow::R
     h.handle.shutdown().await;
     clock.send_replace(START + 301);
     let h = server(h.tmp, false, &clock).await?;
-    register_fake_harness(&h.handle, "echo", None, Vec::new());
+    register_fake_harness(&h.handle, "echo", None, vec!["--advertise-modes".into()]);
     let mut ws = h.connect().await?;
     initialize_v3(&mut ws, 1).await?;
     let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
@@ -310,6 +319,105 @@ async fn cron_survives_downtime_without_catch_up_and_stops_at_cap() -> anyhow::R
             .len(),
         2
     );
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+async fn trigger_mode(ws: &mut WsClient, session: &Value, mode: &str) -> anyhow::Result<Value> {
+    let item = rpc(ws, METHOD_HEARTBEAT_CREATE, json!({
+        "session_id": session, "prompt":"check CI", "trigger":{"at":START+1}, "max_runs":1, "mode":mode
+    })).await?;
+    assert_eq!(item["config"]["mode"], mode);
+    Ok(json!({"id":item["id"]}))
+}
+
+#[tokio::test]
+async fn trigger_mode_is_validated_and_must_be_offered() -> anyhow::Result<()> {
+    let (clock, h, mut ws, session) = fixture("model_mode").await?;
+    for mode in [" ", "bad\nmode", &"x".repeat(257)] {
+        let reply = send_rpc(&mut ws, 42, METHOD_HEARTBEAT_CREATE, Some(json!({
+            "session_id":session,"prompt":"check CI","trigger":{"at":START+1},"max_runs":1,"mode":mode
+        }))).await?;
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+    let id = trigger_mode(&mut ws, &session, "missing").await?;
+    clock.send(START + 1)?;
+    let history = completed_history(&mut ws, id).await?;
+    assert_eq!(history[0]["reason"], "mode_unavailable");
+    assert_eq!(history[0]["outcome"], "refused");
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn trigger_mode_restores_user_choice_after_restart_or_blocks_prompt() -> anyhow::Result<()> {
+    for scenario in ["model_mode", "echo"] {
+        let (clock, h, mut ws, session) = fixture("model_mode").await?;
+        rpc(
+            &mut ws,
+            METHOD_SESSION_SET_MODE,
+            json!({"session_id":session,"mode_id":"plan"}),
+        )
+        .await?;
+        trigger_mode(&mut ws, &session, "default").await?;
+        clock.send(START + 1)?;
+        wait_for_event(&mut ws, |e| {
+            e["event"]["text"] == "echo:check CI model=fast mode=default"
+        })
+        .await?;
+        wait_for_event(&mut ws, |e| e["event"]["state"] == "idle").await?;
+        h.handle.shutdown().await;
+        let h = server(h.tmp, false, &clock).await?;
+        register_fake_harness(&h.handle, scenario, None, Vec::new());
+        let mut ws = h.connect().await?;
+        initialize_v3(&mut ws, 1).await?;
+        let mut observer = h.connect().await?;
+        initialize_v3(&mut observer, 1).await?;
+        let reply = send_rpc(
+            &mut ws,
+            2,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id":session,"text":"manual"})),
+        )
+        .await?;
+        if scenario == "echo" {
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("mode")),
+                "{reply}"
+            );
+        } else {
+            assert!(reply["error"].is_null(), "{reply}");
+            wait_for_event(&mut observer, |e| {
+                e["event"]["text"] == "echo:manual model=fast mode=plan"
+            })
+            .await?;
+        }
+        h.handle.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_asking_mode_uses_user_choice_after_an_explicit_trigger() -> anyhow::Result<()> {
+    let (clock, h, mut ws, session) = fixture("model_mode").await?;
+    h.handle.register_test_harness(Arc::new(
+        FakeHarnessAdapter::new(env!("CARGO_BIN_EXE_fake-acp-agent")).without_asking_mode(),
+    ));
+    trigger_mode(&mut ws, &session, "plan").await?;
+    create(&mut ws, &session, json!({"at":START+2}), 1).await?;
+    clock.send(START + 1)?;
+    wait_for_event(&mut ws, |e| {
+        e["event"]["text"] == "echo:check CI model=fast mode=plan"
+    })
+    .await?;
+    wait_for_event(&mut ws, |e| e["event"]["state"] == "idle").await?;
+    clock.send(START + 2)?;
+    wait_for_event(&mut ws, |e| {
+        e["event"]["text"] == "echo:check CI model=fast mode=default"
+    })
+    .await?;
     h.handle.shutdown().await;
     Ok(())
 }
@@ -507,14 +615,15 @@ async fn wrong_mode_refuses_prompt_or_cancels_active_turn() -> anyhow::Result<()
         let id = create(&mut ws, &session, json!({"at":START+1}), 1).await?;
         clock.send(START + 1)?;
         wait_for_event(&mut ws, |e| {
-            e["event"]["update"]["message"] == "Harness refused asking mode"
+            e["event"]["update"]["message"]
+                == "Harness did not offer, accept or keep the required mode"
         })
         .await?;
         if scenario == "leave_asking" {
             wait_for_event(&mut ws, |e| e["event"]["state"] == "idle").await?;
         }
         let history = completed_history(&mut ws, id).await?;
-        assert_eq!(history[0]["reason"], "asking_mode_unavailable");
+        assert_eq!(history[0]["reason"], "mode_unavailable");
         let replay = rpc(
             &mut ws,
             METHOD_SESSION_SUBSCRIBE,
@@ -536,6 +645,45 @@ async fn wrong_mode_refuses_prompt_or_cancels_active_turn() -> anyhow::Result<()
 
 #[cfg(unix)]
 mod pr_watch;
+
+#[tokio::test]
+async fn cancelled_and_failed_trigger_turns_restore_before_manual_prompt() -> anyhow::Result<()> {
+    for prompt in ["wait for child", "fail after child"] {
+        let (clock, h, mut ws, session) = fixture("orchestration").await?;
+        let mut observer = h.connect().await?;
+        initialize_v3(&mut observer, 1).await?;
+        rpc(&mut ws, METHOD_HEARTBEAT_CREATE, json!({
+            "session_id":session, "prompt":prompt, "trigger":{"at":START+1}, "mode":"plan","max_runs":1
+        })).await?;
+        clock.send(START + 1)?;
+        wait_for_event(&mut observer, |e| e["event"]["text"] == "holding open").await?;
+        let active = rpc(&mut ws, METHOD_SESSION_GET, json!({"session_id":session})).await?;
+        assert_eq!(active["session"]["mode"]["current_id"], "plan");
+        rpc(
+            &mut ws,
+            METHOD_SESSION_CANCEL,
+            json!({"session_id":session}),
+        )
+        .await?;
+        wait_for_event(&mut observer, |e| {
+            e["event"]["state"] == "idle" || e["event"]["state"] == "error"
+        })
+        .await?;
+        let manual = rpc(
+            &mut ws,
+            METHOD_SESSION_PROMPT,
+            json!({"session_id":session,"text":"manual"}),
+        )
+        .await?;
+        wait_for_event(&mut observer, |e| e["event"]["text"] == "echo:manual").await?;
+        assert_eq!(
+            manual["session"]["mode"]["current_id"], "default",
+            "{manual}"
+        );
+        h.handle.shutdown().await;
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn heartbeat_delete_cancels_owned_turn_not_user_turn() -> anyhow::Result<()> {

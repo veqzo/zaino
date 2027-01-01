@@ -234,7 +234,6 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     default_login_mode: crate::LoginMode::Shared,
     steering: false,
     // Saved approvals can answer ask rules without an ACP request.
-    unattended: false,
     asking_mode: None,
     secret_env_vars: &[],
     account_reader: None,

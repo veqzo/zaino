@@ -45,11 +45,17 @@ struct Cli {
     command: Command,
 }
 
+mod heartbeat;
 mod relay;
 use relay::RelayCommand;
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Manage Machine-local Session wake-ups on the running Daemon.
+    Heartbeat {
+        #[command(subcommand)]
+        command: heartbeat::HeartbeatCommand,
+    },
     Relay {
         #[command(subcommand)]
         command: RelayCommand,
@@ -224,6 +230,9 @@ pub enum DaemonError {
     /// Evaluating Effective config failed.
     #[error(transparent)]
     Status(#[from] StatusError),
+    /// Heartbeat request failed.
+    #[error("heartbeat failed: {0}")]
+    Heartbeat(anyhow::Error),
     /// The SSH Bridge failed.
     #[error("bridge failed: {0}")]
     Bridge(anyhow::Error),
@@ -314,6 +323,7 @@ where
             role,
             probe_project_mcp,
         } => run_status_command(&dir, harness.0, role.as_deref(), probe_project_mcp, out),
+        Command::Heartbeat { command } => command.run(out).map_err(DaemonError::Heartbeat),
         Command::Relay { command } => command.run(out, err),
         Command::Bridge => {
             let paths = DaemonPaths::resolve_from_env()?;

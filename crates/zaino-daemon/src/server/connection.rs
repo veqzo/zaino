@@ -535,7 +535,7 @@ impl Requests {
 /// Converts a size-checked protocol frame into a WebSocket text message.
 ///
 /// This is the only place in `zaino-daemon` that constructs [`Message::Text`].
-fn into_message(frame: Frame) -> Message {
+pub(crate) fn into_message(frame: Frame) -> Message {
     Message::Text(frame.into_string().into())
 }
 

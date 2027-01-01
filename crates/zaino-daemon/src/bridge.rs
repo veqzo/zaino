@@ -21,45 +21,21 @@ use zaino_protocol::{DaemonAuth, METHOD_INITIALIZE};
 const DEADLINE: Duration = Duration::from_secs(10);
 
 pub(crate) fn run(addr: SocketAddr, path: &Path) -> anyhow::Result<()> {
-    ensure!(addr.ip().is_loopback(), "Bridge requires loopback");
-    let mut file = std::fs::File::open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if file.metadata()?.permissions().mode() & 0o077 != 0 {
-            anyhow::bail!("insecure token permissions");
-        }
-    }
-    let mut token = String::new();
-    file.read_to_string(&mut token)?;
-    ensure!(!token.trim().is_empty(), "empty token");
+    let auth = local_auth(addr, path)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = runtime.block_on(relay(addr, DaemonAuth::new(token.trim())));
+    let result = runtime.block_on(relay(addr, auth));
     // A pending blocking stdin read cannot be cancelled when the Daemon exits.
     runtime.shutdown_background();
     result
 }
 
 async fn relay(addr: SocketAddr, auth: DaemonAuth) -> anyhow::Result<()> {
-    let mut request = format!("ws://{addr}").into_client_request()?;
-    let key = request
-        .headers()
-        .get(SEC_WEBSOCKET_KEY)
-        .context("missing WebSocket key")?;
-    let mut bearer =
-        http::HeaderValue::from_str(&format!("Bearer {}", auth.upgrade_token(key.as_bytes())))?;
-    bearer.set_sensitive(true);
-    request.headers_mut().insert(AUTHORIZATION, bearer);
+    let mut daemon = connect(addr, &auth).await?;
     let config = crate::server::ws_config();
     let pipes = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
     let mut client = WebSocketStream::from_raw_socket(pipes, Role::Server, Some(config)).await;
-    let (mut daemon, _) = timeout(
-        DEADLINE,
-        connect_async_with_config(request, Some(config), false),
-    )
-    .await??;
     let initialized = timeout(DEADLINE, async {
         let first = client.next().await.context("missing initialize")??;
         let rpc: serde_json::Value = serde_json::from_str(first.to_text()?)?;
@@ -95,4 +71,39 @@ async fn relay(addr: SocketAddr, auth: DaemonAuth) -> anyhow::Result<()> {
             }
         }
     }
+}
+
+pub(crate) fn local_auth(addr: SocketAddr, path: &Path) -> anyhow::Result<DaemonAuth> {
+    ensure!(addr.ip().is_loopback(), "Bridge requires loopback");
+    let mut file = std::fs::File::open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if file.metadata()?.permissions().mode() & 0o077 != 0 {
+            anyhow::bail!("insecure token permissions");
+        }
+    }
+    let mut token = String::new();
+    file.read_to_string(&mut token)?;
+    ensure!(!token.trim().is_empty(), "empty token");
+    Ok(DaemonAuth::new(token.trim()))
+}
+pub(crate) type Socket = WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+pub(crate) async fn connect(addr: SocketAddr, auth: &DaemonAuth) -> anyhow::Result<Socket> {
+    let mut request = format!("ws://{addr}").into_client_request()?;
+    let key = request
+        .headers()
+        .get(SEC_WEBSOCKET_KEY)
+        .context("missing WebSocket key")?;
+    let mut bearer =
+        http::HeaderValue::from_str(&format!("Bearer {}", auth.upgrade_token(key.as_bytes())))?;
+    bearer.set_sensitive(true);
+    request.headers_mut().insert(AUTHORIZATION, bearer);
+    let config = crate::server::ws_config();
+    let (daemon, _) = timeout(
+        DEADLINE,
+        connect_async_with_config(request, Some(config), false),
+    )
+    .await??;
+    Ok(daemon)
 }

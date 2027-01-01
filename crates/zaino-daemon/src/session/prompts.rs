@@ -29,6 +29,7 @@ pub(super) enum PromptSource {
         queued: Option<Arc<QueuedPrompt>>,
     },
     Parent,
+    Wake,
     /// Intentionally non-forwarding: limits how far untrusted child text travels
     /// up the session tree and prevents parent-child reply loops.
     Child {
@@ -41,14 +42,14 @@ impl PromptSource {
     fn prompt_id(&self) -> Option<&zaino_protocol::PromptId> {
         match self {
             Self::Client { prompt_id, .. } => prompt_id.as_ref(),
-            Self::Child { .. } | Self::Parent => None,
+            Self::Child { .. } | Self::Parent | Self::Wake => None,
         }
     }
 
     fn attachments(&self) -> &[PromptAttachment] {
         match self {
             Self::Client { attachments, .. } => attachments,
-            Self::Child { .. } | Self::Parent => &[],
+            Self::Child { .. } | Self::Parent | Self::Wake => &[],
         }
     }
 }
@@ -104,7 +105,7 @@ fn prompt_submitted_event(
                 prompt_id,
             }
         }
-        PromptSource::Parent => SessionEventKind::PromptSubmitted {
+        PromptSource::Parent | PromptSource::Wake => SessionEventKind::PromptSubmitted {
             text: text.to_owned(),
             prompt_id: None,
         },
@@ -386,6 +387,14 @@ impl SessionManager {
             },
         )
         .await
+    }
+
+    pub(crate) async fn wake(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: String,
+    ) -> Result<SessionDto, SessionError> {
+        self.submit(session_id, text, PromptSource::Wake).await
     }
 
     pub(crate) async fn agent_prompt(

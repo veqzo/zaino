@@ -6,6 +6,7 @@ mod display;
 #[cfg(unix)]
 mod github;
 mod guards;
+mod heartbeats;
 mod history;
 mod lineups;
 mod lists;
@@ -74,6 +75,7 @@ impl SessionTestHarness {
             None,
             None,
             Some((head_interval, folder_interval)),
+            None,
         )
         .await
     }
@@ -82,7 +84,7 @@ impl SessionTestHarness {
         let tmp = self.tmp;
         let head_intervals = self.head_intervals;
         self.handle.shutdown().await;
-        Self::start_with_options(tmp, false, None, None, None, head_intervals).await
+        Self::start_with_options(tmp, false, None, None, None, head_intervals, None).await
     }
 
     async fn start_in(tmp: TempDir, init: bool) -> anyhow::Result<Self> {
@@ -94,7 +96,7 @@ impl SessionTestHarness {
         init: bool,
         api: Option<SocketAddr>,
     ) -> anyhow::Result<Self> {
-        Self::start_with_options(tmp, init, api, None, None, None).await
+        Self::start_with_options(tmp, init, api, None, None, None, None).await
     }
 
     #[cfg(unix)]
@@ -105,7 +107,7 @@ impl SessionTestHarness {
         merge_ms: Option<u64>,
         timer_ms: Option<u64>,
     ) -> anyhow::Result<Self> {
-        Self::start_with_options(tmp, init, api, merge_ms, timer_ms, None).await
+        Self::start_with_options(tmp, init, api, merge_ms, timer_ms, None, None).await
     }
 
     async fn start_with_options(
@@ -115,6 +117,7 @@ impl SessionTestHarness {
         merge_ms: Option<u64>,
         timer_ms: Option<u64>,
         head_intervals: Option<(Duration, Duration)>,
+        clock: Option<tokio::sync::watch::Receiver<i64>>,
     ) -> anyhow::Result<Self> {
         let overrides = PathOverrides {
             home_dir: Some(tmp.path().to_path_buf()),
@@ -142,7 +145,9 @@ impl SessionTestHarness {
             env_role: None,
             shutdown: CancellationToken::new(),
         };
-        let handle = if let Some((head, folder)) = head_intervals {
+        let handle = if let Some(clock) = clock {
+            zaino_daemon::start_server_with_clock(serve_config, clock).await?
+        } else if let Some((head, folder)) = head_intervals {
             zaino_daemon::start_server_with_head_intervals(serve_config, head, folder).await?
         } else {
             zaino_daemon::start_server_for_github_test_with_timers(
@@ -1811,7 +1816,14 @@ async fn start_fake_with_args(
     scenario: &str,
     args: Vec<String>,
 ) -> anyhow::Result<(SessionTestHarness, WsClient, Value)> {
-    let harness = SessionTestHarness::start().await?;
+    create_fake(SessionTestHarness::start().await?, scenario, args).await
+}
+
+async fn create_fake(
+    harness: SessionTestHarness,
+    scenario: &str,
+    args: Vec<String>,
+) -> anyhow::Result<(SessionTestHarness, WsClient, Value)> {
     register_fake_harness(&harness.handle, scenario, None, args);
     let repo_dir = harness.tmp.path().join("repo");
     init_git_repo(&repo_dir)?;

@@ -396,6 +396,20 @@ and branch before restarting the Daemon. The retry mapping is in memory.
   within two minutes. Unattended requests fail immediately. The Daemon
   checks the shared Schedule cap after approval.
 
+Under [ADR 0011](docs/adr/0011-unattended-runs-use-a-trigger-mode.md), every
+Harness accepts unattended turns. Only the Client, CLI and WebSocket API
+can select a trigger mode. Both MCP create tools reject a `mode` argument.
+The Daemon denies all ACP permission requests and MCP operations that need
+interactive approval. Native rules and hooks still apply.
+
+The run carries its trigger Session ID and mode through pending results.
+Only that Session uses the override, including when a result wakes it.
+Other Sessions use their Harness asking mode or, if absent, the user's
+mode. Before a switch the Daemon persists the user's mode in Session
+metadata. It checks the required mode before submission and cancels on
+a mode change. The next interactive prompt must restore the saved mode,
+even after a restart. Steer cannot inject user text into an unattended turn.
+
 After an MCP prompt finishes, the Daemon submits the child's text to the
 parent in an untrusted block with quoted content. Both the block and the
 snapshot result have a 64 KiB limit and mark truncation. Session metadata keeps the parent ID and pending turn

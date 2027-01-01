@@ -1,4 +1,5 @@
 use crate::session::Run;
+use crate::usage::{UsageEvent, UsageManager};
 use crate::{
     generate::atomic_write::write_bytes_atomic_nofollow,
     session::{SessionError, SessionManager},
@@ -51,6 +52,7 @@ impl Clock for tokio::sync::watch::Receiver<i64> {
 
 fn next_time(trigger: &TimeTrigger, now: i64) -> Result<Option<i64>, Error> {
     match trigger {
+        TimeTrigger::OnUsageLimitReset => Ok(None),
         TimeTrigger::At(at) => Ok((*at > now).then_some(*at)),
         TimeTrigger::Cron(pattern) => {
             let invalid =
@@ -72,6 +74,10 @@ fn next_time(trigger: &TimeTrigger, now: i64) -> Result<Option<i64>, Error> {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry {
+    #[serde(default)]
+    reset_target: Option<String>,
+    #[serde(default)]
+    paused_for: Option<String>,
     item: Heartbeat,
     history: Vec<HeartbeatRun>,
 }
@@ -83,7 +89,7 @@ impl Entry {
 
     fn advance(&mut self, now: i64) -> Result<(), Error> {
         self.item.next_run = next_time(&self.item.config.trigger, now)?;
-        if self.item.next_run.is_none() {
+        if self.item.next_run.is_none() && self.reset_target.is_none() {
             self.item
                 .pause_reason
                 .get_or_insert_with(|| "one-shot elapsed".into());
@@ -114,28 +120,48 @@ impl Entry {
             _ if item.runs >= item.config.max_runs => "run cap reached",
             _ => return,
         };
+        self.paused_for = None;
         item.pause_reason = Some(reason.into());
     }
 }
 
 type Reply = Result<Value, Error>;
 struct Request {
-    method: Method,
-    params: Option<Value>,
+    operation: Operation,
     reply: oneshot::Sender<Reply>,
+}
+enum Operation {
+    Create(HeartbeatCreate, Option<String>),
+    Request(Method, Option<Value>),
 }
 #[derive(Clone)]
 pub(super) struct Handle(mpsc::Sender<Request>);
 impl Handle {
     pub(super) async fn request(&self, method: Method, params: Option<Value>) -> Reply {
+        self.send(Operation::Request(method, params)).await
+    }
+
+    pub(super) async fn create(&self, sessions: &SessionManager, params: Option<Value>) -> Reply {
+        let config: HeartbeatCreate = super::handlers::parse_required_params(params)?;
+        let target = if matches!(config.trigger, TimeTrigger::OnUsageLimitReset) {
+            Some(
+                sessions
+                    .get(&config.session_id)
+                    .await
+                    .map_err(|_| Error::invalid_params("unknown Session"))?
+                    .harness,
+            )
+        } else {
+            None
+        };
+        self.send(Operation::Create(config, target)).await
+    }
+
+    async fn send(&self, operation: Operation) -> Reply {
         let unavailable = || Error::internal_error("Heartbeat engine unavailable");
         let (reply, rx) = oneshot::channel();
         self.0
-            .send(Request {
-                method,
-                params,
-                reply,
-            })
+            .send(Request { operation, reply })
             .await
             .map_err(|_| unavailable())?;
         rx.await.map_err(|_| unavailable())?
@@ -144,8 +170,116 @@ impl Handle {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Registry {
+    #[serde(default)]
+    exhausted: HashMap<String, Exhaustion>,
     last_id: u64,
     entries: Vec<Entry>,
+}
+
+const USAGE_PAUSE: &str = "Usage limit";
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+struct Exhaustion {
+    windows: HashMap<String, Option<u64>>,
+    anonymous: Option<u64>,
+}
+
+impl Exhaustion {
+    fn waiting(&self) -> bool {
+        !self.windows.is_empty() || self.anonymous.is_some()
+    }
+
+    fn observe(&mut self, windows: &[zaino_protocol::UsageWindowDto], now: u64) {
+        let mut available = !windows.is_empty();
+        for window in windows {
+            let reset = window.resets_at_epoch_seconds;
+            let Some(used) = window
+                .used_percent
+                .filter(|_| reset.is_none_or(|at| at > now))
+            else {
+                available = false;
+                continue;
+            };
+            if used >= 100.0 {
+                available = false;
+                self.windows.insert(window.id.clone(), reset);
+            } else if self
+                .windows
+                .get(&window.id)
+                .is_some_and(|at| at.is_none_or(|t| t <= now))
+            {
+                self.windows.remove(&window.id);
+            }
+        }
+        if available && self.anonymous.is_some_and(|at| at <= now) {
+            self.anonymous = None;
+        }
+    }
+}
+
+impl Registry {
+    fn observe(&mut self, event: UsageEvent, now: i64) -> bool {
+        match event {
+            UsageEvent::Limited {
+                harness,
+                window,
+                reset,
+                run,
+            } => {
+                let name = harness.as_str();
+                let state = self.exhausted.entry(name.into()).or_default();
+                if let Some(id) = window {
+                    state.windows.insert(id, reset);
+                } else {
+                    state.anonymous = Some(reset.unwrap_or_default());
+                }
+                if let Some(run) = run
+                    && let Some(entry) =
+                        self.entries.iter_mut().find(|e| e.item.id == run.heartbeat)
+                    && entry.active()
+                {
+                    entry.paused_for = Some(name.into());
+                    entry.item.pause_reason = Some(USAGE_PAUSE.into());
+                }
+                true
+            }
+            UsageEvent::Read(harness, windows) => {
+                let name = harness.as_str();
+                let mut state = self.exhausted.get(name).cloned().unwrap_or_default();
+                state.observe(&windows, now.max(0).unsigned_abs());
+                if state.waiting() {
+                    if self.exhausted.get(name) == Some(&state) {
+                        return false;
+                    }
+                    self.exhausted.insert(name.into(), state);
+                } else if self.exhausted.remove(name).is_some() {
+                    for entry in &mut self.entries {
+                        entry.reset(name, now);
+                    }
+                } else {
+                    return false;
+                }
+                true
+            }
+        }
+    }
+}
+
+impl Entry {
+    fn reset(&mut self, harness: &str, now: i64) {
+        if self.paused_for.as_deref() == Some(harness)
+            && self.item.pause_reason.as_deref() == Some(USAGE_PAUSE)
+        {
+            self.paused_for = None;
+            self.item.pause_reason = None;
+            if self.item.next_run.is_some_and(|at| at <= now) && self.advance(now).is_err() {
+                self.item.pause_reason = Some("invalid Heartbeat time".into());
+            }
+        }
+        if self.active() && self.reset_target.as_deref() == Some(harness) {
+            self.item.next_run = Some(now);
+        }
+    }
 }
 
 fn encode(value: impl Serialize) -> Reply {
@@ -153,7 +287,7 @@ fn encode(value: impl Serialize) -> Reply {
 }
 
 impl Registry {
-    fn create(&mut self, config: HeartbeatCreate, now: i64) -> Reply {
+    fn create(&mut self, config: HeartbeatCreate, reset_target: Option<String>, now: i64) -> Reply {
         if config.session_id.trim().is_empty()
             || config.prompt.trim().is_empty()
             || config.max_runs == 0
@@ -163,7 +297,7 @@ impl Registry {
             ));
         }
         let next_run = next_time(&config.trigger, now)?;
-        if next_run.is_none() {
+        if next_run.is_none() && reset_target.is_none() {
             return Err(Error::invalid_params("time must be in the future"));
         }
         self.last_id += 1;
@@ -176,6 +310,8 @@ impl Registry {
         };
         let result = encode(&item)?;
         self.entries.push(Entry {
+            reset_target,
+            paused_for: None,
             item,
             history: Vec::new(),
         });
@@ -186,9 +322,6 @@ impl Registry {
         if method == Method::HeartbeatList {
             super::handlers::reject_unexpected_params(params)?;
             return encode(self.entries.iter().map(|e| &e.item).collect::<Vec<_>>());
-        }
-        if method == Method::HeartbeatCreate {
-            return self.create(super::handlers::parse_required_params(params)?, now);
         }
         let HeartbeatId { id } = super::handlers::parse_required_params(params)?;
         let index = self
@@ -201,12 +334,16 @@ impl Registry {
             Method::HeartbeatHistory => return encode(&entry.history),
             Method::HeartbeatDelete => return encode(self.entries.remove(index).item),
             Method::HeartbeatPause => {
+                entry.paused_for = None;
                 entry.item.pause_reason = Some("manual".into());
             }
             Method::HeartbeatResume => {
-                if entry.item.runs >= entry.item.config.max_runs || entry.item.next_run.is_none() {
+                if entry.item.runs >= entry.item.config.max_runs
+                    || (entry.item.next_run.is_none() && entry.reset_target.is_none())
+                {
                     return Err(Error::invalid_params("Heartbeat exhausted"));
                 }
+                entry.paused_for = None;
                 entry.item.pause_reason = None;
                 if entry.item.next_run.is_some_and(|at| at <= now) {
                     entry.advance(now)?;
@@ -254,12 +391,14 @@ enum Event {
     Denied(Run, DenialReason),
     Delivered(Completion),
     Timer,
+    Usage(UsageEvent),
     Command(Request),
 }
 
 async fn next_event(
     shutdown: &CancellationToken,
     denials: &mut mpsc::UnboundedReceiver<(Run, DenialReason)>,
+    usage: &mut mpsc::UnboundedReceiver<UsageEvent>,
     tasks: &mut JoinSet<Delivery>,
     timer: impl Future<Output = ()>,
     rx: &mut mpsc::Receiver<Request>,
@@ -267,6 +406,7 @@ async fn next_event(
     tokio::select! {
         biased;
         () = shutdown.cancelled() => Event::Stop,
+        Some(event) = usage.recv() => Event::Usage(event),
         Some((run, reason)) = denials.recv() => Event::Denied(run, reason),
         Some(result) = tasks.join_next_with_id(), if !tasks.is_empty() => Event::Delivered(result),
         () = timer => Event::Timer,
@@ -278,19 +418,28 @@ struct Engine<C> {
     clock: C,
     path: PathBuf,
     registry: Registry,
+    usage: Option<Arc<UsageManager>>,
 }
 
 impl<C: Clock> Engine<C> {
-    async fn command(&mut self, method: Method, params: Option<Value>) -> Reply {
+    async fn command(&mut self, operation: Operation) -> Reply {
         let mut updated = self.registry.clone();
-        let reply = updated.apply(method, params, self.clock.now())?;
-        if !matches!(method, Method::HeartbeatHistory | Method::HeartbeatList) {
-            updated
-                .save(self.path.clone())
-                .await
-                .map_err(|_| Error::internal_error("cannot save Heartbeats"))?;
-            self.registry = updated;
-        }
+        let now = self.clock.now();
+        let reply = match operation {
+            Operation::Create(config, target) => updated.create(config, target, now)?,
+            Operation::Request(method, params) => {
+                let reply = updated.apply(method, params, now)?;
+                if matches!(method, Method::HeartbeatHistory | Method::HeartbeatList) {
+                    return Ok(reply);
+                }
+                reply
+            }
+        };
+        updated
+            .save(self.path.clone())
+            .await
+            .map_err(|_| Error::internal_error("cannot save Heartbeats"))?;
+        self.registry = updated;
         Ok(reply)
     }
 
@@ -404,10 +553,24 @@ impl<C: Clock> Engine<C> {
         Ok(())
     }
 
+    fn update_usage_demand(&self, demand: &mut Option<crate::usage::UsageDemand>) {
+        let waiting = self.registry.entries.iter().any(|entry| {
+            entry.paused_for.is_some() || (entry.active() && entry.reset_target.is_some())
+        });
+        if waiting != demand.is_some() {
+            *demand = self
+                .usage
+                .as_ref()
+                .filter(|_| waiting)
+                .map(|usage| usage.demand());
+        }
+    }
+
     async fn run<F: Future<Output = Delivery> + Send + 'static>(
         mut self,
         mut rx: mpsc::Receiver<Request>,
         mut denials: mpsc::UnboundedReceiver<(Run, DenialReason)>,
+        mut usage_events: mpsc::UnboundedReceiver<UsageEvent>,
         shutdown: CancellationToken,
         wake: impl Fn(HeartbeatCreate, Run) -> F,
     ) {
@@ -415,10 +578,12 @@ impl<C: Clock> Engine<C> {
         let mut running = HashMap::<tokio::task::Id, Run>::new();
         let mut dirty = false;
         let mut retry = None;
+        let mut demand = None;
         while !shutdown.is_cancelled() {
             if retry.is_none() {
                 retry = self.flush_results(&mut dirty).await;
             }
+            self.update_usage_demand(&mut demand);
             let next = self
                 .registry
                 .entries
@@ -442,6 +607,7 @@ impl<C: Clock> Engine<C> {
             let event = next_event(
                 &shutdown,
                 &mut denials,
+                &mut usage_events,
                 &mut tasks,
                 self.wait(retry, next.map(|(at, _)| at)),
                 &mut rx,
@@ -449,16 +615,29 @@ impl<C: Clock> Engine<C> {
             .await;
             match event {
                 Event::Stop => break,
+                Event::Usage(event) => dirty |= self.registry.observe(event, self.clock.now()),
                 Event::Denied(run, reason) => dirty |= self.record_denial(&run, reason),
                 Event::Delivered(result) => dirty |= self.complete(&mut running, result),
                 Event::Timer => retry = None,
                 Event::Command(request) => {
-                    let result = self.command(request.method, request.params).await;
+                    let result = self.command(request.operation).await;
                     drop(request.reply.send(result));
                 }
             }
         }
         tasks.shutdown().await;
+        self.persist_on_shutdown(usage_events, dirty).await;
+    }
+
+    async fn persist_on_shutdown(
+        &mut self,
+        mut events: mpsc::UnboundedReceiver<UsageEvent>,
+        mut dirty: bool,
+    ) {
+        events.close();
+        while let Ok(event) = events.try_recv() {
+            dirty |= self.registry.observe(event, self.clock.now());
+        }
         if dirty && let Err(error) = self.registry.save(self.path.clone()).await {
             tracing::error!(%error,"cannot persist Heartbeat results on shutdown");
         }
@@ -473,6 +652,7 @@ fn retry_after(error: &anyhow::Error) -> tokio::time::Instant {
 pub(super) async fn start(
     clock: impl Clock,
     path: PathBuf,
+    usage: Arc<UsageManager>,
     sessions: Arc<SessionManager>,
     shutdown: CancellationToken,
 ) -> anyhow::Result<(Handle, tokio::task::JoinHandle<()>)> {
@@ -489,7 +669,7 @@ pub(super) async fn start(
             entry.item.pause_reason = Some("run cap reached".into());
             changed = true;
         }
-        if !entry.active() {
+        if !entry.active() || entry.reset_target.is_some() {
             continue;
         }
         if entry.item.next_run.is_some_and(|at| at <= now)
@@ -510,15 +690,23 @@ pub(super) async fn start(
         sessions.denials.set(sender).is_ok(),
         "Heartbeat engine already started"
     );
+    let (tx, usage_events) = mpsc::unbounded_channel();
+    anyhow::ensure!(
+        usage.events.set(tx).is_ok(),
+        "Usage listener already started"
+    );
     let engine = Engine {
+        usage: Some(usage),
         clock,
         path,
         registry,
     };
     let (tx, rx) = mpsc::channel(32);
-    let task = tokio::spawn(engine.run(rx, denials, shutdown, move |config, run| {
-        deliver(sessions.clone(), config, run)
-    }));
+    let task = tokio::spawn(
+        engine.run(rx, denials, usage_events, shutdown, move |config, run| {
+            deliver(sessions.clone(), config, run)
+        }),
+    );
     Ok((Handle(tx), task))
 }
 
@@ -545,6 +733,7 @@ mod tests {
                             trigger,
                             max_runs: 3
                         },
+                        None,
                         0
                     )
                     .is_ok()
@@ -554,6 +743,7 @@ mod tests {
             clock,
             Engine {
                 clock: rx,
+                usage: None,
                 path,
                 registry,
             },
@@ -591,10 +781,16 @@ mod tests {
         let (sent, mut wakes) = mpsc::unbounded_channel();
         let shutdown = CancellationToken::new();
         clock.send(1)?;
-        let task = tokio::spawn(engine.run(rx, denials, shutdown.clone(), move |_, run| {
-            drop(sent.send(run));
-            async { (RunOutcome::Submitted, None) }
-        }));
+        let task = tokio::spawn(engine.run(
+            rx,
+            denials,
+            mpsc::unbounded_channel().1,
+            shutdown.clone(),
+            move |_, run| {
+                drop(sent.send(run));
+                async { (RunOutcome::Submitted, None) }
+            },
+        ));
         let list = timeout(
             Duration::from_secs(5),
             handle.request(Method::HeartbeatList, None),
@@ -626,16 +822,22 @@ mod tests {
         let (_deny, denials) = mpsc::unbounded_channel();
         let (sent, mut wakes) = mpsc::unbounded_channel();
         let shutdown = CancellationToken::new();
-        let task = tokio::spawn(engine.run(rx, denials, shutdown.clone(), move |_, run| {
-            let sent = sent.clone();
-            async move {
-                let (guard, dropped) = oneshot::channel::<()>();
-                drop(sent.send((run.heartbeat, dropped)));
-                std::future::pending::<()>().await;
-                drop(guard);
-                (RunOutcome::Submitted, None)
-            }
-        }));
+        let task = tokio::spawn(engine.run(
+            rx,
+            denials,
+            mpsc::unbounded_channel().1,
+            shutdown.clone(),
+            move |_, run| {
+                let sent = sent.clone();
+                async move {
+                    let (guard, dropped) = oneshot::channel::<()>();
+                    drop(sent.send((run.heartbeat, dropped)));
+                    std::future::pending::<()>().await;
+                    drop(guard);
+                    (RunOutcome::Submitted, None)
+                }
+            },
+        ));
         let limit = Duration::from_secs(5);
         clock.send(60)?;
         let Some((first, mut cancelled)) = timeout(limit, wakes.recv()).await? else {

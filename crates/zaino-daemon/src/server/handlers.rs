@@ -163,8 +163,8 @@ pub(crate) async fn dispatch_request(
         Method::LineupList => lineup::list(state, req.params).await,
         Method::LineupActivate => lineup::activate(state, req.params).await,
         Method::LineupUpdate => lineup::update(state, req.params).await,
-        Method::HeartbeatCreate
-        | Method::HeartbeatList
+        Method::HeartbeatCreate => state.heartbeats.create(&state.sessions, req.params).await,
+        Method::HeartbeatList
         | Method::HeartbeatPause
         | Method::HeartbeatResume
         | Method::HeartbeatDelete

@@ -4,6 +4,147 @@ use zaino_protocol::heartbeat::*;
 
 const START: i64 = 1_800_000_000;
 
+async fn usage_server(
+    tmp: TempDir,
+    init: bool,
+    clock: &watch::Sender<i64>,
+) -> anyhow::Result<(SessionTestHarness, WsClient)> {
+    let h = server(tmp, init, clock).await?;
+    h.handle
+        .register_test_harness(Arc::new(orchestration::ScriptedLead));
+    let mut ws = h.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    Ok((h, ws))
+}
+
+async fn usage_fixture(
+    limited: bool,
+) -> anyhow::Result<(watch::Sender<i64>, SessionTestHarness, WsClient, Value)> {
+    let tmp = usage::make_agy_usage_home()?;
+    agy_test_login(tmp.path())?;
+    if limited {
+        let path = tmp.path().join("turn-error.json");
+        std::fs::write(
+            &path,
+            json!({"code":429,"message":"Rate limit exceeded"}).to_string(),
+        )?;
+        let config = tmp.path().join("config/daemon.toml");
+        let text = std::fs::read_to_string(&config)?;
+        std::fs::write(
+            config,
+            text.replace(
+                "args = [",
+                &format!(
+                    "args = [\"--turn-error\", {}, ",
+                    toml::Value::String(path.to_string_lossy().into())
+                ),
+            ),
+        )?;
+    }
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    let (clock, _) = watch::channel(START);
+    let (h, mut ws) = usage_server(tmp, true, &clock).await?;
+    let added = rpc(&mut ws, METHOD_WORKSPACE_ADD, json!({"path":repo})).await?;
+    let created = rpc(
+        &mut ws,
+        METHOD_SESSION_CREATE,
+        json!({"workspace_id":added["workspace"]["id"],"harness":"agy"}),
+    )
+    .await?;
+    Ok((clock, h, ws, created["session"]["id"].clone()))
+}
+
+async fn reading(
+    h: &SessionTestHarness,
+    ws: &mut WsClient,
+    remaining: Option<f64>,
+    reset: i64,
+) -> anyhow::Result<()> {
+    let time = chrono::DateTime::from_timestamp(reset, 0)
+        .context("reset")?
+        .to_rfc3339();
+    let bucket = json!({"id":"pro","name":"Pro","window":"5h",
+        "remaining_fraction":remaining,"reset_time":time});
+    let groups = json!([{"name":"Models","buckets":[bucket]}]);
+    let data = json!({"status":"SUCCESS","command":{"name":"usage","data":{"groups":groups}}});
+    std::fs::write(h.tmp.path().join("agy-usage.json"), data.to_string())?;
+    rpc(ws, "usage.refresh", json!({"harness":"agy"})).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn usage_reset_survives_restart_and_ignores_unknown_and_expired_windows() -> anyhow::Result<()>
+{
+    let (clock, h, mut ws, session) = usage_fixture(false).await?;
+    let id = create(&mut ws, &session, json!("on_usage_limit_reset"), 3).await?;
+    let manual = create(&mut ws, &session, json!("on_usage_limit_reset"), 2).await?;
+    rpc(&mut ws, METHOD_HEARTBEAT_PAUSE, manual.clone()).await?;
+    reading(&h, &mut ws, Some(0.0), START + 60).await?;
+    reading(&h, &mut ws, Some(0.5), START + 120).await?;
+    assert_eq!(
+        rpc(&mut ws, METHOD_HEARTBEAT_HISTORY, id.clone()).await?,
+        json!([])
+    );
+    drop(ws);
+    h.handle.shutdown().await;
+    clock.send_replace(START + 61);
+    let (h, mut ws) = usage_server(h.tmp, false, &clock).await?;
+    std::fs::remove_file(h.tmp.path().join("agy-usage.json"))?;
+    let failed = send_rpc(&mut ws, 44, "usage.refresh", Some(json!({"harness":"agy"}))).await?;
+    assert!(failed["error"].is_object());
+    let usage = rpc(&mut ws, "usage.get", json!({})).await?;
+    assert_eq!(usage["harnesses"]["agy"]["stale"], true);
+    reading(&h, &mut ws, None, START + 120).await?;
+    reading(&h, &mut ws, Some(1.0), START + 60).await?;
+    assert_eq!(
+        rpc(&mut ws, METHOD_HEARTBEAT_HISTORY, id.clone()).await?,
+        json!([])
+    );
+    reading(&h, &mut ws, Some(1.0), START + 120).await?;
+    let history = completed_history(&mut ws, id.clone()).await?;
+    assert_eq!(
+        history,
+        json!([{"scheduled_at":START+61,"outcome":"submitted"}])
+    );
+    drop(ws);
+    h.handle.shutdown().await;
+    let (h, mut ws) = usage_server(h.tmp, false, &clock).await?;
+    reading(&h, &mut ws, Some(1.0), START + 120).await?;
+    assert_eq!(rpc(&mut ws, METHOD_HEARTBEAT_HISTORY, id).await?, history);
+    assert_eq!(
+        rpc(&mut ws, METHOD_HEARTBEAT_HISTORY, manual).await?,
+        json!([])
+    );
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn usage_limit_pauses_cron_and_notifies_until_reset_or_resume() -> anyhow::Result<()> {
+    let (clock, h, mut ws, session) = usage_fixture(true).await?;
+    let id = create(&mut ws, &session, json!({"cron":"* * * * *"}), 4).await?;
+    clock.send(START + 60)?;
+    assert_eq!(
+        collect_until_state(&mut ws, "error").await?,
+        [json!("error")]
+    );
+    let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
+    assert_eq!(list[0]["pause_reason"], "Usage limit");
+    clock.send(START + 125)?;
+    reading(&h, &mut ws, Some(1.0), START + 300).await?;
+    let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
+    assert!(list[0]["pause_reason"].is_null());
+    assert_eq!(list[0]["next_run"], START + 180);
+    assert_eq!(list[0]["runs"], 1);
+    clock.send(START + 180)?;
+    collect_until_state(&mut ws, "error").await?;
+    let resumed = rpc(&mut ws, METHOD_HEARTBEAT_RESUME, id).await?;
+    assert!(resumed["pause_reason"].is_null());
+    h.handle.shutdown().await;
+    Ok(())
+}
+
 async fn server(
     tmp: TempDir,
     init: bool,

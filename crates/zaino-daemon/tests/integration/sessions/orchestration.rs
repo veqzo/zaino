@@ -479,7 +479,7 @@ async fn child(
     .await
 }
 
-struct ScriptedLead;
+pub(super) struct ScriptedLead;
 impl zaino_daemon::SessionHarnessAdapter for ScriptedLead {
     fn check_login(&self, _: &DaemonPaths) -> anyhow::Result<()> {
         Ok(())

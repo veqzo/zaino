@@ -13,11 +13,14 @@ pub(super) enum HeartbeatCommand {
         #[arg(long)]
         prompt: Option<String>,
         /// Five fields in Daemon local time.
-        #[arg(long, required_unless_present = "at", conflicts_with = "at")]
+        #[arg(long, required_unless_present_any = ["at","on_usage_limit_reset"], conflicts_with = "at")]
         cron: Option<String>,
         /// One-shot Unix timestamp in seconds.
         #[arg(long)]
         at: Option<i64>,
+        /// Wake when the Session Harness recovers from a Usage limit.
+        #[arg(long, conflicts_with_all = ["at","cron"])]
+        on_usage_limit_reset: bool,
         #[arg(long, default_value_t = 10)]
         max_runs: u32,
     },
@@ -44,10 +47,12 @@ impl HeartbeatCommand {
                 prompt,
                 cron,
                 at,
+                on_usage_limit_reset,
                 max_runs,
             } => {
                 let trigger = match cron {
                     Some(pattern) => TimeTrigger::Cron(pattern),
+                    None if on_usage_limit_reset => TimeTrigger::OnUsageLimitReset,
                     None => TimeTrigger::At(at.context("missing --at")?),
                 };
                 let prompt = match prompt {

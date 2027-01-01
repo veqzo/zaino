@@ -14,7 +14,7 @@ pub const METHOD_HEARTBEAT_DELETE: &str = "heartbeat.delete";
 /// History operation for Heartbeats.
 pub const METHOD_HEARTBEAT_HISTORY: &str = "heartbeat.history";
 
-/// Time of a wake-up.
+/// Rule for a wake-up.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimeTrigger {
@@ -22,6 +22,8 @@ pub enum TimeTrigger {
     Cron(String),
     /// Absolute one-shot time.
     At(i64),
+    /// Wake when the Session Harness recovers from an exhausted Usage window.
+    OnUsageLimitReset,
 }
 
 /// Parameters for heartbeat.create.
@@ -52,7 +54,7 @@ pub struct Heartbeat {
     pub id: String,
     /// Saved configuration.
     pub config: HeartbeatCreate,
-    /// Next tick, absent for a spent one-shot.
+    /// Next tick, absent for a spent one-shot or while waiting for a reset.
     pub next_run: Option<i64>,
     /// Submitted prompts including unresolved attempts after a crash.
     pub runs: u32,

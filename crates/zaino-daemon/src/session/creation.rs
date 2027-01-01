@@ -195,7 +195,7 @@ impl SessionManager {
         let mut record = SessionRecord {
             harness,
             parent_id,
-            unattended: run.map(|run| super::Unattended { run, denied: false }),
+            unattended: run.map(super::Unattended::new),
             pending_results: std::collections::VecDeque::new(),
             login_mode: launch.login_mode,
             orchestration: launch.orchestration,

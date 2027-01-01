@@ -466,7 +466,7 @@ impl SessionManager {
         let attachment = entry.verify_attachment(source.attachments(), true).await?;
         let mut paths = Vec::new();
         let mut retried = false;
-        let (dto_snapshot, turn_id, acp, agent_session_id, restore_mode) = loop {
+        let (dto_snapshot, turn_id, acp, agent_session_id) = loop {
             let _lifecycle = entry.lifecycle.lock().await;
             let (acp, agent_session_id, mode) =
                 self.ensure_live_agent(session_id, &entry, run).await?;
@@ -501,6 +501,20 @@ impl SessionManager {
                 continue;
             }
 
+            if let Some(asking) = mode {
+                if guard
+                    .dto
+                    .mode
+                    .as_ref()
+                    .is_none_or(|m| m.current_id != asking)
+                {
+                    let reason = zaino_protocol::DenialReason::AskingModeUnavailable;
+                    self.deny(&mut guard, reason);
+                    return Err(SessionError::UnattendedRefused(reason));
+                }
+            } else {
+                guard.unattended = None;
+            }
             self.record_prompt(&mut guard, source, &text, &mut paths)?;
             let turn_id = self.next_turn_seq.fetch_add(1, Ordering::Relaxed);
             guard.active_turn = Some(ActiveTurn {
@@ -515,21 +529,7 @@ impl SessionManager {
                 Some("prompt_submitted".to_owned()),
                 None,
             );
-            let restore_mode = mode.and_then(|asking| {
-                guard
-                    .dto
-                    .mode
-                    .as_ref()
-                    .filter(|m| m.current_id != asking)
-                    .map(|m| m.current_id.clone())
-            });
-            break (
-                guard.dto.clone(),
-                turn_id,
-                acp,
-                agent_session_id,
-                restore_mode,
-            );
+            break (guard.dto.clone(), turn_id, acp, agent_session_id);
         };
 
         let notifications = self.notifications.clone();
@@ -541,14 +541,7 @@ impl SessionManager {
             let result = acp
                 .prompt(&agent_session_id, &text, &paths, attachment)
                 .await;
-            super::unattended::restore_mode(
-                &entry_bg,
-                &acp,
-                &agent_session_id,
-                restore_mode,
-                &notifications,
-            )
-            .await;
+
             PromptCompletion { turn_id, forward }
                 .publish(result, &entry_bg, &notifications, &usage, &result_ready)
                 .await;

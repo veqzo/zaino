@@ -1,3 +1,4 @@
+use super::acp::SelectionKind;
 use super::prompts::PromptSource;
 use super::{SessionError, SessionManager, SessionRecord, warn_session};
 use crate::notify::Notifier;
@@ -24,6 +25,8 @@ pub(crate) enum PendingResult {
 
 pub(super) struct Unattended {
     pub(super) run: Run,
+    pub(super) restore: Option<String>,
+    pub(super) asking: Option<&'static str>,
     pub(super) denied: bool,
     pub(super) limited: bool,
 }
@@ -32,6 +35,8 @@ impl Unattended {
     pub(super) fn new(run: Run) -> Self {
         Self {
             run,
+            restore: None,
+            asking: None,
             denied: false,
             limited: false,
         }
@@ -99,7 +104,23 @@ impl SessionManager {
         };
         // Keep the origin until the next admission. ACP can send a permission
         // request just after the prompt response, when active_turn is gone.
-        guard.unattended = run.cloned().map(Unattended::new);
+        if let Some(run) = run {
+            let mut context = Unattended::new(run.clone());
+            context.asking = mode;
+            context.restore = guard
+                .unattended
+                .as_ref()
+                .and_then(|c| c.restore.clone())
+                .or_else(|| {
+                    guard
+                        .dto
+                        .mode
+                        .as_ref()
+                        .filter(|m| Some(m.current_id.as_str()) != mode)
+                        .map(|m| m.current_id.clone())
+                });
+            guard.unattended = Some(context);
+        }
 
         Ok(mode)
     }
@@ -111,8 +132,33 @@ impl SessionManager {
         agent_session_id: &str,
         mode: Option<&str>,
     ) -> Result<(), SessionError> {
-        if let Some(mode) = mode
-            && acp.set_turn_mode(agent_session_id, mode).await.is_err()
+        let kind = SelectionKind::Mode;
+        let (target, reports, config) = {
+            let record = entry.record.lock().await;
+            let target = mode
+                .map(str::to_owned)
+                .or_else(|| record.unattended.as_ref()?.restore.clone());
+            (
+                target,
+                record.selection_reports.get(&kind).copied().unwrap_or(0),
+                record.config_options.get(&kind).cloned(),
+            )
+        };
+        let Some(target) = target else { return Ok(()) };
+        let selected = acp
+            .switch_selection(agent_session_id, kind, target.clone(), config, reports)
+            .await;
+        if mode.is_none() {
+            selected?;
+        } else if selected.is_err()
+            || entry
+                .record
+                .lock()
+                .await
+                .dto
+                .mode
+                .as_ref()
+                .is_none_or(|m| m.current_id != target)
         {
             let mut record = entry.record.lock().await;
             self.deny(
@@ -192,28 +238,6 @@ impl SessionManager {
                     "Unattended turn denied interactive permission"
                 }
             },
-        );
-    }
-}
-
-pub(super) async fn restore_mode(
-    entry: &super::SessionEntry,
-    acp: &super::AcpClient,
-    agent_session_id: &str,
-    restore_mode: Option<String>,
-    notifications: &Notifier,
-) {
-    if let Some(previous) = restore_mode
-        && acp
-            .set_turn_mode(agent_session_id, &previous)
-            .await
-            .is_err()
-    {
-        let mut record = entry.record.lock().await;
-        warn_session(
-            &mut record,
-            notifications,
-            "Could not restore the Session mode after unattended execution",
         );
     }
 }

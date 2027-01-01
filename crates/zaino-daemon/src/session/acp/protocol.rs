@@ -416,20 +416,6 @@ impl AcpClient {
         committed.await.map_err(|_| AcpError::Closed { method })
     }
 
-    pub(in crate::session) async fn set_turn_mode(
-        &self,
-        session: &str,
-        mode: &str,
-    ) -> Result<(), AcpError> {
-        self.request(
-            "session/set_mode",
-            json!({"sessionId":session,"modeId":mode}),
-            Some(ACP_HANDSHAKE_TIMEOUT),
-        )
-        .await?;
-        Ok(())
-    }
-
     /// Sends `session/prompt` and returns the ACP `stopReason`.
     pub(in crate::session) async fn prompt(
         &self,

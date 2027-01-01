@@ -43,6 +43,13 @@ const MAX_SETTLE: Duration = Duration::from_millis(500);
 #[cfg_attr(not(unix), expect(dead_code, reason = "links are Unix-only"))]
 const MAX_COPY_BYTES: u64 = 64 * 1024;
 
+/// Identity of a watched directory so replaced directories are re-watched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirectoryIdentity {
+    dev: u64,
+    ino: u64,
+}
+
 /// Identity of the shared login file, used as the compare-and-swap token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileIdentity {
@@ -218,7 +225,7 @@ mod imp {
 
     use zaino_harness::FilePermissions;
 
-    use super::{FileIdentity, MAX_COPY_BYTES, RelayedLink, Repair};
+    use super::{DirectoryIdentity, FileIdentity, MAX_COPY_BYTES, RelayedLink, Repair};
     use crate::generate::atomic_write::write_bytes_atomic_nofollow;
 
     /// Fails unless every directory between the Session root and the link's
@@ -382,11 +389,12 @@ mod imp {
         Ok(())
     }
 
-    pub(super) type DirectoryIdentity = (u64, u64);
-
     pub(super) fn directory_identity(path: &Path) -> Option<DirectoryIdentity> {
         let meta = std::fs::symlink_metadata(path).ok()?;
-        meta.is_dir().then_some((meta.dev(), meta.ino()))
+        meta.is_dir().then_some(DirectoryIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
     }
 
     /// Identity of the shared login, or `None` if it is missing or not a regular file.
@@ -410,13 +418,12 @@ mod imp {
 mod imp {
     use std::path::Path;
 
-    use super::{RelayedLink, Repair};
-
-    pub(super) type DirectoryIdentity = ();
+    use super::{DirectoryIdentity, RelayedLink, Repair};
 
     pub(super) fn directory_identity(path: &Path) -> Option<DirectoryIdentity> {
         let meta = std::fs::symlink_metadata(path).ok()?;
-        meta.is_dir().then_some(())
+        meta.is_dir()
+            .then_some(DirectoryIdentity { dev: 0, ino: 0 })
     }
 
     pub(super) fn ensure_real_dirs(_: &Path, _: &Path, _: bool) -> std::io::Result<()> {
@@ -520,7 +527,7 @@ async fn settle(changed: &mut mpsc::Receiver<()>) {
 struct Relayed {
     links: Vec<RelayedLink>,
     watch: Option<RecommendedWatcher>,
-    watched: HashMap<PathBuf, imp::DirectoryIdentity>,
+    watched: HashMap<PathBuf, DirectoryIdentity>,
     /// Whether every directory that can change what a pass does is watched.
     watching: bool,
 }
@@ -608,7 +615,7 @@ fn create_watch(links: &[RelayedLink], changed: mpsc::Sender<()>) -> Option<Reco
 
 fn ensure_watched(
     watch: &mut RecommendedWatcher,
-    watched: &mut HashMap<PathBuf, imp::DirectoryIdentity>,
+    watched: &mut HashMap<PathBuf, DirectoryIdentity>,
     directory: &Path,
 ) -> bool {
     let Some(identity) = imp::directory_identity(directory) else {
@@ -634,7 +641,7 @@ fn ensure_watched(
 /// sign-in: the Harness writes other files there, and each one wakes the Daemon.
 fn watch_and_repair(
     watch: &mut RecommendedWatcher,
-    watched: &mut HashMap<PathBuf, imp::DirectoryIdentity>,
+    watched: &mut HashMap<PathBuf, DirectoryIdentity>,
     links: &mut [RelayedLink],
 ) -> bool {
     let mut watching = true;

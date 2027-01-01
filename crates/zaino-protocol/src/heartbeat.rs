@@ -155,3 +155,37 @@ pub struct ScheduleResult {
     /// Archive result or reason the checkout remains.
     pub archive: String,
 }
+
+/// Create operation for PR Watches.
+pub const METHOD_PR_WATCH_CREATE: &str = "pr_watch.create";
+
+/// List operation for PR Watches.
+pub const METHOD_PR_WATCH_LIST: &str = "pr_watch.list";
+
+/// Pause operation for PR Watches.
+pub const METHOD_PR_WATCH_PAUSE: &str = "pr_watch.pause";
+
+/// Resume operation for PR Watches.
+pub const METHOD_PR_WATCH_RESUME: &str = "pr_watch.resume";
+
+/// Delete operation for PR Watches.
+pub const METHOD_PR_WATCH_DELETE: &str = "pr_watch.delete";
+
+/// History operation for PR Watches.
+pub const METHOD_PR_WATCH_HISTORY: &str = "pr_watch.history";
+
+/// Configuration for `pr_watch.create`.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrWatchCreate {
+    /// Existing Session to wake.
+    pub session_id: String,
+    /// GitHub owner/repository.
+    pub repo: String,
+    /// Pull request number.
+    pub number: u64,
+    /// Maximum number of wake-ups.
+    pub max_runs: u32,
+}
+/// Saved PR Watch and trigger state.
+pub type PrWatch = Heartbeat<PrWatchCreate>;

@@ -1,4 +1,7 @@
+use super::{Entry, MAX_SCHEDULES, Method, Reply, Value, pr_watch};
 use super::{Error, Registry, Target, TimeTrigger, next_time};
+use serde::Serialize;
+use zaino_protocol::{Heartbeat, HeartbeatId};
 pub(super) async fn load_registry(path: &std::path::Path, now: i64) -> anyhow::Result<Registry> {
     let mut registry: Registry = match tokio::fs::symlink_metadata(path).await {
         Ok(meta) if meta.is_file() => serde_json::from_slice(&tokio::fs::read(path).await?)?,
@@ -25,9 +28,12 @@ pub(super) async fn load_registry(path: &std::path::Path, now: i64) -> anyhow::R
         anyhow::ensure!(
             ids.insert(entry.item.id.clone()) && entry.item.id.parse::<u64>()? <= registry.last_id
         );
-        if matches!(entry.item.config.trigger(), TimeTrigger::Cron(_)) {
-            next_time(entry.item.config.trigger(), now)
-                .map_err(|_| anyhow::anyhow!("invalid cron"))?;
+        anyhow::ensure!(matches!(entry.item.config, Target::Watch { .. }) == entry.watch.is_some());
+        if let Some(state) = &entry.watch {
+            anyhow::ensure!(state.pending.len() <= super::MAX_PROMPT);
+        }
+        if let Some(rule @ TimeTrigger::Cron(_)) = entry.item.config.trigger() {
+            next_time(rule, now).map_err(|_| anyhow::anyhow!("invalid cron"))?;
         }
         if entry.history.len() > 100 {
             entry.history.drain(..entry.history.len() - 100);
@@ -42,7 +48,10 @@ pub(super) async fn load_registry(path: &std::path::Path, now: i64) -> anyhow::R
         }
         if entry.item.next_run.is_some_and(|at| at <= now)
             || (entry.item.next_run.is_none()
-                && matches!(entry.item.config.trigger(), TimeTrigger::Cron(_)))
+                && matches!(
+                    entry.item.config.trigger(),
+                    Some(TimeTrigger::Cron(_)) | None
+                ))
         {
             entry
                 .advance(now)
@@ -98,6 +107,7 @@ impl Registry {
 impl Target {
     pub(super) fn validate(&self) -> Result<(), Error> {
         let prompt = match self {
+            Self::Watch { config, .. } => return super::pr_watch::validate(config),
             Self::Session(c) => {
                 if !(1..=1000).contains(&c.max_runs) || c.session_id.trim().is_empty() {
                     return Err(Error::invalid_params(
@@ -113,11 +123,154 @@ impl Target {
                 &c.prompt
             }
         };
-        if prompt.trim().is_empty() || prompt.len() > 32 * 1024 {
+        if prompt.trim().is_empty() || prompt.len() > super::MAX_PROMPT {
             return Err(Error::invalid_params(
                 "Expected a nonempty prompt of at most 32 KiB",
             ));
         }
         Ok(())
+    }
+}
+
+fn encode(value: impl Serialize) -> Reply {
+    serde_json::to_value(value).map_err(|_| Error::internal_error("cannot encode Heartbeat"))
+}
+
+impl Registry {
+    fn check_capacity(&self) -> Result<(), Error> {
+        if self
+            .entries
+            .iter()
+            .filter(|e| e.item.config.schedule() && (e.active() || e.paused_for.is_some()))
+            .count()
+            >= MAX_SCHEDULES
+        {
+            return Err(Error::invalid_params("active Schedule cap reached"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn create(
+        &mut self,
+        config: Target,
+        reset_target: Option<String>,
+        now: i64,
+    ) -> Reply {
+        config.validate()?;
+        if config.schedule() {
+            self.check_capacity()?;
+        } else if self
+            .entries
+            .iter()
+            .filter(|e| !e.item.config.schedule())
+            .count()
+            >= 50
+        {
+            return Err(Error::invalid_params("Heartbeat cap reached"));
+        }
+        let watch = matches!(config, Target::Watch { .. }).then(pr_watch::State::default);
+        let next_run = if watch.is_some() {
+            Some(now)
+        } else {
+            config.next(now)?
+        };
+        if next_run.is_none() && reset_target.is_none() {
+            return Err(Error::invalid_params("time must be in the future"));
+        }
+        self.last_id = self
+            .last_id
+            .checked_add(1)
+            .ok_or_else(|| Error::internal_error("trigger IDs exhausted"))?;
+        let item = Heartbeat {
+            id: self.last_id.to_string(),
+            config,
+            next_run,
+            runs: 0,
+            pause_reason: None,
+        };
+        let result = encode(&item)?;
+        self.entries.push(Entry {
+            watch,
+            reset_target,
+            paused_for: None,
+            item,
+            history: Vec::new(),
+        });
+        Ok(result)
+    }
+
+    pub(super) fn apply(&mut self, method: Method, params: Option<Value>, now: i64) -> Reply {
+        let watch = matches!(
+            method,
+            Method::PrWatchList
+                | Method::PrWatchHistory
+                | Method::PrWatchPause
+                | Method::PrWatchResume
+                | Method::PrWatchDelete
+        );
+        let schedule = matches!(
+            method,
+            Method::ScheduleList
+                | Method::ScheduleHistory
+                | Method::SchedulePause
+                | Method::ScheduleResume
+                | Method::ScheduleDelete
+        );
+        if matches!(
+            method,
+            Method::PrWatchList | Method::HeartbeatList | Method::ScheduleList
+        ) {
+            crate::server::handlers::reject_unexpected_params(params)?;
+            return encode(
+                self.entries
+                    .iter()
+                    .filter(|e| e.item.config.schedule() == schedule && e.watch.is_some() == watch)
+                    .map(|e| &e.item)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let HeartbeatId { id } = crate::server::handlers::parse_required_params(params)?;
+        let index = self
+            .entries
+            .iter()
+            .position(|e| {
+                e.item.id == id
+                    && e.item.config.schedule() == schedule
+                    && e.watch.is_some() == watch
+            })
+            .ok_or_else(|| Error::invalid_params("unknown trigger"))?;
+        if method == Method::ScheduleResume
+            && !self.entries[index].active()
+            && self.entries[index].paused_for.is_none()
+        {
+            self.check_capacity()?;
+        }
+        let entry = &mut self.entries[index];
+        match method {
+            Method::PrWatchHistory | Method::ScheduleHistory | Method::HeartbeatHistory => {
+                return encode(&entry.history);
+            }
+            Method::PrWatchDelete | Method::ScheduleDelete | Method::HeartbeatDelete => {
+                return encode(self.entries.remove(index).item);
+            }
+            Method::PrWatchPause | Method::SchedulePause | Method::HeartbeatPause => {
+                entry.paused_for = None;
+                entry.item.pause_reason = Some("manual".into());
+            }
+            Method::PrWatchResume | Method::ScheduleResume | Method::HeartbeatResume => {
+                if entry.item.runs >= entry.item.config.max_runs()
+                    || (entry.item.next_run.is_none() && entry.reset_target.is_none())
+                {
+                    return Err(Error::invalid_params("trigger exhausted"));
+                }
+                entry.paused_for = None;
+                entry.item.pause_reason = None;
+                if entry.item.next_run.is_some_and(|at| at <= now) {
+                    entry.advance(now)?;
+                }
+            }
+            _ => return Err(Error::invalid_params("unknown trigger operation")),
+        }
+        encode(&entry.item)
     }
 }

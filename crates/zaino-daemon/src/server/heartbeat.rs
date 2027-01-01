@@ -6,9 +6,11 @@ use crate::{
 };
 mod clock;
 mod handle;
+mod pr_watch;
 mod registry;
 use clock::next_time;
 pub(super) use clock::{Clock, SystemClock};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use registry::load_registry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,11 +20,12 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use zaino_protocol::{
-    DenialReason, Heartbeat, HeartbeatCreate, HeartbeatId, HeartbeatRun, JsonRpcError as Error,
-    Method, RunOutcome, ScheduleCreate, ScheduleResult, TimeTrigger,
+    DenialReason, Heartbeat, HeartbeatCreate, HeartbeatRun, JsonRpcError as Error, Method,
+    RunOutcome, ScheduleCreate, ScheduleResult, TimeTrigger,
 };
 
 const RETAINED_LIMIT: &str = "5 retained worktrees. Archive a worktree before resuming";
+const MAX_PROMPT: usize = 32 * 1024;
 const MAX_SCHEDULES: usize = 10;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -30,6 +33,12 @@ const MAX_SCHEDULES: usize = 10;
 enum Target {
     Session(HeartbeatCreate),
     Schedule(ScheduleCreate),
+    Watch {
+        #[serde(flatten)]
+        config: zaino_protocol::PrWatchCreate,
+        #[serde(skip)]
+        prompt: String,
+    },
 }
 impl Target {
     fn schedule(&self) -> bool {
@@ -38,19 +47,29 @@ impl Target {
     fn max_runs(&self) -> u32 {
         match self {
             Self::Session(c) => c.max_runs,
+            Self::Watch { config, .. } => config.max_runs,
             Self::Schedule(_) => u32::MAX,
         }
     }
-    fn trigger(&self) -> &TimeTrigger {
+    fn next(&self, now: i64) -> Result<Option<i64>, Error> {
+        match self.trigger() {
+            Some(rule) => next_time(rule, now),
+            None => Ok(Some(pr_watch::next_poll(now))),
+        }
+    }
+    fn trigger(&self) -> Option<&TimeTrigger> {
         match self {
-            Self::Session(c) => &c.trigger,
-            Self::Schedule(c) => &c.trigger,
+            Self::Session(c) => Some(&c.trigger),
+            Self::Schedule(c) => Some(&c.trigger),
+            Self::Watch { .. } => None,
         }
     }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    watch: Option<pr_watch::State>,
     #[serde(default)]
     reset_target: Option<String>,
     #[serde(default)]
@@ -65,7 +84,10 @@ impl Entry {
     }
 
     fn advance(&mut self, now: i64) -> Result<(), Error> {
-        self.item.next_run = next_time(self.item.config.trigger(), now)?;
+        if let Some(state) = &mut self.watch {
+            state.ready = false;
+        }
+        self.item.next_run = self.item.config.next(now)?;
         if self.item.next_run.is_none() && self.reset_target.is_none() {
             self.item
                 .pause_reason
@@ -83,6 +105,11 @@ impl Entry {
         else {
             return;
         };
+        if let Some(state) = &mut self.watch
+            && matches!(outcome, RunOutcome::Submitted | RunOutcome::Refused)
+        {
+            state.pending.clear();
+        }
         run.schedule = schedule;
         if run.reason.is_some() {
             run.outcome = RunOutcome::Refused;
@@ -241,120 +268,7 @@ impl Entry {
     }
 }
 
-fn encode(value: impl Serialize) -> Reply {
-    serde_json::to_value(value).map_err(|_| Error::internal_error("cannot encode Heartbeat"))
-}
-
 impl Registry {
-    fn check_capacity(&self) -> Result<(), Error> {
-        if self
-            .entries
-            .iter()
-            .filter(|e| e.item.config.schedule() && (e.active() || e.paused_for.is_some()))
-            .count()
-            >= MAX_SCHEDULES
-        {
-            return Err(Error::invalid_params("active Schedule cap reached"));
-        }
-        Ok(())
-    }
-
-    fn create(&mut self, config: Target, reset_target: Option<String>, now: i64) -> Reply {
-        config.validate()?;
-        if config.schedule() {
-            self.check_capacity()?;
-        } else if self
-            .entries
-            .iter()
-            .filter(|e| !e.item.config.schedule())
-            .count()
-            >= 50
-        {
-            return Err(Error::invalid_params("Heartbeat cap reached"));
-        }
-        let next_run = next_time(config.trigger(), now)?;
-        if next_run.is_none() && reset_target.is_none() {
-            return Err(Error::invalid_params("time must be in the future"));
-        }
-        self.last_id = self
-            .last_id
-            .checked_add(1)
-            .ok_or_else(|| Error::internal_error("trigger IDs exhausted"))?;
-        let item = Heartbeat {
-            id: self.last_id.to_string(),
-            config,
-            next_run,
-            runs: 0,
-            pause_reason: None,
-        };
-        let result = encode(&item)?;
-        self.entries.push(Entry {
-            reset_target,
-            paused_for: None,
-            item,
-            history: Vec::new(),
-        });
-        Ok(result)
-    }
-
-    fn apply(&mut self, method: Method, params: Option<Value>, now: i64) -> Reply {
-        let schedule = matches!(
-            method,
-            Method::ScheduleList
-                | Method::ScheduleHistory
-                | Method::SchedulePause
-                | Method::ScheduleResume
-                | Method::ScheduleDelete
-        );
-        if matches!(method, Method::HeartbeatList | Method::ScheduleList) {
-            super::handlers::reject_unexpected_params(params)?;
-            return encode(
-                self.entries
-                    .iter()
-                    .filter(|e| e.item.config.schedule() == schedule)
-                    .map(|e| &e.item)
-                    .collect::<Vec<_>>(),
-            );
-        }
-        let HeartbeatId { id } = super::handlers::parse_required_params(params)?;
-        let index = self
-            .entries
-            .iter()
-            .position(|e| e.item.id == id && e.item.config.schedule() == schedule)
-            .ok_or_else(|| Error::invalid_params("unknown trigger"))?;
-        if method == Method::ScheduleResume
-            && !self.entries[index].active()
-            && self.entries[index].paused_for.is_none()
-        {
-            self.check_capacity()?;
-        }
-        let entry = &mut self.entries[index];
-        match method {
-            Method::ScheduleHistory | Method::HeartbeatHistory => return encode(&entry.history),
-            Method::ScheduleDelete | Method::HeartbeatDelete => {
-                return encode(self.entries.remove(index).item);
-            }
-            Method::SchedulePause | Method::HeartbeatPause => {
-                entry.paused_for = None;
-                entry.item.pause_reason = Some("manual".into());
-            }
-            Method::ScheduleResume | Method::HeartbeatResume => {
-                if entry.item.runs >= entry.item.config.max_runs()
-                    || (entry.item.next_run.is_none() && entry.reset_target.is_none())
-                {
-                    return Err(Error::invalid_params("trigger exhausted"));
-                }
-                entry.paused_for = None;
-                entry.item.pause_reason = None;
-                if entry.item.next_run.is_some_and(|at| at <= now) {
-                    entry.advance(now)?;
-                }
-            }
-            _ => return Err(Error::invalid_params("unknown trigger operation")),
-        }
-        encode(&entry.item)
-    }
-
     async fn save(&self, path: PathBuf) -> anyhow::Result<()> {
         let snapshot = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -369,12 +283,13 @@ impl Registry {
 type Delivery = (RunOutcome, Option<DenialReason>, Option<ScheduleResult>);
 
 async fn deliver(sessions: Arc<SessionManager>, config: Target, run: Run) -> Delivery {
-    let config = match config {
-        Target::Session(config) => config,
+    let (session_id, prompt) = match config {
+        Target::Watch { config, prompt } => (config.session_id, prompt),
+        Target::Session(config) => (config.session_id, config.prompt),
         Target::Schedule(config) => return sessions.run_schedule(config, run).await,
     };
     let mut reason = None;
-    let outcome = match sessions.wake(&config.session_id, config.prompt, run).await {
+    let outcome = match sessions.wake(&session_id, prompt, run).await {
         Ok(_) => RunOutcome::Submitted,
         Err(SessionError::UnattendedRefused(denial)) => {
             reason = Some(denial);
@@ -396,6 +311,7 @@ enum Event {
     Denied(Run, DenialReason),
     Delivered(Completion),
     Timer,
+    Polled(pr_watch::Poll),
     Usage(UsageEvent),
     Command(Request),
 }
@@ -405,6 +321,7 @@ async fn next_event(
     denials: &mut mpsc::UnboundedReceiver<(Run, DenialReason)>,
     usage: &mut mpsc::UnboundedReceiver<UsageEvent>,
     tasks: &mut JoinSet<Delivery>,
+    polls: &mut FuturesUnordered<impl Future<Output = pr_watch::Poll>>,
     timer: impl Future<Output = ()>,
     rx: &mut mpsc::Receiver<Request>,
 ) -> Event {
@@ -414,6 +331,7 @@ async fn next_event(
         Some(event) = usage.recv() => Event::Usage(event),
         Some((run, reason)) = denials.recv() => Event::Denied(run, reason),
         Some(result) = tasks.join_next_with_id(), if !tasks.is_empty() => Event::Delivered(result),
+        Some(result) = polls.next(), if !polls.is_empty() => Event::Polled(result),
         () = timer => Event::Timer,
         request = rx.recv() => request.map_or(Event::Stop, Event::Command),
     }
@@ -462,6 +380,8 @@ impl<C: Clock> Engine<C> {
                         | Method::HeartbeatList
                         | Method::ScheduleHistory
                         | Method::ScheduleList
+                        | Method::PrWatchList
+                        | Method::PrWatchHistory
                 ) {
                     return Ok(reply);
                 }
@@ -617,7 +537,13 @@ impl<C: Clock> Engine<C> {
                 heartbeat: item.id.clone(),
                 scheduled_at: at,
             };
-            let task = tasks.spawn(wake(item.config.clone(), run.clone()));
+            let mut config = item.config.clone();
+            if let Target::Watch { prompt, .. } = &mut config
+                && let Some(state) = &self.registry.entries[index].watch
+            {
+                prompt.clone_from(&state.pending);
+            }
+            let task = tasks.spawn(wake(config, run.clone()));
             running.insert(task.id(), run);
         }
         Ok(())
@@ -645,6 +571,7 @@ impl<C: Clock> Engine<C> {
         wake: impl Fn(Target, Run) -> F,
     ) {
         let mut tasks = JoinSet::new();
+        let mut polls = FuturesUnordered::new();
         let mut running = HashMap::<tokio::task::Id, Run>::new();
         let mut dirty = false;
         let mut retry = None;
@@ -659,13 +586,31 @@ impl<C: Clock> Engine<C> {
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| e.active())
+                .filter(|(_, e)| {
+                    e.active()
+                        && e.watch.as_ref().is_none_or(|w| {
+                            !w.polling && !running.values().any(|r| r.heartbeat == e.item.id)
+                        })
+                })
                 .filter_map(|(i, e)| Some((e.item.next_run?, i)))
                 .min();
             if retry.is_none()
                 && let Some((at, index)) = next
                 && at <= self.clock.now()
             {
+                let entry = &mut self.registry.entries[index];
+                if let (Target::Watch { config, .. }, Some(state)) =
+                    (&entry.item.config, &mut entry.watch)
+                    && !state.ready
+                {
+                    state.polling = true;
+                    polls.push(pr_watch::poll(
+                        entry.item.id.clone(),
+                        config.clone(),
+                        shutdown.clone(),
+                    ));
+                    continue;
+                }
                 if let Err(error) = self
                     .dispatch(index, at, &mut running, &mut tasks, &wake)
                     .await
@@ -679,6 +624,7 @@ impl<C: Clock> Engine<C> {
                 &mut denials,
                 &mut usage_events,
                 &mut tasks,
+                &mut polls,
                 self.wait(retry, next.map(|(at, _)| at)),
                 &mut rx,
             )
@@ -688,6 +634,7 @@ impl<C: Clock> Engine<C> {
                 Event::Usage(event) => dirty |= self.registry.observe(event, self.clock.now()),
                 Event::Denied(run, reason) => dirty |= self.record_denial(&run, reason),
                 Event::Delivered(result) => dirty |= self.complete(&mut running, result),
+                Event::Polled(result) => dirty |= self.registry.polled(result, self.clock.now()),
                 Event::Timer => retry = None,
                 Event::Command(request) => {
                     let result = self.command(request.operation).await;
@@ -695,6 +642,7 @@ impl<C: Clock> Engine<C> {
                 }
             }
         }
+        while polls.next().await.is_some() {}
         tasks.shutdown().await;
         self.persist_on_shutdown(usage_events, dirty).await;
     }

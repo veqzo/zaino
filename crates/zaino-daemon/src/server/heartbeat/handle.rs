@@ -105,6 +105,27 @@ impl Handle {
             .await
     }
 
+    pub(in crate::server) async fn watch(
+        &self,
+        sessions: &SessionManager,
+        params: Option<Value>,
+    ) -> Reply {
+        self.available()?;
+        let config: zaino_protocol::PrWatchCreate = parse_required_params(params)?;
+        sessions
+            .get(&config.session_id)
+            .await
+            .map_err(|_| Error::invalid_params("unknown Session"))?;
+        self.send(Operation::Create(
+            Target::Watch {
+                config,
+                prompt: String::new(),
+            },
+            None,
+        ))
+        .await
+    }
+
     fn available(&self) -> Result<(), Error> {
         if self.0.is_closed() {
             return Err(Error::internal_error(

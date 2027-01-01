@@ -17,6 +17,7 @@ mod permissions;
 pub(crate) mod program;
 mod progress;
 mod prompts;
+mod schedule;
 mod selections;
 pub(crate) mod store;
 #[cfg(test)]

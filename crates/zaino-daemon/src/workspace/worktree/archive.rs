@@ -104,6 +104,64 @@ fn check_checkout(programs: &ProgramTable, repo: &IsolatedCheckout, force: bool)
 }
 
 impl WorkspaceManager {
+    pub(crate) fn check_scheduled(
+        &self,
+        programs: &ProgramTable,
+        source: &str,
+        id: &str,
+        branch: &str,
+        remove: bool,
+    ) -> Result<()> {
+        let target = self.scoped_workspace(programs, source, id)?;
+        let base = self.get(source)?;
+        let verify = |path: &Path, common: &Path| {
+            ensure!(
+                common_dir(programs, path)? == common
+                    && common_dir(programs, Path::new(&base.path))? == common,
+                "repository changed"
+            );
+            if remove {
+                with_isolated_checkout(programs, path, common, |repo| {
+                    check_checkout(programs, repo, false)
+                })?;
+            }
+            let head = git(programs, path, &["symbolic-ref", "HEAD"])?;
+            ensure!(
+                head.stdout_lossy().trim() == format!("refs/heads/{branch}"),
+                "branch changed"
+            );
+            let files = git(programs, path, &["ls-files", "--others", "-z"])?;
+            ensure!(
+                files.stdout.is_empty() && files.stderr.is_empty(),
+                "uncommitted files"
+            );
+            let commit = git(
+                programs,
+                Path::new(&base.path),
+                &["rev-parse", "--verify", "HEAD^{commit}"],
+            )?;
+            git(
+                programs,
+                path,
+                &[
+                    "merge-base",
+                    "--is-ancestor",
+                    "HEAD",
+                    commit.stdout_lossy().trim(),
+                ],
+            )
+            .context("unmerged commits")?;
+            Ok(())
+        };
+        if remove {
+            self.remove_checked(programs, id, false, verify)
+        } else {
+            self.check_archive(programs, id, false)?;
+            let (_, common) = self.managed_worktree(id)?;
+            verify(Path::new(&target.path), &common)
+        }
+    }
+
     pub(crate) fn check_child(
         &self,
         programs: &ProgramTable,

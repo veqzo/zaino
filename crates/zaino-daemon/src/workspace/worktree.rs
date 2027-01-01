@@ -309,6 +309,16 @@ impl WorkspaceManager {
         id: &str,
         force: bool,
     ) -> Result<()> {
+        self.remove_checked(programs, id, force, |_, _| Ok(()))
+    }
+
+    fn remove_checked(
+        &self,
+        programs: &ProgramTable,
+        id: &str,
+        force: bool,
+        verify: impl FnOnce(&Path, &Path) -> Result<()>,
+    ) -> Result<()> {
         self.check_archive(programs, id, force)?;
         let (path, common) = self.managed_worktree(id)?;
         let path_str = path.to_str().context("Workspace path is not UTF-8")?;
@@ -341,6 +351,15 @@ impl WorkspaceManager {
                     )
                 });
             }
+        }
+
+        // A writer could have changed the checkout before the rename.
+        if let Err(error) = verify(&staged, &common) {
+            if is_missing(&path) && !is_missing(&staged) {
+                rename_directory(&staged, &path)?;
+                self.record_removal(id, false)?;
+            }
+            return Err(error);
         }
 
         // check_archive just checked cleanliness unless the caller confirmed

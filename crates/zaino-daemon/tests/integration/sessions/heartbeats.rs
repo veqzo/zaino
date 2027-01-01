@@ -464,3 +464,5 @@ async fn paused_schedules_stay_unchanged_until_resume_skips_elapsed_ticks() -> a
     h.handle.shutdown().await;
     Ok(())
 }
+
+mod schedules;

@@ -200,6 +200,7 @@ async fn checks_encoded_line_before_sending() -> anyhow::Result<()> {
         &spec,
         Path::new("."),
         None,
+        None,
         zaino_harness::Harness::ALL
             .into_iter()
             .find(|h| h.acp_input_limit().is_some()),
@@ -226,7 +227,7 @@ async fn request_after_reader_end_returns_closed() -> anyhow::Result<()> {
         env: std::collections::BTreeMap::new(),
         remove_env: Vec::new(),
     };
-    let (client, mut incoming) = AcpClient::spawn(&spec, Path::new("."), None, None)?;
+    let (client, mut incoming) = AcpClient::spawn(&spec, Path::new("."), None, None, None)?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let msg = tokio::time::timeout_at(deadline, incoming.recv())
@@ -345,7 +346,7 @@ async fn cancellation_joins_an_existing_exit_wait() -> anyhow::Result<()> {
         env: std::collections::BTreeMap::new(),
         remove_env: Vec::new(),
     };
-    let (client, _incoming) = AcpClient::spawn(&spec, Path::new("."), None, None)?;
+    let (client, _incoming) = AcpClient::spawn(&spec, Path::new("."), None, None, None)?;
     let mut wait = Box::pin(client.wait_exit());
     assert!(futures_util::poll!(&mut wait).is_pending());
     drop(wait);
@@ -363,7 +364,7 @@ async fn cancellation_leaves_a_stalled_reaper_for_a_later_join() -> anyhow::Resu
         env: std::collections::BTreeMap::new(),
         remove_env: Vec::new(),
     };
-    let (client, _incoming) = AcpClient::spawn(&spec, Path::new("."), None, None)?;
+    let (client, _incoming) = AcpClient::spawn(&spec, Path::new("."), None, None, None)?;
     let mut wait = Box::pin(client.process.wait_leader());
     assert!(futures_util::poll!(&mut wait).is_pending());
     drop(wait);
@@ -392,7 +393,7 @@ async fn stdout_close_stops_live_process() -> anyhow::Result<()> {
         env: std::collections::BTreeMap::new(),
         remove_env: Vec::new(),
     };
-    let (client, mut incoming) = AcpClient::spawn(&spec, Path::new("."), None, None)?;
+    let (client, mut incoming) = AcpClient::spawn(&spec, Path::new("."), None, None, None)?;
     let exited = tokio::time::timeout(Duration::from_secs(5), incoming.recv())
         .await?
         .ok_or_else(|| anyhow::anyhow!("missing incoming message"))?;
@@ -416,7 +417,7 @@ async fn relay_token_absent_in_harness() -> anyhow::Result<()> {
         env: [("ZAINO_RELAY_TOKEN".into(), "synthetic".into())].into(),
         remove_env: Vec::new(),
     };
-    let (_client, mut incoming) = AcpClient::spawn(&spec, dir.path(), None, None)?;
+    let (_client, mut incoming) = AcpClient::spawn(&spec, dir.path(), None, None, None)?;
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(msg) = incoming.recv().await {
             if matches!(msg, AcpIncoming::Exited) {
@@ -427,5 +428,23 @@ async fn relay_token_absent_in_harness() -> anyhow::Result<()> {
     .await?;
     assert!(dir.path().join("ran").exists());
     assert!(!dir.path().join("leaked").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_mcp_token_is_redacted_from_stderr() -> anyhow::Result<()> {
+    let token = "syntheticvalue7f3a9c2e5b1d0a8f";
+    let spec = AcpLaunchSpec {
+        program: "sh".into(),
+        args: vec!["-c".into(), format!("printf '%s\\n' '{token}' >&2; exit 1")],
+        env: std::collections::BTreeMap::new(),
+        remove_env: Vec::new(),
+    };
+    let authorization = format!("Bearer {token}");
+    let (client, _incoming) =
+        AcpClient::spawn(&spec, Path::new("."), None, Some(&authorization), None)?;
+    let (status, tail) = client.wait_exit().await;
+    assert!(status.is_some_and(|status| !status.success()));
+    assert_eq!(tail, "\n[redacted]");
     Ok(())
 }

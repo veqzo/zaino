@@ -889,6 +889,12 @@ mod tests {
         let st = heartbeat_state(&paused, None, now, "UTC");
         assert_eq!(st.dot, TriggerDot::Warning);
         assert_eq!(st.text, "Usage limit");
+    }
+
+    #[test]
+    fn state_table_error_and_complete_rows_match_spec_18_4() {
+        let now = 1_800_000_000 - 360;
+        let hb = sample_hb(TimeTrigger::Cron("*/15 * * * *".into()), Some("UTC"));
 
         // Paused by PR Watch error
         let watch = PrWatch {

@@ -501,7 +501,9 @@ mod tests {
         drop(view);
         window
             .update(app, |shell, _, cx| {
-                shell.triggers.update(cx, |page, cx| page.submit_create(cx));
+                shell
+                    .triggers
+                    .update(cx, crate::ui::views::triggers::TriggersPage::submit_create);
             })
             .expect("create");
         wait_for(app, window, &rt, |m| !m.snapshot.heartbeats.is_empty());
@@ -645,7 +647,7 @@ mod tests {
                 });
             })
             .expect("guarded approve");
-        assert!(
+        assert_eq!(
             window
                 .update(app, |shell, _, cx| shell
                     .triggers
@@ -654,8 +656,8 @@ mod tests {
                     .snapshot
                     .schedule_requests
                     .len())
-                .expect("still waiting")
-                == 1
+                .expect("still waiting"),
+            1
         );
     }
 

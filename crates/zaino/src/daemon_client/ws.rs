@@ -900,6 +900,12 @@ impl DaemonClient for WsDaemonClient {
     ) -> ClientFuture<'_, zaino_protocol::Heartbeat> {
         self.call_heartbeat_create(p)
     }
+    fn heartbeat_update(
+        &self,
+        p: zaino_protocol::TriggerUpdate<zaino_protocol::HeartbeatCreate>,
+    ) -> ClientFuture<'_, zaino_protocol::Heartbeat> {
+        self.call_heartbeat_update(p)
+    }
     fn schedule_list(&self) -> ClientFuture<'_, Vec<zaino_protocol::Schedule>> {
         self.call_schedule_list()
     }
@@ -909,6 +915,24 @@ impl DaemonClient for WsDaemonClient {
     ) -> ClientFuture<'_, zaino_protocol::Schedule> {
         self.call_schedule_create(p)
     }
+    fn schedule_update(
+        &self,
+        p: zaino_protocol::TriggerUpdate<zaino_protocol::ScheduleCreate>,
+    ) -> ClientFuture<'_, zaino_protocol::Schedule> {
+        self.call_schedule_update(p)
+    }
+    fn schedule_request_list(&self) -> ClientFuture<'_, Vec<zaino_protocol::ScheduleRequest>> {
+        self.call_schedule_request_list()
+    }
+    fn schedule_request_approve(
+        &self,
+        p: zaino_protocol::ScheduleRequestApprove,
+    ) -> ClientFuture<'_, zaino_protocol::Schedule> {
+        self.call_schedule_request_approve(p)
+    }
+    fn schedule_request_deny(&self, id: String) -> ClientFuture<'_, ()> {
+        self.call_schedule_request_deny(id)
+    }
     fn pr_watch_list(&self) -> ClientFuture<'_, Vec<zaino_protocol::PrWatch>> {
         self.call_pr_watch_list()
     }
@@ -917,6 +941,12 @@ impl DaemonClient for WsDaemonClient {
         p: zaino_protocol::PrWatchCreate,
     ) -> ClientFuture<'_, zaino_protocol::PrWatch> {
         self.call_pr_watch_create(p)
+    }
+    fn pr_watch_update(
+        &self,
+        p: zaino_protocol::TriggerUpdate<zaino_protocol::PrWatchCreate>,
+    ) -> ClientFuture<'_, zaino_protocol::PrWatch> {
+        self.call_pr_watch_update(p)
     }
     fn trigger_action(
         &self,

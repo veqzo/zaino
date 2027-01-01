@@ -518,6 +518,12 @@ pub trait DaemonClient: Send + Sync {
         params: zaino_protocol::HeartbeatCreate,
     ) -> ClientFuture<'_, zaino_protocol::Heartbeat>;
 
+    /// Replaces a Heartbeat configuration via `heartbeat.update`.
+    fn heartbeat_update(
+        &self,
+        params: zaino_protocol::TriggerUpdate<zaino_protocol::HeartbeatCreate>,
+    ) -> ClientFuture<'_, zaino_protocol::Heartbeat>;
+
     /// Lists Schedules via `schedule.list`.
     fn schedule_list(&self) -> ClientFuture<'_, Vec<zaino_protocol::Schedule>>;
 
@@ -527,6 +533,24 @@ pub trait DaemonClient: Send + Sync {
         params: zaino_protocol::ScheduleCreate,
     ) -> ClientFuture<'_, zaino_protocol::Schedule>;
 
+    /// Replaces a Schedule configuration via `schedule.update`.
+    fn schedule_update(
+        &self,
+        params: zaino_protocol::TriggerUpdate<zaino_protocol::ScheduleCreate>,
+    ) -> ClientFuture<'_, zaino_protocol::Schedule>;
+
+    /// Lists pending Schedule requests via `schedule.request.list`.
+    fn schedule_request_list(&self) -> ClientFuture<'_, Vec<zaino_protocol::ScheduleRequest>>;
+
+    /// Approves a pending Schedule request via `schedule.request.approve`.
+    fn schedule_request_approve(
+        &self,
+        params: zaino_protocol::ScheduleRequestApprove,
+    ) -> ClientFuture<'_, zaino_protocol::Schedule>;
+
+    /// Denies a pending Schedule request via `schedule.request.deny`.
+    fn schedule_request_deny(&self, id: String) -> ClientFuture<'_, ()>;
+
     /// Lists PR Watches via `pr_watch.list`.
     fn pr_watch_list(&self) -> ClientFuture<'_, Vec<zaino_protocol::PrWatch>>;
 
@@ -534,6 +558,12 @@ pub trait DaemonClient: Send + Sync {
     fn pr_watch_create(
         &self,
         params: zaino_protocol::PrWatchCreate,
+    ) -> ClientFuture<'_, zaino_protocol::PrWatch>;
+
+    /// Replaces a PR Watch configuration via `pr_watch.update`.
+    fn pr_watch_update(
+        &self,
+        params: zaino_protocol::TriggerUpdate<zaino_protocol::PrWatchCreate>,
     ) -> ClientFuture<'_, zaino_protocol::PrWatch>;
 
     /// Runs pause, resume, or delete on a trigger.

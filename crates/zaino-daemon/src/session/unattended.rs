@@ -127,6 +127,20 @@ impl SessionManager {
         Ok(())
     }
 
+    pub(crate) async fn deny_tool(&self, id: &str, run: &Run) {
+        if let Ok(entry) = self.lookup(id).await {
+            let mut record = entry.record.lock().await;
+            let reason = DenialReason::InteractivePermissionRequired;
+            if record.unattended.as_ref().is_some_and(|c| {
+                c.run.heartbeat == run.heartbeat && c.run.scheduled_at == run.scheduled_at
+            }) {
+                self.deny(&mut record, reason);
+            } else {
+                self.report_denial(&mut record, run, reason);
+            }
+        }
+    }
+
     pub(super) fn deny(&self, record: &mut SessionRecord, reason: DenialReason) {
         let Some(context) = &mut record.unattended else {
             return;

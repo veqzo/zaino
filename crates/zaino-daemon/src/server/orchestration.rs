@@ -349,6 +349,8 @@ async fn linked_cancellation_prevents_script_start_when_session_cancelled() {
     assert!(!dir.path().join("marker").exists());
 }
 
+const UNATTENDED_DENIAL: &str = "Unattended turn denied interactive permission";
+
 async fn execute(
     state: &ServerState,
     caller: &zaino_protocol::SessionDto,
@@ -369,6 +371,16 @@ async fn execute(
     };
     live().await?;
     let args = &params["arguments"];
+    if let Some(origin) = &run
+        && args["force"] == true
+        && matches!(
+            params["name"].as_str(),
+            Some("archive_workspace" | "archive_session")
+        )
+    {
+        state.sessions.deny_tool(&caller.id, origin).await;
+        return Err(UNATTENDED_DENIAL.into());
+    }
     if let Some(id) = args["session_id"].as_str()
         && !state.sessions.owns_child(&caller.id, id).await
     {
@@ -486,7 +498,7 @@ async fn execute(
                 .map_err(|_| "Cannot archive Session")
         }
         Some("create_workspace") => {
-            create_workspace(state, caller, args, auth, session_cancel).await
+            create_workspace(state, caller, args, auth, session_cancel, run.as_ref()).await
         }
         Some("run_check") => {
             let _guard = state.workspaces.lifecycle.read().await;
@@ -497,6 +509,7 @@ async fn execute(
                 workspace,
                 zaino_protocol::WorkspaceScript::Check,
                 session_cancel,
+                run.as_ref().map(|r| (caller.id.as_str(), r)),
             )
             .await
         }
@@ -510,6 +523,7 @@ async fn create_workspace(
     args: &Value,
     auth: &str,
     session_cancel: &tokio_util::sync::CancellationToken,
+    run: Option<&crate::session::Run>,
 ) -> Result<Value, &'static str> {
     use zaino_protocol::{
         JsonRpcNotification, NOTIFY_WORKSPACE_CHANGED, WorkspaceChangedNotification,
@@ -532,7 +546,11 @@ async fn create_workspace(
     let _guard = workspaces.lifecycle.clone().read_owned().await;
     let key = (caller.id.clone(), branch.clone());
     live().await?;
-    let retry = state.orchestration.pending.lock().await.remove(&key);
+    let retry = if run.is_none() {
+        state.orchestration.pending.lock().await.remove(&key)
+    } else {
+        None
+    };
     let workspace = if let Some(id) = retry {
         workspaces.get(&id).map_err(|_| "Unknown Workspace")?
     } else {
@@ -585,8 +603,12 @@ async fn create_workspace(
         workspace.clone(),
         zaino_protocol::WorkspaceScript::Setup,
         session_cancel,
+        run.map(|r| (caller.id.as_str(), r)),
     )
     .await;
+    if matches!(setup, Err(UNATTENDED_DENIAL)) {
+        return Err(UNATTENDED_DENIAL);
+    }
     if matches!(setup, Err(SETUP_APPROVAL)) {
         state
             .orchestration
@@ -605,6 +627,7 @@ async fn script(
     workspace: zaino_protocol::WorkspaceDto,
     kind: zaino_protocol::WorkspaceScript,
     session_cancel: &tokio_util::sync::CancellationToken,
+    origin: Option<(&str, &crate::session::Run)>,
 ) -> Result<Value, &'static str> {
     use zaino_protocol::{
         JsonRpcNotification, NOTIFY_SCRIPT_OUTPUT, ScriptOutputEvent, ScriptOutputNotification,
@@ -620,6 +643,7 @@ async fn script(
     let _registration = state
         .workspace_jobs
         .register_token(operation_id.clone(), cancel.clone());
+    let unattended = origin.is_some();
     let outcome = tokio::task::spawn_blocking(move || {
         let output = std::cell::RefCell::new(String::new());
         let send = |event| {
@@ -635,7 +659,7 @@ async fn script(
             )));
         };
         let result = crate::workspace::script::run_script(
-            Some(&paths),
+            Some((&paths, unattended)),
             std::path::Path::new(&workspace.path),
             kind,
             &cancel,
@@ -663,6 +687,9 @@ async fn script(
             .map(|code| json!({"exit_code":code,"output":output.into_inner()}))
             .map_err(|error| {
                 if error.is::<crate::workspace::script::ApprovalRequired>() {
+                    if unattended {
+                        return UNATTENDED_DENIAL;
+                    }
                     match kind {
                         zaino_protocol::WorkspaceScript::Setup => SETUP_APPROVAL,
                         zaino_protocol::WorkspaceScript::Check => {
@@ -675,5 +702,9 @@ async fn script(
             })
     })
     .await;
-    outcome.map_err(|_| "Script task failed")?
+    let result = outcome.map_err(|_| "Script task failed")?;
+    if let (Err(UNATTENDED_DENIAL), Some((id, run))) = (&result, origin) {
+        state.sessions.deny_tool(id, run).await;
+    }
+    result
 }

@@ -21,6 +21,8 @@ pub enum NavRoute {
     AgentConfig(AgentConfigMode),
     /// Skill packages page (`DESIGN.md` §15.2).
     SkillPackages,
+    /// Triggers page (`#519`: Heartbeats, Schedules, PR Watches).
+    Triggers,
     /// Settings page (`DESIGN.md` §15.4).
     Settings,
 }
@@ -44,6 +46,8 @@ pub enum SidebarItem {
     AgentConfig,
     /// Skill packages navigation row.
     SkillPackages,
+    /// Triggers navigation row.
+    Triggers,
     /// Sync status / trigger row above Settings.
     SyncRow,
     /// Settings row at the bottom of the sidebar.
@@ -52,12 +56,13 @@ pub enum SidebarItem {
 
 impl SidebarItem {
     /// Fixed keyboard navigation order from top to bottom.
-    pub const ORDER: [Self; 7] = [
+    pub const ORDER: [Self; 8] = [
         Self::NewSession,
         Self::Search,
         Self::AgentConfig,
         Self::SkillPackages,
         Self::Lineups,
+        Self::Triggers,
         Self::SyncRow,
         Self::Settings,
     ];
@@ -70,7 +75,8 @@ impl SidebarItem {
             Self::Search => Self::AgentConfig,
             Self::AgentConfig => Self::SkillPackages,
             Self::SkillPackages => Self::Lineups,
-            Self::Lineups => Self::SyncRow,
+            Self::Lineups => Self::Triggers,
+            Self::Triggers => Self::SyncRow,
             Self::SyncRow => Self::Settings,
             Self::Settings => Self::NewSession,
         }
@@ -84,8 +90,9 @@ impl SidebarItem {
             Self::Search => Self::NewSession,
             Self::AgentConfig => Self::Search,
             Self::SkillPackages => Self::AgentConfig,
-            Self::SyncRow => Self::Lineups,
             Self::Lineups => Self::SkillPackages,
+            Self::Triggers => Self::Lineups,
+            Self::SyncRow => Self::Triggers,
             Self::Settings => Self::SyncRow,
         }
     }
@@ -191,6 +198,7 @@ impl ShellState {
                 self.route = NavRoute::SkillPackages;
             }
             SidebarItem::Lineups => self.route = NavRoute::Lineups,
+            SidebarItem::Triggers => self.route = NavRoute::Triggers,
             SidebarItem::Settings => {
                 self.route = NavRoute::Settings;
             }
@@ -239,12 +247,14 @@ mod tests {
         assert_eq!(SidebarItem::Search.next(), SidebarItem::AgentConfig);
         assert_eq!(SidebarItem::AgentConfig.next(), SidebarItem::SkillPackages);
         assert_eq!(SidebarItem::SkillPackages.next(), SidebarItem::Lineups);
-        assert_eq!(SidebarItem::Lineups.next(), SidebarItem::SyncRow);
+        assert_eq!(SidebarItem::Lineups.next(), SidebarItem::Triggers);
+        assert_eq!(SidebarItem::Triggers.next(), SidebarItem::SyncRow);
         assert_eq!(SidebarItem::SyncRow.next(), SidebarItem::Settings);
         assert_eq!(SidebarItem::Settings.next(), SidebarItem::NewSession);
 
         assert_eq!(SidebarItem::NewSession.prev(), SidebarItem::Settings);
         assert_eq!(SidebarItem::AgentConfig.prev(), SidebarItem::Search);
+        assert_eq!(SidebarItem::Triggers.prev(), SidebarItem::Lineups);
         assert_eq!(SidebarItem::Settings.prev(), SidebarItem::SyncRow);
     }
 

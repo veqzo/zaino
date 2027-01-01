@@ -1059,9 +1059,10 @@ async fn palette_groups_show_needs_you_recent_and_actions_across_daemons(app: &m
         (9, "Effective config"),
         (10, "Skill packages"),
         (11, "Lineups"),
-        (12, "Settings"),
-        (13, "Toggle panel"),
-        (14, "Add Daemon"),
+        (12, "Triggers"),
+        (13, "Settings"),
+        (14, "Toggle panel"),
+        (15, "Add Daemon"),
     ] {
         let selector: &'static str = format!("palette-title-{index}-{title}").leak();
         wait_for(&runtime, &mut view, selector);
@@ -1079,7 +1080,7 @@ async fn palette_groups_show_needs_you_recent_and_actions_across_daemons(app: &m
         "palette-meta-5-5 min ago",
         "palette-meta-6-6 min ago",
         "palette-shortcut-7",
-        "palette-shortcut-13",
+        "palette-shortcut-14",
     ] {
         wait_for(&runtime, &mut view, selector);
     }
@@ -1090,8 +1091,8 @@ async fn palette_groups_show_needs_you_recent_and_actions_across_daemons(app: &m
         format!("palette-shortcut-label-{}", expected_shortcut("B")).leak();
     wait_for(&runtime, &mut view, shortcut_b);
     assert!(view.drawn_bounds("palette-shortcut-8").is_none());
-    assert!(view.drawn_bounds("palette-shortcut-12").is_none());
-    assert!(view.drawn_bounds("palette-item-15").is_none());
+    assert!(view.drawn_bounds("palette-shortcut-13").is_none());
+    assert!(view.drawn_bounds("palette-item-16").is_none());
 
     // Enter on the first row opens a Session from the other Daemon.
     view.simulate_keystrokes("enter");
@@ -1161,14 +1162,15 @@ async fn palette_needs_you_has_no_limit_and_hides_empty_recent_group(app: &mut T
         (8, "Effective config"),
         (9, "Skill packages"),
         (10, "Lineups"),
-        (11, "Settings"),
-        (12, "Toggle panel"),
-        (13, "Add Daemon"),
+        (11, "Triggers"),
+        (12, "Settings"),
+        (13, "Toggle panel"),
+        (14, "Add Daemon"),
     ] {
         let selector: &'static str = format!("palette-title-{index}-{title}").leak();
         wait_for(&runtime, &mut view, selector);
     }
-    assert!(view.drawn_bounds("palette-item-14").is_none());
+    assert!(view.drawn_bounds("palette-item-15").is_none());
 }
 
 #[gpui::test]
@@ -1201,9 +1203,9 @@ async fn palette_hides_needs_you_group_without_waiting_sessions(app: &mut TestAp
     wait_for(&runtime, &mut view, "palette-title-0-Only recent");
     wait_for(&runtime, &mut view, "palette-meta-0-just now");
     wait_for(&runtime, &mut view, "palette-title-1-New session");
-    wait_for(&runtime, &mut view, "palette-title-7-Toggle panel");
-    wait_for(&runtime, &mut view, "palette-title-8-Add Daemon");
-    assert!(view.drawn_bounds("palette-item-9").is_none());
+    wait_for(&runtime, &mut view, "palette-title-8-Toggle panel");
+    wait_for(&runtime, &mut view, "palette-title-9-Add Daemon");
+    assert!(view.drawn_bounds("palette-item-10").is_none());
 }
 
 #[gpui::test]
@@ -1291,9 +1293,9 @@ async fn palette_toggle_panel_action_has_its_name_and_shortcut(app: &mut TestApp
         .unwrap();
     open_palette(&runtime, &mut view);
 
-    wait_for(&runtime, &mut view, "palette-title-7-Toggle panel");
-    assert!(view.drawn_bounds("palette-title-7-Toggle drawer").is_none());
-    wait_for(&runtime, &mut view, "palette-shortcut-7");
+    wait_for(&runtime, &mut view, "palette-title-8-Toggle panel");
+    assert!(view.drawn_bounds("palette-title-8-Toggle drawer").is_none());
+    wait_for(&runtime, &mut view, "palette-shortcut-8");
     let shortcut_b: &'static str =
         format!("palette-shortcut-label-{}", expected_shortcut("B")).leak();
     wait_for(&runtime, &mut view, shortcut_b);
@@ -1337,7 +1339,7 @@ async fn palette_selection_stays_valid_when_sessions_are_removed(app: &mut TestA
             .await
             .unwrap();
     open_palette(&runtime, &mut view);
-    wait_for(&runtime, &mut view, "palette-title-10-Toggle panel");
+    wait_for(&runtime, &mut view, "palette-title-11-Toggle panel");
 
     // Select Toggle panel, then remove two Sessions so the list is shorter than
     // the remembered index.
@@ -1353,8 +1355,8 @@ async fn palette_selection_stays_valid_when_sessions_are_removed(app: &mut TestA
             .unwrap();
     }
     local.emit_notification(DaemonNotification::ListsChanged);
-    wait_for(&runtime, &mut view, "palette-title-8-Toggle panel");
-    assert!(view.drawn_bounds("palette-title-9-Toggle panel").is_none());
+    wait_for(&runtime, &mut view, "palette-title-9-Toggle panel");
+    assert!(view.drawn_bounds("palette-title-10-Toggle panel").is_none());
     view.simulate_keystrokes("enter");
     view.run_until_parked_with_frame();
     assert!(view.drawn_bounds("palette-overlay").is_none());
@@ -1519,12 +1521,12 @@ async fn palette_arrow_keys_scroll_the_selected_row_into_view(app: &mut TestAppC
     view.run_until_parked_with_frame();
     open_palette(&runtime, &mut view);
 
-    wait_for(&runtime, &mut view, "palette-title-11-Toggle panel");
-    for _ in 0..11 {
+    wait_for(&runtime, &mut view, "palette-title-12-Toggle panel");
+    for _ in 0..12 {
         view.simulate_keystrokes("down");
     }
     view.run_until_parked_with_frame();
-    let row = wait_for(&runtime, &mut view, "palette-item-11");
+    let row = wait_for(&runtime, &mut view, "palette-item-12");
     let viewport = view.update(|window, _| window.viewport_size());
     assert!(row.top() >= gpui::px(0.0), "{row:?}");
     assert!(

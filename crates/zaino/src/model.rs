@@ -11,6 +11,7 @@ pub(crate) mod progress;
 pub mod routing;
 pub(crate) mod settings;
 pub(crate) mod sync;
+pub(crate) mod triggers;
 
 pub use connection::{ConnectionState, ReconnectBackoff};
 pub(crate) use effective::RoleChoice;

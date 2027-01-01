@@ -1,0 +1,381 @@
+//! Shell integration and GPUI tests for the Triggers page (`#519`).
+
+pub(crate) use crate::ui::views::triggers::{TriggersEvent, TriggersPage};
+
+use super::ZainoShell;
+
+impl ZainoShell {
+    pub(super) fn reload_triggers(&mut self, cx: &mut gpui::Context<Self>) {
+        self.triggers.update(cx, TriggersPage::reload);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::FontFamilies;
+    use crate::daemon_client::{DaemonClient, MockDaemonClient, TriggerAction, TriggerKind};
+    use crate::model::triggers::{TriggerKey, TriggersViewModel};
+    use crate::model::{NavRoute, SidebarItem};
+    use crate::ui::shell::ZainoShell;
+    use gpui::{TestAppContext, VisualTestContext};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::runtime::Runtime;
+    use zaino_protocol::{
+        DenialReason, Heartbeat, HeartbeatCreate, HeartbeatRun, PrWatch, PrWatchCreate, RunOutcome,
+        Schedule, ScheduleCreate, TimeTrigger,
+    };
+
+    fn sample_triggers(mock: &MockDaemonClient) {
+        mock.set_heartbeats(vec![Heartbeat {
+            id: "1".into(),
+            config: HeartbeatCreate {
+                session_id: "sess-1".into(),
+                prompt: "Check CI".into(),
+                trigger: TimeTrigger::Cron("*/15 * * * *".into()),
+                max_runs: 10,
+            },
+            next_run: Some(1_800_000_000),
+            runs: 1,
+            pause_reason: None,
+        }]);
+        mock.set_schedules(vec![Schedule {
+            id: "2".into(),
+            config: ScheduleCreate {
+                workspace_id: "ws-1".into(),
+                role: "reviewer".into(),
+                prompt: "Nightly audit".into(),
+                trigger: TimeTrigger::OnUsageLimitReset,
+                auto_archive: true,
+            },
+            next_run: None,
+            runs: 0,
+            pause_reason: Some("manual".into()),
+        }]);
+        mock.set_pr_watches(vec![PrWatch {
+            id: "3".into(),
+            config: PrWatchCreate {
+                session_id: "sess-2".into(),
+                repo: "veqzo/zaino".into(),
+                number: 519,
+                max_runs: 10,
+            },
+            next_run: Some(1_800_000_060),
+            runs: 2,
+            pause_reason: None,
+        }]);
+        mock.set_trigger_history(
+            TriggerKind::Heartbeat,
+            "1",
+            vec![HeartbeatRun {
+                scheduled_at: 1_799_999_100,
+                outcome: RunOutcome::Refused,
+                schedule: None,
+                reason: Some(DenialReason::UnsafeHarness),
+            }],
+        );
+    }
+
+    async fn open_triggers_shell(
+        app: &mut TestAppContext,
+        mock: Arc<MockDaemonClient>,
+    ) -> (gpui::WindowHandle<ZainoShell>, Arc<Runtime>) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let init = mock.initialize().await.expect("init");
+        let shell_rt = rt.clone();
+        let window = app.add_window(|_, cx| {
+            let fonts = FontFamilies {
+                ui: ".SystemUIFont".into(),
+                mono: ".SystemUIFont".into(),
+            };
+            ZainoShell::new_with_client(shell_rt, fonts, mock, init, cx)
+        });
+        app.update(|cx| {
+            window.update(cx, |shell, window, cx| {
+                shell.activate_sidebar(SidebarItem::Triggers, window, cx);
+                assert_eq!(shell.state.route, NavRoute::Triggers);
+            })
+        })
+        .expect("open triggers");
+        (window, rt)
+    }
+
+    fn wait_for(
+        app: &mut TestAppContext,
+        window: gpui::WindowHandle<ZainoShell>,
+        rt: &Runtime,
+        mut pred: impl FnMut(&TriggersViewModel) -> bool,
+    ) {
+        let mut done = false;
+        for _ in 0..200 {
+            rt.block_on(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            });
+            app.run_until_parked_with_frame();
+            if window
+                .update(app, |shell, _, cx| pred(&shell.triggers.read(cx).model))
+                .expect("check triggers model")
+            {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "timed out waiting for trigger state");
+    }
+
+    #[gpui::test]
+    async fn lists_all_three_kinds_shows_history_and_refusal_notice(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let (window, rt) = open_triggers_shell(app, mock).await;
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.heartbeats.len() == 1
+                && m.snapshot.schedules.len() == 1
+                && m.snapshot.pr_watches.len() == 1
+        });
+
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        assert!(view.debug_bounds("triggers-unattended-notice").is_some());
+        assert!(view.debug_bounds("trigger-card-1").is_some());
+        assert!(view.debug_bounds("trigger-card-2").is_some());
+        assert!(view.debug_bounds("trigger-card-3").is_some());
+        drop(view);
+
+        app.update(|cx| {
+            window.update(cx, |shell, _, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.toggle_history(TriggerKind::Heartbeat, "1".into(), cx);
+                });
+            })
+        })
+        .expect("expand history");
+        wait_for(app, window, &rt, |m| {
+            m.histories
+                .get(&TriggerKey::new(TriggerKind::Heartbeat, "1"))
+                .is_some_and(|runs| {
+                    runs.len() == 1 && runs[0].reason == Some(DenialReason::UnsafeHarness)
+                })
+        });
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        assert!(view.debug_bounds("trigger-history-box-1").is_some());
+    }
+
+    #[gpui::test]
+    async fn delete_requires_confirmation_and_pause_resume_update_state(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let (window, rt) = open_triggers_shell(app, mock).await;
+        wait_for(app, window, &rt, |m| m.snapshot.heartbeats.len() == 1);
+
+        // Pause heartbeat #1
+        app.update(|cx| {
+            window.update(cx, |shell, _, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.run_action(TriggerKind::Heartbeat, "1".into(), TriggerAction::Pause, cx);
+                });
+            })
+        })
+        .expect("pause");
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.heartbeats[0].pause_reason.as_deref() == Some("manual")
+        });
+
+        // Resume heartbeat #1
+        app.update(|cx| {
+            window.update(cx, |shell, _, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.run_action(
+                        TriggerKind::Heartbeat,
+                        "1".into(),
+                        TriggerAction::Resume,
+                        cx,
+                    );
+                });
+            })
+        })
+        .expect("resume");
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.heartbeats[0].pause_reason.is_none()
+        });
+
+        // Request delete -> shows confirmation without deleting
+        app.update(|cx| {
+            window.update(cx, |shell, _, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.request_delete(
+                        TriggerKind::Heartbeat,
+                        "1".into(),
+                        "Session sess-1".into(),
+                        cx,
+                    );
+                });
+            })
+        })
+        .expect("request delete");
+        app.run_until_parked_with_frame();
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        assert!(view.debug_bounds("trigger-delete-confirm-1").is_some());
+        drop(view);
+        assert_eq!(
+            window
+                .update(app, |shell, _, cx| shell
+                    .triggers
+                    .read(cx)
+                    .model
+                    .snapshot
+                    .heartbeats
+                    .len())
+                .expect("still present"),
+            1
+        );
+
+        // Cancel keeps item
+        app.update(|cx| {
+            window.update(cx, |shell, _, cx| {
+                shell.triggers.update(cx, TriggersPage::cancel_delete);
+            })
+        })
+        .expect("cancel delete");
+        app.run_until_parked_with_frame();
+        assert_eq!(
+            window
+                .update(app, |shell, _, cx| shell
+                    .triggers
+                    .read(cx)
+                    .model
+                    .snapshot
+                    .heartbeats
+                    .len())
+                .expect("still present after cancel"),
+            1
+        );
+
+        // Confirm deletes item
+        app.update(|cx| {
+            window.update(cx, |shell, _, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.run_action(
+                        TriggerKind::Heartbeat,
+                        "1".into(),
+                        TriggerAction::Delete,
+                        cx,
+                    );
+                });
+            })
+        })
+        .expect("confirm delete");
+        wait_for(app, window, &rt, |m| m.snapshot.heartbeats.is_empty());
+    }
+
+    #[gpui::test]
+    async fn create_surfaces_daemon_refusal_error(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        mock.set_trigger_create_error(Some("Harness cannot guarantee unattended approvals".into()));
+        let (window, rt) = open_triggers_shell(app, mock).await;
+        app.update(|cx| {
+            window.update(cx, |shell, window, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.open_create(TriggerKind::Heartbeat, window, cx);
+                    if let Some(form) = &mut page.model.create_form {
+                        form.target_id = "sess-1".into();
+                        form.prompt = "Check CI".into();
+                    }
+                    page.submit_create(cx);
+                });
+            })
+        })
+        .expect("submit create");
+        wait_for(app, window, &rt, |m| {
+            m.create_form.as_ref().is_some_and(|f| {
+                !f.submitting
+                    && f.error.as_deref().is_some_and(|e| {
+                        e.contains("Harness cannot guarantee unattended approvals")
+                    })
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "#519 requires a headless renderer"]
+    #[expect(clippy::disallowed_methods, reason = "Live screenshot capture timeout")]
+    fn capture_triggers_view() -> anyhow::Result<()> {
+        use crate::assets::{BundledFonts, ZainoAssets, register_bundled_fonts};
+        use crate::ui::title_bar::TitleBarOs;
+        use anyhow::Context as _;
+        use gpui::{AppContext as _, TestBackgroundExecutorExt as _, px, size};
+        use std::path::Path;
+
+        let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/screenshots");
+        std::fs::create_dir_all(&output)?;
+        let runtime = Arc::new(tokio::runtime::Runtime::new()?);
+        let client = Arc::new(MockDaemonClient::new());
+        sample_triggers(&client);
+        let mut init = runtime.block_on(client.initialize())?;
+        init.capabilities.usage = true;
+        init.capabilities.supported_harnesses = zaino_protocol::HarnessKind::ALL.into();
+        init.machine = Some("local".into());
+        let mut app = TestAppContext::builder()
+            .with_text_system(Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new(
+                "Figtree",
+            )))
+            .with_assets(Arc::new(ZainoAssets))
+            .with_renderer_factory(|| {
+                gpui_platform::current_headless_renderer()
+                    .context("Headless capture requires a Vulkan driver or Metal")
+            })
+            .build();
+        app.background_executor().allow_parking();
+        app.update(|cx| cx.set_global(TitleBarOs::Windows));
+        let fonts = register_bundled_fonts(app.text_system(), BundledFonts::embedded())?;
+        let window = app.open_headless_window(size(px(1280.), px(800.)), |_, cx| {
+            cx.new(|cx| ZainoShell::new_with_client(runtime.clone(), fonts, client, init, cx))
+        })?;
+        app.platform()
+            .window(window.into())
+            .context("the screenshot window is closed")?
+            .simulate_scale_factor_change(1.);
+        window.update(&mut app, |shell, window, cx| {
+            shell.activate_sidebar(SidebarItem::Triggers, window, cx);
+            shell.triggers.update(cx, |page, cx| {
+                page.toggle_history(TriggerKind::Heartbeat, "1".into(), cx);
+            });
+            cx.notify();
+        })?;
+        let until = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < until {
+            app.run_until_parked_with_frame();
+            runtime.block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
+        }
+        window.update(&mut app, |_, window, cx| {
+            crate::ui::full_redraw(window);
+            cx.notify();
+        })?;
+        app.run_until_parked_with_frame();
+        let image = app
+            .capture_screenshot(window.into())
+            .context("cannot render Triggers view")?;
+        let img_size = image.size();
+        let mut pixels = image.into_bytes();
+        pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|pixel| pixel.swap(0, 2));
+        let rgba = image::RgbaImage::from_raw(
+            img_size.width.0.try_into()?,
+            img_size.height.0.try_into()?,
+            pixels,
+        )
+        .context("screenshot buffer size mismatch")?;
+        rgba.save(output.join("519-triggers.png"))?;
+        Ok(())
+    }
+}

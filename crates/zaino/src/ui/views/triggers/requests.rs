@@ -128,13 +128,7 @@ fn render_request_card(
         req.config.timezone.as_deref(),
         &model.client_timezone,
     );
-    let (ws_name, _) = model.workspace_name(&req.config.workspace_id);
-    let archive_text = if req.config.auto_archive {
-        "archives when done"
-    } else {
-        "keeps the Workspace"
-    };
-    let meta = format!("{ws_name} · {} · {archive_text}", req.config.role);
+    let meta = model.request_summary(req);
     let (asker_name, asker_exists) = model.session_title(&req.requested_by);
     let prompt_safe = visible_prompt(&req.config.prompt);
     let busy = model.busy_request.as_deref() == Some(req.id.as_str());

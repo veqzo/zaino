@@ -184,11 +184,15 @@ pub(crate) fn usage_wait_harness_name(wait: Option<&UsageWait>) -> Option<String
     if trimmed.is_empty() {
         return None;
     }
-    let display = zaino_protocol::HarnessKind::ALL
+    Some(harness_display_name(trimmed).to_owned())
+}
+
+/// The product name of a Harness ID, or the ID for one this Client does not know.
+pub(crate) fn harness_display_name(id: &str) -> &str {
+    zaino_protocol::HarnessKind::ALL
         .iter()
-        .find(|kind| kind.as_str() == trimmed)
-        .map_or(trimmed, |kind| kind.display_name());
-    Some(display.to_owned())
+        .find(|kind| kind.as_str() == id)
+        .map_or(id, |kind| kind.display_name())
 }
 
 /// Formats a Schedule request header time with the zone it is shown in (§18.5).

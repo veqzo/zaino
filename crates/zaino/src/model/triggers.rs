@@ -5,8 +5,8 @@ pub(crate) mod format;
 use std::collections::{BTreeMap, BTreeSet};
 
 use zaino_protocol::{
-    Heartbeat, HeartbeatCreate, HeartbeatRun, PrWatch, PrWatchCreate, Schedule, ScheduleCreate,
-    ScheduleRequest, TimeTrigger,
+    Heartbeat, HeartbeatCreate, HeartbeatRun, LineupAssignmentDto, PrWatch, PrWatchCreate,
+    Schedule, ScheduleCreate, ScheduleRequest, TimeTrigger,
 };
 
 use crate::daemon_client::{DaemonClient, DaemonClientError, TriggerKind};
@@ -24,6 +24,8 @@ pub(crate) struct TriggersSnapshot {
     pub(crate) schedules: Vec<Schedule>,
     pub(crate) pr_watches: Vec<PrWatch>,
     pub(crate) schedule_requests: Vec<ScheduleRequest>,
+    /// Role assignments of the active Lineup.
+    pub(crate) assignments: BTreeMap<String, LineupAssignmentDto>,
 }
 
 /// Identifies one trigger across all three kinds.
@@ -522,6 +524,39 @@ impl TriggersViewModel {
         }
     }
 
+    /// Everything besides time and prompt that approving `request` covers (§18.5).
+    pub(crate) fn request_summary(&self, request: &ScheduleRequest) -> String {
+        let (workspace, _) = self.workspace_name(&request.config.workspace_id);
+        let assignment = self
+            .snapshot
+            .assignments
+            .get(&request.config.role)
+            .map_or_else(
+                || "no Lineup assignment".to_owned(),
+                |assignment| {
+                    let harness = format::harness_display_name(&assignment.harness);
+                    match &assignment.model {
+                        Some(model) => format!("{harness} {model}"),
+                        None => harness.to_owned(),
+                    }
+                },
+            );
+        let runs = match request.config.max_runs {
+            Some(1) => "1 run".to_owned(),
+            Some(max) => format!("up to {max} runs"),
+            None => "no run limit".to_owned(),
+        };
+        let archive = if request.config.auto_archive {
+            "archives when done"
+        } else {
+            "keeps the Workspace"
+        };
+        format!(
+            "{workspace} · {} · {assignment} · {runs} · {archive}",
+            request.config.role
+        )
+    }
+
     pub(crate) fn begin_load(&mut self) -> u64 {
         self.load_generation += 1;
         self.loading = true;
@@ -588,19 +623,40 @@ impl TriggersViewModel {
     pub(crate) async fn fetch_all(
         client: &dyn DaemonClient,
     ) -> Result<TriggersSnapshot, DaemonClientError> {
-        let (heartbeats, schedules, pr_watches, schedule_requests) = tokio::try_join!(
-            client.heartbeat_list(),
-            client.schedule_list(),
-            client.pr_watch_list(),
-            client.schedule_request_list(),
-        )?;
+        let (lists, assignments) = tokio::join!(
+            async {
+                tokio::try_join!(
+                    client.heartbeat_list(),
+                    client.schedule_list(),
+                    client.pr_watch_list(),
+                    client.schedule_request_list(),
+                )
+            },
+            active_assignments(client),
+        );
+        let (heartbeats, schedules, pr_watches, schedule_requests) = lists?;
         Ok(TriggersSnapshot {
             heartbeats,
             schedules,
             pr_watches,
             schedule_requests,
+            assignments,
         })
     }
+}
+
+/// A Daemon that cannot list Lineups still lists its triggers.
+async fn active_assignments(client: &dyn DaemonClient) -> BTreeMap<String, LineupAssignmentDto> {
+    let Ok(mut result) = client.lineup_list().await else {
+        return BTreeMap::new();
+    };
+    let active = result.active_id.take();
+    result
+        .lineups
+        .into_iter()
+        .find(|lineup| Some(&lineup.id) == active.as_ref())
+        .map(|lineup| lineup.roles)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

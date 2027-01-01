@@ -127,6 +127,7 @@ impl ZainoShell {
                 notification,
                 crate::daemon_client::DaemonNotification::TriggerCreated(_)
                     | crate::daemon_client::DaemonNotification::TriggerChanged(_)
+                    | crate::daemon_client::DaemonNotification::LineupChanged
             )
         {
             self.reload_triggers(cx);
@@ -1487,5 +1488,60 @@ mod tests {
         });
         let mut view = VisualTestContext::from_window(window.into(), app);
         assert!(view.debug_bounds("schedule-request-cap").is_some());
+    }
+
+    #[gpui::test]
+    async fn a_request_card_follows_the_active_lineup(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        mock.set_schedule_requests(vec![sample_request("req-1")]);
+        mock.set_lineups(lineup_with_reviewer("claude", "opus"), None);
+        let (window, rt) = open_triggers_shell(app, mock.clone()).await;
+        wait_for(app, window, &rt, |m| !m.snapshot.assignments.is_empty());
+        window
+            .update(app, |shell, _, cx| {
+                let model = &shell.triggers.read(cx).model;
+                assert_eq!(
+                    model.request_summary(&model.snapshot.schedule_requests[0]),
+                    "Workspace not found · reviewer · Claude Code opus · no run limit · archives when done"
+                );
+            })
+            .expect("read card summary");
+
+        mock.set_lineups(lineup_with_reviewer("codex", "gpt"), None);
+        window
+            .update(app, |shell, _, cx| {
+                shell.apply_daemon_notification(
+                    &crate::daemon_client::DaemonNotification::LineupChanged,
+                    cx,
+                );
+            })
+            .expect("announce Lineup change");
+        wait_for(app, window, &rt, |m| {
+            m.snapshot
+                .assignments
+                .get("reviewer")
+                .is_some_and(|a| a.harness == "codex")
+        });
+    }
+
+    fn lineup_with_reviewer(harness: &str, model: &str) -> zaino_protocol::LineupListResult {
+        zaino_protocol::LineupListResult {
+            machine: None,
+            active_id: Some("main".into()),
+            lineups: vec![zaino_protocol::LineupDto {
+                id: "main".into(),
+                name: "Main".into(),
+                description: String::new(),
+                fallback: None,
+                thresholds: std::collections::BTreeMap::new(),
+                roles: std::collections::BTreeMap::from([(
+                    "reviewer".to_owned(),
+                    zaino_protocol::LineupAssignmentDto {
+                        harness: harness.into(),
+                        model: Some(model.into()),
+                    },
+                )]),
+            }],
+        }
     }
 }

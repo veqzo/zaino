@@ -430,6 +430,14 @@ pub(crate) fn pr_watch_state(
     )
 }
 
+/// The Daemon pauses a trigger with one of these reasons when it finishes normally.
+pub(crate) fn is_completion_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "one-shot elapsed" | "run cap reached" | "PR merged" | "PR closed"
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Shared state classifier for all three trigger DTOs"
@@ -445,7 +453,7 @@ fn compute_state_view(
     now_secs: i64,
     tz: Tz,
 ) -> TriggerStateView {
-    if complete && pause_reason.is_none() {
+    if pause_reason.map_or(complete, is_completion_reason) {
         let text = match pr_state {
             Some(PrState::Merged) => "Merged",
             Some(PrState::Closed) => "Closed",
@@ -1083,5 +1091,36 @@ mod tests {
             Some(first.display_name())
         );
         assert_eq!(usage_wait_harness_name(None), None);
+    }
+
+    #[test]
+    fn a_trigger_the_daemon_finished_is_complete_and_not_failed() {
+        for (reason, pr_state, text) in [
+            ("one-shot elapsed", None, "Done"),
+            ("run cap reached", None, "Done"),
+            ("PR merged", Some(PrState::Merged), "Merged"),
+            ("PR closed", Some(PrState::Closed), "Closed"),
+        ] {
+            let mut item = sample_hb(TimeTrigger::At(1_800_000_000), None);
+            item.next_run = None;
+            item.pause_reason = Some(reason.into());
+            item.pr_state = pr_state;
+            let state = compute_state_view(
+                None,
+                item.pause_reason.as_deref(),
+                None,
+                item.pr_state,
+                None,
+                false,
+                None,
+                1_800_000_000,
+                Tz::UTC,
+            );
+            assert_eq!(
+                (state.text.as_str(), state.bucket, state.dot),
+                (text, TriggerSortBucket::Complete, TriggerDot::None),
+                "{reason}"
+            );
+        }
     }
 }

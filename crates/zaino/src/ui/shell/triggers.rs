@@ -1313,4 +1313,58 @@ mod tests {
         save_capture_png(&mut app, window, &output.join("529-triggers-empty.png"))?;
         Ok(())
     }
+
+    #[gpui::test]
+    async fn a_trigger_that_finishes_sends_no_stopped_notification(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let (window, rt) = open_triggers_shell(app, mock.clone()).await;
+        let received = capture_notices(app, window);
+        wait_for(app, window, &rt, |m| m.snapshot.pr_watches.len() == 1);
+
+        let mut watch = mock.pr_watch_list().await.expect("list").remove(0);
+        watch.next_run = None;
+        watch.pr_state = Some(zaino_protocol::PrState::Merged);
+        watch.pause_reason = Some("PR merged".into());
+        mock.set_pr_watches(vec![watch]);
+        announce_trigger_change(app, window);
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.pr_watches[0].pause_reason.is_some()
+        });
+
+        assert_eq!(*received.lock().expect("lock"), Vec::<TriggerNotice>::new());
+    }
+
+    fn capture_notices(
+        app: &mut TestAppContext,
+        window: gpui::WindowHandle<ZainoShell>,
+    ) -> Arc<std::sync::Mutex<Vec<TriggerNotice>>> {
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_buf = received.clone();
+        window
+            .update(app, |shell, _, _| {
+                shell.notices.trigger_sink = Box::new(move |notice| {
+                    sink_buf.lock().expect("lock").push(notice);
+                });
+            })
+            .expect("install notice sink");
+        received
+    }
+
+    fn announce_trigger_change(app: &mut TestAppContext, window: gpui::WindowHandle<ZainoShell>) {
+        window
+            .update(app, |shell, _, cx| {
+                shell.apply_daemon_notification(
+                    &crate::daemon_client::DaemonNotification::TriggerChanged(
+                        zaino_protocol::TriggerCreatedNotification {
+                            kind: "pr_watch".into(),
+                            id: "3".into(),
+                            created_by: None,
+                        },
+                    ),
+                    cx,
+                );
+            })
+            .expect("deliver trigger change");
+    }
 }

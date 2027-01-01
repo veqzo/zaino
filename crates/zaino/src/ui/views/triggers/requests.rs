@@ -48,6 +48,11 @@ impl TriggersPage {
 
 pub(super) const APPROVE_GUARD: Duration = Duration::from_millis(500);
 
+/// The user's own pause and a normal completion are not worth a notification.
+fn is_news(reason: &str) -> bool {
+    reason != "manual" && !crate::model::triggers::format::is_completion_reason(reason)
+}
+
 pub(super) fn notify_new_pauses(
     model: &crate::model::triggers::TriggersViewModel,
     prev: &crate::model::triggers::TriggersSnapshot,
@@ -62,7 +67,7 @@ pub(super) fn notify_new_pauses(
             .and_then(|p| p.pause_reason.as_deref());
         if hb.pause_reason.as_deref() != was_paused
             && let Some(reason) = &hb.pause_reason
-            && reason != "manual"
+            && is_news(reason)
         {
             let st =
                 crate::model::triggers::heartbeat_state(hb, None, now_secs, &model.client_timezone);
@@ -88,7 +93,7 @@ pub(super) fn notify_new_pauses(
             .and_then(|p| p.pause_reason.as_deref());
         if schedule.pause_reason.as_deref() != was_paused
             && let Some(reason) = &schedule.pause_reason
-            && reason != "manual"
+            && is_news(reason)
         {
             let st = crate::model::triggers::schedule_state(
                 schedule,
@@ -118,7 +123,7 @@ pub(super) fn notify_new_pauses(
             .and_then(|p| p.pause_reason.as_deref());
         if watch.pause_reason.as_deref() != was_paused
             && let Some(reason) = &watch.pause_reason
-            && reason != "manual"
+            && is_news(reason)
         {
             let st = crate::model::triggers::pr_watch_state(
                 watch,

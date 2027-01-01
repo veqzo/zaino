@@ -438,8 +438,10 @@ async fn cli_reports_protocol_version_mismatch() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let server = tokio::spawn(async move {
-        // Single-shot test server: accepts once, never loops.
-        #[allow(clippy::disallowed_methods)]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "single-shot test server accepts once, never loops"
+        )]
         let (stream, _) = listener.accept().await?;
         let mut ws = tokio_tungstenite::accept_async(stream).await?;
         if let Some(Ok(Message::Text(text))) = ws.next().await {

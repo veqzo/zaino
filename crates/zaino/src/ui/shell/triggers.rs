@@ -720,7 +720,7 @@ mod tests {
             runs: 0,
             pause_reason: Some("usage limit reached".into()),
             usage_wait: Some(zaino_protocol::UsageWait::Reset {
-                harness: "claude".into(),
+                harness: zaino_protocol::HarnessKind::ALL[0].as_str().into(),
                 resets_at_epoch_seconds: Some(1_800_023_400),
             }),
             created_by: None,

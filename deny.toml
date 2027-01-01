@@ -28,4 +28,6 @@ allow-git = [
 ignore = [
     # Issue #313: remove this when GPUI no longer uses ttf-parser.
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained and comes only through GPUI; check again at each GPUI update (issue #313)" },
+    # Issue #530: chrono is required by croner::Cron::find_next_occurrence.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and used for Schedule/Heartbeat cron evaluation via croner; revisit when croner supports a maintained replacement (issue #530)" },
 ]

@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use subtle::ConstantTimeEq as _;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use zaino_protocol::{SessionDto, SessionEventEnvelope, SessionEventKind, SessionStateKind};
 
 pub(super) const MAX_CHILDREN: usize = 4;
@@ -190,6 +191,28 @@ impl SessionManager {
     /// completion wakes this loop again. Never hold both Session locks.
     pub(crate) async fn forward_results(
         self: Arc<Self>,
+        shutdown: CancellationToken,
+        result_mode: impl AsyncFn(&super::Run, Weak<CancellationToken>) -> Option<String>,
+    ) {
+        let turns = TaskTracker::new();
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {}
+            () = self.deliver_results(&turns, result_mode) => {}
+        }
+        // Submitted results have a durable receipt and will not be sent again.
+        turns.close();
+        if tokio::time::timeout(super::turns::CANCEL_GRACE_TIME, turns.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("Child result turns did not finish before shutdown");
+        }
+    }
+
+    async fn deliver_results(
+        self: &Arc<Self>,
+        turns: &TaskTracker,
         result_mode: impl AsyncFn(&super::Run, Weak<CancellationToken>) -> Option<String>,
     ) {
         if self.wait_loaded().await.is_err() {
@@ -200,7 +223,7 @@ impl SessionManager {
             self.result_ready.notified().await;
             let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
             for entry in entries {
-                self.forward_next_result(&entry, &result_mode).await;
+                self.forward_next_result(&entry, turns, &result_mode).await;
             }
         }
     }
@@ -208,6 +231,7 @@ impl SessionManager {
     async fn forward_next_result(
         self: &Arc<Self>,
         entry: &super::SessionEntry,
+        turns: &TaskTracker,
         result_mode: &impl AsyncFn(&super::Run, Weak<CancellationToken>) -> Option<String>,
     ) {
         let (parent, session_id, turn, message, mut run) = {
@@ -283,14 +307,21 @@ impl SessionManager {
                 run,
             };
             match self.submit_wake(&parent, message, source, cancel).await {
+                Ok((_, Some(task))) => {
+                    turns.spawn(task);
+                }
                 // A terminal refusal retires the pending turn just like delivery.
-                Ok(_)
+                Ok((_, None))
                 | Err(
                     SessionError::Archived { .. }
                     | SessionError::ReadOnly { .. }
-                    | SessionError::StartCancelled
                     | SessionError::UnattendedRefused(_),
                 ) => {}
+                Err(SessionError::StartCancelled) => {
+                    // The trigger expired or was deleted before submission. Retry in the default mode.
+                    self.result_ready.notify_one();
+                    return;
+                }
                 Err(SessionError::Busy { .. }) => return,
                 Err(_) => {
                     tracing::warn!(%parent,"cannot deliver Session result");

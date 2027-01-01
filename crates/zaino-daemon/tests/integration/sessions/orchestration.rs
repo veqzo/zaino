@@ -599,6 +599,88 @@ async fn child_result_resumes_trigger_mode_after_restart() -> anyhow::Result<()>
     Ok(())
 }
 
+#[tokio::test]
+async fn cancelled_result_wake_start_retries_in_user_mode() -> anyhow::Result<()> {
+    let start = 1_800_000_001;
+    let (clock, rx) = tokio::sync::watch::channel(start - 1);
+    let (daemon, mut ws, parent, server) =
+        lead_with_clock(&["--echo-mode", "--hold-result-switch"], Some(rx)).await?;
+    let item = send_rpc(
+        &mut ws,
+        10,
+        "heartbeat.create",
+        Some(json!({
+            "session_id":parent["id"], "mode":"plan", "prompt":"wait for child",
+            "trigger":{"at":start}, "max_runs":1
+        })),
+    )
+    .await?;
+    assert!(item["error"].is_null(), "{item}");
+    clock.send(start)?;
+    wait_for_event(&mut ws, |e| e["event"]["text"] == "holding open").await?;
+    child(&daemon, &mut ws, &server).await?;
+    let mut observer = daemon.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let cancel_parent = send_rpc(
+        &mut ws,
+        11,
+        METHOD_SESSION_CANCEL,
+        Some(json!({"session_id":parent["id"]})),
+    )
+    .await?;
+    assert!(cancel_parent["error"].is_null(), "{cancel_parent}");
+    wait_for_event(&mut observer, |e| {
+        e["session_id"] == parent["id"] && e["event"]["mode"]["current_id"] == "plan"
+    })
+    .await?;
+    change_heartbeat(&mut ws, "heartbeat.delete", &item).await?;
+    tokio::time::timeout(
+        WATCHDOG,
+        wait_for_event(&mut observer, |e| {
+            e["session_id"] == parent["id"]
+                && e["event"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("echo:first mode=default"))
+        }),
+    )
+    .await
+    .context("cancelled result wake lost the child result")??;
+    assert_result_wake(&mut ws, &parent, "mode=default").await?;
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_after_result_submission_preserves_the_reply() -> anyhow::Result<()> {
+    let cases = (0..4).map(|_| result_after_restart("submitted"));
+    for result in futures_util::future::join_all(cases).await {
+        result?;
+    }
+    Ok(())
+}
+
+async fn prepare_result_restart(
+    case: &str,
+    daemon: &SessionTestHarness,
+    ws: &mut WsClient,
+    item: &Value,
+) -> anyhow::Result<()> {
+    match case {
+        "paused" => return change_heartbeat(ws, "heartbeat.pause", item).await,
+        "deleted" => return change_heartbeat(ws, "heartbeat.delete", item).await,
+        "submitted" => {}
+        _ => return Ok(()),
+    }
+    let mut observer = daemon.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    change_heartbeat(ws, "heartbeat.delete", item).await?;
+    wait_for_event(&mut observer, |e| {
+        e["event"]["kind"] == "child_result_submitted"
+    })
+    .await?;
+    Ok(())
+}
+
 async fn result_after_restart(case: &str) -> anyhow::Result<()> {
     let (clock, rx) = tokio::sync::watch::channel(1_800_000_000);
     let (daemon, mut ws, parent, server) = lead_with_clock(&["--echo-mode"], Some(rx)).await?;
@@ -617,11 +699,7 @@ async fn result_after_restart(case: &str) -> anyhow::Result<()> {
     wait_for_event(&mut ws, |e| e["event"]["text"] == "holding open").await?;
     let created = child(&daemon, &mut ws, &server).await?;
     idle(&server, &created["id"]).await?;
-    match case {
-        "paused" => change_heartbeat(&mut ws, "heartbeat.pause", &item).await?,
-        "deleted" => change_heartbeat(&mut ws, "heartbeat.delete", &item).await?,
-        _ => {}
-    }
+    prepare_result_restart(case, &daemon, &mut ws, &item).await?;
     daemon.handle.shutdown().await;
     if case == "expired" {
         clock.send_replace(1_800_007_201);
@@ -641,7 +719,9 @@ async fn result_after_restart(case: &str) -> anyhow::Result<()> {
     .await?;
     let mut ws = daemon.connect().await?;
     initialize_v3(&mut ws, 1).await?;
-    forwarded(&mut ws, &parent, "echo:first mode=default").await?;
+    if case != "submitted" {
+        forwarded(&mut ws, &parent, "echo:first mode=default").await?;
+    }
     let expected = if case == "spent" {
         "mode=plan"
     } else {

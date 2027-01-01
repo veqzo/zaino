@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use zaino_protocol::{SessionDto, SessionEventKind, SessionStateKind};
 
 /// Time a cancelled turn has to end before the Daemon stops its Harness.
-const CANCEL_GRACE_TIME: Duration = Duration::from_secs(5);
+pub(super) const CANCEL_GRACE_TIME: Duration = Duration::from_secs(5);
 
 /// Updates in one append. A batch stays far below the notification channel.
 const MAX_BATCH: usize = 64;

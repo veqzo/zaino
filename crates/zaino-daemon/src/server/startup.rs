@@ -180,7 +180,8 @@ pub(super) async fn start_with_github(
             let stop = shutdown.clone();
             tokio::spawn(async move { sessions.read_tickets(config, stop).await })
         });
-        let delivery = tokio::spawn(state.heartbeats.clone().forward_results(sessions.clone()));
+        let triggers = state.heartbeats.clone();
+        let delivery = tokio::spawn(triggers.forward_results(sessions.clone(), shutdown.clone()));
         let mut conn_tasks = tokio::task::JoinSet::new();
         super::relay::spawn(&state, &mut conn_tasks);
         accept_connections(
@@ -198,7 +199,6 @@ pub(super) async fn start_with_github(
         let agent_result = agent_server
             .await
             .inspect_err(|err| tracing::error!(task = %err.id(), "MCP server task failed"));
-        delivery.abort();
         drop(delivery.await);
         if let Some(worker) = github {
             worker.await.map_err(ServerError::Task)?;

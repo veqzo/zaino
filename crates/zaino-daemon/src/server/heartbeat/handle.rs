@@ -11,9 +11,15 @@ impl Handle {
             .map(|_| ())
             .map_err(|e| anyhow::anyhow!(e.message))
     }
-    pub(in crate::server) async fn forward_results(self, sessions: Arc<SessionManager>) {
+    pub(in crate::server) async fn forward_results(
+        self,
+        sessions: Arc<SessionManager>,
+        shutdown: super::CancellationToken,
+    ) {
         sessions
-            .forward_results(async move |run, cancel| self.result_mode(run, cancel).await)
+            .forward_results(shutdown, async move |run, cancel| {
+                self.result_mode(run, cancel).await
+            })
             .await;
     }
 

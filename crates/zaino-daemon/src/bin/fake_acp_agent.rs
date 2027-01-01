@@ -439,6 +439,7 @@ fn serve(args: &[std::ffi::OsString]) -> Result<ExitCode, Box<dyn std::error::Er
         current_mode,
         loaded,
         bad_done,
+        plan_switches: 0,
     };
     while let Ok(Some(msg)) = agent.rx.recv() {
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
@@ -523,6 +524,7 @@ struct Agent<'a> {
     current_mode: String,
     loaded: bool,
     bad_done: bool,
+    plan_switches: usize,
 }
 
 fn write_startup_diagnostics() -> std::io::Result<()> {
@@ -746,6 +748,16 @@ impl Agent<'_> {
         Ok(())
     }
 
+    fn hold_mode_switch(&mut self, selected: &str) -> bool {
+        if selected != "plan" {
+            return false;
+        }
+        self.plan_switches += 1;
+        self.scenario == "pending_switch"
+            || (self.plan_switches == 2
+                && self.args.iter().any(|arg| arg == "--hold-result-switch"))
+    }
+
     fn set_selection(
         &mut self,
         id: Option<Value>,
@@ -811,7 +823,7 @@ impl Agent<'_> {
                     )?;
                     return Ok(None);
                 }
-                if self.scenario == "pending_switch" && selected == "plan" {
+                if self.hold_mode_switch(selected) {
                     self.report_plan_mode()?;
                     return Ok(None);
                 }

@@ -40,7 +40,7 @@ pub(super) async fn deliver(
     cancel: CancellationToken,
 ) -> Delivery {
     let (session_id, prompt) = match config {
-        Target::Watch { config, prompt } => (config.session_id, prompt),
+        Target::Watch { config, prompt, .. } => (config.session_id, prompt),
         Target::Session(config) => (config.session_id, config.prompt),
         Target::Schedule(config) => {
             let (outcome, reason, schedule, cancelled) =

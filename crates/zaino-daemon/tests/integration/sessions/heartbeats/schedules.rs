@@ -303,3 +303,100 @@ async fn five_retained_checkouts_pause_schedule() -> anyhow::Result<()> {
     h.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn schedule_records_creator_and_emits_notification() -> anyhow::Result<()> {
+    let (_clock, h, mut ws, params) = setup("model_mode").await?;
+    let mut observer = h.connect().await?;
+    initialize_v3(&mut observer, 2).await?;
+    let item = rpc(&mut ws, METHOD_SCHEDULE_CREATE, params).await?;
+    assert_eq!(item["created_by"], "zaino-sessions-test", "{item}");
+    let listed = rpc(&mut ws, METHOD_SCHEDULE_LIST, json!({})).await?;
+    assert_eq!(listed[0]["created_by"], "zaino-sessions-test");
+    let notice = tokio::time::timeout(WATCHDOG, async {
+        loop {
+            let msg = observer.next().await.context("observer disconnected")??;
+            if let Ok(text) = msg.to_text()
+                && let Ok(val) = serde_json::from_str::<Value>(text)
+                && val["method"] == zaino_protocol::NOTIFY_TRIGGER_CREATED
+            {
+                return Ok::<_, anyhow::Error>(val);
+            }
+        }
+    })
+    .await??;
+    assert_eq!(notice["params"]["kind"], "schedule");
+    assert_eq!(notice["params"]["id"], item["id"]);
+    assert_eq!(notice["params"]["created_by"], "zaino-sessions-test");
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_delete_cancels_active_run_and_preserves_uncommitted_work() -> anyhow::Result<()> {
+    let (clock, h, mut ws, params) = setup("hold_open").await?;
+    let item = rpc(&mut ws, METHOD_SCHEDULE_CREATE, params).await?;
+    clock.send(START + 60)?;
+    let (event, _) = wait_for_event(&mut ws, |e| e["event"]["text"] == "holding open").await?;
+    let listed = rpc(&mut ws, METHOD_WORKSPACE_LIST, json!({})).await?;
+    let checkout = listed["workspaces"]
+        .as_array()
+        .context("list")?
+        .iter()
+        .find(|w| w["managed_worktree"] == true)
+        .context("worktree")?;
+    let path = Path::new(checkout["path"].as_str().context("path")?);
+    std::fs::write(path.join("draft"), "preserve")?;
+    rpc(&mut ws, METHOD_SCHEDULE_DELETE, json!({"id":item["id"]})).await?;
+    tokio::time::timeout(WATCHDOG, async {
+        loop {
+            let stopped = send_rpc(
+                &mut ws,
+                44,
+                METHOD_SESSION_SET_MODE,
+                Some(json!({"session_id":event["session_id"],"mode_id":"default"})),
+            )
+            .await?;
+            if stopped["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("no running Harness"))
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await??;
+    assert!(path.join(".git").is_file());
+    assert_eq!(std::fs::read(path.join("draft"))?, b"preserve");
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_timeout_cancels_active_run_and_records_it() -> anyhow::Result<()> {
+    let (clock, h, mut ws, mut params) = setup("hold_open").await?;
+    params["auto_archive"] = json!(false);
+    let item = rpc(&mut ws, METHOD_SCHEDULE_CREATE, params).await?;
+    clock.send(START + 60)?;
+    let (event, _) = wait_for_event(&mut ws, |e| e["event"]["text"] == "holding open").await?;
+    clock.send(START + 60 + 2 * 60 * 60)?;
+    let runs = history(&mut ws, &item["id"], 1).await?;
+    assert_eq!(runs[0]["outcome"], "failed", "{runs}");
+    assert_eq!(runs[0]["cancelled_reason"], "timeout", "{runs}");
+    assert_eq!(runs[0]["schedule"]["archive"], "cancelled", "{runs}");
+    let stopped = send_rpc(
+        &mut ws,
+        45,
+        METHOD_SESSION_SET_MODE,
+        Some(json!({"session_id":event["session_id"],"mode_id":"default"})),
+    )
+    .await?;
+    assert!(
+        stopped["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("no running Harness")),
+        "{stopped}"
+    );
+    h.handle.shutdown().await;
+    Ok(())
+}

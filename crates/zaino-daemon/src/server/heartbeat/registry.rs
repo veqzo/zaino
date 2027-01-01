@@ -82,6 +82,7 @@ impl Registry {
         mut config: zaino_protocol::HeartbeatCreate,
         root: String,
         target: Option<String>,
+        created_by: Option<String>,
         now: i64,
     ) -> super::Reply {
         Target::Session(config.clone()).validate()?;
@@ -102,7 +103,13 @@ impl Registry {
             return Err(Error::invalid_params("self-Heartbeat run cap reached"));
         }
         config.max_runs = config.max_runs.min(remaining);
-        let item = self.create(Target::Session(config), target, now)?;
+        let item = self.create(
+            Target::Session(config),
+            target,
+            created_by,
+            now,
+            &std::collections::HashSet::new(),
+        )?;
         self.budgets
             .entry(root.clone())
             .or_insert(super::SelfBudget {
@@ -149,11 +156,14 @@ fn encode(value: impl Serialize) -> Reply {
 }
 
 impl Registry {
-    fn check_capacity(&self) -> Result<(), Error> {
+    fn check_capacity(&self, running: &std::collections::HashSet<String>) -> Result<(), Error> {
         if self
             .entries
             .iter()
-            .filter(|e| e.item.config.schedule() && (e.active() || e.paused_for.is_some()))
+            .filter(|e| {
+                e.item.config.schedule()
+                    && (e.active() || e.paused_for.is_some() || running.contains(&e.item.id))
+            })
             .count()
             >= MAX_SCHEDULES
         {
@@ -166,11 +176,13 @@ impl Registry {
         &mut self,
         config: Target,
         reset_target: Option<String>,
+        created_by: Option<String>,
         now: i64,
+        running: &std::collections::HashSet<String>,
     ) -> Reply {
         config.validate()?;
         if config.schedule() {
-            self.check_capacity()?;
+            self.check_capacity(running)?;
         } else if self
             .entries
             .iter()
@@ -199,6 +211,7 @@ impl Registry {
             next_run,
             runs: 0,
             pause_reason: None,
+            created_by,
         };
         let result = encode(&item)?;
         self.entries.push(Entry {
@@ -212,7 +225,13 @@ impl Registry {
         Ok(result)
     }
 
-    pub(super) fn apply(&mut self, method: Method, params: Option<Value>, now: i64) -> Reply {
+    pub(super) fn apply(
+        &mut self,
+        method: Method,
+        params: Option<Value>,
+        now: i64,
+        running: &std::collections::HashSet<String>,
+    ) -> Reply {
         let watch = matches!(
             method,
             Method::PrWatchList
@@ -255,8 +274,9 @@ impl Registry {
         if method == Method::ScheduleResume
             && !self.entries[index].active()
             && self.entries[index].paused_for.is_none()
+            && !running.contains(&id)
         {
-            self.check_capacity()?;
+            self.check_capacity(running)?;
         }
         let entry = &mut self.entries[index];
         match method {

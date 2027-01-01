@@ -38,7 +38,11 @@ impl SessionManager {
         self: &Arc<Self>,
         config: ScheduleCreate,
         run: Run,
+        cancel: CancellationToken,
     ) -> (RunOutcome, Option<DenialReason>, Option<ScheduleResult>) {
+        if cancel.is_cancelled() {
+            return (RunOutcome::Failed, None, None);
+        }
         let Some(harness) = self.schedule_harness(&config).await else {
             return (RunOutcome::Failed, None, None);
         };
@@ -55,6 +59,7 @@ impl SessionManager {
         let workspaces = self.workspaces.clone();
         let source = config.workspace_id.clone();
         let name = branch.clone();
+        let worktree_cancel = cancel.clone();
         let lifecycle = self.workspaces.lifecycle.read().await;
         let created = tokio::task::spawn_blocking(move || {
             workspaces.create_worktree(
@@ -63,7 +68,7 @@ impl SessionManager {
                 &source,
                 &name,
                 true,
-                &CancellationToken::new(),
+                &worktree_cancel,
             )
         })
         .await;
@@ -71,6 +76,19 @@ impl SessionManager {
             return (RunOutcome::Failed, None, None);
         };
         self.notifications.lists_changed();
+        if cancel.is_cancelled() {
+            return self
+                .finish_schedule(
+                    &config.workspace_id,
+                    config.auto_archive,
+                    workspace.id,
+                    &branch,
+                    None,
+                    Err(SessionError::StartCancelled),
+                    &cancel,
+                )
+                .await;
+        }
         let params = SessionCreateParams {
             workspace_id: workspace.id.clone(),
             role: Some(config.role),
@@ -79,7 +97,7 @@ impl SessionManager {
             title: None,
         };
         let signals = StartSignals {
-            stop: CancellationToken::new(),
+            stop: cancel.clone(),
             publishing: CancellationToken::new(),
         };
         let session = self
@@ -88,7 +106,13 @@ impl SessionManager {
         drop(lifecycle);
         let session_id = session.as_ref().ok().map(|s| s.id.clone());
         let result = match session {
-            Ok(session) => self.wake(&session.id, config.prompt, run).await,
+            Ok(session) => {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Err(SessionError::StartCancelled),
+                    result = self.wake(&session.id, config.prompt, run) => result,
+                }
+            }
             Err(error) => Err(error),
         };
         self.finish_schedule(
@@ -98,10 +122,15 @@ impl SessionManager {
             &branch,
             session_id,
             result,
+            &cancel,
         )
         .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Schedule completion needs source, cleanup flag, checkout, branch, optional Session, turn result, and cancellation token"
+    )]
     async fn finish_schedule(
         &self,
         source: &str,
@@ -110,6 +139,7 @@ impl SessionManager {
         branch: &str,
         session_id: Option<String>,
         result: Result<zaino_protocol::SessionDto, SessionError>,
+        cancel: &CancellationToken,
     ) -> (RunOutcome, Option<DenialReason>, Option<ScheduleResult>) {
         let (mut outcome, mut reason) = match result {
             Ok(_) => (RunOutcome::Submitted, None),
@@ -135,23 +165,27 @@ impl SessionManager {
                 guards.push(entry.lifecycle.lock().await);
             }
             // Block new MCP calls between the idle check and process shutdown.
-            let permits = if schedule_busy(&entries).await {
-                None
-            } else {
+            let cancelled = cancel.is_cancelled();
+            let permits = if cancelled || !schedule_busy(&entries).await {
                 entries
                     .iter()
                     .flat_map(|entry| (0..super::MAX_CALLS).map(move |_| entry.calls.try_acquire()))
                     .collect::<Result<Vec<_>, _>>()
                     .ok()
+            } else {
+                None
             };
-            if permits.is_none() {
+            if permits.is_none() && !cancelled {
                 drop(permits);
                 drop(guards);
                 drop(tree_guard);
                 drop(workspace_guard);
                 // A receipt can clear without a Session event.
-                let _event =
-                    tokio::time::timeout(std::time::Duration::from_secs(1), events.recv()).await;
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {}
+                    _ = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv()) => {}
+                }
                 continue;
             }
             for entry in entries.iter().rev() {
@@ -160,16 +194,18 @@ impl SessionManager {
                     reason = Some(DenialReason::InteractivePermissionRequired);
                 }
             }
-            if !auto_archive && matches!(outcome, RunOutcome::Submitted) {
-                break "disabled";
-            }
-            break match self
-                .archive_schedule(source, &workspace_id, branch, &tree)
-                .await
-            {
-                Ok(()) => "archived",
-                Err(reason) => reason,
-            };
+            break self
+                .decide_archive(
+                    source,
+                    &workspace_id,
+                    branch,
+                    &tree,
+                    auto_archive,
+                    cancelled,
+                    &mut outcome,
+                    reason,
+                )
+                .await;
         };
         (
             outcome,
@@ -180,6 +216,41 @@ impl SessionManager {
                 archive: archive.into(),
             }),
         )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Archive decision inspects checkout, tree, cancellation, and run outcome together"
+    )]
+    async fn decide_archive(
+        &self,
+        source: &str,
+        workspace_id: &str,
+        branch: &str,
+        tree: &[String],
+        auto_archive: bool,
+        cancelled: bool,
+        outcome: &mut RunOutcome,
+        reason: Option<DenialReason>,
+    ) -> &'static str {
+        if cancelled && reason.is_none() {
+            *outcome = RunOutcome::Failed;
+        }
+        if !auto_archive {
+            if cancelled {
+                return "cancelled";
+            }
+            if matches!(*outcome, RunOutcome::Submitted) {
+                return "disabled";
+            }
+        }
+        match self
+            .archive_schedule(source, workspace_id, branch, tree)
+            .await
+        {
+            Ok(()) => "archived",
+            Err(archive_error) => archive_error,
+        }
     }
 
     async fn archive_schedule(

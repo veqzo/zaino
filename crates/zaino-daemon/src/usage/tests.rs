@@ -1571,6 +1571,11 @@ rl.on("line", (line) => {
 
     let pids = std::fs::read_to_string(&pid_log)?;
     assert_eq!(pids.lines().count(), 1, "expected one persistent process");
+    #[cfg(unix)]
+    {
+        let pid = nix::unistd::Pid::from_raw(pids.trim().parse()?);
+        assert_eq!(nix::unistd::getpgid(Some(pid))?, pid);
+    }
 
     // Dropping demand stops the process, and shutdown ends the task cleanly.
     // Because the fake keeps a 60 s timer alive across stdin EOF, waiting for

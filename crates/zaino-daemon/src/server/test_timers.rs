@@ -6,7 +6,8 @@ use super::{
 impl ServeHandle {
     /// Synchronizes a simulated poll with a limit reported by a turn.
     pub async fn test_usage_limited(&self, harness: zaino_harness::Harness) -> bool {
-        self.test_usage
+        self.test
+            .usage
             .get()
             .await
             .harnesses
@@ -20,7 +21,8 @@ impl ServeHandle {
         harness: zaino_harness::Harness,
         windows: Vec<zaino_protocol::UsageWindowDto>,
     ) -> anyhow::Result<()> {
-        self.test_usage
+        self.test
+            .usage
             .events
             .get()
             .ok_or_else(|| anyhow::anyhow!("Usage listener unavailable"))?

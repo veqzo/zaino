@@ -145,8 +145,6 @@ pub(super) async fn start_with_github(
     };
     let workspace_jobs = Arc::new(handlers::workspace::WorkspaceJobs::default());
     let mut usage_tasks = usage.start_pollers(&run_shutdown);
-    #[cfg(feature = "test-support")]
-    let test_usage = Arc::clone(&usage);
     let connections = super::Connections::default();
     let state = ServerState {
         heartbeats,
@@ -166,7 +164,7 @@ pub(super) async fn start_with_github(
         mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
         workspaces,
         sessions: Arc::clone(&sessions),
-        usage,
+        usage: Arc::clone(&usage),
     };
 
     let watchers = start_watchers(&state, heads, head_intervals).await;
@@ -244,9 +242,7 @@ pub(super) async fn start_with_github(
         token_path,
         shutdown: config.shutdown,
         #[cfg(feature = "test-support")]
-        harnesses,
-        #[cfg(feature = "test-support")]
-        test_usage,
+        test: super::TestSupport { harnesses, usage },
         #[cfg(test)]
         agent_task,
         #[cfg(test)]

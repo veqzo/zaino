@@ -37,6 +37,7 @@ impl UsageManager {
             .min(86_400);
         let config = AppServerConfig {
             poll_interval: Duration::from_secs(seconds),
+            handshake_timeout: READ_TIMEOUT,
             read_timeout: READ_TIMEOUT,
         };
         self.run_app_server_loop(
@@ -257,7 +258,7 @@ impl UsageManager {
             () = shutdown.cancelled() => return AppServerExit::Shutdown,
             () = demanded(demand, false) => return AppServerExit::NoDemand,
             result = tokio::time::timeout(
-                config.read_timeout,
+                config.handshake_timeout,
                 app_server_handshake(&mut stdin, &mut stdout, &mut buffer, reader),
             ) => result,
         };
@@ -495,6 +496,7 @@ pub(super) fn strip_secret_env(command: &mut Command) {
 #[derive(Clone, Copy)]
 pub(super) struct AppServerConfig {
     pub(super) poll_interval: Duration,
+    pub(super) handshake_timeout: Duration,
     pub(super) read_timeout: Duration,
 }
 

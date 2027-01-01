@@ -29,19 +29,7 @@ use crate::theme::{colors, unit};
 
 const COLUMN_MAX_WIDTH: f32 = 900.0;
 
-/// Target opened when the user clicks a trigger desktop notification (§18.8).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TriggerNoticeTarget {
-    Trigger(TriggerKey),
-    ScheduleRequest(String),
-}
-
-/// Desktop notification payload for a trigger event (§18.8).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TriggerNotice {
-    pub(crate) message: String,
-    pub(crate) target: TriggerNoticeTarget,
-}
+pub(crate) use self::requests::{TriggerNotice, TriggerNoticeTarget};
 
 /// Events emitted by [`TriggersPage`] to the owning shell.
 pub(crate) enum TriggersEvent {
@@ -92,20 +80,6 @@ impl TriggersPage {
         self.changed_request_notice = None;
         cx.emit(TriggersEvent::WaitingCountChanged);
         cx.notify();
-    }
-
-    pub(crate) fn reveal_target(&mut self, target: TriggerNoticeTarget, cx: &mut Context<Self>) {
-        match target {
-            TriggerNoticeTarget::Trigger(key) => {
-                self.model.expanded = Some(key.clone());
-                self.load_history(key, cx);
-                cx.notify();
-            }
-            TriggerNoticeTarget::ScheduleRequest(_) => {
-                self.model.expanded = None;
-                self.reload(cx);
-            }
-        }
     }
 
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {

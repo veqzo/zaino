@@ -45,6 +45,19 @@ impl Notices {
 }
 
 impl ZainoShell {
+    pub(super) fn ensure_notice_activation(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.notices.activation.is_some() {
+            return;
+        }
+        self.notices.active = window.is_window_active();
+        self.report_focus();
+        self.start_trigger_notice_listener(window, cx);
+        self.notices.activation = Some(cx.observe_window_activation(window, |shell, window, _| {
+            shell.notices.active = window.is_window_active();
+            shell.report_focus();
+        }));
+    }
+
     pub(super) fn start_trigger_notice_listener(
         &mut self,
         window: &Window,

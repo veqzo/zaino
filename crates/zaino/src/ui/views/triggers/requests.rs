@@ -13,7 +13,37 @@ use crate::model::triggers::{TriggersViewModel, escape_hidden_chars, format_requ
 use crate::theme::{colors, layout, tabular_figures, unit};
 use crate::ui::components::{Button, button};
 
-use super::{TriggerNotice, TriggerNoticeTarget, TriggersEvent, TriggersPage};
+use super::{TriggersEvent, TriggersPage};
+
+/// Target opened when the user clicks a trigger desktop notification (§18.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TriggerNoticeTarget {
+    Trigger(crate::model::triggers::TriggerKey),
+    ScheduleRequest(String),
+}
+
+/// Desktop notification payload for a trigger event (§18.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TriggerNotice {
+    pub(crate) message: String,
+    pub(crate) target: TriggerNoticeTarget,
+}
+
+impl TriggersPage {
+    pub(crate) fn reveal_target(&mut self, target: TriggerNoticeTarget, cx: &mut Context<Self>) {
+        match target {
+            TriggerNoticeTarget::Trigger(key) => {
+                self.model.expanded = Some(key.clone());
+                self.load_history(key, cx);
+                cx.notify();
+            }
+            TriggerNoticeTarget::ScheduleRequest(_) => {
+                self.model.expanded = None;
+                self.reload(cx);
+            }
+        }
+    }
+}
 
 pub(super) const APPROVE_GUARD: Duration = Duration::from_millis(500);
 

@@ -66,6 +66,60 @@ impl ZainoShell {
         });
     }
 
+    pub(super) fn trigger_pill_element(
+        &self,
+        session_id: &str,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<gpui::Div> {
+        use gpui::{ParentElement as _, StatefulInteractiveElement as _, Styled as _};
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        let summary = crate::ui::trigger_pill::summarize_session_triggers(
+            &self.triggers.read(cx).model,
+            session_id,
+            now_secs,
+        )?;
+        let mut wrapper = gpui::div().relative().child(
+            crate::ui::trigger_pill::render_trigger_pill(&summary).on_click(cx.listener(
+                |shell, _, _, cx| {
+                    shell.trigger_pill_open = !shell.trigger_pill_open;
+                    cx.notify();
+                },
+            )),
+        );
+        if self.trigger_pill_open {
+            let rows = crate::ui::trigger_pill::session_trigger_rows(
+                &self.triggers.read(cx).model,
+                session_id,
+                now_secs,
+            );
+            let popover = crate::ui::trigger_pill::render_trigger_popover(
+                &rows,
+                cx,
+                |shell, kind, id, action, cx| {
+                    shell
+                        .triggers
+                        .update(cx, |page, cx| page.run_action(kind, id, action, cx));
+                },
+                |shell, window, cx| {
+                    shell.trigger_pill_open = false;
+                    shell.activate_sidebar(crate::model::SidebarItem::Triggers, window, cx);
+                },
+            );
+            wrapper = wrapper.child(
+                crate::ui::layers::Layer::Popover.raise(
+                    gpui::div()
+                        .absolute()
+                        .bottom(crate::theme::unit(36.0))
+                        .left(crate::theme::unit(0.0))
+                        .child(popover),
+                ),
+            );
+        }
+        Some(wrapper)
+    }
+
     pub(super) fn handle_trigger_notification(
         &mut self,
         was_connected: bool,

@@ -222,6 +222,43 @@ pub const METHOD_SCHEDULE_RESUME: &str = "schedule.resume";
 pub const METHOD_SCHEDULE_DELETE: &str = "schedule.delete";
 /// History operation for Schedules.
 pub const METHOD_SCHEDULE_HISTORY: &str = "schedule.history";
+/// List pending Schedule requests waiting for approval.
+pub const METHOD_SCHEDULE_REQUEST_LIST: &str = "schedule.request.list";
+/// Approve a pending Schedule request.
+pub const METHOD_SCHEDULE_REQUEST_APPROVE: &str = "schedule.request.approve";
+/// Deny a pending Schedule request.
+pub const METHOD_SCHEDULE_REQUEST_DENY: &str = "schedule.request.deny";
+/// State string returned while a Schedule request waits for user approval.
+pub const SCHEDULE_REQUEST_WAITING: &str = "waiting_for_approval";
+
+/// Stored inactive Schedule request waiting for user approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleRequest {
+    /// Daemon-assigned request identifier.
+    pub id: String,
+    /// Exact Schedule configuration proposed by the Session.
+    pub config: ScheduleCreate,
+    /// Repository path resolved from the caller's Workspace.
+    pub repo: String,
+    /// Session ID that submitted the request.
+    pub requested_by: String,
+    /// Unix timestamp when the request was stored.
+    pub requested_at: i64,
+    /// SHA-256 hash of the exact content shown to the user.
+    pub content_hash: String,
+    /// Approval state (`"waiting_for_approval"`).
+    pub state: String,
+}
+
+/// Parameters for `schedule.request.approve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleRequestApprove {
+    /// Daemon-assigned request identifier.
+    pub id: String,
+    /// SHA-256 hash of the request content the user read and approved.
+    pub content_hash: String,
+}
 
 /// Configuration for schedule.create.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

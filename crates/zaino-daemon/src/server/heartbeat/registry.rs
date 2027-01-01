@@ -95,6 +95,7 @@ pub(super) async fn load_registry(path: &std::path::Path, now: i64) -> anyhow::R
             changed = true;
         }
     }
+    super::requests::validate_requests(&registry.schedule_requests, registry.last_id, &mut ids)?;
     if changed {
         registry.save(path.to_owned()).await?;
     }

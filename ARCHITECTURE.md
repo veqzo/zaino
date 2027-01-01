@@ -422,9 +422,17 @@ and branch before restarting the Daemon. The retry mapping is in memory.
   it before replacing it. The registry preserves the remaining budget
   across deletion and restart. Busy skips do not spend a run.
 - `create_schedule` takes a Role, prompt, trigger and optional `auto_archive`
-  for the caller's Workspace. Each request needs one interactive approval
-  within two minutes. Unattended requests fail immediately. The Daemon
-  checks the shared Schedule cap after approval.
+  for the caller's Workspace. It stores an inactive Schedule request and
+  returns the request ID with state `waiting_for_approval` without waiting
+  for the user, including during unattended turns. The Daemon emits a
+  `session.attention` notification for the new request. A user must approve
+  the request through `schedule.request.approve` with the matching content
+  hash (covering prompt, trigger, Role, repository and options) before the
+  Schedule can run; a Guard cannot approve it. No MCP tool can approve,
+  resume or change a Schedule. Waiting requests and active Schedules are
+  both bounded, and approval enforces the active Schedule cap.
+  `schedule.request.list` and `schedule.request.deny` inspect and deny
+  stored requests.
 
 Under [ADR 0011](docs/adr/0011-unattended-runs-use-a-trigger-mode.md), every
 Harness accepts unattended turns. Only the Client, CLI and WebSocket API

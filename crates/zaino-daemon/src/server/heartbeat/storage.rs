@@ -135,6 +135,10 @@ pub(super) fn encode(registry: &Registry) -> serde_json::Result<Vec<u8>> {
     serde_json::to_vec(&file)
 }
 
+pub(super) fn retry_after(error: &anyhow::Error) -> tokio::time::Instant {
+    tracing::warn!(%error,"Heartbeat update failed, retrying");
+    tokio::time::Instant::now() + std::time::Duration::from_secs(1)
+}
 impl Registry {
     pub(super) async fn save(&self, path: std::path::PathBuf) -> anyhow::Result<()> {
         let snapshot = self.clone();
@@ -148,5 +152,21 @@ impl Registry {
         })
         .await??;
         Ok(())
+    }
+}
+
+impl<C: super::Clock> super::Engine<C> {
+    pub(super) async fn persist_on_shutdown(
+        &mut self,
+        mut events: tokio::sync::mpsc::UnboundedReceiver<super::UsageEvent>,
+        mut dirty: bool,
+    ) {
+        events.close();
+        while let Ok(event) = events.try_recv() {
+            dirty |= self.registry.observe(event, self.clock.now());
+        }
+        if dirty && let Err(error) = self.registry.save(self.path.clone()).await {
+            tracing::error!(%error,"cannot persist Heartbeat results on shutdown");
+        }
     }
 }

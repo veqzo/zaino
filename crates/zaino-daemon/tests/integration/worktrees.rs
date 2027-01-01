@@ -3376,6 +3376,44 @@ async fn archive_honors_info_exclude_but_no_other_repository_ignore_setting() ->
 }
 
 #[tokio::test]
+async fn archive_ignores_an_oversized_info_exclude() -> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    let info = managed.source.join(".git/info");
+    std::fs::create_dir_all(&info)?;
+    let rules = format!("local-only\n{}", "#\n".repeat(1024 * 1024));
+    std::fs::write(info.join("exclude"), rules)?;
+    std::fs::write(managed.checkout.join("local-only"), "kept")?;
+
+    let refused = managed.archive(false).await?;
+    assert!(
+        error_text(&refused).contains("uncommitted changes"),
+        "{refused}"
+    );
+    managed.harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn archive_does_not_block_on_a_fifo_info_exclude() -> anyhow::Result<()> {
+    let mut managed = Managed::create().await?;
+    let info = managed.source.join(".git/info");
+    std::fs::create_dir_all(&info)?;
+    let exclude = info.join("exclude");
+    if exclude.try_exists()? {
+        std::fs::remove_file(&exclude)?;
+    }
+    let made = std::process::Command::new("mkfifo")
+        .arg(&exclude)
+        .status()?;
+    anyhow::ensure!(made.success(), "mkfifo failed");
+
+    let archived = managed.archive(false).await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    managed.assert_archived().await
+}
+
+#[tokio::test]
 #[cfg(unix)]
 async fn archive_requires_confirmation_for_git_warnings() -> anyhow::Result<()> {
     let mut managed = Managed::create().await?;

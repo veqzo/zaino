@@ -68,6 +68,7 @@ impl Extensions {
                         "schedule",
                         "reason",
                         "cancelled_reason",
+                        "failure_reason",
                     ],
                 );
                 let schedule = run.get_mut("schedule").map_or_default(|s| {

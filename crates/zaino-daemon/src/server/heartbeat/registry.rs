@@ -72,6 +72,7 @@ pub(super) async fn load_registry(path: &std::path::Path, now: i64) -> anyhow::R
                 schedule: None,
                 reason: None,
                 cancelled_reason: None,
+                failure_reason: None,
             });
             entry
                 .history
@@ -152,7 +153,7 @@ impl Target {
         match self {
             Self::Session(c) => c.max_runs,
             Self::Watch { config, .. } => config.max_runs,
-            Self::Schedule(_) => u32::MAX,
+            Self::Schedule(c) => c.max_runs.unwrap_or(u32::MAX),
         }
     }
     pub(super) fn next(&self, now: i64) -> Result<Option<i64>, Error> {
@@ -209,6 +210,9 @@ impl Target {
                 &c.prompt
             }
             Self::Schedule(c) => {
+                if c.max_runs.is_some_and(|n| !(1..=1000).contains(&n)) {
+                    return Err(Error::invalid_params("max_runs must be between 1 and 1000"));
+                }
                 if c.role.trim().is_empty() {
                     return Err(Error::invalid_params("Role required"));
                 }
@@ -337,6 +341,7 @@ impl Registry {
                     schedule: None,
                     reason: None,
                     cancelled_reason: None,
+                    failure_reason: None,
                 });
                 entry
                     .history

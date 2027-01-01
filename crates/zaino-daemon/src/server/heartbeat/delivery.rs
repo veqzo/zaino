@@ -8,6 +8,7 @@ use zaino_protocol::{DenialReason, RunOutcome, ScheduleResult};
 pub(super) struct Delivery {
     pub(super) outcome: RunOutcome,
     pub(super) reason: Option<DenialReason>,
+    pub(super) failure_reason: Option<String>,
     pub(super) schedule: Option<ScheduleResult>,
     /// True only when this delivery stopped because its cancellation token fired.
     pub(super) cancelled: bool,
@@ -18,6 +19,7 @@ impl Delivery {
         Self {
             outcome,
             reason: None,
+            failure_reason: None,
             schedule: None,
             cancelled: false,
         }
@@ -27,6 +29,7 @@ impl Delivery {
         Self {
             outcome: RunOutcome::Failed,
             reason: None,
+            failure_reason: None,
             schedule: None,
             cancelled: true,
         }
@@ -43,13 +46,13 @@ pub(super) async fn deliver(
         Target::Watch { config, prompt } => (config.session_id, prompt),
         Target::Session(config) => (config.session_id, config.prompt),
         Target::Schedule(config) => {
-            let (outcome, reason, schedule, cancelled) =
-                sessions.run_schedule(config, run, cancel).await;
+            let result = sessions.run_schedule(config, run, cancel).await;
             return Delivery {
-                outcome,
-                reason,
-                schedule,
-                cancelled,
+                outcome: result.outcome,
+                reason: result.reason,
+                failure_reason: result.failure_reason,
+                schedule: result.schedule,
+                cancelled: result.cancelled,
             };
         }
     };
@@ -62,6 +65,7 @@ pub(super) async fn deliver(
         Err(SessionError::UnattendedRefused(denial)) => Delivery {
             outcome: RunOutcome::Refused,
             reason: Some(denial),
+            failure_reason: None,
             schedule: None,
             cancelled: false,
         },

@@ -7,6 +7,7 @@ use delivery::{Delivery, deliver};
 mod handle;
 mod notices;
 mod pr_watch;
+mod recovery;
 mod registry;
 mod result_wakes;
 mod storage;
@@ -97,6 +98,7 @@ impl Entry {
         let Delivery {
             outcome,
             reason,
+            failure_reason,
             schedule,
             cancelled,
         } = delivery;
@@ -111,14 +113,17 @@ impl Entry {
         run.schedule = schedule;
         if run.reason.is_some() {
             run.outcome = RunOutcome::Refused;
+            run.failure_reason = None;
         } else {
             run.outcome = outcome;
             run.reason = reason;
+            run.failure_reason = failure_reason;
         }
         let effective_cancel =
             cancelled_reason.filter(|_| cancelled && run.outcome == RunOutcome::Failed);
         if let Some(cancel) = effective_cancel {
             run.cancelled_reason = Some(cancel.as_str().into());
+            run.failure_reason = None;
         }
         if let Some(state) = &mut self.watch
             && matches!(run.outcome, RunOutcome::Submitted | RunOutcome::Refused)
@@ -427,6 +432,7 @@ impl<C: Clock> Engine<C> {
             reason: None,
             schedule: None,
             cancelled_reason: None,
+            failure_reason: None,
         });
         entry
             .history
@@ -622,7 +628,7 @@ impl<C: Clock> Engine<C> {
         let mut tasks = JoinSet::new();
         let mut polls = FuturesUnordered::new();
         let mut running = HashMap::<tokio::task::Id, ActiveRun>::new();
-        let mut dirty = false;
+        let mut dirty = self.recover_on_start(&shutdown).await;
         let mut retry = None;
         let mut demand = None;
         while !shutdown.is_cancelled() {
@@ -1235,6 +1241,7 @@ mod tests {
                 prompt: "audit".into(),
                 trigger: TimeTrigger::Cron("* * * * *".into()),
                 auto_archive: true,
+                max_runs: None,
             })
         };
         let empty = HashSet::new();
@@ -1337,6 +1344,39 @@ mod tests {
         let run = &engine.registry.entries[0].history[0];
         assert!(matches!(run.outcome, RunOutcome::Submitted));
         assert_eq!(run.cancelled_reason, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unknown_fields_in_registry_survive_rewrite() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("heartbeats.json");
+        let input = json!({
+            "future_root": { "enabled": true },
+            "last_id": 1,
+            "entries": [{
+                "future_entry": "keep-me",
+                "item": {
+                    "id": "1",
+                    "config": {
+                        "session_id": "sess-1",
+                        "prompt": "ping",
+                        "trigger": { "at": 120 },
+                        "max_runs": 1
+                    },
+                    "next_run": 120,
+                    "runs": 0,
+                    "pause_reason": null
+                },
+                "history": []
+            }]
+        });
+        std::fs::write(&path, serde_json::to_vec(&input)?)?;
+        let loaded = load_registry(&path, 0).await?;
+        loaded.save(path.clone()).await?;
+        let rewritten: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(rewritten["future_root"], json!({ "enabled": true }));
+        assert_eq!(rewritten["entries"][0]["future_entry"], "keep-me");
         Ok(())
     }
 }

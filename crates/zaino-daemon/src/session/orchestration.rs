@@ -272,13 +272,8 @@ impl SessionManager {
             }
         };
         if !delivered {
-            if let Some(origin) = &mut run
-                && origin.mode.is_some()
-            {
-                let allowed = result_mode(origin).await;
-                if origin.mode != allowed {
-                    origin.mode = None;
-                }
+            if let Some(origin) = &mut run {
+                origin.mode = result_mode(origin).await;
             }
             match self
                 .submit(

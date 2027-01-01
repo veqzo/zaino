@@ -179,12 +179,7 @@ pub(super) async fn start_with_github(
             let stop = shutdown.clone();
             tokio::spawn(async move { sessions.read_tickets(config, stop).await })
         });
-        let heartbeats = state.heartbeats.clone();
-        let delivery = tokio::spawn(
-            sessions
-                .clone()
-                .forward_results(async move |run| heartbeats.result_mode(run).await),
-        );
+        let delivery = tokio::spawn(state.heartbeats.clone().forward_results(sessions.clone()));
         let mut conn_tasks = tokio::task::JoinSet::new();
         super::relay::spawn(&state, &mut conn_tasks);
         accept_connections(

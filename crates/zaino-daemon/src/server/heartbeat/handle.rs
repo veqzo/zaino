@@ -5,7 +5,14 @@ use super::{
 use crate::server::handlers::parse_required_params;
 
 impl Handle {
-    pub(in crate::server) async fn result_mode(&self, run: &super::Run) -> Option<String> {
+    pub(in crate::server) async fn forward_results(self, sessions: Arc<SessionManager>) {
+        sessions
+            .forward_results(async |run| self.result_mode(run).await)
+            .await;
+    }
+
+    async fn result_mode(&self, run: &super::Run) -> Option<String> {
+        let requested = run.mode.as_deref()?;
         self.send(Operation::ResultMode(
             run.heartbeat.clone(),
             run.started_at.unwrap_or(run.scheduled_at),
@@ -13,6 +20,7 @@ impl Handle {
         .await
         .ok()?
         .as_str()
+        .filter(|id| *id == requested)
         .map(str::to_owned)
     }
 

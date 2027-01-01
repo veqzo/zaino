@@ -4,45 +4,89 @@ use super::{
     verify_and_resolve_common_dir, with_isolated_checkout,
 };
 use anyhow::{Context, ensure};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+
+fn has_private_changes(entries: &[u8], status: &[u8]) -> bool {
+    let skipped: HashSet<_> = entries
+        .split(|byte| *byte == 0)
+        .filter(|entry| matches!(entry.first(), Some(b'S' | b's')))
+        .filter_map(|entry| entry.splitn(2, |byte| *byte == b'\t').nth(1))
+        .collect();
+    // A sparse checkout omits skipped paths that the private index expects.
+    status.split(|byte| *byte == 0).any(|record| {
+        !record.is_empty()
+            && !record
+                .strip_prefix(b" D ")
+                .is_some_and(|path| skipped.contains(path))
+    })
+}
+
 fn check_checkout(programs: &ProgramTable, repo: &IsolatedCheckout, force: bool) -> Result<()> {
     let entries = repo
         .run(
             programs,
-            &["ls-files", "--stage", "-z"],
+            &["ls-files", "-v", "--stage", "-z"],
             WorkspaceGitAccess::ReadOnly,
         )
         .context("Cannot verify Git checkout state")?;
-    let submodules = entries
-        .stdout
-        .split(|byte| *byte == 0)
-        .any(|entry| entry.starts_with(b"160000 "));
+    let mut submodules = false;
+    let mut flagged = false;
+    for entry in entries.stdout.split(|byte| *byte == 0) {
+        submodules |= matches!(entry, [_, b' ', rest @ ..] if rest.starts_with(b"160000 "));
+        // -v uses S for skip-worktree and lowercase tags for assume-unchanged.
+        flagged |= matches!(entry.first(), Some(b'S' | b'a'..=b'z'));
+    }
     // Recursive status loads each submodule's own config, so
     // `--ignore-submodules=dirty` keeps it out of the submodules.
-    let status = repo
-        .run(
-            programs,
-            &[
-                "status",
-                "--porcelain=v1",
-                "--untracked-files=all",
-                "--ignore-submodules=dirty",
-            ],
-            WorkspaceGitAccess::ReadOnly,
-        )
-        .context("Cannot verify Git checkout state")?;
+    let status = |checkout: &IsolatedCheckout| {
+        checkout
+            .run(
+                programs,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--no-renames",
+                    "--untracked-files=all",
+                    "--ignore-submodules=dirty",
+                ],
+                WorkspaceGitAccess::ReadOnly,
+            )
+            .context("Cannot verify Git checkout state")
+    };
+    let mut result = status(repo)?;
     if force {
         return Ok(());
+    }
+    // Keep staged changes from the real index. Only a clean result can hide
+    // edits that require a second comparison against an unflagged HEAD.
+    let mut dirty = !result.stdout.is_empty();
+    if flagged && !dirty && result.stderr.is_empty() {
+        let private = IsolatedCheckout {
+            directory: repo.directory.clone(),
+            worktree: repo.worktree.clone(),
+            objects: repo.objects.clone(),
+            index: repo.directory.join("index"),
+        };
+        let read = private.run(
+            programs,
+            &["read-tree", "HEAD"],
+            WorkspaceGitAccess::Mutating,
+        )?;
+        ensure!(read.stderr.is_empty(), "Cannot build private Git index");
+        result = status(&private)?;
+        dirty = has_private_changes(&entries.stdout, &result.stdout);
     }
     let mut reasons = Vec::new();
     if submodules {
         reasons.push("contains submodules".to_owned());
     }
-    if !status.stdout.is_empty() {
+    if dirty {
         reasons.push("has uncommitted changes".to_owned());
     }
-    for output in [entries, status] {
+    for output in [entries, result] {
         if !output.stderr.is_empty() {
             let warning = crate::git::redact_git_text(output.stderr_lossy().trim());
             reasons.push(format!(

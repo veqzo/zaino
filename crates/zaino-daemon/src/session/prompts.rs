@@ -501,20 +501,7 @@ impl SessionManager {
                 continue;
             }
 
-            if let Some(asking) = mode {
-                if guard
-                    .dto
-                    .mode
-                    .as_ref()
-                    .is_none_or(|m| m.current_id != asking)
-                {
-                    let reason = zaino_protocol::DenialReason::AskingModeUnavailable;
-                    self.deny(&mut guard, reason);
-                    return Err(SessionError::UnattendedRefused(reason));
-                }
-            } else {
-                guard.unattended = None;
-            }
+            self.verify_prompt_mode(&mut guard, mode)?;
             self.record_prompt(&mut guard, source, &text, &mut paths)?;
             let turn_id = self.next_turn_seq.fetch_add(1, Ordering::Relaxed);
             guard.active_turn = Some(ActiveTurn {

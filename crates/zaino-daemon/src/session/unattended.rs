@@ -158,16 +158,7 @@ impl SessionManager {
                     reported: reported.current_id,
                 });
             }
-        } else if selected.is_err()
-            || entry
-                .record
-                .lock()
-                .await
-                .dto
-                .mode
-                .as_ref()
-                .is_none_or(|m| m.current_id != target)
-        {
+        } else if selected.is_err() {
             let mut record = entry.record.lock().await;
             self.deny(
                 &mut record,
@@ -178,6 +169,28 @@ impl SessionManager {
             ));
         }
 
+        Ok(())
+    }
+
+    pub(super) fn verify_prompt_mode(
+        &self,
+        record: &mut SessionRecord,
+        asking: Option<&str>,
+    ) -> Result<(), SessionError> {
+        let Some(asking) = asking else {
+            record.unattended = None;
+            return Ok(());
+        };
+        if record
+            .dto
+            .mode
+            .as_ref()
+            .is_none_or(|m| m.current_id != asking)
+        {
+            let reason = DenialReason::AskingModeUnavailable;
+            self.deny(record, reason);
+            return Err(SessionError::UnattendedRefused(reason));
+        }
         Ok(())
     }
 

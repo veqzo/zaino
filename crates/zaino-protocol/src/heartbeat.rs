@@ -147,7 +147,7 @@ pub const NOTIFY_TRIGGER_RUN_ENDED: &str = "trigger.run_ended";
 /// Identity shared by trigger lifecycle notifications.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriggerCreatedNotification {
-    /// Trigger kind: `"heartbeat"`, `"schedule"`, or `"pr_watch"`.
+    /// Trigger kind: `"heartbeat"`, `"schedule"`, `"pr_watch"`, or `"schedule_request"`.
     pub kind: String,
     /// Daemon-assigned identifier.
     pub id: String,

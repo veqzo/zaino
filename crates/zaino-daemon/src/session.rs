@@ -623,6 +623,7 @@ fn set_state(
             session_id: record.dto.id.clone(),
             seq: record.dto.latest_seq + 1,
             kind,
+            schedule_request: None,
         };
         record.writes.outbox.push(JsonRpcNotification::new(
             NOTIFY_SESSION_ATTENTION,

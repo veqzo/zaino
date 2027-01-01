@@ -2608,7 +2608,13 @@ async fn mcp_schedule_stores_inactive_request_until_approved() -> anyhow::Result
             && v["params"]["kind"] == "needs_you"
     })
     .await?;
-    assert_eq!(notice["params"]["kind"], "needs_you");
+    assert_eq!(notice["params"]["schedule_request"], request_id);
+    wait_for_notification(&mut ws, |v| {
+        v["method"] == zaino_protocol::NOTIFY_TRIGGER_CREATED
+            && v["params"]["kind"] == "schedule_request"
+            && v["params"]["id"] == request_id
+    })
+    .await?;
     let list = send_rpc(&mut ws, 7, "schedule.list", None).await?;
     assert_eq!(list["result"].as_array().context("list")?.len(), 0);
     let requests = send_rpc(&mut ws, 8, "schedule.request.list", None).await?;

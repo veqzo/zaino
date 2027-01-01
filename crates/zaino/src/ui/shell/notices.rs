@@ -109,6 +109,10 @@ impl ZainoShell {
     }
 
     pub(super) fn notify_session(&mut self, notice: &SessionAttention, cx: &mut Context<Self>) {
+        // The Triggers page names this event "Schedule needs approval".
+        if notice.schedule_request.is_some() {
+            return;
+        }
         let session = self
             .workspace_shell
             .model

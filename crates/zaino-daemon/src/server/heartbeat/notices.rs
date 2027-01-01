@@ -49,12 +49,36 @@ impl Registry {
                 self.notices.push(entry.notice(NOTIFY_TRIGGER_CREATED));
             }
         }
+        self.request_notices(previous);
         for entry in old.into_values() {
             if running.contains(&entry.item.id) {
                 self.notices.push(entry.notice(NOTIFY_TRIGGER_RUN_ENDED));
             }
             self.notices.push(entry.notice(NOTIFY_TRIGGER_DELETED));
         }
+    }
+
+    fn request_notices(&mut self, previous: &Self) {
+        let notice = |method, id: &str| {
+            JsonRpcNotification::new(
+                method,
+                serde_json::json!({"id":id,"kind":"schedule_request"}),
+            )
+        };
+        let waiting =
+            |registry: &Self, id: &str| registry.schedule_requests.iter().any(|r| r.id == id);
+        let created = self
+            .schedule_requests
+            .iter()
+            .filter(|r| !waiting(previous, &r.id))
+            .map(|r| notice(NOTIFY_TRIGGER_CREATED, &r.id));
+        let removed = previous
+            .schedule_requests
+            .iter()
+            .filter(|r| !waiting(self, &r.id))
+            .map(|r| notice(NOTIFY_TRIGGER_DELETED, &r.id));
+        let notices: Vec<_> = created.chain(removed).collect();
+        self.notices.extend(notices);
     }
 
     pub(super) fn observe_changes(&mut self, event: UsageEvent, now: i64) -> bool {

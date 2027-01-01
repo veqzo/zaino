@@ -128,6 +128,7 @@ pub(super) fn notify_attention(
             session_id,
             seq,
             kind: AttentionKind::NeedsYou,
+            schedule_request: Some(seq.to_string()),
         })
     {
         drop(notifier.send(JsonRpcNotification::new(NOTIFY_SESSION_ATTENTION, payload)));
@@ -297,6 +298,36 @@ mod tests {
         assert_eq!(
             rewritten["schedule_requests"][0]["state"],
             SCHEDULE_REQUEST_WAITING
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_denied_request_is_announced_to_clients() -> anyhow::Result<()> {
+        let mut registry = Registry::default();
+        let config: ScheduleCreate = serde_json::from_value(json!({
+            "workspace_id": "ws1", "role": "lead", "prompt": "audit",
+            "trigger": {"cron": "* * * * *"}
+        }))?;
+        let (request, _) = registry
+            .store_schedule_request(config, "/repo".into(), "s1".into(), 0)
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        let mut updated = registry.clone();
+        updated
+            .deny_schedule_request(Some(json!({"id": request.id})))
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        updated.command_notices(&registry, None, &HashSet::new());
+        let sent: Vec<_> = updated
+            .notices
+            .iter()
+            .map(|n| (n.method.as_str(), n.params.clone()))
+            .collect();
+        assert_eq!(
+            sent,
+            [(
+                zaino_protocol::NOTIFY_TRIGGER_DELETED,
+                Some(json!({"id": request.id, "kind": "schedule_request"}))
+            )]
         );
         Ok(())
     }

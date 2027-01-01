@@ -1113,6 +1113,9 @@ pub struct SessionAttention {
     pub seq: u64,
     /// Reason to notify.
     pub kind: AttentionKind,
+    /// Set when a Schedule request of this Session waits for the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_request: Option<String>,
 }
 
 /// Daemon-reported Session state.

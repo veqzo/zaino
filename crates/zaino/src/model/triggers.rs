@@ -469,7 +469,6 @@ pub(crate) struct TriggersViewModel {
     pub(crate) new_menu_open: bool,
     pub(crate) row_menu: Option<TriggerKey>,
     pub(crate) confirm_delete: Option<PendingDelete>,
-    pub(crate) schedule_cap: Option<u32>,
     load_generation: u64,
 }
 
@@ -506,7 +505,6 @@ impl TriggersViewModel {
             new_menu_open: false,
             row_menu: None,
             confirm_delete: None,
-            schedule_cap: None,
             load_generation: 0,
         }
     }
@@ -586,19 +584,6 @@ impl TriggersViewModel {
 
     pub(crate) fn latest_run(&self, key: &TriggerKey) -> Option<&HeartbeatRun> {
         self.histories.get(key)?.last()
-    }
-
-    pub(crate) fn active_schedule_count(&self) -> usize {
-        self.snapshot
-            .schedules
-            .iter()
-            .filter(|s| s.pause_reason.is_none())
-            .count()
-    }
-
-    pub(crate) fn schedule_cap_reached(&self) -> Option<u32> {
-        let cap = self.schedule_cap?;
-        (self.active_schedule_count() >= cap as usize).then_some(cap)
     }
 
     pub(crate) async fn fetch_all(

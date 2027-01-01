@@ -248,6 +248,9 @@ pub struct ScheduleRequest {
     pub content_hash: String,
     /// Approval state (`"waiting_for_approval"`).
     pub state: String,
+    /// The active Schedule cap, set by `schedule.request.list` while it blocks an approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_reached: Option<u32>,
 }
 
 /// Parameters for `schedule.request.approve`.

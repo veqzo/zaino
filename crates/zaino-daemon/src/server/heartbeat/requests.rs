@@ -84,6 +84,7 @@ impl Registry {
             requested_at: now,
             content_hash,
             state: SCHEDULE_REQUEST_WAITING.to_owned(),
+            cap_reached: None,
         };
         let mut waiting = self.schedule_requests.clone();
         waiting.push(request.clone());
@@ -97,9 +98,24 @@ impl Registry {
         Ok((request, seq))
     }
 
-    pub(super) fn list_schedule_requests(&self, params: Option<Value>) -> Reply {
+    pub(super) fn list_schedule_requests(
+        &self,
+        params: Option<Value>,
+        running: &HashSet<String>,
+    ) -> Reply {
         crate::server::handlers::reject_unexpected_params(params)?;
-        encode(&self.schedule_requests)
+        let cap_reached = self
+            .reached_schedule_cap(running)
+            .map(|cap| u32::try_from(cap).unwrap_or(u32::MAX));
+        let listed: Vec<_> = self
+            .schedule_requests
+            .iter()
+            .map(|request| ScheduleRequest {
+                cap_reached,
+                ..request.clone()
+            })
+            .collect();
+        encode(listed)
     }
 
     pub(super) fn deny_schedule_request(&mut self, params: Option<Value>) -> Reply {
@@ -182,7 +198,7 @@ pub(super) async fn handle_command(
                 })
             }),
         super::Operation::Request(Method::ScheduleRequestList, params) => updated
-            .list_schedule_requests(params.clone())
+            .list_schedule_requests(params.clone(), ctx.active_ids)
             .map(|reply| CommandOutcome {
                 reply,
                 save: false,
@@ -392,7 +408,7 @@ mod tests {
             drop(registry.store_schedule_request(config.clone(), "/repo".into(), "s1".into(), 0));
         }
         let listed = registry
-            .list_schedule_requests(None)
+            .list_schedule_requests(None, &HashSet::new())
             .map_err(|e| anyhow::anyhow!(e.message))?;
         assert!(!registry.schedule_requests.is_empty());
         assert!(serde_json::to_vec(&listed)?.len() < zaino_protocol::MAX_FRAME_SIZE_BYTES / 2 + 1);
@@ -411,6 +427,34 @@ mod tests {
         };
         let hash = |config| request_hash(config, "/repo").map_err(|e| anyhow::anyhow!(e.message));
         assert_ne!(hash(&config)?, hash(&capped)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_listed_request_says_when_the_schedule_cap_blocks_approval() -> anyhow::Result<()> {
+        let mut registry = Registry::default();
+        let running = HashSet::new();
+        let (request, _) = registry
+            .store_schedule_request(schedule(json!({}))?, "/repo".into(), "s1".into(), 0)
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        let listed = |registry: &Registry| {
+            registry
+                .list_schedule_requests(None, &HashSet::new())
+                .map_err(|e| anyhow::anyhow!(e.message))
+        };
+        for _ in 0..10 {
+            assert_eq!(listed(&registry)?[0].get("cap_reached"), None);
+            registry
+                .create(
+                    Target::Schedule(request.config.clone()),
+                    None,
+                    None,
+                    0,
+                    &running,
+                )
+                .map_err(|e| anyhow::anyhow!(e.message))?;
+        }
+        assert_eq!(listed(&registry)?[0]["cap_reached"], 10);
         Ok(())
     }
 }

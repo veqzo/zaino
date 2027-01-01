@@ -265,17 +265,25 @@ fn encode(value: impl Serialize) -> Reply {
 }
 
 impl Registry {
-    fn check_capacity(&self, running: &std::collections::HashSet<String>) -> Result<(), Error> {
-        if self
+    /// The active Schedule cap, when no further Schedule fits under it.
+    pub(super) fn reached_schedule_cap(
+        &self,
+        running: &std::collections::HashSet<String>,
+    ) -> Option<usize> {
+        let active = self
             .entries
             .iter()
             .filter(|e| {
                 e.item.config.schedule()
                     && (e.active() || e.paused_for.is_some() || running.contains(&e.item.id))
             })
-            .count()
-            >= self.limits.schedules()
-        {
+            .count();
+        let cap = self.limits.schedules();
+        (active >= cap).then_some(cap)
+    }
+
+    fn check_capacity(&self, running: &std::collections::HashSet<String>) -> Result<(), Error> {
+        if self.reached_schedule_cap(running).is_some() {
             return Err(Error::invalid_params("active Schedule cap reached"));
         }
         Ok(())

@@ -688,6 +688,7 @@ mod tests {
             requested_at: 1_800_000_000,
             content_hash: "hash-v1".into(),
             state: zaino_protocol::SCHEDULE_REQUEST_WAITING.into(),
+            cap_reached: None,
         }]);
         let (window, rt) = open_triggers_shell(app, mock.clone()).await;
         wait_for(app, window, &rt, |m| {
@@ -805,6 +806,7 @@ mod tests {
             requested_at: 1_800_000_000,
             content_hash: "h1".into(),
             state: zaino_protocol::SCHEDULE_REQUEST_WAITING.into(),
+            cap_reached: None,
         }]);
         window
             .update(app, |shell, _, cx| {
@@ -915,6 +917,7 @@ mod tests {
             requested_at: 1_800_000_000,
             content_hash: "hash-v1".into(),
             state: zaino_protocol::SCHEDULE_REQUEST_WAITING.into(),
+            cap_reached: None,
         }]);
         let (window, rt) = open_triggers_shell(app, mock.clone()).await;
         wait_for(app, window, &rt, |m| {
@@ -941,6 +944,7 @@ mod tests {
             requested_at: 1_800_000_000,
             content_hash: "hash-v2".into(),
             state: zaino_protocol::SCHEDULE_REQUEST_WAITING.into(),
+            cap_reached: None,
         }]);
         window
             .update(app, |shell, _, cx| {
@@ -1269,6 +1273,7 @@ mod tests {
             requested_at: 1_800_000_000,
             content_hash: "hash-v1".into(),
             state: zaino_protocol::SCHEDULE_REQUEST_WAITING.into(),
+            cap_reached: None,
         }]);
         window.update(&mut app, |shell, _, cx| {
             shell.reload_triggers(cx);
@@ -1433,6 +1438,7 @@ mod tests {
             requested_at: 1_800_000_000,
             content_hash: "h1".into(),
             state: zaino_protocol::SCHEDULE_REQUEST_WAITING.into(),
+            cap_reached: None,
         }
     }
 
@@ -1467,5 +1473,17 @@ mod tests {
         assert!(view.debug_bounds("triggers-disconnected").is_some());
         assert!(view.debug_bounds("trigger-card-1").is_some());
         assert!(view.debug_bounds("trigger-menu-1").is_none());
+    }
+
+    #[gpui::test]
+    async fn a_request_over_the_schedule_cap_says_so(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        let mut request = sample_request("req-1");
+        request.cap_reached = Some(10);
+        mock.set_schedule_requests(vec![request]);
+        let (window, rt) = open_triggers_shell(app, mock).await;
+        wait_for(app, window, &rt, |m| m.snapshot.schedule_requests.len() == 1);
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        assert!(view.debug_bounds("schedule-request-cap").is_some());
     }
 }

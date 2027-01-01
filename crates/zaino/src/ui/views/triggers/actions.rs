@@ -115,7 +115,13 @@ impl TriggersPage {
             hash == &content_hash
                 && cx.background_executor().now().duration_since(*seen) >= requests::APPROVE_GUARD
         });
-        if !ready || self.model.schedule_cap_reached().is_some() {
+        let capped = self
+            .model
+            .snapshot
+            .schedule_requests
+            .iter()
+            .any(|request| request.id == id && request.cap_reached.is_some());
+        if !ready || capped {
             return;
         }
         self.model.busy_request = Some(id.clone());

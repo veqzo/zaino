@@ -61,7 +61,6 @@ pub(super) fn render_waiting_section(
         return None;
     }
     let count = model.snapshot.schedule_requests.len();
-    let cap_reached = model.schedule_cap_reached();
     let mut section = div()
         .debug_selector(|| "triggers-waiting-section".into())
         .flex()
@@ -100,7 +99,6 @@ pub(super) fn render_waiting_section(
             is_first,
             guard_ready,
             changed,
-            cap_reached,
             connected,
             window,
             cx,
@@ -121,7 +119,6 @@ fn render_request_card(
     is_first: bool,
     guard_ready: bool,
     changed: bool,
-    cap_reached: Option<u32>,
     connected: bool,
     window: &mut Window,
     cx: &mut Context<TriggersPage>,
@@ -141,7 +138,7 @@ fn render_request_card(
     let (asker_name, asker_exists) = model.session_title(&req.requested_by);
     let prompt_safe = escape_hidden_chars(&req.config.prompt);
     let busy = model.busy_request.as_deref() == Some(req.id.as_str());
-    let approve_enabled = connected && !busy && guard_ready && cap_reached.is_none();
+    let approve_enabled = connected && !busy && guard_ready && req.cap_reached.is_none();
     let deny_enabled = connected && !busy;
 
     let asker_id = req.requested_by.clone();
@@ -214,7 +211,7 @@ fn render_request_card(
                     .child("This request changed. Read it again."),
             )
         })
-        .when_some(cap_reached, |el, cap| {
+        .when_some(req.cap_reached, |el, cap| {
             el.child(
                 div()
                     .debug_selector(|| "schedule-request-cap".into())

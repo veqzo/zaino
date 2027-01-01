@@ -706,6 +706,15 @@ impl Agent<'_> {
         Ok(None)
     }
 
+    fn report_plan_mode(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        send_session_update(
+            &mut self.stdout,
+            &self.session_id,
+            &json!({"sessionUpdate":"current_mode_update","currentModeId":"plan"}),
+        )?;
+        Ok(())
+    }
+
     fn set_selection(
         &mut self,
         id: Option<Value>,
@@ -725,11 +734,7 @@ impl Agent<'_> {
         let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
         if accepted {
             if self.scenario == "wrong_mode" {
-                send_session_update(
-                    &mut self.stdout,
-                    &self.session_id,
-                    &json!({"sessionUpdate":"current_mode_update","currentModeId":"plan"}),
-                )?;
+                self.report_plan_mode()?;
             } else if self.bad_behavior == Some(BadBehavior::ReportsDifferentSelection) {
                 let update = if method == "session/set_model" {
                     json!({
@@ -1037,11 +1042,7 @@ impl Agent<'_> {
                     || matches!(prompt_text, "wait for child" | "fail after child") =>
             {
                 if self.scenario == "leave_asking" {
-                    send_session_update(
-                        &mut self.stdout,
-                        &self.session_id,
-                        &json!({"sessionUpdate":"current_mode_update","currentModeId":"plan"}),
-                    )?;
+                    self.report_plan_mode()?;
                 }
                 send_update(&mut self.stdout, &self.session_id, "holding open")?;
                 while let Ok(Some(next_msg)) = self.rx.recv() {

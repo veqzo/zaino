@@ -235,6 +235,11 @@ impl SessionManager {
                 reported,
             });
         }
+        if kind == SelectionKind::Mode
+            && let Some(context) = entry.record.lock().await.unattended.as_mut()
+        {
+            context.restore = Some(id);
+        }
         Ok(dto)
     }
 }

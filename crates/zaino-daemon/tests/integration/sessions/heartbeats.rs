@@ -330,6 +330,8 @@ async fn unattended_turn_forces_asking_mode_and_restores_user_choice() -> anyhow
     })
     .await?;
     wait_for_event(&mut ws, |e| e["event"]["state"] == "idle").await?;
+    let idle = rpc(&mut ws, METHOD_SESSION_GET, json!({"session_id":session})).await?;
+    assert_eq!(idle["session"]["mode"]["current_id"], "default");
     let mut observer = h.connect().await?;
     initialize_v3(&mut observer, 1).await?;
     rpc(

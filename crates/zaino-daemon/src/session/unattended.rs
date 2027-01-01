@@ -149,7 +149,15 @@ impl SessionManager {
             .switch_selection(agent_session_id, kind, target.clone(), config, reports)
             .await;
         if mode.is_none() {
-            selected?;
+            if let Some(reported) = selected?.mode
+                && reported.current_id != target
+            {
+                return Err(SessionError::SelectionMismatch {
+                    kind: kind.name(),
+                    requested: target,
+                    reported: reported.current_id,
+                });
+            }
         } else if selected.is_err()
             || entry
                 .record

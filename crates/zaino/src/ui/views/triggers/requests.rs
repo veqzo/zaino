@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, Div, InteractiveElement as _, ParentElement as _, SharedString,
+    Context, Div, InteractiveElement as _, ParentElement as _, ScrollAnchor, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use zaino_protocol::ScheduleRequest;
@@ -32,13 +32,16 @@ pub(crate) struct TriggerNotice {
 impl TriggersPage {
     pub(crate) fn reveal_target(&mut self, target: TriggerNoticeTarget, cx: &mut Context<Self>) {
         match target {
-            TriggerNoticeTarget::Trigger(key) => {
+            TriggerNoticeTarget::Trigger(ref key) => {
+                let key = key.clone();
+                self.reveal = Some(target);
                 self.model.expanded = Some(key.clone());
                 self.details_opened_at = Some(cx.background_executor().now());
                 self.load_history(key, cx);
                 cx.notify();
             }
             TriggerNoticeTarget::ScheduleRequest(_) => {
+                self.reveal = Some(target);
                 self.model.expanded = None;
                 self.reload(cx);
             }
@@ -48,9 +51,14 @@ impl TriggersPage {
 
 pub(super) const APPROVE_GUARD: Duration = Duration::from_millis(500);
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Renders the request cards with their approval and reveal state"
+)]
 pub(super) fn render_waiting_section(
     model: &TriggersViewModel,
     shown_at: &std::collections::BTreeMap<String, (String, Instant)>,
+    mut anchor: Option<(&str, ScrollAnchor)>,
     changed_notice: Option<&str>,
     now: Instant,
     connected: bool,
@@ -93,7 +101,10 @@ pub(super) fn render_waiting_section(
             hash == &req.content_hash && now.duration_since(*seen) >= APPROVE_GUARD
         });
         let changed = changed_notice == Some(req.id.as_str());
-        section = section.child(render_request_card(
+        let card_anchor = anchor
+            .take_if(|(id, _)| *id == req.id)
+            .map(|(_, anchor)| anchor);
+        let card = render_request_card(
             req,
             model,
             is_first,
@@ -102,7 +113,13 @@ pub(super) fn render_waiting_section(
             connected,
             window,
             cx,
-        ));
+        );
+        section = section.child(
+            div()
+                .id(SharedString::from(format!("request-reveal-{}", req.id)))
+                .anchor_scroll(card_anchor)
+                .child(card),
+        );
     }
 
     Some(section)

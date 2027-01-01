@@ -1579,4 +1579,41 @@ mod tests {
             })
             .expect("read row state");
     }
+
+    #[gpui::test]
+    async fn a_notification_click_scrolls_its_row_into_view(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let template = mock.heartbeat_list().await.expect("list").remove(0);
+        mock.set_heartbeats(
+            (101..161)
+                .map(|id| {
+                    let mut item = template.clone();
+                    item.id = id.to_string();
+                    item
+                })
+                .collect(),
+        );
+        let (window, rt) = open_triggers_shell(app, mock).await;
+        wait_for(app, window, &rt, |m| m.snapshot.heartbeats.len() == 60);
+        app.run_until_parked_with_frame();
+
+        window
+            .update(app, |shell, window, cx| {
+                let target = TriggerKey::new(TriggerKind::Heartbeat, "160");
+                shell.handle_trigger_notice_click(TriggerNoticeTarget::Trigger(target), window, cx);
+            })
+            .expect("click notification");
+        for _ in 0..4 {
+            rt.block_on(tokio::task::yield_now());
+            app.run_until_parked_with_frame();
+        }
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        let height = view.update(|window, _| window.viewport_size().height);
+        let row = view.debug_bounds("trigger-card-160").expect("row");
+        assert!(
+            row.top() >= gpui::px(0.0) && row.bottom() <= height,
+            "{row:?}"
+        );
+    }
 }

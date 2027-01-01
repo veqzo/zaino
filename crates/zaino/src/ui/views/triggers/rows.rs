@@ -2,8 +2,8 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, Div, InteractiveElement as _, MouseButton, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div,
+    Context, Div, InteractiveElement as _, MouseButton, ParentElement as _, ScrollAnchor,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use zaino_protocol::{Heartbeat, PrWatch, Schedule};
 
@@ -35,6 +35,7 @@ pub(super) struct RowItem<'a> {
     pub(super) created_by: Option<&'a str>,
     pub(super) paused: bool,
     pub(super) session_id: Option<&'a str>,
+    pub(super) anchor: Option<ScrollAnchor>,
 }
 
 pub(super) fn collect_heartbeat_items<'a>(
@@ -157,6 +158,7 @@ fn heartbeat_row_item<'a>(
         created_by: item.created_by.as_deref(),
         paused: item.pause_reason.is_some(),
         session_id: Some(&item.config.session_id),
+        anchor: None,
     }
 }
 
@@ -205,6 +207,7 @@ fn schedule_row_item<'a>(
         created_by: item.created_by.as_deref(),
         paused: item.pause_reason.is_some(),
         session_id: None,
+        anchor: None,
     }
 }
 
@@ -240,6 +243,7 @@ fn pr_watch_row_item<'a>(
         created_by: item.created_by.as_deref(),
         paused: item.pause_reason.is_some(),
         session_id: Some(&item.config.session_id),
+        anchor: None,
     }
 }
 
@@ -345,6 +349,7 @@ fn render_row(
             key.kind, key.id
         )))
         .debug_selector(move || format!("trigger-card-{selector_id}"))
+        .anchor_scroll(item.anchor.clone())
         .relative()
         .h(unit(44.0))
         .px(unit(10.0))

@@ -18,7 +18,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use create_form::TriggersFocus;
 use gpui::{
     Context, Div, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Window, div,
+    ScrollAnchor, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
@@ -49,6 +49,9 @@ pub(crate) struct TriggersPage {
     request_shown_at: BTreeMap<String, (String, Instant)>,
     changed_request_notice: Option<String>,
     announced: announce::Announced,
+    scroll: ScrollHandle,
+    /// The target of a clicked notification, until it was drawn once.
+    reveal: Option<TriggerNoticeTarget>,
     pub(super) details_opened_at: Option<Instant>,
     pub(super) countdown_active: bool,
     fonts: FontFamilies,
@@ -67,6 +70,8 @@ impl TriggersPage {
             request_shown_at: BTreeMap::new(),
             changed_request_notice: None,
             announced: announce::Announced::default(),
+            scroll: ScrollHandle::new(),
+            reveal: None,
             details_opened_at: None,
             countdown_active: false,
             fonts,
@@ -389,9 +394,28 @@ impl Render for TriggersPage {
             column = column.child(error_line(format!("Could not load triggers: {error}")));
         }
 
+        let reveal = self
+            .reveal
+            .clone()
+            .map(|target| (target, ScrollAnchor::for_handle(self.scroll.clone())));
+        let mut request_anchor = None;
+        if let Some((TriggerNoticeTarget::ScheduleRequest(id), anchor)) = &reveal
+            && self
+                .model
+                .snapshot
+                .schedule_requests
+                .iter()
+                .any(|r| r.id == *id)
+        {
+            request_anchor = Some((id.as_str(), anchor.clone()));
+            self.reveal = None;
+            scroll_after_frame(anchor, window, cx);
+        }
+
         if let Some(waiting) = requests::render_waiting_section(
             &self.model,
             &self.request_shown_at,
+            request_anchor,
             self.changed_request_notice.as_deref(),
             now_instant,
             connected,
@@ -415,9 +439,20 @@ impl Render for TriggersPage {
             if active {
                 crate::ui::next_motion_frame(window);
             }
-            let hb = rows::collect_heartbeat_items(&self.model, now_secs);
-            let sc = rows::collect_schedule_items(&self.model, now_secs);
-            let pw = rows::collect_pr_watch_items(&self.model, now_secs);
+            let mut hb = rows::collect_heartbeat_items(&self.model, now_secs);
+            let mut sc = rows::collect_schedule_items(&self.model, now_secs);
+            let mut pw = rows::collect_pr_watch_items(&self.model, now_secs);
+            if let Some((TriggerNoticeTarget::Trigger(key), anchor)) = &reveal
+                && let Some(item) = hb
+                    .iter_mut()
+                    .chain(&mut sc)
+                    .chain(&mut pw)
+                    .find(|item| item.key == *key)
+            {
+                item.anchor = Some(anchor.clone());
+                self.reveal = None;
+                scroll_after_frame(anchor, window, cx);
+            }
             if let Some(sec) = rows::render_section(
                 TriggerKind::Heartbeat,
                 hb,
@@ -473,8 +508,9 @@ impl Render for TriggersPage {
                     }
                 }),
             )
-            .child(crate::ui::scrollbar::scrolled(
+            .child(crate::ui::scrollbar::scrolled_with(
                 "triggers-page-scroll",
+                self.scroll.clone(),
                 div()
                     .id("triggers-page-scroll")
                     .size_full()
@@ -483,6 +519,8 @@ impl Render for TriggersPage {
                     .py(unit(20.0))
                     .flex()
                     .justify_center()
+                    // A stretched column would end at the view and leave nothing to scroll.
+                    .items_start()
                     .child(column),
             ));
 
@@ -505,6 +543,13 @@ impl Render for TriggersPage {
 
         root
     }
+}
+
+/// Scrolls after this frame, when the anchored element has its place.
+fn scroll_after_frame(anchor: &ScrollAnchor, window: &mut Window, cx: &mut Context<TriggersPage>) {
+    anchor.scroll_to(window, cx);
+    let view = cx.entity_id();
+    window.on_next_frame(move |_, cx| cx.notify(view));
 }
 
 pub(super) fn error_line(text: String) -> Div {

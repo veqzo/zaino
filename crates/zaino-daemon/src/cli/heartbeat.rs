@@ -535,6 +535,13 @@ fn request(method: Method, params: Value) -> Result<Value> {
                 "client_version": env!("CARGO_PKG_VERSION")
             });
             let init = call(&mut socket, 1, Method::Initialize, client).await?;
+            if let Some(server_version) = init["protocol_version"].as_u64()
+                && server_version != u64::from(PROTOCOL_VERSION)
+            {
+                anyhow::bail!(
+                    "protocol version mismatch: client={PROTOCOL_VERSION}, daemon={server_version}"
+                );
+            }
             let proof = serde_json::from_value(init["daemon_proof"].clone())?;
             ensure!(
                 auth.verify_daemon_proof(&nonce, &proof),
@@ -567,6 +574,12 @@ async fn call(
         let mut response: Value = serde_json::from_str(message.to_text()?)?;
         if response["id"] == id {
             if let Some(error) = response.get("error") {
+                if error["code"] == zaino_protocol::INCOMPATIBLE_VERSION {
+                    let message = error["message"]
+                        .as_str()
+                        .unwrap_or("incompatible protocol version");
+                    anyhow::bail!("protocol version mismatch: {message}");
+                }
                 anyhow::bail!("{error}")
             }
             return Ok(response["result"].take());

@@ -299,3 +299,122 @@ async fn cli_manages_schedule_requests_and_requires_yes_without_tty() -> anyhow:
     h.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn cli_reports_no_running_daemon() -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    drop(listener);
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("data"))?;
+    let token_path = root.join("data/auth-token");
+    std::fs::write(&token_path, "dummy-token-no-daemon")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let output = tokio::time::timeout(
+        WATCHDOG,
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+            .kill_on_drop(true)
+            .env("ZAINO_HOME", root)
+            .env("ZAINO_STORE_DIR", root.join(".zaino"))
+            .env("ZAINO_CONFIG_DIR", root.join("config"))
+            .env("ZAINO_DATA_DIR", root.join("data"))
+            .env("ZAINO_BIND", addr.to_string())
+            .args(["heartbeat", "list"])
+            .output(),
+    )
+    .await??;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no running Daemon"), "{stderr}");
+    assert!(!stderr.contains("dummy-token-no-daemon"), "{stderr}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_reports_refused_token_without_disclosing_token() -> anyhow::Result<()> {
+    let (_clock, h, _ws, _session) = heartbeats::fixture("echo").await?;
+    let wrong_token = "wrong-fixture-token-527"; // secret-scan:allow
+    let token_path = h.tmp.path().join("data/auth-token");
+    std::fs::write(&token_path, wrong_token)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let output = cli(&h, &["heartbeat", "list"]).await?;
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("refused") && stderr.contains("token"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains(wrong_token) && !stderr.contains(wrong_token));
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_reports_protocol_version_mismatch() -> anyhow::Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("data"))?;
+    let token = "proto-mismatch-fixture-527"; // secret-scan:allow
+    let token_path = root.join("data/auth-token");
+    std::fs::write(&token_path, token)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut ws = tokio_tungstenite::accept_async(stream).await?;
+        if let Some(Ok(Message::Text(text))) = ws.next().await {
+            let req: Value = serde_json::from_str(&text)?;
+            let err = zaino_protocol::JsonRpcError::incompatible_version(
+                zaino_protocol::PROTOCOL_VERSION,
+                zaino_protocol::PROTOCOL_VERSION + 1,
+            );
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "error": err,
+            });
+            ws.send(Message::Text(reply.to_string().into())).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let output = tokio::time::timeout(
+        WATCHDOG,
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+            .kill_on_drop(true)
+            .env("ZAINO_HOME", root)
+            .env("ZAINO_STORE_DIR", root.join(".zaino"))
+            .env("ZAINO_CONFIG_DIR", root.join("config"))
+            .env("ZAINO_DATA_DIR", root.join("data"))
+            .env("ZAINO_BIND", addr.to_string())
+            .args(["heartbeat", "list"])
+            .output(),
+    )
+    .await??;
+    server.await??;
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("protocol version mismatch"), "{stderr}");
+    assert!(!stdout.contains(token) && !stderr.contains(token));
+    Ok(())
+}

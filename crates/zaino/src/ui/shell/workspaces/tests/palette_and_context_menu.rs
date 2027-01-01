@@ -221,6 +221,23 @@ async fn palette_opens_filters_navigates_and_runs_or_closes(app: &mut TestAppCon
 }
 
 #[gpui::test]
+async fn palette_keeps_matching_sessions_visible_when_many_actions_match(app: &mut TestAppContext) {
+    let (runtime, _, _, mut view, _, _) = two_workspace_fixture(app).await.unwrap();
+    open_palette(&runtime, &mut view);
+    view.simulate_input("e");
+    view.run_until_parked_with_frame();
+
+    let mut visible = |title: &str| {
+        (0..7).any(|index| {
+            let selector: &'static str = format!("palette-title-{index}-{title}").leak();
+            view.drawn_bounds(selector).is_some()
+        })
+    };
+    assert!(visible("Alpha session"), "matching Session was cut");
+    assert!(visible("Beta session"), "matching Session was cut");
+}
+
+#[gpui::test]
 async fn palette_keeps_newly_archived_session_before_list_refresh(app: &mut TestAppContext) {
     let (runtime, _, _, mut view, id, _) = two_workspace_fixture(app).await.unwrap();
     let row = wait_for(&runtime, &mut view, format!("session-{id}").leak());

@@ -34,16 +34,13 @@ async fn routes_only_to_addressed_peer() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn foreign_key_cannot_claim_known_id() -> anyhow::Result<()> {
-    let url = server(None)?;
-    let owner = identity(&[1; 32])?;
-    let mut registered = connect_daemon(&url, None, &owner).await?;
-    let mut peer = connect_client(&url, None, registered.id()).await?;
-    let foreign = identity(&[2; 32])?;
-    let (mut ws, _) = connect_async(&url).await?;
+type RegistrationSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn registration(url: &str, owner: &[u8]) -> anyhow::Result<(RegistrationSocket, Vec<u8>)> {
+    let (mut ws, _) = connect_async(url).await?;
     let mut claim = vec![1];
-    claim.extend(owner.public_key().as_ref());
+    claim.extend(owner);
     ws.send(Message::binary(claim)).await?;
     let challenge = ws
         .next()
@@ -51,8 +48,47 @@ async fn foreign_key_cannot_claim_known_id() -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("missing challenge"))??
         .into_data();
     assert_eq!(challenge.len(), 32);
-    ws.send(Message::binary(foreign.sign(&challenge).as_ref().to_vec()))
+    let proof = [
+        b"zaino/relay/registration/v1\0".as_slice(),
+        url.as_bytes(),
+        &challenge,
+    ]
+    .concat();
+    Ok((ws, proof))
+}
+
+#[tokio::test]
+async fn foreign_key_cannot_claim_known_id() -> anyhow::Result<()> {
+    let url = server(None)?;
+    let owner = identity(&[1; 32])?;
+    let mut registered = connect_daemon(&url, None, &owner).await?;
+    let mut peer = connect_client(&url, None, registered.id()).await?;
+    let foreign = identity(&[2; 32])?;
+    let (mut ws, proof) = registration(&url, owner.public_key().as_ref()).await?;
+    ws.send(Message::binary(foreign.sign(&proof).as_ref().to_vec()))
         .await?;
+    assert!(!matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
+    peer.send(peer.client_id(), &[1]).await?;
+    assert_eq!(registered.recv().await?.1, [1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn replayed_registration_cannot_replace_live_route() -> anyhow::Result<()> {
+    let url = server(None)?;
+    let owner = identity(&[1; 32])?;
+    let (mut original, proof) = registration(&url, owner.public_key().as_ref()).await?;
+    let signature = owner.sign(&proof).as_ref().to_vec();
+    original.send(Message::binary(signature.clone())).await?;
+    assert_eq!(
+        original.next().await.unwrap()?.into_data().as_ref(),
+        &[0; 8]
+    );
+    let mut registered = connect_daemon(&url, None, &owner).await?;
+    let mut peer = connect_client(&url, None, registered.id()).await?;
+    let (mut ws, fresh) = registration(&url, owner.public_key().as_ref()).await?;
+    assert_ne!(proof, fresh);
+    ws.send(Message::binary(signature)).await?;
     assert!(!matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
     peer.send(peer.client_id(), &[1]).await?;
     assert_eq!(registered.recv().await?.1, [1]);

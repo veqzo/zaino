@@ -523,7 +523,7 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
     let (lifetime, removed) = tokio::sync::oneshot::channel();
     {
         let mut map = if client == 0 {
-            routes.sockets.claim(id, &routes.peers).await
+            timeout(DEADLINE, routes.sockets.claim(id, &routes.peers)).await?
         } else {
             routes.peers.lock().await
         };

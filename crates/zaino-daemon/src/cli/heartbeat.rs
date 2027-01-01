@@ -2,10 +2,13 @@ use crate::{DaemonPaths, bridge, server};
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::{io::Write, time::Duration};
+use std::{
+    io::{BufRead, IsTerminal as _, Write},
+    time::Duration,
+};
 use zaino_protocol::{
-    Frame, HeartbeatCreate, Method, PROTOCOL_VERSION, PrWatchCreate, ScheduleCreate, TimeTrigger,
-    TriggerUpdate,
+    Frame, HeartbeatCreate, Method, PROTOCOL_VERSION, PrWatchCreate, ScheduleCreate,
+    ScheduleRequest, ScheduleRequestApprove, TimeTrigger, TriggerUpdate, escape_terminal_text,
 };
 
 #[derive(Debug, clap::Subcommand)]
@@ -22,11 +25,11 @@ pub(super) enum TriggerCommand {
 }
 
 impl TriggerCommand {
-    pub(super) fn run(self, out: &mut dyn Write) -> Result<()> {
+    pub(super) fn run(self, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
         match self {
             Self::Heartbeat(command) => command.run(out),
             Self::PrWatch(command) => command.run(out),
-            Self::Schedule(command) => command.run(out),
+            Self::Schedule(command) => command.run(out, err),
         }
     }
 }
@@ -228,6 +231,11 @@ pub(super) enum ScheduleCommand {
         #[arg(long)]
         max_runs: Option<u32>,
     },
+    /// Manage waiting Schedule requests from Sessions.
+    Request {
+        #[command(subcommand)]
+        command: ScheduleRequestCommand,
+    },
     List,
     Pause {
         id: String,
@@ -243,9 +251,27 @@ pub(super) enum ScheduleCommand {
     },
 }
 
+#[derive(Debug, clap::Subcommand)]
+pub(super) enum ScheduleRequestCommand {
+    /// List waiting Schedule requests.
+    List,
+    /// Show one waiting Schedule request in full.
+    Show { id: String },
+    /// Show a waiting Schedule request and approve it after confirmation.
+    Approve {
+        id: String,
+        /// Skip the confirmation prompt. Required without a terminal.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Deny and delete a waiting Schedule request.
+    Deny { id: String },
+}
+
 impl ScheduleCommand {
-    pub(super) fn run(self, out: &mut dyn Write) -> Result<()> {
+    pub(super) fn run(self, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
         let (method, params) = match self {
+            Self::Request { command } => return command.run(out, err),
             Self::Create {
                 mode,
                 workspace_id,
@@ -305,6 +331,98 @@ impl ScheduleCommand {
         send(method, params, out)
     }
 }
+impl ScheduleRequestCommand {
+    fn run(self, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
+        match self {
+            Self::List => send(Method::ScheduleRequestList, json!({}), out),
+            Self::Show { id } => {
+                let request = find_schedule_request(&id)?;
+                writeln!(out, "{}", serde_json::to_string(&request)?)?;
+                Ok(())
+            }
+            Self::Deny { id } => send(Method::ScheduleRequestDeny, json!({"id": id}), out),
+            Self::Approve { id, yes } => {
+                let request = find_schedule_request(&id)?;
+                write_schedule_request_preview(err, &request)?;
+                if !yes {
+                    let stdin = std::io::stdin();
+                    if !stdin.is_terminal() {
+                        anyhow::bail!(
+                            "`schedule request approve` needs a terminal to confirm the request; review it with `zaino-daemon schedule request show {id}`, then pass --yes"
+                        );
+                    }
+                    write!(err, "Approve this Schedule request? [y/N] ")?;
+                    err.flush()?;
+                    let mut answer = String::new();
+                    stdin.lock().read_line(&mut answer)?;
+                    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                        writeln!(out, "Approved 0 Schedule request(s).")?;
+                        return Ok(());
+                    }
+                }
+                send(
+                    Method::ScheduleRequestApprove,
+                    serde_json::to_value(ScheduleRequestApprove {
+                        id: request.id,
+                        content_hash: request.content_hash,
+                    })?,
+                    out,
+                )
+            }
+        }
+    }
+}
+
+fn find_schedule_request(id: &str) -> Result<ScheduleRequest> {
+    let list = request(Method::ScheduleRequestList, json!({}))?;
+    let requests: Vec<ScheduleRequest> = serde_json::from_value(list)?;
+    requests
+        .into_iter()
+        .find(|item| item.id == id)
+        .with_context(|| format!("unknown Schedule request: {id}"))
+}
+
+fn write_schedule_request_preview(out: &mut dyn Write, req: &ScheduleRequest) -> Result<()> {
+    let timezone = req.config.timezone.as_deref().unwrap_or("Daemon local");
+    let mode = req.config.mode.as_deref().unwrap_or("(default)");
+    let max_runs = req
+        .config
+        .max_runs
+        .map_or_else(|| "unlimited".to_owned(), |n| n.to_string());
+    let trigger = serde_json::to_string(&req.config.trigger)?;
+    writeln!(
+        out,
+        "Schedule request {} ({})",
+        escape_terminal_text(&req.id),
+        escape_terminal_text(&req.state)
+    )?;
+    writeln!(out, "  Repo: {}", escape_terminal_text(&req.repo))?;
+    writeln!(
+        out,
+        "  Workspace: {}",
+        escape_terminal_text(&req.config.workspace_id)
+    )?;
+    writeln!(out, "  Role: {}", escape_terminal_text(&req.config.role))?;
+    writeln!(out, "  Mode: {}", escape_terminal_text(mode))?;
+    writeln!(out, "  Trigger: {}", escape_terminal_text(&trigger))?;
+    writeln!(out, "  Timezone: {}", escape_terminal_text(timezone))?;
+    writeln!(out, "  Auto-archive: {}", req.config.auto_archive)?;
+    writeln!(out, "  Max runs: {max_runs}")?;
+    writeln!(
+        out,
+        "  Requested by: {} at {}",
+        escape_terminal_text(&req.requested_by),
+        req.requested_at
+    )?;
+    writeln!(
+        out,
+        "  Content hash: {}",
+        escape_terminal_text(&req.content_hash)
+    )?;
+    writeln!(out, "  Prompt: {}", escape_terminal_text(&req.config.prompt))?;
+    Ok(())
+}
+
 #[derive(Debug, clap::Subcommand)]
 pub(super) enum PrWatchCommand {
     /// Watch OWNER/REPO and pull request NUMBER for a Session.
@@ -394,6 +512,12 @@ impl PrWatchCommand {
     }
 }
 fn send(method: Method, params: Value, out: &mut dyn Write) -> Result<()> {
+    let result = request(method, params)?;
+    writeln!(out, "{result}")?;
+    Ok(())
+}
+
+fn request(method: Method, params: Value) -> Result<Value> {
     let addr = server::resolve_bind_addr(None, false)?;
     let auth = bridge::local_auth(addr, &DaemonPaths::resolve_from_env()?.auth_token_path())?;
     let mut nonce = [0u8; 32];
@@ -420,8 +544,7 @@ fn send(method: Method, params: Value, out: &mut dyn Write) -> Result<()> {
         };
         tokio::time::timeout(Duration::from_secs(30), request).await
     })??;
-    writeln!(out, "{result}")?;
-    Ok(())
+    Ok(result)
 }
 
 async fn call(

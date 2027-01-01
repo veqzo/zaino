@@ -184,3 +184,118 @@ async fn cli_uses_local_timezone_by_default_and_accepts_override() -> anyhow::Re
     h.handle.shutdown().await;
     Ok(())
 }
+
+fn build_schedule_request(
+    id: &str,
+    workspace_id: &str,
+    prompt: &str,
+    repo: &str,
+) -> anyhow::Result<Value> {
+    let config = json!({
+        "timezone": "Asia/Tokyo",
+        "workspace_id": workspace_id,
+        "role": "Default",
+        "prompt": prompt,
+        "trigger": { "cron": "0 9 * * *" },
+        "auto_archive": true,
+    });
+    let hash = zaino_config::canonical_json_hash(&json!({ "config": config, "repo": repo }))?;
+    Ok(json!({
+        "id": id,
+        "config": config,
+        "repo": repo,
+        "requested_by": "session-1",
+        "requested_at": 1_800_000_000,
+        "content_hash": hash,
+        "state": zaino_protocol::SCHEDULE_REQUEST_WAITING,
+    }))
+}
+
+#[tokio::test]
+async fn cli_manages_schedule_requests_and_requires_yes_without_tty() -> anyhow::Result<()> {
+    let (clock, h, _ws, params) = heartbeats::schedules::setup("model_mode").await?;
+    let workspace_id = params["workspace_id"]
+        .as_str()
+        .context("workspace_id")?
+        .to_owned();
+    let repo = h.tmp.path().join("source").to_string_lossy().into_owned();
+    let tmp = h.tmp;
+    h.handle.shutdown().await;
+
+    let registry = json!({
+        "last_id": 2,
+        "entries": [],
+        "schedule_requests": [
+            build_schedule_request("1", &workspace_id, "nightly audit", &repo)?,
+            build_schedule_request("2", &workspace_id, "weekly cleanup", &repo)?,
+        ],
+    });
+    let file = tmp.path().join("data/heartbeats.json");
+    std::fs::write(&file, serde_json::to_string_pretty(&registry)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    let h = SessionTestHarness::start_with_options(
+        tmp,
+        true,
+        None,
+        None,
+        None,
+        None,
+        Some(clock.subscribe()),
+    )
+    .await?;
+    register_fake_harness(&h.handle, "model_mode", None, vec!["--advertise-modes".into()]);
+
+    let listed = success(&h, &["schedule", "request", "list"]).await?;
+    assert_eq!(listed.as_array().context("requests")?.len(), 2);
+
+    let shown = success(&h, &["schedule", "request", "show", "1"]).await?;
+    assert_eq!(shown["id"], "1");
+    assert_eq!(shown["config"]["prompt"], "nightly audit");
+    assert_eq!(shown["repo"], repo);
+
+    let refused = cli(&h, &["schedule", "request", "approve", "1"]).await?;
+    assert!(!refused.status.success());
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert!(refused_err.contains("--yes"), "{refused_err}");
+    assert_eq!(
+        success(&h, &["schedule", "request", "list"])
+            .await?
+            .as_array()
+            .context("requests")?
+            .len(),
+        2
+    );
+
+    let approved_out = cli(&h, &["schedule", "request", "approve", "1", "--yes"]).await?;
+    anyhow::ensure!(
+        approved_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approved_out.stderr)
+    );
+    let preview = String::from_utf8_lossy(&approved_out.stderr);
+    assert!(preview.contains("nightly audit"), "{preview}");
+    assert!(preview.contains(&repo), "{preview}");
+    assert!(preview.contains("Asia/Tokyo"), "{preview}");
+    let approved: Value = serde_json::from_slice(&approved_out.stdout)?;
+    assert_eq!(approved["config"]["prompt"], "nightly audit");
+    assert_eq!(
+        success(&h, &["schedule", "list"])
+            .await?
+            .as_array()
+            .context("schedules")?
+            .len(),
+        1
+    );
+
+    let denied = success(&h, &["schedule", "request", "deny", "2"]).await?;
+    assert_eq!(denied["id"], "2");
+    assert_eq!(success(&h, &["schedule", "request", "list"]).await?, json!([]));
+
+    h.handle.shutdown().await;
+    Ok(())
+}

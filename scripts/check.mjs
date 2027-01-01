@@ -116,12 +116,13 @@ const exeExt = process.platform === "win32" ? ".exe" : "";
 
 const runsLint = suite === undefined || suite === "lint";
 const runsTests = suite === undefined || suite === "tests";
+const runsTidyEarly = runsTests && (runsLint || mode === "--fast");
 
 if (runsLint) {
   cargo("fmt", "--all", "--check");
 }
 
-if (runsTests) {
+if (runsTidyEarly) {
   ensureNextest();
   // Tidy runs before Clippy so a size or baseline failure stops the check early.
   const tidyArgs = ["nextest", "run", "--workspace", "--locked", "--test", "tidy"];
@@ -136,18 +137,19 @@ if (runsLint) {
 }
 
 if (runsTests) {
+  ensureNextest();
   run({}, process.execPath, ["--test", "scripts/measure.test.mjs", "scripts/clean-target.test.mjs"]);
 
-  // Pre-build workspace bins once so client integration tests reuse them
-  // without feature-unification rebuilds or .cargo-lock contention.
-  cargo("build", "--workspace", "--bins", "--locked");
-
+  // Nextest builds zaino-daemon and fake-acp-agent via CARGO_BIN_EXE_* in the
+  // same feature-unified test build, avoiding a separate non-dev `--bins` pass.
   const nextestEnv = {};
-  if (baseEnv.ZAINO_DAEMON_BIN === undefined) {
-    nextestEnv.ZAINO_DAEMON_BIN = path.join(targetDir, "debug", `zaino-daemon${exeExt}`);
-  }
-  if (baseEnv.ZAINO_FAKE_ACP_BIN === undefined) {
-    nextestEnv.ZAINO_FAKE_ACP_BIN = path.join(targetDir, "debug", `fake-acp-agent${exeExt}`);
+  if (mode !== "--fast") {
+    if (baseEnv.ZAINO_DAEMON_BIN === undefined) {
+      nextestEnv.ZAINO_DAEMON_BIN = path.join(targetDir, "debug", `zaino-daemon${exeExt}`);
+    }
+    if (baseEnv.ZAINO_FAKE_ACP_BIN === undefined) {
+      nextestEnv.ZAINO_FAKE_ACP_BIN = path.join(targetDir, "debug", `fake-acp-agent${exeExt}`);
+    }
   }
 
   const nextestArgs = ["nextest", "run", "--workspace", "--locked"];
@@ -156,8 +158,10 @@ if (runsTests) {
   }
   if (mode === "--fast") {
     nextestArgs.push("--max-fail=5", "-E", FAST_FILTER);
-  } else {
+  } else if (runsTidyEarly) {
     nextestArgs.push("--no-fail-fast", "-E", TIDY_FILTER);
+  } else {
+    nextestArgs.push("--no-fail-fast");
   }
   run(nextestEnv, "cargo", nextestArgs);
 

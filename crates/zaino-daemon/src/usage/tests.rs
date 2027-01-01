@@ -1417,6 +1417,7 @@ async fn refused_home_prevents_app_server_spawn() -> anyhow::Result<()> {
         &reader,
         AppServerConfig {
             poll_interval: Duration::from_secs(60),
+            handshake_timeout: Duration::from_secs(5),
             read_timeout: Duration::from_secs(5),
         },
         cancel.clone(),
@@ -1496,6 +1497,7 @@ rl.on("line", (line) => {
                     &reader,
                     AppServerConfig {
                         poll_interval: Duration::from_secs(60),
+                        handshake_timeout: Duration::from_secs(5),
                         read_timeout: Duration::from_secs(5),
                     },
                     cancel,
@@ -1657,6 +1659,7 @@ rl.on("line", (line) => {
                     &reader,
                     AppServerConfig {
                         poll_interval: Duration::from_secs(60),
+                        handshake_timeout: Duration::from_secs(5),
                         read_timeout: Duration::from_secs(5),
                     },
                     cancel,
@@ -1720,6 +1723,7 @@ rl.on("line", (line) => {
                     &reader,
                     AppServerConfig {
                         poll_interval: Duration::from_secs(60),
+                        handshake_timeout: Duration::from_secs(5),
                         read_timeout: Duration::from_millis(120),
                     },
                     cancel,
@@ -1769,6 +1773,7 @@ process.exit(1);
                     &reader,
                     AppServerConfig {
                         poll_interval: Duration::from_secs(60),
+                        handshake_timeout: Duration::from_secs(5),
                         read_timeout: Duration::from_secs(5),
                     },
                     cancel,
@@ -1835,6 +1840,7 @@ rl.on("line", (line) => {
                     &reader,
                     AppServerConfig {
                         poll_interval: Duration::from_secs(60),
+                        handshake_timeout: Duration::from_secs(5),
                         read_timeout: Duration::from_secs(5),
                     },
                     cancel,
@@ -1919,6 +1925,7 @@ rl.on("line", (line) => {
                     &reader,
                     AppServerConfig {
                         poll_interval: Duration::from_secs(60),
+                        handshake_timeout: Duration::from_secs(5),
                         read_timeout: Duration::from_secs(5),
                     },
                     cancel,
@@ -2048,6 +2055,7 @@ rl.on("line", (line) => {
                     &reader,
                     AppServerConfig {
                         poll_interval: Duration::from_millis(80),
+                        handshake_timeout: Duration::from_secs(5),
                         read_timeout: Duration::from_secs(5),
                     },
                     cancel,

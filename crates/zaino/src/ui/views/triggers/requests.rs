@@ -340,11 +340,7 @@ fn render_request_footer(
                     )
                     .debug_selector(move || format!("request-approve-{approve_sel}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.approve_request(
-                            req_id_approve.clone(),
-                            req_hash_approve.clone(),
-                            cx,
-                        );
+                        this.approve_request(req_id_approve.clone(), req_hash_approve.clone(), cx);
                     }))
                     .child(if busy { "Working…" } else { "Approve" }),
                 ),

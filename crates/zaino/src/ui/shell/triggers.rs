@@ -765,7 +765,9 @@ mod tests {
         });
         let notices = received.lock().expect("lock").clone();
         assert!(
-            notices.iter().any(|n| n.contains("Schedule needs approval")),
+            notices
+                .iter()
+                .any(|n| n.contains("Schedule needs approval")),
             "expected Schedule request notification, got {notices:?}"
         );
         assert!(
@@ -884,7 +886,9 @@ mod tests {
                 });
             })
             .expect("deny request");
-        wait_for(app, window, &rt, |m| m.snapshot.schedule_requests.is_empty());
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.schedule_requests.is_empty()
+        });
     }
 
     #[gpui::test]

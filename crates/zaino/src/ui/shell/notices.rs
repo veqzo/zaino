@@ -28,6 +28,18 @@ impl Notices {
 }
 
 impl ZainoShell {
+    pub(super) fn report_focus(&self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let focused = self.notices.active;
+        self.tokio_rt.spawn(async move {
+            if let Err(error) = client.report_focus(focused).await {
+                tracing::debug!(%error, "failed to report window focus");
+            }
+        });
+    }
+
     pub(super) fn notify_session(&mut self, notice: &SessionAttention, cx: &mut Context<Self>) {
         let session = self
             .workspace_shell

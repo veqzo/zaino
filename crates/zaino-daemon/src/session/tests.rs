@@ -835,11 +835,11 @@ async fn schedule_waits_for_descendant_and_delivery_receipt() -> anyhow::Result<
     child.dto.id = "sess-2".into();
     child.active_turn = Some(super::ActiveTurn::default());
     let entry = Arc::new(super::SessionEntry {
-        attachments: Default::default(),
+        attachments: tokio::sync::Mutex::default(),
         calls: Arc::new(tokio::sync::Semaphore::new(super::MAX_CALLS)),
-        cancel: Default::default(),
+        cancel: tokio_util::sync::CancellationToken::new(),
         record: tokio::sync::Mutex::new(child),
-        lifecycle: Default::default(),
+        lifecycle: tokio::sync::Mutex::default(),
     });
     manager
         .sessions

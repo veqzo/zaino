@@ -351,6 +351,31 @@ async fn linked_cancellation_prevents_script_start_when_session_cancelled() {
 
 const UNATTENDED_DENIAL: &str = "Unattended turn denied interactive permission";
 
+async fn check_tool_access(
+    state: &ServerState,
+    caller: &zaino_protocol::SessionDto,
+    params: &Value,
+    run: Option<&crate::session::Run>,
+) -> Result<(), String> {
+    let args = &params["arguments"];
+    if let Some(origin) = run
+        && args["force"] == true
+        && matches!(
+            params["name"].as_str(),
+            Some("archive_workspace" | "archive_session")
+        )
+    {
+        state.sessions.deny_tool(&caller.id, origin).await;
+        return Err(UNATTENDED_DENIAL.into());
+    }
+    if let Some(id) = args["session_id"].as_str()
+        && !state.sessions.owns_child(&caller.id, id).await
+    {
+        return Err("Unknown child Session".into());
+    }
+    Ok(())
+}
+
 async fn execute(
     state: &ServerState,
     caller: &zaino_protocol::SessionDto,
@@ -371,21 +396,7 @@ async fn execute(
     };
     live().await?;
     let args = &params["arguments"];
-    if let Some(origin) = &run
-        && args["force"] == true
-        && matches!(
-            params["name"].as_str(),
-            Some("archive_workspace" | "archive_session")
-        )
-    {
-        state.sessions.deny_tool(&caller.id, origin).await;
-        return Err(UNATTENDED_DENIAL.into());
-    }
-    if let Some(id) = args["session_id"].as_str()
-        && !state.sessions.owns_child(&caller.id, id).await
-    {
-        return Err("Unknown child Session".into());
-    }
+    check_tool_access(state, caller, params, run.as_ref()).await?;
     Ok(match params["name"].as_str() {
         Some("archive_workspace") => {
             let parsed = serde_json::from_value(args.clone())

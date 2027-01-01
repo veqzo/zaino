@@ -118,8 +118,8 @@ impl SessionManager {
         };
         let mut events = self.notifications.subscribe();
         let archive = loop {
-            let _workspace = self.workspaces.lifecycle.write().await;
-            let _tree = self.tree.lock().await;
+            let workspace_guard = self.workspaces.lifecycle.write().await;
+            let tree_guard = self.tree.lock().await;
             let tree = match &session_id {
                 Some(id) => self.session_tree(id).await,
                 None => Vec::new(),
@@ -147,8 +147,8 @@ impl SessionManager {
             if permits.is_none() {
                 drop(permits);
                 drop(guards);
-                drop(_tree);
-                drop(_workspace);
+                drop(tree_guard);
+                drop(workspace_guard);
                 // A receipt can clear without a Session event.
                 let _event =
                     tokio::time::timeout(std::time::Duration::from_secs(1), events.recv()).await;

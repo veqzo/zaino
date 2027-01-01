@@ -212,6 +212,7 @@ pub struct ZainoShell {
     sidebar_focus: SidebarFocus,
     packages: Entity<SkillPackagesPage>,
     triggers: Entity<triggers::TriggersPage>,
+    trigger_pill_open: bool,
     retry_focus: FocusHandle,
     retry_focus_pending: bool,
     mode_highlight: SlidingHighlight,
@@ -659,10 +660,19 @@ impl ZainoShell {
                     .read(cx)
                     .waiting_on_other_daemons(cx.entity_id(), cx)
             });
+        let triggers_waiting = self
+            .triggers
+            .read(cx)
+            .model
+            .snapshot
+            .schedule_requests
+            .len();
+        let triggers_hint = (triggers_waiting > 0).then(|| triggers_waiting.to_string());
         let model = SidebarModel {
             route: self.state.route,
             drift_hint: self.state.drift_hint(),
             update_hint: self.state.update_hint(),
+            triggers_hint,
             connected: self.connection.is_connected(),
             daemon_count: self.daemon_count,
             daemon_label: self.daemon_label.clone(),
@@ -1423,15 +1433,7 @@ impl ZainoShell {
                 }));
         }
         // Keep shell shortcuts reachable at startup and after the focused control disappears.
-        if self.notices.activation.is_none() {
-            self.notices.active = window.is_window_active();
-            self.report_focus();
-            self.notices.activation =
-                Some(cx.observe_window_activation(window, |shell, window, _| {
-                    shell.notices.active = window.is_window_active();
-                    shell.report_focus();
-                }));
-        }
+        self.ensure_notice_activation(window, cx);
         if self.focus_lost.is_none() {
             self.focus_lost = Some(cx.on_focus_lost(window, |shell, window, cx| {
                 window.focus(&shell.root_focus, cx);

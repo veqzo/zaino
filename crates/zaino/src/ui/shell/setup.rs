@@ -121,6 +121,7 @@ impl ZainoShell {
             sidebar_focus: views.sidebar_focus,
             packages: views.packages,
             triggers: views.triggers,
+            trigger_pill_open: false,
             retry_focus: cx.focus_handle().tab_stop(true),
             retry_focus_pending: false,
             mode_highlight: SlidingHighlight::new_at(
@@ -512,14 +513,38 @@ impl ZainoShell {
             },
         )
         .detach();
-        cx.subscribe(
-            &shell.triggers,
-            |shell, _, event: &triggers::TriggersEvent, cx| match event {
-                triggers::TriggersEvent::Toast { text, is_error } => {
-                    shell.show_toast(text.clone(), *is_error, cx);
-                }
-            },
-        )
-        .detach();
+        subscribe_triggers(shell, cx);
     }
+}
+
+fn subscribe_triggers(shell: &ZainoShell, cx: &mut Context<ZainoShell>) {
+    cx.subscribe(
+        &shell.triggers,
+        |shell, _, event: &triggers::TriggersEvent, cx| match event {
+            triggers::TriggersEvent::Toast { text, is_error } => {
+                shell.show_toast(text.clone(), *is_error, cx);
+            }
+            triggers::TriggersEvent::OpenSession(session_id) => {
+                if shell
+                    .workspace_shell
+                    .model
+                    .session_record(session_id)
+                    .is_some()
+                {
+                    let id = session_id.clone();
+                    shell.change_workspace_tabs(cx, |model| model.open_session(&id, false));
+                } else {
+                    shell.show_toast("Session not found.".to_owned(), true, cx);
+                }
+            }
+            triggers::TriggersEvent::WaitingCountChanged => {
+                shell.publish_sidebar_model(cx);
+                cx.notify();
+            }
+            triggers::TriggersEvent::Notify(notice) => {
+                (shell.notices.trigger_sink)(notice.clone());
+            }
+        },
+    )
+    .detach();
 }

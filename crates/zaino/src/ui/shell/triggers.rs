@@ -1,13 +1,50 @@
 //! Shell integration and GPUI tests for the Triggers page (`#519`).
 
-pub(crate) use crate::ui::views::triggers::{TriggersEvent, TriggersPage};
+pub(crate) use crate::ui::views::triggers::{
+    TriggerNotice, TriggerNoticeTarget, TriggersEvent, TriggersPage,
+};
 
 use super::ZainoShell;
 
 impl ZainoShell {
     pub(super) fn reload_triggers(&mut self, cx: &mut gpui::Context<Self>) {
+        let session_modes = self.workspace_shell.model.session_modes();
+        let session_titles = self
+            .workspace_shell
+            .model
+            .workspaces()
+            .iter()
+            .flat_map(|w| self.workspace_shell.model.sessions_in(&w.id))
+            .map(|s| {
+                let title = s
+                    .title
+                    .clone()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| "Untitled session".to_owned());
+                (s.id.clone(), title)
+            })
+            .collect();
+        let workspace_names = self
+            .workspace_shell
+            .model
+            .workspaces()
+            .iter()
+            .map(|w| (w.id.clone(), w.name.clone()))
+            .collect();
+        let daemon_tag = (self.daemon_count > 1)
+            .then(|| self.daemon_label.clone())
+            .flatten();
+        let disconnected_daemon = (!self.connection.is_connected()).then(|| {
+            self.daemon_label
+                .clone()
+                .unwrap_or_else(|| "Daemon".to_owned())
+        });
         self.triggers.update(cx, |page, cx| {
-            page.model.session_modes = self.workspace_shell.model.session_modes();
+            page.model.session_modes = session_modes;
+            page.model.session_titles = session_titles;
+            page.model.workspace_names = workspace_names;
+            page.model.daemon_tag = daemon_tag;
+            page.model.disconnected_daemon = disconnected_daemon;
             page.reload(cx);
         });
     }
@@ -16,6 +53,73 @@ impl ZainoShell {
         if self.state.route == crate::model::NavRoute::Triggers {
             self.reload_triggers(cx);
         }
+    }
+
+    pub(super) fn open_trigger_dialog_for_session(
+        &mut self,
+        kind: crate::daemon_client::TriggerKind,
+        session_id: String,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.activate_sidebar(crate::model::SidebarItem::Triggers, window, cx);
+        self.triggers.update(cx, |page, cx| {
+            page.open_create_for_session(kind, session_id, window, cx);
+        });
+    }
+
+    pub(super) fn trigger_pill_element(
+        &self,
+        session_id: &str,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<gpui::Div> {
+        use gpui::{ParentElement as _, StatefulInteractiveElement as _, Styled as _};
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        let summary = crate::ui::trigger_pill::summarize_session_triggers(
+            &self.triggers.read(cx).model,
+            session_id,
+            now_secs,
+        )?;
+        let mut wrapper = gpui::div().relative().child(
+            crate::ui::trigger_pill::render_trigger_pill(&summary).on_click(cx.listener(
+                |shell, _, _, cx| {
+                    shell.trigger_pill_open = !shell.trigger_pill_open;
+                    cx.notify();
+                },
+            )),
+        );
+        if self.trigger_pill_open {
+            let rows = crate::ui::trigger_pill::session_trigger_rows(
+                &self.triggers.read(cx).model,
+                session_id,
+                now_secs,
+            );
+            let popover = crate::ui::trigger_pill::render_trigger_popover(
+                &rows,
+                cx,
+                |shell, kind, id, action, cx| {
+                    shell
+                        .triggers
+                        .update(cx, |page, cx| page.run_action(kind, id, action, cx));
+                },
+                |shell, window, cx| {
+                    shell.trigger_pill_open = false;
+                    shell.activate_sidebar(crate::model::SidebarItem::Triggers, window, cx);
+                },
+            );
+            wrapper = wrapper.child(
+                crate::ui::layers::Layer::Popover.raise(
+                    gpui::div()
+                        .absolute()
+                        .bottom(crate::theme::unit(36.0))
+                        .left(crate::theme::unit(0.0))
+                        .child(popover),
+                ),
+            );
+        }
+        Some(wrapper)
     }
 
     pub(super) fn handle_trigger_notification(
@@ -31,7 +135,7 @@ impl ZainoShell {
                     | crate::daemon_client::DaemonNotification::TriggerChanged(_)
             )
         {
-            self.reload_triggers_if_shown(cx);
+            self.reload_triggers(cx);
         }
     }
 }
@@ -191,7 +295,8 @@ mod tests {
         });
 
         let mut view = VisualTestContext::from_window(window.into(), app);
-        assert!(view.debug_bounds("triggers-unattended-notice").is_some());
+        // §18.7: no red warning box on the page; it lives in the dialog.
+        assert!(view.debug_bounds("triggers-unattended-notice").is_none());
         assert!(view.debug_bounds("trigger-card-1").is_some());
         assert!(view.debug_bounds("trigger-card-2").is_some());
         assert!(view.debug_bounds("trigger-card-3").is_some());
@@ -262,6 +367,7 @@ mod tests {
                         TriggerKind::Heartbeat,
                         "1".into(),
                         "Session sess-1".into(),
+                        false,
                         cx,
                     );
                 });
@@ -432,6 +538,45 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn time_trigger_uses_the_zone_in_the_dialog(app: &mut TestAppContext) {
+        let (window, rt) = open_triggers_shell(app, Arc::new(MockDaemonClient::new())).await;
+        wait_for(app, window, &rt, |m| !m.loading);
+        window
+            .update(app, |shell, window, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.open_create(TriggerKind::Heartbeat, window, cx);
+                    let form = page.model.create_form.as_mut().expect("dialog");
+                    form.target_id = "sess-1".into();
+                    form.prompt = "Check CI".into();
+                });
+            })
+            .expect("open dialog");
+        app.run_until_parked_with_frame();
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        assert!(view.debug_bounds("trigger-zone").is_some());
+        drop(view);
+        window
+            .update(app, |shell, _, cx| {
+                shell
+                    .triggers
+                    .update(cx, crate::ui::views::triggers::TriggersPage::submit_create);
+            })
+            .expect("create");
+        wait_for(app, window, &rt, |m| !m.snapshot.heartbeats.is_empty());
+        window
+            .update(app, |shell, _, cx| {
+                let config = &shell.triggers.read(cx).model.snapshot.heartbeats[0].config;
+                assert!(
+                    config
+                        .timezone
+                        .as_ref()
+                        .is_some_and(|zone| !zone.is_empty())
+                );
+            })
+            .expect("saved zone");
+    }
+
+    #[gpui::test]
     async fn create_offers_the_target_session_modes(app: &mut TestAppContext) {
         let (window, rt) = open_triggers_shell(app, Arc::new(MockDaemonClient::new())).await;
         wait_for(app, window, &rt, |model| !model.loading);
@@ -449,6 +594,7 @@ mod tests {
                     page.open_create(TriggerKind::PrWatch, window, cx);
                     if let Some(form) = &mut page.model.create_form {
                         form.target_id = "sess-1".into();
+                        form.more_options_open = true;
                     }
                 });
             })
@@ -465,6 +611,110 @@ mod tests {
                 .as_ref()
                 .is_some_and(|form| form.mode == "plan")
         });
+    }
+
+    #[gpui::test]
+    async fn edit_updates_existing_trigger(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let (window, rt) = open_triggers_shell(app, mock).await;
+        wait_for(app, window, &rt, |m| m.snapshot.heartbeats.len() == 1);
+        window
+            .update(app, |shell, window, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.open_edit(&TriggerKey::new(TriggerKind::Heartbeat, "1"), window, cx);
+                    let form = page.model.create_form.as_mut().expect("edit dialog");
+                    assert_eq!(form.editing_id.as_deref(), Some("1"));
+                    form.prompt = "Check updated CI".into();
+                    page.submit_create(cx);
+                });
+            })
+            .expect("submit edit");
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.heartbeats.len() == 1
+                && m.snapshot.heartbeats[0].config.prompt == "Check updated CI"
+        });
+    }
+
+    #[gpui::test]
+    async fn trigger_changed_notification_refreshes_off_page(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let (window, rt) = open_triggers_shell(app, mock.clone()).await;
+        wait_for(app, window, &rt, |m| m.snapshot.heartbeats.len() == 1);
+        window
+            .update(app, |shell, window, cx| {
+                shell.activate_sidebar(SidebarItem::Lineups, window, cx);
+                assert_ne!(shell.state.route, NavRoute::Triggers);
+            })
+            .expect("leave triggers page");
+        mock.set_heartbeats(vec![]);
+        window
+            .update(app, |shell, _, cx| {
+                shell.apply_daemon_notification(
+                    &crate::daemon_client::DaemonNotification::TriggerChanged(
+                        zaino_protocol::TriggerCreatedNotification {
+                            kind: "heartbeat".into(),
+                            id: "1".into(),
+                            created_by: Some("zaino-cli".into()),
+                        },
+                    ),
+                    cx,
+                );
+            })
+            .expect("deliver trigger.changed");
+        wait_for(app, window, &rt, |m| m.snapshot.heartbeats.is_empty());
+    }
+
+    #[gpui::test]
+    async fn schedule_request_shows_card_and_blocks_stale_approve(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        mock.set_schedule_requests(vec![zaino_protocol::ScheduleRequest {
+            id: "req-1".into(),
+            config: ScheduleCreate {
+                timezone: Some("Europe/Berlin".into()),
+                mode: None,
+                workspace_id: "ws-1".into(),
+                role: "reviewer".into(),
+                prompt: "Nightly audit".into(),
+                trigger: TimeTrigger::Cron("0 2 * * *".into()),
+                auto_archive: true,
+                max_runs: None,
+            },
+            repo: "/tmp/repo".into(),
+            requested_by: "sess-1".into(),
+            requested_at: 1_800_000_000,
+            content_hash: "hash-v1".into(),
+            state: zaino_protocol::SCHEDULE_REQUEST_WAITING.into(),
+        }]);
+        let (window, rt) = open_triggers_shell(app, mock.clone()).await;
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.schedule_requests.len() == 1
+        });
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        assert!(view.debug_bounds("triggers-waiting-section").is_some());
+        assert!(view.debug_bounds("schedule-request-card-req-1").is_some());
+        drop(view);
+        // Immediate approve is blocked by the 500 ms guard.
+        window
+            .update(app, |shell, _, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.approve_request("req-1".into(), "hash-v1".into(), cx);
+                });
+            })
+            .expect("guarded approve");
+        assert_eq!(
+            window
+                .update(app, |shell, _, cx| shell
+                    .triggers
+                    .read(cx)
+                    .model
+                    .snapshot
+                    .schedule_requests
+                    .len())
+                .expect("still waiting"),
+            1
+        );
     }
 
     #[gpui::test]
@@ -495,23 +745,465 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    async fn schedule_usage_limit_pause_and_request_emit_notifications(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let (window, rt) = open_triggers_shell(app, mock.clone()).await;
+        let received = Arc::new(std::sync::Mutex::new(Vec::<TriggerNotice>::new()));
+        let sink_buf = received.clone();
+        window
+            .update(app, |shell, _, _| {
+                shell.notices.trigger_sink = Box::new(move |notice| {
+                    sink_buf.lock().expect("lock").push(notice);
+                });
+            })
+            .expect("install notice sink");
+        wait_for(app, window, &rt, |m| m.snapshot.schedules.len() == 1);
+
+        // Transition Schedule #2 to a Usage limit pause and add a waiting request.
+        mock.set_schedules(vec![Schedule {
+            id: "2".into(),
+            config: ScheduleCreate {
+                timezone: Some("UTC".into()),
+                mode: None,
+                workspace_id: "ws-1".into(),
+                role: "reviewer".into(),
+                prompt: "Nightly audit".into(),
+                trigger: TimeTrigger::OnUsageLimitReset,
+                auto_archive: true,
+                max_runs: None,
+            },
+            next_run: None,
+            runs: 0,
+            pause_reason: Some("usage limit reached".into()),
+            usage_wait: Some(zaino_protocol::UsageWait::Reset {
+                harness: zaino_protocol::HarnessKind::ALL[0].as_str().into(),
+                resets_at_epoch_seconds: Some(1_800_023_400),
+            }),
+            created_by: None,
+            title: None,
+            pr_state: None,
+            last_error: None,
+        }]);
+        mock.set_schedule_requests(vec![zaino_protocol::ScheduleRequest {
+            id: "req-n1".into(),
+            config: ScheduleCreate {
+                timezone: Some("UTC".into()),
+                mode: None,
+                workspace_id: "ws-1".into(),
+                role: "reviewer".into(),
+                prompt: "Audit nightly".into(),
+                trigger: TimeTrigger::Cron("0 2 * * *".into()),
+                auto_archive: true,
+                max_runs: None,
+            },
+            repo: "/tmp/repo".into(),
+            requested_by: "sess-1".into(),
+            requested_at: 1_800_000_000,
+            content_hash: "h1".into(),
+            state: zaino_protocol::SCHEDULE_REQUEST_WAITING.into(),
+        }]);
+        window
+            .update(app, |shell, _, cx| {
+                shell.apply_daemon_notification(
+                    &crate::daemon_client::DaemonNotification::TriggerChanged(
+                        zaino_protocol::TriggerCreatedNotification {
+                            kind: "schedule".into(),
+                            id: "2".into(),
+                            created_by: None,
+                        },
+                    ),
+                    cx,
+                );
+            })
+            .expect("deliver trigger.changed");
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.schedule_requests.len() == 1
+        });
+        let notices = received.lock().expect("lock").clone();
+        assert!(
+            notices.iter().any(|n| {
+                n.message.contains("Schedule needs approval")
+                    && n.target == TriggerNoticeTarget::ScheduleRequest("req-n1".into())
+            }),
+            "expected Schedule request notification, got {notices:?}"
+        );
+        let pause_target =
+            TriggerNoticeTarget::Trigger(TriggerKey::new(TriggerKind::Schedule, "2"));
+        assert!(
+            notices.iter().any(|n| {
+                n.message.contains("Schedule paused")
+                    && n.message.contains("Usage limit")
+                    && n.target == pause_target
+            }),
+            "expected Schedule Usage limit pause notification, got {notices:?}"
+        );
+        // Simulate clicking the pause notification from another route.
+        window
+            .update(app, |shell, window, cx| {
+                shell.activate_sidebar(SidebarItem::Lineups, window, cx);
+                assert_eq!(shell.state.route, NavRoute::Lineups);
+                shell.handle_trigger_notice_click(pause_target, window, cx);
+                assert_eq!(shell.state.route, NavRoute::Triggers);
+                assert_eq!(
+                    shell.triggers.read(cx).model.expanded,
+                    Some(TriggerKey::new(TriggerKind::Schedule, "2"))
+                );
+            })
+            .expect("route notification click");
+    }
+
+    #[gpui::test]
+    async fn edit_updates_schedule_and_pr_watch(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let (window, rt) = open_triggers_shell(app, mock).await;
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.schedules.len() == 1 && m.snapshot.pr_watches.len() == 1
+        });
+        window
+            .update(app, |shell, window, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.open_edit(&TriggerKey::new(TriggerKind::Schedule, "2"), window, cx);
+                    let form = page.model.create_form.as_mut().expect("schedule edit");
+                    assert_eq!(form.editing_id.as_deref(), Some("2"));
+                    form.prompt = "Updated nightly audit".into();
+                    page.submit_create(cx);
+                });
+            })
+            .expect("edit schedule");
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.schedules[0].config.prompt == "Updated nightly audit"
+        });
+        window
+            .update(app, |shell, window, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.open_edit(&TriggerKey::new(TriggerKind::PrWatch, "3"), window, cx);
+                    let form = page.model.create_form.as_mut().expect("pr watch edit");
+                    assert_eq!(form.editing_id.as_deref(), Some("3"));
+                    form.max_runs = "5".into();
+                    page.submit_create(cx);
+                });
+            })
+            .expect("edit pr watch");
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.pr_watches[0].config.max_runs == 5
+        });
+    }
+
+    #[gpui::test]
+    async fn schedule_request_rejects_stale_hash_and_denies(app: &mut TestAppContext) {
+        use gpui::TestBackgroundExecutorExt as _;
+        let mock = Arc::new(MockDaemonClient::new());
+        mock.set_schedule_requests(vec![zaino_protocol::ScheduleRequest {
+            id: "req-stale".into(),
+            config: ScheduleCreate {
+                timezone: Some("Europe/Berlin".into()),
+                mode: None,
+                workspace_id: "ws-1".into(),
+                role: "reviewer".into(),
+                prompt: "Original prompt".into(),
+                trigger: TimeTrigger::Cron("0 2 * * *".into()),
+                auto_archive: true,
+                max_runs: None,
+            },
+            repo: "/tmp/repo".into(),
+            requested_by: "sess-1".into(),
+            requested_at: 1_800_000_000,
+            content_hash: "hash-v1".into(),
+            state: zaino_protocol::SCHEDULE_REQUEST_WAITING.into(),
+        }]);
+        let (window, rt) = open_triggers_shell(app, mock.clone()).await;
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.schedule_requests.len() == 1
+        });
+        // Wait past the 500 ms guard so the stale hash check runs against the Daemon.
+        app.background_executor()
+            .advance_clock(std::time::Duration::from_millis(600));
+        // Mutate the request on the Daemon side without refreshing the Client yet.
+        mock.set_schedule_requests(vec![zaino_protocol::ScheduleRequest {
+            id: "req-stale".into(),
+            config: ScheduleCreate {
+                timezone: Some("Europe/Berlin".into()),
+                mode: None,
+                workspace_id: "ws-1".into(),
+                role: "reviewer".into(),
+                prompt: "Changed prompt".into(),
+                trigger: TimeTrigger::Cron("0 2 * * *".into()),
+                auto_archive: true,
+                max_runs: None,
+            },
+            repo: "/tmp/repo".into(),
+            requested_by: "sess-1".into(),
+            requested_at: 1_800_000_000,
+            content_hash: "hash-v2".into(),
+            state: zaino_protocol::SCHEDULE_REQUEST_WAITING.into(),
+        }]);
+        window
+            .update(app, |shell, _, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.approve_request("req-stale".into(), "hash-v1".into(), cx);
+                });
+            })
+            .expect("stale approve");
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.schedule_requests.len() == 1
+                && m.snapshot.schedule_requests[0].content_hash == "hash-v2"
+                && m.snapshot.schedules.is_empty()
+        });
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        assert!(view.debug_bounds("schedule-request-changed").is_some());
+        drop(view);
+        window
+            .update(app, |shell, _, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.deny_request("req-stale".into(), cx);
+                });
+            })
+            .expect("deny request");
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.schedule_requests.is_empty()
+        });
+    }
+
+    #[gpui::test]
+    async fn run_row_opens_existing_session(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let (window, rt) = open_triggers_shell(app, mock).await;
+        wait_for(app, window, &rt, |m| m.snapshot.heartbeats.len() == 1);
+        window
+            .update(app, |shell, _, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.model
+                        .session_titles
+                        .insert("sess-1".into(), "Fix CI".into());
+                    page.toggle_history(TriggerKind::Heartbeat, "1".into(), cx);
+                });
+            })
+            .expect("expand history");
+        wait_for(app, window, &rt, |m| {
+            m.histories
+                .get(&TriggerKey::new(TriggerKind::Heartbeat, "1"))
+                .is_some_and(|runs| !runs.is_empty())
+        });
+        app.run_until_parked_with_frame();
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        assert!(
+            view.debug_bounds("trigger-run-open-1-0").is_some(),
+            "run row for existing Session should be clickable"
+        );
+        let row_bounds = view.debug_bounds("trigger-run-open-1-0").expect("run row");
+        view.simulate_click(row_bounds.center(), gpui::Modifiers::default());
+        drop(view);
+        app.run_until_parked_with_frame();
+    }
+
+    async fn seed_workspace_and_session(mock: &MockDaemonClient) -> String {
+        let ws = mock
+            .workspace_add(zaino_protocol::WorkspaceAddParams {
+                path: "/tmp/zaino".into(),
+                confirmed_common_dir: None,
+            })
+            .await
+            .expect("add workspace");
+        let created = mock
+            .session_create(zaino_protocol::SessionCreateParams {
+                workspace_id: ws.workspace.id,
+                harness: zaino_protocol::HarnessKind::ALL[0].as_str().into(),
+                role: None,
+                title: Some("Fix CI".into()),
+                model: None,
+            })
+            .await
+            .expect("create session");
+        created.session.id
+    }
+
+    #[gpui::test]
+    async fn composer_trigger_pill_opens_popover_and_toggles_pause(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        let session_id = seed_workspace_and_session(&mock).await;
+        sample_triggers(&mock);
+        mock.set_heartbeats(vec![Heartbeat {
+            id: "1".into(),
+            config: HeartbeatCreate {
+                timezone: Some("UTC".into()),
+                mode: None,
+                session_id: session_id.clone(),
+                prompt: "Check CI".into(),
+                trigger: TimeTrigger::Cron("*/15 * * * *".into()),
+                max_runs: 10,
+            },
+            next_run: Some(1_800_000_000),
+            runs: 1,
+            pause_reason: None,
+            usage_wait: None,
+            created_by: Some("zaino-cli".into()),
+            title: None,
+            pr_state: None,
+            last_error: None,
+        }]);
+        let (window, rt) = open_triggers_shell(app, mock).await;
+        wait_for(app, window, &rt, |m| m.snapshot.heartbeats.len() == 1);
+        let mut loaded = false;
+        for _ in 0..200 {
+            rt.block_on(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            });
+            app.run_until_parked_with_frame();
+            if window
+                .update(app, |shell, _, _| {
+                    shell
+                        .workspace_shell
+                        .model
+                        .session_record(&session_id)
+                        .is_some()
+                })
+                .expect("check session loaded")
+            {
+                loaded = true;
+                break;
+            }
+        }
+        assert!(loaded, "timed out waiting for session to load");
+        window
+            .update(app, |shell, _, cx| {
+                shell.change_workspace_tabs(cx, |model| model.open_session(&session_id, false));
+                shell.state.route = NavRoute::Workspace;
+                cx.notify();
+            })
+            .expect("open session");
+        app.run_until_parked_with_frame();
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        let pill = view
+            .debug_bounds("composer-trigger-pill")
+            .expect("composer trigger pill");
+        view.simulate_click(pill.center(), gpui::Modifiers::default());
+        drop(view);
+        app.run_until_parked_with_frame();
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        assert!(
+            view.debug_bounds("trigger-pill-popover").is_some(),
+            "clicking the composer trigger pill must open the 320px popover above it"
+        );
+        let toggle = view
+            .debug_bounds("trigger-pill-toggle-0")
+            .expect("pause toggle inside popover");
+        let open_btn = view
+            .debug_bounds("trigger-pill-open-triggers")
+            .expect("Open in Triggers action inside popover");
+        assert!(open_btn.top() > pill.top() - gpui::px(260.0));
+        view.simulate_click(toggle.center(), gpui::Modifiers::default());
+        drop(view);
+        wait_for(app, window, &rt, |m| {
+            m.snapshot
+                .heartbeats
+                .first()
+                .is_some_and(|hb| hb.pause_reason.is_some())
+        });
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        let open_btn = view
+            .debug_bounds("trigger-pill-open-triggers")
+            .expect("Open in Triggers action");
+        view.simulate_click(open_btn.center(), gpui::Modifiers::default());
+        drop(view);
+        app.run_until_parked_with_frame();
+        window
+            .update(app, |shell, _, _| {
+                assert_eq!(shell.state.route, NavRoute::Triggers);
+                assert!(!shell.trigger_pill_open);
+            })
+            .expect("navigated to Triggers");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[expect(clippy::disallowed_methods, reason = "Live screenshot capture timeout")]
+    fn settle_capture(
+        app: &mut TestAppContext,
+        window: gpui::WindowHandle<ZainoShell>,
+        runtime: &Runtime,
+        ms: u64,
+    ) -> anyhow::Result<()> {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < until {
+            app.run_until_parked_with_frame();
+            runtime
+                .block_on(async { tokio::time::sleep(std::time::Duration::from_millis(5)).await });
+        }
+        window.update(app, |_, window, cx| {
+            crate::ui::full_redraw(window);
+            cx.notify();
+        })?;
+        app.run_until_parked_with_frame();
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn save_capture_png(
+        app: &mut TestAppContext,
+        window: gpui::WindowHandle<ZainoShell>,
+        path: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        let image = app
+            .capture_screenshot(window.into())
+            .context("cannot render Triggers view")?;
+        let img_size = image.size();
+        let mut pixels = image.into_bytes();
+        pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|pixel| pixel.swap(0, 2));
+        let rgba = image::RgbaImage::from_raw(
+            img_size.width.0.try_into()?,
+            img_size.height.0.try_into()?,
+            pixels,
+        )
+        .context("screenshot buffer size mismatch")?;
+        rgba.save(path)?;
+        Ok(())
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     #[ignore = "#519 requires a headless renderer"]
-    #[expect(clippy::disallowed_methods, reason = "Live screenshot capture timeout")]
     fn capture_triggers_view() -> anyhow::Result<()> {
         use crate::assets::{BundledFonts, ZainoAssets, register_bundled_fonts};
         use crate::ui::title_bar::TitleBarOs;
         use anyhow::Context as _;
         use gpui::{AppContext as _, TestBackgroundExecutorExt as _, px, size};
         use std::path::Path;
-        use std::time::{Duration, Instant};
 
         let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/screenshots");
         std::fs::create_dir_all(&output)?;
         let runtime = Arc::new(tokio::runtime::Runtime::new()?);
         let client = Arc::new(MockDaemonClient::new());
+        let session_id = runtime.block_on(seed_workspace_and_session(&client));
         sample_triggers(&client);
+        client.set_heartbeats(vec![Heartbeat {
+            id: "1".into(),
+            config: HeartbeatCreate {
+                timezone: Some("UTC".into()),
+                mode: None,
+                session_id: session_id.clone(),
+                prompt: "Check CI and report failures".into(),
+                trigger: TimeTrigger::Cron("*/15 * * * *".into()),
+                max_runs: 10,
+            },
+            next_run: Some(1_800_000_000),
+            runs: 1,
+            pause_reason: None,
+            usage_wait: None,
+            created_by: Some("zaino-cli".into()),
+            title: None,
+            pr_state: None,
+            last_error: None,
+        }]);
         let mut init = runtime.block_on(client.initialize())?;
         init.capabilities.usage = true;
         init.capabilities.supported_harnesses = zaino_protocol::HarnessKind::ALL.into();
@@ -530,46 +1222,95 @@ mod tests {
         app.update(|cx| cx.set_global(TitleBarOs::Windows));
         let fonts = register_bundled_fonts(app.text_system(), BundledFonts::embedded())?;
         let window = app.open_headless_window(size(px(1280.), px(800.)), |_, cx| {
-            cx.new(|cx| ZainoShell::new_with_client(runtime.clone(), fonts, client, init, cx))
+            cx.new(|cx| {
+                ZainoShell::new_with_client(runtime.clone(), fonts, client.clone(), init, cx)
+            })
         })?;
         app.platform()
             .window(window.into())
             .context("the screenshot window is closed")?
             .simulate_scale_factor_change(1.);
+
+        // 1. Page (all three groups)
         window.update(&mut app, |shell, window, cx| {
             shell.activate_sidebar(SidebarItem::Triggers, window, cx);
+            cx.notify();
+        })?;
+        settle_capture(&mut app, window, &runtime, 400)?;
+        save_capture_png(&mut app, window, &output.join("529-triggers-page.png"))?;
+
+        // 2. Details (expanded run history)
+        window.update(&mut app, |shell, _, cx| {
             shell.triggers.update(cx, |page, cx| {
                 page.toggle_history(TriggerKind::Heartbeat, "1".into(), cx);
             });
             cx.notify();
         })?;
-        let until = Instant::now() + Duration::from_millis(400);
-        while Instant::now() < until {
-            app.run_until_parked_with_frame();
-            runtime.block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
-        }
-        window.update(&mut app, |_, window, cx| {
-            crate::ui::full_redraw(window);
+        settle_capture(&mut app, window, &runtime, 300)?;
+        save_capture_png(&mut app, window, &output.join("529-triggers-details.png"))?;
+
+        // 3. Schedule request card
+        client.set_schedule_requests(vec![zaino_protocol::ScheduleRequest {
+            id: "req-1".into(),
+            config: ScheduleCreate {
+                timezone: Some("Europe/Berlin".into()),
+                mode: None,
+                workspace_id: "ws-1".into(),
+                role: "reviewer".into(),
+                prompt: "Run nightly security and dependency audit across all crates.".into(),
+                trigger: TimeTrigger::Cron("0 2 * * *".into()),
+                auto_archive: true,
+                max_runs: None,
+            },
+            repo: "/tmp/zaino".into(),
+            requested_by: session_id.clone(),
+            requested_at: 1_800_000_000,
+            content_hash: "hash-v1".into(),
+            state: zaino_protocol::SCHEDULE_REQUEST_WAITING.into(),
+        }]);
+        window.update(&mut app, |shell, _, cx| {
+            shell.reload_triggers(cx);
             cx.notify();
         })?;
-        app.run_until_parked_with_frame();
-        let image = app
-            .capture_screenshot(window.into())
-            .context("cannot render Triggers view")?;
-        let img_size = image.size();
-        let mut pixels = image.into_bytes();
-        pixels
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .for_each(|pixel| pixel.swap(0, 2));
-        let rgba = image::RgbaImage::from_raw(
-            img_size.width.0.try_into()?,
-            img_size.height.0.try_into()?,
-            pixels,
-        )
-        .context("screenshot buffer size mismatch")?;
-        rgba.save(output.join("519-triggers.png"))?;
+        settle_capture(&mut app, window, &runtime, 300)?;
+        save_capture_png(&mut app, window, &output.join("529-triggers-request.png"))?;
+
+        // 4. Create dialog
+        window.update(&mut app, |shell, window, cx| {
+            shell.triggers.update(cx, |page, cx| {
+                page.open_create(TriggerKind::Heartbeat, window, cx);
+            });
+            cx.notify();
+        })?;
+        settle_capture(&mut app, window, &runtime, 250)?;
+        save_capture_png(&mut app, window, &output.join("529-triggers-dialog.png"))?;
+
+        // 5. Composer trigger pill popover (on Session view)
+        window.update(&mut app, |shell, _, cx| {
+            shell.triggers.update(cx, |page, cx| {
+                page.close_create(cx);
+            });
+            shell.change_workspace_tabs(cx, |model| model.open_session(&session_id, false));
+            shell.state.route = NavRoute::Workspace;
+            shell.trigger_pill_open = true;
+            cx.notify();
+        })?;
+        settle_capture(&mut app, window, &runtime, 300)?;
+        save_capture_png(&mut app, window, &output.join("529-triggers-popover.png"))?;
+
+        // 6. Empty state
+        client.set_heartbeats(vec![]);
+        client.set_schedules(vec![]);
+        client.set_pr_watches(vec![]);
+        client.set_schedule_requests(vec![]);
+        window.update(&mut app, |shell, window, cx| {
+            shell.trigger_pill_open = false;
+            shell.activate_sidebar(SidebarItem::Triggers, window, cx);
+            shell.reload_triggers(cx);
+            cx.notify();
+        })?;
+        settle_capture(&mut app, window, &runtime, 300)?;
+        save_capture_png(&mut app, window, &output.join("529-triggers-empty.png"))?;
         Ok(())
     }
 }

@@ -461,12 +461,14 @@ impl ZainoShell {
         } else {
             None
         };
+        let trigger_pill_el = self.trigger_pill_element(&session.id, cx);
         div()
             .flex()
             .items_center()
             .gap(unit(8.0))
             .mb(unit(8.0))
             .children(self.branch_chip(session))
+            .children(trigger_pill_el)
             .children(pill)
             .children(self.diff_pill(cx))
     }

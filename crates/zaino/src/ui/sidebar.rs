@@ -61,6 +61,7 @@ pub(crate) struct SidebarModel {
     pub(crate) route: NavRoute,
     pub(crate) drift_hint: Option<String>,
     pub(crate) update_hint: Option<String>,
+    pub(crate) triggers_hint: Option<String>,
     pub(crate) connected: bool,
     pub(crate) daemon_count: usize,
     pub(crate) daemon_label: Option<String>,
@@ -523,7 +524,7 @@ impl Sidebar {
             nav(
                 "nav-triggers",
                 "Triggers",
-                None,
+                state.triggers_hint.clone(),
                 IconName::Triggers,
                 state.route == NavRoute::Triggers,
                 SidebarItem::Triggers,

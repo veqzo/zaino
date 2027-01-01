@@ -520,6 +520,63 @@ async fn mcp_cannot_set_trigger_mode() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn running_result_wake_stops_on_delete_or_original_deadline() -> anyhow::Result<()> {
+    for delete in [true, false] {
+        let start = 1_800_000_001;
+        let (clock, rx) = tokio::sync::watch::channel(start - 1);
+        let (daemon, mut ws, parent, server) =
+            lead_with_clock(&["--hold-result"], Some(rx)).await?;
+        let item = send_rpc(
+            &mut ws,
+            10,
+            "heartbeat.create",
+            Some(json!({
+                "session_id":parent["id"], "mode":"plan", "prompt":"wait for child",
+                "trigger":{"at":start}, "max_runs":1
+            })),
+        )
+        .await?;
+        assert!(item["error"].is_null(), "{item}");
+        clock.send(start)?;
+        wait_for_event(&mut ws, |e| e["event"]["text"] == "holding open").await?;
+        child(&daemon, &mut ws, &server).await?;
+        clock.send(start + 60)?;
+        let mut observer = daemon.connect().await?;
+        initialize_v3(&mut observer, 1).await?;
+        let params = json!({"session_id":parent["id"]});
+        let reply = send_rpc(&mut ws, 11, METHOD_SESSION_CANCEL, Some(params.clone())).await?;
+        assert!(reply["error"].is_null(), "{reply}");
+        wait_for_event(&mut observer, |e| e["event"]["text"] == "holding open").await?;
+        let current = send_rpc(&mut ws, 12, METHOD_SESSION_GET, Some(params.clone())).await?;
+        assert_eq!(current["result"]["session"]["mode"]["current_id"], "plan");
+        if delete {
+            change_heartbeat(&mut ws, "heartbeat.delete", &item).await?;
+        } else {
+            clock.send(start + 7200)?;
+        }
+        tokio::time::timeout(
+            WATCHDOG,
+            wait_for_event(&mut observer, |e| {
+                e["session_id"] == parent["id"] && e["event"]["stop_reason"] == "cancelled"
+            }),
+        )
+        .await
+        .context("result wake did not cancel")??;
+        wait_for_event(&mut observer, |e| {
+            e["session_id"] == parent["id"] && e["event"]["state"] == "idle"
+        })
+        .await?;
+        let current = send_rpc(&mut ws, 13, METHOD_SESSION_GET, Some(params)).await?;
+        assert_eq!(
+            current["result"]["session"]["mode"]["current_id"],
+            "default"
+        );
+        daemon.handle.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn child_result_resumes_trigger_mode_after_restart() -> anyhow::Result<()> {
     for case in ["spent", "paused", "deleted", "expired", "damaged"] {
         result_after_restart(case).await?;

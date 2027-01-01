@@ -249,6 +249,21 @@ pub(super) fn parse_permission_request(
     (tool_call_id, title, options)
 }
 
+pub(super) fn deny_unattended(reply: AcpReply, params: &Value) {
+    let (_, _, options) = parse_permission_request(params);
+    let denial = options
+        .iter()
+        .find(|option| option.kind == "reject_once")
+        .or_else(|| options.iter().find(|option| option.kind == "reject_always"));
+    let result = match denial {
+        Some(option) => reply.answer(&option.option_id),
+        None => reply.cancel(),
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, "failed to deny unattended permission");
+    }
+}
+
 fn pick_permission_option(
     options: &[PermissionOptionDto],
     decision: PermissionDecision,

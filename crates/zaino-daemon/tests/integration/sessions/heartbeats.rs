@@ -443,6 +443,24 @@ async fn cold_unattended_resume_preserves_unavailable_user_mode() -> anyhow::Res
     Ok(())
 }
 
+async fn assert_restore_warning(ws: &mut WsClient, session: &Value) -> anyhow::Result<()> {
+    let replay = rpc(ws, METHOD_SESSION_SUBSCRIBE, json!({"session_id":session})).await?;
+    assert!(
+        replay["events"]
+            .as_array()
+            .context("events")?
+            .iter()
+            .any(|e| {
+                let update = &e["event"]["update"];
+                update["sessionUpdate"] == "warning"
+                    && update["message"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("restore the Session mode"))
+            })
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn failed_end_restore_keeps_the_user_mode_for_retry() -> anyhow::Result<()> {
     let (clock, h, mut ws, session) = fixture("reject_restore").await?;
@@ -450,6 +468,7 @@ async fn failed_end_restore_keeps_the_user_mode_for_retry() -> anyhow::Result<()
     clock.send(START + 1)?;
     wait_for_event(&mut ws, |e| e["event"]["text"] == "echo:check CI").await?;
     wait_for_event(&mut ws, |e| e["event"]["state"] == "idle").await?;
+    assert_restore_warning(&mut ws, &session).await?;
     let manual = json!({"session_id":session,"text":"manual"});
     let refused = send_rpc(&mut ws, 7, METHOD_SESSION_PROMPT, Some(manual.clone())).await?;
     assert!(refused["error"].is_object(), "{refused}");
@@ -622,7 +641,7 @@ async fn one_shot_and_busy_skip() -> anyhow::Result<()> {
     assert!(
         events
             .iter()
-            .any(|e| e["event"]["stop_reason"] == "cancelled")
+            .any(|e| e["event"]["text"] == "permission:reject_once")
     );
     let mut observer = h.connect().await?;
     initialize_v3(&mut observer, 1).await?;
@@ -785,6 +804,50 @@ async fn wrong_mode_refuses_prompt_or_cancels_active_turn() -> anyhow::Result<()
         );
         h.handle.shutdown().await;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_start_restores_mode_before_run_finishes() -> anyhow::Result<()> {
+    let (clock, h, mut ws, session) = fixture("pending_switch").await?;
+    let id = trigger_mode(&mut ws, &session, "plan").await?;
+    clock.send(START + 1)?;
+    wait_for_event(&mut ws, |e| e["event"]["mode"]["current_id"] == "plan").await?;
+    clock.send(START + 7201)?;
+    let history = completed_history(&mut ws, id).await?;
+    assert_eq!(history[0]["cancelled_reason"], "timeout");
+    let current = rpc(&mut ws, METHOD_SESSION_GET, json!({"session_id":session})).await?;
+    assert_eq!(current["session"]["mode"]["current_id"], "default");
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hung_restore_denies_without_a_reject_option_and_preserves_manual_pause()
+-> anyhow::Result<()> {
+    let (clock, h, mut ws, session) = fixture("pending_restore").await?;
+    let item = rpc(&mut ws, METHOD_HEARTBEAT_CREATE, json!({
+        "session_id":session, "prompt":"check CI", "trigger":{"cron":"* * * * *"}, "mode":"plan","max_runs":2
+    })).await?;
+    let id = json!({"id":item["id"]});
+    clock.send(START + 60)?;
+    wait_for_event(&mut ws, |e| e["event"]["mode"]["current_id"] == "default").await?;
+    wait_for_event(&mut ws, |e| e["event"]["text"] == "permission:cancelled").await?;
+    rpc(&mut ws, METHOD_HEARTBEAT_PAUSE, id.clone()).await?;
+    tokio::time::pause();
+    tokio::time::advance(zaino_protocol::ACP_HANDSHAKE_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    wait_for_event(&mut ws, |e| e["event"]["state"] == "idle").await?;
+    assert_restore_warning(&mut ws, &session).await?;
+    let history = completed_history(&mut ws, id).await?;
+    assert_eq!(
+        history[0]["reason"], "interactive_permission_required",
+        "{history}"
+    );
+    assert_eq!(history[0]["outcome"], "refused");
+    let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
+    assert_eq!(list[0]["pause_reason"], "manual");
+    h.handle.shutdown().await;
     Ok(())
 }
 

@@ -27,7 +27,7 @@ fn cancel_permission_logged(reply: AcpReply, message: &str) {
 
 pub(super) async fn await_prompt<T>(
     prompt: impl Future<Output = T>,
-    cancel: Option<tokio_util::sync::CancellationToken>,
+    cancel: Option<Arc<tokio_util::sync::CancellationToken>>,
     manager: &std::sync::Weak<SessionManager>,
     entry: &Arc<SessionEntry>,
     turn_id: u64,
@@ -323,7 +323,7 @@ impl SessionManager {
                     &mut guard,
                     zaino_protocol::DenialReason::InteractivePermissionRequired,
                 );
-                cancel_permission_logged(reply, "failed to deny unattended permission");
+                super::permissions::deny_unattended(reply, &params);
                 continue;
             }
             if guard
@@ -429,7 +429,7 @@ impl SessionManager {
             return;
         }
         let mut catalog_changed = false;
-        if !guard.dto.archived {
+        if !guard.dto.archived && !change.applied.is_closed() {
             catalog_changed = self
                 .apply_selection_update(entry, &mut guard, change.update)
                 .await;

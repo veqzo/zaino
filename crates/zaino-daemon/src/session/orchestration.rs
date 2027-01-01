@@ -2,9 +2,10 @@ use super::prompts::PromptSource;
 use super::{ChildSlotGuard, SessionError, SessionManager};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 use subtle::ConstantTimeEq as _;
+use tokio_util::sync::CancellationToken;
 use zaino_protocol::{SessionDto, SessionEventEnvelope, SessionEventKind, SessionStateKind};
 
 pub(super) const MAX_CHILDREN: usize = 4;
@@ -189,7 +190,7 @@ impl SessionManager {
     /// completion wakes this loop again. Never hold both Session locks.
     pub(crate) async fn forward_results(
         self: Arc<Self>,
-        result_mode: impl AsyncFn(&super::Run) -> Option<String>,
+        result_mode: impl AsyncFn(&super::Run, Weak<CancellationToken>) -> Option<String>,
     ) {
         if self.wait_loaded().await.is_err() {
             return;
@@ -207,7 +208,7 @@ impl SessionManager {
     async fn forward_next_result(
         self: &Arc<Self>,
         entry: &super::SessionEntry,
-        result_mode: &impl AsyncFn(&super::Run) -> Option<String>,
+        result_mode: &impl AsyncFn(&super::Run, Weak<CancellationToken>) -> Option<String>,
     ) {
         let (parent, session_id, turn, message, mut run) = {
             let mut guard = entry.record.lock().await;
@@ -272,26 +273,22 @@ impl SessionManager {
             }
         };
         if !delivered {
+            let cancel = Arc::new(CancellationToken::new());
             if let Some(origin) = &mut run {
-                origin.mode = result_mode(origin).await;
+                origin.mode = result_mode(origin, Arc::downgrade(&cancel)).await;
             }
-            match self
-                .submit(
-                    &parent,
-                    message,
-                    PromptSource::Child {
-                        session_id,
-                        turn,
-                        run,
-                    },
-                )
-                .await
-            {
+            let source = PromptSource::Child {
+                session_id,
+                turn,
+                run,
+            };
+            match self.submit_wake(&parent, message, source, cancel).await {
                 // A terminal refusal retires the pending turn just like delivery.
                 Ok(_)
                 | Err(
                     SessionError::Archived { .. }
                     | SessionError::ReadOnly { .. }
+                    | SessionError::StartCancelled
                     | SessionError::UnattendedRefused(_),
                 ) => {}
                 Err(SessionError::Busy { .. }) => return,

@@ -103,13 +103,15 @@ impl SessionManager {
         drop(lifecycle);
         let session_id = session.as_ref().ok().map(|s| s.id.clone());
         let result = match session {
-            Ok(session) => {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => Err(SessionError::StartCancelled),
-                    result = self.wake(&session.id, config.prompt, run) => result,
-                }
-            }
+            Ok(session) => self
+                .submit_wake(
+                    &session.id,
+                    config.prompt,
+                    run.wake_session(&session.id),
+                    Arc::new(cancel.clone()),
+                )
+                .await
+                .map(|(dto, _)| dto),
             Err(error) => Err(error),
         };
         self.finish_schedule(

@@ -789,6 +789,32 @@ impl Agent<'_> {
                 }
             } else if let Some(selected) = params.and_then(|params| params["modeId"].as_str()) {
                 selected.clone_into(&mut self.current_mode);
+                if self.scenario == "pending_restore" && selected == "default" {
+                    send_session_update(
+                        &mut self.stdout,
+                        &self.session_id,
+                        &json!({"sessionUpdate":"current_mode_update","currentModeId":"default"}),
+                    )?;
+                    send_json(
+                        &mut self.stdout,
+                        &json!({
+                            "jsonrpc":"2.0","id":9002,"method":"session/request_permission",
+                            "params":{"sessionId":self.session_id,"toolCall":{"toolCallId":"restore","title":"Restore"},
+                                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}
+                        }),
+                    )?;
+                    let decision = wait_for_permission_reply(&self.rx, 9002);
+                    send_update(
+                        &mut self.stdout,
+                        &self.session_id,
+                        &format!("permission:{decision}"),
+                    )?;
+                    return Ok(None);
+                }
+                if self.scenario == "pending_switch" && selected == "plan" {
+                    self.report_plan_mode()?;
+                    return Ok(None);
+                }
             }
             reply["result"] = json!({});
         } else {
@@ -1074,6 +1100,8 @@ impl Agent<'_> {
             "hold_open" | "orchestration" | "leave_asking" | "withdraw_during"
                 if matches!(self.scenario.as_str(), "leave_asking" | "withdraw_during")
                     || (self.scenario == "hold_open" && !(self.ignore_cancel && self.loaded))
+                    || (prompt_text.starts_with("<child_result ")
+                        && self.args.iter().any(|arg| arg == "--hold-result"))
                     || matches!(prompt_text, "wait for child" | "fail after child") =>
             {
                 self.change_mode_during_turn()?;

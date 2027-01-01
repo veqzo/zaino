@@ -22,7 +22,7 @@ pub(crate) struct Run {
 }
 
 impl Run {
-    fn wake_session(mut self, session_id: &str) -> PromptSource {
+    pub(super) fn wake_session(mut self, session_id: &str) -> PromptSource {
         self.root = Some(session_id.to_owned());
         PromptSource::Wake(self)
     }
@@ -74,14 +74,34 @@ impl SessionRecord {
 }
 
 impl SessionManager {
-    pub(crate) async fn wake(
+    pub(super) async fn submit_wake(
         self: &Arc<Self>,
         session_id: &str,
         text: String,
-        run: Run,
-    ) -> Result<SessionDto, SessionError> {
-        self.submit(session_id, text, run.wake_session(session_id))
-            .await
+        source: PromptSource,
+        cancel: Arc<tokio_util::sync::CancellationToken>,
+    ) -> Result<(SessionDto, Option<tokio::task::JoinHandle<bool>>), SessionError> {
+        let run = source.run().cloned();
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {},
+            result = self.submit_inner(session_id, text, source, Some(cancel.clone())) => return result,
+        }
+        let entry = self.lookup(session_id).await?;
+        let _lifecycle = entry.lifecycle.lock().await;
+        let record = entry.record.lock().await;
+        if record.active_turn.is_none()
+            && record.unattended.as_ref().is_some_and(|context| {
+                run.as_ref().is_some_and(|run| {
+                    context.run.heartbeat == run.heartbeat
+                        && context.run.scheduled_at == run.scheduled_at
+                })
+            })
+        {
+            drop(record);
+            Self::restore_mode(&entry, None, &self.notifications).await;
+        }
+        Err(SessionError::StartCancelled)
     }
 
     pub(crate) async fn wake_tracked(
@@ -91,11 +111,14 @@ impl SessionManager {
         run: Run,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<bool, SessionError> {
-        let (_, task) = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(SessionError::StartCancelled),
-            result = self.submit_inner(session_id, text, run.wake_session(session_id), Some(cancel.clone())) => result?,
-        };
+        let (_, task) = self
+            .submit_wake(
+                session_id,
+                text,
+                run.wake_session(session_id),
+                Arc::new(cancel),
+            )
+            .await?;
         let Some(task) = task else {
             return Ok(false);
         };
@@ -149,7 +172,11 @@ impl SessionManager {
     }
 
     // The caller holds the lifecycle lock through publication of Idle or Error.
-    pub(super) async fn restore_after_turn(entry: &super::SessionEntry, turn_id: u64) {
+    pub(super) async fn restore_mode(
+        entry: &super::SessionEntry,
+        turn_id: Option<u64>,
+        notifications: &Notifier,
+    ) {
         let kind = SelectionKind::Mode;
         let (acp, session, target, config, reports) = {
             let mut record = entry.record.lock().await;
@@ -160,17 +187,14 @@ impl SessionManager {
             ) else {
                 return;
             };
-            if record.unattended.is_none() || record.has_mode(&target) {
+            if record.unattended.is_none() || (turn_id.is_some() && record.has_mode(&target)) {
                 return;
             }
-            let Some(turn) = record
-                .active_turn
-                .as_mut()
-                .filter(|turn| turn.id == turn_id)
-            else {
-                return;
-            };
-            turn.restoring_mode = true;
+            match (&mut record.active_turn, turn_id) {
+                (Some(turn), Some(id)) if turn.id == id => turn.restoring_mode = true,
+                (None, None) => {}
+                _ => return,
+            }
             (
                 acp,
                 session,
@@ -186,7 +210,11 @@ impl SessionManager {
             .is_err()
             || !entry.record.lock().await.has_mode(&target)
         {
-            tracing::warn!("Could not restore the Session mode. Will retry before the next prompt");
+            warn_session(
+                &mut *entry.record.lock().await,
+                notifications,
+                "Could not restore the Session mode. Will retry before the next prompt",
+            );
         }
     }
 

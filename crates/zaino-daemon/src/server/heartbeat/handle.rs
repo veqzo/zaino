@@ -5,6 +5,17 @@ use super::{
 use crate::server::handlers::parse_required_params;
 
 impl Handle {
+    pub(in crate::server) async fn result_mode(&self, run: &super::Run) -> Option<String> {
+        self.send(Operation::ResultMode(
+            run.heartbeat.clone(),
+            run.started_at.unwrap_or(run.scheduled_at),
+        ))
+        .await
+        .ok()?
+        .as_str()
+        .map(str::to_owned)
+    }
+
     pub(in crate::server) async fn request(&self, method: Method, params: Option<Value>) -> Reply {
         self.send(Operation::Request(method, params)).await
     }

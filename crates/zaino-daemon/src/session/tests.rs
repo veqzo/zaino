@@ -888,6 +888,7 @@ async fn selection_reply_denies_active_unattended_turn() -> anyhow::Result<()> {
     record.dto.mode = Some(test_selection("default", 1, 0));
     record.active_turn = Some(super::ActiveTurn::default());
     let mut context = super::Unattended::new(super::Run {
+        started_at: None,
         mode: None,
         root: None,
         heartbeat: "1".into(),

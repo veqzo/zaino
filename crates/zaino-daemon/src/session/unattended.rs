@@ -16,6 +16,8 @@ pub(crate) struct Run {
     pub(crate) root: Option<String>,
     #[serde(default)]
     pub(crate) mode: Option<String>,
+    #[serde(default)]
+    pub(crate) started_at: Option<i64>,
     pub(crate) scheduled_at: i64,
 }
 

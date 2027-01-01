@@ -536,20 +536,10 @@ async fn result_after_restart(case: &str) -> anyhow::Result<()> {
     wait_for_event(&mut ws, |e| e["event"]["text"] == "holding open").await?;
     let created = child(&daemon, &mut ws, &server).await?;
     idle(&server, &created["id"]).await?;
-    if matches!(case, "paused" | "deleted") {
-        let method = if case == "paused" {
-            "heartbeat.pause"
-        } else {
-            "heartbeat.delete"
-        };
-        let reply = send_rpc(
-            &mut ws,
-            15,
-            method,
-            Some(json!({"id":item["result"]["id"]})),
-        )
-        .await?;
-        assert!(reply["error"].is_null(), "{reply}");
+    match case {
+        "paused" => change_heartbeat(&mut ws, "heartbeat.pause", &item).await?,
+        "deleted" => change_heartbeat(&mut ws, "heartbeat.delete", &item).await?,
+        _ => {}
     }
     daemon.handle.shutdown().await;
     if case == "expired" {
@@ -576,26 +566,36 @@ async fn result_after_restart(case: &str) -> anyhow::Result<()> {
     } else {
         "mode=default"
     };
-    let replay = send_rpc(
-        &mut ws,
-        11,
-        METHOD_SESSION_SUBSCRIBE,
-        Some(json!({"session_id":parent["id"]})),
-    )
-    .await?;
-    assert!(
-        replay["result"]["events"]
-            .as_array()
-            .context("events")?
-            .iter()
-            .any(|e| {
-                e["event"]["text"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("echo:first mode=default") && s.ends_with(expected))
-            }),
-        "{case}: {replay}"
-    );
+    assert_result_wake(&mut ws, &parent, expected)
+        .await
+        .with_context(|| case.to_owned())?;
     daemon.handle.shutdown().await;
+    Ok(())
+}
+
+async fn change_heartbeat(ws: &mut WsClient, method: &str, item: &Value) -> anyhow::Result<()> {
+    let params = json!({"id":item["result"]["id"]});
+    let reply = send_rpc(ws, 15, method, Some(params)).await?;
+    anyhow::ensure!(reply["error"].is_null(), "{reply}");
+    Ok(())
+}
+
+async fn assert_result_wake(
+    ws: &mut WsClient,
+    parent: &Value,
+    expected: &str,
+) -> anyhow::Result<()> {
+    let params = json!({"session_id":parent["id"]});
+    let replay = send_rpc(ws, 11, METHOD_SESSION_SUBSCRIBE, Some(params)).await?;
+    let events = replay["result"]["events"].as_array().context("events")?;
+    anyhow::ensure!(
+        events.iter().any(|e| {
+            e["event"]["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("echo:first mode=default") && s.ends_with(expected))
+        }),
+        "{replay}"
+    );
     Ok(())
 }
 
